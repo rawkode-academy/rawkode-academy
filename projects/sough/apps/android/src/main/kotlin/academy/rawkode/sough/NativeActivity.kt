@@ -115,7 +115,7 @@ class MainActivity : ComponentActivity() {
                 dark -> darkColorScheme()
                 else -> lightColorScheme()
             }
-            MaterialTheme(colorScheme = colours) {
+            SoughTheme(colours) {
                 val state by model.state.collectAsStateWithLifecycle()
                 ReaderScreen(state, model, playback, workspace)
             }

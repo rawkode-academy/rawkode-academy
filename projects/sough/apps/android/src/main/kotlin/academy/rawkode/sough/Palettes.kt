@@ -2,6 +2,7 @@ package academy.rawkode.sough
 
 import androidx.compose.material3.*
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 
 // Match theme_presets.dart identifiers and base colours for existing installations.
 internal val palettes = mapOf(
@@ -53,9 +54,20 @@ internal fun palette(name: String, flavour: String, dark: Boolean): ColorScheme 
     val base = if (dark) darkColorScheme() else lightColorScheme()
     val scheme = if (!dark) options.getValue("light") else options[flavour.takeUnless { it == "light" }]
         ?: options.values.elementAt(1)
+    val bg = scheme[0]; val text = scheme[1]; val primary = scheme[2]
+    val secondary = scheme[3]; val tertiary = scheme[4]; val container = scheme[5]
     return base.copy(
-        background = scheme[0], surface = scheme[0], onBackground = scheme[1], onSurface = scheme[1],
-        primary = scheme[2], onPrimary = scheme[0], secondary = scheme[3], tertiary = scheme[4],
-        surfaceContainer = scheme[5],
+        background = bg, surface = bg, onBackground = text, onSurface = text,
+        primary = primary, onPrimary = bg,
+        primaryContainer = lerp(bg, primary, 0.24f), onPrimaryContainer = text,
+        secondary = secondary, onSecondary = bg,
+        secondaryContainer = lerp(bg, secondary, 0.2f), onSecondaryContainer = text,
+        tertiary = tertiary, onTertiary = bg,
+        tertiaryContainer = lerp(bg, tertiary, 0.2f), onTertiaryContainer = text,
+        surfaceVariant = container, onSurfaceVariant = lerp(bg, text, 0.72f),
+        surfaceContainerLowest = lerp(bg, container, 0.4f), surfaceContainerLow = lerp(bg, container, 0.7f),
+        surfaceContainer = container, surfaceContainerHigh = lerp(container, text, 0.05f),
+        surfaceContainerHighest = lerp(container, text, 0.1f),
+        outline = lerp(bg, text, 0.45f), outlineVariant = lerp(bg, text, 0.16f),
     )
 }

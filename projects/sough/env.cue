@@ -312,6 +312,7 @@ tasks: {
 					path: """
 						projects/sough/apps/android/build/outputs/apk/debug/*.apk
 						projects/sough/apps/android/build/test-results/testDebugUnitTest/*.xml
+						projects/sough/apps/android/build/test-results/screens/*.png
 						"""
 					"if-no-files-found": "error"
 				}

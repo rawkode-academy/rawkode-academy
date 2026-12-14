@@ -54,20 +54,16 @@ internal fun PlayerBar(player: Playback, queue: List<Story>, w: WorkspaceModel) 
     LaunchedEffect(id, speed) {
         if (speed != null && player.connected) player.speed((speed.toFloat() / 1000).coerceIn(0.5f, 3f))
     }
-    Surface(tonalElevation = 4.dp) {
+    val shown = entry?.title ?: player.title.ifBlank { "Now playing" }
+    Column {
+        MiniPlayer(shown, entry?.feed.orEmpty(), player.playing && !player.error, player.connected,
+            player.position.toFloat() / player.duration.coerceAtLeast(1), { player.toggle(id) }, { expanded = !expanded })
+        if (expanded) Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(Modifier.navigationBarsPadding().padding(horizontal = 12.dp)) {
-            Row(Modifier.fillMaxWidth()) {
-                TextButton({ expanded = !expanded }, Modifier.weight(1f)) {
-                    Text(entry?.title ?: player.title.ifBlank { "Now playing" }, maxLines = 2)
-                }
-                FilledTonalButton({ player.toggle(id) }, enabled = player.connected) {
-                    Text(if (player.playing && !player.error) "Pause" else "Play")
-                }
-            }
-            if (expanded) {
+            run {
                 var drag by remember(id) { mutableStateOf<Float?>(null) }
                 val max = player.duration.coerceAtLeast(1).toFloat()
-                Text("${player.position / 1000}s / ${player.duration / 1000}s")
+                Text("${formatClock(player.position)} / ${formatClock(player.duration)}", style = MaterialTheme.typography.labelMedium)
                 Slider(drag ?: player.position.toFloat().coerceIn(0f, max), { drag = it },
                     valueRange = 0f..max, onValueChangeFinished = {
                         drag?.let { player.seek(it.toLong()) }
@@ -88,5 +84,6 @@ internal fun PlayerBar(player: Playback, queue: List<Story>, w: WorkspaceModel) 
                 }
             }
         }
+    }
     }
 }

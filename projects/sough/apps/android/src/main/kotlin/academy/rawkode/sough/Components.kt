@@ -1,0 +1,132 @@
+package academy.rawkode.sough
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+
+internal val PauseIcon: ImageVector by lazy {
+    ImageVector.Builder("Pause", 24.dp, 24.dp, 24f, 24f).path(fill = SolidColor(Color.Black)) {
+        moveTo(6f, 19f); horizontalLineToRelative(4f); verticalLineTo(5f); horizontalLineTo(6f); close()
+        moveTo(14f, 5f); verticalLineToRelative(14f); horizontalLineToRelative(4f); verticalLineTo(5f); close()
+    }.build()
+}
+
+internal fun formatClock(ms: Long): String {
+    val total = (ms / 1000).coerceAtLeast(0)
+    val h = total / 3600
+    val m = total % 3600 / 60
+    val s = total % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+}
+
+/** One article or episode. The dot marks unread; read and played items fade back. */
+@Composable
+internal fun ItemRow(
+    feed: String, title: String, meta: String, unread: Boolean, faded: Boolean = false, note: String? = null,
+    onClick: () -> Unit, trailing: (@Composable () -> Unit)? = null,
+) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.Top) {
+        Box(Modifier.padding(top = 7.dp).size(8.dp).clip(CircleShape)
+            .background(if (unread) MaterialTheme.colorScheme.primary else Color.Transparent))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(feed, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(2.dp))
+            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (faded) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
+            note?.let {
+                Spacer(Modifier.height(4.dp))
+                Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
+            }
+            if (meta.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        trailing?.let { Spacer(Modifier.width(4.dp)); it() }
+    }
+}
+
+@Composable
+internal fun SearchField(value: String, label: String, onChange: (String) -> Unit) {
+    val transparent = Color.Transparent
+    val fill = MaterialTheme.colorScheme.surfaceContainerHigh
+    TextField(value, onChange, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), singleLine = true,
+        placeholder = { Text(label) }, leadingIcon = { Icon(Icons.Default.Search, null) },
+        shape = RoundedCornerShape(28.dp),
+        colors = TextFieldDefaults.colors(focusedIndicatorColor = transparent, unfocusedIndicatorColor = transparent,
+            disabledIndicatorColor = transparent, focusedContainerColor = fill, unfocusedContainerColor = fill))
+}
+
+@Composable
+internal fun ShelfNavigation(selected: Shelf, queueCount: Int, select: (Shelf) -> Unit) {
+    NavigationBar {
+        listOf(
+            Shelf.Unread to Icons.Default.Home,
+            Shelf.Episodes to Icons.Default.PlayArrow,
+            Shelf.Queue to Icons.Default.Menu,
+            Shelf.Library to Icons.Default.Star,
+            Shelf.Settings to Icons.Default.Settings,
+        ).forEach { (shelf, image) ->
+            NavigationBarItem(selected == shelf, { select(shelf) },
+                icon = {
+                    if (shelf == Shelf.Queue && queueCount > 0) BadgedBox({ Badge { Text("$queueCount") } }) { Icon(image, null) }
+                    else Icon(image, null)
+                },
+                label = { Text(shelf.title, maxLines = 1) })
+        }
+    }
+}
+
+/** Collapsed player: progress line, title and a single round play button. */
+@Composable
+internal fun MiniPlayer(
+    title: String, subtitle: String, playing: Boolean, enabled: Boolean, progress: Float,
+    toggle: () -> Unit, open: () -> Unit,
+) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)) {
+        Column {
+            LinearProgressIndicator({ progress.coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(3.dp),
+                color = MaterialTheme.colorScheme.primary, trackColor = MaterialTheme.colorScheme.outlineVariant)
+            Row(Modifier.fillMaxWidth().clickable(onClick = open).padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (subtitle.isNotEmpty()) Text(subtitle, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                }
+                FilledIconButton(toggle, enabled = enabled) {
+                    Icon(if (playing) PauseIcon else Icons.Default.PlayArrow, if (playing) "Pause" else "Play")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ArticleHeader(feed: String, title: String) {
+    Column(Modifier.padding(bottom = 16.dp)) {
+        Text(feed, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.height(6.dp))
+        Text(title, style = MaterialTheme.typography.headlineMedium)
+    }
+}

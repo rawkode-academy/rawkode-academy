@@ -63,10 +63,10 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                 },
                 actions = {
                     if (show && state.story == null) {
-                        TextButton({ editing = filter.source }) { Text("Show settings") }
+                        IconButton({ editing = filter.source }) { Icon(Icons.Default.Settings, "Show settings") }
                     }
-                    if (!nested && filter.shelf in listOf(Shelf.Unread, Shelf.Episodes, Shelf.Library)) TextButton(onClick = { adding = true }, enabled = !state.saving) {
-                        Text("Add feed")
+                    if (!nested && filter.shelf in listOf(Shelf.Unread, Shelf.Episodes, Shelf.Library)) IconButton(onClick = { adding = true }, enabled = !state.saving) {
+                        Icon(Icons.Default.Add, "Add feed")
                     }
                 },
             )
@@ -75,22 +75,8 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
             Column {
                 PlayerBar(playback, library.queue, w)
                 if (!nested && !WindowInsets.isImeVisible) {
-                    NavigationBar {
-                        listOf(
-                            Shelf.Unread to Icons.Default.Home,
-                            Shelf.Episodes to Icons.Default.PlayArrow,
-                            Shelf.Queue to Icons.AutoMirrored.Filled.List,
-                            Shelf.Library to Icons.Default.FavoriteBorder,
-                            Shelf.Settings to Icons.Default.Settings,
-                        ).forEach { (shelf, image) ->
-                            val selected = filter.shelf == shelf || (secondary && shelf == Shelf.Library)
-                            NavigationBarItem(selected, { model.refresh(Filter(shelf)) },
-                                icon = { Icon(image, null) },
-                                label = {
-                                    val count = if (shelf == Shelf.Queue) " (${library.queue.size})" else ""
-                                    Text(shelf.title + count, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                })
-                        }
+                    ShelfNavigation(if (secondary) Shelf.Library else filter.shelf, library.queue.size) {
+                        model.refresh(Filter(it))
                     }
                 }
             }
@@ -114,7 +100,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
             } else if (story != null) {
                 LazyColumn(contentPadding = PaddingValues(20.dp)) {
                     item {
-                        Text(story.title, style = MaterialTheme.typography.headlineMedium)
+                        ArticleHeader(story.feed, story.title)
                         StoryActions(w.selected?.takeIf { it.id == story.id } ?: story, library.queue, w, playback)
                         library.stories.firstOrNull { it.id != story.id && it.item?.isRead == false && !it.audio }?.let { next ->
                             TextButton({ model.open(next) }) { Text("Next unread · ${next.title}") }
@@ -162,8 +148,9 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                 Text("${it.articles} articles · ${it.episodes} episodes · ${it.videos} videos",
                                     Modifier.padding(horizontal = 16.dp))
                             }
-                            OutlinedTextField(filter.query, { model.refresh(filter.copy(query = it, limit = 50)) },
-                                Modifier.fillMaxWidth().padding(horizontal = 16.dp), singleLine = true, label = { Text(if (show) "Search episodes" else "Search") })
+                            SearchField(filter.query, if (show) "Search episodes" else "Search") {
+                                model.refresh(filter.copy(query = it, limit = 50))
+                            }
                             Strip {
                                 if (show) {
                                     listOf("All", "New", "Played").forEach { label ->
@@ -213,46 +200,39 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                     else w.subscriptions.filter { source.id in it.folderIds }.sumOf { w.counts[it.id]?.toInt() ?: 0 }
                                 Text((if (source.folder) "Folder" else "Feed") + " · $count new")
                             },
-                            trailingContent = { TextButton({ editing = source }) { Text("Edit") } },
+                            trailingContent = { IconButton({ editing = source }) { Icon(Icons.Default.Edit, "Edit ${source.title}") } },
                             modifier = Modifier.clickable { model.refresh(Filter(Shelf.Library, source)) },
                         )
                     }
                     items(ordered, key = { it.id }) { row ->
                         val queued = row.id in queuedIds
-                        ListItem(
-                            overlineContent = { Text(row.feed, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            headlineContent = { Text(row.title) },
-                            supportingContent = {
-                                w.ranks[row.id]?.let { Text(it) }
-                                row.item?.let {
-                                    val date = java.text.DateFormat.getDateInstance().format(java.util.Date(it.publishedAt * 1000))
-                                    val status = when {
-                                        it.isPlayed -> "Played · "
-                                        show && it.publishedAt <= (w.cutoff ?: -1) -> "Older · "
-                                        it.isRead -> "Read · "
-                                        else -> ""
-                                    }
-                                    Text(status + date +
-                                        (if (it.downloadedPath != null) " · Downloaded" else "") +
-                                        (if (it.positionMs > 0uL) " · ${it.positionMs / 1000uL}s" else ""))
+                        val item = row.item
+                        val status = when {
+                            item == null -> ""
+                            item.isPlayed -> "Played · "
+                            show && item.publishedAt <= (w.cutoff ?: -1) -> "Older · "
+                            item.isRead -> "Read · "
+                            else -> ""
+                        }
+                        val meta = item?.let { i ->
+                            status + java.text.DateFormat.getDateInstance().format(java.util.Date(i.publishedAt * 1000)) +
+                                (if (i.downloadedPath != null) " · Downloaded" else "") +
+                                (if (i.positionMs > 0uL) " · ${formatClock(i.positionMs.toLong())} in" else "")
+                        }.orEmpty()
+                        ItemRow(row.feed, row.title, meta, unread = item != null && !item.isRead && !item.isPlayed,
+                            faded = item != null && (item.isRead || item.isPlayed), note = w.ranks[row.id], onClick = { model.open(row) }) {
+                            if (queued || (show && row.audio)) {
+                                val pause = playback.activeId == row.id && playback.playing && !playback.error
+                                IconButton({ playback.toggle(row.id) }, enabled = playback.connected) {
+                                    Icon(if (pause) PauseIcon else Icons.Default.PlayArrow, if (pause) "Pause" else "Play")
                                 }
-                            },
-                            modifier = Modifier.clickable { model.open(row) },
-                            trailingContent = {
-                                if (queued || (show && row.audio)) {
-                                    TextButton(onClick = { playback.toggle(row.id) }, enabled = playback.connected) {
-                                        val pause = playback.activeId == row.id && playback.playing && !playback.error
-                                        Text(if (pause) "Pause" else "Play")
-                                    }
-                                } else if (row.audio) {
-                                    TextButton(onClick = { w.edit { enqueueItem(row.id, false) } }, enabled = !w.busy) {
-                                        Text("Queue")
-                                    }
+                            } else if (row.audio) {
+                                IconButton({ w.edit { enqueueItem(row.id, false) } }, enabled = !w.busy) {
+                                    Icon(Icons.Default.Add, "Add to Up Next")
                                 }
-                            },
-                        )
+                            }
+                        }
                         if (filter.shelf == Shelf.Queue) QueueActions(row.id, library.queue, w)
-                        HorizontalDivider()
                     }
                     if (library.hasMore) item {
                         TextButton(onClick = { model.refresh(filter.copy(limit = filter.limit + 50)) }) {
