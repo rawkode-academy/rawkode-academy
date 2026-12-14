@@ -3524,7 +3524,7 @@ async fn a_writer_cannot_plant_an_attachment_name_that_escapes_a_directory() {
 }
 
 #[tokio::test]
-async fn download_rejects_attachment_filename_forged_by_another_writer() {
+async fn download_keeps_attachments_whose_metadata_skipped_validation() {
     let net = MemoryNetwork::new();
     let (alice, bob, team) = team_with_bob(&net).await;
     alice
@@ -3536,21 +3536,24 @@ async fn download_rejects_attachment_filename_forged_by_another_writer() {
         .await
         .unwrap();
 
-    // A writer who builds the record by hand skips the upload-time check and
-    // names the attachment with a path that climbs out of any directory.
-    let mut forged_attachment = att.clone();
-    "../../.bashrc".clone_into(&mut forged_attachment.filename);
-    let mut forged: crate::engine::RichItemInput = login("ssh-bundle", "pw").into();
-    forged.attachments = vec![forged_attachment];
-    alice.put_rich_item(&team, forged).await.unwrap();
+    // A writer building the record by hand can store metadata the
+    // upload-time check would refuse. View verification leaves that version
+    // out, so the download path never sees the unchecked name and does not
+    // refuse anything itself: the attachment stays downloadable from the
+    // last valid version, under the name that version stored.
+    let mut unchecked_attachment = att.clone();
+    "../../.bashrc".clone_into(&mut unchecked_attachment.filename);
+    String::new().clone_into(&mut unchecked_attachment.mime_type);
+    let mut unchecked: crate::engine::RichItemInput = login("ssh-bundle", "pw").into();
+    unchecked.attachments = vec![unchecked_attachment];
+    alice.put_rich_item(&team, unchecked).await.unwrap();
 
-    let refused = bob
+    let (downloaded, bytes) = bob
         .download_attachment(&team, "ssh-bundle", &att.blob_id)
-        .await;
-    assert!(
-        matches!(refused, Err(Error::Malformed { .. })),
-        "a forged attachment filename must be refused on download: {refused:?}"
-    );
+        .await
+        .expect("the attachment stays downloadable");
+    assert_eq!(downloaded.filename, "id.pem");
+    assert_eq!(bytes.as_slice(), b"key bytes");
 }
 
 #[tokio::test]

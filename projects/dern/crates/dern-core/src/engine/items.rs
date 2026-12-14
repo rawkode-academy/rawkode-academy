@@ -1519,9 +1519,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .find(|a| a.blob_id == blob_id)
             .cloned()
             .ok_or_else(|| Error::NotFound(format!("attachment {blob_id}")))?;
-        // Another member wrote this reference; its filename reaches the
-        // caller, which may save the file under it.
-        item::validate_attachment_meta(&att.filename, &att.mime_type)?;
+        // View verification already left out every item version whose
+        // attachment metadata fails item::validate_attachment_meta, so the
+        // reference is not refused again here and an export never fails on
+        // it. Any caller that turns the filename into a local path must
+        // still sanitise it there.
         let expected_sha = att.sha256_ciphertext.to_array::<32>("sha256_ciphertext")?;
         let key_bytes = Zeroizing::new(att.blob_key.to_array::<32>("blob_key")?);
         let snapshot = match self.trust.cached_snapshot(&view.vault).await? {
