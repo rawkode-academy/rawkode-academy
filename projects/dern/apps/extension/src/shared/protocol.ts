@@ -347,7 +347,24 @@ export type BgRequest =
   | { kind: "bg.getPrefs" }
   | { kind: "bg.setPrefs"; prefs: Partial<{ autoCopyTotp: boolean; showInlineIcons: boolean; defaultVault: string | null }> }
   | { kind: "bg.getFrameMatches"; pageUrl: string; includeCardsAndIdentities?: boolean }
-  | { kind: "bg.getItemForFill"; vault: string; itemId: string; pageUrl: string }
+  | {
+      kind: "bg.getItemForFill";
+      vault: string;
+      itemId: string;
+      pageUrl: string;
+      /** For a card or identity: the token of the user's approved confirmation. */
+      confirmationToken?: string;
+    }
+  | {
+      kind: "bg.requestCardOrIdentityFill";
+      pageUrl: string;
+      vault: string;
+      itemId: string;
+      /** Labels of the fields the frame will fill, shown to the user. */
+      fields: string[];
+    }
+  | { kind: "bg.getFillConfirmation"; token: string }
+  | { kind: "bg.answerFillConfirmation"; token: string; approved: boolean }
   | { kind: "bg.getTotpForFill"; vault: string; itemId: string; pageUrl: string }
   | {
       kind: "bg.stageCredentialSave";
@@ -376,3 +393,11 @@ export type BgRequest =
   | { kind: "bg.triggerActiveTabFill"; vault: string; itemId: string }
   | { kind: "bg.fillGeneratedInActiveTab"; value: string }
   | { kind: "bg.getTabWatchtowerRisks"; pageUrl?: string };
+
+/** What the fill confirmation page shows the user. */
+export interface FillConfirmationDetails {
+  itemName: string;
+  itemKind: string;
+  origin: string;
+  fields: string[];
+}

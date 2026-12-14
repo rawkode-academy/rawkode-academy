@@ -67,7 +67,14 @@ function searchResult(item: ItemDetail): ItemSearchResult {
   } as ItemSearchResult;
 }
 
-function createRouter(now: () => number = () => 1_000): ExtensionBackgroundRouter {
+function createRouter(
+  now: () => number = () => 1_000,
+  frameSender?: (tabId: number, frameId: number, message: unknown) => Promise<unknown>,
+  activeTab?: {
+    query: () => Promise<chrome.tabs.Tab | null>;
+    send: (tabId: number, message: unknown) => Promise<unknown>;
+  }
+): ExtensionBackgroundRouter {
   const state: SessionConnectionState = {
     connected: true,
     paired: true,
@@ -114,6 +121,9 @@ function createRouter(now: () => number = () => 1_000): ExtensionBackgroundRoute
   return new ExtensionBackgroundRouter({
     client,
     prefsStore: new NonSecretPrefsStore(memoryStorage()),
+    frameSender,
+    activeTabQuery: activeTab?.query,
+    activeTabSender: activeTab?.send,
     now
   });
 }
@@ -162,48 +172,115 @@ describe("Background fill releases", () => {
     expect(totpMismatched).toBe(totpUnknown);
   });
 
-  it("releases a card or identity only to the frame and origin it was just offered to, once", async () => {
+  it("releases a card or identity only after the user approves it in the confirmation page", async () => {
     let clock = 1_000;
-    const router = createRouter(() => clock);
-    const shopFrame = { isExtensionPage: false, senderUrl: "https://shop.example/checkout", tabId: 3, frameId: 0 };
-    const request = (itemId: string, sender = shopFrame, pageUrl = "https://shop.example/checkout") =>
-      router.handleMessage({ kind: "bg.getItemForFill", vault: "v1", itemId, pageUrl }, sender);
+    const sent: Array<{ tabId: number; frameId: number; message: { kind: string; token?: string; url?: string } }> = [];
+    let presented = true;
+    const router = createRouter(
+      () => clock,
+      async (tabId, frameId, message) => {
+        const typed = message as { kind: string; token?: string; url?: string };
+        sent.push({ tabId, frameId, message: typed });
+        if (typed.kind === "content.isFillConfirmationPresented") return { presented };
+        return { ok: true };
+      }
+    );
+    // A card form in a payment frame (frame 4) of a shop's tab.
+    const paymentFrame = { isExtensionPage: false, senderUrl: "https://pay.example/card", tabId: 3, frameId: 4 };
+    const pageUrl = "https://pay.example/card";
+    const offerList = () =>
+      router.handleMessage({ kind: "bg.getFrameMatches", pageUrl, includeCardsAndIdentities: true }, paymentFrame);
+    const ask = (itemId: string, sender = paymentFrame) =>
+      router.handleMessage(
+        { kind: "bg.requestCardOrIdentityFill", pageUrl, vault: "v1", itemId, fields: ["Card number"] },
+        sender
+      ) as Promise<{ token: string }>;
+    const collect = (itemId: string, confirmationToken?: string, sender = paymentFrame) =>
+      router.handleMessage({ kind: "bg.getItemForFill", vault: "v1", itemId, pageUrl, confirmationToken }, sender);
+    const confirmationPage = {
+      isExtensionPage: false,
+      isFillConfirmationPage: true,
+      senderUrl: "chrome-extension://dern/fillConfirm.html",
+      tabId: 3,
+      frameId: 11
+    };
 
-    // Without a suggestion list, a frame cannot pull a card by id.
-    await expect(request("visa")).rejects.toThrow(/not available to this origin/i);
+    // Without a suggestion list, a frame cannot even ask.
+    await expect(ask("visa")).rejects.toThrow(/not available to this origin/i);
+    await offerList();
+    // A frame, or a compromised content script, cannot pull the card itself:
+    // asking and listing again releases nothing.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await offerList();
+      const { token } = await ask("visa");
+      await expect(collect("visa", token)).rejects.toThrow(/not available to this origin/i);
+    }
+    await expect(collect("visa")).rejects.toThrow(/not available to this origin/i);
 
-    const offer = (await router.handleMessage(
-      { kind: "bg.getFrameMatches", pageUrl: "https://shop.example/checkout", includeCardsAndIdentities: true },
-      shopFrame
-    )) as { matches: Array<{ itemId: string }> };
-    expect(offer.matches.map((m) => m.itemId)).toEqual(expect.arrayContaining(["visa", "home"]));
+    const { token } = await ask("visa");
+    // The top frame (frame 0) is asked to show the confirmation page.
+    expect(sent.at(-1)).toMatchObject({
+      tabId: 3,
+      frameId: 0,
+      message: { kind: "content.showFillConfirmation", token, url: `fillConfirm.html#${token}` }
+    });
 
-    // Another frame in the same tab cannot redeem that offer.
+    // Only the confirmation page in that tab may read or answer it.
     await expect(
-      request("visa", { ...shopFrame, senderUrl: "https://ads.example/frame", frameId: 9 }, "https://ads.example/frame")
-    ).rejects.toThrow(/not available to this origin/i);
+      router.handleMessage({ kind: "bg.getFillConfirmation", token }, { ...paymentFrame })
+    ).rejects.toThrow(/only the fill confirmation page/i);
+    await expect(
+      router.handleMessage({ kind: "bg.answerFillConfirmation", token, approved: true }, { ...confirmationPage, tabId: 8 })
+    ).rejects.toThrow(/expired/i);
+    expect(await router.handleMessage({ kind: "bg.getFillConfirmation", token }, confirmationPage)).toEqual({
+      itemName: "Visa",
+      itemKind: "#CreditCard",
+      origin: "https://pay.example",
+      fields: ["Card number"]
+    });
 
-    const released = (await request("visa")) as ItemDetail;
+    // A click on a confirmation the top frame did not see presented is refused.
+    presented = false;
+    await expect(
+      router.handleMessage({ kind: "bg.answerFillConfirmation", token, approved: true }, confirmationPage)
+    ).rejects.toThrow(/not visible/i);
+    await expect(collect("visa", token)).rejects.toThrow(/not available to this origin/i);
+
+    presented = true;
+    await router.handleMessage({ kind: "bg.answerFillConfirmation", token, approved: true }, confirmationPage);
+    expect(sent.at(-1)).toMatchObject({ tabId: 3, frameId: 4, message: { kind: "content.fillConfirmed", token } });
+
+    // The approval names one item for one frame.
+    await expect(collect("home", token)).rejects.toThrow(/not available to this origin/i);
+    const { token: second } = await ask("visa");
+    await router.handleMessage({ kind: "bg.answerFillConfirmation", token: second, approved: true }, confirmationPage);
+    // Another frame of the same origin in the tab cannot use it.
+    await expect(collect("visa", second, { ...paymentFrame, frameId: 9 })).rejects.toThrow(
+      /not available to this origin/i
+    );
+
+    const { token: third } = await ask("visa");
+    await router.handleMessage({ kind: "bg.answerFillConfirmation", token: third, approved: true }, confirmationPage);
+    const released = (await collect("visa", third)) as ItemDetail;
     expect(released.fields.number).toBe("4111111111111111");
+    // An approval is used once.
+    await expect(collect("visa", third)).rejects.toThrow(/not available to this origin/i);
 
-    // The offer is spent after one release.
-    await expect(request("home")).rejects.toThrow(/not available to this origin/i);
+    // A user who takes a while to choose can still ask: the list stays valid
+    // for longer than the old two minutes, and failed attempts do not spend it.
+    clock += 5 * 60_000;
+    await expect(ask("home")).resolves.toHaveProperty("token");
+    clock += 20 * 60_000;
+    await expect(ask("home")).rejects.toThrow(/not available to this origin/i);
 
-    // An offer expires.
-    await router.handleMessage(
-      { kind: "bg.getFrameMatches", pageUrl: "https://shop.example/checkout", includeCardsAndIdentities: true },
-      shopFrame
-    );
-    clock += 10 * 60_000;
-    await expect(request("home")).rejects.toThrow(/not available to this origin/i);
-
-    // Navigating the tab drops its offers.
-    await router.handleMessage(
-      { kind: "bg.getFrameMatches", pageUrl: "https://shop.example/checkout", includeCardsAndIdentities: true },
-      shopFrame
-    );
+    // Navigating the tab drops its offers and confirmations.
+    await offerList();
+    const { token: dropped } = await ask("home");
     router.clearTabSaves(3);
-    await expect(request("home")).rejects.toThrow(/not available to this origin/i);
+    await expect(
+      router.handleMessage({ kind: "bg.answerFillConfirmation", token: dropped, approved: true }, confirmationPage)
+    ).rejects.toThrow(/expired/i);
+    await expect(ask("home")).rejects.toThrow(/not available to this origin/i);
   });
 
   it("reports agent failures as themselves, not as an unavailable item, and without the item", async () => {
@@ -223,5 +300,46 @@ describe("Background fill releases", () => {
       expect((failure as Error).message).not.toMatch(/not available to this origin/i);
       expect((failure as Error).message).not.toContain("agent-times-out");
     }
+  });
+
+  it("asks the page to confirm the fields when the popup fills a card, instead of sending the card", async () => {
+    const toTab: unknown[] = [];
+    const router = createRouter(
+      () => 1_000,
+      async () => ({ presented: true }),
+      {
+        query: async () => ({ id: 5, url: "https://shop.example/checkout" }) as chrome.tabs.Tab,
+        send: async (_tabId, message) => {
+          toTab.push(message);
+          return { ok: true };
+        }
+      }
+    );
+    const popup = { isExtensionPage: true, senderUrl: "chrome-extension://dern/popup.html" };
+    await router.handleMessage({ kind: "bg.triggerActiveTabFill", vault: "v1", itemId: "visa" }, popup);
+    expect(toTab).toEqual([
+      {
+        kind: "content.offerCardOrIdentityFill",
+        expectedOrigin: "https://shop.example",
+        vault: "v1",
+        itemId: "visa",
+        itemKind: "#CreditCard"
+      }
+    ]);
+    expect(JSON.stringify(toTab)).not.toContain("4111111111111111");
+    // The top frame may now ask the user to confirm that card.
+    const topFrame = { isExtensionPage: false, senderUrl: "https://shop.example/checkout", tabId: 5, frameId: 0 };
+    await expect(
+      router.handleMessage(
+        {
+          kind: "bg.requestCardOrIdentityFill",
+          pageUrl: "https://shop.example/checkout",
+          vault: "v1",
+          itemId: "visa",
+          fields: ["Card number"]
+        },
+        topFrame
+      )
+    ).resolves.toHaveProperty("token");
   });
 });

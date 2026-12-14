@@ -20,6 +20,7 @@ function setup() {
     getFrameMatches: vi.fn(),
     getItemForFill: vi.fn(),
     getTotpForFill: vi.fn(),
+    requestCardOrIdentityFill: vi.fn(),
     getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: false, showInlineIcons: true }),
     stageCredentialSave,
     getPendingSave: vi.fn().mockResolvedValue(null),

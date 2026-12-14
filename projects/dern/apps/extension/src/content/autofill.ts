@@ -51,7 +51,22 @@ export interface AutofillBridge {
     idnWarning: string | null;
     matches: ExtensionMatchSummary[];
   }>;
-  getItemForFill(vault: string, itemId: string, pageUrl: string): Promise<ItemDetail>;
+  getItemForFill(
+    vault: string,
+    itemId: string,
+    pageUrl: string,
+    confirmationToken?: string
+  ): Promise<ItemDetail>;
+  /**
+   * Asks the user, in Dern's confirmation page, to approve filling a card or
+   * identity into the listed fields of this frame.
+   */
+  requestCardOrIdentityFill(
+    pageUrl: string,
+    vault: string,
+    itemId: string,
+    fields: string[]
+  ): Promise<{ token: string }>;
   getTotpForFill(vault: string, itemId: string, pageUrl: string): Promise<TotpResult>;
   getPrefs(): Promise<{ autoCopyTotp: boolean; showInlineIcons: boolean }>;
   /**
@@ -73,6 +88,64 @@ export interface AutofillBridge {
   ): Promise<void>;
   dismissPendingSave(): Promise<void>;
   copyToClipboard?(text: string): Promise<void>;
+}
+
+/** Field kinds a card fills. */
+const CARD_FIELD_KINDS: ReadonlySet<ClassifiedFieldKind> = new Set<ClassifiedFieldKind>([
+  "ccName",
+  "ccNumber",
+  "ccExp",
+  "ccExpMonth",
+  "ccExpYear",
+  "ccCsc"
+]);
+/** Field kinds an identity fills. */
+const IDENTITY_FIELD_KINDS: ReadonlySet<ClassifiedFieldKind> = new Set<ClassifiedFieldKind>([
+  "idFirstName",
+  "idMiddleName",
+  "idLastName",
+  "idFullName",
+  "idEmail",
+  "username",
+  "idPhone",
+  "idStreet",
+  "idCity",
+  "idRegion",
+  "idPostalCode",
+  "idCountry",
+  "idCompany",
+  "idBirthDate"
+]);
+/** How each field is named to the user in the fill confirmation. */
+const FIELD_LABELS: Partial<Record<ClassifiedFieldKind, string>> = {
+  ccName: "Name on card",
+  ccNumber: "Card number",
+  ccExp: "Expiry date",
+  ccExpMonth: "Expiry month",
+  ccExpYear: "Expiry year",
+  ccCsc: "Security code",
+  idFirstName: "First name",
+  idMiddleName: "Middle name",
+  idLastName: "Last name",
+  idFullName: "Full name",
+  idEmail: "Email",
+  username: "Username or email",
+  idPhone: "Phone",
+  idStreet: "Street address",
+  idCity: "City",
+  idRegion: "State or region",
+  idPostalCode: "Postal code",
+  idCountry: "Country",
+  idCompany: "Company",
+  idBirthDate: "Birth date"
+};
+
+/** The controls a card or identity fill will write, fixed before the user confirms. */
+interface CardOrIdentityFillPlan {
+  anchor: FillableElement | null;
+  vault: string;
+  itemId: string;
+  controls: Set<Element>;
 }
 
 function getFieldHints(el: FillableElement): string {
@@ -304,6 +377,8 @@ export class AutofillController {
    */
   private userOrDernValues = new WeakMap<Element, string>();
   private pendingEdits = new WeakMap<Element, PendingEdit>();
+  /** Card and identity fills waiting for the user's confirmation, by token. */
+  private confirmationPlans = new Map<string, CardOrIdentityFillPlan>();
 
   constructor(
     doc: Document,
@@ -675,14 +750,77 @@ export class AutofillController {
     if (!parseStrictPageOrigin(pageUrl)) {
       throw new Error("Refused to autofill on non-HTTPS / invalid origin");
     }
+    if (summary.kind === "#CreditCard" || summary.kind === "#Identity") {
+      await this.requestCardOrIdentityFill(anchor, summary);
+      return { filledFields: [], totpCopied: false };
+    }
     const item = await this.bridge.getItemForFill(summary.vault, summary.itemId, pageUrl);
     return this.performFillWithItem(anchor, item);
   }
 
+  /**
+   * Starts filling a card or identity: works out which visible fields it would
+   * fill and asks the user to approve exactly those in Dern's confirmation page.
+   * Nothing is released or filled until `completeConfirmedFill`.
+   */
+  async requestCardOrIdentityFill(
+    anchor: FillableElement | null,
+    summary: Pick<ExtensionMatchSummary, "vault" | "itemId" | "kind">
+  ): Promise<string | null> {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) {
+      throw new Error("Refused to autofill on non-HTTPS / invalid origin");
+    }
+    const kinds = summary.kind === "#CreditCard" ? CARD_FIELD_KINDS : IDENTITY_FIELD_KINDS;
+    const scope =
+      anchor && anchor.isConnected
+        ? this.getScopeElements(anchor)
+        : (Array.from(this.doc.querySelectorAll("input, select, textarea")) as FillableElement[]);
+    const controls = new Set<Element>();
+    const labels: string[] = [];
+    for (const ctrl of scope) {
+      const kind = classifyField(ctrl);
+      if (!kind || !kinds.has(kind) || !isElementFillableAndVisible(ctrl, this.win)) continue;
+      controls.add(ctrl);
+      const label = FIELD_LABELS[kind];
+      if (label && !labels.includes(label)) labels.push(label);
+    }
+    if (controls.size === 0) {
+      this.ui.showToast("Dern found no fields to fill here");
+      return null;
+    }
+    const { token } = await this.bridge.requestCardOrIdentityFill(pageUrl, summary.vault, summary.itemId, labels);
+    this.confirmationPlans.clear();
+    this.confirmationPlans.set(token, { anchor, vault: summary.vault, itemId: summary.itemId, controls });
+    return token;
+  }
+
+  /**
+   * Finishes a card or identity fill the user approved: collects the item with
+   * the approval and fills only the fields that were listed to the user.
+   */
+  async completeConfirmedFill(token: string): Promise<{ filledFields: string[]; totpCopied: boolean }> {
+    const plan = this.confirmationPlans.get(token);
+    this.confirmationPlans.delete(token);
+    if (!plan) return { filledFields: [], totpCopied: false };
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) {
+      throw new Error("Refused to autofill on non-HTTPS / invalid origin");
+    }
+    const item = await this.bridge.getItemForFill(plan.vault, plan.itemId, pageUrl, token);
+    return this.performFillWithItem(plan.anchor, item, null, { controls: plan.controls });
+  }
+
+  /**
+   * Fills `item` into the anchor's form. A card or identity is only filled into
+   * `options.controls`, the fields the user approved; without them it fills
+   * nothing, so a page cannot receive fields the user was not shown.
+   */
   async performFillWithItem(
     anchor: FillableElement | null,
     item: ItemDetail,
-    preloadedTotp?: TotpResult | null
+    preloadedTotp?: TotpResult | null,
+    options?: { controls?: ReadonlySet<Element> }
   ): Promise<{ filledFields: string[]; totpCopied: boolean }> {
     const pageUrl = this.win.location?.href ?? "";
     if (!parseStrictPageOrigin(pageUrl)) {
@@ -718,9 +856,11 @@ export class AutofillController {
       }
     }
 
+    const isCardOrIdentity = item.kind === "#CreditCard" || item.kind === "#Identity";
     for (const ctrl of scope) {
       const k = classifyField(ctrl);
       if (!k) continue;
+      if (isCardOrIdentity && !options?.controls?.has(ctrl)) continue;
       // CRITICAL: Re-check computed visibility immediately before writing any value!
       if (!isElementFillableAndVisible(ctrl, this.win)) {
         continue;

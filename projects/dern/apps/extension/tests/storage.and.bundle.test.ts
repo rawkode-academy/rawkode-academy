@@ -293,7 +293,28 @@ describe("Zero-Secrets Browser Storage, Background Router Isolation & Bundle Int
     expect(popupHtml).not.toMatch(/<style[\s>]/i);
     expect(popupHtml).not.toMatch(/\son[a-z]+\s*=/i);
 
-    for (const asset of ["background.js", "contentMain.js", "pageWebAuthn.js", "popup.js", "popup.html", "popup.css", "assets/icon-128.png"]) {
+    // The fill confirmation page is the only resource web pages may frame.
+    const confirmationHtml = fs.readFileSync(path.join(chromeDir, "fillConfirm.html"), "utf8");
+    expect(confirmationHtml).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
+    expect(confirmationHtml).not.toMatch(/<style[\s>]/i);
+    expect(confirmationHtml).not.toMatch(/\son[a-z]+\s*=/i);
+    const builtManifest = JSON.parse(fs.readFileSync(path.join(chromeDir, "manifest.json"), "utf8"));
+    expect(builtManifest.web_accessible_resources).toEqual([
+      { resources: ["fillConfirm.html"], matches: ["https://*/*", "http://localhost/*"] }
+    ]);
+
+    for (const asset of [
+      "background.js",
+      "contentMain.js",
+      "pageWebAuthn.js",
+      "popup.js",
+      "popup.html",
+      "popup.css",
+      "fillConfirm.js",
+      "fillConfirm.html",
+      "fillConfirm.css",
+      "assets/icon-128.png"
+    ]) {
       expect(fs.existsSync(path.join(chromeDir, asset))).toBe(true);
       expect(fs.existsSync(path.join(firefoxDir, asset))).toBe(true);
     }

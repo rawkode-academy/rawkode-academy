@@ -36,6 +36,12 @@ export interface AgentRpcClient {
 
 export interface TrustedSenderContext {
   isExtensionPage: boolean;
+  /**
+   * True for the extension's fill confirmation page (`fillConfirm.html`), which
+   * runs in an extension process inside a tab. It may only answer the
+   * confirmation it was opened for; it is not an `isExtensionPage`.
+   */
+  isFillConfirmationPage?: boolean;
   senderUrl?: string;
   tabId?: number;
   frameId?: number;
@@ -54,20 +60,55 @@ interface PendingSaveEntry {
 }
 
 const SAVE_TTL_MS = 60_000;
-/** How long a frame may redeem the cards and identities it was last shown. */
-const CARD_AND_IDENTITY_OFFER_TTL_MS = 120_000;
+/**
+ * How long a frame may ask to fill a card or identity from the suggestion list
+ * it was last shown. Asking releases nothing; it only opens a confirmation.
+ */
+const CARD_AND_IDENTITY_OFFER_TTL_MS = 15 * 60_000;
+/** How long the user has to answer a fill confirmation. */
+const FILL_CONFIRMATION_TTL_MS = 5 * 60_000;
+/** How long the frame has to collect an item once the user approved it. */
+const APPROVED_FILL_TTL_MS = 60_000;
+const MAXIMUM_CONFIRMATION_FIELDS = 24;
+const MAXIMUM_CONFIRMATION_FIELD_LENGTH = 40;
 
 /**
  * The cards and identities one frame was shown in its last suggestion list.
- * Cards and identities have no origin binding, so a frame may only redeem an
- * item it was offered, once, from the origin it was offered on.
+ * Cards and identities have no origin binding, so a frame may only ask to fill
+ * an item it was offered, from the origin it was offered on.
  */
 interface CardAndIdentityOffer {
   origin: string;
   itemKeys: Set<string>;
   expiresAt: number;
 }
+
+/**
+ * A card or identity fill waiting for, or approved by, the user in the
+ * extension's confirmation page. Cards and identities are released only on an
+ * approval made there: that page runs in an extension process, so neither the
+ * web page nor a compromised renderer or content script can click it for the
+ * user, and it lists the fields that will be filled.
+ */
+interface FillConfirmation {
+  tabId: number;
+  frameId: number;
+  origin: string;
+  vault: string;
+  itemId: string;
+  itemName: string;
+  itemKind: string;
+  fields: string[];
+  approved: boolean;
+  expiresAt: number;
+}
 const ITEM_UNAVAILABLE_FOR_ORIGIN = "item is not available to this origin";
+
+function randomConfirmationToken(): string {
+  const bytes = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 export class ExtensionBackgroundRouter {
   private readonly client: AgentRpcClient;
@@ -77,18 +118,30 @@ export class ExtensionBackgroundRouter {
   private readonly now: () => number;
   private readonly pendingSaves = new Map<string, PendingSaveEntry>();
   private readonly cardAndIdentityOffers = new Map<string, CardAndIdentityOffer>();
+  private readonly fillConfirmations = new Map<string, FillConfirmation>();
+  private readonly frameSender?: (tabId: number, frameId: number, message: unknown) => Promise<unknown>;
+  private readonly confirmationUrl: (token: string) => string;
+  private readonly randomToken: () => string;
 
   constructor(opts: {
     client: AgentRpcClient;
     prefsStore: NonSecretPrefsStore;
     activeTabSender?: (tabId: number, message: unknown) => Promise<unknown>;
     activeTabQuery?: () => Promise<chrome.tabs.Tab | null>;
+    /** Sends a message to one frame of a tab. */
+    frameSender?: (tabId: number, frameId: number, message: unknown) => Promise<unknown>;
+    /** The URL of the fill confirmation page for a token. */
+    confirmationUrl?: (token: string) => string;
+    randomToken?: () => string;
     now?: () => number;
   }) {
     this.client = opts.client;
     this.prefsStore = opts.prefsStore;
     this.activeTabSender = opts.activeTabSender;
     this.activeTabQuery = opts.activeTabQuery;
+    this.frameSender = opts.frameSender;
+    this.confirmationUrl = opts.confirmationUrl ?? ((token) => `fillConfirm.html#${token}`);
+    this.randomToken = opts.randomToken ?? randomConfirmationToken;
     this.now = opts.now ?? (() => Date.now());
 
     this.client.onStateChange((state) => {
@@ -115,12 +168,18 @@ export class ExtensionBackgroundRouter {
     }
     this.pendingSaves.clear();
     this.cardAndIdentityOffers.clear();
+    this.fillConfirmations.clear();
   }
 
   clearTabSaves(tabId: number): void {
     for (const key of this.cardAndIdentityOffers.keys()) {
       if (key.startsWith(`${tabId}:`)) {
         this.cardAndIdentityOffers.delete(key);
+      }
+    }
+    for (const [token, confirmation] of this.fillConfirmations.entries()) {
+      if (confirmation.tabId === tabId) {
+        this.fillConfirmations.delete(token);
       }
     }
     for (const [key, entry] of this.pendingSaves.entries()) {
@@ -152,11 +211,11 @@ export class ExtensionBackgroundRouter {
   }
 
   /**
-   * Redeems (and so consumes) the frame's current offer for one card or
-   * identity. Returns false when that frame was not offered the item on this
-   * origin, or the offer has expired.
+   * True when the frame's current suggestion list, still valid and shown on
+   * this origin, offered the item. Checking does not use the offer up: the
+   * user may open the list, cancel a confirmation and choose again.
    */
-  private redeemCardAndIdentityOffer(
+  private wasOfferedCardOrIdentity(
     sender: TrustedSenderContext,
     origin: string,
     vault: string,
@@ -165,15 +224,68 @@ export class ExtensionBackgroundRouter {
     if (typeof sender.tabId !== "number" || typeof sender.frameId !== "number") {
       return false;
     }
-    const key = this.saveKey(sender.tabId, sender.frameId);
-    const offer = this.cardAndIdentityOffers.get(key);
-    this.cardAndIdentityOffers.delete(key);
+    const offer = this.cardAndIdentityOffers.get(this.saveKey(sender.tabId, sender.frameId));
     return Boolean(
       offer &&
         offer.origin === origin &&
         offer.expiresAt > this.now() &&
         offer.itemKeys.has(this.offerItemKey(vault, itemId))
     );
+  }
+
+  /**
+   * Redeems (and so consumes) the user's approval to fill one card or identity
+   * into this frame. Returns false unless the user approved exactly this item
+   * for this frame and origin, in the confirmation page, and it is still fresh.
+   */
+  private redeemApprovedFill(
+    sender: TrustedSenderContext,
+    origin: string,
+    vault: string,
+    itemId: string,
+    token: string | undefined
+  ): boolean {
+    if (!token || typeof sender.tabId !== "number" || typeof sender.frameId !== "number") {
+      return false;
+    }
+    const confirmation = this.fillConfirmations.get(token);
+    if (
+      !confirmation ||
+      !confirmation.approved ||
+      confirmation.tabId !== sender.tabId ||
+      confirmation.frameId !== sender.frameId ||
+      confirmation.origin !== origin ||
+      confirmation.vault !== vault ||
+      confirmation.itemId !== itemId
+    ) {
+      return false;
+    }
+    this.fillConfirmations.delete(token);
+    return confirmation.expiresAt > this.now();
+  }
+
+  /** The confirmation the confirmation page in `sender`'s tab is answering. */
+  private confirmationForPage(sender: TrustedSenderContext, token: string): FillConfirmation {
+    if (!sender.isFillConfirmationPage) {
+      throw new AgentProtocolError("unauthorized", "only the fill confirmation page may answer it");
+    }
+    const confirmation = typeof token === "string" ? this.fillConfirmations.get(token) : undefined;
+    if (
+      !confirmation ||
+      confirmation.approved ||
+      confirmation.tabId !== sender.tabId ||
+      confirmation.expiresAt <= this.now()
+    ) {
+      throw new AgentProtocolError("notFound", "this fill confirmation has expired");
+    }
+    return confirmation;
+  }
+
+  private sendToFrame(tabId: number, frameId: number, message: unknown): Promise<unknown> {
+    if (!this.frameSender) {
+      return Promise.reject(new AgentProtocolError("unsupported", "frame messaging unavailable"));
+    }
+    return this.frameSender(tabId, frameId, message);
   }
 
   private requireExtensionPage(sender: TrustedSenderContext): void {
@@ -436,7 +548,23 @@ export class ExtensionBackgroundRouter {
         }
         const item = await this.getItemDetail(msg.vault, msg.itemId);
         const isCardOrIdentity = item.kind === "#CreditCard" || item.kind === "#Identity";
-        if (!isCardOrIdentity && !matchesItemForOrigin(tab.url, item)) {
+        if (isCardOrIdentity) {
+          // The popup cannot see which fields the page would receive, so the
+          // page shows the same confirmation as an in-page choice would.
+          this.cardAndIdentityOffers.set(this.saveKey(tab.id, 0), {
+            origin: parsed.origin,
+            itemKeys: new Set([this.offerItemKey(item.vault, item.itemId)]),
+            expiresAt: this.now() + CARD_AND_IDENTITY_OFFER_TTL_MS
+          });
+          return await this.activeTabSender(tab.id, {
+            kind: "content.offerCardOrIdentityFill",
+            expectedOrigin: parsed.origin,
+            vault: item.vault,
+            itemId: item.itemId,
+            itemKind: item.kind
+          });
+        }
+        if (!matchesItemForOrigin(tab.url, item)) {
           throw new AgentProtocolError("unauthorized", "item URL does not match active tab origin");
         }
         const prefs = await this.prefsStore.loadPrefs();
@@ -585,15 +713,108 @@ export class ExtensionBackgroundRouter {
           throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
         }
         if (detail.kind === "#CreditCard" || detail.kind === "#Identity") {
-          // Cards and identities are not bound to an origin, so the frame must
-          // redeem the suggestion list it was just shown on this origin.
-          if (!this.redeemCardAndIdentityOffer(sender, iso.page.origin, detail.vault, detail.itemId)) {
+          // Cards and identities are not bound to an origin, so they are only
+          // released on the user's approval in the confirmation page.
+          if (
+            !this.redeemApprovedFill(sender, iso.page.origin, detail.vault, detail.itemId, msg.confirmationToken)
+          ) {
             throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
           }
         } else if (!matchesItemForOrigin(iso.page.hrefWithoutHash, detail)) {
           throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
         }
         return detail;
+      }
+      case "bg.requestCardOrIdentityFill": {
+        const iso = resolveIsolatedFrameOrigin(sender.senderUrl, msg.pageUrl);
+        if (!iso.ok) {
+          throw new AgentProtocolError("unauthorized", iso.reason);
+        }
+        if (typeof sender.tabId !== "number" || typeof sender.frameId !== "number") {
+          throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
+        }
+        if (!this.wasOfferedCardOrIdentity(sender, iso.page.origin, msg.vault, msg.itemId)) {
+          throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
+        }
+        await this.ensureUnlockedAndPaired();
+        const detail = await this.getItemDetailForFrame(msg.vault, msg.itemId);
+        if (!detail || (detail.kind !== "#CreditCard" && detail.kind !== "#Identity")) {
+          throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
+        }
+        const fields = Array.isArray(msg.fields)
+          ? msg.fields
+              .filter((field): field is string => typeof field === "string")
+              .slice(0, MAXIMUM_CONFIRMATION_FIELDS)
+              .map((field) => field.slice(0, MAXIMUM_CONFIRMATION_FIELD_LENGTH))
+          : [];
+        // One confirmation per tab at a time.
+        for (const [existingToken, existing] of this.fillConfirmations.entries()) {
+          if (existing.tabId === sender.tabId) this.fillConfirmations.delete(existingToken);
+        }
+        const token = this.randomToken();
+        this.fillConfirmations.set(token, {
+          tabId: sender.tabId,
+          frameId: sender.frameId,
+          origin: iso.page.origin,
+          vault: detail.vault,
+          itemId: detail.itemId,
+          itemName: detail.name,
+          itemKind: detail.kind,
+          fields,
+          approved: false,
+          expiresAt: this.now() + FILL_CONFIRMATION_TTL_MS
+        });
+        // The confirmation is shown by the top frame, which no embedder can
+        // make transparent or cover, whichever frame asked for the fill.
+        try {
+          await this.sendToFrame(sender.tabId, 0, {
+            kind: "content.showFillConfirmation",
+            token,
+            url: this.confirmationUrl(token)
+          });
+        } catch (err) {
+          this.fillConfirmations.delete(token);
+          throw err;
+        }
+        return { token };
+      }
+      case "bg.getFillConfirmation": {
+        const confirmation = this.confirmationForPage(sender, msg.token);
+        return {
+          itemName: confirmation.itemName,
+          itemKind: confirmation.itemKind,
+          origin: confirmation.origin,
+          fields: confirmation.fields
+        };
+      }
+      case "bg.answerFillConfirmation": {
+        const confirmation = this.confirmationForPage(sender, msg.token);
+        const hide = () =>
+          this.sendToFrame(confirmation.tabId, 0, { kind: "content.hideFillConfirmation", token: msg.token }).catch(
+            () => undefined
+          );
+        if (msg.approved !== true) {
+          this.fillConfirmations.delete(msg.token);
+          await hide();
+          return { answered: true };
+        }
+        // The top frame checks that the confirmation it embeds has been
+        // visibly presented, unobstructed, for long enough.
+        const presented = (await this.sendToFrame(confirmation.tabId, 0, {
+          kind: "content.isFillConfirmationPresented",
+          token: msg.token
+        }).catch(() => null)) as { presented?: boolean } | null;
+        if (presented?.presented !== true) {
+          throw new AgentProtocolError("actionDenied", "the confirmation was not visible; try again");
+        }
+        confirmation.approved = true;
+        confirmation.expiresAt = this.now() + APPROVED_FILL_TTL_MS;
+        await hide();
+        await this.sendToFrame(confirmation.tabId, confirmation.frameId, {
+          kind: "content.fillConfirmed",
+          token: msg.token
+        });
+        return { answered: true };
       }
       case "bg.getTotpForFill": {
         const iso = resolveIsolatedFrameOrigin(sender.senderUrl, msg.pageUrl);

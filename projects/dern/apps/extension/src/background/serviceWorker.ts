@@ -5,6 +5,7 @@ import { AgentProtocolError, type BgRequest } from "../shared/protocol.js";
 import { ExtensionBackgroundRouter, type TrustedSenderContext } from "./router.js";
 
 const SYNC_ALARM_NAME = "dern.agentSync";
+const FILL_CONFIRMATION_PAGE = "fillConfirm.html";
 
 const api = getBrowserApi();
 const nmhClient = new NmhClient();
@@ -21,7 +22,12 @@ const router = new ExtensionBackgroundRouter({
   activeTabSender: async (tabId, message) => {
     if (!api.tabs) throw new Error("tabs API unavailable");
     return api.tabs.sendMessage(tabId, message, { frameId: 0 });
-  }
+  },
+  frameSender: async (tabId, frameId, message) => {
+    if (!api.tabs) throw new Error("tabs API unavailable");
+    return api.tabs.sendMessage(tabId, message, { frameId });
+  },
+  confirmationUrl: (token) => `${api.runtime.getURL(FILL_CONFIRMATION_PAGE)}#${token}`
 });
 
 function buildTrustedSender(sender: chrome.runtime.MessageSender): TrustedSenderContext {
@@ -29,9 +35,12 @@ function buildTrustedSender(sender: chrome.runtime.MessageSender): TrustedSender
   const senderUrl = sender.url ?? "";
   const isSameExtension = !sender.id || sender.id === api.runtime.id;
   const isExtensionPage = isSameExtension && senderUrl.startsWith(popupUrl);
+  const isFillConfirmationPage =
+    isSameExtension && senderUrl.startsWith(api.runtime.getURL(FILL_CONFIRMATION_PAGE));
 
   return {
     isExtensionPage,
+    isFillConfirmationPage,
     senderUrl: sender.url,
     tabId: sender.tab?.id,
     frameId: sender.frameId

@@ -30,12 +30,15 @@ async function sendBg<T>(req: BgRequest): Promise<T> {
 }
 
 const ui = new ClosedShadowUi(document, window, { requireTrustedEvent: true });
+const confirmationPageUrl = api.runtime.getURL("fillConfirm.html");
 
 const autofillBridge: AutofillBridge = {
   getFrameMatches: (pageUrl, includeCardsAndIdentities) =>
     sendBg({ kind: "bg.getFrameMatches", pageUrl, includeCardsAndIdentities }),
-  getItemForFill: (vault, itemId, pageUrl) =>
-    sendBg<ItemDetail>({ kind: "bg.getItemForFill", vault, itemId, pageUrl }),
+  getItemForFill: (vault, itemId, pageUrl, confirmationToken) =>
+    sendBg<ItemDetail>({ kind: "bg.getItemForFill", vault, itemId, pageUrl, confirmationToken }),
+  requestCardOrIdentityFill: (pageUrl, vault, itemId, fields) =>
+    sendBg<{ token: string }>({ kind: "bg.requestCardOrIdentityFill", pageUrl, vault, itemId, fields }),
   getTotpForFill: (vault, itemId, pageUrl) =>
     sendBg<TotpResult>({ kind: "bg.getTotpForFill", vault, itemId, pageUrl }),
   getPrefs: () => sendBg({ kind: "bg.getPrefs" }),
@@ -78,7 +81,60 @@ api.runtime.onMessage.addListener((rawMsg, _sender, sendResponse) => {
     item?: ItemDetail;
     totp?: TotpResult | null;
     value?: string;
+    token?: string;
+    url?: string;
+    vault?: string;
+    itemId?: string;
+    itemKind?: string;
   };
+  const isTopFrame = window.top === window;
+  // Fill confirmations live in the top frame, which no embedder can hide.
+  if (msg.kind === "content.showFillConfirmation" && isTopFrame) {
+    if (typeof msg.token === "string" && typeof msg.url === "string" && msg.url.startsWith(confirmationPageUrl)) {
+      ui.showFillConfirmation({ token: msg.token, url: msg.url });
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.kind === "content.hideFillConfirmation" && isTopFrame) {
+    if (typeof msg.token === "string") ui.hideFillConfirmation(msg.token);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.kind === "content.isFillConfirmationPresented" && isTopFrame) {
+    sendResponse({ presented: typeof msg.token === "string" && ui.isFillConfirmationPresented(msg.token) });
+    return false;
+  }
+  if (msg.kind === "content.fillConfirmed" && typeof msg.token === "string") {
+    void autofill
+      .completeConfirmedFill(msg.token)
+      .catch((err) => ui.showToast(`Fill failed: ${err instanceof Error ? err.message : String(err)}`));
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.kind === "content.offerCardOrIdentityFill" && isTopFrame) {
+    if (msg.expectedOrigin && window.location.origin !== msg.expectedOrigin) {
+      sendResponse({ ok: false, error: "origin mismatch" });
+      return false;
+    }
+    if (
+      typeof msg.vault !== "string" ||
+      typeof msg.itemId !== "string" ||
+      (msg.itemKind !== "#CreditCard" && msg.itemKind !== "#Identity")
+    ) {
+      sendResponse({ ok: false, error: "invalid fill offer" });
+      return false;
+    }
+    void autofill
+      .requestCardOrIdentityFill(autofill.getActiveAnchor(), {
+        vault: msg.vault,
+        itemId: msg.itemId,
+        kind: msg.itemKind
+      })
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true;
+  }
   if (msg.kind === "content.performFill" && msg.item) {
     if (msg.expectedOrigin && window.location.origin !== msg.expectedOrigin) {
       sendResponse({ ok: false, error: "origin mismatch" });

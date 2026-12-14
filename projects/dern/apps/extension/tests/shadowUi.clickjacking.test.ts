@@ -357,6 +357,34 @@ describe("Clickjacking defences for in-page Dern UI", () => {
     expect(activated).toHaveBeenCalledTimes(1);
     ui.destroyAll();
   });
+
+  it("shows the fill confirmation page in a locked host and reports whether it was presented", () => {
+    const { doc, ui, paint } = setup();
+    ui.showFillConfirmation({ token: "t1", url: "chrome-extension://dern/fillConfirm.html#t1" });
+    const host = doc.querySelector("dern-ui-portal[data-dern-fill-confirmation]") as HTMLElement;
+    expect(host.getAttribute("style")).toBe(LOCKED_HOST_STYLE);
+    const frame = ui._getInternalShadowsForTest().confirmation!.querySelector("iframe")!;
+    expect(frame.getAttribute("src")).toBe("chrome-extension://dern/fillConfirm.html#t1");
+
+    paint(() => host);
+    vi.advanceTimersByTime(100);
+    expect(ui.isFillConfirmationPresented("t1")).toBe(false);
+    vi.advanceTimersByTime(600);
+    expect(ui.isFillConfirmationPresented("t1")).toBe(true);
+    expect(ui.isFillConfirmationPresented("another-token")).toBe(false);
+
+    // Covered: refused, and the clock starts again.
+    paint(() => doc.getElementById("decoy"));
+    expect(ui.isFillConfirmationPresented("t1")).toBe(false);
+    paint(() => host);
+    expect(ui.isFillConfirmationPresented("t1")).toBe(false);
+
+    ui.hideFillConfirmation("another-token");
+    expect(doc.querySelector("dern-ui-portal[data-dern-fill-confirmation]")).not.toBeNull();
+    ui.hideFillConfirmation("t1");
+    expect(doc.querySelector("dern-ui-portal[data-dern-fill-confirmation]")).toBeNull();
+    expect(ui.isFillConfirmationPresented("t1")).toBe(false);
+  });
 });
 
 /**

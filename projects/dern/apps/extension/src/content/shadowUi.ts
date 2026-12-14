@@ -216,6 +216,13 @@ const SHADOW_STYLES = `
   min-height: 0;
   max-height: none;
 }
+.dern-confirmation-frame {
+  display: block;
+  width: 100%;
+  height: 300px;
+  border: 0;
+  background: #111318;
+}
 .dern-toast {
   position: fixed;
   bottom: 18px;
@@ -386,6 +393,9 @@ export class ClosedShadowUi {
   private passkeyShadow: ShadowRoot | null = null;
   private toastHost: HTMLElement | null = null;
   private toastShadow: ShadowRoot | null = null;
+  private confirmationHost: HTMLElement | null = null;
+  private confirmationShadow: ShadowRoot | null = null;
+  private confirmationToken: string | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(doc: Document, win: Window, opts?: UserGestureCheckOptions) {
@@ -1321,6 +1331,48 @@ export class ClosedShadowUi {
     this.guardPresentation(host, card);
   }
 
+  /**
+   * Shows Dern's fill confirmation page (an extension page, so its clicks come
+   * from an extension process the web page cannot drive) in a locked host.
+   */
+  showFillConfirmation(opts: { token: string; url: string }): void {
+    this.hideFillConfirmation();
+    const { host, shadow } = this.createClosedHost("data-dern-fill-confirmation");
+    this.confirmationHost = host;
+    this.confirmationShadow = shadow;
+    this.confirmationToken = opts.token;
+
+    const card = this.doc.createElement("div");
+    card.className = "dern-card dern-banner";
+    const frame = this.doc.createElement("iframe");
+    frame.className = "dern-confirmation-frame";
+    frame.setAttribute("title", "Dern fill confirmation");
+    frame.setAttribute("src", opts.url);
+    card.appendChild(frame);
+    shadow.appendChild(card);
+    this.guardPresentation(host, frame);
+  }
+
+  /** Hides the fill confirmation, or only the one for `token` when given. */
+  hideFillConfirmation(token?: string): void {
+    if (token !== undefined && token !== this.confirmationToken) return;
+    this.removeHost(this.confirmationHost);
+    this.confirmationHost = null;
+    this.confirmationShadow = null;
+    this.confirmationToken = null;
+  }
+
+  /**
+   * True when the confirmation for `token` has been visibly presented,
+   * unobstructed, for long enough to accept the click its page reported.
+   */
+  isFillConfirmationPresented(token: string): boolean {
+    const host = this.confirmationHost;
+    if (!host || token !== this.confirmationToken) return false;
+    if (!this.requirePresentedUi) return true;
+    return this.guards.get(host)?.isContinuouslyPresented() ?? false;
+  }
+
   hidePasskeySheet(): void {
     this.removeHost(this.passkeyHost);
     this.passkeyHost = null;
@@ -1355,6 +1407,7 @@ export class ClosedShadowUi {
     this.hideDropdown();
     this.hideSaveBanner();
     this.hidePasskeySheet();
+    this.hideFillConfirmation();
     this.hideToast();
   }
 
@@ -1367,12 +1420,14 @@ export class ClosedShadowUi {
     dropdown: ShadowRoot | null;
     banner: ShadowRoot | null;
     passkey: ShadowRoot | null;
+    confirmation: ShadowRoot | null;
   } {
     return {
       icon: this.iconShadow,
       dropdown: this.dropdownShadow,
       banner: this.bannerShadow,
-      passkey: this.passkeyShadow
+      passkey: this.passkeyShadow,
+      confirmation: this.confirmationShadow
     };
   }
 }

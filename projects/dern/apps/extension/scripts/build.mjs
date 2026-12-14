@@ -43,7 +43,8 @@ async function bundleTarget(targetName, outDir, manifest) {
   await build({
     entryPoints: {
       background: path.join(rootDir, "src/background/serviceWorker.ts"),
-      popup: path.join(rootDir, "src/popup/popup.ts")
+      popup: path.join(rootDir, "src/popup/popup.ts"),
+      fillConfirm: path.join(rootDir, "src/confirm/fillConfirmMain.ts")
     },
     outdir: outDir,
     bundle: true,
@@ -83,6 +84,14 @@ async function bundleTarget(targetName, outDir, manifest) {
   fs.copyFileSync(
     path.join(rootDir, "src/popup/popup.css"),
     path.join(outDir, "popup.css")
+  );
+  fs.copyFileSync(
+    path.join(rootDir, "src/confirm/fillConfirm.html"),
+    path.join(outDir, "fillConfirm.html")
+  );
+  fs.copyFileSync(
+    path.join(rootDir, "src/confirm/fillConfirm.css"),
+    path.join(outDir, "fillConfirm.css")
   );
   copyDir(path.join(rootDir, "assets"), path.join(outDir, "assets"));
 

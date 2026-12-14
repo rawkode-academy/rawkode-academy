@@ -394,6 +394,26 @@ export class PresentationGuard {
     return this.visibleSince !== null && this.now() - this.visibleSince >= this.minimumVisibleMs;
   }
 
+  /**
+   * True when the UI is presented now, at the centre of the probe, and has been
+   * without a break for the minimum time. For UI whose clicks Dern cannot see
+   * (an extension page in a frame), asked when that page reports a click.
+   */
+  isContinuouslyPresented(): boolean {
+    const rect = this.probe()?.getBoundingClientRect();
+    const presented =
+      rect !== undefined &&
+      rect.width > 0 &&
+      rect.height > 0 &&
+      this.isPresentedAt(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    if (!presented) {
+      this.visibleSince = null;
+      return false;
+    }
+    if (!this.browserSawVisible()) return false;
+    return this.visibleSince !== null && this.now() - this.visibleSince >= this.minimumVisibleMs;
+  }
+
   private isPresentedAt(x: number, y: number): boolean {
     const host = this.host;
     if (!host.isConnected || host.parentNode !== this.expectedParent) return false;
