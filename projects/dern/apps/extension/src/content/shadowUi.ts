@@ -17,9 +17,18 @@ import type {
   PasskeyOptionSummary,
   PendingSavePreview
 } from "../shared/protocol.js";
+import { lockHost, PresentationGuard } from "./presentation.js";
 
 export interface UserGestureCheckOptions {
   requireTrustedEvent?: boolean;
+  /**
+   * Only act on a click when the Dern UI was visibly presented and
+   * unobstructed (see `PresentationGuard`). Defaults to `requireTrustedEvent`.
+   */
+  requirePresentedUi?: boolean;
+  /** How long the UI must be presented before a click counts. */
+  minimumVisibleMs?: number;
+  now?: () => number;
 }
 
 export function isValidUserGesture(event: Event | null | undefined, requireTrusted = true): boolean {
@@ -346,6 +355,10 @@ export class ClosedShadowUi {
   private readonly doc: Document;
   private readonly win: Window;
   private readonly requireTrusted: boolean;
+  private readonly requirePresentedUi: boolean;
+  private readonly minimumVisibleMs?: number;
+  private readonly now?: () => number;
+  private readonly guards = new Map<HTMLElement, PresentationGuard>();
 
   // Strictly private closed ShadowRoot references — NEVER exposed on DOM host nodes!
   private iconHost: HTMLElement | null = null;
@@ -364,11 +377,46 @@ export class ClosedShadowUi {
     this.doc = doc;
     this.win = win;
     this.requireTrusted = opts?.requireTrustedEvent ?? true;
+    this.requirePresentedUi = opts?.requirePresentedUi ?? this.requireTrusted;
+    this.minimumVisibleMs = opts?.minimumVisibleMs;
+    this.now = opts?.now;
+  }
+
+  /** Starts checking that `host` stays visibly presented while it is shown. */
+  private guardPresentation(host: HTMLElement, probe: Element): void {
+    if (!this.requirePresentedUi) return;
+    const guard = new PresentationGuard(this.doc, this.win, host, () => probe, {
+      minimumVisibleMs: this.minimumVisibleMs,
+      now: this.now
+    });
+    this.guards.set(host, guard);
+    guard.start();
+  }
+
+  private removeHost(host: HTMLElement | null): void {
+    if (!host) return;
+    this.guards.get(host)?.stop();
+    this.guards.delete(host);
+    host.remove();
+  }
+
+  /**
+   * True when a click on Dern UI inside `host` came from the user and the UI
+   * was actually visible to them, so a disguised click on hidden or covered
+   * Dern UI does nothing.
+   */
+  private isUserActivation(host: HTMLElement, event: Event): boolean {
+    if (!isValidUserGesture(event, this.requireTrusted)) return false;
+    if (!this.requirePresentedUi) return true;
+    return this.guards.get(host)?.acceptsActivation(event) ?? false;
   }
 
   private createClosedHost(attrName: string): { host: HTMLElement; shadow: ShadowRoot } {
     const host = this.doc.createElement("dern-ui-portal");
     host.setAttribute(attrName, "1");
+    // Inline !important styles outrank page stylesheets, and the top layer
+    // paints above page content; the presentation guard detects any change.
+    lockHost(host);
     // Attach strictly in closed mode so page scripts cannot inspect or spoof Shadow DOM content
     const shadow = host.attachShadow({ mode: "closed" });
     const style = this.doc.createElement("style");
@@ -404,14 +452,15 @@ export class ClosedShadowUi {
     });
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      if (!isValidUserGesture(e, this.requireTrusted)) return;
+      if (!this.isUserActivation(host, e)) return;
       onIconActivate(anchor);
     });
     shadow.appendChild(btn);
+    this.guardPresentation(host, btn);
   }
 
   hideFieldIcon(): void {
-    this.iconHost?.remove();
+    this.removeHost(this.iconHost);
     this.iconHost = null;
     this.iconShadow = null;
   }
@@ -512,7 +561,7 @@ export class ClosedShadowUi {
         btn.append(leftCol, badge);
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (!isValidUserGesture(e, this.requireTrusted)) return;
+          if (!this.isUserActivation(host, e)) return;
           this.hideDropdown();
           opts.callbacks.onSelectItem(item);
         });
@@ -882,7 +931,7 @@ export class ClosedShadowUi {
       useBtn.setAttribute("data-action", "use-generated");
       useBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        if (!isValidUserGesture(e, this.requireTrusted)) return;
+        if (!this.isUserActivation(host, e)) return;
         this.hideDropdown();
         opts.callbacks.onUseGeneratedPassword?.(generated);
       });
@@ -894,7 +943,7 @@ export class ClosedShadowUi {
       fillAndSaveBtn.setAttribute("data-action", "fill-and-save-generated");
       fillAndSaveBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        if (!isValidUserGesture(e, this.requireTrusted)) return;
+        if (!this.isUserActivation(host, e)) return;
         this.hideDropdown();
         if (opts.callbacks.onFillAndSaveGenerated) {
           void opts.callbacks.onFillAndSaveGenerated(generated);
@@ -924,10 +973,11 @@ export class ClosedShadowUi {
 
     card.appendChild(body);
     shadow.appendChild(card);
+    this.guardPresentation(host, card);
   }
 
   hideDropdown(): void {
-    this.dropdownHost?.remove();
+    this.removeHost(this.dropdownHost);
     this.dropdownHost = null;
     this.dropdownShadow = null;
   }
@@ -1021,7 +1071,7 @@ export class ClosedShadowUi {
       updateBtn.className = "dern-btn dern-btn-primary";
       updateBtn.textContent = "Update Existing";
       updateBtn.addEventListener("click", (e) => {
-        if (!isValidUserGesture(e, this.requireTrusted)) return;
+        if (!this.isUserActivation(host, e)) return;
         this.hideSaveBanner();
         opts.onSave({
           targetVault: opts.preview.existingMatch!.vault,
@@ -1034,7 +1084,7 @@ export class ClosedShadowUi {
       saveNewBtn.className = "dern-btn";
       saveNewBtn.textContent = "Save New";
       saveNewBtn.addEventListener("click", (e) => {
-        if (!isValidUserGesture(e, this.requireTrusted)) return;
+        if (!this.isUserActivation(host, e)) return;
         const vault = vaultSelect.value || opts.preview.writableVaults[0]?.vault || "";
         this.hideSaveBanner();
         opts.onSave({ targetVault: vault, mode: "create" });
@@ -1046,7 +1096,7 @@ export class ClosedShadowUi {
       saveBtn.className = "dern-btn dern-btn-primary";
       saveBtn.textContent = "Save to Dern";
       saveBtn.addEventListener("click", (e) => {
-        if (!isValidUserGesture(e, this.requireTrusted)) return;
+        if (!this.isUserActivation(host, e)) return;
         const vault = vaultSelect.value || opts.preview.writableVaults[0]?.vault || "";
         const customName = nameInput.value.trim() || undefined;
         this.hideSaveBanner();
@@ -1066,10 +1116,11 @@ export class ClosedShadowUi {
 
     card.appendChild(actions);
     shadow.appendChild(card);
+    this.guardPresentation(host, card);
   }
 
   hideSaveBanner(): void {
-    this.bannerHost?.remove();
+    this.removeHost(this.bannerHost);
     this.bannerHost = null;
     this.bannerShadow = null;
   }
@@ -1131,7 +1182,7 @@ export class ClosedShadowUi {
       saveBtn.setAttribute("data-action", "dern-passkey-create");
       saveBtn.textContent = "Save Passkey (UV=1)";
       saveBtn.addEventListener("click", (e) => {
-        if (!isValidUserGesture(e, this.requireTrusted)) return;
+        if (!this.isUserActivation(host, e)) return;
         this.hidePasskeySheet();
         opts.onApproveDern();
       });
@@ -1151,6 +1202,7 @@ export class ClosedShadowUi {
     actions.appendChild(hwBtn);
     card.appendChild(actions);
     shadow.appendChild(card);
+    this.guardPresentation(host, card);
   }
 
   showPasskeyGetSheet(opts: {
@@ -1226,7 +1278,7 @@ export class ClosedShadowUi {
         btn.append(left, badge);
 
         btn.addEventListener("click", (e) => {
-          if (!isValidUserGesture(e, this.requireTrusted)) return;
+          if (!this.isUserActivation(host, e)) return;
           this.hidePasskeySheet();
           opts.onSelectPasskey(pk);
         });
@@ -1250,10 +1302,11 @@ export class ClosedShadowUi {
     actions.appendChild(hwBtn);
     card.appendChild(actions);
     shadow.appendChild(card);
+    this.guardPresentation(host, card);
   }
 
   hidePasskeySheet(): void {
-    this.passkeyHost?.remove();
+    this.removeHost(this.passkeyHost);
     this.passkeyHost = null;
     this.passkeyShadow = null;
   }
@@ -1276,7 +1329,7 @@ export class ClosedShadowUi {
       clearTimeout(this.toastTimer);
       this.toastTimer = null;
     }
-    this.toastHost?.remove();
+    this.removeHost(this.toastHost);
     this.toastHost = null;
     this.toastShadow = null;
   }
