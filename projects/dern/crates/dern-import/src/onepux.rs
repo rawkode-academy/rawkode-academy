@@ -1388,11 +1388,20 @@ fn populate_cue_fields(
                     "login item has no password",
                 ));
             }
+            // The primary `url` is matched in domain mode, so it never
+            // takes a URL the export limited to "never".
             if let Some(u) = pt
                 .urls
                 .iter()
+                .filter(|b| b.mode != UrlMatchMode::Never)
                 .find_map(|b| normalize_login_url(&b.url))
-                .or_else(|| normalize_login_url(&item.overview.url))
+                .or_else(|| {
+                    normalize_login_url(&item.overview.url).filter(|u| {
+                        !pt.urls
+                            .iter()
+                            .any(|b| b.mode == UrlMatchMode::Never && b.url == *u)
+                    })
+                })
             {
                 pt.fields.insert("url".into(), u);
             }

@@ -3264,3 +3264,90 @@ async fn shared_target_requires_consent_and_rejects_membership_changes() {
         1
     );
 }
+
+#[test]
+fn bitwarden_never_uri_is_not_copied_into_the_primary_url() {
+    let json = serde_json::json!({
+        "encrypted": false,
+        "items": [
+            {
+                "id": "never-first",
+                "type": 1,
+                "name": "Never First",
+                "login": {
+                    "uris": [
+                        { "match": 5, "uri": "https://intranet.example.com" },
+                        { "match": 1, "uri": "https://auth.example.com" }
+                    ],
+                    "username": "alice",
+                    "password": "pw"
+                }
+            },
+            {
+                "id": "never-only",
+                "type": 1,
+                "name": "Never Only",
+                "login": {
+                    "uris": [{ "match": 5, "uri": "https://intranet.example.com" }],
+                    "username": "alice",
+                    "password": "pw"
+                }
+            }
+        ]
+    });
+    let batch = import_bitwarden_json(&json.to_string()).unwrap();
+    let items = &batch.vaults[0].items;
+    let first = items
+        .iter()
+        .find(|i| i.plaintext.name == "Never First")
+        .unwrap();
+    assert_eq!(first.plaintext.fields["url"], "https://auth.example.com");
+    let only = items
+        .iter()
+        .find(|i| i.plaintext.name == "Never Only")
+        .unwrap();
+    assert!(!only.plaintext.fields.contains_key("url"));
+}
+
+#[test]
+fn onepux_never_url_is_not_copied_into_the_primary_url() {
+    let export_data = serde_json::json!({
+        "accounts": [{
+            "attrs": { "name": "Alice", "accountName": "Alice" },
+            "vaults": [{
+                "attrs": { "name": "Personal" },
+                "items": [{
+                    "uuid": "never-login",
+                    "categoryUuid": "001",
+                    "overview": {
+                        "title": "Intranet",
+                        "url": "https://intranet.example.com",
+                        "urls": [
+                            { "label": "", "url": "https://intranet.example.com", "mode": "never" }
+                        ]
+                    },
+                    "details": {
+                        "loginFields": [
+                            { "value": "alice", "designation": "username", "id": "username", "name": "username", "fieldType": "T" },
+                            { "value": "pw", "designation": "password", "id": "password", "name": "password", "fieldType": "P" }
+                        ]
+                    }
+                }]
+            }]
+        }]
+    });
+    let mut zip_buf = Vec::new();
+    {
+        let mut w = ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+        let opts = SimpleFileOptions::default();
+        w.start_file("export.attributes", opts).unwrap();
+        w.write_all(br#"{"version":3}"#).unwrap();
+        w.start_file("export.data", opts).unwrap();
+        w.write_all(export_data.to_string().as_bytes()).unwrap();
+        w.finish().unwrap();
+    }
+    let batch = import_1pux(&zip_buf).unwrap();
+    let item = &batch.vaults[0].items[0];
+    assert_eq!(item.plaintext.urls[0].mode, UrlMatchMode::Never);
+    assert!(!item.plaintext.fields.contains_key("url"));
+}

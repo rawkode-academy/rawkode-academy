@@ -382,10 +382,14 @@ pub fn autofill_matches(
     let mut out: Vec<LoginEntry> = entries
         .into_iter()
         .filter(|e| {
-            let primary = e
-                .url
-                .as_deref()
-                .is_some_and(|url| target.accepts_with_mode(url, UrlMatchMode::Domain));
+            // The primary `url` field matches in domain mode only when no
+            // binding names it: importers copy the first binding's URL into
+            // the field, and that binding's own mode (host, exact, never)
+            // must not be widened to domain.
+            let primary = e.url.as_deref().is_some_and(|url| {
+                !primary_url_is_bound(url, &e.url_bindings)
+                    && target.accepts_with_mode(url, UrlMatchMode::Domain)
+            });
             let bound = e.url_bindings.iter().any(|b| {
                 parse_url_mode(&b.mode).is_ok_and(|mode| target.accepts_with_mode(&b.url, mode))
             });
@@ -398,6 +402,17 @@ pub fn autofill_matches(
             .then_with(|| a.vault_name.cmp(&b.vault_name))
     });
     out
+}
+
+/// Whether `url` is the URL (or the web origin) of one of `bindings`, so the
+/// binding's match mode governs it rather than domain mode.
+fn primary_url_is_bound(url: &str, bindings: &[UrlBindingEntry]) -> bool {
+    let url = url.trim();
+    let origin = parse_saved_origin(url);
+    bindings.iter().any(|binding| {
+        let bound = binding.url.trim();
+        bound == url || (origin.is_some() && parse_saved_origin(bound) == origin)
+    })
 }
 
 /// A suggested item name and `url` for saving a login from `web_domain` /
@@ -989,6 +1004,50 @@ mod tests {
             autofill_save_target(None, None, Some("com.example.bank".into()), None).url,
             "androidapp://com.example.bank"
         );
+    }
+
+    #[test]
+    fn primary_url_does_not_widen_its_own_binding_mode() {
+        let with = |url: &str, mode: &str| LoginEntry {
+            url_bindings: vec![UrlBindingEntry {
+                url: url.into(),
+                mode: mode.into(),
+                label: None,
+            }],
+            ..entry("imported", url)
+        };
+        let m = |e: &LoginEntry, domain: &str| {
+            names(&autofill_matches(
+                vec![e.clone()],
+                Some(domain.into()),
+                Some("https".into()),
+                None,
+                vec![],
+            ))
+        };
+        // A never binding copied into `url` is never offered.
+        let never = with("https://intranet.example.com", "never");
+        assert_eq!(m(&never, "intranet.example.com"), Vec::<String>::new());
+        assert_eq!(m(&never, "evil.intranet.example.com"), Vec::<String>::new());
+        // A host binding copied into `url` is not offered on subdomains.
+        let host = with("https://auth.example.com/login", "host");
+        assert_eq!(m(&host, "auth.example.com"), ["imported"]);
+        assert_eq!(m(&host, "tenant.auth.example.com"), Vec::<String>::new());
+        // The same origin with another path still follows the binding.
+        let other_path = LoginEntry {
+            url: Some("https://auth.example.com/".into()),
+            ..host.clone()
+        };
+        assert_eq!(
+            m(&other_path, "tenant.auth.example.com"),
+            Vec::<String>::new()
+        );
+        // A primary url that no binding names keeps domain matching.
+        let extra = LoginEntry {
+            url: Some("https://primary.example.org".into()),
+            ..host
+        };
+        assert_eq!(m(&extra, "www.primary.example.org"), ["imported"]);
     }
 
     #[test]
