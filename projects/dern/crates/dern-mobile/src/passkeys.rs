@@ -362,6 +362,164 @@ impl DernClient {
     }
 }
 
+/// Who asked for a passkey, as the platform verified it. Rust derives the
+/// `WebAuthn` origin from it; a client never states the origin itself.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum CallerInfo {
+    /// A native Android app, by package and the SHA-256 digests of its
+    /// signing certificates (current first, then past ones). Its origin is
+    /// `android:apk-key-hash:` of the first, once the relying party's
+    /// `assetlinks.json` authorizes the app.
+    AndroidApp {
+        /// The package name.
+        package: String,
+        /// The signing-certificate digests.
+        cert_sha256s: Vec<String>,
+        /// Whether the app has several signers, which must then all be
+        /// authorized.
+        multiple_signers: bool,
+    },
+    /// An Android browser (or Google Play services on its behalf) that
+    /// states the page origin. The origin is used only when the package and
+    /// a certificate are on Rust's privileged-browser list and the origin
+    /// is an `https` origin of the relying party; otherwise the request is
+    /// refused.
+    AndroidBrowser {
+        /// The package name.
+        package: String,
+        /// The signing-certificate digests, current and past.
+        cert_sha256s: Vec<String>,
+        /// The origin the browser stated.
+        claimed_origin: String,
+        /// Android's `Build.TYPE`: test-key signatures count only on
+        /// `userdebug`.
+        android_build_type: Option<String>,
+    },
+    /// The Apple platform, for the iOS credential provider extension: the
+    /// system matched the requesting app or page to the relying party.
+    /// The origin is `ios:webcredentials:<rpId>`.
+    ApplePlatform,
+    /// Dern itself, creating a passkey the user asked for in the app. The
+    /// origin is `https://<rpId>`.
+    InApp,
+}
+
+/// The `WebAuthn` origin of a request from `caller` for `rp_id`, or an
+/// error when the caller may not act for that relying party.
+async fn caller_origin(rp_id: &str, caller: CallerInfo) -> Result<String> {
+    use dern_session::browsers::{apple_platform_origin, in_app_origin, privileged_browser_origin};
+    let refused = |e: dern_session::browsers::CallerRefusal| DernError::new(e.to_string());
+    match caller {
+        CallerInfo::AndroidApp {
+            package,
+            cert_sha256s,
+            multiple_signers,
+        } => {
+            let verified = verify_android_asset_links(
+                rp_id.to_owned(),
+                package,
+                cert_sha256s,
+                multiple_signers,
+            )
+            .await?;
+            if verified.authorized {
+                Ok(verified.origin)
+            } else {
+                Err(DernError::new(verified.reason.unwrap_or_else(|| {
+                    "the calling app is not linked to this site".to_owned()
+                })))
+            }
+        }
+        CallerInfo::AndroidBrowser {
+            package,
+            cert_sha256s,
+            claimed_origin,
+            android_build_type,
+        } => privileged_browser_origin(
+            &package,
+            &cert_sha256s,
+            android_build_type.as_deref(),
+            &claimed_origin,
+            rp_id,
+        )
+        .map_err(refused),
+        CallerInfo::ApplePlatform => apple_platform_origin(rp_id).map_err(refused),
+        CallerInfo::InApp => in_app_origin(rp_id).map_err(refused),
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl DernClient {
+    /// [`DernClient::create_passkey`] for `caller`: the origin is derived
+    /// in Rust from the verified caller, and `params.origin` is ignored. A
+    /// caller that may not act for `params.rp_id` is refused before
+    /// anything is created.
+    pub async fn create_passkey_for_caller(
+        &self,
+        mut params: PasskeyCreateParams,
+        caller: CallerInfo,
+    ) -> Result<PasskeyCreatedResult> {
+        params.origin = caller_origin(&params.rp_id, caller).await?;
+        self.create_passkey(params).await
+    }
+
+    /// [`DernClient::assert_passkey`] for `caller`: the origin is derived
+    /// in Rust from the verified caller, and `params.origin` is ignored. A
+    /// caller that may not act for `params.rp_id` is refused before
+    /// anything is signed.
+    pub async fn assert_passkey_for_caller(
+        &self,
+        mut params: PasskeyAssertionParams,
+        caller: CallerInfo,
+    ) -> Result<PasskeyAssertionResult> {
+        params.origin = caller_origin(&params.rp_id, caller).await?;
+        self.assert_passkey(params).await
+    }
+}
+
+/// Rust's privileged-browser list in the JSON form `AndroidX`
+/// `CallingAppInfo.getOrigin(privilegedAllowlist)` reads, so the app reads
+/// the browser's stated origin with the same list Rust checks it against.
+#[uniffi::export]
+#[must_use]
+pub fn privileged_browser_allowlist_json() -> String {
+    use dern_session::browsers::TRUSTED_BROWSERS;
+    let apps: Vec<serde_json::Value> = TRUSTED_BROWSERS
+        .iter()
+        .map(|browser| {
+            let signatures: Vec<serde_json::Value> = browser
+                .signatures
+                .iter()
+                .map(|signature| {
+                    let colon_hex = signature
+                        .sha256
+                        .as_bytes()
+                        .chunks(2)
+                        .map(|pair| String::from_utf8_lossy(pair).to_ascii_uppercase())
+                        .collect::<Vec<_>>()
+                        .join(":");
+                    serde_json::json!({
+                        "build": signature.build.as_str(),
+                        "cert_fingerprint_sha256": colon_hex,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "type": "android",
+                "info": { "package_name": browser.package, "signatures": signatures },
+            })
+        })
+        .collect();
+    serde_json::json!({ "apps": apps }).to_string()
+}
+
+/// The version of Rust's trusted-browser list.
+#[uniffi::export]
+#[must_use]
+pub fn trusted_browsers_version() -> u32 {
+    dern_session::browsers::TRUSTED_BROWSERS_VERSION
+}
+
 /// Computes the canonical `android:apk-key-hash:<base64url>` origin from a
 /// 64-hex (or colon-separated) APK signing certificate SHA-256 digest.
 #[uniffi::export]
@@ -907,6 +1065,57 @@ mod tests {
 
     use super::*;
     use crate::{PLC, Protection};
+
+    #[test]
+    fn the_privileged_allowlist_json_carries_the_rust_table() {
+        let json: serde_json::Value =
+            serde_json::from_str(&privileged_browser_allowlist_json()).unwrap();
+        let apps = json["apps"].as_array().unwrap();
+        assert_eq!(apps.len(), dern_session::browsers::TRUSTED_BROWSERS.len());
+        let chrome = apps
+            .iter()
+            .find(|a| a["info"]["package_name"] == "com.android.chrome")
+            .unwrap();
+        assert_eq!(chrome["type"], "android");
+        let signatures = chrome["info"]["signatures"].as_array().unwrap();
+        assert_eq!(
+            signatures[0]["cert_fingerprint_sha256"],
+            "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83"
+        );
+        assert_eq!(signatures[0]["build"], "release");
+        assert_eq!(signatures[1]["build"], "userdebug");
+        assert_eq!(trusted_browsers_version(), 1);
+    }
+
+    #[tokio::test]
+    async fn in_app_and_apple_callers_get_the_relying_party_origin() {
+        assert_eq!(
+            caller_origin("example.com", CallerInfo::InApp)
+                .await
+                .unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            caller_origin("example.com", CallerInfo::ApplePlatform)
+                .await
+                .unwrap(),
+            "ios:webcredentials:example.com"
+        );
+        assert!(caller_origin("co.uk", CallerInfo::InApp).await.is_err());
+        // An app with no certificate cannot be checked against asset links.
+        assert!(
+            caller_origin(
+                "example.com",
+                CallerInfo::AndroidApp {
+                    package: "com.example".into(),
+                    cert_sha256s: vec![],
+                    multiple_signers: false,
+                }
+            )
+            .await
+            .is_err()
+        );
+    }
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // end-to-end create, attach, assert, and CXF round-trip

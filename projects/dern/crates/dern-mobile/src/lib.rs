@@ -55,6 +55,8 @@ pub use account_passkeys::{
 };
 mod autofill;
 mod clipboard;
+mod fill;
+mod icons;
 mod import_export;
 mod items;
 mod outbox;
@@ -70,8 +72,9 @@ mod vaults;
 mod watchtower;
 
 pub use passkeys::{
-    AssetLinksResult, PasskeyAssertionParams, PasskeyAssertionResult, PasskeyCreateParams,
-    PasskeyCreatedResult, PasskeySummary, android_apk_key_hash_origin, verify_android_asset_links,
+    AssetLinksResult, CallerInfo, PasskeyAssertionParams, PasskeyAssertionResult,
+    PasskeyCreateParams, PasskeyCreatedResult, PasskeySummary, android_apk_key_hash_origin,
+    privileged_browser_allowlist_json, trusted_browsers_version, verify_android_asset_links,
 };
 
 pub use autofill::{
@@ -81,6 +84,11 @@ pub use autofill::{
 pub use clipboard::{
     ClipboardOwnership, ClipboardSink, ClipboardSinkRecord, ClipboardStatus, SecretCopyKind,
 };
+pub use fill::{
+    AutofillOverride, AutofillTarget, CardFill, FillCredential, FillFieldChoice, IdentityFill,
+    OverrideConfirmation, ServiceIdentifier, ServiceIdentifierKind,
+};
+pub use icons::{IconHttpResponse, IconTransport};
 pub use import_export::{
     DernBackupHeaderInfo, ImportApplyResult, ImportConflictInfo, ImportDuplicatePolicy,
     ImportPreviewInfo, ImportSourceFormat, ImportTypeCount, ImportWarningInfo,
@@ -584,6 +592,10 @@ pub struct DernClient {
     /// Outstanding re-authentication challenges and tickets, in memory
     /// only; every lock clears them.
     reauth_tickets: std::sync::Mutex<dern_session::reauth::Tickets>,
+    /// Autofill releases that relied on the user's confirmation.
+    autofill_overrides: std::sync::Mutex<fill::OverrideLog>,
+    /// Website icons fetched while unlocked; emptied by every lock.
+    icons: std::sync::Mutex<icons::IconCache>,
     /// Runs just before a secret result is checked against the lock
     /// generation, so tests can lock while the call is in flight.
     #[cfg(feature = "test-support")]
@@ -1527,6 +1539,8 @@ impl DernClient {
             clipboard_sink: std::sync::Mutex::new(None),
             clipboard: Mutex::new(clipboard::ClipboardState::new()),
             reauth_tickets: std::sync::Mutex::new(dern_session::reauth::Tickets::new()),
+            autofill_overrides: std::sync::Mutex::new(fill::OverrideLog::default()),
+            icons: std::sync::Mutex::new(icons::IconCache::new()),
             #[cfg(feature = "test-support")]
             release_hook: std::sync::Mutex::new(None),
         }
@@ -1622,6 +1636,9 @@ impl DernClient {
             *guard = None;
         }
         self.reauth_tickets().clear();
+        // After the bump, so an icon fetch that started before it is not
+        // cached after it.
+        self.icon_cache().clear();
         if let Some(session) = &self.session {
             session.locked();
         }

@@ -422,6 +422,19 @@ impl DernClient {
             .map(|spec| spec.secret)
     }
 
+    /// Whether the field `key` of an item of type `kind` in `vault` is
+    /// secret, by the same rule a copy of it follows.
+    pub(crate) async fn field_is_secret(
+        &self,
+        vault: &str,
+        kind: &str,
+        key: &str,
+        derived: bool,
+    ) -> bool {
+        let declared_secret = self.declared_secret(vault, kind, key).await;
+        field_copy_kind(kind, key, derived, declared_secret) == ClipboardKind::SecretField
+    }
+
     /// The copy of `vault` this device holds, or `None` when it holds none
     /// or it cannot be opened.
     async fn cached_view(&self, vault: &str) -> Option<VaultView> {
