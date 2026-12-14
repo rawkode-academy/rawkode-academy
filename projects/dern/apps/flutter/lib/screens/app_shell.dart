@@ -18,9 +18,10 @@ import 'vaults_screen.dart';
 import 'watchtower_screen.dart';
 import 'welcome_screen.dart';
 
-/// Top-level adaptive application shell managing lifecycle privacy shielding,
-/// idle timer activity tracking, status banners, Material You refresh, and
-/// 4-destination platform-native navigation.
+/// Top-level adaptive application shell forwarding lifecycle changes, status
+/// banners, Material You refresh, and 4-destination platform-native
+/// navigation. The privacy shield and activity tracking wrap the whole
+/// Navigator in `SessionGate`.
 class AppShell extends StatefulWidget {
   const AppShell({
     super.key,
@@ -324,14 +325,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               ),
           };
 
-          return Listener(
-            behavior: HitTestBehavior.translucent,
-            onPointerDown: (_) => ctrl.security.recordActivity(),
-            child: PrivacyShieldOverlay(
-              obscured: ctrl.security.isObscured,
-              child: screen,
-            ),
-          );
+          // The privacy shield, activity tracking and dismissal of pushed
+          // routes on lock live in SessionGate, above the whole Navigator.
+          return screen;
         },
       ),
     );
