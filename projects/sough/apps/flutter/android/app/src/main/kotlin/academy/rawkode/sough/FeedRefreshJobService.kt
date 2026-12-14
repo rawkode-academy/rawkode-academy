@@ -19,11 +19,12 @@ class FeedRefreshJobService : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         val app = application as SoughApplication
         val interval = params.extras.getInt(FeedRefreshScheduler.INTERVAL_KEY)
+        val schedule = params.extras.getString(FeedRefreshScheduler.SCHEDULE_KEY) ?: return false
         active?.second?.cancel()
         val run = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val ran = withContext(Dispatchers.IO) {
-                    app.feedRefresh.runScheduled(interval) { app.runtime.refreshFeedMetadata() }
+                    app.feedRefresh.runScheduled(interval, schedule) { app.runtime.refreshFeedMetadata() }
                 }
                 if (ran) app.feedsRefreshed.emit(Unit)
             } catch (e: CancellationException) {
@@ -45,8 +46,8 @@ class FeedRefreshJobService : JobService() {
     override fun onStopJob(params: JobParameters): Boolean {
         val run = active?.takeIf {
             it.first.jobId == params.jobId &&
-                it.first.extras.getInt(FeedRefreshScheduler.INTERVAL_KEY) ==
-                params.extras.getInt(FeedRefreshScheduler.INTERVAL_KEY)
+                it.first.extras.getString(FeedRefreshScheduler.SCHEDULE_KEY) ==
+                params.extras.getString(FeedRefreshScheduler.SCHEDULE_KEY)
         }
         if (run != null) {
             active = null

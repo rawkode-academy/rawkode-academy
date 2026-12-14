@@ -21,7 +21,13 @@ private class UniffiSoughNativeRuntime(
         SoughClient(dataDir.path)
     }
 
-    override suspend fun refreshFeedMetadata(): Boolean = client.refreshAllFeeds().errors.isEmpty()
+    override suspend fun refreshFeedMetadata(): BackgroundFeedRefreshResult {
+        val summary = client.refreshAllFeeds()
+        return BackgroundFeedRefreshResult(
+            allSucceeded = summary.errors.isEmpty(),
+            anySucceeded = summary.feedsChecked > summary.errors.size.toUInt(),
+        )
+    }
 
     override suspend fun consumeQueueEntry(itemId: String) {
         // The engine queues a snapshot only if this episode was in Up Next.
