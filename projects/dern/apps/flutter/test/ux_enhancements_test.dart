@@ -485,5 +485,42 @@ void main() {
         isTrue,
       );
     });
+
+    testWidgets('website icons never fetch from the item host directly', (tester) async {
+      List<String> requestedUrls() => tester
+          .widgetList<Image>(find.byType(Image))
+          .map((image) => image.image)
+          .whereType<NetworkImage>()
+          .map((image) => image.url)
+          .toList();
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: DernItemIcon(
+              kind: '#Login',
+              name: 'Shared login',
+              urls: <String>['https://10.0.0.1.nip.io/login'],
+              showWebsiteIcons: true,
+              disableNetworkForTest: false,
+            ),
+          ),
+        ),
+      );
+      expect(requestedUrls(), isNotEmpty);
+
+      // The test HTTP client fails every request, so the favicon service
+      // errors and the icon falls back without a direct fetch.
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 200)));
+      await tester.pump();
+
+      for (final url in requestedUrls()) {
+        expect(url, startsWith('https://www.google.com/s2/favicons?'));
+      }
+      expect(
+        requestedUrls().where((url) => Uri.parse(url).host == '10.0.0.1.nip.io'),
+        isEmpty,
+      );
+    });
   });
 }
