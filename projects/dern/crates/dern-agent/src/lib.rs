@@ -54,7 +54,7 @@ pub use nmh::{
     write_nmh_frame_sync,
 };
 pub use protectors::{
-    AgentKeyringStore, AnyAgentProtector, CommandOutput, CommandRunner, Fido2Driver,
+    AgentKeyringStore, AnyAgentProtector, BoundKeychain, CommandOutput, CommandRunner, Fido2Driver,
     Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver, KeychainStore,
     LinuxKeyringBackend, LinuxSecretServiceProtector, MacOsKeychainProtector, SystemCommandRunner,
     SystemKeychain, WindowsDpapiProtector,

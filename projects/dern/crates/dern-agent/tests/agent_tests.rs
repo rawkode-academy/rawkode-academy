@@ -21,9 +21,9 @@ use dern_agent::nmh::{
     write_nmh_frame_sync,
 };
 use dern_agent::protectors::{
-    AgentKeyringStore, CommandOutput, CommandRunner, Fido2HmacSecretProtector, InMemoryFido2Driver,
-    KeychainStore, LinuxKeyringBackend, LinuxSecretServiceProtector, MacOsKeychainProtector,
-    WindowsDpapiProtector,
+    AgentKeyringStore, BoundKeychain, CommandOutput, CommandRunner, Fido2HmacSecretProtector,
+    InMemoryFido2Driver, KeychainStore, LinuxKeyringBackend, LinuxSecretServiceProtector,
+    MacOsKeychainProtector, WindowsDpapiProtector,
 };
 use dern_agent::server::{
     AgentBackend, AgentBackendFactory, AgentConfig, AgentServer, ApprovalHandler, EngineBackend,
@@ -1047,12 +1047,41 @@ fn make_two_profile_contents() -> KeyringContents {
     contents
 }
 
+type BoundItemKey = (String, String, BoundKeychain);
+
 /// In-memory [`KeychainStore`]: bound items keyed by service, account and
-/// whether user presence is required; legacy items by service and account.
+/// keychain; legacy items by service and account. Like the real keychain,
+/// adding an item that exists fails. With `missing_entitlement`, the user
+/// presence keychain is unavailable, as for an unsigned app.
 #[derive(Default)]
 struct MemoryKeychain {
-    bound: Mutex<BTreeMap<(String, String, bool), Vec<u8>>>,
+    bound: Mutex<BTreeMap<BoundItemKey, Vec<u8>>>,
     legacy: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    missing_entitlement: bool,
+}
+
+impl MemoryKeychain {
+    fn unsigned() -> Self {
+        Self {
+            missing_entitlement: true,
+            ..Self::default()
+        }
+    }
+
+    fn check(&self, keychain: BoundKeychain) -> dern_agent::Result<()> {
+        if self.missing_entitlement && keychain == BoundKeychain::UserPresence {
+            return Err(AgentError::Unsupported("missing entitlement".into()));
+        }
+        Ok(())
+    }
+
+    fn bound_item(&self, service: &str, account: &str, keychain: BoundKeychain) -> Option<Vec<u8>> {
+        self.bound
+            .lock()
+            .unwrap()
+            .get(&(service.to_owned(), account.to_owned(), keychain))
+            .cloned()
+    }
 }
 
 impl KeychainStore for MemoryKeychain {
@@ -1060,36 +1089,42 @@ impl KeychainStore for MemoryKeychain {
         &self,
         service: &str,
         account: &str,
-        require_user_presence: bool,
+        keychain: BoundKeychain,
     ) -> dern_agent::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        self.check(keychain)?;
         Ok(self
-            .bound
-            .lock()
-            .unwrap()
-            .get(&(
-                service.to_owned(),
-                account.to_owned(),
-                require_user_presence,
-            ))
-            .cloned()
+            .bound_item(service, account, keychain)
             .map(zeroize::Zeroizing::new))
     }
 
-    fn write_bound(
+    fn add_bound(
         &self,
         service: &str,
         account: &str,
         secret: &[u8],
-        require_user_presence: bool,
+        keychain: BoundKeychain,
     ) -> dern_agent::Result<()> {
-        self.bound.lock().unwrap().insert(
-            (
-                service.to_owned(),
-                account.to_owned(),
-                require_user_presence,
-            ),
-            secret.to_vec(),
-        );
+        self.check(keychain)?;
+        let mut bound = self.bound.lock().unwrap();
+        let key = (service.to_owned(), account.to_owned(), keychain);
+        if bound.contains_key(&key) {
+            return Err(AgentError::Protector("duplicate item".into()));
+        }
+        bound.insert(key, secret.to_vec());
+        Ok(())
+    }
+
+    fn delete_bound(
+        &self,
+        service: &str,
+        account: &str,
+        keychain: BoundKeychain,
+    ) -> dern_agent::Result<()> {
+        self.check(keychain)?;
+        self.bound
+            .lock()
+            .unwrap()
+            .remove(&(service.to_owned(), account.to_owned(), keychain));
         Ok(())
     }
 
@@ -1116,28 +1151,37 @@ impl KeychainStore for MemoryKeychain {
     }
 }
 
+/// Seals `contents` with a key written by an older version through
+/// `/usr/bin/security`, and returns that key's hex.
+fn seal_with_legacy_keychain_item(
+    keychain: &Arc<MemoryKeychain>,
+    store: &AgentKeyringStore,
+    contents: &dern_store::KeyringContents,
+) -> Vec<u8> {
+    let scratch = Arc::new(MemoryKeychain::default());
+    let sealer = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&scratch) as Arc<_>,
+    )
+    .unwrap();
+    store.save(&sealer, contents).unwrap();
+    let key_hex = scratch.bound.lock().unwrap().pop_first().unwrap().1;
+    keychain.legacy.lock().unwrap().insert(
+        ("academy.rawkode.dern".to_owned(), "keyring".to_owned()),
+        key_hex.clone(),
+    );
+    key_hex
+}
+
 #[test]
 fn macos_keychain_moves_a_legacy_security_cli_item_to_a_dern_bound_item() {
     let dir = tempfile::tempdir().unwrap();
     let contents = make_two_profile_contents();
     let store = AgentKeyringStore::new(dir.path().join("mac-keyring.json"));
-
-    // Seal with a key, then pretend an older version left it in an item
-    // written by `/usr/bin/security`, which any same-user process can read.
     let keychain = Arc::new(MemoryKeychain::default());
-    let sealer = MacOsKeychainProtector::with_store(
-        "academy.rawkode.dern",
-        "keyring",
-        true,
-        Arc::clone(&keychain) as Arc<_>,
-    )
-    .unwrap();
-    store.save(&sealer, &contents).unwrap();
-    let key_hex = keychain.bound.lock().unwrap().pop_first().unwrap().1;
-    keychain.legacy.lock().unwrap().insert(
-        ("academy.rawkode.dern".to_owned(), "keyring".to_owned()),
-        key_hex.clone(),
-    );
+    let key_hex = seal_with_legacy_keychain_item(&keychain, &store, &contents);
 
     let protector = MacOsKeychainProtector::with_store(
         "academy.rawkode.dern",
@@ -1152,18 +1196,164 @@ fn macos_keychain_moves_a_legacy_security_cli_item_to_a_dern_bound_item() {
     // The key now lives only in the Dern-bound, user-presence item.
     assert!(keychain.legacy.lock().unwrap().is_empty());
     assert_eq!(
-        keychain.bound.lock().unwrap().get(&(
-            "academy.rawkode.dern.bound".to_owned(),
-            "keyring".to_owned(),
-            true
-        )),
-        Some(&key_hex)
+        keychain.bound_item(
+            "academy.rawkode.dern.bound",
+            "keyring",
+            BoundKeychain::UserPresence
+        ),
+        Some(key_hex)
     );
+    assert_eq!(keychain.bound.lock().unwrap().len(), 1);
     protector.clear_cached_key();
     assert_eq!(
         store.load(&protector).unwrap().db_key.expose(),
         contents.db_key.expose()
     );
+}
+
+#[test]
+fn macos_keychain_without_an_entitlement_still_opens_and_stores_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = make_two_profile_contents();
+
+    // An existing keyring sealed with the legacy item opens, and its key
+    // moves to a Dern-bound item in the login keychain.
+    let store = AgentKeyringStore::new(dir.path().join("legacy-keyring.json"));
+    let keychain = Arc::new(MemoryKeychain::unsigned());
+    let key_hex = seal_with_legacy_keychain_item(&keychain, &store, &contents);
+    let protector = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&keychain) as Arc<_>,
+    )
+    .unwrap();
+    assert_eq!(
+        store.load(&protector).unwrap().db_key.expose(),
+        contents.db_key.expose()
+    );
+    assert!(keychain.legacy.lock().unwrap().is_empty());
+    assert_eq!(
+        keychain.bound_item(
+            "academy.rawkode.dern.bound",
+            "keyring",
+            BoundKeychain::Login
+        ),
+        Some(key_hex.clone())
+    );
+
+    // A new keyring stores its key there too.
+    let fresh_store = AgentKeyringStore::new(dir.path().join("fresh-keyring.json"));
+    let fresh_keychain = Arc::new(MemoryKeychain::unsigned());
+    let fresh = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&fresh_keychain) as Arc<_>,
+    )
+    .unwrap();
+    fresh_store.save(&fresh, &contents).unwrap();
+    fresh.clear_cached_key();
+    assert_eq!(
+        fresh_store.load(&fresh).unwrap().db_key.expose(),
+        contents.db_key.expose()
+    );
+
+    // Once the app is signed, the key moves to the user-presence keychain.
+    let signed = Arc::new(MemoryKeychain::default());
+    *signed.bound.lock().unwrap() = keychain.bound.lock().unwrap().clone();
+    let protector = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&signed) as Arc<_>,
+    )
+    .unwrap();
+    assert_eq!(
+        store.load(&protector).unwrap().db_key.expose(),
+        contents.db_key.expose()
+    );
+    assert_eq!(
+        signed.bound.lock().unwrap().keys().collect::<Vec<_>>(),
+        [&(
+            "academy.rawkode.dern.bound".to_owned(),
+            "keyring".to_owned(),
+            BoundKeychain::UserPresence
+        )]
+    );
+}
+
+#[test]
+fn macos_keychain_never_adopts_a_planted_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = make_two_profile_contents();
+    let store = AgentKeyringStore::new(dir.path().join("mac-keyring.json"));
+    let planted = b"00".repeat(32);
+
+    for require_user_presence in [false, true] {
+        // Another same-user process creates the bound item first, with an
+        // access list that lets it read the key back.
+        let keychain = Arc::new(MemoryKeychain::unsigned());
+        keychain.bound.lock().unwrap().insert(
+            (
+                "academy.rawkode.dern.bound".to_owned(),
+                "keyring".to_owned(),
+                BoundKeychain::Login,
+            ),
+            planted.clone(),
+        );
+        let protector = MacOsKeychainProtector::with_store(
+            "academy.rawkode.dern",
+            "keyring",
+            require_user_presence,
+            Arc::clone(&keychain) as Arc<_>,
+        )
+        .unwrap();
+        store.save(&protector, &contents).unwrap();
+
+        // Dern replaced the item with its own key, so the planted key cannot
+        // open the keyring.
+        let stored = keychain
+            .bound_item(
+                "academy.rawkode.dern.bound",
+                "keyring",
+                BoundKeychain::Login,
+            )
+            .unwrap();
+        assert_ne!(stored, planted);
+        let attacker = MacOsKeychainProtector::with_store(
+            "academy.rawkode.dern",
+            "keyring",
+            require_user_presence,
+            Arc::new(MemoryKeychain::unsigned()) as Arc<_>,
+        )
+        .unwrap();
+        assert!(store.load(&attacker).is_err());
+        protector.clear_cached_key();
+        assert_eq!(
+            store.load(&protector).unwrap().db_key.expose(),
+            contents.db_key.expose()
+        );
+    }
+
+    // A planted key that does not open the keyring is never moved or kept.
+    let keychain = Arc::new(MemoryKeychain::default());
+    let protector = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&keychain) as Arc<_>,
+    )
+    .unwrap();
+    store.save(&protector, &contents).unwrap();
+    keychain.bound.lock().unwrap().clear();
+    keychain.legacy.lock().unwrap().insert(
+        ("academy.rawkode.dern".to_owned(), "keyring".to_owned()),
+        planted.clone(),
+    );
+    protector.clear_cached_key();
+    assert!(store.load(&protector).is_err());
+    assert!(keychain.bound.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1201,7 +1391,7 @@ fn os_key_protectors_round_trip() {
         [&(
             "academy.rawkode.dern.bound".to_owned(),
             "personal".to_owned(),
-            true
+            BoundKeychain::UserPresence
         )]
     );
 
