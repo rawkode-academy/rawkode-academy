@@ -11,18 +11,14 @@ import '../bridge/sough_bridge.dart';
 /// (read, bookmark, played, download) patch rows in place instead of
 /// re-querying the whole library.
 class ItemPager extends ChangeNotifier {
-  ItemPager({
-    required this.bridge,
-    required this._scope,
-    this.pageSize = 40,
-    this._unreadOnly = false,
-  });
+  ItemPager({required this.bridge, required this._scope, this.pageSize = 40, this._unreadOnly = false});
 
   final SoughBridge bridge;
   final int pageSize;
 
   ItemScope _scope;
   bool _unreadOnly;
+  bool _playedOnly = false;
   String? _feedId;
   String? _folderId;
   String _query = '';
@@ -69,6 +65,7 @@ class ItemPager extends ChangeNotifier {
   Future<void> configure({
     ItemScope? scope,
     bool? unreadOnly,
+    bool? playedOnly,
     String? feedId,
     bool clearFeed = false,
     String? folderId,
@@ -82,6 +79,10 @@ class ItemPager extends ChangeNotifier {
     }
     if (unreadOnly != null && unreadOnly != _unreadOnly) {
       _unreadOnly = unreadOnly;
+      changed = true;
+    }
+    if (playedOnly != null && _playedOnly != playedOnly) {
+      _playedOnly = playedOnly;
       changed = true;
     }
     final nextFeed = clearFeed ? null : (feedId ?? _feedId);
@@ -156,6 +157,11 @@ class ItemPager extends ChangeNotifier {
     if (index < 0) return;
     final next = List<FeedItem>.of(_items);
     next[index] = update(next[index]);
+    if (_playedOnly && !next[index].isPlayed) {
+      // The backing all-items query did not shrink.
+      next.removeAt(index);
+      if (next.isEmpty && _hasMore) unawaited(loadMore());
+    }
     _items = next;
     notifyListeners();
   }
@@ -187,7 +193,10 @@ class ItemPager extends ChangeNotifier {
       offset += page.length;
       _offset = offset;
       _hasMore = page.length >= pageSize;
-      if (_scope == ItemScope.bookmarks && includeBookmark != null) {
+      if (_playedOnly) {
+        // Walk past full pages of unplayed episodes using the raw offset.
+        items.addAll(page.where((item) => item.isPlayed));
+      } else if (_scope == ItemScope.bookmarks && includeBookmark != null) {
         items.addAll(page.where(includeBookmark!));
       } else {
         items.addAll(page);

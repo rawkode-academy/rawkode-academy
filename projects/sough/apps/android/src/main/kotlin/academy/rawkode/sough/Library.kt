@@ -1,5 +1,6 @@
 package academy.rawkode.sough
 
+import academy.rawkode.sough.core.FeedKindDto
 import academy.rawkode.sough.core.FeedItemSummary
 import academy.rawkode.sough.core.SavedInfo
 import academy.rawkode.sough.core.ItemQueryFilter
@@ -13,9 +14,9 @@ internal enum class Shelf(val title: String) {
 
 internal data class Filter(val shelf: Shelf = Shelf.Unread, val source: Source? = null, val limit: Int = 50,
     val query: String = "", val unread: Boolean = shelf == Shelf.Articles || shelf == Shelf.Videos,
-    val laterOnly: Boolean = false, val bookmarks: Boolean = false,
+    val laterOnly: Boolean = false, val bookmarks: Boolean = false, val playedOnly: Boolean = false,
 )
-internal data class Source(val id: String, val title: String, val folder: Boolean)
+internal data class Source(val id: String, val title: String, val folder: Boolean, val podcast: Boolean = false)
 internal data class Story(val id: String, val title: String, val feed: String, val audio: Boolean,
     val item: FeedItemSummary? = null, val saved: SavedInfo? = null,
 )
@@ -49,10 +50,18 @@ internal class RustReader(private val app: SoughApplication) : Reader {
         if (filter.shelf == Shelf.Queue) return Library(stories = queue, queue = queue)
         if (filter.shelf == Shelf.Library && filter.source == null) {
             val folders = client.listFolders().map { Source(it.id, it.name, true) }
-            val feeds = client.listSubscriptions().map { Source(it.id, it.displayTitle, false) }
+            val feeds = client.listSubscriptions().map { Source(it.id, it.displayTitle, false,
+                it.kind == FeedKindDto.PODCAST || it.kind == FeedKindDto.MIXED) }
             return Library(sources = (folders + feeds).filter { it.title.contains(filter.query, true) }, queue = queue)
         }
-        val rows = client.listItems(filter.items((filter.limit + 1).toUInt()))
+        val rows = mutableListOf<FeedItemSummary>()
+        var offset = 0u
+        // Page over the raw query, even when a full page has no played episodes.
+        do {
+            val page = client.listItems(filter.items(100u, offset))
+            rows += if (filter.playedOnly) page.filter { it.isPlayed } else page
+            offset += page.size.toUInt()
+        } while (rows.size <= filter.limit && page.size == 100)
         return Library(
             stories = rows.take(filter.limit).map { it.story() },
             queue = queue,

@@ -284,14 +284,14 @@ internal class WorkspaceModel(
     var pending by mutableStateOf<Pair<List<String>, Boolean>?>(null)
 
     fun previewBulk(filter: Filter, days: Int) = runAction {
-        val episodes = filter.shelf == Shelf.Episodes
+        val episodes = filter.shelf == Shelf.Episodes || filter.source?.podcast == true
         val before = System.currentTimeMillis() / 1000 - days * 86400L
         val ids = linkedSetOf<String>()
         var offset = 0u
         do {
             val page = listItems(filter.copy(unread = true).items(200u, offset))
             page.forEach { item ->
-                val matches = if (episodes) !item.isPlayed else !item.isRead && item.audioUrl == null
+                val matches = if (episodes) item.audioUrl != null && !item.isPlayed else !item.isRead && item.audioUrl == null
                 if (matches && (days == 0 || item.publishedAt in 1 until before)) ids += item.id
             }
             offset += 200u

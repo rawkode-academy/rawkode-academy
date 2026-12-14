@@ -30,6 +30,21 @@ Rust sources, lockfile, script, profile and ABI. Clean after changing toolchains
 The PR check archives the ARM64 preview debug APK and JVM test XML as
 `sough-compose-debug`. The migration test APKs stay local.
 
+## Podcast history
+
+Open Library and choose a show. All includes cached older episodes even after
+catch-up. New honours the account boundary and local played flags. Played
+requires actual playback completion or an explicit mark. Browsing never
+changes the checkpoint or queues episodes. Use Browse episodes on an empty
+show or refresh it once to retrieve the publisher’s remaining catalogue.
+The first refresh of a legacy show with a cutoff bypasses old HTTP validators.
+Sough keeps the existing 1,000-item limit plus protected items. A publisher
+may no longer offer older episodes that were previously evicted.
+
+The existing Flutter Android show page exposes the same filters and keeps
+folder, download and speed controls behind Show settings. Web retains its
+existing screen and fetch behaviour.
+
 ## Matched upgrade rehearsal
 
 Use Flutter 3.50.0, Python 3, a fresh offline disposable emulator, Android user
@@ -53,7 +68,7 @@ installs Compose with adb install -r and checks the session byte-for-byte.
 Instrumentation checks both encrypted keys, voices, settings, persisted job,
 subscriptions, folder, catch-up seconds, bookmark and read-later flags, queue
 order, local path and position. It opens cached text, recreates the activity,
-plays and pauses through Media3, then checks progress after force-stop.
+plays and pauses through Media3, then checks progress and the played archive after force-stop.
 This is a test contract. Check the actual run result before relying on it.
 The fixture disables automatic foreground sync and paid generation in Compose.
 It cannot establish Play certificate continuity or validate a real grant.

@@ -711,7 +711,11 @@ impl LocalStore for TursoLibraryStore {
         let _busy = self.busy.lock().await;
         let rows = rows_with(
             &self.conn,
-            "SELECT id,published_at FROM items WHERE feed_id=?1 ORDER BY published_at DESC,id DESC",
+            &format!(
+                "SELECT i.id,i.published_at,CASE WHEN {PODCAST_SQL} THEN 1 ELSE 0 END
+                FROM items i JOIN subscriptions s ON s.id=i.feed_id
+                WHERE i.feed_id=?1 ORDER BY i.published_at DESC,i.id DESC"
+            ),
             vec![text(feed)],
         )
         .await?;
@@ -723,7 +727,7 @@ impl LocalStore for TursoLibraryStore {
                 continue;
             }
             count += 1;
-            if count > 1000 || as_i64(&r[1])? <= through {
+            if count > 1000 || (as_i64(&r[2])? == 0 && as_i64(&r[1])? <= through) {
                 exec_with(&self.conn, "DELETE FROM items WHERE id=?1", vec![text(&id)]).await?;
                 exec_with(&self.conn,"DELETE FROM item_states WHERE item_id=?1 AND is_bookmarked=0 AND position_ms=0",vec![text(&id)]).await?;
             }
@@ -754,7 +758,9 @@ impl LocalStore for TursoLibraryStore {
             params.push(text(&needle));
             next_param += 1;
         }
-        if !matches!(filter.scope, ItemScope::Downloaded | ItemScope::Bookmarks) {
+        if filter.includes_episode_history() {
+            let _ = write!(sql, " AND ({VISIBLE} OR {PODCAST_SQL})");
+        } else if !matches!(filter.scope, ItemScope::Downloaded | ItemScope::Bookmarks) {
             let _ = write!(sql, " AND {VISIBLE}");
         }
         match filter.scope {
@@ -1624,7 +1630,12 @@ mod tests {
         );
         assert!(store.get_item("one").await.unwrap().is_some());
         store.prune("pod", 10, &HashSet::new()).await.unwrap();
-        assert!(store.get_item("one").await.unwrap().is_none());
+        let mut archive = filter(ItemScope::All);
+        archive.feed_id = Some("pod".into());
+        assert_eq!(store.list_items(&archive).await.unwrap().len(), 1);
+        archive.unread_only = true;
+        assert_eq!(store.list_items(&archive).await.unwrap().len(), 0);
+        assert!(store.get_item("one").await.unwrap().is_some());
     }
     fn filter(scope: ItemScope) -> ItemFilter {
         ItemFilter {

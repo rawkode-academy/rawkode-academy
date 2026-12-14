@@ -51,6 +51,16 @@ class InstallOverTest {
         ui.onNodeWithText("Up Next (2)").performClick()
         waitFor("Test tone")
         waitFor("Second tone")
+        ui.onNodeWithText("Library").performScrollTo().performClick()
+        waitFor("Sound check")
+        ui.onNodeWithText("Sound check").performClick()
+        waitFor("Archive tone")
+        ui.onNodeWithText("New").performClick()
+        waitFor("Test tone")
+        ui.onNodeWithText("Archive tone").assertDoesNotExist()
+        ui.onNodeWithText("Played").performClick()
+        waitFor("Archive tone")
+        ui.onNodeWithText("Test tone").assertDoesNotExist()
     }
 
     private fun waitFor(text: String) {

@@ -55,8 +55,13 @@ async fn seed(path: &Path) {
             next.title = "Second tone".into();
             next.guid = next.title.clone();
             next.id = item_id_for(&sub.id, &next.title);
+            let mut old = item.clone();
+            old.title = "Archive tone".into();
+            old.guid = old.title.clone();
+            old.id = item_id_for(&sub.id, &old.title);
+            old.published_at = 1_730_000_000;
             store
-                .upsert_items(&sub.id, std::slice::from_ref(&next))
+                .upsert_items(&sub.id, &[next.clone(), old])
                 .await
                 .unwrap();
             for item in [&item, &next] {
@@ -78,19 +83,20 @@ async fn seed(path: &Path) {
     }
     drop(store);
     let client = open();
-    let episode = item_id_for(
-        &sough_core::model::feed_id_for_url("https://pod.example/feed").unwrap(),
-        "Test tone",
-    );
+    let feed = sough_core::model::feed_id_for_url("https://pod.example/feed").unwrap();
+    let episode = item_id_for(&feed, "Test tone");
+    client
+        .update_playback_progress(
+            item_id_for(&feed, "Archive tone"),
+            0,
+            Some(30_000),
+            Some(true),
+        )
+        .await
+        .unwrap();
     client.enqueue_item(episode.clone(), false).await.unwrap();
     client
-        .enqueue_item(
-            item_id_for(
-                &sough_core::model::feed_id_for_url("https://pod.example/feed").unwrap(),
-                "Second tone",
-            ),
-            false,
-        )
+        .enqueue_item(item_id_for(&feed, "Second tone"), false)
         .await
         .unwrap();
     client.catch_up_through(1_740_000_000).await.unwrap();

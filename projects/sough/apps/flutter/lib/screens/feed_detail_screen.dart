@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
@@ -7,17 +8,14 @@ import '../state/sough_controller.dart';
 import '../widgets/feed_kind.dart';
 import '../widgets/formatters.dart';
 import '../widgets/item_rows.dart';
+import '../widgets/search_field.dart';
 import 'article_reader_screen.dart';
 import 'episode_actions.dart';
 import 'mark_played_button.dart';
 
 /// Feed & podcast detail screen for episodes/articles, folders, download/speed settings, and unsubscribe.
 class FeedDetailScreen extends StatefulWidget {
-  const FeedDetailScreen({
-    super.key,
-    required this.controller,
-    required this.feedId,
-  });
+  const FeedDetailScreen({super.key, required this.controller, required this.feedId});
 
   final SoughController controller;
   final String feedId;
@@ -28,6 +26,15 @@ class FeedDetailScreen extends StatefulWidget {
 
 class _FeedDetailScreenState extends State<FeedDetailScreen> {
   late final ItemPager _pager;
+  bool _settings = false;
+  bool _searching = false;
+  final _search = TextEditingController();
+  String _filter = 'All';
+
+  void _select(String value) {
+    setState(() => _filter = value);
+    _pager.configure(unreadOnly: value == 'New', playedOnly: value == 'Played');
+  }
 
   @override
   void initState() {
@@ -40,6 +47,7 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
   @override
   void dispose() {
     widget.controller.unregisterPager(_pager);
+    _search.dispose();
     _pager.dispose();
     super.dispose();
   }
@@ -128,10 +136,7 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
         if (sub == null) {
           return Scaffold(
             appBar: AppBar(title: const Text('Feed')),
-            body: const SoughEmptyState(
-              icon: Icons.rss_feed,
-              title: 'Subscription removed',
-            ),
+            body: const SoughEmptyState(icon: Icons.rss_feed, title: 'Subscription removed'),
           );
         }
 
@@ -140,6 +145,7 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
         final folders = widget.controller.folders;
         final isPodcast = sub.kind == FeedKind.podcast || sub.kind == FeedKind.mixed;
 
+        final archive = !kIsWeb && defaultTargetPlatform == TargetPlatform.android && isPodcast;
         return Scaffold(
           body: Align(
             alignment: Alignment.topCenter,
@@ -149,8 +155,24 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
                 slivers: <Widget>[
                   SliverAppBar(
                     pinned: true,
-                    title: Text(sub.displayTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    title: Text(
+                      archive ? 'Episodes' : sub.displayTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                     actions: <Widget>[
+                      if (archive)
+                        IconButton(
+                          tooltip: 'Search episodes',
+                          icon: const Icon(Icons.search),
+                          onPressed: () {
+                            setState(() => _searching = !_searching);
+                            if (!_searching) {
+                              _search.clear();
+                              _pager.search('');
+                            }
+                          },
+                        ),
                       IconButton(
                         tooltip: 'Refresh feed',
                         onPressed: widget.controller.refreshing
@@ -184,14 +206,14 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
                               await controller.markPending(ids, episodesOnly: false);
                             } catch (e) {
                               if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(content: Text('$e')),
-                                );
+                                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
                               }
                             }
                             return;
                           }
-                          if (action == 'kind') await showFeedKindSheet(context, widget.controller, sub);
+                          if (action == 'kind') {
+                            await showFeedKindSheet(context, widget.controller, sub);
+                          }
                           if (action == 'rename') await _rename(sub);
                           if (action == 'unsubscribe') await _unsubscribe(sub);
                         },
@@ -220,7 +242,7 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
                               SoughArtwork(
                                 title: sub.displayTitle,
                                 imageUrl: sub.artworkUrl,
-                                size: 88,
+                                size: archive ? 64 : 88,
                                 isPodcast: isPodcast,
                               ),
                               const SizedBox(width: SoughSpacing.md),
@@ -230,73 +252,108 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
                                   children: <Widget>[
                                     Text(
                                       sub.displayTitle,
-                                      style: theme.textTheme.titleLarge
-                                          ?.copyWith(fontWeight: FontWeight.w700),
+                                      style: theme.textTheme.titleLarge?.copyWith(
+                                        fontWeight: FontWeight.w700,
+                                      ),
                                     ),
                                     const SizedBox(height: SoughSpacing.xs),
-                                    ActionChip(
-                                      key: const Key('feed_kind_chip'),
-                                      avatar: Icon(feedKindIcon(sub.kind), size: 18),
-                                      label: Text(sub.kind.label),
-                                      onPressed: () =>
-                                          showFeedKindSheet(context, widget.controller, sub),
-                                    ),
+                                    if (archive)
+                                      TextButton.icon(
+                                        onPressed: () => setState(() => _settings = !_settings),
+                                        icon: Icon(_settings ? Icons.expand_less : Icons.tune, size: 18),
+                                        label: Text(_settings ? 'Hide settings' : 'Show settings'),
+                                      )
+                                    else
+                                      ActionChip(
+                                        key: const Key('feed_kind_chip'),
+                                        avatar: Icon(feedKindIcon(sub.kind), size: 18),
+                                        label: Text(sub.kind.label),
+                                        onPressed: () => showFeedKindSheet(context, widget.controller, sub),
+                                      ),
                                   ],
                                 ),
                               ),
                             ],
                           ),
-                          if (sub.description != null && sub.description!.isNotEmpty) ...<Widget>[
-                            const SizedBox(height: SoughSpacing.sm),
-                            Text(
-                              sub.description!,
-                              maxLines: 4,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodyMedium
-                                  ?.copyWith(color: scheme.onSurfaceVariant),
-                            ),
-                          ],
-                          if (folders.isNotEmpty) ...<Widget>[
-                            const SizedBox(height: SoughSpacing.sm),
-                            Wrap(
-                              spacing: SoughSpacing.xs,
-                              runSpacing: SoughSpacing.xs,
-                              children: <Widget>[
-                                for (final f in folders)
-                                  FilterChip(
-                                    label: Text(f.name),
-                                    selected: sub.folderIds.contains(f.id),
-                                    onSelected: (_) => _toggleFolder(sub, f.id),
-                                  ),
-                              ],
-                            ),
-                          ],
-                          if (sub.kind == FeedKind.podcast) ...<Widget>[
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text('Auto-download new episodes'),
-                              subtitle: const Text('Keep recent audio for offline and Android Auto'),
-                              value: sub.autoDownload,
-                              onChanged: (v) =>
-                                  widget.controller.updateSubscription(sub.id, autoDownload: v),
-                            ),
-                            Wrap(
-                              spacing: SoughSpacing.xs,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: <Widget>[
-                                const Text('Speed'),
-                                ChoiceChip(
-                                  label: const Text('Default'),
-                                  selected: sub.playbackSpeedMillis == null,
-                                  onSelected: (_) => widget.controller
-                                      .updateSubscription(sub.id, playbackSpeedMillis: 0),
-                                ),
-                                for (final millis in const <int>[1000, 1200, 1500, 1800, 2000])
+                          if (!archive || _settings) ...<Widget>[
+                            if (sub.description != null && sub.description!.isNotEmpty) ...<Widget>[
+                              const SizedBox(height: SoughSpacing.sm),
+                              Text(
+                                sub.description!,
+                                maxLines: 4,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+                              ),
+                            ],
+                            if (folders.isNotEmpty) ...<Widget>[
+                              const SizedBox(height: SoughSpacing.sm),
+                              Wrap(
+                                spacing: SoughSpacing.xs,
+                                runSpacing: SoughSpacing.xs,
+                                children: <Widget>[
+                                  for (final f in folders)
+                                    FilterChip(
+                                      label: Text(f.name),
+                                      selected: sub.folderIds.contains(f.id),
+                                      onSelected: (_) => _toggleFolder(sub, f.id),
+                                    ),
+                                ],
+                              ),
+                            ],
+                            if (sub.kind == FeedKind.podcast) ...<Widget>[
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('Auto-download new episodes'),
+                                subtitle: const Text('Keep recent audio for offline and Android Auto'),
+                                value: sub.autoDownload,
+                                onChanged: (v) =>
+                                    widget.controller.updateSubscription(sub.id, autoDownload: v),
+                              ),
+                              Wrap(
+                                spacing: SoughSpacing.xs,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: <Widget>[
+                                  const Text('Speed'),
                                   ChoiceChip(
-                                    label: Text(formatSpeedLabel(millis / 1000.0)),
-                                    selected: sub.playbackSpeedMillis == millis,
-                                    onSelected: (_) => widget.controller
-                                        .updateSubscription(sub.id, playbackSpeedMillis: millis),
+                                    label: const Text('Default'),
+                                    selected: sub.playbackSpeedMillis == null,
+                                    onSelected: (_) =>
+                                        widget.controller.updateSubscription(sub.id, playbackSpeedMillis: 0),
+                                  ),
+                                  for (final millis in const <int>[1000, 1200, 1500, 1800, 2000])
+                                    ChoiceChip(
+                                      label: Text(formatSpeedLabel(millis / 1000.0)),
+                                      selected: sub.playbackSpeedMillis == millis,
+                                      onSelected: (_) => widget.controller.updateSubscription(
+                                        sub.id,
+                                        playbackSpeedMillis: millis,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ],
+                          if (archive) ...<Widget>[
+                            if (_searching)
+                              SoughSearchField(
+                                controller: _search,
+                                hint: 'Search episodes',
+                                onChanged: _pager.search,
+                                onClose: () {
+                                  setState(() => _searching = false);
+                                  _search.clear();
+                                  _pager.search('');
+                                },
+                              ),
+                            Wrap(
+                              spacing: SoughSpacing.sm,
+                              children: [
+                                for (final label in ['All', 'New', 'Played'])
+                                  ChoiceChip(
+                                    label: Text(label),
+                                    selected: _filter == label,
+                                    showCheckmark: false,
+                                    onSelected: (_) => _select(label),
                                   ),
                               ],
                             ),
@@ -308,11 +365,44 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
                   PagedItemSliver(
                     pager: _pager,
                     itemBuilder: (context, item) => _itemRow(context, sub, item),
-                    emptyBuilder: (_) => const SoughEmptyState(
-                      icon: Icons.inbox_outlined,
-                      title: 'No items yet',
-                      message: 'Tap Refresh above to fetch items from this feed.',
-                    ),
+                    emptyBuilder: (_) => archive
+                        ? SoughEmptyState(
+                            icon: Icons.headphones,
+                            title: _pager.error != null
+                                ? 'Could not load episodes'
+                                : _pager.query.isNotEmpty
+                                ? 'No matching episodes'
+                                : _filter == 'New'
+                                ? 'No new episodes'
+                                : _filter == 'Played'
+                                ? 'No played episodes'
+                                : 'No cached episodes',
+                            message: _pager.query.isNotEmpty
+                                ? 'Try another search.'
+                                : _filter == 'All'
+                                ? 'Check which episodes the publisher still offers.'
+                                : 'Older episodes are still available under All.',
+                            action: FilledButton(
+                              onPressed: widget.controller.refreshing
+                                  ? null
+                                  : () async {
+                                      if (_filter == 'All' && _pager.query.isEmpty) {
+                                        await widget.controller.refreshFeed(sub.id);
+                                        if (mounted) await _pager.reload();
+                                      } else {
+                                        _search.clear();
+                                        _pager.search('');
+                                        _select('All');
+                                      }
+                                    },
+                              child: const Text('Browse episodes'),
+                            ),
+                          )
+                        : const SoughEmptyState(
+                            icon: Icons.inbox_outlined,
+                            title: 'No items yet',
+                            message: 'Tap Refresh above to fetch items from this feed.',
+                          ),
                   ),
                   const SliverToBoxAdapter(child: SizedBox(height: SoughSpacing.xxl)),
                 ],
