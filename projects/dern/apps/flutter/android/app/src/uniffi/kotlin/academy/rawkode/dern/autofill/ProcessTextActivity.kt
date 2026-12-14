@@ -330,7 +330,10 @@ class ProcessTextActivity : FragmentActivity() {
                             subtitle = choice.preview,
                             leading = null,
                         ) {
-                            if (!readOnly && choice.sensitive && !matchesCaller) {
+                            // Read-only mode copies to the clipboard, which the
+                            // caller can read as soon as this sheet closes, and
+                            // the caller sets that flag itself: confirm in both.
+                            if (choice.sensitive && !matchesCaller) {
                                 showingFieldPicker = false
                                 renderSecretMismatchConfirm(
                                     scaffold = scaffold,
@@ -339,6 +342,7 @@ class ProcessTextActivity : FragmentActivity() {
                                     target = callerPackage?.takeIf { it.isNotBlank() } ?: "an unknown app",
                                     onFill = { deliverField(item.name, choice) },
                                     onBack = { showFieldPicker(item) },
+                                    confirmLabel = if (readOnly) "Copy anyway" else "Fill anyway",
                                 )
                             } else {
                                 deliverField(item.name, choice)

@@ -833,6 +833,7 @@ internal fun renderSecretMismatchConfirm(
     target: String,
     onFill: () -> Unit,
     onBack: () -> Unit,
+    confirmLabel: String = "Fill anyway",
 ) {
     val activity = scaffold.activity
     val colors = scaffold.colors
@@ -850,6 +851,6 @@ internal fun renderSecretMismatchConfirm(
         )
         container.addView(box)
         container.addView(primaryButton(activity, colors, "Back") { onBack() })
-        container.addView(outlinedButton(activity, colors, "Fill anyway") { onFill() })
+        container.addView(outlinedButton(activity, colors, confirmLabel) { onFill() })
     }
 }
