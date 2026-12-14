@@ -876,12 +876,28 @@ impl Publisher for AtprotoNetwork {
     }
 
     async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
-        self.put_public(
-            nsid::ROOT_ROTATION,
-            &RootRotationRecord::rkey_for(record.seq),
-            to_value(record),
-        )
-        .await
+        // createRecord, unlike putRecord, never replaces an existing record.
+        self.session
+            .procedure(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": self.session.did(),
+                    "collection": nsid::ROOT_ROTATION,
+                    "rkey": record.rkey(self.session.did()),
+                    "record": to_value(record),
+                    "validate": false,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn withdraw_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
+        for rkey in [record.rkey(self.session.did()), record.legacy_rkey()] {
+            self.delete_public_record(nsid::ROOT_ROTATION, &rkey)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn publish_device(&self, record: &DeviceRecord) -> Result<()> {

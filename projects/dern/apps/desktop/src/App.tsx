@@ -177,17 +177,22 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [status?.unlocked]);
 
-  // Auto-lock & clipboard clear countdown timers
+  // Auto-lock & clipboard clear countdown timers. The idle countdown uses
+  // wall-clock time, because interval timers do not run while the OS sleeps.
   useEffect(() => {
     if (!status?.unlocked) return;
+    let lastTick = Date.now();
     const timer = setInterval(() => {
+      const now = Date.now();
+      const elapsedSecs = Math.max(1, Math.round((now - lastTick) / 1000));
+      lastTick = now;
       setIdleRemaining((prev) => {
         if (prev === null) return null;
-        if (prev <= 1) {
+        if (prev <= elapsedSecs) {
           void handleLock('idleTimeout');
           return 0;
         }
-        return prev - 1;
+        return prev - elapsedSecs;
       });
       setClipboard((prev) => {
         if (!prev.active) return prev;
@@ -208,18 +213,61 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
     await loadWorkspaceData();
   }
 
-  async function handleLock(reason: LockReason = 'manual') {
+  // Drops everything decrypted that the unlocked UI holds, revealed fields
+  // included, since they live in components that unmount with it.
+  const clearUnlockedState = useCallback(() => {
     setSpotlightOpen(false);
     setGeneratorOpen(false);
     setEditorOpen(false);
     setSelectedItem(null);
     setAllItems([]);
     setSpotlightItems([]);
-    setClipboard({ active: false, remainingSecs: 0, generation: clipboard.generation });
+    setClipboard((prev) => ({ active: false, remainingSecs: 0, generation: prev.generation }));
+    setIdleRemaining(null);
+  }, []);
+
+  async function handleLock(reason: LockReason = 'manual') {
+    clearUnlockedState();
     const st = await api.lockNow(reason);
     setStatus(st);
     setIdleRemaining(null);
   }
+
+  // The backend can lock on its own (idle timeout, sleep jump, OS screen
+  // lock). Tear the unlocked UI down as soon as it says so, and check again
+  // whenever the window comes back, since timers stop while the OS sleeps.
+  useEffect(() => {
+    if (!status?.unlocked) return;
+    let active = true;
+    const syncLockState = async () => {
+      try {
+        const st = await api.status();
+        if (active && !st.unlocked) {
+          clearUnlockedState();
+          setStatus(st);
+        }
+      } catch {
+        // A failed status check leaves the UI as it is; the next one retries.
+      }
+    };
+    const unsubscribe = api.onLocked((reason) => {
+      clearUnlockedState();
+      setStatus((prev) => (prev ? { ...prev, unlocked: false, lastLockReason: reason } : prev));
+      void syncLockState();
+    });
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void syncLockState();
+    };
+    const onFocus = () => void syncLockState();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      active = false;
+      unsubscribe();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [status?.unlocked, api, clearUnlockedState]);
 
   async function handleSwitchProfile(did: string) {
     setSelectedItem(null);
@@ -830,10 +878,16 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
                     await openItemDetail(selectedItem.vault, selectedItem.itemId);
                     showToast(`Encrypted & uploaded ${filename}`);
                   }}
-                  onDownloadAttachment={async (blobId, filename) => {
-                    const outPath = `/tmp/${filename}`;
-                    await api.downloadAttachment(selectedItem.vault, selectedItem.itemId, blobId, outPath);
-                    showToast(`Verified & saved ${filename}`);
+                  onDownloadAttachment={async (blobId) => {
+                    const saved = await api.downloadAttachment(selectedItem.vault, selectedItem.itemId, blobId);
+                    showToast(`Verified & saved to ${saved.savedPath}`);
+                  }}
+                  onOpenDownloadsFolder={async () => {
+                    try {
+                      await api.openSavedFilesFolder('downloads');
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : String(err));
+                    }
                   }}
                   onDeleteAttachment={async (blobId) => {
                     const updated = await api.deleteAttachment(selectedItem.vault, selectedItem.itemId, blobId);
@@ -904,10 +958,13 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
               api.commitImport(id, policy, ov, personal, cont)
             }
             onCancelImport={(id) => api.cancelImport(id)}
-            onInspectBackup={(b64, path) => api.inspectDernBackup(b64, path)}
-            onExportBackup={(pw, out) => api.exportDernBackup(pw, out)}
-            onRestoreBackup={(pw, policy, personal, b64, path) =>
-              api.restoreDernBackup(pw, policy, personal, b64, path)
+            onInspectBackup={(b64) => api.inspectDernBackup(b64)}
+            onExportBackup={(pw) => api.exportDernBackup(pw)}
+            onOpenBackupsFolder={async () => {
+              await api.openSavedFilesFolder('backups');
+            }}
+            onRestoreBackup={(pw, policy, personal, b64) =>
+              api.restoreDernBackup(pw, policy, personal, b64)
             }
             onWorkspaceChanged={loadWorkspaceData}
           />

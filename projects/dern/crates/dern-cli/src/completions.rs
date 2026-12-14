@@ -57,7 +57,7 @@ fn collect_nodes(cmd: &Command, path: &[String], out: &mut Vec<CmdNode>) {
         if sub.is_hide_set() {
             continue;
         }
-        let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+        let about = sub.get_about().map_or_default(ToString::to_string);
         let canonical = sub.get_name().to_owned();
         subcommands.push((canonical.clone(), canonical.clone(), about.clone()));
         for alias in sub.get_visible_aliases() {
@@ -74,7 +74,7 @@ fn collect_nodes(cmd: &Command, path: &[String], out: &mut Vec<CmdNode>) {
         if arg.get_long().is_none() && arg.get_short().is_none() {
             for pv in arg.get_possible_values() {
                 if !pv.is_hide_set() {
-                    let help = pv.get_help().map(ToString::to_string).unwrap_or_default();
+                    let help = pv.get_help().map_or_default(ToString::to_string);
                     positional_values.push((pv.get_name().to_owned(), help));
                 }
             }
@@ -111,7 +111,7 @@ fn extract_flag(arg: &Arg) -> FlagMeta {
     FlagMeta {
         long: arg.get_long().map(str::to_owned),
         short: arg.get_short(),
-        about: arg.get_help().map(ToString::to_string).unwrap_or_default(),
+        about: arg.get_help().map_or_default(ToString::to_string),
         takes_value,
         possible_values,
     }

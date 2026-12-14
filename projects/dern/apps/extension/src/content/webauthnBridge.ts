@@ -7,6 +7,7 @@ import type {
   PasskeyOptionSummary
 } from "../shared/protocol.js";
 import {
+  dernMayHandleWebAuthn,
   WEBAUTHN_REQ_EVENT,
   WEBAUTHN_RES_PREFIX,
   type WebAuthnBridgeRequestPayload,
@@ -74,6 +75,13 @@ export class IsolatedWebAuthnBridge {
   }
 
   async handleBridgeRequest(req: WebAuthnBridgeRequestPayload): Promise<void> {
+    // The page can dispatch bridge requests without going through the hook,
+    // so the frame and activation rules are enforced here as well.
+    if (req.op !== "create" && req.op !== "get") return;
+    if (!dernMayHandleWebAuthn(this.win, req.op)) {
+      this.reply(req.requestId, { action: "fallback" });
+      return;
+    }
     const frameOrigin = this.win.location?.origin ?? "";
     const frameUrl = this.win.location?.href ?? "";
     const rpCheck = validateWebAuthnRpAndOrigin(req.rpId, frameOrigin);
@@ -110,15 +118,13 @@ export class IsolatedWebAuthnBridge {
       .lookupPasskeysForRp(rpId, frameUrl, [])
       .catch(() => ({ locked: true, options: [] as PasskeyOptionSummary[] }));
 
+    // Whether Dern holds an excluded credential is only revealed once the user
+    // has approved the sheet, as WebAuthn requires; replying before that would
+    // let any page test which of its credential IDs this user has.
     const excludeSet = new Set(req.excludeCredentials ?? []);
-    if (existing.options.some((opt) => excludeSet.has(opt.credentialIdB64))) {
-      this.reply(req.requestId, {
-        action: "error",
-        name: "InvalidStateError",
-        message: "Credential already exists in excludeCredentials"
-      });
-      return;
-    }
+    const holdsExcludedCredential = existing.options.some((opt) =>
+      excludeSet.has(opt.credentialIdB64)
+    );
 
     this.ui.showPasskeyCreateSheet({
       rpId,
@@ -126,6 +132,14 @@ export class IsolatedWebAuthnBridge {
       userName: req.userName || "Account",
       locked: existing.locked,
       onApproveDern: () => {
+        if (holdsExcludedCredential) {
+          this.reply(req.requestId, {
+            action: "error",
+            name: "InvalidStateError",
+            message: "Credential already exists in excludeCredentials"
+          });
+          return;
+        }
         void this.backend
           .createPasskey(frameUrl, {
             rpId,

@@ -83,17 +83,6 @@ bundle_rust_android() {
     exit 1
   fi
 
-  local host_tag="linux-x86_64"
-  local prebuilt_dir
-  prebuilt_dir="$(ls -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/"* 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$prebuilt_dir" ]]; then
-    host_tag="$(basename "$prebuilt_dir")"
-  fi
-
-  local cue_bridge
-  cue_bridge="$(dirname "$(cd "$repo_root" && cargo metadata --format-version 1 |
-    jq -r '.packages[] | select(.name == "dern-cue-bridge") | .manifest_path')")"
-
   rm -rf "$jni_root" "$bindings"
   mkdir -p "$jni_root" "$bindings"
 
@@ -104,24 +93,11 @@ bundle_rust_android() {
     if [[ -z "$abi" ]]; then
       continue
     fi
-    local rust_target goarch cc_prefix goarm=""
+    local rust_target
     case "$abi" in
-      arm64-v8a)
-        rust_target="aarch64-linux-android"
-        goarch="arm64"
-        cc_prefix="aarch64-linux-android"
-        ;;
-      armeabi-v7a)
-        rust_target="armv7-linux-androideabi"
-        goarch="arm"
-        goarm="7"
-        cc_prefix="armv7a-linux-androideabi"
-        ;;
-      x86_64)
-        rust_target="x86_64-linux-android"
-        goarch="amd64"
-        cc_prefix="x86_64-linux-android"
-        ;;
+      arm64-v8a) rust_target="aarch64-linux-android" ;;
+      armeabi-v7a) rust_target="armv7-linux-androideabi" ;;
+      x86_64) rust_target="x86_64-linux-android" ;;
       *)
         echo "Unsupported ABI: $abi" >&2
         exit 1
@@ -131,33 +107,9 @@ bundle_rust_android() {
       first_target="$rust_target"
     fi
 
-    local jni="$jni_root/$abi"
-    local bridge="$repo_root/target/cue-bridge-flutter-android/$abi"
-    rm -rf "$bridge"
-    mkdir -p "$bridge/release" "$jni"
-    (
-      cd "$cue_bridge"
-      local env_args=(
-        "CGO_ENABLED=1"
-        "GOOS=android"
-        "GOARCH=$goarch"
-        "CC=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$host_tag/bin/${cc_prefix}${api}-clang"
-      )
-      if [[ -n "$goarm" ]]; then
-        env_args+=("GOARM=$goarm")
-      fi
-      env "${env_args[@]}" go build -trimpath -buildmode=c-shared \
-        -ldflags="-s -w -extldflags '-Wl,-soname,libcue_bridge_android.so -Wl,-z,max-page-size=16384'" \
-        -o "$bridge/libcue_bridge_android.so" bridge.go
-    )
-    printf '!<arch>\n' >"$bridge/release/libcue_bridge.a"
-    cp "$bridge/libcue_bridge_android.h" "$bridge/release/libcue_bridge.h"
-    cp "$bridge/libcue_bridge_android.so" "$jni/"
-
     (
       cd "$repo_root"
-      CUE_BRIDGE_PATH="$bridge" DERN_CUE_BRIDGE_ANDROID="$bridge" \
-        cargo ndk -t "$abi" -P "$api" -o "$jni_root" build -p dern-mobile --release
+      cargo ndk -t "$abi" -P "$api" -o "$jni_root" build -p dern-mobile --release
     )
   done
 

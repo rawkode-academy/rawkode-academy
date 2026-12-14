@@ -273,7 +273,7 @@ typedef void (*UniffiCallbackInterfaceSignInListenerMethod0)(uint64_t, RustBuffe
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RECOVERY_PROVIDER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RECOVERY_PROVIDER_METHOD0
-typedef void (*UniffiCallbackInterfaceRecoveryProviderMethod0)(uint64_t, RustBuffer, int8_t, RustBuffer, RustBuffer, RustBuffer* _Nonnull,
+typedef void (*UniffiCallbackInterfaceRecoveryProviderMethod0)(uint64_t, RustBuffer, int8_t, RustBuffer, RustBuffer, RustBuffer* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
@@ -363,7 +363,7 @@ void uniffi_dern_mobile_fn_method_dernclient_cancel_pending_oauth(uint64_t ptr, 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CHANGE_PROTECTION
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CHANGE_PROTECTION
-uint64_t uniffi_dern_mobile_fn_method_dernclient_change_protection(uint64_t ptr, RustBuffer protection
+uint64_t uniffi_dern_mobile_fn_method_dernclient_change_protection(uint64_t ptr, RustBuffer current, RustBuffer protection
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_DEVICES
@@ -413,7 +413,7 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_preview_revoke_device(uint64_t 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PURGE_PDS_AND_RESET
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PURGE_PDS_AND_RESET
-uint64_t uniffi_dern_mobile_fn_method_dernclient_purge_pds_and_reset(uint64_t ptr, RustBuffer confirm_did, int8_t wipe_local
+uint64_t uniffi_dern_mobile_fn_method_dernclient_purge_pds_and_reset(uint64_t ptr, RustBuffer confirm_did, RustBuffer protection, int8_t wipe_local
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PURGE_PDS_WITH_SIGN_IN
@@ -528,12 +528,12 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_apply_import(uint64_t ptr, Rust
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_EXPORT_DERN_BACKUP
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_EXPORT_DERN_BACKUP
-uint64_t uniffi_dern_mobile_fn_method_dernclient_export_dern_backup(uint64_t ptr, RustBuffer backup_password
+uint64_t uniffi_dern_mobile_fn_method_dernclient_export_dern_backup(uint64_t ptr, RustBuffer protection, RustBuffer backup_password
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_EXPORT_PLAINTEXT_REAUTH
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_EXPORT_PLAINTEXT_REAUTH
-uint64_t uniffi_dern_mobile_fn_method_dernclient_export_plaintext_reauth(uint64_t ptr, RustBuffer format, RustBuffer protection, int8_t acknowledged_risk
+uint64_t uniffi_dern_mobile_fn_method_dernclient_export_plaintext_reauth(uint64_t ptr, RustBuffer format, RustBuffer protection, int8_t acknowledged_risk, int8_t exact_csv
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PREVIEW_IMPORT
@@ -609,6 +609,11 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_purge_trashed_item(uint64_t ptr
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PUT_ITEM
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PUT_ITEM
 uint64_t uniffi_dern_mobile_fn_method_dernclient_put_item(uint64_t ptr, RustBuffer vault, RustBuffer input
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PUT_RENAMED_RICH_ITEM
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PUT_RENAMED_RICH_ITEM
+uint64_t uniffi_dern_mobile_fn_method_dernclient_put_renamed_rich_item(uint64_t ptr, RustBuffer vault, RustBuffer original_name, RustBuffer input
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PUT_RICH_ITEM
@@ -911,6 +916,11 @@ RustBuffer uniffi_dern_mobile_fn_func_autofill_matches(RustBuffer entries, RustB
 RustBuffer uniffi_dern_mobile_fn_func_autofill_save_target(RustBuffer web_domain, RustBuffer web_scheme, RustBuffer app_package, RustBuffer app_cert_sha256, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
+RustBuffer uniffi_dern_mobile_fn_func_autofill_unpinned_app_matches(RustBuffer entries, RustBuffer app_package, RustBuffer app_cert_sha256s, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_INSPECT_DERN_BACKUP
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_INSPECT_DERN_BACKUP
 RustBuffer uniffi_dern_mobile_fn_func_inspect_dern_backup(RustBuffer backup_bytes, RustCallStatus *_Nonnull out_status
@@ -1208,6 +1218,12 @@ uint16_t uniffi_dern_mobile_checksum_func_autofill_save_target(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
+uint16_t uniffi_dern_mobile_checksum_func_autofill_unpinned_app_matches(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_INSPECT_DERN_BACKUP
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_INSPECT_DERN_BACKUP
 uint16_t uniffi_dern_mobile_checksum_func_inspect_dern_backup(void
@@ -1385,31 +1401,31 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_unlock_method(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_VAULTS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_VAULTS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_vaults(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_MANAGE_RECOVERY_PASSKEY
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_MANAGE_RECOVERY_PASSKEY
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_manage_recovery_passkey(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECOVERY_PASSKEYS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECOVERY_PASSKEYS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_recovery_passkeys(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REPLACE_PASSKEYS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REPLACE_PASSKEYS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_replace_passkeys(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_PASSKEY
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_PASSKEY
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_revoke_device_with_passkey(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SETUP_WITH_PASSKEYS
@@ -1499,7 +1515,7 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_archived_items(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CREATE_LOGIN
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CREATE_LOGIN
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_create_login(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_DELETE_ATTACHMENT
@@ -1553,6 +1569,12 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_purge_trashed_item(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_PUT_ITEM
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_PUT_ITEM
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_put_item(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_PUT_RENAMED_RICH_ITEM
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_PUT_RENAMED_RICH_ITEM
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_put_renamed_rich_item(void
     
 );
 #endif
@@ -1817,7 +1839,7 @@ uint16_t uniffi_dern_mobile_checksum_method_signinlistener_open_sign_in(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
 uint16_t uniffi_dern_mobile_checksum_method_recoveryprovider_assert_passkey(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_SPONSORLISTENER_SHOW_TICKET

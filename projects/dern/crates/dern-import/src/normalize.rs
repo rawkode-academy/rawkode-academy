@@ -68,8 +68,7 @@ pub fn guess_mime_type(filename: &str) -> &'static str {
     let ext = filename
         .rsplit('.')
         .next()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+        .map_or_default(str::to_ascii_lowercase);
     match ext.as_str() {
         "pdf" => "application/pdf",
         "png" => "image/png",
@@ -130,6 +129,34 @@ pub fn normalize_url_binding(
     Some(UrlBinding {
         url: candidate,
         mode,
+        label: label.filter(|s| !s.trim().is_empty()),
+    })
+}
+
+/// Like [`normalize_url_binding`], but keeps addresses it would reject
+/// (`ssh://`, `smb://`, `ftp://`, bare `localhost:8080`, intranet names) instead
+/// of dropping them.
+///
+/// Kept addresses are stored verbatim with [`UrlMatchMode::Never`], so they are
+/// shown for reference but never offered for autofill: a non-web scheme or a
+/// dotless host cannot be matched safely against a browser origin.
+#[must_use]
+pub fn preserve_url_binding(
+    raw: &str,
+    mode: UrlMatchMode,
+    label: Option<String>,
+) -> Option<UrlBinding> {
+    if let Some(binding) = normalize_url_binding(raw, mode, label.clone()) {
+        return Some(binding);
+    }
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(UrlBinding {
+        url: trimmed.to_owned(),
+        mode: UrlMatchMode::Never,
         label: label.filter(|s| !s.trim().is_empty()),
     })
 }

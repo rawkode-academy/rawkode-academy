@@ -70,7 +70,7 @@ class DernItemIcon extends StatelessWidget {
     required this.kind,
     required this.name,
     this.urls = const <String>[],
-    this.showWebsiteIcons = true,
+    this.showWebsiteIcons = false,
     this.size = 40,
     this.borderRadius = 10,
     this.disableNetworkForTest,
@@ -170,9 +170,12 @@ class _NetworkFaviconBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Only Google's favicon service is contacted, never the item's own host:
+    // item URLs can come from other members of a shared vault, and a direct
+    // fetch would let them see this device's IP address or point it at hosts
+    // on its local network.
     final s2Url =
         'https://www.google.com/s2/favicons?domain=${Uri.encodeQueryComponent(domain)}&sz=128';
-    final directUrl = 'https://$domain/favicon.ico';
     final scheme = Theme.of(context).colorScheme;
 
     return ClipRRect(
@@ -190,12 +193,7 @@ class _NetworkFaviconBadge extends StatelessWidget {
           s2Url,
           fit: BoxFit.contain,
           filterQuality: FilterQuality.medium,
-          errorBuilder: (context, _, _) => Image.network(
-            directUrl,
-            fit: BoxFit.contain,
-            filterQuality: FilterQuality.medium,
-            errorBuilder: (context, _, _) => fallback,
-          ),
+          errorBuilder: (context, _, _) => fallback,
         ),
       ),
     );

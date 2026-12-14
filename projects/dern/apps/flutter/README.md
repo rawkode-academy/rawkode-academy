@@ -7,7 +7,7 @@ Multi-platform Flutter client (Web, Android, iOS) for Dern — post-quantum end-
 1. **Native Hardware (`MethodChannelBridge` — Android & iOS)**:
    Communicates over `academy.rawkode.dern/bridge` with `DernBridgePlugin.kt` and `DernBridgePlugin.swift`, linking UniFFI `dern_mobile` (`DernClient`) with Android Keystore / StrongBox (`BiometricPrompt`) and Apple Secure Enclave (`LAContext`).
 2. **Web Companion (`WebCompanionBridge` — Browser & Desktop Web)**:
-   Connects strictly to `http://127.0.0.1:<port>` or `http://localhost:<port>` (`dern-agent start --web-bridge`), keeping bearer tokens solely in Dart memory (never written to browser storage) and enforcing `Cache-Control: no-store`.
+   Connects strictly to `http://127.0.0.1:<port>` or `http://[::1]:<port>` (`localhost` is pinned to `127.0.0.1`; `dern-agent start --web-bridge`), keeping bearer tokens solely in Dart memory (never written to browser storage) and enforcing `Cache-Control: no-store`. The agent must prove it holds the token on the exact address before the token is sent, and every RPC body is sealed to the token holder, so a process that takes the port never reads a passphrase.
 3. **Preview Sandbox (`PreviewBridge`)**:
    Explicitly badged in-memory sandbox (`PREVIEW SANDBOX`) using `Random.secure()`, RFC 6238 TOTP, GF(256) Shamir secret sharing, Watchtower heuristics, and PDS purge simulation.
 

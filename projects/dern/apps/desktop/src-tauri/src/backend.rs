@@ -108,9 +108,10 @@ use crate::state::{
     OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
     OnboardingRecoverResultDto, PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto,
     ProtectorKind, PutItemInput, Result, RevealedFieldDto, RevealedGeneratorEntryDto,
-    SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto,
-    WatchtowerRelatedItemDto, WatchtowerReportDto, WatchtowerSummaryDto, is_secret_field_key,
-    is_unrevealable_field, mask_secret_preview, redact_evaluated_value,
+    SavedAttachmentDto, SavedFilesFolderDto, SignInSessionDto, TotpDto, UnlockInput,
+    VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto, WatchtowerRelatedItemDto,
+    WatchtowerReportDto, WatchtowerSummaryDto, is_secret_field_key, is_unrevealable_field,
+    mask_secret_preview, redact_evaluated_value,
 };
 
 const DEFAULT_PLC: &str = "https://plc.directory";
@@ -799,6 +800,20 @@ pub struct PendingSignInHandle {
 pub fn open_browser_url(url: &str) -> Result<()> {
     let validated =
         crate::commands::validate_launch_url(url).map_err(DesktopError::InvalidInput)?;
+    launch_system_opener(std::ffi::OsStr::new(&validated))
+}
+
+/// Opens one of Dern's own folders of saved files in the system file
+/// manager. The backend names the folder; nothing from the `WebView` is
+/// turned into a path.
+pub fn open_folder(directory: &Path) -> Result<()> {
+    launch_system_opener(directory.as_os_str())
+}
+
+/// Hands `target` (a validated URL or a Dern-owned directory) to the
+/// platform opener, scrubbing `DERN_*` environment variables from the child
+/// process. `DERN_NO_BROWSER` turns it into a no-op for headless runs.
+fn launch_system_opener(target: &std::ffi::OsStr) -> Result<()> {
     if std::env::var_os("DERN_NO_BROWSER").is_some_and(|v| !v.is_empty()) {
         return Ok(());
     }
@@ -810,7 +825,7 @@ pub fn open_browser_url(url: &str) -> Result<()> {
         "xdg-open"
     };
     let mut cmd = std::process::Command::new(opener);
-    cmd.arg(&validated)
+    cmd.arg(target)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     for (k, _) in std::env::vars_os() {
@@ -820,7 +835,7 @@ pub fn open_browser_url(url: &str) -> Result<()> {
         }
     }
     cmd.spawn()
-        .map_err(|e| DesktopError::Internal(format!("launching browser with {opener}: {e}")))?;
+        .map_err(|e| DesktopError::Internal(format!("launching {opener}: {e}")))?;
     Ok(())
 }
 
@@ -1064,7 +1079,7 @@ fn protector_for_input(input: &UnlockInput) -> Result<Arc<AnyAgentProtector>> {
                 )?;
                 Ok(Arc::new(AnyAgentProtector::LinuxSecretService(p)))
             }
-            ProtectorKind::WindowsHello => {
+            ProtectorKind::WindowsDpapi => {
                 let p = WindowsDpapiProtector::new("academy.rawkode.dern", None)?;
                 Ok(Arc::new(AnyAgentProtector::WindowsDpapi(p)))
             }
@@ -1109,7 +1124,7 @@ pub fn host_available_protectors() -> Vec<ProtectorKind> {
     {
         vec![
             ProtectorKind::Passphrase,
-            ProtectorKind::WindowsHello,
+            ProtectorKind::WindowsDpapi,
             ProtectorKind::Fido2,
         ]
     }
@@ -1648,6 +1663,9 @@ struct DesktopSponsorHooks {
     engine: Arc<dyn EnginePort>,
     state: Arc<std::sync::Mutex<PairingSessionDto>>,
     approval_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
+    /// The desktop session, checked again after approval: a lock while the
+    /// prompt was open must cancel the pairing, not let it finish.
+    session: Arc<Mutex<Option<UnlockedSession>>>,
 }
 
 #[async_trait]
@@ -1663,7 +1681,7 @@ impl SponsorHooks for DesktopSponsorHooks {
             st.peer_device_kind = Some(device.kind.as_str().to_owned());
             st.peer_device_id = Some(device.public.id.0.clone());
         }
-        rx.await.unwrap_or(false)
+        rx.await.unwrap_or(false) && self.session.lock().await.is_some()
     }
 
     async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {
@@ -2700,6 +2718,11 @@ impl DesktopBackend {
                 is_secret_field_key(cur.plaintext.kind.as_str(), key),
             )
         } else if let Some(section_title) = scope.strip_prefix("section:") {
+            if section_title == dern_core::item::PASSKEY_SECTION_TITLE {
+                return Err(DesktopError::Unauthorized(
+                    "passkey private keys cannot be copied".into(),
+                ));
+            }
             let field = cur
                 .plaintext
                 .sections
@@ -3010,29 +3033,38 @@ impl DesktopBackend {
         })
     }
 
-    /// Downloads, verifies, and decrypts an attachment to a private `0600` file
-    /// on disk (or returns base64 if `output_path` is `None` for non-secret user files).
-    pub async fn download_attachment_to_path(
+    /// Downloads, verifies, and decrypts an attachment into a new private
+    /// `0600` file in Dern's own downloads directory.
+    ///
+    /// The backend picks the directory and keeps only a sanitised final
+    /// component of the stored filename. That filename comes from whoever
+    /// last wrote the item, possibly another member of a shared vault, so it
+    /// must never decide where the file lands. Existing files are never
+    /// replaced.
+    pub async fn download_attachment(
         &self,
         vault: &str,
         item_name_or_id: &str,
         blob_id: &str,
-        output_path: &Path,
-    ) -> Result<AttachmentMetaDto> {
+    ) -> Result<SavedAttachmentDto> {
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let (att, plain) = engine
             .download_attachment(&vref, item_name_or_id, blob_id)
             .await?;
-        write_private_file(output_path, &plain)?;
-        Ok(AttachmentMetaDto {
-            blob_id: att.blob_id.clone(),
-            filename: att.filename.clone(),
-            mime_type: att.mime_type.clone(),
-            size_bytes: att.size_bytes,
-            sha256_prefix: hex(
-                &att.sha256_ciphertext.as_slice()[..8.min(att.sha256_ciphertext.as_slice().len())]
-            ),
+        let directory = self.home.join(DOWNLOADS_DIRECTORY);
+        let saved_path =
+            write_new_private_file(&directory, &attachment_file_name(&att.filename), &plain)?;
+        Ok(SavedAttachmentDto {
+            attachment: AttachmentMetaDto {
+                blob_id: att.blob_id.clone(),
+                filename: att.filename.clone(),
+                mime_type: att.mime_type.clone(),
+                size_bytes: att.size_bytes,
+                sha256_prefix: hex(&att.sha256_ciphertext.as_slice()
+                    [..8.min(att.sha256_ciphertext.as_slice().len())]),
+            },
+            saved_path: saved_path.display().to_string(),
         })
     }
 
@@ -3398,7 +3430,7 @@ impl DesktopBackend {
             (t, Some(encoded.as_str().to_owned()), Some(svg_str))
         };
 
-        let session_id = format!("sponsor:{}", ticket.secret.session_id());
+        let session_id = format!("{SPONSOR_SESSION_PREFIX}{}", ticket.secret.session_id());
         let dto = PairingSessionDto {
             session_id: session_id.clone(),
             mode: "sponsor".to_owned(),
@@ -3435,11 +3467,13 @@ impl DesktopBackend {
         let st_clone = Arc::clone(&state);
         let tx_clone = Arc::clone(&approval_tx);
         let eng_clone = Arc::clone(&engine);
+        let session_clone = Arc::clone(&self.session);
         tokio::spawn(async move {
             let hooks = DesktopSponsorHooks {
                 engine: eng_clone,
                 state: Arc::clone(&st_clone),
                 approval_tx: tx_clone,
+                session: session_clone,
             };
             let res = drive_sponsor(machine, &mut channel, &hooks).await;
             let mut st = st_clone.lock().expect("lock");
@@ -3565,11 +3599,17 @@ impl DesktopBackend {
 
     /// Confirms or rejects the 8-digit SAS comparison on a pending pairing
     /// session.
+    ///
+    /// Approving a sponsor session enrols a new device and wraps vault keys
+    /// for it, so it needs an unlocked session, just like starting one.
     pub async fn respond_pairing(
         &self,
         session_id: &str,
         approved: bool,
     ) -> Result<PairingSessionDto> {
+        if approved && session_id.starts_with(SPONSOR_SESSION_PREFIX) {
+            self.active_engine().await?;
+        }
         let guard = self.pairing_sessions.lock().await;
         let handle = guard
             .get(session_id)
@@ -4028,6 +4068,7 @@ impl DesktopBackend {
         }
         let options = ApplyOptions {
             destination: None,
+            destinations: BTreeMap::new(),
             allow_shared: false,
             duplicate_policy: map_conflict_policy(default_policy),
             per_item_overrides,
@@ -4054,22 +4095,34 @@ impl DesktopBackend {
 
     /// Inspects the authenticated unencrypted header of a `.dern-backup` archive
     /// without running Argon2id key derivation.
-    pub fn inspect_dern_backup(
-        &self,
-        data_b64: Option<&str>,
-        file_path: Option<&str>,
-    ) -> Result<BackupHeaderDto> {
-        let bytes = read_import_bytes(data_b64, file_path)?;
+    pub fn inspect_dern_backup(&self, data_b64: Option<&str>) -> Result<BackupHeaderDto> {
+        let bytes = read_import_bytes(data_b64)?;
         let header = inspect_backup_header(&bytes)?;
         Ok(map_backup_header(&header))
     }
 
+    /// Returns Dern's private folder for `folder`, creating it (`0700`) if
+    /// it does not exist yet, so the UI can show the user where downloads
+    /// and backups were saved.
+    pub fn saved_files_folder(&self, folder: SavedFilesFolderDto) -> Result<PathBuf> {
+        let directory = self.home.join(match folder {
+            SavedFilesFolderDto::Downloads => DOWNLOADS_DIRECTORY,
+            SavedFilesFolderDto::Backups => BACKUPS_DIRECTORY,
+        });
+        create_private_directory(&directory)?;
+        Ok(directory)
+    }
+
     /// Exports all readable vaults, CUE configs, rich items, passkeys, and
     /// attachments into an Argon2id + XChaCha20-Poly1305 `.dern-backup` archive.
+    ///
+    /// The archive goes into a new `0600` file in Dern's private backups
+    /// directory and never back to the `WebView`. The `WebView` also supplies
+    /// the password, so handing it the archive would hand it every secret,
+    /// passkey private keys included.
     pub async fn export_dern_backup(
         &self,
         backup_password: String,
-        output_path: Option<PathBuf>,
     ) -> Result<BackupExportSummaryDto> {
         let pw = Zeroizing::new(backup_password);
         if pw.is_empty() {
@@ -4093,20 +4146,20 @@ impl DesktopBackend {
                 argon2: Argon2Params::DEFAULT,
             },
         )?;
-        let target =
-            output_path.unwrap_or_else(|| self.home.join(format!("dern-backup-{now}.dern-backup")));
-        write_private_file(&target, &bytes)?;
-        let data_b64 = BASE64_STD.encode(&bytes);
+        let target = write_new_private_file(
+            &self.home.join(BACKUPS_DIRECTORY),
+            &format!("dern-backup-{now}.dern-backup"),
+            &bytes,
+        )?;
         self.touch_activity().await;
         Ok(BackupExportSummaryDto {
             did,
             created_at: now,
-            saved_path: Some(target.display().to_string()),
+            saved_path: target.display().to_string(),
             size_bytes: bytes.len(),
             vault_count,
             item_count,
             attachment_count,
-            data_b64,
         })
     }
 
@@ -4115,7 +4168,6 @@ impl DesktopBackend {
     pub async fn restore_dern_backup(
         &self,
         data_b64: Option<&str>,
-        file_path: Option<&str>,
         backup_password: String,
         default_policy: ImportConflictPolicyDto,
         new_vault_personal: bool,
@@ -4126,10 +4178,11 @@ impl DesktopBackend {
                 "backup password must not be empty".into(),
             ));
         }
-        let bytes = read_import_bytes(data_b64, file_path)?;
+        let bytes = read_import_bytes(data_b64)?;
         let engine = self.active_engine().await?;
         let options = ApplyOptions {
             destination: None,
+            destinations: BTreeMap::new(),
             allow_shared: false,
             duplicate_policy: map_conflict_policy(default_policy),
             per_item_overrides: BTreeMap::new(),
@@ -4888,34 +4941,123 @@ fn render_qr_svg(text: &str) -> Result<String> {
         .build())
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| DesktopError::Internal(format!("creating directory: {e}")))?;
+/// Prefix of the identifiers of sponsor-side pairing sessions.
+const SPONSOR_SESSION_PREFIX: &str = "sponsor:";
+
+/// Directory under Dern's home that receives downloaded attachments.
+const DOWNLOADS_DIRECTORY: &str = "downloads";
+
+/// Directory under Dern's home that receives exported `.dern-backup` archives.
+const BACKUPS_DIRECTORY: &str = "backups";
+
+/// Reduces an attachment filename, which another vault member may have
+/// chosen, to one safe path component.
+///
+/// Besides dropping every directory part, it removes characters Windows
+/// refuses in names, strips the leading dots that hide a file and the
+/// trailing dots and spaces Windows silently drops, and renames device
+/// names such as `CON` or `com1.txt`, which Windows opens as devices.
+fn attachment_file_name(stored: &str) -> String {
+    let last_component = stored.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = last_component
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        .take(200)
+        .collect();
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .trim();
+    if trimmed.is_empty() {
+        "attachment".to_owned()
+    } else if is_windows_device_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
     }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+}
+
+/// Whether Windows treats `file_name` as a device such as `NUL` or `COM1`,
+/// whatever its case and with or without an extension.
+fn is_windows_device_name(file_name: &str) -> bool {
+    let stem = file_name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|number| {
+                let mut digits = number.chars();
+                matches!(
+                    (digits.next(), digits.next()),
+                    (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+                )
+            }),
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| DesktopError::Internal(format!("opening {}: {e}", path.display())))?;
+}
+
+/// Creates `directory` if needed and restricts it to its owner (`0700` on
+/// Unix).
+fn create_private_directory(directory: &Path) -> Result<()> {
+    std::fs::create_dir_all(directory)
+        .map_err(|e| DesktopError::Internal(format!("creating directory: {e}")))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| DesktopError::Internal(format!("setting permissions: {e}")))?;
     }
-    file.write_all(bytes)
-        .map_err(|e| DesktopError::Internal(format!("writing {}: {e}", path.display())))?;
-    file.flush()
-        .map_err(|e| DesktopError::Internal(format!("flushing {}: {e}", path.display())))?;
     Ok(())
+}
+
+/// Creates `directory` (`0700` on Unix) and writes `bytes` to a new `0600`
+/// file named `file_name` inside it, adding ` (n)` before the extension
+/// rather than replacing or following anything already there.
+fn write_new_private_file(directory: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    create_private_directory(directory)?;
+    let (stem, extension) = match file_name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (file_name, None),
+    };
+    for attempt in 0..1000_u32 {
+        let candidate = match (attempt, extension) {
+            (0, _) => file_name.to_owned(),
+            (n, Some(extension)) => format!("{stem} ({n}).{extension}"),
+            (n, None) => format!("{stem} ({n})"),
+        };
+        let path = directory.join(candidate);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(DesktopError::Internal(format!(
+                    "opening {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        file.write_all(bytes)
+            .and_then(|()| file.flush())
+            .map_err(|e| DesktopError::Internal(format!("writing {}: {e}", path.display())))?;
+        return Ok(path);
+    }
+    Err(DesktopError::Internal(format!(
+        "no free file name for {file_name} in {}",
+        directory.display()
+    )))
 }
 
 async fn activate_unlocked_session(
@@ -5756,57 +5898,38 @@ fn map_strength(st: &GeneratorStrength) -> GeneratorStrengthDto {
     }
 }
 
-fn read_import_bytes(
-    data_b64: Option<&str>,
-    file_path: Option<&str>,
-) -> Result<Zeroizing<Vec<u8>>> {
-    if let Some(b64) = data_b64.filter(|s| !s.trim().is_empty()) {
-        let trimmed = b64.trim();
-        if trimmed.len() > MAX_IMPORT_B64_BYTES {
-            return Err(DesktopError::InvalidInput(
-                "import payload exceeds 64 MiB limit".into(),
-            ));
-        }
-        let decoded = Zeroizing::new(
-            BASE64_STD
-                .decode(trimmed)
-                .map_err(|e| DesktopError::InvalidInput(format!("invalid base64 import: {e}")))?,
-        );
-        if decoded.len() > MAX_IMPORT_FILE_BYTES {
-            return Err(DesktopError::InvalidInput(
-                "import payload exceeds 64 MiB limit".into(),
-            ));
-        }
-        return Ok(decoded);
+/// Decodes an import file the `WebView` read through the user's file picker.
+///
+/// There is deliberately no path form: a path from the `WebView` would let
+/// script there read any file the user can.
+fn read_import_bytes(data_b64: Option<&str>) -> Result<Zeroizing<Vec<u8>>> {
+    let Some(b64) = data_b64.filter(|s| !s.trim().is_empty()) else {
+        return Err(DesktopError::InvalidInput(
+            "provide the file contents as base64".into(),
+        ));
+    };
+    let trimmed = b64.trim();
+    if trimmed.len() > MAX_IMPORT_B64_BYTES {
+        return Err(DesktopError::InvalidInput(
+            "import payload exceeds 64 MiB limit".into(),
+        ));
     }
-    if let Some(path) = file_path.filter(|s| !s.trim().is_empty()) {
-        let meta = std::fs::metadata(path).map_err(|e| {
-            DesktopError::InvalidInput(format!("reading import file metadata: {e}"))
-        })?;
-        if meta.len() > MAX_IMPORT_FILE_BYTES as u64 {
-            return Err(DesktopError::InvalidInput(
-                "import file exceeds 64 MiB limit".into(),
-            ));
-        }
-        let bytes = Zeroizing::new(
-            std::fs::read(path)
-                .map_err(|e| DesktopError::InvalidInput(format!("reading import file: {e}")))?,
-        );
-        return Ok(bytes);
+    let decoded = Zeroizing::new(
+        BASE64_STD
+            .decode(trimmed)
+            .map_err(|e| DesktopError::InvalidInput(format!("invalid base64 import: {e}")))?,
+    );
+    if decoded.len() > MAX_IMPORT_FILE_BYTES {
+        return Err(DesktopError::InvalidInput(
+            "import payload exceeds 64 MiB limit".into(),
+        ));
     }
-    Err(DesktopError::InvalidInput(
-        "provide either base64 file contents or a local file path".into(),
-    ))
+    Ok(decoded)
 }
 
-fn read_optional_bytes(
-    data_b64: Option<&str>,
-    file_path: Option<&str>,
-) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    if data_b64.is_some_and(|s| !s.trim().is_empty())
-        || file_path.is_some_and(|s| !s.trim().is_empty())
-    {
-        Ok(Some(read_import_bytes(data_b64, file_path)?))
+fn read_optional_bytes(data_b64: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if data_b64.is_some_and(|s| !s.trim().is_empty()) {
+        Ok(Some(read_import_bytes(data_b64)?))
     } else {
         Ok(None)
     }
@@ -5819,7 +5942,7 @@ fn utf8_from_bytes(bytes: &[u8]) -> Result<Zeroizing<String>> {
 }
 
 fn parse_import_input(input: &ImportPreviewInput) -> Result<ImportBatch> {
-    let bytes = read_import_bytes(input.data_b64.as_deref(), input.file_path.as_deref())?;
+    let bytes = read_import_bytes(input.data_b64.as_deref())?;
     let limits = ImportLimits::default();
     let vname = input
         .vault_name
@@ -5839,8 +5962,7 @@ fn parse_import_input(input: &ImportPreviewInput) -> Result<ImportBatch> {
         ImportFormatDto::BitwardenJson => import_bitwarden_json(&utf8_from_bytes(&bytes)?)?,
         ImportFormatDto::BitwardenCsv => import_bitwarden_csv(&utf8_from_bytes(&bytes)?)?,
         ImportFormatDto::Kdbx => {
-            let keyfile =
-                read_optional_bytes(input.keyfile_b64.as_deref(), input.keyfile_path.as_deref())?;
+            let keyfile = read_optional_bytes(input.keyfile_b64.as_deref())?;
             let creds = KdbxCredentials {
                 password: input.password.as_deref().filter(|p| !p.is_empty()),
                 keyfile: keyfile.as_deref().map(Vec::as_slice),
@@ -6024,5 +6146,66 @@ fn map_backup_header(header: &BackupHeader) -> BackupHeaderDto {
         t_cost: header.t_cost,
         p_cost: header.p_cost,
         cipher: header.cipher.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{attachment_file_name, write_new_private_file};
+
+    #[test]
+    fn attachment_file_name_keeps_one_safe_component() {
+        assert_eq!(attachment_file_name("cert.pub"), "cert.pub");
+        assert_eq!(
+            attachment_file_name("../home/victim/.ssh/authorized_keys"),
+            "authorized_keys"
+        );
+        assert_eq!(
+            attachment_file_name("..\\..\\AppData\\evil.bat"),
+            "evil.bat"
+        );
+        assert_eq!(attachment_file_name("/etc/passwd"), "passwd");
+        assert_eq!(attachment_file_name(".bashrc"), "bashrc");
+        assert_eq!(attachment_file_name(".."), "attachment");
+        assert_eq!(attachment_file_name("dir/"), "attachment");
+        assert_eq!(attachment_file_name("C:evil\u{0}.txt"), "Cevil.txt");
+        assert_eq!(attachment_file_name("a<b>c:d\"e|f?g*h.txt"), "abcdefgh.txt");
+    }
+
+    #[test]
+    fn attachment_file_name_never_names_a_windows_device() {
+        assert_eq!(attachment_file_name("CON"), "_CON");
+        assert_eq!(attachment_file_name("nul.txt"), "_nul.txt");
+        assert_eq!(attachment_file_name("Aux.tar.gz"), "_Aux.tar.gz");
+        assert_eq!(attachment_file_name("com1.log"), "_com1.log");
+        assert_eq!(attachment_file_name("LPT9"), "_LPT9");
+        assert_eq!(attachment_file_name("COM\u{b9}.txt"), "_COM\u{b9}.txt");
+        assert_eq!(attachment_file_name("CONOUT$"), "_CONOUT$");
+        assert_eq!(attachment_file_name("PRN .txt"), "_PRN .txt");
+        assert_eq!(attachment_file_name("console.txt"), "console.txt");
+        assert_eq!(attachment_file_name("com10.txt"), "com10.txt");
+        assert_eq!(attachment_file_name("COM"), "COM");
+        assert_eq!(attachment_file_name("nulls.csv"), "nulls.csv");
+        assert_eq!(attachment_file_name("\u{e9}\u{e9}.txt"), "\u{e9}\u{e9}.txt");
+    }
+
+    #[test]
+    fn attachment_file_name_drops_trailing_dots_and_spaces() {
+        assert_eq!(attachment_file_name("report.pdf. . "), "report.pdf");
+        assert_eq!(attachment_file_name("notes..."), "notes");
+        assert_eq!(attachment_file_name(". . ."), "attachment");
+        assert_eq!(attachment_file_name("nul. "), "_nul");
+    }
+
+    #[test]
+    fn write_new_private_file_never_leaves_its_directory_or_replaces() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let directory = tmp.path().join("downloads");
+        let first = write_new_private_file(&directory, "a.txt", b"one").expect("first");
+        let second = write_new_private_file(&directory, "a.txt", b"two").expect("second");
+        assert_eq!(first, directory.join("a.txt"));
+        assert_eq!(second, directory.join("a (1).txt"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
     }
 }

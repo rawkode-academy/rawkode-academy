@@ -90,15 +90,16 @@ class _RecoveryPasskeyManagerState extends State<RecoveryPasskeyManager> {
     });
     final ctrl = widget.controller;
     try {
-      Future<String?> perform() => ctrl.bridge.manageRecoveryPasskey(
+      Future<RecoveryPasskeyResult> perform() => ctrl.bridge.manageRecoveryPasskey(
         action,
         current.revision,
         target: target,
       );
-      final handle = rotate
+      final outcome = rotate
           ? await ctrl.withRecoveryRotation(perform)
           : await perform();
       if (!mounted) return;
+      final handle = outcome.handle;
       if (action == RecoveryAction.test) {
         if (!current.handles.contains(handle)) {
           throw StateError('Unknown passkey');
@@ -111,7 +112,7 @@ class _RecoveryPasskeyManagerState extends State<RecoveryPasskeyManager> {
       setState(() {
         _set = updated;
         _message = rotate
-            ? 'Recovery updated. Save the new account fingerprint independently.'
+            ? recoveryUpdatedNotice(outcome.failedVaults)
             : 'Passkey added. Test it from another device before relying on it.';
       });
     } catch (e) {
@@ -205,4 +206,14 @@ class _RecoveryPasskeyManagerState extends State<RecoveryPasskeyManager> {
       ],
     );
   }
+}
+
+/// A recovery change takes effect even when some owned vaults could not be
+/// rotated, so those are named alongside the success, never as a failure.
+String recoveryUpdatedNotice(List<String> failedVaults) {
+  const updated =
+      'Recovery updated. Save the new account fingerprint independently.';
+  if (failedVaults.isEmpty) return updated;
+  return '$updated These vaults were not rotated; rotate them again: '
+      '${failedVaults.join('; ')}';
 }

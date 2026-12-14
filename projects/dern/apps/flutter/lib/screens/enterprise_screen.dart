@@ -159,6 +159,16 @@ class _EnterpriseScreenState extends State<EnterpriseScreen> {
                 key: const Key('shamir_secret_field'),
                 controller: _shamirSecretCtrl,
                 obscureText: true,
+                // Secrets must never reach keyboard learning or suggestions,
+                // even while they are shown.
+                keyboardType: TextInputType.visiblePassword,
+                textCapitalization: TextCapitalization.none,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                smartDashesType: SmartDashesType.disabled,
+                smartQuotesType: SmartQuotesType.disabled,
+                spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                 decoration: const InputDecoration(
                   labelText: 'Secret to split',
                 ),

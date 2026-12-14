@@ -10,7 +10,7 @@ use dern_core::vault::VaultRef;
 use dern_core::view::ViewItem;
 use zeroize::Zeroizing;
 
-use crate::items::to_core_rich;
+use crate::items::{EditedItem, restore_stored_passkey_keys, to_core_rich};
 use crate::{DernClient, DernError, ItemField, Result, RichItemInput};
 
 /// Summary of one queued offline mutation in the encrypted outbox.
@@ -119,7 +119,14 @@ impl DernClient {
             // New drafts never wait for network I/O. Only an edit to an
             // already publishing draft must wait for its acknowledgement.
             let publication = self.publishing.try_lock().ok();
-            let input = to_core_rich(item.ok_or_else(|| DernError::new("missing item"))?)?;
+            let mut input = to_core_rich(item.ok_or_else(|| DernError::new("missing item"))?)?;
+            // stage_item replaces the item this id names, or else the item
+            // with this name; restore the passkey keys from that one.
+            let name = input.name.clone();
+            let edited = item_id
+                .as_deref()
+                .map_or(EditedItem::Name(&name), EditedItem::Id);
+            restore_stored_passkey_keys(&engine, &vref, edited, &mut input).await;
             let entry = engine
                 .stage_item(
                     &vref,
@@ -136,7 +143,18 @@ impl DernClient {
                 let rich = item.ok_or_else(|| {
                     DernError::new("upsert offline write requires an item payload")
                 })?;
-                let core = to_core_rich(rich)?;
+                let mut core = to_core_rich(rich)?;
+                // An upsert with an id replaces that item in place; without
+                // one it creates a new item, which has no stored keys.
+                if let Some(ref existing_id) = item_id {
+                    restore_stored_passkey_keys(
+                        &engine,
+                        &vref,
+                        EditedItem::Id(existing_id),
+                        &mut core,
+                    )
+                    .await;
+                }
                 let mut pt = ItemPlaintext::new(core.name, core.kind);
                 pt.fields = core.fields;
                 pt.notes = core.notes;

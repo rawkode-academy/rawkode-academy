@@ -5,7 +5,7 @@
   "defs": {
     "main": {
       "type": "record",
-      "description": "Signed transition from an account's previous root and account keys to new keys. Public. Record key is r<seq>.",
+      "description": "Signed transition from an account's previous root and account keys to new keys. Public. Record key is r<seq>-<digest>, created once and never replaced; older records may use r<seq>.",
       "key": "any",
       "record": {
         "type": "object",

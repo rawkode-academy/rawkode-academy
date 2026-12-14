@@ -17,8 +17,37 @@ function setupWebAuthnDom(url = "https://github.com/settings/passkeys") {
       get: origGet
     }
   });
-  return { dom, win, origCreate, origGet };
+  // The page is handling a click, as a real passkey registration would be.
+  const userActivation = { isActive: true };
+  Object.defineProperty(win.navigator, "userActivation", { configurable: true, value: userActivation });
+  return { dom, win, origCreate, origGet, userActivation };
 }
+
+function stubCredentials(win: Window) {
+  const origCreate = vi.fn().mockResolvedValue({ id: "native-create", type: "public-key" });
+  const origGet = vi.fn().mockResolvedValue({ id: "native-get", type: "public-key" });
+  Object.defineProperty(win.navigator, "credentials", {
+    configurable: true,
+    value: { create: origCreate, get: origGet }
+  });
+  Object.defineProperty(win.navigator, "userActivation", {
+    configurable: true,
+    value: { isActive: true }
+  });
+  return { origCreate, origGet };
+}
+
+const createOptions: CredentialCreationOptions = {
+  publicKey: {
+    rp: { id: "github.com", name: "GitHub" },
+    user: { id: new Uint8Array([1]), name: "alice", displayName: "Alice" },
+    challenge: new Uint8Array([1, 2, 3]),
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }]
+  }
+};
+const getOptions: CredentialRequestOptions = {
+  publicKey: { rpId: "github.com", challenge: new Uint8Array([4, 5, 6]) }
+};
 
 describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fallback", () => {
   it("passes non-publicKey credential requests directly to original navigator.credentials", async () => {
@@ -68,9 +97,9 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
     const bridge = new IsolatedWebAuthnBridge(win, ui, backend);
     bridge.start();
 
-    // 1. excludeCredentials match must reject with InvalidStateError
-    await expect(
-      win.navigator.credentials.create({
+    // 1. excludeCredentials match rejects with InvalidStateError, but only after
+    // the user has approved the sheet: nothing is revealed before consent.
+    const excludedPromise = win.navigator.credentials.create({
         publicKey: {
           rp: { id: "github.com", name: "GitHub" },
           user: {
@@ -82,8 +111,22 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
           pubKeyCredParams: [{ type: "public-key", alg: -7 }],
           excludeCredentials: [{ type: "public-key", id: new Uint8Array([1, 2, 3, 4]) }]
         }
-      })
-    ).rejects.toThrow(/excludeCredentials/i);
+      });
+    let excludedSettled = false;
+    excludedPromise.then(
+      () => {
+        excludedSettled = true;
+      },
+      () => {
+        excludedSettled = true;
+      }
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(excludedSettled).toBe(false);
+    const excludedSheet = ui._getInternalShadowsForTest().passkey!;
+    (excludedSheet.querySelector('[data-action="dern-passkey-create"]') as HTMLButtonElement).click();
+    await expect(excludedPromise).rejects.toThrow(/excludeCredentials/i);
+    expect(backend.createPasskey).not.toHaveBeenCalled();
 
     // 2. Valid create() opens closed Shadow DOM sheet -> user clicks Save Passkey (UV=1)
     const createPromise = win.navigator.credentials.create({
@@ -188,5 +231,215 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
     const hwCred = await fallbackPromise;
     expect(origGet).toHaveBeenCalledTimes(1);
     expect(hwCred).toEqual({ id: "hw-cred-get", type: "public-key" });
+  });
+
+  it("answers a create() with an excluded credential like any other once the user cancels", async () => {
+    const { dom, win } = setupWebAuthnDom();
+    installMainWorldWebAuthnHook(win);
+    const ui = new ClosedShadowUi(dom.window.document, win, { requireTrustedEvent: false });
+    const backend: WebAuthnBackendClient = {
+      lookupPasskeysForRp: vi.fn().mockResolvedValue({
+        locked: false,
+        options: [
+          {
+            vault: "v",
+            itemId: "pk-existing",
+            name: "github.com (alice)",
+            rpId: "github.com",
+            userName: "alice",
+            credentialIdB64: "AQIDBA"
+          }
+        ]
+      }),
+      createPasskey: vi.fn(),
+      getPasskeyAssertion: vi.fn()
+    };
+    new IsolatedWebAuthnBridge(win, ui, backend).start();
+
+    const create = (excluded: Uint8Array<ArrayBuffer>) =>
+      win.navigator.credentials.create({
+        publicKey: {
+          rp: { id: "github.com", name: "GitHub" },
+          user: { id: new Uint8Array([1]), name: "alice", displayName: "Alice" },
+          challenge: new Uint8Array([1, 2, 3]),
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          excludeCredentials: [{ type: "public-key", id: excluded }]
+        }
+      });
+    const cancel = async (pending: Promise<unknown>) => {
+      await new Promise((r) => setTimeout(r, 15));
+      const sheet = ui._getInternalShadowsForTest().passkey!;
+      (sheet.querySelector(".dern-btn-ghost") as HTMLButtonElement).click();
+      return pending.then(
+        () => "resolved",
+        (err: Error) => `${err.name}: ${err.message}`
+      );
+    };
+
+    const held = await cancel(create(new Uint8Array([1, 2, 3, 4])));
+    const notHeld = await cancel(create(new Uint8Array([9, 9, 9, 9])));
+    expect(held).toMatch(/^NotAllowedError/);
+    expect(held).toBe(notHeld);
+  });
+
+  it("lets a top-level create() without user activation reach Dern, as browsers allow", async () => {
+    const { win, origCreate, userActivation } = setupWebAuthnDom();
+    userActivation.isActive = false;
+    installMainWorldWebAuthnHook(win);
+    const requests: unknown[] = [];
+    win.addEventListener("__dern_webauthn_req_v1__", (ev) => requests.push((ev as CustomEvent).detail));
+
+    const abort = new AbortController();
+    const pending = win.navigator.credentials.create({ ...createOptions, signal: abort.signal });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(requests).toHaveLength(1);
+    expect(origCreate).not.toHaveBeenCalled();
+    abort.abort();
+    await expect(pending).rejects.toThrow(/aborted/i);
+  });
+
+  it("leaves a nested frame's create() without user activation to the browser, in the hook and in the bridge", async () => {
+    const dom = new JSDOM(`<!doctype html><html><body><iframe id="pay"></iframe></body></html>`, {
+      url: "https://github.com/"
+    });
+    const frameWindow = (dom.window.document.getElementById("pay") as HTMLIFrameElement)
+      .contentWindow as unknown as Window;
+    const { origCreate } = stubCredentials(frameWindow);
+    Object.defineProperty(frameWindow.navigator, "userActivation", {
+      configurable: true,
+      value: { isActive: false }
+    });
+    Object.defineProperty(frameWindow.document, "featurePolicy", {
+      configurable: true,
+      value: { allowsFeature: () => true }
+    });
+    class FakeIntersectionObserver {}
+    class FakeIntersectionObserverEntry {}
+    Object.defineProperty(FakeIntersectionObserverEntry.prototype, "isVisible", { value: false });
+    Object.assign(frameWindow, {
+      IntersectionObserver: FakeIntersectionObserver,
+      IntersectionObserverEntry: FakeIntersectionObserverEntry
+    });
+    installMainWorldWebAuthnHook(frameWindow);
+    const requests: unknown[] = [];
+    frameWindow.addEventListener("__dern_webauthn_req_v1__", (ev) => requests.push((ev as CustomEvent).detail));
+
+    const cred = await frameWindow.navigator.credentials.create(createOptions);
+    expect(cred).toEqual({ id: "native-create", type: "public-key" });
+    expect(origCreate).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(0);
+
+    // A page that dispatches the bridge event itself gets the same answer.
+    const ui = new ClosedShadowUi(frameWindow.document, frameWindow, { requireTrustedEvent: false });
+    const backend: WebAuthnBackendClient = {
+      lookupPasskeysForRp: vi.fn().mockResolvedValue({ locked: false, options: [] }),
+      createPasskey: vi.fn(),
+      getPasskeyAssertion: vi.fn()
+    };
+    const bridge = new IsolatedWebAuthnBridge(frameWindow, ui, backend);
+    const replies: unknown[] = [];
+    frameWindow.addEventListener("__dern_webauthn_res_v1__:forged", (ev) => replies.push((ev as CustomEvent).detail));
+    await bridge.handleBridgeRequest({
+      requestId: "forged",
+      op: "create",
+      rpId: "github.com",
+      userName: "alice",
+      challengeB64: "AQID",
+      pubKeyCredParams: [-7]
+    });
+    expect(replies).toEqual([{ action: "fallback" }]);
+    expect(backend.lookupPasskeysForRp).not.toHaveBeenCalled();
+    expect(ui._getInternalShadowsForTest().passkey).toBeNull();
+  });
+
+  it("leaves WebAuthn in nested frames to the browser unless the embedder delegated it", async () => {
+    const dom = new JSDOM(`<!doctype html><html><body><iframe id="ad"></iframe></body></html>`, {
+      url: "https://github.com/"
+    });
+    const frameWindow = (dom.window.document.getElementById("ad") as HTMLIFrameElement)
+      .contentWindow as unknown as Window;
+    expect(frameWindow.top).not.toBe(frameWindow);
+    const { origCreate, origGet } = stubCredentials(frameWindow);
+    installMainWorldWebAuthnHook(frameWindow);
+    const requests: unknown[] = [];
+    frameWindow.addEventListener("__dern_webauthn_req_v1__", (ev) => requests.push(ev));
+
+    await frameWindow.navigator.credentials.create(createOptions);
+    await frameWindow.navigator.credentials.get(getOptions);
+    expect(origCreate).toHaveBeenCalledTimes(1);
+    expect(origGet).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(0);
+
+    // With publickey-credentials-get delegated to the frame, get() reaches Dern,
+    // but only where the browser can report whether Dern's sheet is visible.
+    Object.defineProperty(frameWindow.document, "featurePolicy", {
+      configurable: true,
+      value: { allowsFeature: (feature: string) => feature === "publickey-credentials-get" }
+    });
+    await frameWindow.navigator.credentials.get(getOptions);
+    expect(origGet).toHaveBeenCalledTimes(2);
+    expect(requests).toHaveLength(0);
+
+    class FakeIntersectionObserver {}
+    class FakeIntersectionObserverEntry {}
+    Object.defineProperty(FakeIntersectionObserverEntry.prototype, "isVisible", { value: false });
+    Object.assign(frameWindow, {
+      IntersectionObserver: FakeIntersectionObserver,
+      IntersectionObserverEntry: FakeIntersectionObserverEntry
+    });
+    const abort = new AbortController();
+    const pending = frameWindow.navigator.credentials.get({ ...getOptions, signal: abort.signal });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(requests).toHaveLength(1);
+    // Create is still not delegated.
+    await frameWindow.navigator.credentials.create(createOptions);
+    expect(origCreate).toHaveBeenCalledTimes(2);
+    expect(requests).toHaveLength(1);
+    abort.abort();
+    await expect(pending).rejects.toThrow(/aborted/i);
+  });
+
+  it("shows the passkey sign-in sheet at one fixed size whether or not Dern holds a credential", () => {
+    const dom = new JSDOM(`<!doctype html><html><body></body></html>`, { url: "https://github.com/login" });
+    const doc = dom.window.document;
+    const ui = new ClosedShadowUi(doc, dom.window as unknown as Window, { requireTrustedEvent: false });
+    const option = {
+      credentialIdB64: "AQID",
+      itemId: "gh",
+      vault: "v1",
+      name: "GitHub",
+      userName: "alice",
+      rpId: "github.com"
+    };
+    const states = [
+      { options: [], locked: false },
+      { options: [], locked: true },
+      { options: [option], locked: false },
+      { options: [option, { ...option, credentialIdB64: "BAUG", userName: "bob" }], locked: false }
+    ];
+    const outlines = states.map((state) => {
+      ui.showPasskeyGetSheet({
+        rpId: "github.com",
+        origin: "https://github.com",
+        options: state.options as never,
+        locked: state.locked,
+        onSelectPasskey: vi.fn(),
+        onHardwareFallback: vi.fn(),
+        onCancel: vi.fn()
+      });
+      // What the page can see: the host element, and the card's outline
+      // through hit testing.
+      const host = doc.querySelector("dern-ui-portal[data-dern-passkey]")!;
+      const shadow = ui._getInternalShadowsForTest().passkey!;
+      const card = shadow.querySelector(".dern-card")!;
+      const css = shadow.querySelector("style")!.textContent ?? "";
+      expect(css).toMatch(/\.dern-passkey-get\s*\{[^}]*height:\s*min\(280px/);
+      return { host: host.outerHTML, cardClass: card.className };
+    });
+    for (const outline of outlines) {
+      expect(outline).toEqual(outlines[0]);
+    }
+    expect(outlines[0]!.cardClass).toContain("dern-passkey-get");
+    ui.destroyAll();
   });
 });

@@ -10,6 +10,7 @@ import '../state/dern_controller.dart';
 import '../state/generator_settings.dart';
 import '../widgets/oauth_pending_card.dart';
 import '../widgets/privacy_shield_overlay.dart';
+import '../widgets/session_gate.dart';
 import 'generator_screen.dart';
 import 'import_export_screen.dart';
 import 'lock_screen.dart';
@@ -18,9 +19,10 @@ import 'vaults_screen.dart';
 import 'watchtower_screen.dart';
 import 'welcome_screen.dart';
 
-/// Top-level adaptive application shell managing lifecycle privacy shielding,
-/// idle timer activity tracking, status banners, Material You refresh, and
-/// 4-destination platform-native navigation.
+/// Top-level adaptive application shell forwarding lifecycle changes, status
+/// banners, Material You refresh, and 4-destination platform-native
+/// navigation. The privacy shield and activity tracking wrap the whole
+/// Navigator in `SessionGate`.
 class AppShell extends StatefulWidget {
   const AppShell({
     super.key,
@@ -41,6 +43,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   int _selectedIndex = 0;
   String? _lastShownError;
   String? _lastShownNotice;
+  DeviceStatus? _lastStatus;
   Timer? _bannerTick;
   ThemeController? _fallbackThemeCtrl;
   GeneratorSettingsController? _fallbackGenSettingsCtrl;
@@ -87,6 +90,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _lastStatus = widget.controller.status;
     widget.controller.addListener(_onControllerChanged);
     _bannerTick = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && widget.controller.security.hasPendingClipboardSecret) {
@@ -118,6 +122,25 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final err = widget.controller.error;
     final notice = widget.controller.notice;
     if (!mounted) return;
+    final status = widget.controller.status;
+    if (_lastStatus == DeviceStatus.unlocked && status != DeviceStatus.unlocked) {
+      // Locking swaps only this shell's body for the lock screen. Pop every
+      // route pushed above it too, such as the Devices pane with its
+      // add-device approval, so none stays usable after Dern locked. A reset
+      // to not set up keeps the routes SessionGate keeps, such as the PDS
+      // purge summary, which hold no vault secrets.
+      scheduleMicrotask(() {
+        final current = widget.controller.status;
+        if (!mounted || current == DeviceStatus.unlocked) return;
+        Navigator.of(context).popUntil(
+          (route) =>
+              route.isFirst ||
+              (current == DeviceStatus.notSetUp &&
+                  route.settings.name == SessionRouteObserver.keptOnResetRouteName),
+        );
+      });
+    }
+    _lastStatus = status;
     if (err != null && err != _lastShownError) {
       _lastShownError = err;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -311,14 +334,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               ),
           };
 
-          return Listener(
-            behavior: HitTestBehavior.translucent,
-            onPointerDown: (_) => ctrl.security.recordActivity(),
-            child: PrivacyShieldOverlay(
-              obscured: ctrl.security.isObscured,
-              child: screen,
-            ),
-          );
+          // The privacy shield, activity tracking and dismissal of pushed
+          // routes on lock live in SessionGate, above the whole Navigator.
+          return screen;
         },
       ),
     );

@@ -8,7 +8,9 @@ use clap::Subcommand;
 use dern_core::audit_log::AuditAction;
 use dern_core::encoding::hex;
 
-use crate::context::{Ctx, print_json, resolve_vault, sanitize_terminal, write_private_atomic};
+use crate::context::{
+    Ctx, print_json, print_warnings, resolve_vault, sanitize_terminal, write_private_atomic,
+};
 
 /// Signed team audit log subcommands (`dern audit-log ...`).
 #[derive(Subcommand)]
@@ -24,7 +26,8 @@ pub enum AuditLogCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Strictly verify sequence continuity, SHA-256 hash chain, and ML-DSA-65 signatures.
+    /// Verify sequence continuity, SHA-256 hash chain, and ML-DSA-65 signatures,
+    /// reporting entries left off the chain as warnings.
     Verify {
         /// Vault name or reference.
         vault: String,
@@ -36,6 +39,13 @@ pub enum AuditLogCommand {
         /// Optional output file path (written atomically with mode 0600). Writes stdout if omitted.
         #[arg(long = "out-file", short = 'o')]
         out_file: Option<PathBuf>,
+    },
+    /// Accept the vault's audit log as it now stands after a reported
+    /// rollback (an entry this device verified before was deleted) has been
+    /// looked into, so list, verify and export work again.
+    ResetHead {
+        /// Vault name or reference.
+        vault: String,
     },
     /// Append a signed, hash-chained audit event to a vault's audit log.
     Append {
@@ -65,6 +75,7 @@ pub async fn run(ctx: &Ctx, cmd: AuditLogCommand) -> Result<i32> {
         AuditLogCommand::Export { vault, out_file } => {
             export_chain(ctx, &engine, &vault, out_file.as_deref()).await
         }
+        AuditLogCommand::ResetHead { vault } => reset_head(ctx, &engine, &vault).await,
         AuditLogCommand::Append {
             vault,
             action,
@@ -84,6 +95,7 @@ async fn list_events(
     let filter_action = action.map(AuditAction::parse).transpose()?;
     let vref = resolve_vault(engine, vault).await?;
     let chain = engine.audit_log(&vref).await?;
+    print_warnings(chain.warnings());
     let mut entries: Vec<_> = chain
         .entries()
         .iter()
@@ -115,8 +127,7 @@ async fn list_events(
         let target_str = e
             .target
             .as_deref()
-            .map(|t| format!("  target={}", sanitize_terminal(t)))
-            .unwrap_or_default();
+            .map_or_default(|t| format!("  target={}", sanitize_terminal(t)));
         let hash_hex = hex(&e.entry_hash());
         let short_hash = &hash_hex[..16.min(hash_hex.len())];
         println!(
@@ -134,6 +145,7 @@ async fn list_events(
 async fn verify_chain(ctx: &Ctx, engine: &crate::context::DernEngine, vault: &str) -> Result<i32> {
     let vref = resolve_vault(engine, vault).await?;
     let chain = engine.audit_log(&vref).await?;
+    print_warnings(chain.warnings());
     let head_hash = chain.head_hash().map(|h| hex(&h));
     let head_seq = chain.head().map(|e| e.seq);
     if ctx.is_json() {
@@ -143,6 +155,7 @@ async fn verify_chain(ctx: &Ctx, engine: &crate::context::DernEngine, vault: &st
             "entryCount": chain.len(),
             "headSeq": head_seq,
             "headHash": head_hash,
+            "warnings": chain.warnings(),
         }))?;
     } else {
         println!(
@@ -163,7 +176,9 @@ async fn export_chain(
     out_file: Option<&std::path::Path>,
 ) -> Result<i32> {
     let vref = resolve_vault(engine, vault).await?;
-    let jsonl = engine.export_audit_jsonl(&vref).await?;
+    let chain = engine.audit_log(&vref).await?;
+    print_warnings(chain.warnings());
+    let jsonl = chain.to_jsonl();
     if let Some(path) = out_file {
         write_private_atomic(path, jsonl.as_bytes())?;
         let line_count = jsonl.lines().count();
@@ -189,6 +204,32 @@ async fn export_chain(
         print_json(&serde_json::Value::Array(records))?;
     } else {
         print!("{jsonl}");
+    }
+    Ok(0)
+}
+
+async fn reset_head(ctx: &Ctx, engine: &crate::context::DernEngine, vault: &str) -> Result<i32> {
+    let vref = resolve_vault(engine, vault).await?;
+    let chain = engine.reset_audit_head(&vref).await?;
+    print_warnings(chain.warnings());
+    let head_hash = chain.head_hash().map(|h| hex(&h));
+    let head_seq = chain.head().map(|e| e.seq);
+    if ctx.is_json() {
+        print_json(&serde_json::json!({
+            "vault": chain.vault(),
+            "entryCount": chain.len(),
+            "headSeq": head_seq,
+            "headHash": head_hash,
+            "warnings": chain.warnings(),
+        }))?;
+    } else {
+        println!(
+            "Accepted {} audit entry(ies) for {} as they now stand (head seq={:?}, hash={}).",
+            chain.len(),
+            sanitize_terminal(chain.vault()),
+            head_seq,
+            head_hash.as_deref().unwrap_or("-"),
+        );
     }
     Ok(0)
 }

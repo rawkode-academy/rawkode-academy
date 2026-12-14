@@ -231,6 +231,14 @@ pub struct VaultAuditInput {
     pub vault_name: String,
     /// Latest decrypted items keyed by `item_id`.
     pub items: BTreeMap<String, ItemPlaintext>,
+    /// Revision of each item in `items`, keyed by `item_id`: the hex of the
+    /// first eight bytes of its signed record digest.
+    ///
+    /// Every write, including the re-encryption that flags items after a
+    /// member removal, makes a new record with a new digest, even when two
+    /// records share a version number. Item finding dismissals carry the
+    /// revision, so a dismissal never hides an alert raised by a later write.
+    pub item_revisions: BTreeMap<String, String>,
     /// Expired member grants (`did -> expired_at`) pending `sweep`.
     pub expired_grants: BTreeMap<String, u64>,
     /// Revoked member device alerts pending `sweep_auto`.
@@ -265,6 +273,11 @@ impl VaultAuditInput {
             .iter()
             .map(|(id, item)| (id.clone(), item.plaintext.clone()))
             .collect();
+        let item_revisions = view
+            .latest
+            .iter()
+            .map(|(id, item)| (id.clone(), item_revision(&item.record.digest())))
+            .collect();
         let unconfirmed_members = view
             .log
             .members()
@@ -276,6 +289,7 @@ impl VaultAuditInput {
             vault: view.vault.clone(),
             vault_name: view.name.clone(),
             items,
+            item_revisions,
             expired_grants: view.expired_grants.clone(),
             revocation_alerts: view.revocation_alerts.clone(),
             unconfirmed_members,
@@ -430,10 +444,11 @@ async fn audit_with_checker(
             match status {
                 BreachStatus::Breached { count } => {
                     ctx.findings.push(WatchtowerFinding {
-                        dismissal_id: format!(
-                            "breached:{}:{}",
-                            meta.location.vault.as_str(),
-                            meta.location.item_id
+                        dismissal_id: item_dismissal_id(
+                            "breached",
+                            &meta.location.vault,
+                            &meta.location.item_id,
+                            &meta.item_revision,
                         ),
                         category: WatchtowerCategory::BreachedPassword,
                         severity: WatchtowerSeverity::Critical,
@@ -482,6 +497,7 @@ async fn audit_with_checker(
 
 struct PasswordItemMeta {
     location: AuditedItemLocation,
+    item_revision: String,
     item_kind: String,
     primary_domain: Option<String>,
 }
@@ -560,6 +576,29 @@ fn has_matching_passkey(
     standalone_passkeys.contains(&(domain_lower, String::new()))
 }
 
+/// Revision tag of one signed item record: the hex of the first eight bytes
+/// of its digest. The digest covers the ciphertext, so the tag reveals
+/// nothing about the password.
+fn item_revision(record_digest: &[u8; 32]) -> String {
+    hex(&record_digest[..8])
+}
+
+/// Builds the dismissal ID of a finding about one item's current content.
+///
+/// The ID carries the item's record revision, so a dismissal covers only the
+/// record the user saw. A later write that raises the same kind of alert (a
+/// new password, or the rotation flag set again after another member
+/// removal) gets a new ID and is shown again, even when the writer reuses
+/// the dismissed record's version number.
+fn item_dismissal_id(
+    category: &str,
+    vault: &VaultRef,
+    item_id: &str,
+    item_revision: &str,
+) -> String {
+    format!("{category}:{}:{item_id}:r{item_revision}", vault.as_str())
+}
+
 fn short_url_hash(url: &str) -> String {
     hex(&sha256(url.as_bytes())[..8])
 }
@@ -572,7 +611,7 @@ fn collect_local_findings<'a>(
 ) -> (AuditCollector, Vec<(PasswordItemMeta, &'a str)>) {
     let mut ctx = AuditCollector::default();
     let mut reuse_detector = ReuseDetector::new();
-    let mut reuse_meta_by_loc: BTreeMap<(VaultRef, String), (String, Option<String>)> =
+    let mut reuse_meta_by_loc: BTreeMap<(VaultRef, String), (String, Option<String>, String)> =
         BTreeMap::new();
     let mut password_entries: Vec<(PasswordItemMeta, &'a str)> = Vec::new();
     let standalone_passkeys = collect_standalone_passkeys(&input.vaults, config.include_archived);
@@ -584,6 +623,11 @@ fn collect_local_findings<'a>(
                 continue;
             }
             ctx.total_items_audited += 1;
+            let item_revision = vault
+                .item_revisions
+                .get(item_id)
+                .cloned()
+                .unwrap_or_default();
 
             let location = AuditedItemLocation {
                 vault: vault.vault.clone(),
@@ -619,6 +663,7 @@ fn collect_local_findings<'a>(
                 emit_weak_password_finding(
                     &mut ctx.findings,
                     &location,
+                    &item_revision,
                     pt,
                     &pw_audit,
                     primary_domain.as_deref(),
@@ -627,11 +672,16 @@ fn collect_local_findings<'a>(
                 reuse_detector.insert(location.clone(), pw);
                 reuse_meta_by_loc.insert(
                     (vault.vault.clone(), item_id.clone()),
-                    (pt.kind.as_str().to_owned(), primary_domain.clone()),
+                    (
+                        pt.kind.as_str().to_owned(),
+                        primary_domain.clone(),
+                        item_revision.clone(),
+                    ),
                 );
                 password_entries.push((
                     PasswordItemMeta {
                         location: location.clone(),
+                        item_revision: item_revision.clone(),
                         item_kind: pt.kind.as_str().to_owned(),
                         primary_domain: primary_domain.clone(),
                     },
@@ -766,10 +816,11 @@ fn collect_local_findings<'a>(
 
             if item_needs_rotation(pt) {
                 ctx.findings.push(WatchtowerFinding {
-                    dismissal_id: format!(
-                        "needs_rotation:{}:{}",
-                        vault.vault.as_str(),
-                        item_id
+                    dismissal_id: item_dismissal_id(
+                        "needs_rotation",
+                        &vault.vault,
+                        item_id,
+                        &item_revision,
                     ),
                     category: WatchtowerCategory::NeedsRotation,
                     severity: WatchtowerSeverity::High,
@@ -894,13 +945,13 @@ fn collect_local_findings<'a>(
         for loc in &locs {
             let peers: Vec<AuditedItemLocation> =
                 locs.iter().filter(|other| *other != loc).cloned().collect();
-            let (item_kind, service_domain) = reuse_meta_by_loc
+            let (item_kind, service_domain, item_revision) = reuse_meta_by_loc
                 .get(&(loc.vault.clone(), loc.item_id.clone()))
                 .cloned()
-                .unwrap_or_else(|| ("#Login".to_owned(), None));
+                .unwrap_or_else(|| ("#Login".to_owned(), None, String::new()));
             let cross_vault = peers.iter().any(|p| p.vault != loc.vault);
             ctx.findings.push(WatchtowerFinding {
-                dismissal_id: format!("reused:{}:{}", loc.vault.as_str(), loc.item_id),
+                dismissal_id: item_dismissal_id("reused", &loc.vault, &loc.item_id, &item_revision),
                 category: WatchtowerCategory::ReusedPassword,
                 severity: WatchtowerSeverity::High,
                 title: format!("Reused password on {}", loc.item_name),
@@ -946,6 +997,7 @@ fn collect_local_findings<'a>(
 fn emit_weak_password_finding(
     findings: &mut Vec<WatchtowerFinding>,
     location: &AuditedItemLocation,
+    item_revision: &str,
     pt: &ItemPlaintext,
     audit: &PasswordAudit,
     primary_domain: Option<&str>,
@@ -982,10 +1034,11 @@ fn emit_weak_password_finding(
         )
     };
     findings.push(WatchtowerFinding {
-        dismissal_id: format!(
-            "weak_password:{}:{}",
-            location.vault.as_str(),
-            location.item_id
+        dismissal_id: item_dismissal_id(
+            "weak_password",
+            &location.vault,
+            &location.item_id,
+            item_revision,
         ),
         category: WatchtowerCategory::WeakPassword,
         severity,
@@ -1443,6 +1496,7 @@ mod tests {
                         ("i-card".into(), card),
                         ("i-pass".into(), passport),
                     ]),
+                    item_revisions: BTreeMap::new(),
                     expired_grants: BTreeMap::new(),
                     revocation_alerts: Vec::new(),
                     unconfirmed_members: Vec::new(),
@@ -1451,6 +1505,7 @@ mod tests {
                     vault: v_team,
                     vault_name: "Team".into(),
                     items: BTreeMap::from([("i-gl".into(), gl), ("i-dl".into(), licence)]),
+                    item_revisions: BTreeMap::new(),
                     expired_grants: BTreeMap::from([("did:plc:bob".into(), now - 60)]),
                     revocation_alerts: vec![RevocationAlert {
                         did: "did:plc:carol".into(),
@@ -1572,6 +1627,7 @@ mod tests {
                         ("i-login".into(), login),
                         ("i-pk".into(), standalone_pk),
                     ]),
+                    item_revisions: BTreeMap::new(),
                     expired_grants: BTreeMap::new(),
                     revocation_alerts: Vec::new(),
                     unconfirmed_members: Vec::new(),
@@ -1584,6 +1640,72 @@ mod tests {
         );
         assert_eq!(report.summary.expired_or_expiring_documents, 1);
         assert_eq!(report.summary.passkey_upgrades, 0);
+    }
+
+    #[test]
+    fn item_dismissals_do_not_hide_alerts_from_a_later_item_revision() {
+        let mut first = ItemPlaintext::new("Shared Login", ItemType::parse("#Login").unwrap());
+        first.fields.insert("password".into(), "password".into());
+        first.needs_rotation = true;
+        let mut second = ItemPlaintext::new("Other Login", ItemType::parse("#Login").unwrap());
+        second.fields.insert("password".into(), "password".into());
+        let input_at = |revision: &str, dismissals: BTreeSet<String>| WatchtowerInput {
+            vaults: vec![VaultAuditInput {
+                vault: vault("team"),
+                vault_name: "Team".into(),
+                items: BTreeMap::from([
+                    ("i-shared".into(), first.clone()),
+                    ("i-other".into(), second.clone()),
+                ]),
+                item_revisions: BTreeMap::from([
+                    ("i-shared".into(), revision.to_owned()),
+                    ("i-other".into(), "00000000000000aa".to_owned()),
+                ]),
+                expired_grants: BTreeMap::new(),
+                revocation_alerts: Vec::new(),
+                unconfirmed_members: Vec::new(),
+            }],
+            oauth_sessions: Vec::new(),
+            dismissals,
+            now: 1_700_000_000,
+        };
+        let config = WatchtowerConfig::default();
+        let shared_findings = |report: &WatchtowerReport| -> Vec<WatchtowerCategory> {
+            report
+                .findings
+                .iter()
+                .filter(|finding| finding.item_id.as_deref() == Some("i-shared"))
+                .map(|finding| finding.category)
+                .collect()
+        };
+
+        let seen = audit_local(&input_at("1111111111111111", BTreeSet::new()), &config);
+        let seen_categories = shared_findings(&seen);
+        for category in [
+            WatchtowerCategory::WeakPassword,
+            WatchtowerCategory::ReusedPassword,
+            WatchtowerCategory::NeedsRotation,
+        ] {
+            assert!(
+                seen_categories.contains(&category),
+                "{category:?} not raised"
+            );
+        }
+        let dismissals: BTreeSet<String> = seen
+            .findings
+            .iter()
+            .filter(|finding| finding.item_id.as_deref() == Some("i-shared"))
+            .map(|finding| finding.dismissal_id.clone())
+            .collect();
+
+        let dismissed = audit_local(&input_at("1111111111111111", dismissals.clone()), &config);
+        assert_eq!(shared_findings(&dismissed), [] as [WatchtowerCategory; 0]);
+
+        // A later write (a new password, or the rotation flag set again by a
+        // later member removal) is a new record revision and is shown again.
+        let rewritten = audit_local(&input_at("2222222222222222", dismissals), &config);
+        assert_eq!(shared_findings(&rewritten), seen_categories);
+        assert_eq!(rewritten.summary.dismissed_count, 0);
     }
 
     #[derive(Clone)]
@@ -1736,5 +1858,76 @@ mod tests {
             .await;
         assert_eq!(second.summary.unconfirmed_members, 0);
         assert_eq!(second.summary.dismissed_count, 1);
+    }
+
+    #[tokio::test]
+    async fn item_dismissals_do_not_hide_a_different_record_at_the_same_version() {
+        use std::sync::atomic::AtomicU64;
+
+        let now = Arc::new(AtomicU64::new(1_780_000_000));
+        let (bob, team) = setup_shared_vault_for_bob(&now).await;
+        let view = bob.open_vault(&team).await.unwrap();
+        let (item_id, item) = view
+            .latest
+            .iter()
+            .find(|(_, item)| item.plaintext.name == "Cloudflare")
+            .map(|(id, item)| (id.clone(), item.clone()))
+            .unwrap();
+        let engine =
+            WatchtowerEngine::with_checker(WatchtowerConfig::default(), Arc::new(MockChecker));
+        let audit_view = |view: VaultView, dismissals: BTreeSet<String>| {
+            let input = WatchtowerInput {
+                vaults: vec![VaultAuditInput::from_view_with_confirmed(
+                    &view,
+                    &bob.identity().did,
+                    &BTreeSet::new(),
+                )],
+                oauth_sessions: Vec::new(),
+                dismissals,
+                now: 1_780_000_000,
+            };
+            let engine = &engine;
+            async move { engine.audit(&input).await }
+        };
+        let item_findings = |report: &WatchtowerReport| -> Vec<WatchtowerCategory> {
+            report
+                .findings
+                .iter()
+                .filter(|finding| finding.item_id.as_deref() == Some(item_id.as_str()))
+                .map(|finding| finding.category)
+                .collect()
+        };
+
+        let seen = audit_view(view.clone(), BTreeSet::new()).await;
+        let seen_categories = item_findings(&seen);
+        assert!(seen_categories.contains(&WatchtowerCategory::BreachedPassword));
+        assert!(seen_categories.contains(&WatchtowerCategory::WeakPassword));
+        let dismissals: BTreeSet<String> = seen
+            .findings
+            .iter()
+            .filter(|finding| finding.item_id.as_deref() == Some(item_id.as_str()))
+            .map(|finding| finding.dismissal_id.clone())
+            .collect();
+        let dismissed = audit_view(view.clone(), dismissals.clone()).await;
+        assert_eq!(item_findings(&dismissed), [] as [WatchtowerCategory; 0]);
+
+        // A writer seals a different record for the item at the same version,
+        // as a concurrent write that wins on digest does.
+        let mut resealed = view.clone();
+        let latest = resealed.latest.get_mut(&item_id).unwrap();
+        latest.record.nonce = vec![7; latest.record.nonce.as_slice().len()].into();
+        assert_eq!(latest.record.version, item.record.version);
+        assert_ne!(latest.record.digest(), item.record.digest());
+
+        // Alerts about the record's content come back; alerts about the
+        // service, such as missing two-factor, stay dismissed.
+        let rewritten = audit_view(resealed, dismissals).await;
+        assert_eq!(
+            item_findings(&rewritten),
+            [
+                WatchtowerCategory::BreachedPassword,
+                WatchtowerCategory::WeakPassword
+            ]
+        );
     }
 }

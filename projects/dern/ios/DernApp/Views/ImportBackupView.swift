@@ -44,11 +44,20 @@ struct ImportBackupView: View {
 
     @State private var backupExportPassword = ""
     @State private var backupExportConfirm = ""
+    @State private var backupReauthPassphrase = ""
     @State private var exportedBackupData: Data?
     @State private var exportingBackupFile = false
 
+    /// The backup password is chosen here, so exporting needs the current
+    /// unlock secret: this passphrase, or Face ID for a Secure Enclave key.
+    private var backupNeedsPassphrase: Bool {
+        model.unlockMethod != .deviceKey
+    }
+
     @State private var sensitiveExportFormat = "csv"
     @State private var acknowledgePlaintextRisk = false
+    /// Off by default so a CSV export neutralises spreadsheet formulas.
+    @State private var exactCsvExport = false
     @State private var sensitiveExportData: Data?
     @State private var exportingSensitiveFile = false
     @State private var showingPassphrasePrompt = false
@@ -198,9 +207,14 @@ struct ImportBackupView: View {
                     .foregroundStyle(.secondary)
                 SecureField("Backup Password (min 8 chars)", text: $backupExportPassword)
                 SecureField("Confirm Backup Password", text: $backupExportConfirm)
+                if backupNeedsPassphrase {
+                    SecureField("Current Local Passphrase", text: $backupReauthPassphrase)
+                }
                 Button {
+                    let reauth = backupNeedsPassphrase ? backupReauthPassphrase : nil
+                    backupReauthPassphrase = ""
                     Task {
-                        if let bytes = await model.exportDernBackup(password: backupExportPassword) {
+                        if let bytes = await model.exportDernBackup(password: backupExportPassword, passphrase: reauth) {
                             exportedBackupData = bytes
                             exportingBackupFile = true
                             backupExportPassword = ""
@@ -210,7 +224,12 @@ struct ImportBackupView: View {
                 } label: {
                     Label("Export Encrypted .dern-backup", systemImage: "lock.doc.fill")
                 }
-                .disabled(backupExportPassword.count < 8 || backupExportPassword != backupExportConfirm || model.busy)
+                .disabled(
+                    backupExportPassword.count < 8
+                        || backupExportPassword != backupExportConfirm
+                        || (backupNeedsPassphrase && backupReauthPassphrase.isEmpty)
+                        || model.busy
+                )
             }
 
             Section("Unencrypted Plaintext & Passkey Export (Dangerous)") {
@@ -220,6 +239,9 @@ struct ImportBackupView: View {
                     Text("Passkeys (CXF)").tag("cxf")
                 }
                 .pickerStyle(.segmented)
+                if sensitiveExportFormat == "csv" {
+                    Toggle("Exact values for another password manager (never open the file in a spreadsheet)", isOn: $exactCsvExport)
+                }
                 Toggle("I understand this export exposes unencrypted secrets or passkey private keys on disk.", isOn: $acknowledgePlaintextRisk)
                 Button("Authenticate & Export", role: .destructive) {
                     if model.unlockMethod == .deviceKey {
@@ -320,7 +342,8 @@ struct ImportBackupView: View {
         } else if let res = await model.exportPlaintextAfterReauth(
             format: sensitiveExportFormat,
             passphrase: passphrase,
-            acknowledgedRisk: acknowledgePlaintextRisk
+            acknowledgedRisk: acknowledgePlaintextRisk,
+            exactCsv: exactCsvExport
         ) {
             sensitiveExportData = Data(res.contents.utf8)
             exportingSensitiveFile = true

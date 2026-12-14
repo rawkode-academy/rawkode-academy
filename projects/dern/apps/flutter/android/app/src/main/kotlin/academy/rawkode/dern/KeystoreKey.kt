@@ -83,19 +83,25 @@ internal class AndroidKeystoreWrapper(
                 "No screen lock or biometric credential is enrolled on this device. Set up a PIN, pattern, password, or biometric in Android Settings, or choose Local passphrase instead.",
             )
         }
-        val effectiveBiometricOnly = biometricOnly && strongBiometricAvailable
+        // Never fall back to a key that the device PIN unlocks and that
+        // survives a new biometric enrolment: the user asked for more.
+        if (biometricOnly && !strongBiometricAvailable) {
+            throw IllegalStateException(
+                "This device has no strong (Class 3) biometric enrolled, so the key cannot be bound to your current biometrics. Enrol a strong biometric in Android Settings, or turn off \"Require re-pairing if biometrics change\".",
+            )
+        }
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val alias = "$ALIAS_PREFIX-${UUID.randomUUID()}"
         val tmp = File(file.path + ".tmp")
         try {
             val sealed = sealNewDeviceKey(
                 alias = alias,
-                biometricOnly = effectiveBiometricOnly,
+                biometricOnly = biometricOnly,
                 key = key,
             )
             val env = encodeEnvelope(
                 alias = alias,
-                biometricOnly = effectiveBiometricOnly,
+                biometricOnly = biometricOnly,
                 timeBoundAuth = sealed.timeBoundAuth,
                 iv = sealed.iv,
                 sealed = sealed.sealed,

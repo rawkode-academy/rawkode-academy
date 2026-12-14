@@ -20,7 +20,7 @@ use crate::ports::{
     Clock, IndexedItemMeta, ItemIndexFilter, Network, OfflineWriteOp, OutboxStore, PendingWrite,
     RecordPrecondition, RotationStore, SpacePolicy, TravelStore, TrustStore, VaultCacheStore,
 };
-use crate::records::{BlobRecord, ItemRecord};
+use crate::records::{BlobRecord, ItemRecord, RawRecord};
 use crate::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData, PassThrough};
 use crate::vault::VaultRef;
 use crate::view::{self, VaultView, ViewItem};
@@ -134,6 +134,9 @@ pub struct CompactionReport {
     pub purged_tombstones: usize,
     /// Orphaned blob metadata records deleted from own repo.
     pub deleted_blobs: usize,
+    /// Writers' tombstones rewritten as this owner's, so their retention
+    /// period runs from now by this device's clock.
+    pub adopted_tombstones: usize,
 }
 
 /// Competing concurrent branches detected for one item in [`VaultView::conflicts`].
@@ -234,6 +237,48 @@ async fn has_pending_rotation<S: RotationStore>(trust: &S, vault: &VaultRef) -> 
     Ok(trust.pending_rotation(vault).await?.is_some())
 }
 
+/// One item for [`Engine::import_items`].
+#[derive(Debug, Clone)]
+pub struct BatchItem {
+    /// The item to create or replace by name.
+    pub input: RichItemInput,
+    /// The source item it came from, whose past passwords and timestamps
+    /// carry over, as in [`Engine::import_item`].
+    pub source: Option<ItemPlaintext>,
+    /// Files to encrypt, upload and attach to the item.
+    pub attachments: Vec<BatchAttachment>,
+}
+
+/// A file to attach in [`Engine::import_items`].
+#[derive(Clone)]
+pub struct BatchAttachment {
+    /// File name shown to the user.
+    pub filename: String,
+    /// MIME type.
+    pub mime_type: String,
+    /// Plaintext file contents, wiped on drop.
+    pub data: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for BatchAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchAttachment")
+            .field("filename", &self.filename)
+            .field("mime_type", &self.mime_type)
+            .field("size", &self.data.len())
+            .finish()
+    }
+}
+
+/// What [`Engine::import_items`] wrote for one item.
+#[derive(Debug, Clone)]
+pub struct BatchWrite {
+    /// The item version written, already holding `attachments`.
+    pub record: ItemRecord,
+    /// The attachments uploaded for it, in the order given.
+    pub attachments: Vec<AttachmentRef>,
+}
+
 impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     // ─── Items ──────────────────────────────────────────────────────────────
 
@@ -257,40 +302,104 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(())
     }
 
+    /// Writes `plaintext` as the next version of `item_id`. See
+    /// [`Self::write_version_synced`].
     pub(super) async fn write_version(
         &self,
         view: &VaultView,
         item_id: &str,
         plaintext: &ItemPlaintext,
     ) -> Result<ItemRecord> {
-        self.require_item_writer(view)?;
-        let now = self.clock.now();
-        let (version, prev) = match view.latest.get(item_id) {
-            Some(cur) => (next_version(cur.record.version)?, Some(cur.record.digest())),
-            None => (1, None),
-        };
-        let rec = item::seal(
-            &SealItem {
-                vault: &view.vault,
-                item_id,
-                epoch: view.epoch(),
-                key: view.current_key()?,
-                version,
-                prev,
-                created_at: Some(now),
-                author: &self.author(),
-            },
-            self.me.device.signer(),
-            plaintext,
-        )?;
-        self.put_record(
-            &view.vault,
-            &Self::record(nsid::ITEM, ItemRecord::rkey_for(item_id, version), &rec),
-        )
-        .await?;
-        self.update_item_index_after_write(view, &rec, plaintext)
-            .await?;
-        Ok(rec)
+        Ok(self
+            .write_version_synced(view, item_id, plaintext, true)
+            .await?
+            .0)
+    }
+
+    /// Writes `plaintext` as the next version of `item_id` on top of the
+    /// newest version in `view`.
+    ///
+    /// The write is create-only: another device of this account that wrote
+    /// the same version first is never replaced (which would leave that
+    /// device refusing the vault as a rollback). Instead the vault is synced
+    /// again and `plaintext` is written as the version after the one that
+    /// won, so the other write stays in the item's history and this one is
+    /// the latest (last writer wins). This repeats at most
+    /// [`MAX_WRITE_CONFLICT_RETRIES`] times. Returns the written record and,
+    /// if the vault had to be synced again, the fresh view it was written
+    /// on. With `index` false the local item index is left for the caller
+    /// to refresh.
+    pub(super) async fn write_version_synced(
+        &self,
+        view: &VaultView,
+        item_id: &str,
+        plaintext: &ItemPlaintext,
+        index: bool,
+    ) -> Result<(ItemRecord, Option<VaultView>)> {
+        let mut fresh: Option<VaultView> = None;
+        let mut conflicts = 0usize;
+        loop {
+            let current = fresh.as_ref().unwrap_or(view);
+            self.require_item_writer(current)?;
+            let now = self.clock.now();
+            let (version, prev) = match current.latest.get(item_id) {
+                Some(cur) => (next_version(cur.record.version)?, Some(cur.record.digest())),
+                None => (1, None),
+            };
+            let rec = item::seal(
+                &SealItem {
+                    vault: &current.vault,
+                    item_id,
+                    epoch: current.epoch(),
+                    key: current.current_key()?,
+                    version,
+                    prev,
+                    created_at: Some(now),
+                    author: &self.author(),
+                },
+                self.me.device.signer(),
+                plaintext,
+            )?;
+            let raw = Self::record(nsid::ITEM, ItemRecord::rkey_for(item_id, version), &rec);
+            match self
+                .put_record_if_match(&current.vault, &raw, RecordPrecondition::MustNotExist)
+                .await
+            {
+                Ok(_) => {
+                    if index {
+                        self.update_item_index_after_write(current, &rec, plaintext)
+                            .await?;
+                    }
+                    return Ok((rec, fresh));
+                }
+                Err(
+                    e @ Error::Port {
+                        port: "conflict", ..
+                    },
+                ) => {
+                    conflicts += 1;
+                    if conflicts > MAX_WRITE_CONFLICT_RETRIES {
+                        return Err(e);
+                    }
+                    let synced = self.open_for_write(&current.vault).await?;
+                    // A retried request can land and then report a conflict
+                    // on its own record: that write is done.
+                    if synced
+                        .latest
+                        .get(item_id)
+                        .is_some_and(|i| i.record.digest() == rec.digest())
+                    {
+                        if index {
+                            self.update_item_index_after_write(&synced, &rec, plaintext)
+                                .await?;
+                        }
+                        return Ok((rec, Some(synced)));
+                    }
+                    fresh = Some(synced);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub(super) async fn update_item_index_after_write(
@@ -334,11 +443,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     fn owner_item_names(view: &VaultView) -> BTreeSet<String> {
         view.items()
             .into_iter()
-            .filter(|(_, i)| {
-                !i.plaintext.kind.is_internal()
-                    && view.log.role_during(&i.record.author.did, i.record.epoch)
-                        == Some(Role::Owner)
-            })
+            .filter(|(_, i)| !i.plaintext.kind.is_internal() && view.is_owner_authored(i))
             .map(|(name, _)| name.to_owned())
             .collect()
     }
@@ -643,6 +748,142 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .await
     }
 
+    /// Writes many items into one vault with a single sync, for imports.
+    ///
+    /// Like [`Self::import_item`] for each entry, in order: names starting
+    /// with `.` and internal types are refused, links are never followed,
+    /// and each item is validated against the vault's config together with
+    /// the items written before it. Instead of syncing the whole vault
+    /// before every item, the vault is synced once (and again every
+    /// 100 items or 60 seconds, so a membership change or key rotation made
+    /// meanwhile is noticed) and each version is written create-only on top
+    /// of the last; if another device wrote the
+    /// same version first, the vault is synced again and the write retried
+    /// on top of it. An entry's attachments are encrypted and uploaded
+    /// (blob record first, as [`Self::attach_imported_file`] does) and land
+    /// in the item's single new version.
+    ///
+    /// When `head` is given, the batch stops with [`Error::NotAuthorized`]
+    /// if the vault's membership log is not at `head`, checked on the first
+    /// sync and on every sync after a conflict.
+    ///
+    /// Returns one result per entry attempted, in order. An entry the vault
+    /// refuses ([`Error::Protocol`] or [`Error::Malformed`], such as a
+    /// schema violation) gets its error and the batch goes on. Any other
+    /// error (network, authorization, rollback) is recorded for that entry
+    /// and ends the batch, so the result can be shorter than `items`:
+    /// entries past its end were not attempted, and a caller can resume
+    /// from `items[results.len()..]` after fixing the cause (the failed
+    /// entry itself may or may not have been written; check by name).
+    pub async fn import_items(
+        &self,
+        vault: &VaultRef,
+        head: Option<[u8; 32]>,
+        items: &[BatchItem],
+    ) -> Result<Vec<Result<BatchWrite>>> {
+        let mut view = self.open_for_write(vault).await?;
+        Self::require_head(&view, head)?;
+        self.require_item_writer(&view)?;
+        let mut synced_at = self.clock.now();
+        let mut since_sync = 0usize;
+        let mut results = Vec::with_capacity(items.len());
+        for entry in items {
+            // A long batch syncs now and then, so a membership change or key
+            // rotation made meanwhile is noticed before more is written
+            // under the old state.
+            if since_sync >= BATCH_SYNC_EVERY_ITEMS
+                || self.clock.now().saturating_sub(synced_at) >= BATCH_SYNC_EVERY_SECS
+            {
+                match self.open_for_write(vault).await.and_then(|fresh| {
+                    Self::require_head(&fresh, head)?;
+                    Ok(fresh)
+                }) {
+                    Ok(fresh) => view = fresh,
+                    Err(e) => {
+                        results.push(Err(e));
+                        break;
+                    }
+                }
+                synced_at = self.clock.now();
+                since_sync = 0;
+            }
+            since_sync += 1;
+            let outcome = self.import_batch_entry(&mut view, head, entry).await;
+            let halt = outcome
+                .as_ref()
+                .is_err_and(|e| !matches!(e, Error::Protocol(_) | Error::Malformed { .. }));
+            results.push(outcome);
+            if halt {
+                break;
+            }
+        }
+        if results.iter().any(Result::is_ok) {
+            self.sync_item_index_from_view(&view).await?;
+        }
+        Ok(results)
+    }
+
+    fn require_head(view: &VaultView, head: Option<[u8; 32]>) -> Result<()> {
+        if head.is_some_and(|digest| digest != view.log.head().digest()) {
+            return Err(Error::NotAuthorized(
+                "membership changed during import".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn import_batch_entry(
+        &self,
+        view: &mut VaultView,
+        head: Option<[u8; 32]>,
+        entry: &BatchItem,
+    ) -> Result<BatchWrite> {
+        let input = entry.input.clone();
+        if input.name.starts_with('.') || input.kind.is_internal() {
+            return Err(Error::Protocol("reserved import name or type".into()));
+        }
+        if find_active_or_archived_by_name(view, &input.name)
+            .is_some_and(|i| i.plaintext.kind.as_str() == ItemType::LINK)
+        {
+            return Err(Error::Protocol("links do not chain".into()));
+        }
+        for att in &entry.attachments {
+            item::validate_attachment_meta(&att.filename, &att.mime_type)?;
+        }
+        let (item_id, mut plaintext) =
+            self.prepare_item(view, input, false, entry.source.as_ref())?;
+        let mut attachments = Vec::with_capacity(entry.attachments.len());
+        for att in &entry.attachments {
+            attachments.push(
+                self.upload_blob_record(view, &item_id, &att.filename, &att.mime_type, &att.data)
+                    .await?,
+            );
+        }
+        plaintext.attachments.extend(attachments.iter().cloned());
+        let (record, fresh) = self
+            .write_version_synced(view, &item_id, &plaintext, false)
+            .await?;
+        if let Some(fresh) = fresh {
+            Self::require_head(&fresh, head)?;
+            *view = fresh;
+        }
+        // Later entries build on this write without syncing again.
+        let written = ViewItem {
+            record: record.clone(),
+            plaintext,
+        };
+        view.history
+            .entry(item_id.clone())
+            .or_default()
+            .push(written.clone());
+        view.conflicts.remove(&item_id);
+        view.latest.insert(item_id, written);
+        Ok(BatchWrite {
+            record,
+            attachments,
+        })
+    }
+
     pub(super) async fn put_item_in(
         &self,
         view: &VaultView,
@@ -752,6 +993,19 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             return self.resolve(&view, &target_item, item);
         }
         self.resolve(&view, name, item)
+    }
+
+    /// Where the link `name_or_id` in `vault` points, active or archived:
+    /// `None` if that item is not a link. Fails for a link that may not be
+    /// followed, one not written by an owner of `vault` into a vault that
+    /// owner is the authority of.
+    pub async fn trusted_link_target(
+        &self,
+        vault: &VaultRef,
+        name_or_id: &str,
+    ) -> Result<Option<(VaultRef, String)>> {
+        let view = self.open_vault(vault).await?;
+        trusted_link(&view, find_user_item(&view, name_or_id)?)
     }
 
     /// Reads an item as [`Engine::get_item`] does, but from the copy this
@@ -1103,7 +1357,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         mime_type: &str,
         data: &[u8],
     ) -> Result<AttachmentRef> {
-        validate_attachment_meta(filename, mime_type)?;
+        item::validate_attachment_meta(filename, mime_type)?;
         let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
         if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
@@ -1127,7 +1381,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         mime_type: &str,
         data: &[u8],
     ) -> Result<AttachmentRef> {
-        validate_attachment_meta(filename, mime_type)?;
+        item::validate_attachment_meta(filename, mime_type)?;
         let vault = VaultRef::parse(&record.vault)?;
         let view = self.open_for_write(&vault).await?;
         if head != view.log.head().digest() {
@@ -1156,23 +1410,33 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         mime_type: &str,
         data: &[u8],
     ) -> Result<AttachmentRef> {
-        let now = self.clock.now();
-        let my_role = view.log.members().get(&self.me.did).copied();
-        if !my_role.is_some_and(Role::can_write) {
-            return Err(Error::NotAuthorized(format!(
-                "{} may not write to this vault",
-                self.me.did
-            )));
-        }
-        if let Some(exp) = view.log.expiries().get(&self.me.did)
-            && *exp <= now
-        {
-            return Err(Error::NotAuthorized(format!(
-                "{}'s grant expired at {exp}",
-                self.me.did
-            )));
-        }
         let item_id = &cur.record.item_id;
+        let att = self
+            .upload_blob_record(view, item_id, filename, mime_type, data)
+            .await?;
+        let now = self.clock.now();
+        let mut next = cur.plaintext.clone();
+        next.attachments.push(att.clone());
+        next.updated_at = now;
+        if next.created_at == 0 {
+            next.created_at = now;
+        }
+        self.write_version(view, item_id, &next).await?;
+        Ok(att)
+    }
+
+    /// Encrypts `data`, uploads it, and writes its signed blob record for
+    /// `item_id`, returning the reference to add to the item's plaintext.
+    async fn upload_blob_record(
+        &self,
+        view: &VaultView,
+        item_id: &str,
+        filename: &str,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<AttachmentRef> {
+        self.require_item_writer(view)?;
+        let now = self.clock.now();
         let blob_id = item::new_item_id();
         let ctx = BlobContext {
             vault: view.vault.as_str(),
@@ -1190,7 +1454,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut blob_rec = BlobRecord {
             ty: crate::records::types::BLOB.into(),
             vault: view.vault.as_str().into(),
-            item_id: item_id.clone(),
+            item_id: item_id.to_owned(),
             blob_id: blob_id.clone(),
             cid: uploaded.cid,
             blob: uploaded.blob_ref,
@@ -1212,23 +1476,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             &Self::record(nsid::BLOB, blob_id.clone(), &blob_rec),
         )
         .await?;
-
-        let att = AttachmentRef {
+        Ok(AttachmentRef {
             blob_id,
             filename: filename.to_owned(),
             mime_type: mime_type.to_owned(),
             size_bytes: encrypted.size_bytes,
             sha256_ciphertext: Bytes::from(encrypted.sha256_ciphertext),
             blob_key: Bytes::from(*encrypted.blob_key.expose()),
-        };
-        let mut next = cur.plaintext.clone();
-        next.attachments.push(att.clone());
-        next.updated_at = now;
-        if next.created_at == 0 {
-            next.created_at = now;
-        }
-        self.write_version(view, item_id, &next).await?;
-        Ok(att)
+        })
     }
 
     /// Downloads, verifies (record signature + SHA-256 + chunk Poly1305 AEAD
@@ -1264,20 +1519,93 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .find(|a| a.blob_id == blob_id)
             .cloned()
             .ok_or_else(|| Error::NotFound(format!("attachment {blob_id}")))?;
+        // View verification already left out every item version whose
+        // attachment metadata fails item::validate_attachment_meta, so the
+        // reference is not refused again here and an export never fails on
+        // it. Any caller that turns the filename into a local path must
+        // still sanitise it there.
         let expected_sha = att.sha256_ciphertext.to_array::<32>("sha256_ciphertext")?;
         let key_bytes = Zeroizing::new(att.blob_key.to_array::<32>("blob_key")?);
         let snapshot = match self.trust.cached_snapshot(&view.vault).await? {
             Some(s) => s,
             None => self.net.snapshot(&view.vault, None).await?,
         };
-        let (repo_did, blob_rec) = snapshot
+        // Any member can publish a blob record under this rkey in their own
+        // repo, and a forged one can match every field of the reference while
+        // pointing at a blob that does not decrypt. Try each candidate through
+        // to a decrypted plaintext, moving on to the next one when any step
+        // fails, so a decoy cannot block the genuine record.
+        let mut last_error = Error::NotFound(format!("blob record {blob_id}"));
+        // Collected first: the iterator's closures are not `Send` across the
+        // awaits below in every caller.
+        let mut candidates: Vec<(&str, &RawRecord)> = snapshot
             .repos
             .iter()
-            .flat_map(|repo| repo.records.iter().map(move |raw| (&repo.did, raw)))
-            .find(|(_, raw)| raw.collection == nsid::BLOB && raw.rkey == blob_id)
-            .ok_or_else(|| Error::NotFound(format!("blob record {blob_id}")))?;
-        let rec: BlobRecord = blob_rec.parse()?;
-        if rec.author.did != *repo_did
+            .flat_map(|repo| {
+                repo.records
+                    .iter()
+                    .filter(|raw| raw.collection == nsid::BLOB && raw.rkey == blob_id)
+                    .map(|raw| (repo.did.as_str(), raw))
+            })
+            .collect();
+        // The item's own author most likely uploaded the attachment: try that
+        // repo first.
+        candidates.sort_by_key(|(repo_did, _)| *repo_did != cur.record.author.did);
+        let ctx = BlobContext {
+            vault: view.vault.as_str(),
+            item_id: &cur.record.item_id,
+            blob_id,
+        };
+        for (repo_did, raw) in candidates {
+            let rec = match self
+                .verified_blob_record(view, cur, blob_id, &expected_sha, repo_did, raw)
+                .await
+            {
+                Ok(rec) => rec,
+                Err(e) => {
+                    last_error = e;
+                    continue;
+                }
+            };
+            let ciphertext = match self
+                .net
+                .get_blob(&view.vault, &rec.author.did, &rec.cid, Some(expected_sha))
+                .await
+            {
+                Ok(ciphertext) => ciphertext,
+                Err(e) => {
+                    last_error = e;
+                    continue;
+                }
+            };
+            match blob::decrypt_blob_chunks(
+                &ctx,
+                &SymmetricKey::from_bytes(*key_bytes),
+                &expected_sha,
+                &ciphertext,
+            ) {
+                Ok(plain) => return Ok((att, plain)),
+                Err(e) => last_error = e,
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Parses and verifies one candidate blob record for an attachment of
+    /// `cur`: stored in its author's repo, bound to this vault, item and
+    /// blob, holding the expected ciphertext digest and signed by a
+    /// certified device of its author.
+    async fn verified_blob_record(
+        &self,
+        view: &VaultView,
+        cur: &ViewItem,
+        blob_id: &str,
+        expected_sha: &[u8; 32],
+        repo_did: &str,
+        raw: &RawRecord,
+    ) -> Result<BlobRecord> {
+        let rec: BlobRecord = raw.parse()?;
+        if rec.author.did != repo_did
             || rec.vault != view.vault.as_str()
             || rec.item_id != cur.record.item_id
             || rec.blob_id != blob_id
@@ -1296,23 +1624,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .any_device(&rec.author.device)
             .ok_or_else(|| Error::NotFound(format!("device {}", rec.author.device)))?;
         rec.verify(&device.public.sign)?;
-
-        let ciphertext = self
-            .net
-            .get_blob(&view.vault, &rec.author.did, &rec.cid, Some(expected_sha))
-            .await?;
-        let ctx = BlobContext {
-            vault: view.vault.as_str(),
-            item_id: &cur.record.item_id,
-            blob_id,
-        };
-        let plain = blob::decrypt_blob_chunks(
-            &ctx,
-            &SymmetricKey::from_bytes(*key_bytes),
-            &expected_sha,
-            &ciphertext,
-        )?;
-        Ok((att, plain))
+        Ok(rec)
     }
 
     /// Removes an attachment reference from an item and deletes the
@@ -1813,8 +2125,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 
     /// Authority-only compaction of superseded old-epoch records and expired
-    /// tombstones beyond `retention_secs`. Never prunes `MetaRecord` logs,
-    /// signed recovery sets, or chains still referenced by non-owner items.
+    /// tombstones beyond `retention_secs`. Only an owner's tombstone counts
+    /// as expired, since a tombstone's age comes from its author's clock;
+    /// a writer's tombstone over this owner's versions is adopted instead.
+    /// Never prunes `MetaRecord` logs, signed recovery sets, or chains still
+    /// referenced by non-owner items.
     #[allow(clippy::too_many_lines)]
     pub async fn compact_vault(
         &self,
@@ -1852,22 +2167,35 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .map(|(id, _)| id.as_str())
             .collect();
 
+        // A tombstone's age comes from its author's own clock, so only an
+        // owner's tombstone is trusted to have passed the retention period.
+        // A writer's tombstone becomes an owner's when a rotation re-encrypts
+        // it or when compaction adopts it below. `deleted_at` marks an item
+        // in Trash, which is not deleted, and every client clears it when
+        // writing a tombstone, so it is ignored here.
         let expired_tombstones: BTreeSet<&str> = view
             .latest
             .iter()
             .filter(|(_, cur)| {
                 cur.plaintext.deleted
                     && !cur.plaintext.kind.is_internal()
-                    && cur.plaintext.deleted_at.unwrap_or_else(|| {
-                        cur.record.created_at.unwrap_or(cur.plaintext.updated_at)
-                    }) <= cutoff
+                    && view
+                        .log
+                        .role_during(&cur.record.author.did, cur.record.epoch)
+                        == Some(Role::Owner)
+                    && cur.record.created_at.unwrap_or(cur.plaintext.updated_at) <= cutoff
             })
             .map(|(id, _)| id.as_str())
             .collect();
 
+        // A blob stays while any version that history keeps refers to it, so
+        // restoring a version within retention still finds its attachments.
+        // A blob's upload time says nothing about when it stopped being used.
         let live_blobs: BTreeSet<&str> = view
-            .latest
-            .values()
+            .history
+            .iter()
+            .filter(|(id, _)| !expired_tombstones.contains(id.as_str()))
+            .flat_map(|(_, versions)| versions)
             .filter(|i| !i.plaintext.deleted)
             .flat_map(|i| i.plaintext.attachments.iter().map(|a| a.blob_id.as_str()))
             .collect();
@@ -1934,6 +2262,38 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         for id in expired_tombstones {
             let _ = self.trust.remove_item_index(vault, id).await;
         }
+
+        // A writer's tombstone over versions this owner holds is rewritten as
+        // this owner's, so a later compaction can purge those versions once
+        // the retention period has passed by this device's clock.
+        let own_items: BTreeSet<String> = own_repo
+            .records
+            .iter()
+            .filter(|raw| raw.collection == nsid::ITEM)
+            .filter_map(|raw| raw.parse::<ItemRecord>().ok())
+            .map(|rec| rec.item_id)
+            .collect();
+        let writer_tombstones: Vec<(String, ItemPlaintext)> = view
+            .latest
+            .iter()
+            .filter(|(id, cur)| {
+                cur.plaintext.deleted
+                    && !cur.plaintext.kind.is_internal()
+                    && cur.record.epoch == current_epoch
+                    && view
+                        .log
+                        .role_during(&cur.record.author.did, cur.record.epoch)
+                        != Some(Role::Owner)
+                    && own_items.contains(id.as_str())
+            })
+            .map(|(id, cur)| (id.clone(), cur.plaintext.clone()))
+            .collect();
+        for (id, mut tomb) in writer_tombstones {
+            tomb.deleted_at = None;
+            tomb.updated_at = self.clock.now();
+            self.write_version(&view, &id, &tomb).await?;
+            report.adopted_tombstones += 1;
+        }
         Ok(report)
     }
 
@@ -1946,9 +2306,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             view.items()
                 .values()
                 .filter(|i| i.plaintext.kind.as_str() == ItemType::ENV)
-                .filter(|i| {
-                    view.log.role_during(&i.record.author.did, i.record.epoch) == Some(Role::Owner)
-                })
+                .filter(|i| view.is_owner_authored(i))
                 .flat_map(|i| i.plaintext.fields.clone())
                 .collect()
         };
@@ -2066,9 +2424,7 @@ pub(super) fn trusted_link(
         return Ok(None);
     };
     let author = &item.record.author.did;
-    if view.log.role_during(author, item.record.epoch) != Some(Role::Owner)
-        || target.authority() != author
-    {
+    if !view.is_owner_authored(item) || target.authority() != author {
         return Err(Error::NotAuthorized(format!(
             "link {} was not written by the owner of its target",
             item.plaintext.name
@@ -2078,6 +2434,15 @@ pub(super) fn trusted_link(
 }
 
 /// The version after `v`, refusing to grow past [`view::MAX_VERSION`].
+/// How many times a create-only item write syncs again and retries after
+/// finding its version already written by another device.
+pub(super) const MAX_WRITE_CONFLICT_RETRIES: usize = 4;
+
+/// [`Engine::import_items`] syncs again after this many items...
+const BATCH_SYNC_EVERY_ITEMS: usize = 100;
+/// ...or after this many seconds, whichever comes first.
+const BATCH_SYNC_EVERY_SECS: u64 = 60;
+
 pub(super) fn next_version(v: u64) -> Result<u64> {
     v.checked_add(1)
         .filter(|n| *n <= view::MAX_VERSION)
@@ -2196,26 +2561,4 @@ fn find_any_item<'a>(view: &'a VaultView, name_or_id: &str) -> Result<&'a ViewIt
         .values()
         .find(|i| !i.plaintext.kind.is_internal() && i.plaintext.name == name_or_id)
         .ok_or_else(|| Error::NotFound(format!("item {name_or_id}")))
-}
-
-fn validate_attachment_meta(filename: &str, mime_type: &str) -> Result<()> {
-    let trimmed_name = filename.trim();
-    if trimmed_name.is_empty()
-        || trimmed_name.len() > 255
-        || trimmed_name == "."
-        || trimmed_name == ".."
-        || trimmed_name.contains('/')
-        || trimmed_name.contains('\\')
-        || trimmed_name.chars().any(|c| c.is_control() || c == '\0')
-    {
-        return Err(Error::malformed("attachment filename", "invalid filename"));
-    }
-    let trimmed_mime = mime_type.trim();
-    if trimmed_mime.is_empty()
-        || trimmed_mime.len() > 128
-        || trimmed_mime.chars().any(|c| c.is_control() || c == '\0')
-    {
-        return Err(Error::malformed("attachment mimeType", "invalid MIME type"));
-    }
-    Ok(())
 }

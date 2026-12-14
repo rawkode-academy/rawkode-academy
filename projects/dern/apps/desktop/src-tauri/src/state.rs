@@ -95,8 +95,12 @@ pub enum ProtectorKind {
     Passphrase,
     /// macOS Touch ID / Keychain.
     TouchId,
-    /// Windows Hello / DPAPI.
-    WindowsHello,
+    /// Windows DPAPI bound to the current Windows account. It asks for no
+    /// Windows Hello or other user-presence check, so any process running as
+    /// that user can unwrap the keyring. Older builds called it
+    /// `windowsHello`, which is still accepted.
+    #[serde(alias = "windowsHello")]
+    WindowsDpapi,
     /// Linux Freedesktop Secret Service / keyctl.
     SecretService,
     /// Hardware FIDO2 `hmac-secret` token.
@@ -169,7 +173,7 @@ pub enum UnlockInput {
         /// Keyring passphrase, wiped on drop.
         passphrase: String,
     },
-    /// Unlock using an OS/hardware `KeyProtector` (`Touch ID`, `Windows Hello`,
+    /// Unlock using an OS/hardware `KeyProtector` (`Touch ID`, Windows DPAPI,
     /// `Secret Service`, `FIDO2`).
     SystemProtector {
         /// Selected protector option.
@@ -383,6 +387,26 @@ pub struct AttachmentMetaDto {
     pub size_bytes: u64,
     /// Hex prefix of ciphertext SHA-256 for verification display.
     pub sha256_prefix: String,
+}
+
+/// An attachment saved to disk by the backend, which chose where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAttachmentDto {
+    /// Metadata of the attachment that was saved.
+    pub attachment: AttachmentMetaDto,
+    /// Path of the new `0600` file inside Dern's private downloads directory.
+    pub saved_path: String,
+}
+
+/// A folder in Dern's home where the backend saves files for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SavedFilesFolderDto {
+    /// Decrypted attachments saved by `download_attachment`.
+    Downloads,
+    /// Encrypted archives written by `export_dern_backup`.
+    Backups,
 }
 
 /// Live RFC 6238 TOTP code.
@@ -1537,21 +1561,16 @@ pub struct ImportPreviewInput {
     /// Source import format.
     #[zeroize(skip)]
     pub format: ImportFormatDto,
-    /// Base64-encoded file bytes (when uploaded via `WebView` file picker).
+    /// Base64-encoded file bytes, read through the `WebView` file picker.
+    /// There is no path form, so the `WebView` cannot name other files.
     #[serde(default)]
     pub data_b64: Option<String>,
-    /// Optional local file path (for native/test invocation).
-    #[serde(default)]
-    pub file_path: Option<String>,
     /// Optional master password (for `.kdbx` or `.dern-backup`).
     #[serde(default)]
     pub password: Option<String>,
     /// Optional Base64-encoded `.kdbx` keyfile bytes.
     #[serde(default)]
     pub keyfile_b64: Option<String>,
-    /// Optional `.kdbx` keyfile path on disk.
-    #[serde(default)]
-    pub keyfile_path: Option<String>,
     /// Target vault display name (used by `.env`, `jsonSecrets`, `fidoCxf`).
     #[serde(default)]
     pub vault_name: Option<String>,
@@ -1568,12 +1587,8 @@ impl std::fmt::Debug for ImportPreviewInput {
         f.debug_struct("ImportPreviewInput")
             .field("format", &self.format)
             .field("has_data_b64", &self.data_b64.is_some())
-            .field("file_path", &self.file_path)
             .field("has_password", &self.password.is_some())
-            .field(
-                "has_keyfile",
-                &(self.keyfile_b64.is_some() || self.keyfile_path.is_some()),
-            )
+            .field("has_keyfile", &self.keyfile_b64.is_some())
             .field("vault_name", &self.vault_name)
             .field("item_name", &self.item_name)
             .field("smart_split", &self.smart_split)
@@ -1751,8 +1766,8 @@ pub struct BackupExportSummaryDto {
     pub did: String,
     /// Export timestamp in Unix seconds.
     pub created_at: u64,
-    /// Output path written on disk with `0600` permissions (if written).
-    pub saved_path: Option<String>,
+    /// Path of the new `0600` archive in Dern's private backups directory.
+    pub saved_path: String,
     /// Encrypted archive byte length.
     pub size_bytes: usize,
     /// Number of vaults included.
@@ -1761,8 +1776,6 @@ pub struct BackupExportSummaryDto {
     pub item_count: usize,
     /// Number of encrypted attachments included.
     pub attachment_count: usize,
-    /// Base64-encoded encrypted `.dern-backup` archive (ciphertext only).
-    pub data_b64: String,
 }
 
 /// Interactive `ATProto` OAuth loopback sign-in session state.

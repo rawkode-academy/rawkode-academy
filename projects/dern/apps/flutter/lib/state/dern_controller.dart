@@ -35,10 +35,25 @@ class DernController extends ChangeNotifier {
       };
     }
     this.security.onAutoLockTriggered = () {
+      // Lock the backend too: the native or companion client is shared with
+      // autofill and the credential provider, and a relaunch reads its status.
+      final backendLock = _bridge.lock();
       _wipeDecryptedState();
       _status = DeviceStatus.locked;
       notifyListeners();
+      unawaited(_awaitAutoLockOfBackend(backendLock));
     };
+  }
+
+  Future<void> _awaitAutoLockOfBackend(Future<void> backendLock) async {
+    final session = _session;
+    try {
+      await backendLock;
+    } on DernBridgeException catch (e) {
+      if (session != _session) return;
+      _error = 'Dern locked here, but the backend could not be locked: ${e.message}';
+      notifyListeners();
+    }
   }
 
   static DernBridge _defaultBridge() {
@@ -277,6 +292,20 @@ class DernController extends ChangeNotifier {
     }
   }
 
+  /// Best-effort cancellation of a browser OAuth sign-in that the backend is
+  /// still waiting on. It runs once the caller has finished updating state,
+  /// so a bridge that reports the cleared sign-in synchronously does not
+  /// notify listeners halfway through a lock.
+  void _cancelBackendSignIn(DernBridge bridge) {
+    unawaited(Future<void>.microtask(() async {
+      try {
+        await bridge.cancelPendingOAuth();
+      } on DernBridgeException {
+        // Best-effort cancellation on the host bridge.
+      }
+    }));
+  }
+
   Future<void> initialise() async {
     await _runGuarded(() async {
       try {
@@ -467,9 +496,9 @@ class DernController extends ChangeNotifier {
     });
   }
 
-  Future<void> changeProtection(KeyringProtection protection) async {
+  Future<void> changeProtection(KeyringProtection protection, {String? currentPassphrase}) async {
     await _runGuarded(() async {
-      await _bridge.changeProtection(protection);
+      await _bridge.changeProtection(protection, currentPassphrase: currentPassphrase);
       _unlockMethod = protection.kind;
       _notice = protection.kind == UnlockMethod.deviceKey
           ? 'Device biometric protection enabled.'
@@ -959,9 +988,9 @@ class DernController extends ChangeNotifier {
     });
   }
 
-  Future<void> purgePdsAndReset(String confirmDid) async {
+  Future<void> purgePdsAndReset(String confirmDid, {String? reauthPassphrase}) async {
     await _runGuarded(() async {
-      final summary = await _bridge.purgePdsAndReset(confirmDid);
+      final summary = await _bridge.purgePdsAndReset(confirmDid, reauthPassphrase: reauthPassphrase);
       _lastPdsPurge = summary;
       _pdsPurgePlan = null;
       _status = await _bridge.status();
@@ -1247,6 +1276,11 @@ class DernController extends ChangeNotifier {
 
   void _wipeDecryptedState({bool keepPurgeSummary = false}) {
     _session++;
+    if (_pendingSignInUrl != null) {
+      // Screens that would cancel the sign-in when popped are removed on
+      // lock without running their pop handlers, so cancel it here.
+      _cancelBackendSignIn(_bridge);
+    }
     _pendingSignInUrl = null;
     _oauthCallbackError = null;
     _account = null;

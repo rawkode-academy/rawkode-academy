@@ -1,10 +1,19 @@
 //! Direct encrypted `KeePassXC` / `KeePass2` (`.kdbx` v3 & v4) database importer.
 //!
 //! Enforces [`ImportLimits`] against unencrypted `KDBX3`/`KDBX4` outer headers
-//! before running any key derivation or decompression, validates XML/hex/raw
-//! keyfiles cleanly, delegates decryption and XML parsing to the `keepass` crate,
-//! and maps groups, Recycle Bin state, history, bounded attachments, custom
-//! fields, and `TOTP` secrets into an [`ImportBatch`].
+//! and the ciphertext length before running any key derivation, validates
+//! XML/hex/raw keyfiles cleanly, delegates decryption and XML parsing to the
+//! `keepass` crate, and maps groups, Recycle Bin state, history, bounded
+//! attachments, custom fields, and `TOTP` secrets into an [`ImportBatch`].
+//!
+//! The `keepass` crate decompresses a gzip inner payload, and gzip-compressed
+//! `Meta/Binaries`, in full and without an output cap, and it offers no hook
+//! to bound them. So before handing the file to [`keepass::Database::open`],
+//! [`payload`] derives the key, checks it, decrypts the payload and
+//! decompresses it through a counter that stops at
+//! `max_total_decompressed_bytes`. A database that would expand past the
+//! limit is rejected before `keepass` inflates it. The key derivation runs a
+//! second time inside `keepass`, which is the price of that bound.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -64,6 +73,8 @@ const KDF_ARGON2D: [u8; 16] = [
 const KDF_ARGON2ID: [u8; 16] = [
     0x9E, 0x29, 0x8B, 0x19, 0x56, 0xDB, 0x47, 0x73, 0xB2, 0x3D, 0xFC, 0x3E, 0xC6, 0xF0, 0xA1, 0xE6,
 ];
+
+mod payload;
 
 const MAX_GROUP_DEPTH: usize = 128;
 const MAX_ARGON2_PARALLELISM: u32 = 64;
@@ -126,7 +137,11 @@ pub fn import_kdbx_with_limits(
     creds: &KdbxCredentials<'_>,
     limits: &ImportLimits,
 ) -> Result<ImportBatch> {
-    validate_kdbx_envelope_and_limits(bytes, limits)?;
+    let header = validate_kdbx_envelope_and_limits(bytes, limits)?;
+    let composite_key = composite_key(creds)?;
+    // keepass decompresses without an output cap, so the decompressed size
+    // is bounded here first. See the module docs.
+    payload::check_decompressed_size(bytes, &header, &composite_key, limits)?;
     let db_key = build_database_key(creds)?;
     let mut cursor = Cursor::new(bytes);
     let db = keepass::Database::open(&mut cursor, db_key).map_err(map_keepass_error)?;
@@ -160,7 +175,48 @@ pub fn import_kdbx_with_limits(
     Ok(batch)
 }
 
-fn validate_kdbx_envelope_and_limits(bytes: &[u8], limits: &ImportLimits) -> Result<()> {
+/// Outer cipher named by a KDBX header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OuterCipher {
+    Aes256Cbc,
+    TwofishCbc,
+    ChaCha20,
+}
+
+/// Key derivation named by a KDBX header, after [`ImportLimits`] checks.
+enum KeyDerivation {
+    Aes {
+        seed: Vec<u8>,
+        rounds: u64,
+    },
+    Argon2 {
+        argon2id: bool,
+        version: u32,
+        salt: Vec<u8>,
+        lanes: u32,
+        memory_bytes: u64,
+        iterations: u64,
+    },
+}
+
+/// The fields of a validated KDBX3 or KDBX4 outer header that decryption needs.
+struct OuterHeader<'a> {
+    major_version: u16,
+    cipher: OuterCipher,
+    compressed: bool,
+    master_seed: &'a [u8],
+    iv: &'a [u8],
+    key_derivation: KeyDerivation,
+    /// KDBX3 only: the plaintext that must open the decrypted payload.
+    stream_start: &'a [u8],
+    /// Offset of the first byte after the header fields.
+    header_end: usize,
+}
+
+fn validate_kdbx_envelope_and_limits<'a>(
+    bytes: &'a [u8],
+    limits: &ImportLimits,
+) -> Result<OuterHeader<'a>> {
     if bytes.len() < 12 {
         return Err(ImportError::malformed(
             "kdbx",
@@ -191,9 +247,13 @@ fn validate_kdbx_envelope_and_limits(bytes: &[u8], limits: &ImportLimits) -> Res
     }
 }
 
-fn validate_outer_cipher_uuid(uuid: &[u8]) -> Result<()> {
-    if uuid == CIPHER_AES256_CBC || uuid == CIPHER_TWOFISH_CBC || uuid == CIPHER_CHACHA20 {
-        Ok(())
+fn parse_outer_cipher_uuid(uuid: &[u8]) -> Result<OuterCipher> {
+    if uuid == CIPHER_AES256_CBC {
+        Ok(OuterCipher::Aes256Cbc)
+    } else if uuid == CIPHER_TWOFISH_CBC {
+        Ok(OuterCipher::TwofishCbc)
+    } else if uuid == CIPHER_CHACHA20 {
+        Ok(OuterCipher::ChaCha20)
     } else {
         Err(ImportError::Unsupported(
             "KDBX outer cipher UUID is not AES-256-CBC, Twofish-CBC, or ChaCha20".into(),
@@ -201,13 +261,15 @@ fn validate_outer_cipher_uuid(uuid: &[u8]) -> Result<()> {
     }
 }
 
-fn validate_compression_flag(data: &[u8], what: &'static str) -> Result<()> {
+/// Returns whether the payload is gzip-compressed.
+fn parse_compression_flag(data: &[u8], what: &'static str) -> Result<bool> {
     let raw = data
         .try_into()
         .map(u32::from_le_bytes)
         .map_err(|_| ImportError::malformed(what, "expected 4-byte compression id"))?;
     match raw {
-        0 | 1 => Ok(()),
+        0 => Ok(false),
+        1 => Ok(true),
         other => Err(ImportError::Unsupported(format!(
             "KDBX compression flag {other}"
         ))),
@@ -253,9 +315,36 @@ fn read_kdbx3_tlv<'a>(
     Ok((id, &bytes[data_start..data_end], data_end))
 }
 
-fn validate_kdbx3_outer_header(bytes: &[u8], limits: &ImportLimits) -> Result<()> {
+fn parse_kdbx3_rounds(data: &[u8], limits: &ImportLimits) -> Result<u64> {
+    let rounds = data
+        .try_into()
+        .map(u64::from_le_bytes)
+        .map_err(|_| ImportError::malformed("kdbx3 rounds", "expected u64"))?;
+    if rounds > limits.max_aes_kdf_rounds {
+        return Err(ImportError::security(
+            "KDBX AES-KDF rounds",
+            format!(
+                "rounds {rounds} exceeds limit {}",
+                limits.max_aes_kdf_rounds
+            ),
+        ));
+    }
+    Ok(rounds)
+}
+
+fn validate_kdbx3_outer_header<'a>(
+    bytes: &'a [u8],
+    limits: &ImportLimits,
+) -> Result<OuterHeader<'a>> {
     let mut pos = 12usize;
     let mut seen = [false; 11];
+    let mut cipher = OuterCipher::Aes256Cbc;
+    let mut compressed = false;
+    let mut master_seed: &[u8] = &[];
+    let mut transform_seed: &[u8] = &[];
+    let mut transform_rounds = 0u64;
+    let mut iv: &[u8] = &[];
+    let mut stream_start: &[u8] = &[];
 
     loop {
         let (id, data, next_pos) = read_kdbx3_tlv(bytes, pos, limits)?;
@@ -263,9 +352,10 @@ fn validate_kdbx3_outer_header(bytes: &[u8], limits: &ImportLimits) -> Result<()
 
         match id {
             0 => break,
-            1 | 4 | 7 | 8 => {}
-            2 => validate_outer_cipher_uuid(data)?,
-            3 => validate_compression_flag(data, "kdbx3 compression")?,
+            1 | 8 => {}
+            2 => cipher = parse_outer_cipher_uuid(data)?,
+            3 => compressed = parse_compression_flag(data, "kdbx3 compression")?,
+            4 => master_seed = data,
             5 => {
                 if data.len() != 32 {
                     return Err(ImportError::malformed(
@@ -273,22 +363,10 @@ fn validate_kdbx3_outer_header(bytes: &[u8], limits: &ImportLimits) -> Result<()
                         "TransformSeed must be 32 bytes",
                     ));
                 }
+                transform_seed = data;
             }
-            6 => {
-                let rounds = data
-                    .try_into()
-                    .map(u64::from_le_bytes)
-                    .map_err(|_| ImportError::malformed("kdbx3 rounds", "expected u64"))?;
-                if rounds > limits.max_aes_kdf_rounds {
-                    return Err(ImportError::security(
-                        "KDBX AES-KDF rounds",
-                        format!(
-                            "rounds {rounds} exceeds limit {}",
-                            limits.max_aes_kdf_rounds
-                        ),
-                    ));
-                }
-            }
+            6 => transform_rounds = parse_kdbx3_rounds(data, limits)?,
+            7 => iv = data,
             9 => {
                 if data.len() != 32 {
                     return Err(ImportError::malformed(
@@ -296,6 +374,7 @@ fn validate_kdbx3_outer_header(bytes: &[u8], limits: &ImportLimits) -> Result<()
                         "StreamStartBytes must be 32 bytes",
                     ));
                 }
+                stream_start = data;
             }
             10 => validate_inner_stream_id(data)?,
             other => {
@@ -333,15 +412,30 @@ fn validate_kdbx3_outer_header(bytes: &[u8], limits: &ImportLimits) -> Result<()
             "encrypted payload exceeds configured size limit",
         ));
     }
-    Ok(())
+    Ok(OuterHeader {
+        major_version: 3,
+        cipher,
+        compressed,
+        master_seed,
+        iv,
+        key_derivation: KeyDerivation::Aes {
+            seed: transform_seed.to_vec(),
+            rounds: transform_rounds,
+        },
+        stream_start,
+        header_end: pos,
+    })
 }
 
-fn validate_kdbx4_outer_header(bytes: &[u8], limits: &ImportLimits) -> Result<()> {
+fn validate_kdbx4_outer_header<'a>(
+    bytes: &'a [u8],
+    limits: &ImportLimits,
+) -> Result<OuterHeader<'a>> {
     let mut pos = 12usize;
-    let mut has_cipher = false;
-    let mut has_compression = false;
-    let mut has_master_seed = false;
-    let mut has_iv = false;
+    let mut cipher: Option<OuterCipher> = None;
+    let mut compressed: Option<bool> = None;
+    let mut master_seed: Option<&[u8]> = None;
+    let mut iv: Option<&[u8]> = None;
     let mut kdf_params_raw: Option<&[u8]> = None;
 
     loop {
@@ -370,16 +464,10 @@ fn validate_kdbx4_outer_header(bytes: &[u8], limits: &ImportLimits) -> Result<()
         match id {
             0 => break,
             1 => {}
-            2 => {
-                validate_outer_cipher_uuid(data)?;
-                has_cipher = true;
-            }
-            3 => {
-                validate_compression_flag(data, "kdbx4 compression")?;
-                has_compression = true;
-            }
-            4 => has_master_seed = true,
-            7 => has_iv = true,
+            2 => cipher = Some(parse_outer_cipher_uuid(data)?),
+            3 => compressed = Some(parse_compression_flag(data, "kdbx4 compression")?),
+            4 => master_seed = Some(data),
+            7 => iv = Some(data),
             11 => kdf_params_raw = Some(data),
             12 => {
                 let _ = parse_variant_dictionary_checked(data)?;
@@ -393,16 +481,19 @@ fn validate_kdbx4_outer_header(bytes: &[u8], limits: &ImportLimits) -> Result<()
         }
     }
 
-    if !(has_cipher && has_compression && has_master_seed && has_iv) {
+    let (Some(cipher), Some(compressed), Some(master_seed), Some(iv)) =
+        (cipher, compressed, master_seed, iv)
+    else {
         return Err(ImportError::malformed(
             "kdbx4 header",
             "missing required outer header fields",
         ));
-    }
+    };
     let kdf_raw =
         kdf_params_raw.ok_or_else(|| ImportError::malformed("kdbx4", "missing KdfParameters"))?;
     let kdf_dict = parse_variant_dictionary_checked(kdf_raw)?;
     validate_kdbx4_kdf_limits(&kdf_dict, limits)?;
+    let key_derivation = kdbx4_key_derivation(&kdf_dict)?;
 
     let header_bytes = &bytes[..pos];
     let sha_slice = bytes
@@ -423,7 +514,16 @@ fn validate_kdbx4_outer_header(bytes: &[u8], limits: &ImportLimits) -> Result<()
             "ciphertext stream exceeds configured size limit",
         ));
     }
-    Ok(())
+    Ok(OuterHeader {
+        major_version: 4,
+        cipher,
+        compressed,
+        master_seed,
+        iv,
+        key_derivation,
+        stream_start: &[],
+        header_end: pos,
+    })
 }
 
 #[derive(Clone)]
@@ -619,6 +719,15 @@ fn validate_kdbx4_kdf_limits(
             format!("iterations {iters} out of allowed bounds"),
         ));
     }
+    if mem_bytes.saturating_mul(*iters) > limits.max_argon2_memory_iteration_product {
+        return Err(ImportError::security(
+            "KDBX4 Argon2 cost",
+            format!(
+                "memory {mem_bytes} times iterations {iters} exceeds limit {}",
+                limits.max_argon2_memory_iteration_product
+            ),
+        ));
+    }
     if *lanes == 0 || *lanes > MAX_ARGON2_PARALLELISM {
         return Err(ImportError::security(
             "KDBX4 Argon2 parallelism",
@@ -634,17 +743,78 @@ fn validate_kdbx4_kdf_limits(
     Ok(())
 }
 
-fn build_database_key(creds: &KdbxCredentials<'_>) -> Result<DatabaseKey> {
+/// Reads the key derivation from KDF parameters that
+/// [`validate_kdbx4_kdf_limits`] has accepted.
+fn kdbx4_key_derivation(dict: &HashMap<String, CheckedVariantValue>) -> Result<KeyDerivation> {
+    let missing = || ImportError::malformed("kdbx4 KdfParameters", "missing parameter");
+    let Some(CheckedVariantValue::Bytes(uuid)) = dict.get("$UUID") else {
+        return Err(missing());
+    };
+    let bytes = |key: &str| match dict.get(key) {
+        Some(CheckedVariantValue::Bytes(value)) => Ok(value.clone()),
+        _ => Err(missing()),
+    };
+    let unsigned_64 = |key: &str| match dict.get(key) {
+        Some(CheckedVariantValue::U64(value)) => Ok(*value),
+        _ => Err(missing()),
+    };
+    let unsigned_32 = |key: &str| match dict.get(key) {
+        Some(CheckedVariantValue::U32(value)) => Ok(*value),
+        _ => Err(missing()),
+    };
+    if uuid.as_slice() == KDF_AES_LEGACY || uuid.as_slice() == KDF_AES_KDBX4 {
+        return Ok(KeyDerivation::Aes {
+            seed: bytes("S")?,
+            rounds: unsigned_64("R")?,
+        });
+    }
+    Ok(KeyDerivation::Argon2 {
+        argon2id: uuid.as_slice() == KDF_ARGON2ID,
+        version: unsigned_32("V")?,
+        salt: bytes("S")?,
+        lanes: unsigned_32("P")?,
+        memory_bytes: unsigned_64("M")?,
+        iterations: unsigned_64("I")?,
+    })
+}
+
+/// The master password that unlocks the database, if any. An empty password
+/// alongside a keyfile means the keyfile alone, as `KeePass` treats it.
+fn effective_password<'a>(creds: &KdbxCredentials<'a>) -> Option<&'a str> {
+    creds
+        .password
+        .filter(|password| !password.is_empty() || creds.keyfile.is_none())
+}
+
+fn require_credentials(creds: &KdbxCredentials<'_>) -> Result<()> {
     if creds.password.is_none() && creds.keyfile.is_none() {
         return Err(ImportError::malformed(
             "kdbx credentials",
             "must supply a master password and/or keyfile",
         ));
     }
+    Ok(())
+}
+
+/// The composite key `keepass` builds from the same credentials:
+/// SHA-256 over SHA-256(password) followed by the 32-byte keyfile key.
+fn composite_key(creds: &KdbxCredentials<'_>) -> Result<Zeroizing<[u8; 32]>> {
+    require_credentials(creds)?;
+    let mut hasher = Sha256::new();
+    if let Some(password) = effective_password(creds) {
+        let password_hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(password.as_bytes())));
+        hasher.update(password_hash.as_ref());
+    }
+    if let Some(keyfile) = creds.keyfile {
+        hasher.update(parse_keyfile(keyfile)?.as_ref());
+    }
+    Ok(Zeroizing::new(hasher.finalize().into()))
+}
+
+fn build_database_key(creds: &KdbxCredentials<'_>) -> Result<DatabaseKey> {
+    require_credentials(creds)?;
     let mut db_key = DatabaseKey::new();
-    if let Some(pw) = creds.password
-        && (!pw.is_empty() || creds.keyfile.is_none())
-    {
+    if let Some(pw) = effective_password(creds) {
         db_key = db_key.with_password(pw);
     }
     if let Some(kf) = creds.keyfile {
@@ -1407,6 +1577,86 @@ mod tests {
             }
         }
         out
+    }
+
+    fn argon2_parameters(
+        memory_bytes: u64,
+        iterations: u64,
+    ) -> HashMap<String, CheckedVariantValue> {
+        HashMap::from([
+            (
+                "$UUID".to_owned(),
+                CheckedVariantValue::Bytes(KDF_ARGON2ID.to_vec()),
+            ),
+            ("S".to_owned(), CheckedVariantValue::Bytes(vec![0; 32])),
+            ("P".to_owned(), CheckedVariantValue::U32(2)),
+            ("M".to_owned(), CheckedVariantValue::U64(memory_bytes)),
+            ("I".to_owned(), CheckedVariantValue::U64(iterations)),
+            ("V".to_owned(), CheckedVariantValue::U32(0x13)),
+        ])
+    }
+
+    #[test]
+    fn argon2_memory_and_iterations_are_bounded_together() {
+        const MIB: u64 = 1024 * 1024;
+        let limits = ImportLimits::default();
+
+        // Each value is within its own ceiling but their product is not.
+        let worst_case =
+            argon2_parameters(limits.max_kdf_memory_bytes, limits.max_argon2_iterations);
+        assert!(matches!(
+            validate_kdbx4_kdf_limits(&worst_case, &limits),
+            Err(ImportError::Security { .. })
+        ));
+        for (memory, iterations) in [(1024 * MIB, 9), (1024 * MIB, 64), (64 * MIB, 129)] {
+            let parameters = argon2_parameters(memory, iterations);
+            assert!(
+                matches!(
+                    validate_kdbx4_kdf_limits(&parameters, &limits),
+                    Err(ImportError::Security { .. })
+                ),
+                "{memory} bytes x {iterations}"
+            );
+        }
+
+        // Settings that KeePass and KeePassXC produce still open.
+        for (memory, iterations) in [
+            (64 * MIB, 2),
+            (64 * MIB, 100),
+            (1024 * MIB, 8),
+            (MIB, 1_000),
+        ] {
+            let parameters = argon2_parameters(memory, iterations);
+            assert!(
+                validate_kdbx4_kdf_limits(&parameters, &limits).is_ok(),
+                "{memory} bytes x {iterations}"
+            );
+        }
+    }
+
+    #[test]
+    fn mobile_limits_refuse_argon2_memory_a_phone_cannot_spare() {
+        const MIB: u64 = 1024 * 1024;
+        let limits = ImportLimits::mobile();
+
+        // One pass over 1 GiB passes the product cap but not the memory cap.
+        for (memory, iterations) in [(1024 * MIB, 1), (512 * MIB, 1), (64 * MIB, 65)] {
+            let parameters = argon2_parameters(memory, iterations);
+            assert!(
+                matches!(
+                    validate_kdbx4_kdf_limits(&parameters, &limits),
+                    Err(ImportError::Security { .. })
+                ),
+                "{memory} bytes x {iterations}"
+            );
+        }
+        for (memory, iterations) in [(64 * MIB, 2), (64 * MIB, 64), (256 * MIB, 16)] {
+            let parameters = argon2_parameters(memory, iterations);
+            assert!(
+                validate_kdbx4_kdf_limits(&parameters, &limits).is_ok(),
+                "{memory} bytes x {iterations}"
+            );
+        }
     }
 
     #[test]

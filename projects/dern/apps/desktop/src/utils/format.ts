@@ -46,8 +46,9 @@ export function formatProtectorLabel(kind: ProtectorKind): string {
       return 'Master Passphrase';
     case 'touchId':
       return 'Touch ID';
-    case 'windowsHello':
-      return 'Windows Hello';
+    case 'windowsDpapi':
+      // DPAPI asks for no Windows Hello or presence check, so do not claim one.
+      return 'Windows Account (DPAPI)';
     case 'secretService':
       return 'Secret Service';
     case 'fido2':

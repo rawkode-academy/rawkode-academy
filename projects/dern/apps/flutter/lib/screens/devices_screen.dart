@@ -158,8 +158,14 @@ class _DevicesScreenState extends State<DevicesScreen> {
     if (!mounted || count == null) return;
     setState(() => _replacing = true);
     try {
-      await ctrl.withRecoveryRotation(() => ctrl.bridge.replacePasskeys(count));
-      ctrl.setNotice('Recovery credentials replaced. Save the new account fingerprint independently.');
+      final failedVaults = await ctrl.withRecoveryRotation(
+        () => ctrl.bridge.replacePasskeys(count),
+      );
+      ctrl.setNotice(
+        failedVaults.isEmpty
+            ? 'Recovery credentials replaced. Save the new account fingerprint independently.'
+            : recoveryUpdatedNotice(failedVaults),
+      );
     } catch (e) {
       if (e is DernBridgeException && e.code == 'PASSKEY_FAILED') {
         ctrl.setError(e.message);
@@ -287,9 +293,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                     child: TextButton.icon(
                       onPressed: () {
                         unawaited(
+                          // The ticket holds the pairing secret, so it is
+                          // wiped from the clipboard after its TTL.
                           ctrl.security.copyToClipboard(
                             _pairingSession!.ticket,
-                            sensitive: false,
+                            sensitive: true,
                           ),
                         );
                         ctrl.setNotice('Pairing ticket copied to clipboard.');

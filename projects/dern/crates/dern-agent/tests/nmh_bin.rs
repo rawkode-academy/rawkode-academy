@@ -193,7 +193,13 @@ async fn dern_nmh_binary_bridges_e2e_encrypted_frames_over_stdio_pipes() {
             write_nmh_frame_sync(&mut child_stdin, &hello).unwrap();
             let server_hello: NmhWireMessage =
                 read_nmh_frame_sync(&mut child_stdout).unwrap().unwrap();
-            let nmh_session = pending.complete(&server_hello).unwrap();
+            let (nmh_session, reveal) = pending.complete(&server_hello).unwrap();
+            write_nmh_frame_sync(&mut child_stdin, &reveal).unwrap();
+            let acknowledgement: NmhWireMessage =
+                read_nmh_frame_sync(&mut child_stdout).unwrap().unwrap();
+            nmh_session
+                .accept_nonce_acknowledgement(&acknowledgement)
+                .unwrap();
             (child, child_stdin, child_stdout, nmh_session)
         })
         .await

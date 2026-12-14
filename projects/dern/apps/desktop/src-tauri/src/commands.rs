@@ -2,12 +2,13 @@
 //! Tauri v2 `#[tauri::command]` IPC handlers.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use dern_core::schema::ConfigModule;
 
-use crate::backend::{DesktopBackend, RootAuthInput, SampleCueItemInput, open_browser_url};
+use crate::backend::{
+    DesktopBackend, RootAuthInput, SampleCueItemInput, open_browser_url, open_folder,
+};
 use crate::state::{
     AccountCheckDto, ApprovalRequestDto, AttachmentMetaDto, BackupExportSummaryDto,
     BackupHeaderDto, ClipboardStatusDto, CueEvalPreviewDto, DesktopStatusDto, DeviceTreeDto,
@@ -16,8 +17,9 @@ use crate::state::{
     ImportPreviewInput, ItemConflictDto, ItemDetailDto, ItemSummaryDto, ItemTypeSpecDto,
     ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput, OnboardingInitResultDto,
     OnboardingPairInput, OnboardingRecoverInput, OnboardingRecoverResultDto, PairingSessionDto,
-    PutItemInput, RevealedFieldDto, RevealedGeneratorEntryDto, SignInSessionDto, TotpDto,
-    UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerReportDto,
+    PutItemInput, RevealedFieldDto, RevealedGeneratorEntryDto, SavedAttachmentDto,
+    SavedFilesFolderDto, SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto,
+    WatchtowerReportDto,
 };
 
 /// Shared application state managed by Tauri (or held directly in headless tests).
@@ -327,22 +329,17 @@ pub async fn dispatch_upload_attachment(
     )
 }
 
-/// Downloads, verifies, and decrypts an attachment to disk (`0600`).
+/// Downloads, verifies, and decrypts an attachment into a new `0600` file
+/// in Dern's private downloads directory. The backend chooses the path.
 pub async fn dispatch_download_attachment(
     backend: &DesktopBackend,
     vault: String,
     item_name_or_id: String,
     blob_id: String,
-    output_path: String,
-) -> std::result::Result<AttachmentMetaDto, String> {
+) -> std::result::Result<SavedAttachmentDto, String> {
     map_err(
         backend
-            .download_attachment_to_path(
-                &vault,
-                &item_name_or_id,
-                &blob_id,
-                PathBuf::from(output_path).as_path(),
-            )
+            .download_attachment(&vault, &item_name_or_id, &blob_id)
             .await,
     )
 }
@@ -693,29 +690,22 @@ pub async fn dispatch_cancel_import(
 pub fn dispatch_inspect_dern_backup(
     backend: &DesktopBackend,
     data_b64: Option<&str>,
-    file_path: Option<&str>,
 ) -> std::result::Result<BackupHeaderDto, String> {
-    map_err(backend.inspect_dern_backup(data_b64, file_path))
+    map_err(backend.inspect_dern_backup(data_b64))
 }
 
 /// Exports all readable vaults into an encrypted `.dern-backup` archive.
 pub async fn dispatch_export_dern_backup(
     backend: &DesktopBackend,
     backup_password: String,
-    output_path: Option<String>,
 ) -> std::result::Result<BackupExportSummaryDto, String> {
-    map_err(
-        backend
-            .export_dern_backup(backup_password, output_path.map(PathBuf::from))
-            .await,
-    )
+    map_err(backend.export_dern_backup(backup_password).await)
 }
 
 /// Decrypts and restores a `.dern-backup` archive into the active account.
 pub async fn dispatch_restore_dern_backup(
     backend: &DesktopBackend,
     data_b64: Option<String>,
-    file_path: Option<String>,
     backup_password: String,
     default_policy: ImportConflictPolicyDto,
     new_vault_personal: bool,
@@ -724,7 +714,6 @@ pub async fn dispatch_restore_dern_backup(
         backend
             .restore_dern_backup(
                 data_b64.as_deref(),
-                file_path.as_deref(),
                 backup_password,
                 default_policy,
                 new_vault_personal,
@@ -776,6 +765,18 @@ pub async fn dispatch_cancel_oauth_sign_in(
 /// system browser, scrubbing `DERN_*` variables from the child process.
 pub fn dispatch_open_external_url(url: &str) -> std::result::Result<(), String> {
     map_err(open_browser_url(url))
+}
+
+/// Opens Dern's private downloads or backups folder in the system file
+/// manager and returns its path. The backend picks the folder.
+pub fn dispatch_open_saved_files_folder(
+    backend: &DesktopBackend,
+    folder: SavedFilesFolderDto,
+) -> std::result::Result<String, String> {
+    map_err(backend.saved_files_folder(folder).and_then(|directory| {
+        open_folder(&directory)?;
+        Ok(directory.display().to_string())
+    }))
 }
 
 /// Creates a brand-new hardware key account after OAuth sign-in, saves the `0600`
@@ -1064,10 +1065,8 @@ pub mod tauri_commands {
         vault: String,
         item_name_or_id: String,
         blob_id: String,
-        output_path: String,
-    ) -> std::result::Result<AttachmentMetaDto, String> {
-        dispatch_download_attachment(&state.backend, vault, item_name_or_id, blob_id, output_path)
-            .await
+    ) -> std::result::Result<SavedAttachmentDto, String> {
+        dispatch_download_attachment(&state.backend, vault, item_name_or_id, blob_id).await
     }
 
     #[tauri::command]
@@ -1394,25 +1393,22 @@ pub mod tauri_commands {
     pub fn inspect_dern_backup(
         state: State<'_, AppState>,
         data_b64: Option<String>,
-        file_path: Option<String>,
     ) -> std::result::Result<BackupHeaderDto, String> {
-        dispatch_inspect_dern_backup(&state.backend, data_b64.as_deref(), file_path.as_deref())
+        dispatch_inspect_dern_backup(&state.backend, data_b64.as_deref())
     }
 
     #[tauri::command]
     pub async fn export_dern_backup(
         state: State<'_, AppState>,
         backup_password: String,
-        output_path: Option<String>,
     ) -> std::result::Result<BackupExportSummaryDto, String> {
-        dispatch_export_dern_backup(&state.backend, backup_password, output_path).await
+        dispatch_export_dern_backup(&state.backend, backup_password).await
     }
 
     #[tauri::command]
     pub async fn restore_dern_backup(
         state: State<'_, AppState>,
         data_b64: Option<String>,
-        file_path: Option<String>,
         backup_password: String,
         default_policy: ImportConflictPolicyDto,
         new_vault_personal: bool,
@@ -1420,7 +1416,6 @@ pub mod tauri_commands {
         dispatch_restore_dern_backup(
             &state.backend,
             data_b64,
-            file_path,
             backup_password,
             default_policy,
             new_vault_personal,
@@ -1471,6 +1466,15 @@ pub mod tauri_commands {
     #[tauri::command]
     pub fn open_external_url(url: String) -> std::result::Result<(), String> {
         dispatch_open_external_url(&url)
+    }
+
+    /// Opens Dern's private downloads or backups folder in the file manager.
+    #[tauri::command]
+    pub fn open_saved_files_folder(
+        state: State<'_, AppState>,
+        folder: SavedFilesFolderDto,
+    ) -> std::result::Result<String, String> {
+        dispatch_open_saved_files_folder(&state.backend, folder)
     }
 
     /// Creates a brand-new hardware key account after OAuth sign-in and unlocks the desktop.

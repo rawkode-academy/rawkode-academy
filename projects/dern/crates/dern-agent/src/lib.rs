@@ -5,7 +5,7 @@
 //!   client with idle TTL, monotonic vs. wall-clock suspend/sleep-jump
 //!   detection, OS sleep/screen-lock watchers, and immediate secret zeroization
 //!   on lock.
-//! * [`protectors`]: Pure-Rust OS keychain (`MacOsKeychainProtector`), Linux
+//! * [`protectors`]: macOS Keychain (`MacOsKeychainProtector`), Linux
 //!   Secret Service / `keyctl` (`LinuxSecretServiceProtector`), Windows DPAPI
 //!   (`WindowsDpapiProtector`), FIDO2 `hmac-secret` (`Fido2HmacSecretProtector`),
 //!   and multi-account [`AgentKeyringStore`].
@@ -39,8 +39,11 @@ pub use clipboard::{
     SystemClipboardBackend,
 };
 pub use companion::{
-    COMPANION_PROTOCOL_VERSION, CompanionBridgeConfig, CompanionBridgeHandle,
-    CompanionBridgeServer, CompanionCorsPolicy, CompanionHealth, MAX_COMPANION_BODY_BYTES,
+    COMPANION_PROOF_CONTEXT, COMPANION_PROTOCOL_VERSION, COMPANION_SEAL_KEY_INFO,
+    COMPANION_SEAL_NONCE_BYTES, CompanionBridgeConfig, CompanionBridgeHandle,
+    CompanionBridgeServer, CompanionCorsPolicy, CompanionHealth, CompanionSealedBody,
+    MAX_COMPANION_BODY_BYTES, companion_open_response, companion_seal_key, companion_seal_request,
+    companion_server_proof,
 };
 pub use error::{AgentError, AgentErrorCode, Result};
 pub use ipc::{
@@ -54,17 +57,17 @@ pub use nmh::{
     write_nmh_frame_sync,
 };
 pub use protectors::{
-    AgentKeyringStore, AnyAgentProtector, CommandOutput, CommandRunner, Fido2Driver,
-    Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver, LinuxKeyringBackend,
-    LinuxSecretServiceProtector, MacOsKeychainProtector, SystemCommandRunner,
-    WindowsDpapiProtector,
+    AgentKeyringStore, AnyAgentProtector, BoundKeychain, CommandOutput, CommandRunner, Fido2Driver,
+    Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver, KeychainStore,
+    LinuxKeyringBackend, LinuxSecretServiceProtector, MacOsKeychainProtector, SystemCommandRunner,
+    SystemKeychain, WindowsDpapiProtector,
 };
 pub use protocol::{
-    ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ItemDetail,
-    ItemSearchResult, LockReason, NmhWireMessage, PairingCodeAction, PasskeyAssertionPayload,
-    PasskeyAssertionResult, PasskeyCreatePayload, PasskeyCreatedResult, PendingPairing,
-    ProfileInfo, PutItemPayload, SshSignPayload, SshSignResult, TotpResult, UnlockMethod,
-    VaultSummary,
+    ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ForwardedPeer,
+    ItemDetail, ItemSearchResult, LockReason, NmhWireMessage, PairingCodeAction,
+    PasskeyAssertionPayload, PasskeyAssertionResult, PasskeyCreatePayload, PasskeyCreatedResult,
+    PendingPairing, ProfileInfo, PutItemPayload, SshSignPayload, SshSignResult, TotpResult,
+    UnlockMethod, VaultSummary,
 };
 pub use server::{
     AgentBackend, AgentBackendFactory, AgentConfig, AgentServer, ApprovalHandler, ClockSource,

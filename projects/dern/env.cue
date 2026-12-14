@@ -12,7 +12,7 @@ name:        "dern"
 displayName: "Dern"
 group:       "Applications"
 
-// Tools (Rust, Go, Node 24, jq, cargo-deny, cargo-fuzz, Flutter and the
+// Tools (Rust, Node 24, jq, cargo-deny, cargo-fuzz, Flutter and the
 // Android SDK) come from flake.nix, locally and in CI.
 
 // playRelease reads the Android upload key and the Play publisher service
@@ -35,7 +35,7 @@ let _rust = [
 ]
 
 // The Play release builds the Android App Bundle from the Flutter app with
-// dern-mobile and the Go bridge bundled.
+// dern-mobile bundled.
 let _playInputs = list.Concat([
 	_rust,
 	[
@@ -91,13 +91,19 @@ let _playInputsStep = {
 		"""
 	}
 
+// Third-party actions in the playRelease job run beside the upload signing key
+// and the Play publisher credentials, so they are pinned to full commit SHAs
+// rather than mutable tags or branches. Bump the SHA and the version comment
+// together.
 let _flutterSetupStep = {
 	name: "Setup Flutter"
-	uses: "subosito/flutter-action@v2"
+	uses: "subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc" // v2.24.0
 	with: {
 		"flutter-version": "3.50.0"
 		channel:           "stable"
-		cache:             true
+		// The release job installs a fresh SDK instead of restoring one from the
+		// Actions cache, which other workflows on main can write.
+		cache: false
 	}
 	}
 
@@ -112,7 +118,7 @@ let _javaSetupStep = {
 
 let _rustCacheStep = {
 	name: "Cache Rust Android targets"
-	uses: "Swatinem/rust-cache@v2"
+	uses: "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0" // v2.9.3
 	with: {
 		workspaces: "projects/dern"
 		key:        "flutter-android"
@@ -246,8 +252,7 @@ tasks: {
 		inputs: ["specs/**", "scripts/quint.sh", "env.cue"]
 	}
 
-	// Builds the dern binary as a Nix package, with dern-cue-bridge's Go bridge built
-	// in the sandbox.
+	// Builds the dern binary as a Nix package in the sandbox.
 	build: schema.#Task & {
 		description: "Build the dern package with Nix"
 		command:     "nix"
@@ -288,8 +293,11 @@ tasks: {
 				before: [
 					{
 						name: "Setup Rust Android targets"
-						uses: "dtolnay/rust-toolchain@stable"
-						with: targets: "aarch64-linux-android,armv7-linux-androideabi"
+						uses: "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1" // stable branch
+						with: {
+							toolchain: "stable"
+							targets:   "aarch64-linux-android,armv7-linux-androideabi"
+						}
 					},
 					_rustCacheStep,
 					_cargoNdkStep,

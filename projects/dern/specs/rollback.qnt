@@ -24,7 +24,7 @@ module rollback {
   type Mark = { version: int, epoch: int, digest: int }
 
   type Bundle = { epoch: int, issuedAt: int, digest: int }
-  type Guard = { set: bool, epoch: int, issuedAt: int, digest: int }
+  type Guard = { set: bool, epoch: int, issuedAt: int, digest: int, spent: int }
 
   pure val ITEM_IDS = Set("id1", "id2")
   pure val NAMES = Set("db", "api")
@@ -32,6 +32,12 @@ module rollback {
   pure val MAX_VERSION = 3
   pure val MAX_EPOCH = 3
   pure val MAX_TIME = 4
+  // Longest bundle lifetime: the epoch floor a bundle sets lapses once a
+  // bundle is issued more than this after it (`bundle::MAX_TTL`).
+  pure val TTL = 2
+  // Epochs a guard may advance in all, while its floor is live
+  // (`bundle::MAX_EPOCH_ADVANCE`; recovery over time is not modelled).
+  pure val MAX_ADVANCE = 1
   pure val NONE: Mark = { version: 0, epoch: 0, digest: 0 }
 
   var records: Set[ItemRecord]
@@ -107,8 +113,8 @@ module rollback {
       lastView' = Map(),
       refused' = false,
       bundles' = Set(),
-      guard' = { set: false, epoch: 0, issuedAt: 0, digest: 0 },
-      prevGuard' = { set: false, epoch: 0, issuedAt: 0, digest: 0 },
+      guard' = { set: false, epoch: 0, issuedAt: 0, digest: 0, spent: 0 },
+      prevGuard' = { set: false, epoch: 0, issuedAt: 0, digest: 0, spent: 0 },
     },
   }
 
@@ -274,9 +280,10 @@ module rollback {
     applyView(cachedSnapshot, cachedEpoch, false),
   }
 
-  // Machine bundle issued for some epoch and timestamp.
+  // Machine bundle issued for some epoch and timestamp. The epoch is the
+  // issuer's word, so it may run ahead of the vault's.
   action issueBundle = all {
-    nondet e = 1.to(epoch).oneOf()
+    nondet e = 1.to(epoch + MAX_ADVANCE + 1).oneOf()
     nondet ts = 1.to(MAX_TIME).oneOf()
     nondet d = DIGESTS.oneOf()
     all {
@@ -295,18 +302,30 @@ module rollback {
     },
   }
 
-  // Machine opens a bundle enforcing ReplayGuard `(epoch, issuedAt, digest)`.
+  // Machine opens a bundle enforcing ReplayGuard `(epoch, issuedAt, digest)`
+  // while the floor is live, with the epoch advance rationed; a bundle issued
+  // more than TTL after the guard's is not held to its floor.
   action openBundle = {
     nondet b = bundles.oneOf()
+    val live = guard.set and b.issuedAt <= guard.issuedAt + TTL
     val reject =
-      b.epoch < guard.epoch
-        or (b.epoch == guard.epoch and b.issuedAt < guard.issuedAt)
-        or (b.epoch == guard.epoch and b.issuedAt == guard.issuedAt and guard.set and b.digest != guard.digest)
+      live and (
+        b.epoch < guard.epoch
+          or b.epoch - guard.epoch > MAX_ADVANCE - guard.spent
+          or (b.epoch == guard.epoch and b.issuedAt < guard.issuedAt)
+          or (b.epoch == guard.epoch and b.issuedAt == guard.issuedAt and b.digest != guard.digest)
+      )
     all {
       prevGuard' = guard,
       guard' =
         if (reject) guard
-        else { set: true, epoch: b.epoch, issuedAt: b.issuedAt, digest: b.digest },
+        else {
+          set: true,
+          epoch: b.epoch,
+          issuedAt: b.issuedAt,
+          digest: b.digest,
+          spent: if (live) guard.spent + b.epoch - guard.epoch else guard.spent,
+        },
       refused' = reject,
       records' = records,
       epoch' = epoch,
@@ -364,12 +383,24 @@ module rollback {
     )
 
   // ReplayGuard `(epoch, issuedAt, digest)` never goes backwards or swaps
-  // digests at the same `(epoch, issuedAt)`.
+  // digests at the same `(epoch, issuedAt)`, except that a bundle issued
+  // more than TTL after the guard's may lower the epoch it lapsed.
   val bundleGuardMonotone =
     not(prevGuard.set)
+      or guard.issuedAt > prevGuard.issuedAt + TTL
       or guard.epoch > prevGuard.epoch
       or (guard.epoch == prevGuard.epoch and guard.issuedAt > prevGuard.issuedAt)
       or (guard.epoch == prevGuard.epoch and guard.issuedAt == prevGuard.issuedAt and guard.digest == prevGuard.digest)
+
+  // While the floor is live, the guard's epoch advances no further than the
+  // allowance it spends, and it never spends more than MAX_ADVANCE.
+  val bundleAdvanceRationed =
+    guard.spent <= MAX_ADVANCE
+      and (
+        not(prevGuard.set)
+          or guard.issuedAt > prevGuard.issuedAt + TTL
+          or guard.epoch - prevGuard.epoch <= guard.spent - prevGuard.spent
+      )
 
   val bundleAcceptedExists =
     not(guard.set) or bundles.exists(b =>
@@ -381,6 +412,7 @@ module rollback {
     acceptedExists,
     ownerBeatsWriterShadowing,
     bundleGuardMonotone,
+    bundleAdvanceRationed,
     bundleAcceptedExists,
   }
 
@@ -388,4 +420,5 @@ module rollback {
   val witnessNoProgress =
     marks.get("id1").version < 3 or seenEpoch < 2 or cachedEpoch < 1
   val witnessBundleNoProgress = guard.epoch < 2
+  val witnessBundleNoLapse = not(prevGuard.set and guard.epoch < prevGuard.epoch)
 }

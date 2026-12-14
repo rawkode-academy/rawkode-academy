@@ -202,7 +202,15 @@ fn contains_keyboard_walk(password: &str) -> bool {
     false
 }
 
+/// How many leading characters the repeated-block scan looks at.
+///
+/// The scan is quadratic in its input, and a shared-vault writer controls
+/// the password length, so it only reads this prefix. Real passwords are far
+/// shorter, and a repeat inside the prefix is still found.
+const REPEAT_PATTERN_SCAN_LIMIT: usize = 256;
+
 fn contains_repeat_pattern(chars: &[char]) -> bool {
+    let chars = &chars[..chars.len().min(REPEAT_PATTERN_SCAN_LIMIT)];
     if chars.len() < 3 {
         return false;
     }
@@ -938,6 +946,42 @@ mod tests {
         assert_eq!(
             audit_password("k9$mP2!vQ8#zR4@nL7^w").level,
             StrengthLevel::Strong
+        );
+    }
+
+    /// The first differences of the Thue-Morse sequence, a ternary word with
+    /// no square (`xx`) factor, so the repeated-block scan never exits early.
+    fn square_free_word(length: usize) -> String {
+        let thue_morse = |index: usize| index.count_ones() % 2;
+        (0..length)
+            .map(|index| match (thue_morse(index + 1), thue_morse(index)) {
+                (0, 1) => 'a',
+                (1, 0) => 'c',
+                _ => 'b',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repeat_pattern_scan_is_bounded_for_long_square_free_passwords() {
+        let prefix: Vec<char> = square_free_word(REPEAT_PATTERN_SCAN_LIMIT)
+            .chars()
+            .collect();
+        assert!(!contains_repeat_pattern(&prefix));
+
+        // Unbounded, this scan makes about n^2/4 window comparisons and runs
+        // for a very long time.
+        let long = square_free_word(50_000);
+        let audit = audit_password(&long);
+        assert_eq!(audit.length, 50_000);
+        assert!(!audit.issues.contains(&PasswordIssue::RepeatedPattern));
+
+        let mut repeated = String::from("k9$mP2!vk9$mP2!v");
+        repeated.push_str(&long);
+        assert!(
+            audit_password(&repeated)
+                .issues
+                .contains(&PasswordIssue::RepeatedPattern)
         );
     }
 

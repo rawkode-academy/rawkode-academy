@@ -88,6 +88,7 @@ class Suggestions(
         totpMatches: List<TotpEntry> = emptyList(),
         totpKeys: Set<Pair<String, String>> = emptySet(),
         canGenerate: Boolean,
+        unverifiedAppMatches: List<LoginEntry> = emptyList(),
     ): FillResponse {
         val builder = FillResponse.Builder()
         if (form.hasManual && !form.hasLogin && !form.hasCard && !form.hasIdentity) {
@@ -171,6 +172,25 @@ class Suggestions(
                         filters = filters,
                         startIconRes = R.drawable.ic_autofill_key,
                         endIconRes = endIcon,
+                    ),
+                )
+            }
+        }
+
+        // Logins saved for this package without a certificate pin open a
+        // confirmation that pins them, never a direct fill.
+        if (!form.isOtpOnly) {
+            val unverifiedSubtitle = context.getString(R.string.autofill_unverified_app_subtitle)
+            unverifiedAppMatches.take(MAX_DATASETS).forEach { login ->
+                if (slots.full) return@forEach
+                val intent = AutofillActivity.confirmAppIntent(context, form, login.vault, login.name)
+                builder.addDataset(
+                    placeholder(
+                        title = login.name,
+                        subtitle = listOfNotNull(login.username, unverifiedSubtitle).joinToString(" · "),
+                        auth = pending(context, intent),
+                        ids = loginTargetIds,
+                        startIconRes = R.drawable.ic_autofill_key,
                     ),
                 )
             }

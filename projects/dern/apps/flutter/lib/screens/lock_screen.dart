@@ -89,6 +89,16 @@ class _LockScreenState extends State<LockScreen> {
                     key: const Key('lock_passphrase_field'),
                     controller: _passCtrl,
                     obscureText: _obscure,
+                    // The passphrase must never reach keyboard learning or
+                    // suggestions, even while it is shown.
+                    keyboardType: TextInputType.visiblePassword,
+                    textCapitalization: TextCapitalization.none,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    enableIMEPersonalizedLearning: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
+                    spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                     decoration: InputDecoration(
                       labelText: 'Keyring passphrase',
                       suffixIcon: IconButton(

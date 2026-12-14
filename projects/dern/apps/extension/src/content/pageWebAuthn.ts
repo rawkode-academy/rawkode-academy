@@ -9,6 +9,8 @@
  * passkey fallback or when non-`publicKey` credentials are requested.
  */
 
+import { browserReportsVisibility } from "./presentation.js";
+
 export const WEBAUTHN_REQ_EVENT = "__dern_webauthn_req_v1__";
 export const WEBAUTHN_RES_PREFIX = "__dern_webauthn_res_v1__:";
 
@@ -77,6 +79,61 @@ export type WebAuthnBridgeResponsePayload =
       clientDataJsonB64: string;
       signatureB64: string;
     };
+
+interface PermissionsPolicyLike {
+  allowsFeature(feature: string): boolean;
+}
+
+function isTopLevelFrame(win: Window): boolean {
+  try {
+    return win.top === win;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether Dern may answer this WebAuthn call itself, in place of the browser.
+ *
+ * The native API refuses calls from nested frames that their embedder has not
+ * delegated `publickey-credentials-get` / `publickey-credentials-create` to,
+ * and refuses a nested frame's `create()` without transient user activation.
+ * Dern's hook replaces the native API, so it must apply the same rules: when
+ * they are not met, the call goes to the browser, which enforces them. Fails
+ * closed (to the browser) when the frame's policy or activation cannot be read.
+ * A top-level `create()` needs no activation (a page may register a passkey
+ * after an await, or upgrade a password sign-in to a passkey); Dern's sheet
+ * still waits for the user's click.
+ *
+ * In a nested frame Dern's sheet also needs the browser to report whether it is
+ * visible: the frame cannot see an embedder that makes it transparent or covers
+ * it, and the browser's own passkey UI cannot be hidden that way. Where the
+ * browser gives no such report, nested frames are left to the browser.
+ */
+export function dernMayHandleWebAuthn(win: Window, op: "create" | "get"): boolean {
+  if (!isTopLevelFrame(win)) {
+    const doc = win.document as Document & {
+      permissionsPolicy?: PermissionsPolicyLike;
+      featurePolicy?: PermissionsPolicyLike;
+    };
+    const policy = doc?.permissionsPolicy ?? doc?.featurePolicy;
+    const feature = op === "create" ? "publickey-credentials-create" : "publickey-credentials-get";
+    let delegated = false;
+    try {
+      delegated = typeof policy?.allowsFeature === "function" && policy.allowsFeature(feature) === true;
+    } catch {
+      delegated = false;
+    }
+    if (!delegated) return false;
+    if (!browserReportsVisibility(win)) return false;
+    if (op === "create") {
+      const activation = (win.navigator as Navigator & { userActivation?: { isActive?: boolean } })
+        .userActivation;
+      if (activation?.isActive !== true) return false;
+    }
+  }
+  return true;
+}
 
 function buildRegistrationCredential(
   res: Extract<WebAuthnBridgeResponsePayload, { action: "created" }>
@@ -216,7 +273,7 @@ export function installMainWorldWebAuthnHook(win: Window): { uninstall: () => vo
   };
 
   const hookedCreate = async (options?: CredentialCreationOptions): Promise<Credential | null> => {
-    if (!options?.publicKey) {
+    if (!options?.publicKey || !dernMayHandleWebAuthn(win, "create")) {
       return origCreate(options);
     }
     const pk = options.publicKey;
@@ -248,7 +305,7 @@ export function installMainWorldWebAuthnHook(win: Window): { uninstall: () => vo
   };
 
   const hookedGet = async (options?: CredentialRequestOptions): Promise<Credential | null> => {
-    if (!options?.publicKey) {
+    if (!options?.publicKey || !dernMayHandleWebAuthn(win, "get")) {
       return origGet(options);
     }
     const pk = options.publicKey;

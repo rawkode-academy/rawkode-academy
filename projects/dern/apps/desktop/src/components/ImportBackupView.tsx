@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Download,
   FileUp,
+  FolderOpen,
   Lock,
   RotateCcw,
   ShieldCheck,
@@ -32,14 +33,14 @@ interface ImportBackupViewProps {
     continueOnItemError: boolean,
   ) => Promise<ImportApplyReport>;
   onCancelImport: (previewId: string) => Promise<void>;
-  onInspectBackup: (dataB64?: string, filePath?: string) => Promise<BackupHeader>;
-  onExportBackup: (backupPassword: string, outputPath?: string) => Promise<BackupExportSummary>;
+  onInspectBackup: (dataB64: string) => Promise<BackupHeader>;
+  onExportBackup: (backupPassword: string) => Promise<BackupExportSummary>;
+  onOpenBackupsFolder: () => Promise<void>;
   onRestoreBackup: (
     backupPassword: string,
     defaultPolicy: ImportConflictPolicy,
     newVaultPersonal: boolean,
-    dataB64?: string,
-    filePath?: string,
+    dataB64: string,
   ) => Promise<ImportApplyReport>;
   onWorkspaceChanged: () => Promise<void>;
 }
@@ -76,6 +77,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
   onCancelImport,
   onInspectBackup,
   onExportBackup,
+  onOpenBackupsFolder,
   onRestoreBackup,
   onWorkspaceChanged,
 }) => {
@@ -256,19 +258,6 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
     } finally {
       setBusy(false);
     }
-  }
-
-  function triggerDownloadEncryptedBackup(summary: BackupExportSummary) {
-    const bin = atob(summary.dataB64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const blob = new Blob([bytes], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dern-backup-${summary.createdAt}.dern-backup`;
-    a.click();
-    URL.revokeObjectURL(url);
   }
 
   const activeFormatSpec = IMPORT_FORMATS.find((f) => f.value === format);
@@ -688,19 +677,21 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                   <strong>{exportSummary.itemCount}</strong> · Attachments:{' '}
                   <strong>{exportSummary.attachmentCount}</strong>
                 </div>
-                {exportSummary.savedPath && (
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
-                    Saved: {exportSummary.savedPath}
-                  </div>
-                )}
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  Saved: {exportSummary.savedPath}
+                </div>
                 <button
                   type="button"
                   className="btn btn-sm"
                   style={{ marginTop: 8 }}
-                  onClick={() => triggerDownloadEncryptedBackup(exportSummary)}
+                  onClick={() => {
+                    onOpenBackupsFolder().catch((err: unknown) => {
+                      setError(err instanceof Error ? err.message : String(err));
+                    });
+                  }}
                 >
-                  <Download size={12} />
-                  Download `.dern-backup`
+                  <FolderOpen size={13} />
+                  Show in Folder
                 </button>
               </div>
             )}

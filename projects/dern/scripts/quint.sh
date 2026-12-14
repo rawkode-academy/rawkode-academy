@@ -40,8 +40,19 @@ run_fails() { # run_fails <file> <module> <invariant> <sim_steps> <bmc_steps>
   local file=$1 mod=$2 inv=$3 sim_steps=$4 bmc_steps=$5
   if [ "$MODE" = "run" ] || [ "$MODE" = "all" ]; then
     echo "== [run] $mod: $inv is violated (expected)"
-    if quint run "specs/$file" --main="$mod" --invariant="$inv" --max-steps="$sim_steps" \
-      --max-samples="$SAMPLES" --backend="$BACKEND" --verbosity=0; then
+    # Random simulation can miss a deep attack trace on one seed, so an
+    # expected violation gets up to three independent runs; any one that
+    # finds it shows the property is not vacuous.
+    local attempt found=false
+    for attempt in 1 2 3; do
+      if ! quint run "specs/$file" --main="$mod" --invariant="$inv" --max-steps="$sim_steps" \
+        --max-samples="$SAMPLES" --backend="$BACKEND" --verbosity=0; then
+        found=true
+        break
+      fi
+      echo "no violation of $inv in $mod on run $attempt"
+    done
+    if [ "$found" = false ]; then
       echo "expected a simulation violation of $inv in $mod"
       exit 1
     fi
@@ -70,6 +81,8 @@ run_holds pairing.qnt pairing safety 16 10
 run_fails pairing.qnt pairingCompletes notEnrolled 16 10
 run_fails pairing.qnt pairingCompletes notEnrolledViaDeviceChain 16 10
 run_fails pairing.qnt pairingLeakyWire safety 16 10
+run_fails pairing.qnt pairingWithoutRootBinding safety 16 10
+run_fails pairing.qnt pairingWithoutCommitment safety 16 10
 
 run_holds certs.qnt certs safety 10 8
 run_fails certs.qnt certsWithoutCascade theftContained 10 8
@@ -80,6 +93,7 @@ run_fails certs.qnt certs witnessNoRootRotation 10 8
 run_holds rollback.qnt rollback safety 20 8
 run_fails rollback.qnt rollback witnessNoProgress 20 8
 run_fails rollback.qnt rollback witnessBundleNoProgress 20 8
+run_fails rollback.qnt rollback witnessBundleNoLapse 20 8
 
 run_holds travel.qnt travel safety 16 8
 run_fails travel.qnt travelWithoutPurge safety 16 8

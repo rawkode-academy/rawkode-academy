@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { createPreviewHost } from './api/previewHost';
 
@@ -42,6 +42,53 @@ describe('Dern Desktop UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Lock Vault' }));
     expect(await screen.findByLabelText('Master Passphrase')).toBeInTheDocument();
     expect(screen.queryByText('Cloudflare Deploy Token')).not.toBeInTheDocument();
+  });
+
+  it('tears down revealed secrets when the backend locks on its own', async () => {
+    const api = createPreviewHost();
+    render(<App api={api} />);
+
+    const input = await screen.findByLabelText('Master Passphrase');
+    fireEvent.change(input, { target: { value: 'test-passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: /Unlock with Passphrase/i }));
+    fireEvent.click(await screen.findByText('GitHub'));
+    await screen.findByText('One-Time Password (TOTP)');
+    fireEvent.click(screen.getByRole('button', { name: 'Reveal password' }));
+    expect(await screen.findByText('correct-horse-battery-staple-99!')).toBeInTheDocument();
+
+    // A lock the UI did not ask for, such as a sleep jump the backend noticed.
+    await act(async () => {
+      await api.lockNow('sleepJump');
+    });
+
+    expect(await screen.findByLabelText('Master Passphrase')).toBeInTheDocument();
+    expect(screen.queryByText('correct-horse-battery-staple-99!')).not.toBeInTheDocument();
+  });
+
+  it('re-checks the lock when the window regains focus', async () => {
+    const backend = createPreviewHost();
+    // No lock events reach this UI, as after an OS sleep that froze its timers.
+    const api = { ...backend, onLocked: () => () => {} };
+    render(<App api={api} />);
+
+    const input = await screen.findByLabelText('Master Passphrase');
+    fireEvent.change(input, { target: { value: 'test-passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: /Unlock with Passphrase/i }));
+    fireEvent.click(await screen.findByText('GitHub'));
+    await screen.findByText('One-Time Password (TOTP)');
+    fireEvent.click(screen.getByRole('button', { name: 'Reveal password' }));
+    expect(await screen.findByText('correct-horse-battery-staple-99!')).toBeInTheDocument();
+
+    await act(async () => {
+      await backend.lockNow('sleepJump');
+    });
+    expect(screen.getByText('correct-horse-battery-staple-99!')).toBeInTheDocument();
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    expect(await screen.findByLabelText('Master Passphrase')).toBeInTheDocument();
+    expect(screen.queryByText('correct-horse-battery-staple-99!')).not.toBeInTheDocument();
   });
 
   it('supports conflict resolution and trash restore/purge workflows', async () => {
@@ -277,6 +324,15 @@ describe('Dern Desktop UI', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: /Export Encrypted Backup/i }));
     expect(await screen.findByText(/Encrypted Archive Ready/i)).toBeInTheDocument();
+    // The archive stays with the backend: the UI shows where it was saved and
+    // offers no in-WebView download of the archive bytes.
+    expect(screen.getByText(/Saved: .*\/backups\/dern-backup-/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Download `\.dern-backup`/i })).toBeNull();
+    // The user can still reach the archive: the backend opens the folder it
+    // chose, without the WebView naming any path.
+    const openFolder = vi.spyOn(api, 'openSavedFilesFolder');
+    fireEvent.click(screen.getByRole('button', { name: /Show in Folder/i }));
+    await waitFor(() => expect(openFolder).toHaveBeenCalledWith('backups'));
 
     // Inspect & Restore .dern-backup
     const backupJson = JSON.stringify({

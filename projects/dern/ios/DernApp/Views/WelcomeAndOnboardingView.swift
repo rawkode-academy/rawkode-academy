@@ -499,7 +499,7 @@ struct ResetPdsDataSheet: View {
                     summary: preview,
                     wipeLocal: false,
                     busy: model.busy,
-                    onConfirm: { did in
+                    onConfirm: { did, _ in
                         model.purgePdsWithSignIn(confirmDid: did)
                     },
                     onDismiss: {

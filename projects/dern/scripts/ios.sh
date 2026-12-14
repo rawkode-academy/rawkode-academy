@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 # Builds the Dern iOS native FFI artifacts and Swift bindings:
-#   1. Cross-compiles dern-cue-bridge's Go CUE evaluator as static archives
-#      for iOS device (aarch64-apple-ios) and simulators (aarch64-apple-ios-sim,
-#      x86_64-apple-ios).
-#   2. Cross-compiles dern-mobile as static libraries (libdern_mobile.a) for
-#      those three Apple targets.
-#   3. Lipo-merges the simulator slices into a universal simulator static lib
+#   1. Cross-compiles dern-mobile as static libraries (libdern_mobile.a) for
+#      iOS device (aarch64-apple-ios) and simulators (aarch64-apple-ios-sim,
+#      x86_64-apple-ios). CUE evaluation (rscue) is pure Rust and comes along.
+#   2. Lipo-merges the simulator slices into a universal simulator static lib
 #      and packages device + simulator slices into ios/DernMobileFFI.xcframework.
-#   4. Generates Swift bindings (ios/Generated/dern_mobile.swift,
+#   3. Generates Swift bindings (ios/Generated/dern_mobile.swift,
 #      dern_mobileFFI.h, module.modulemap) via uniffi-bindgen.
-#   5. Optionally builds/tests the Swift package and Xcode targets.
+#   4. Optionally builds/tests the Swift package and Xcode targets.
 #
 # Flags:
 #   --bindings-only   Only build host library and regenerate ios/Generated/*
@@ -42,7 +40,7 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	-h|--help)
-		sed -n '2,20p' "$0"
+		sed -n '2,18p' "$0"
 		exit 0
 		;;
 	*)
@@ -86,15 +84,12 @@ if [[ "$host_os" != "Darwin" ]]; then
 	exit 1
 fi
 
-for tool in rustup cargo go lipo xcodebuild xcrun jq; do
+for tool in rustup cargo lipo xcodebuild xcrun; do
 	if ! command -v "$tool" >/dev/null 2>&1; then
 		echo "Missing required tool: $tool" >&2
 		exit 1
 	fi
 done
-
-cue_bridge=$(dirname "$(cargo metadata --format-version 1 |
-	jq -r '.packages[] | select(.name == "dern-cue-bridge") | .manifest_path')")
 
 ios_targets=(
 	"aarch64-apple-ios"
@@ -112,21 +107,18 @@ for rust_target in "${ios_targets[@]}"; do
 	case "$rust_target" in
 	aarch64-apple-ios)
 		sdk="iphoneos"
-		goarch="arm64"
 		clang_arch="arm64"
 		clang_triple="arm64-apple-ios${deployment_target}"
 		min_flag="-miphoneos-version-min=${deployment_target}"
 		;;
 	aarch64-apple-ios-sim)
 		sdk="iphonesimulator"
-		goarch="arm64"
 		clang_arch="arm64"
 		clang_triple="arm64-apple-ios${deployment_target}-simulator"
 		min_flag="-mios-simulator-version-min=${deployment_target}"
 		;;
 	x86_64-apple-ios)
 		sdk="iphonesimulator"
-		goarch="amd64"
 		clang_arch="x86_64"
 		clang_triple="x86_64-apple-ios${deployment_target}-simulator"
 		min_flag="-mios-simulator-version-min=${deployment_target}"
@@ -138,32 +130,8 @@ for rust_target in "${ios_targets[@]}"; do
 	ar_bin="$(xcrun --sdk "$sdk" --find ar)"
 	c_flags="-target ${clang_triple} -arch ${clang_arch} -isysroot ${sdk_root} ${min_flag}"
 
-	bridge_dir="$PWD/target/cue-bridge-ios/$rust_target"
-	rm -rf "$bridge_dir"
-	mkdir -p "$bridge_dir/release"
-
-	(
-		cd "$cue_bridge"
-		go_args=(-trimpath -buildmode=c-archive)
-		if [[ -d vendor ]]; then
-			go_args+=(-mod=vendor)
-		fi
-		env \
-			CGO_ENABLED=1 \
-			GOOS=ios \
-			GOARCH="$goarch" \
-			CC="$clang_bin $c_flags" \
-			CXX="$(xcrun --sdk "$sdk" --find clang++) $c_flags" \
-			AR="$ar_bin" \
-			CGO_CFLAGS="$c_flags" \
-			CGO_LDFLAGS="$c_flags" \
-			IPHONEOS_DEPLOYMENT_TARGET="$deployment_target" \
-			go build "${go_args[@]}" -o "$bridge_dir/release/libcue_bridge.a" bridge.go
-	)
-
 	target_env="${rust_target//-/_}"
 	env \
-		CUE_BRIDGE_PATH="$bridge_dir" \
 		SDKROOT="$sdk_root" \
 		IPHONEOS_DEPLOYMENT_TARGET="$deployment_target" \
 		"CC_${target_env}=$clang_bin" \

@@ -36,6 +36,7 @@ class ProcessTextActivity : FragmentActivity() {
     private var readOnly = false
     private var currentQuery = ""
     private var callerPackage: String? = null
+    private var callerCerts: List<String> = emptyList()
     private var seenEpoch = 0L
     private var allItems: List<ManualItemEntry>? = null
     private var showingFieldPicker = false
@@ -53,6 +54,7 @@ class ProcessTextActivity : FragmentActivity() {
         readOnly = intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, false)
         currentQuery = sanitizeProcessTextQuery(intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT))
         callerPackage = callingPackage
+        callerCerts = TrustedBrowsers.apkCertSha256s(this, callerPackage)
 
         app = application as DernApplication
         app.checkAutoLockDeadline()
@@ -130,6 +132,9 @@ class ProcessTextActivity : FragmentActivity() {
             client = client,
             scope = lifecycleScope,
             reason = reason,
+            // Any app can open this sheet, so never start the biometric
+            // prompt until the user asks for it.
+            promptAutomatically = false,
         ) {
             lifecycleScope.launch { loadItemsAndShowChooser() }
         }
@@ -284,6 +289,9 @@ class ProcessTextActivity : FragmentActivity() {
         showingFieldPicker = true
         val colors = scaffold.colors
         val choices = manualFieldChoices(item)
+        // Values are returned to the calling app, which is untrusted: an item
+        // saved for another app needs a confirmation before a secret leaves.
+        val matchesCaller = item.matchesFillTarget(null, null, callerPackage, callerCerts)
         scaffold.setError(null)
         scaffold.showContent { container ->
             container.addView(titleText(this, colors, item.name))
@@ -322,7 +330,23 @@ class ProcessTextActivity : FragmentActivity() {
                             subtitle = choice.preview,
                             leading = null,
                         ) {
-                            deliverField(item.name, choice)
+                            // Read-only mode copies to the clipboard, which the
+                            // caller can read as soon as this sheet closes, and
+                            // the caller sets that flag itself: confirm in both.
+                            if (choice.sensitive && !matchesCaller) {
+                                showingFieldPicker = false
+                                renderSecretMismatchConfirm(
+                                    scaffold = scaffold,
+                                    itemName = item.name,
+                                    fieldLabel = choice.label,
+                                    target = callerPackage?.takeIf { it.isNotBlank() } ?: "an unknown app",
+                                    onFill = { deliverField(item.name, choice) },
+                                    onBack = { showFieldPicker(item) },
+                                    confirmLabel = if (readOnly) "Copy anyway" else "Fill anyway",
+                                )
+                            } else {
+                                deliverField(item.name, choice)
+                            }
                         },
                     )
                 }

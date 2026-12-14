@@ -876,8 +876,13 @@ pub struct SshSignPolicyRequest {
     pub flags: u32,
     /// Byte length of the challenge/payload to sign.
     pub payload_len: usize,
-    /// Authenticated peer process metadata on `SSH_AUTH_SOCK`, if available.
+    /// Peer process the OS verified on `SSH_AUTH_SOCK` or the agent IPC
+    /// socket, if available. For a relayed request this is the relay.
     pub peer: Option<PeerIdentity>,
+    /// Process a trusted relay (the standalone SSH agent proxy, running the
+    /// agent's own executable) says it asks on behalf of. The OS did not
+    /// verify it: only the relay in `peer` vouches for it.
+    pub forwarded_requester: Option<PeerIdentity>,
 }
 
 /// Explicit authorization hook gating every SSH sign operation.
@@ -914,25 +919,26 @@ impl SshSignPolicy for ApprovalHandlerSshPolicy {
             || format!("SSH challenge ({} bytes)", req.payload_len),
             |ns| format!("SSHSIG payload (namespace: {ns})"),
         );
-        let peer_desc = req.peer.as_ref().and_then(|p| {
-            let exe = p
-                .executable
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .or_else(|| p.process_name.clone());
-            match (exe, p.pid) {
-                (Some(e), Some(pid)) => Some(format!(" for {e} (pid {pid})")),
-                (Some(e), None) => Some(format!(" for {e}")),
-                (None, Some(pid)) => Some(format!(" for pid {pid}")),
-                (None, None) => None,
-            }
+        // The verified peer comes first, so a forwarded requester cannot
+        // push it out of view; the forwarded one is marked as unverified.
+        let peer_desc = req
+            .peer
+            .as_ref()
+            .and_then(describe_peer)
+            .map(|desc| format!(" for {desc}"));
+        let forwarded_desc = req.forwarded_requester.as_ref().map(|requester| {
+            format!(
+                " on behalf of {} (unverified, reported by the relay)",
+                describe_peer(requester).unwrap_or_else(|| "an unknown process".into())
+            )
         });
         let summary = format!(
-            "Sign {scope} with {} key {:?} ({}){}",
+            "Sign {scope} with {} key {:?} ({}){}{}",
             req.key_type,
             req.item_name,
             req.fingerprint_sha256,
-            peer_desc.unwrap_or_default()
+            peer_desc.unwrap_or_default(),
+            forwarded_desc.unwrap_or_default()
         );
         self.handler
             .approve(
@@ -944,6 +950,21 @@ impl SshSignPolicy for ApprovalHandlerSshPolicy {
                 None,
             )
             .await
+    }
+}
+
+/// Describes a peer process for an approval prompt.
+fn describe_peer(peer: &PeerIdentity) -> Option<String> {
+    let exe = peer
+        .executable
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .or_else(|| peer.process_name.clone());
+    match (exe, peer.pid) {
+        (Some(e), Some(pid)) => Some(format!("{e} (pid {pid})")),
+        (Some(e), None) => Some(e),
+        (None, Some(pid)) => Some(format!("pid {pid}")),
+        (None, None) => None,
     }
 }
 
@@ -1014,12 +1035,15 @@ impl SshAgentBackend for AgentClientSshBackend {
         public_blob: &[u8],
         data: &[u8],
         flags: u32,
-        _peer: Option<&PeerIdentity>,
+        peer: Option<&PeerIdentity>,
     ) -> Result<Vec<u8>> {
+        // Forward the real requester: the agent sees only this proxy, so
+        // without it the agent's peer policy and approval prompt would judge
+        // the proxy instead of the process that asked.
         let selector = BASE64_STD.encode(public_blob);
         let mut guard = self.client.lock().await;
         if let Some(c) = guard.as_mut() {
-            match c.sign_with_key(&selector, data, flags).await {
+            match c.sign_with_key_for(&selector, data, flags, peer).await {
                 Ok(sig) => return Ok(sig),
                 Err(AgentError::Ipc(_) | AgentError::Io(_)) => {
                     *guard = None;
@@ -1028,7 +1052,9 @@ impl SshAgentBackend for AgentClientSshBackend {
             }
         }
         let mut fresh = AgentClient::connect(&self.ipc_socket_path).await?;
-        let sig = fresh.sign_with_key(&selector, data, flags).await?;
+        let sig = fresh
+            .sign_with_key_for(&selector, data, flags, peer)
+            .await?;
         *guard = Some(fresh);
         Ok(sig)
     }
@@ -1207,6 +1233,7 @@ impl SshAgentHandle {
                 flags,
                 payload_len: data.len(),
                 peer: None,
+                forwarded_requester: None,
             };
             if !policy.authorize_ssh_sign(&policy_req).await? {
                 return Err(AgentError::ActionDenied(
@@ -1350,6 +1377,7 @@ async fn process_ssh_agent_message(
                     flags,
                     payload_len: data.len(),
                     peer: peer.cloned(),
+                    forwarded_requester: None,
                 };
                 match pol.authorize_ssh_sign(&policy_req).await {
                     Ok(true) => {}

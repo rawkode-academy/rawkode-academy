@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dern_core::item::{ItemPlaintext, PASSKEY_ITEM_TYPE, UrlBinding};
+use dern_core::item::{
+    AttachmentRef, ItemPlaintext, PASSKEY_ITEM_TYPE, PASSKEY_SECTION_TITLE, PastPassword,
+    UrlBinding,
+};
 use dern_core::passkey::{attach_passkey, item_passkeys};
 use dern_core::view::VaultView;
 use serde::{Deserialize, Serialize};
@@ -11,7 +14,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::Result;
 use crate::model::{
-    ImportBatch, ImportSource, ImportWarning, ImportedItem, ImportedVault, WarningCode,
+    ImportBatch, ImportSource, ImportWarning, ImportedAttachment, ImportedItem, ImportedVault,
+    WarningCode, import_source_ids, stored_passkey_ids,
 };
 
 /// Prominent security reminder displayed when importing from plaintext exports.
@@ -29,12 +33,16 @@ pub const ENCRYPTED_CLEANUP_REMINDER: &str = "Reminder: verify your imported vau
 pub enum DuplicatePolicy {
     /// Keep the existing vault item untouched and skip importing the duplicate.
     Skip,
-    /// Merge non-conflicting URLs, tags, TOTP, custom sections, passkeys, and empty fields.
+    /// Merge onto the existing item: incoming non-empty field values win (a
+    /// replaced password moves to the password history), and URLs, tags, notes,
+    /// custom sections and passkeys are combined.
     Merge,
     /// Keep both items by renaming the imported copy (`"<name> (imported)"`).
     #[default]
     CreateConflictCopy,
-    /// Replace the existing item with the imported item.
+    /// Replace the existing item with the imported item. Only an item with
+    /// exactly the same name (or one recorded as imported from the same source
+    /// item) is replaced; other matches get a conflict copy instead.
     Overwrite,
 }
 
@@ -65,6 +73,9 @@ pub struct ExistingItemSummary {
     /// Last modification timestamp in Unix seconds.
     #[serde(default)]
     pub updated_at: u64,
+    /// Stable source identities recorded by earlier imports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_ids: Vec<String>,
 }
 
 impl ExistingItemSummary {
@@ -79,14 +90,12 @@ impl ExistingItemSummary {
             {
                 urls.push(u.clone());
             }
-            let passkey_credential_ids = item_passkeys(&item.plaintext)
-                .map(|creds| {
-                    creds
-                        .into_iter()
-                        .map(|c| c.credential_id.as_slice().to_vec())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let passkey_credential_ids = item_passkeys(&item.plaintext).map_or_default(|creds| {
+                creds
+                    .into_iter()
+                    .map(|c| c.credential_id.as_slice().to_vec())
+                    .collect()
+            });
             out.push(Self {
                 vault_name: view.name.clone(),
                 item_id: item.record.item_id.clone(),
@@ -102,6 +111,9 @@ impl ExistingItemSummary {
                 passkey_credential_ids,
                 has_totp: item.plaintext.has_totp(),
                 updated_at: item.plaintext.updated_at,
+                source_ids: import_source_ids(&item.plaintext)
+                    .map(ToOwned::to_owned)
+                    .collect(),
             });
         }
         out
@@ -180,6 +192,9 @@ pub struct ImportPreview {
     pub type_breakdown: BTreeMap<String, usize>,
     /// Potential duplicates/conflicts detected against existing vault items.
     pub conflicts: Vec<ImportConflict>,
+    /// Items an earlier run of this import already wrote (matched by source identity).
+    #[serde(default)]
+    pub previously_imported: usize,
     /// Non-fatal warnings generated during parsing or preview checks.
     pub warnings: Vec<ImportWarning>,
     /// Security guidance (including plaintext file cleanup reminder when applicable).
@@ -191,6 +206,7 @@ pub struct ImportPreview {
 pub fn build_preview(batch: &ImportBatch, existing: &[ExistingItemSummary]) -> ImportPreview {
     let mut planned_vaults = Vec::with_capacity(batch.vaults.len());
     let mut conflicts = Vec::new();
+    let mut previously_imported = 0usize;
     let mut warnings = batch.warnings.clone();
 
     for vault in &batch.vaults {
@@ -207,12 +223,7 @@ pub fn build_preview(batch: &ImportBatch, existing: &[ExistingItemSummary]) -> I
                 core_types.insert(def.to_owned());
             }
             att_count += item.attachments.len();
-            pk_count +=
-                if item.plaintext.kind.as_str() == PASSKEY_ITEM_TYPE && item.passkeys.is_empty() {
-                    1
-                } else {
-                    item.passkeys.len()
-                };
+            pk_count += item.passkey_count();
 
             let name_key = item.plaintext.name.to_ascii_lowercase();
             if !seen_names.insert(name_key) {
@@ -227,7 +238,14 @@ pub fn build_preview(batch: &ImportBatch, existing: &[ExistingItemSummary]) -> I
                 ));
             }
 
-            if let Some(conflict) = find_conflict_for_item(idx, item, existing) {
+            if item.source_id().is_some_and(|sid| {
+                existing.iter().any(|ex| {
+                    ex.vault_name.eq_ignore_ascii_case(&item.vault_name)
+                        && ex.source_ids.iter().any(|id| id == sid)
+                })
+            }) {
+                previously_imported += 1;
+            } else if let Some(conflict) = find_conflict_for_item(idx, item, existing) {
                 conflicts.push(conflict);
             }
         }
@@ -257,6 +275,7 @@ pub fn build_preview(batch: &ImportBatch, existing: &[ExistingItemSummary]) -> I
         total_passkeys: batch.total_passkeys(),
         type_breakdown: batch.type_counts(),
         conflicts,
+        previously_imported,
         warnings,
         security_reminder,
     }
@@ -267,46 +286,52 @@ fn find_conflict_for_item(
     item: &ImportedItem,
     existing: &[ExistingItemSummary],
 ) -> Option<ImportConflict> {
+    let (pos, reason) = find_conflict_index(item, existing)?;
+    let ex = &existing[pos];
+    Some(ImportConflict {
+        vault_name: item.vault_name.clone(),
+        item_index: idx,
+        imported_name: item.plaintext.name.clone(),
+        imported_kind: item.plaintext.kind.as_str().to_owned(),
+        existing_item_id: ex.item_id.clone(),
+        existing_name: ex.name.clone(),
+        reason,
+        suggested_policy: match reason {
+            ConflictReason::SameCredentialId => DuplicatePolicy::Skip,
+            ConflictReason::SameName | ConflictReason::SameUrlAndUsername => {
+                DuplicatePolicy::CreateConflictCopy
+            }
+        },
+    })
+}
+
+/// Index into `existing` of the item `item` collides with, and why.
+fn find_conflict_index(
+    item: &ImportedItem,
+    existing: &[ExistingItemSummary],
+) -> Option<(usize, ConflictReason)> {
     let vault_matches =
         |ex: &ExistingItemSummary| ex.vault_name.eq_ignore_ascii_case(&item.vault_name);
 
     // 1. Check exact passkey credential ID collisions.
     for pk in &item.passkeys {
-        if let Some(ex) = existing.iter().find(|ex| {
+        if let Some(pos) = existing.iter().position(|ex| {
             vault_matches(ex)
                 && ex
                     .passkey_credential_ids
                     .iter()
                     .any(|cid| cid.as_slice() == pk.credential_id.as_slice())
         }) {
-            return Some(ImportConflict {
-                vault_name: item.vault_name.clone(),
-                item_index: idx,
-                imported_name: item.plaintext.name.clone(),
-                imported_kind: item.plaintext.kind.as_str().to_owned(),
-                existing_item_id: ex.item_id.clone(),
-                existing_name: ex.name.clone(),
-                reason: ConflictReason::SameCredentialId,
-                suggested_policy: DuplicatePolicy::Skip,
-            });
+            return Some((pos, ConflictReason::SameCredentialId));
         }
     }
 
     // 2. Check exact case-insensitive item name collision in the same vault.
-    if let Some(ex) = existing
+    if let Some(pos) = existing
         .iter()
-        .find(|ex| vault_matches(ex) && ex.name.eq_ignore_ascii_case(&item.plaintext.name))
+        .position(|ex| vault_matches(ex) && ex.name.eq_ignore_ascii_case(&item.plaintext.name))
     {
-        return Some(ImportConflict {
-            vault_name: item.vault_name.clone(),
-            item_index: idx,
-            imported_name: item.plaintext.name.clone(),
-            imported_kind: item.plaintext.kind.as_str().to_owned(),
-            existing_item_id: ex.item_id.clone(),
-            existing_name: ex.name.clone(),
-            reason: ConflictReason::SameName,
-            suggested_policy: DuplicatePolicy::CreateConflictCopy,
-        });
+        return Some((pos, ConflictReason::SameName));
     }
 
     // 3. Check same host + same username on #Login items.
@@ -321,7 +346,7 @@ fn find_conflict_for_item(
     {
         let imp_hosts = extract_hosts(&item.plaintext);
         if !imp_hosts.is_empty()
-            && let Some(ex) = existing.iter().find(|ex| {
+            && let Some(pos) = existing.iter().position(|ex| {
                 vault_matches(ex)
                     && ex.kind == "#Login"
                     && ex
@@ -334,16 +359,7 @@ fn find_conflict_for_item(
                         .any(|u| extract_host_str(u).is_some_and(|h| imp_hosts.contains(&h)))
             })
         {
-            return Some(ImportConflict {
-                vault_name: item.vault_name.clone(),
-                item_index: idx,
-                imported_name: item.plaintext.name.clone(),
-                imported_kind: item.plaintext.kind.as_str().to_owned(),
-                existing_item_id: ex.item_id.clone(),
-                existing_name: ex.name.clone(),
-                reason: ConflictReason::SameUrlAndUsername,
-                suggested_policy: DuplicatePolicy::CreateConflictCopy,
-            });
+            return Some((pos, ConflictReason::SameUrlAndUsername));
         }
     }
 
@@ -378,18 +394,23 @@ pub enum ResolutionAction {
     Create,
     /// Skip importing this item.
     Skip,
-    /// Update an existing item with non-destructive merged data.
+    /// Update an existing item with merged data.
     Merge,
     /// Import under a disambiguated copy name alongside the existing item.
     CreateConflictCopy,
     /// Replace the existing item in place.
     Overwrite,
+    /// An earlier run of this import already wrote this item with the same
+    /// content and attachments; nothing to write.
+    Unchanged,
 }
 
 /// Result of resolving conflicts across an [`ImportBatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedBatch {
-    /// Vaults containing items ready to write (with skipped items removed and merged/copy names applied).
+    /// Vaults containing items ready to write (with skipped items removed and
+    /// merged/copy names applied). Each item's `attachments` holds only the
+    /// files still to upload.
     pub vaults: Vec<ImportedVault>,
     /// Per-item action breakdown `(vault_name, item_name, action)`.
     pub actions: Vec<(String, String, ResolutionAction)>,
@@ -412,8 +433,227 @@ impl Drop for ResolvedBatch {
 
 impl ZeroizeOnDrop for ResolvedBatch {}
 
+/// Per-vault resolution state.
+struct VaultResolver<'a> {
+    vault_name: &'a str,
+    existing_items: &'a [(String, ItemPlaintext)],
+    taken_names: BTreeSet<String>,
+    /// Existing item index -> slot in `items` already writing onto it.
+    claimed: BTreeMap<usize, usize>,
+    items: Vec<ImportedItem>,
+    actions: Vec<(String, String, ResolutionAction)>,
+}
+
+impl VaultResolver<'_> {
+    fn record(&mut self, name: &str, action: ResolutionAction) {
+        self.actions
+            .push((self.vault_name.to_owned(), name.to_owned(), action));
+    }
+
+    fn create(&mut self, mut item: ImportedItem) {
+        if !self
+            .taken_names
+            .insert(item.plaintext.name.to_ascii_lowercase())
+        {
+            item.plaintext.name = disambiguate_name(&item.plaintext.name, &mut self.taken_names);
+        }
+        self.record(&item.plaintext.name.clone(), ResolutionAction::Create);
+        self.items.push(item);
+    }
+
+    fn conflict_copy(&mut self, mut item: ImportedItem) {
+        item.plaintext.name = disambiguate_name(&item.plaintext.name, &mut self.taken_names);
+        self.record(
+            &item.plaintext.name.clone(),
+            ResolutionAction::CreateConflictCopy,
+        );
+        self.items.push(item);
+    }
+
+    /// Applies `policy` to `item` colliding with existing item `target`.
+    /// `may_replace` is `true` only for an exact name match or a recorded
+    /// source identity match, the only cases where in-place replacement is safe.
+    fn resolve_against(
+        &mut self,
+        item: ImportedItem,
+        target: usize,
+        policy: DuplicatePolicy,
+        may_replace: bool,
+    ) -> Result<()> {
+        let existing = &self.existing_items[target].1;
+        match policy {
+            DuplicatePolicy::Skip => {
+                self.record(&item.plaintext.name, ResolutionAction::Skip);
+            }
+            DuplicatePolicy::CreateConflictCopy => self.conflict_copy(item),
+            DuplicatePolicy::Overwrite => {
+                if !may_replace || self.claimed.contains_key(&target) {
+                    // Never silently replace an unrelated item, and never let a
+                    // second batch item replace what the first just wrote.
+                    self.conflict_copy(item);
+                    return Ok(());
+                }
+                let mut copy = item;
+                copy.plaintext.name.clone_from(&existing.name);
+                let (kept, upload) = split_attachments(&existing.attachments, &copy.attachments);
+                copy.plaintext.attachments = kept;
+                copy.attachments = upload;
+                self.record(&copy.plaintext.name.clone(), ResolutionAction::Overwrite);
+                self.claimed.insert(target, self.items.len());
+                self.items.push(copy);
+            }
+            DuplicatePolicy::Merge => {
+                let slot = self.claimed.get(&target).copied();
+                let base = slot.map_or(existing, |i| &self.items[i].plaintext);
+                if !mergeable(base, &item) {
+                    self.conflict_copy(item);
+                    return Ok(());
+                }
+                let merged_pt = merge_item_plaintexts(base, &item.plaintext, &item.passkeys)?;
+                // Upload only files neither stored on the target nor already queued.
+                let queued = slot.map_or(&[][..], |i| self.items[i].attachments.as_slice());
+                let upload: Vec<ImportedAttachment> =
+                    split_attachments(&base.attachments, &item.attachments)
+                        .1
+                        .into_iter()
+                        .filter(|a| {
+                            !queued.iter().any(|q| {
+                                q.filename == a.filename && q.size_bytes() == a.size_bytes()
+                            })
+                        })
+                        .collect();
+                let name = existing.name.clone();
+                if let Some(i) = slot {
+                    let queued_item = &mut self.items[i];
+                    queued_item.plaintext = merged_pt;
+                    queued_item.attachments.extend(upload);
+                    for pk in &item.passkeys {
+                        if !queued_item
+                            .passkeys
+                            .iter()
+                            .any(|p| p.credential_id == pk.credential_id)
+                        {
+                            queued_item.passkeys.push(pk.clone());
+                        }
+                    }
+                } else {
+                    if content_matches(existing, &merged_pt) && upload.is_empty() {
+                        self.record(&name, ResolutionAction::Unchanged);
+                        return Ok(());
+                    }
+                    let mut merged = item;
+                    merged.plaintext = merged_pt;
+                    merged.attachments = upload;
+                    self.claimed.insert(target, self.items.len());
+                    self.items.push(merged);
+                }
+                self.record(&name, ResolutionAction::Merge);
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles an item an earlier run recorded under the same source identity.
+    /// Returns the item back when no such item exists.
+    fn resolve_previously_imported(
+        &mut self,
+        item: ImportedItem,
+        policy: DuplicatePolicy,
+    ) -> Result<Option<ImportedItem>> {
+        let Some(source) = item.source_id().map(ToOwned::to_owned) else {
+            return Ok(Some(item));
+        };
+        let matches: Vec<usize> = self
+            .existing_items
+            .iter()
+            .enumerate()
+            .filter(|(_, (vn, pt))| {
+                vn.eq_ignore_ascii_case(self.vault_name)
+                    && import_source_ids(pt).any(|id| id == source)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let Some(&first) = matches.first() else {
+            return Ok(Some(item));
+        };
+        let prepared = item.with_attached_passkeys()?;
+        let unchanged = matches.iter().any(|&i| {
+            let ex = &self.existing_items[i].1;
+            !self.claimed.contains_key(&i)
+                && content_matches(ex, &prepared)
+                && split_attachments(&ex.attachments, &item.attachments)
+                    .1
+                    .is_empty()
+        });
+        if unchanged {
+            self.record(&item.plaintext.name, ResolutionAction::Unchanged);
+            return Ok(None);
+        }
+        self.resolve_against(item, first, policy, true)?;
+        Ok(None)
+    }
+}
+
+/// Whether `incoming` may be merged onto `base`: same type, and for standalone
+/// passkeys the same credential (a merge would otherwise replace a passkey).
+fn mergeable(base: &ItemPlaintext, incoming: &ImportedItem) -> bool {
+    if base.kind != incoming.plaintext.kind {
+        return false;
+    }
+    if base.kind.as_str() == PASSKEY_ITEM_TYPE {
+        let ours = stored_passkey_ids(base);
+        let theirs = stored_passkey_ids(&incoming.plaintext);
+        return ours.is_empty() || theirs.is_empty() || ours == theirs;
+    }
+    true
+}
+
+/// Splits `incoming` attachments into references already stored on the target
+/// (same filename and size, kept as-is) and files still to upload.
+fn split_attachments(
+    stored: &[AttachmentRef],
+    incoming: &[ImportedAttachment],
+) -> (Vec<AttachmentRef>, Vec<ImportedAttachment>) {
+    let mut kept = Vec::new();
+    let mut upload = Vec::new();
+    for att in incoming {
+        match stored
+            .iter()
+            .find(|r| r.filename == att.filename && r.size_bytes == att.size_bytes())
+        {
+            Some(r) if !kept.contains(r) => kept.push(r.clone()),
+            Some(_) => {}
+            None => upload.push(att.clone()),
+        }
+    }
+    (kept, upload)
+}
+
+/// Whether writing `candidate` over `existing` would change nothing a user can see.
+fn content_matches(existing: &ItemPlaintext, candidate: &ItemPlaintext) -> bool {
+    existing.kind == candidate.kind
+        && existing.fields == candidate.fields
+        && existing.notes == candidate.notes
+        && existing.tags == candidate.tags
+        && existing.favorite == candidate.favorite
+        && existing.archived == candidate.archived
+        && existing.urls == candidate.urls
+        && existing.sections == candidate.sections
+        && existing.deleted_at.is_some() == candidate.deleted_at.is_some()
+        && candidate
+            .past_passwords
+            .iter()
+            .all(|p| existing.past_passwords.iter().any(|e| e.value == p.value))
+}
+
 /// Resolves conflicts in `batch` against `existing_items` (`(vault_name, ItemPlaintext)`),
 /// returning a new batch with `Skip`, `Merge`, `CreateConflictCopy`, or `Overwrite` applied.
+///
+/// Items carrying a source identity (see [`crate::model::IMPORT_SOURCE_SECTION_TITLE`])
+/// that an earlier run already wrote unchanged resolve to
+/// [`ResolutionAction::Unchanged`], so re-running an interrupted import converges.
+/// Several batch items matching one existing item are merged cumulatively
+/// (`Merge`) or become conflict copies (`Overwrite`), never last-write-wins.
 pub fn resolve_import_batch(
     batch: &ImportBatch,
     existing_items: &[(String, ItemPlaintext)],
@@ -426,93 +666,46 @@ pub fn resolve_import_batch(
     let mut actions = Vec::new();
 
     for vault in &batch.vaults {
-        let mut taken_names: BTreeSet<String> = existing_items
-            .iter()
-            .filter(|(vn, _)| vn.eq_ignore_ascii_case(&vault.name))
-            .map(|(_, pt)| pt.name.to_ascii_lowercase())
-            .collect();
-
-        let mut next_vault = ImportedVault {
-            name: vault.name.clone(),
-            description: vault.description.clone(),
-            config: vault.config.clone(),
+        let mut resolver = VaultResolver {
+            vault_name: &vault.name,
+            existing_items,
+            taken_names: existing_items
+                .iter()
+                .filter(|(vn, _)| vn.eq_ignore_ascii_case(&vault.name))
+                .map(|(_, pt)| pt.name.to_ascii_lowercase())
+                .collect(),
+            claimed: BTreeMap::new(),
             items: Vec::new(),
+            actions: Vec::new(),
         };
 
-        for (idx, item) in vault.items.iter().enumerate() {
-            let conflict = find_conflict_for_item(idx, item, &summaries);
-            let Some(conflict) = conflict else {
-                let mut copy = item.clone();
-                if !taken_names.insert(copy.plaintext.name.to_ascii_lowercase()) {
-                    copy.plaintext.name = disambiguate_name(&copy.plaintext.name, &mut taken_names);
-                }
-                actions.push((
-                    vault.name.clone(),
-                    copy.plaintext.name.clone(),
-                    ResolutionAction::Create,
-                ));
-                next_vault.items.push(copy);
-                continue;
-            };
-
+        for item in vault.items.iter().flat_map(|i| i.clone().split_passkeys()) {
             let policy = per_item_overrides
                 .get(&(vault.name.clone(), item.plaintext.name.clone()))
                 .copied()
                 .unwrap_or(default_policy);
-
-            match policy {
-                DuplicatePolicy::Skip => {
-                    actions.push((
-                        vault.name.clone(),
-                        item.plaintext.name.clone(),
-                        ResolutionAction::Skip,
-                    ));
-                }
-                DuplicatePolicy::Overwrite => {
-                    let mut copy = item.clone();
-                    copy.plaintext.name.clone_from(&conflict.existing_name);
-                    actions.push((
-                        vault.name.clone(),
-                        copy.plaintext.name.clone(),
-                        ResolutionAction::Overwrite,
-                    ));
-                    next_vault.items.push(copy);
-                }
-                DuplicatePolicy::CreateConflictCopy => {
-                    let mut copy = item.clone();
-                    copy.plaintext.name = disambiguate_name(&item.plaintext.name, &mut taken_names);
-                    actions.push((
-                        vault.name.clone(),
-                        copy.plaintext.name.clone(),
-                        ResolutionAction::CreateConflictCopy,
-                    ));
-                    next_vault.items.push(copy);
-                }
-                DuplicatePolicy::Merge => {
-                    let existing_pt = existing_items
-                        .iter()
-                        .find(|(vn, pt)| {
-                            vn.eq_ignore_ascii_case(&vault.name)
-                                && pt.name == conflict.existing_name
-                        })
-                        .map(|(_, pt)| pt);
-                    let mut merged = item.clone();
-                    if let Some(ex) = existing_pt {
-                        merged.plaintext =
-                            merge_item_plaintexts(ex, &item.plaintext, &item.passkeys)?;
-                    }
-                    actions.push((
-                        vault.name.clone(),
-                        merged.plaintext.name.clone(),
-                        ResolutionAction::Merge,
-                    ));
-                    next_vault.items.push(merged);
+            let Some(item) = resolver.resolve_previously_imported(item, policy)? else {
+                continue;
+            };
+            match find_conflict_index(&item, &summaries) {
+                None => resolver.create(item),
+                Some((target, reason)) => {
+                    let exact_name = reason == ConflictReason::SameName
+                        && existing_items[target].1.name == item.plaintext.name;
+                    resolver.resolve_against(item, target, policy, exact_name)?;
                 }
             }
         }
 
-        if !next_vault.items.is_empty() {
-            resolved_vaults.push(next_vault);
+        actions.append(&mut resolver.actions);
+        let items = std::mem::take(&mut resolver.items);
+        if !items.is_empty() {
+            resolved_vaults.push(ImportedVault {
+                name: vault.name.clone(),
+                description: vault.description.clone(),
+                config: vault.config.clone(),
+                items,
+            });
         }
     }
 
@@ -535,13 +728,11 @@ fn summarize_existing_items(
             {
                 urls.push(u.clone());
             }
-            let passkey_credential_ids = item_passkeys(pt)
-                .map(|c| {
-                    c.into_iter()
-                        .map(|p| p.credential_id.as_slice().to_vec())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let passkey_credential_ids = item_passkeys(pt).map_or_default(|c| {
+                c.into_iter()
+                    .map(|p| p.credential_id.as_slice().to_vec())
+                    .collect()
+            });
             ExistingItemSummary {
                 vault_name: v.clone(),
                 item_id: format!("existing-{i}"),
@@ -556,6 +747,7 @@ fn summarize_existing_items(
                 passkey_credential_ids,
                 has_totp: pt.has_totp(),
                 updated_at: pt.updated_at,
+                source_ids: import_source_ids(pt).map(ToOwned::to_owned).collect(),
             }
         })
         .collect()
@@ -575,8 +767,11 @@ fn disambiguate_name(base: &str, taken_lower: &mut BTreeSet<String>) -> String {
     unreachable!("infinite range")
 }
 
-/// Non-destructively merges `incoming` onto `existing`, keeping existing secrets intact
-/// while filling missing fields, URLs, tags, TOTP, custom sections, and passkeys.
+/// Merges `incoming` onto `existing`.
+///
+/// Incoming non-empty field values win, so a newer export replaces stale
+/// values; a replaced password is kept in the password history. URLs, tags,
+/// notes, custom sections and passkeys are combined without duplicates.
 pub fn merge_item_plaintexts(
     existing: &ItemPlaintext,
     incoming: &ItemPlaintext,
@@ -585,7 +780,7 @@ pub fn merge_item_plaintexts(
     let mut merged = existing.clone();
     merged.favorite = existing.favorite || incoming.favorite;
     for past in &incoming.past_passwords {
-        if !merged.past_passwords.contains(past) {
+        if !merged.past_passwords.iter().any(|p| p.value == past.value) {
             merged.past_passwords.push(past.clone());
         }
     }
@@ -605,9 +800,25 @@ pub fn merge_item_plaintexts(
         }
     }
     for (k, v) in &incoming.fields {
-        if !v.is_empty() && merged.fields.get(k).is_none_or(|cur| cur.trim().is_empty()) {
-            merged.fields.insert(k.clone(), v.clone());
+        if v.is_empty() {
+            continue;
         }
+        if let Some(cur) = merged.fields.get(k) {
+            if cur == v {
+                continue;
+            }
+            if k == "password"
+                && !cur.is_empty()
+                && !merged.past_passwords.iter().any(|p| p.value == *cur)
+            {
+                let retired = PastPassword {
+                    time: existing.updated_at,
+                    value: cur.clone(),
+                };
+                merged.past_passwords.push(retired);
+            }
+        }
+        merged.fields.insert(k.clone(), v.clone());
     }
     match (&existing.notes, &incoming.notes) {
         (None, Some(n)) => merged.notes = Some(n.clone()),
@@ -617,6 +828,10 @@ pub fn merge_item_plaintexts(
         _ => {}
     }
     for sec in &incoming.sections {
+        // Passkey sections are merged credential by credential below.
+        if sec.title == PASSKEY_SECTION_TITLE {
+            continue;
+        }
         if let Some(ex_sec) = merged.sections.iter_mut().find(|s| s.title == sec.title) {
             for f in &sec.fields {
                 if !ex_sec
@@ -632,18 +847,13 @@ pub fn merge_item_plaintexts(
         }
     }
     if merged.kind.as_str() != PASSKEY_ITEM_TYPE {
-        let existing_cids: Vec<Vec<u8>> = item_passkeys(&merged)
-            .map(|pks| {
-                pks.into_iter()
-                    .map(|p| p.credential_id.as_slice().to_vec())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for pk in incoming_passkeys {
-            if !existing_cids
-                .iter()
-                .any(|cid| cid.as_slice() == pk.credential_id.as_slice())
-            {
+        let mut present = stored_passkey_ids(&merged);
+        let mut credentials = incoming_passkeys.to_vec();
+        if incoming.kind.as_str() != PASSKEY_ITEM_TYPE {
+            credentials.extend(item_passkeys(incoming).unwrap_or_default());
+        }
+        for pk in &credentials {
+            if present.insert(pk.credential_id_b64()) {
                 attach_passkey(&mut merged, pk)?;
             }
         }

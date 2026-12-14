@@ -576,13 +576,21 @@ fn apply_bw_login(
             "login item has no password",
         ));
     }
-    if let Some(u) = pt.urls.first().map(|b| b.url.clone()).or_else(|| {
-        login
-            .uris
-            .first()
-            .and_then(|u| u.uri.as_deref())
-            .and_then(normalize_login_url)
-    }) {
+    // The primary `url` is matched in domain mode, so it never takes a URL
+    // the export limited to "never" (or a regex Dern cannot apply).
+    if let Some(u) = pt
+        .urls
+        .iter()
+        .find(|b| b.mode != UrlMatchMode::Never)
+        .map(|b| b.url.clone())
+        .or_else(|| {
+            login
+                .uris
+                .iter()
+                .filter(|u| !matches!(u.match_type, Some(4 | 5)))
+                .find_map(|u| u.uri.as_deref().and_then(normalize_login_url))
+        })
+    {
         pt.fields.insert("url".into(), u);
     }
     if let Some(t) = login.totp.as_deref().and_then(normalize_totp) {

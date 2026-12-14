@@ -16,7 +16,19 @@ use crate::{
     MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener, default_profile_label, nsid,
     session_config,
 };
+use dern_core::engine::RecoveryRotation;
 use dern_core::fsm::StateMachine as _;
+
+/// Owned vaults a recovery change could not rotate (`vault: reason`). The
+/// change itself has already taken effect, so these are reported with the
+/// success, not as an error: retrying the change would fail.
+fn unrotated_vaults(outcome: RecoveryRotation) -> Vec<String> {
+    outcome
+        .failed
+        .into_iter()
+        .map(|(vault, reason)| format!("{vault}: {reason}"))
+        .collect()
+}
 
 /// Stable settings bundled with the app. Never take these from the PDS.
 #[derive(uniffi::Record)]
@@ -60,6 +72,16 @@ pub struct RecoveryPasskeys {
     pub revision: String,
     /// Ordered credential handles.
     pub handles: Vec<String>,
+}
+
+/// What [`DernClient::manage_recovery_passkey`] did.
+#[derive(uniffi::Record)]
+pub struct RecoveryPasskeyResult {
+    /// The verified passkey's handle, for a test. Edits return none.
+    pub handle: Option<String>,
+    /// Owned vaults whose keys could not be rotated after the change took
+    /// effect (`vault: reason`). Rotate them again.
+    pub failed_vaults: Vec<String>,
 }
 
 /// A single user-confirmed change to the signed recovery set.
@@ -183,7 +205,8 @@ impl DernClient {
     }
 
     /// Use only native assertions. No secret material crosses into the UI.
-    /// Test returns the matching handle. Edits return no handle.
+    /// Test returns the matching handle. Edits return no handle, and the
+    /// owned vaults a retirement could not rotate.
     pub async fn manage_recovery_passkey(
         &self,
         action: RecoveryAction,
@@ -191,7 +214,7 @@ impl DernClient {
         target: Option<String>,
         settings: RecoverySettings,
         provider: Arc<dyn RecoveryProvider>,
-    ) -> Result<Option<String>> {
+    ) -> Result<RecoveryPasskeyResult> {
         let _operation = self.claim_recovery()?;
         let engine = self.engine().await?;
         let mut edit = engine.recovery_edit(&settings.rp_id).await?;
@@ -222,7 +245,10 @@ impl DernClient {
                 output,
             })?;
             if action == RecoveryAction::Test {
-                return Ok(Some(handle));
+                return Ok(RecoveryPasskeyResult {
+                    handle: Some(handle),
+                    failed_vaults: Vec::new(),
+                });
             }
             if handles.len() > 1 && target.as_ref() == Some(&handle) {
                 return Err(DernError::new("Verify a passkey you are keeping."));
@@ -238,16 +264,22 @@ impl DernClient {
         if !Arc::ptr_eq(&engine, &self.engine().await?) {
             return Err(DernError::new("The active session changed. Please retry."));
         }
-        match (target, new) {
-            (Some(id), replacement) => {
+        let failed_vaults = match (target, new) {
+            (Some(id), replacement) => unrotated_vaults(
                 engine
                     .retire_recovery_passkey(edit, &id, replacement)
-                    .await?;
+                    .await?,
+            ),
+            (None, Some(factor)) => {
+                engine.add_recovery_passkey(edit, factor).await?;
+                Vec::new()
             }
-            (None, Some(factor)) => engine.add_recovery_passkey(edit, factor).await?,
             (None, None) => return Err(DernError::new("Missing recovery credential.")),
-        }
-        Ok(None)
+        };
+        Ok(RecoveryPasskeyResult {
+            handle: None,
+            failed_vaults,
+        })
     }
 
     /// Require fresh user verification before revoking a device.
@@ -271,13 +303,15 @@ impl DernClient {
         crate::revoke_with_account(&engine, &keys, &device_id).await
     }
 
-    /// Replace all credentials with freshly registered ones and rotate owned vaults.
+    /// Replace all credentials with freshly registered ones and rotate owned
+    /// vaults. Returns the owned vaults that could not be rotated
+    /// (`vault: reason`); the replacement has taken effect either way.
     pub async fn replace_passkeys(
         &self,
         count: u8,
         settings: RecoverySettings,
         provider: Arc<dyn RecoveryProvider>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if !(1..=MAX_FACTORS).contains(&usize::from(count)) {
             return Err(DernError::new("invalid credential count"));
         }
@@ -292,7 +326,7 @@ impl DernClient {
             let (a, key, prf) = request(provider.clone(), &settings, &next, true).await?;
             factors.push(next.finish(&key, &a, prf)?);
         }
-        engine
+        let outcome = engine
             .replace_passkeys(
                 Proof {
                     challenge: c,
@@ -303,7 +337,7 @@ impl DernClient {
                 &factors,
             )
             .await?;
-        Ok(())
+        Ok(unrotated_vaults(outcome))
     }
 
     /// Use OAuth for transport and the platform's PRF-capable passkeys for account recovery.
@@ -316,8 +350,9 @@ impl DernClient {
         listener: Arc<dyn SetupListener>,
         provider: Arc<dyn RecoveryProvider>,
     ) -> Result<PasskeySetupResult> {
+        let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
-        let (_, mut contents) = self.fresh_keyring(&protection)?;
+        let (_, mut contents) = self.fresh_keyring(&protection).await?;
         let fresh = contents.profiles().is_empty() && contents.identity.is_none();
         let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
@@ -404,7 +439,10 @@ impl DernClient {
                 .put_config(&personal, module, None)
                 .await?;
         }
-        let account = self.activate(contents, protection).await?;
+        // A fresh device's set-up survives a lock; adding an account to an
+        // unlocked device does not.
+        let generation = (!fresh).then_some(generation);
+        let account = self.activate(contents, protection, generation).await?;
         Ok(PasskeySetupResult {
             account,
             unavailable: failed.into_iter().map(|(v, _)| v.to_string()).collect(),

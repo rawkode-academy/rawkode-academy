@@ -665,34 +665,50 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<Vec<ItemRecord>> {
         let creds = passkey::import_cxf(cxf_json)?;
         let view = self.open_for_write(vault).await?;
-        let mut existing_by_cred: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+        let mut existing_by_cred: BTreeMap<Vec<u8>, (String, PasskeyCredential)> = BTreeMap::new();
         for item in view.items().into_values() {
             if item.plaintext.kind.as_str() == item::PASSKEY_ITEM_TYPE
                 && let Ok(existing_cred) = PasskeyCredential::from_item_plaintext(&item.plaintext)
             {
                 existing_by_cred.insert(
                     existing_cred.credential_id.as_slice().to_vec(),
-                    item.plaintext.name.clone(),
+                    (item.plaintext.name.clone(), existing_cred),
                 );
+            }
+        }
+        // Re-importing a credential updates its item, but only when it is the
+        // same key for the same account: anyone who knows a credential ID
+        // could otherwise replace the stored key and relying party. Refuse
+        // before writing anything.
+        for cred in &creds {
+            if let Some((name, existing)) = existing_by_cred.get(cred.credential_id.as_slice())
+                && !is_same_credential(existing, cred)
+            {
+                return Err(Error::Protocol(format!(
+                    "imported passkey {} has the credential id of {name:?} but a different \
+                     relying party, user or key",
+                    cred.credential_id_b64()
+                )));
             }
         }
         let mut used_names = BTreeSet::new();
         let mut records = Vec::with_capacity(creds.len());
         for cred in &creds {
-            let item_name =
-                if let Some(existing_name) = existing_by_cred.get(cred.credential_id.as_slice()) {
-                    existing_name.clone()
-                } else {
-                    let desired = cred.default_item_name();
-                    let unique = Self::unique_passkey_name(
-                        &view,
-                        &used_names,
-                        &desired,
-                        &cred.credential_id_b64(),
-                    );
-                    used_names.insert(unique.clone());
-                    unique
-                };
+            let item_name = if let Some((existing_name, _)) =
+                existing_by_cred.get(cred.credential_id.as_slice())
+            {
+                existing_name.clone()
+            } else {
+                let desired = cred.default_item_name();
+                let unique = Self::unique_passkey_name(
+                    &view,
+                    &used_names,
+                    &desired,
+                    &cred.credential_id_b64(),
+                );
+                used_names.insert(unique.clone());
+                unique
+            };
             let pt = cred.to_item_plaintext(Some(&item_name));
             let rec = self
                 .put_rich_item(
@@ -715,4 +731,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         Ok(records)
     }
+}
+
+/// Whether an imported credential is the stored one: same relying party,
+/// user handle and key pair.
+fn is_same_credential(existing: &PasskeyCredential, imported: &PasskeyCredential) -> bool {
+    existing.rp_id == imported.rp_id
+        && existing.user_handle == imported.user_handle
+        && existing.public_key_cose == imported.public_key_cose
+        && existing.private_key == imported.private_key
 }

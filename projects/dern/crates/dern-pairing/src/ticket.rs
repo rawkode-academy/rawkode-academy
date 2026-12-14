@@ -10,7 +10,10 @@ use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 const TICKET_PREFIX: &str = "dernpair:";
-const TICKET_VERSION: u8 = 2;
+/// Names the pairing protocol as well as the ticket layout: version 3 tickets
+/// pair with the committed-nonce, root-bound handshake, which version 2 peers
+/// cannot speak, so each side refuses the other's ticket before any message.
+const TICKET_VERSION: u8 = 3;
 const FLAG_EXPIRES: u8 = 1 << 0;
 const FLAG_DID_HINT: u8 = 1 << 1;
 const DEFAULT_TTL_SECS: u64 = 15 * 60;
@@ -150,7 +153,10 @@ impl PairingTicket {
         if version != TICKET_VERSION {
             return Err(Error::malformed(
                 "pairing ticket",
-                format!("unsupported ticket version {version}"),
+                format!(
+                    "unsupported ticket version {version} (this device pairs with version \
+                     {TICKET_VERSION}); update Dern on both devices"
+                ),
             ));
         }
         let flags = payload[1];
@@ -285,5 +291,31 @@ mod tests {
         };
         tampered.replace_range(idx..=idx, replacement);
         assert!(PairingTicket::decode_at(&tampered, 500).is_err());
+    }
+
+    #[test]
+    fn refuses_tickets_from_the_previous_pairing_protocol() {
+        // A version 2 ticket, as a device without the committed-nonce,
+        // root-bound handshake shows it, with a valid checksum.
+        let mut raw = vec![2u8, FLAG_EXPIRES];
+        raw.extend_from_slice(&[7u8; 32]);
+        raw.extend_from_slice(&1_000u64.to_be_bytes());
+        let sum = checksum(&raw);
+        raw.extend_from_slice(&sum);
+        let old = format!("{TICKET_PREFIX}{}", URL_SAFE_NO_PAD.encode(&raw));
+
+        let Err(Error::Malformed { detail, .. }) = PairingTicket::decode_at(&old, 500) else {
+            panic!("a version 2 ticket must be refused as malformed");
+        };
+        assert!(detail.contains("unsupported ticket version 2"), "{detail}");
+        assert!(detail.contains("update Dern"), "{detail}");
+
+        let current = PairingTicket::generate()
+            .with_expires_at(Some(1_000))
+            .encode();
+        let payload = URL_SAFE_NO_PAD
+            .decode(current.strip_prefix(TICKET_PREFIX).unwrap())
+            .unwrap();
+        assert_eq!(payload[0], 3);
     }
 }

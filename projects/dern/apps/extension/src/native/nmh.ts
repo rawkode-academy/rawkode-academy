@@ -229,7 +229,13 @@ export class NmhClient {
       const { pending, hello } = PendingNmhClientHandshake.initiate(origin);
       try {
         const reply = await this.sendAndAwaitWire(hello);
-        const session = pending.complete(reply);
+        const { session, reveal } = pending.complete(reply);
+        try {
+          session.acceptNonceAcknowledgement(await this.sendAndAwaitWire(reveal));
+        } catch (err) {
+          session.zeroize();
+          throw err;
+        }
         this.session = session;
         await this.syncStatusLocked();
         this.emitState();

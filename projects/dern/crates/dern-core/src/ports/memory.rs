@@ -83,6 +83,11 @@ struct World {
     unreachable: bool,
     /// Pairing mailboxes by (account, session).
     pairing: BTreeMap<(String, String), Vec<PairingPost>>,
+    /// Accounts whose own host answers every request for their repos and
+    /// records with an error.
+    failing: BTreeSet<String>,
+    /// Collections whose space record writes are refused.
+    refused: BTreeSet<String>,
 }
 
 /// A shared in-memory network of accounts and spaces.
@@ -212,6 +217,29 @@ impl MemoryNetwork {
         self.world.lock().expect("lock").unreachable = unreachable;
     }
 
+    /// Makes the host of `did` answer every request for its repos and
+    /// account records with an error, as a member who runs their own PDS
+    /// might.
+    pub fn set_failing(&self, did: &str, failing: bool) {
+        let mut w = self.world.lock().expect("lock");
+        if failing {
+            w.failing.insert(did.to_owned());
+        } else {
+            w.failing.remove(did);
+        }
+    }
+
+    /// Makes every write of a `collection` record into a space fail, as a
+    /// host that errors partway through a multi-step change might.
+    pub fn set_refused_collection(&self, collection: &str, refused: bool) {
+        let mut w = self.world.lock().expect("lock");
+        if refused {
+            w.refused.insert(collection.to_owned());
+        } else {
+            w.refused.remove(collection);
+        }
+    }
+
     /// Mutates a pairing mailbox in place, as a malicious PDS might.
     pub fn tamper_pairing(&self, did: &str, session: &str, f: impl FnOnce(&mut Vec<PairingPost>)) {
         let mut w = self.world.lock().expect("lock");
@@ -337,6 +365,9 @@ impl Directory for MemoryClient {
 
     async fn account_records(&self, did: &str) -> Result<AccountRecords> {
         self.reachable()?;
+        if self.with(|w| w.failing.contains(did)) {
+            return Err(Error::port("network", format!("{did}'s host failed")));
+        }
         Ok(self
             .with(|w| w.public.get(did).cloned())
             .unwrap_or_default())
@@ -357,9 +388,25 @@ impl Publisher for MemoryClient {
     async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
         self.with(|w| {
             let acct = w.public.entry(self.did.clone()).or_default();
-            acct.root_rotations.retain(|r| r.seq != record.seq);
+            if acct
+                .root_rotations
+                .iter()
+                .any(|r| r.rkey(&self.did) == record.rkey(&self.did))
+            {
+                return Err(Error::port("conflict", "root rotation record exists"));
+            }
             acct.root_rotations.push(record.clone());
             acct.root_rotations.sort_by_key(|r| r.seq);
+            Ok(())
+        })
+    }
+
+    async fn withdraw_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
+        self.with(|w| {
+            if let Some(acct) = w.public.get_mut(&self.did) {
+                acct.root_rotations
+                    .retain(|r| r.rkey(&self.did) != record.rkey(&self.did));
+            }
         });
         Ok(())
     }
@@ -476,6 +523,9 @@ impl VaultTransport for MemoryClient {
     async fn put_record(&self, vault: &VaultRef, record: &RawRecord) -> Result<()> {
         self.reachable()?;
         self.with(|w| {
+            if w.refused.contains(&record.collection) {
+                return Err(Error::port("network", "the host refused the write"));
+            }
             let leaky = w.leaky;
             let space = w
                 .spaces
@@ -695,6 +745,9 @@ impl VaultTransport for MemoryClient {
         cursor: Option<&SyncCursor>,
     ) -> Result<RepoDelta> {
         self.reachable()?;
+        if self.with(|w| w.failing.contains(repo_did)) {
+            return Err(Error::Protocol(format!("{repo_did}'s host failed")));
+        }
         self.with(|w| {
             let leaky = w.leaky;
             let space = w
@@ -772,19 +825,15 @@ impl VaultTransport for MemoryClient {
                 });
             }
 
-            let records: Vec<RawRecord> = space
-                .repos
-                .get(repo_did)
-                .map(|recs| {
-                    recs.iter()
-                        .map(|((collection, rkey), value)| RawRecord {
-                            collection: collection.clone(),
-                            rkey: rkey.clone(),
-                            value: value.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let records: Vec<RawRecord> = space.repos.get(repo_did).map_or_default(|recs| {
+                recs.iter()
+                    .map(|((collection, rkey), value)| RawRecord {
+                        collection: collection.clone(),
+                        rkey: rkey.clone(),
+                        value: value.clone(),
+                    })
+                    .collect()
+            });
             let next_cursor = build_cursor(vault, repo_did, rev_str.clone(), &records);
             w.listings += 1;
             w.full_listings += 1;
@@ -858,6 +907,7 @@ struct TrustState {
     pins: BTreeMap<String, VerifyingKey>,
     items: BTreeMap<VaultRef, BTreeMap<String, ItemMark>>,
     metas: BTreeMap<VaultRef, (u64, [u8; 32])>,
+    audits: BTreeMap<VaultRef, (u64, [u8; 32])>,
     revoked: BTreeMap<String, BTreeSet<crate::keys::DeviceId>>,
     cache: BTreeMap<VaultRef, VaultSnapshot>,
     accounts: BTreeMap<String, AccountRecords>,
@@ -869,6 +919,7 @@ struct TrustState {
     generator_history: Vec<(u64, GeneratorHistoryEntry)>,
     gen_seq: u64,
     travel_state: TravelModeState,
+    fail_travel_purge_after_commit: bool,
 }
 
 /// An in-memory [`super::TrustStore`].
@@ -886,6 +937,15 @@ fn url_matches_host_fragment(url: &str, filter: &str) -> bool {
 }
 
 impl MemoryTrust {
+    /// Makes Travel Mode purges commit and then fail, as the on-disk store
+    /// does when scrubbing the deleted rows from its files fails.
+    pub fn set_travel_purge_fails_after_commit(&self, fails: bool) {
+        self.state
+            .lock()
+            .expect("lock")
+            .fail_travel_purge_after_commit = fails;
+    }
+
     fn pinned_root_inner(&self, did: &str) -> Option<VerifyingKey> {
         self.state.lock().expect("lock").pins.get(did).cloned()
     }
@@ -972,12 +1032,15 @@ impl MemoryTrust {
             .extend(devices.iter().cloned());
     }
 
-    fn cache_snapshot_inner(&self, snapshot: &VaultSnapshot) {
-        self.state
-            .lock()
-            .expect("lock")
-            .cache
-            .insert(snapshot.vault.clone(), snapshot.clone());
+    // Each write to a vault's local copy checks Travel Mode under the same
+    // lock, so a sync in flight cannot write back a purged vault.
+    fn cache_snapshot_inner(&self, snapshot: &VaultSnapshot) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        guard
+            .travel_state
+            .require_vault_accessible(&snapshot.vault)?;
+        guard.cache.insert(snapshot.vault.clone(), snapshot.clone());
+        Ok(())
     }
 
     fn cached_snapshot_inner(&self, vault: &VaultRef) -> Option<VaultSnapshot> {
@@ -1010,13 +1073,15 @@ impl MemoryTrust {
             .collect()
     }
 
-    fn save_rotation_inner(&self, vault: &VaultRef, rotation: &Rotation) {
+    fn save_rotation_inner(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()> {
         let mut guard = self.state.lock().expect("lock");
         if rotation.plan_ref().is_none() {
             guard.rotations.remove(vault);
         } else {
+            guard.travel_state.require_vault_accessible(vault)?;
             guard.rotations.insert(vault.clone(), rotation.clone());
         }
+        Ok(())
     }
 
     fn pending_rotation_inner(&self, vault: &VaultRef) -> Option<Rotation> {
@@ -1032,8 +1097,9 @@ impl MemoryTrust {
         self.state.lock().expect("lock").rotations.remove(vault);
     }
 
-    fn upsert_item_index_inner(&self, vault: &VaultRef, items: &[IndexedItemMeta]) {
+    fn upsert_item_index_inner(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()> {
         let mut guard = self.state.lock().expect("lock");
+        guard.travel_state.require_vault_accessible(vault)?;
         guard.item_index.retain(|(v, _), _| v != vault);
         for item in items {
             if &item.vault == vault {
@@ -1042,6 +1108,7 @@ impl MemoryTrust {
                     .insert((vault.clone(), item.item_id.clone()), item.clone());
             }
         }
+        Ok(())
     }
 
     fn remove_item_index_inner(&self, vault: &VaultRef, item_id: &str) {
@@ -1126,13 +1193,15 @@ impl MemoryTrust {
         out
     }
 
-    fn enqueue_write_inner(&self, entry: &PendingWrite) {
+    fn enqueue_write_inner(&self, entry: &PendingWrite) -> Result<()> {
         let mut guard = self.state.lock().expect("lock");
+        guard.travel_state.require_vault_accessible(&entry.vault)?;
         if let Some(pos) = guard.outbox.iter().position(|w| w.id == entry.id) {
             guard.outbox[pos] = entry.clone();
         } else {
             guard.outbox.push(entry.clone());
         }
+        Ok(())
     }
 
     fn pending_writes_inner(&self, vault: Option<&VaultRef>) -> Vec<PendingWrite> {
@@ -1161,11 +1230,14 @@ impl MemoryTrust {
             .retain(|w| w.id != id);
     }
 
-    fn save_sync_cursor_inner(&self, cursor: &SyncCursor) {
-        self.state.lock().expect("lock").sync_cursors.insert(
+    fn save_sync_cursor_inner(&self, cursor: &SyncCursor) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        guard.travel_state.require_vault_accessible(&cursor.vault)?;
+        guard.sync_cursors.insert(
             (cursor.vault.clone(), cursor.repo_did.clone()),
             cursor.clone(),
         );
+        Ok(())
     }
 
     fn sync_cursor_inner(&self, vault: &VaultRef, repo_did: &str) -> Option<SyncCursor> {
@@ -1371,8 +1443,7 @@ impl MemoryTrust {
         &self,
         snapshot: &VaultSnapshot,
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.cache_snapshot_inner(snapshot);
-        std::future::ready(Ok(()))
+        std::future::ready(self.cache_snapshot_inner(snapshot))
     }
 
     /// Loads the cached snapshot of `vault`.
@@ -1421,8 +1492,7 @@ impl MemoryTrust {
         vault: &VaultRef,
         rotation: &Rotation,
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.save_rotation_inner(vault, rotation);
-        std::future::ready(Ok(()))
+        std::future::ready(self.save_rotation_inner(vault, rotation))
     }
 
     /// Loads an interrupted key rotation for `vault`, if any.
@@ -1448,8 +1518,7 @@ impl MemoryTrust {
         vault: &VaultRef,
         items: &[IndexedItemMeta],
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.upsert_item_index_inner(vault, items);
-        std::future::ready(Ok(()))
+        std::future::ready(self.upsert_item_index_inner(vault, items))
     }
 
     /// Removes a single item from `vault`'s normalized index.
@@ -1491,8 +1560,7 @@ impl MemoryTrust {
         &self,
         entry: &PendingWrite,
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.enqueue_write_inner(entry);
-        std::future::ready(Ok(()))
+        std::future::ready(self.enqueue_write_inner(entry))
     }
 
     /// Lists unsynced pending writes in FIFO order.
@@ -1520,8 +1588,7 @@ impl MemoryTrust {
         &self,
         cursor: &SyncCursor,
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.save_sync_cursor_inner(cursor);
-        std::future::ready(Ok(()))
+        std::future::ready(self.save_sync_cursor_inner(cursor))
     }
 
     /// Loads the saved incremental delta sync cursor.
@@ -1657,6 +1724,31 @@ impl RollbackStore for MemoryTrust {
         Ok(())
     }
 
+    async fn audit_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        Ok(self.state.lock().expect("lock").audits.get(vault).copied())
+    }
+
+    async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
+        let mut state = self.state.lock().expect("lock");
+        if state.audits.get(vault).is_none_or(|old| head.0 >= old.0) {
+            state.audits.insert(vault.clone(), head);
+        }
+        Ok(())
+    }
+
+    async fn replace_audit_high_water(
+        &self,
+        vault: &VaultRef,
+        head: Option<(u64, [u8; 32])>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().expect("lock");
+        match head {
+            Some(head) => state.audits.insert(vault.clone(), head),
+            None => state.audits.remove(vault),
+        };
+        Ok(())
+    }
+
     async fn revocations(&self, did: &str) -> Result<BTreeSet<crate::keys::DeviceId>> {
         Ok(self.revocations_inner(did))
     }
@@ -1674,8 +1766,7 @@ impl RollbackStore for MemoryTrust {
 #[async_trait]
 impl VaultCacheStore for MemoryTrust {
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()> {
-        self.cache_snapshot_inner(snapshot);
-        Ok(())
+        self.cache_snapshot_inner(snapshot)
     }
 
     async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
@@ -1701,8 +1792,7 @@ impl VaultCacheStore for MemoryTrust {
     }
 
     async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()> {
-        self.upsert_item_index_inner(vault, items);
-        Ok(())
+        self.upsert_item_index_inner(vault, items)
     }
 
     async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()> {
@@ -1725,8 +1815,7 @@ impl VaultCacheStore for MemoryTrust {
     }
 
     async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()> {
-        self.save_sync_cursor_inner(cursor);
-        Ok(())
+        self.save_sync_cursor_inner(cursor)
     }
 
     async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>> {
@@ -1737,8 +1826,7 @@ impl VaultCacheStore for MemoryTrust {
 #[async_trait]
 impl OutboxStore for MemoryTrust {
     async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()> {
-        self.enqueue_write_inner(entry);
-        Ok(())
+        self.enqueue_write_inner(entry)
     }
 
     async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
@@ -1759,8 +1847,7 @@ impl OutboxStore for MemoryTrust {
 #[async_trait]
 impl RotationStore for MemoryTrust {
     async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()> {
-        self.save_rotation_inner(vault, rotation);
-        Ok(())
+        self.save_rotation_inner(vault, rotation)
     }
 
     async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>> {
@@ -1815,7 +1902,19 @@ impl TravelStore for MemoryTrust {
     }
 
     async fn enable_travel_mode_and_purge(&self, state: &TravelModeState) -> Result<Vec<VaultRef>> {
-        Ok(self.enable_travel_mode_and_purge_inner(state))
+        let purged = self.enable_travel_mode_and_purge_inner(state);
+        if self
+            .state
+            .lock()
+            .expect("lock")
+            .fail_travel_purge_after_commit
+        {
+            return Err(Error::port(
+                "memory",
+                "travel purge committed, then scrubbing the store failed",
+            ));
+        }
+        Ok(purged)
     }
 }
 

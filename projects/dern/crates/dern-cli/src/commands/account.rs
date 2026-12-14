@@ -20,7 +20,9 @@ use dern_store::{
 use zeroize::Zeroizing;
 
 use crate::commands::config::report_pull;
-use crate::context::{Ctx, DernEngine, format_fingerprint, print_json, sanitize_terminal, wire};
+use crate::context::{
+    Ctx, DernEngine, format_fingerprint, print_json, revoke_oauth_session, sanitize_terminal, wire,
+};
 use crate::{LoginArgs, OptionalLoginArgs};
 
 /// Multi-account profile subcommands (`dern account ...`).
@@ -258,17 +260,27 @@ pub async fn run_account(ctx: &Ctx, cmd: AccountCommand) -> Result<i32> {
             Ok(0)
         }
         AccountCommand::Remove { did } => {
-            let (removed_did, next_active) = ring.update(|c| {
+            let (removed_did, next_active, removed_session) = ring.update(|c| {
                 c.sync_active_profile();
                 let target = resolve_profile_did(c, &did)?;
-                c.remove_profile(&target).ok_or_else(|| {
+                let removed = c.remove_profile(&target).ok_or_else(|| {
                     dern_core::Error::NotFound(format!("account profile {target}"))
                 })?;
-                Ok((target, c.active_did.clone()))
+                Ok((target, c.active_did.clone(), removed.session.clone()))
             })?;
             let sock = dern_agent::socket_path_for_home(ctx.home());
             if let Ok(mut client) = dern_agent::AgentClient::connect(&sock).await {
                 let _ = client.lock().await;
+            }
+            // Dropping the grant from the keyring leaves its refresh token
+            // valid at the authorization server: revoke it there too.
+            if let Some(session) = &removed_session
+                && let Err(err) = revoke_oauth_session(session).await
+            {
+                eprintln!(
+                    "warning: removed the account profile, but OAuth token revocation failed: {}",
+                    sanitize_terminal(&err.to_string())
+                );
             }
             println!(
                 "Removed account profile {}.",

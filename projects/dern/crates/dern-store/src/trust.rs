@@ -44,6 +44,10 @@ const NONCE_LEN: usize = 24;
 const RECOVERY_TABLE_SQL: &str =
     "CREATE TABLE IF NOT EXISTS recovery_heads (root TEXT PRIMARY KEY, head BLOB NOT NULL)";
 
+const AUDIT_HEADS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS audit_heads (
+  vault TEXT PRIMARY KEY, seq INTEGER NOT NULL, digest BLOB NOT NULL
+)";
+
 const TRAVEL_STATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS travel_state (
   id TEXT PRIMARY KEY,
   blob BLOB NOT NULL
@@ -60,6 +64,7 @@ const SCHEMA_V4_ONLY_TABLES: &[&str] = &[
       ON generator_history (created_at DESC, seq DESC)",
     TRAVEL_STATE_TABLE_SQL,
     RECOVERY_TABLE_SQL,
+    AUDIT_HEADS_TABLE_SQL,
 ];
 
 const SCHEMA_V3_ONLY_TABLES: &[&str] = &[
@@ -392,6 +397,7 @@ fn open_travel_state_row(col_key: &SymmetricKey, sealed: &[u8]) -> Result<Travel
 
 async fn ensure_v4_additive_tables(conn: &turso::Connection) -> Result<()> {
     exec_with(conn, RECOVERY_TABLE_SQL, vec![]).await?;
+    exec_with(conn, AUDIT_HEADS_TABLE_SQL, vec![]).await?;
     exec_with(conn, TRAVEL_STATE_TABLE_SQL, vec![]).await
 }
 
@@ -414,6 +420,19 @@ async fn rows_with(
 
 async fn exec_with(conn: &turso::Connection, sql: &str, params: Vec<Value>) -> Result<()> {
     conn.execute(sql, params).await.map(|_| ()).map_err(db_err)
+}
+
+/// Removes the content of deleted rows from the database files.
+///
+/// A plain `DELETE` only marks cells and pages free, and the write-ahead log
+/// keeps every frame it wrote, so purged vault data would stay readable to
+/// anyone holding the database key. Turso has no `secure_delete`, so this
+/// rebuilds the database with `VACUUM`, which writes only live rows, then
+/// checkpoints and truncates the log. Run it outside a transaction.
+async fn scrub_free_space(conn: &turso::Connection) -> Result<()> {
+    exec_with(conn, "VACUUM", vec![]).await?;
+    rows_with(conn, "PRAGMA wal_checkpoint(TRUNCATE)", vec![]).await?;
+    Ok(())
 }
 
 async fn create_v4_schema(conn: &turso::Connection) -> Result<()> {
@@ -965,6 +984,8 @@ impl TursoTrustStore {
         let hexkey = Zeroizing::new(hex(key.expose()));
         let db = turso::Builder::new_local(path_str)
             .experimental_encryption(true)
+            // In-place `VACUUM` scrubs purged vault data; see `scrub_free_space`.
+            .experimental_vacuum(true)
             .with_encryption(turso::EncryptionOpts {
                 cipher: "aegis256".into(),
                 hexkey: (*hexkey).clone(),
@@ -1136,7 +1157,8 @@ impl TursoTrustStore {
             SCHEMA_VERSION,
             plan_bytes,
         );
-        self.exec(
+        self.exec_if_travel_accessible(
+            vault,
             "INSERT INTO rotation_plans (vault, plan) VALUES (?1, ?2)
              ON CONFLICT (vault) DO UPDATE SET plan = excluded.plan",
             vec![text(vault.as_str()), Value::Blob(sealed)],
@@ -1484,6 +1506,73 @@ impl TursoTrustStore {
         }
     }
 
+    async fn audit_high_water_inner(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        let rows = self
+            .rows(
+                "SELECT seq, digest FROM audit_heads WHERE vault = ?1",
+                vec![text(vault.as_str())],
+            )
+            .await?;
+        rows.first()
+            .map(|r| {
+                let seq = as_int(&r[0])?;
+                let plain = open_column_blob(
+                    &self.col_key,
+                    "audit_heads",
+                    vault.as_str(),
+                    SCHEMA_VERSION,
+                    &as_blob(&r[1])?,
+                )?;
+                Ok((seq, unpack_meta_head(&plain, seq)?))
+            })
+            .transpose()
+    }
+
+    async fn set_audit_high_water_inner(
+        &self,
+        vault: &VaultRef,
+        head: (u64, [u8; 32]),
+    ) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        let sql_seq = int(head.0)?;
+        let sealed = seal_column_blob(
+            &self.col_key,
+            "audit_heads",
+            vault.as_str(),
+            SCHEMA_VERSION,
+            &pack_meta_head(head.0, &head.1),
+        );
+        exec_with(
+            &self.conn,
+            "INSERT INTO audit_heads (vault, seq, digest) VALUES (?1, ?2, ?3)
+             ON CONFLICT (vault) DO UPDATE SET seq = excluded.seq, digest = excluded.digest
+             WHERE excluded.seq >= audit_heads.seq",
+            vec![text(vault.as_str()), sql_seq, Value::Blob(sealed)],
+        )
+        .await?;
+        harden_db_files(&self.path)
+    }
+
+    async fn replace_audit_high_water_inner(
+        &self,
+        vault: &VaultRef,
+        head: Option<(u64, [u8; 32])>,
+    ) -> Result<()> {
+        {
+            let _busy = self.busy.lock().await;
+            exec_with(
+                &self.conn,
+                "DELETE FROM audit_heads WHERE vault = ?1",
+                vec![text(vault.as_str())],
+            )
+            .await?;
+        }
+        match head {
+            Some(head) => self.set_audit_high_water_inner(vault, head).await,
+            None => harden_db_files(&self.path),
+        }
+    }
+
     async fn revocations_inner(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
         let rows = self
             .rows(
@@ -1567,6 +1656,51 @@ impl TursoTrustStore {
         }
     }
 
+    /// Fails unless Travel Mode, as committed in the store, allows `vault`.
+    /// Called inside the transaction that writes a vault's local copy: a
+    /// sync that started before another process enabled Travel Mode must
+    /// not write back what that process just purged.
+    async fn require_travel_accessible_in_transaction(&self, vault: &VaultRef) -> Result<()> {
+        let rows = rows_with(
+            &self.conn,
+            "SELECT blob FROM travel_state WHERE id = 'device'",
+            vec![],
+        )
+        .await?;
+        let state = match rows.first() {
+            Some(row) => open_travel_state_row(&self.col_key, &as_blob(&row[0])?)?,
+            None => TravelModeState::default(),
+        };
+        state.require_vault_accessible(vault)
+    }
+
+    /// Runs one write to `vault`'s local copy in a transaction that first
+    /// checks Travel Mode still allows the vault.
+    async fn exec_if_travel_accessible(
+        &self,
+        vault: &VaultRef,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let res = async {
+            self.require_travel_accessible_in_transaction(vault).await?;
+            exec_with(&self.conn, sql, params).await
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await.map_err(db_err)?;
+                harden_db_files(&self.path)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
     async fn cache_snapshot_inner(&self, snapshot: &VaultSnapshot) -> Result<()> {
         let body = Zeroizing::new(
             serde_json::to_vec(snapshot).map_err(|e| Error::malformed("snapshot", e))?,
@@ -1578,7 +1712,8 @@ impl TursoTrustStore {
             SCHEMA_VERSION,
             &body,
         );
-        self.exec(
+        self.exec_if_travel_accessible(
+            &snapshot.vault,
             "INSERT INTO snapshots (vault, body) VALUES (?1, ?2)
              ON CONFLICT (vault) DO UPDATE SET body = excluded.body",
             vec![text(snapshot.vault.as_str()), Value::Blob(sealed)],
@@ -1704,7 +1839,11 @@ impl TursoTrustStore {
             .collect();
         let _busy = self.busy.lock().await;
         let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
-        let res = self.reconcile_index(vault, &keep).await;
+        let res = async {
+            self.require_travel_accessible_in_transaction(vault).await?;
+            self.reconcile_index(vault, &keep).await
+        }
+        .await;
         match res {
             Ok(()) => {
                 tx.commit().await.map_err(db_err)?;
@@ -1907,7 +2046,8 @@ impl TursoTrustStore {
             "write outbox",
             entry,
         )?;
-        self.exec(
+        self.exec_if_travel_accessible(
+            &entry.vault,
             "INSERT INTO write_outbox (id, vault, item_id, created_at, blob)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (id) DO UPDATE
@@ -1981,7 +2121,8 @@ impl TursoTrustStore {
             "sync cursor",
             cursor,
         )?;
-        self.exec(
+        self.exec_if_travel_accessible(
+            &cursor.vault,
             "INSERT INTO sync_cursors (vault, repo_did, blob)
              VALUES (?1, ?2, ?3)
              ON CONFLICT (vault, repo_did) DO UPDATE SET blob = excluded.blob",
@@ -2177,11 +2318,12 @@ impl TursoTrustStore {
         match res {
             Ok(()) => {
                 tx.commit().await.map_err(db_err)?;
-                harden_db_files(&self.path)?;
                 self.index_cache
                     .write()
                     .expect("item index cache lock")
                     .retain(|(v, _), _| v != vault_str);
+                scrub_free_space(&self.conn).await?;
+                harden_db_files(&self.path)?;
                 Ok(())
             }
             Err(e) => {
@@ -2253,11 +2395,12 @@ impl TursoTrustStore {
         match res {
             Ok(excluded_raw) => {
                 tx.commit().await.map_err(db_err)?;
-                harden_db_files(&self.path)?;
                 self.index_cache
                     .write()
                     .expect("item index cache lock")
                     .retain(|(v, _), _| safe_strs.contains(v.as_str()));
+                scrub_free_space(&self.conn).await?;
+                harden_db_files(&self.path)?;
                 let mut purged: Vec<VaultRef> = excluded_raw
                     .into_iter()
                     .filter_map(|s| VaultRef::parse(&s).ok())
@@ -2586,6 +2729,22 @@ impl RollbackStore for TursoTrustStore {
 
     async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
         self.set_meta_high_water_inner(vault, head).await
+    }
+
+    async fn audit_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        self.audit_high_water_inner(vault).await
+    }
+
+    async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
+        self.set_audit_high_water_inner(vault, head).await
+    }
+
+    async fn replace_audit_high_water(
+        &self,
+        vault: &VaultRef,
+        head: Option<(u64, [u8; 32])>,
+    ) -> Result<()> {
+        self.replace_audit_high_water_inner(vault, head).await
     }
 
     async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
@@ -3429,6 +3588,53 @@ mod tests {
         );
         store.observe_recovery("b", &pins[..1]).await.unwrap();
         store.observe_recovery("a", &pins).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_head_survives_reopen_and_never_moves_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dern.db");
+        let key = SymmetricKey::generate();
+        let vault =
+            VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/team").unwrap();
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert_eq!(store.audit_high_water(&vault).await.unwrap(), None);
+        store
+            .set_audit_high_water(&vault, (2, [2; 32]))
+            .await
+            .unwrap();
+        drop(store);
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert_eq!(
+            store.audit_high_water(&vault).await.unwrap(),
+            Some((2, [2; 32]))
+        );
+        store
+            .set_audit_high_water(&vault, (1, [1; 32]))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.audit_high_water(&vault).await.unwrap(),
+            Some((2, [2; 32]))
+        );
+        store
+            .set_audit_high_water(&vault, (2, [3; 32]))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.audit_high_water(&vault).await.unwrap(),
+            Some((2, [3; 32]))
+        );
+        store
+            .replace_audit_high_water(&vault, Some((1, [1; 32])))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.audit_high_water(&vault).await.unwrap(),
+            Some((1, [1; 32]))
+        );
+        store.replace_audit_high_water(&vault, None).await.unwrap();
+        assert_eq!(store.audit_high_water(&vault).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -5090,6 +5296,126 @@ mod tests {
         store.save_rotation_bytes(v, b"rot-secret").await.unwrap();
     }
 
+    fn wal_len(path: &Path) -> u64 {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::metadata(&wal).map_or(0, |metadata| metadata.len())
+    }
+
+    fn files_hold(path: &Path, needle: &[u8]) -> bool {
+        ["", "-wal"].iter().any(|suffix| {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            std::fs::read(&file)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
+        })
+    }
+
+    #[tokio::test]
+    async fn scrub_free_space_removes_deleted_rows_from_the_files() {
+        // An unencrypted database, so the files can be searched for the
+        // deleted content; the store's own files are page-encrypted.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.db");
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_vacuum(true)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        exec_with(
+            &conn,
+            "CREATE TABLE cache (vault TEXT PRIMARY KEY, body BLOB)",
+            vec![],
+        )
+        .await
+        .unwrap();
+        let needle = b"dern-travel-residue-marker-0123456789".to_vec();
+        for (vault, fill) in [("keep", 1u8), ("purge", 2u8)] {
+            let mut body = vec![fill; 6000];
+            body.extend_from_slice(&needle);
+            body.push(fill);
+            exec_with(
+                &conn,
+                "INSERT INTO cache (vault, body) VALUES (?1, ?2)",
+                vec![text(vault), Value::Blob(body)],
+            )
+            .await
+            .unwrap();
+        }
+        exec_with(&conn, "PRAGMA wal_checkpoint(TRUNCATE)", vec![])
+            .await
+            .unwrap();
+        exec_with(
+            &conn,
+            "UPDATE cache SET body = zeroblob(10) WHERE vault = 'keep'",
+            vec![],
+        )
+        .await
+        .unwrap();
+        exec_with(&conn, "DELETE FROM cache WHERE vault = 'purge'", vec![])
+            .await
+            .unwrap();
+        assert!(
+            files_hold(&path, &needle),
+            "plain DELETE left no residue to scrub"
+        );
+
+        scrub_free_space(&conn).await.unwrap();
+        assert!(!files_hold(&path, &needle));
+        assert_eq!(wal_len(&path), 0);
+    }
+
+    #[tokio::test]
+    async fn purges_scrub_the_encrypted_store_and_keep_it_usable() {
+        use dern_core::travel::{TravelModePolicy, TravelModeState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scrub.db");
+        let key = SymmetricKey::generate();
+        let safe_v = test_vault("safe");
+        let work_v = test_vault("work");
+        let side_v = test_vault("side");
+
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        seed_vault_cache_for_travel(&store, &safe_v).await;
+        seed_vault_cache_for_travel(&store, &work_v).await;
+        seed_vault_cache_for_travel(&store, &side_v).await;
+        let work_snapshot = cell_blob(
+            &store.conn,
+            "SELECT body FROM snapshots WHERE vault = ?1",
+            work_v.as_str(),
+        )
+        .await;
+        let side_snapshot = cell_blob(
+            &store.conn,
+            "SELECT body FROM snapshots WHERE vault = ?1",
+            side_v.as_str(),
+        )
+        .await;
+        assert!(!work_snapshot.is_empty() && !side_snapshot.is_empty());
+
+        store.purge_vault_data(&side_v).await.unwrap();
+        assert_eq!(wal_len(&path), 0);
+
+        let state = TravelModeState {
+            enabled: true,
+            policy: TravelModePolicy::from_safe_vaults([safe_v.clone()]),
+            updated_at: 500,
+            enabled_at: Some(500),
+            ..TravelModeState::default()
+        };
+        let purged = store.enable_travel_mode_and_purge(&state).await.unwrap();
+        assert_eq!(purged, vec![work_v.clone()]);
+        assert_eq!(wal_len(&path), 0);
+        assert!(store.cached_snapshot(&safe_v).await.unwrap().is_some());
+
+        drop(store);
+        let reopened = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert!(reopened.cached_snapshot(&safe_v).await.unwrap().is_some());
+        assert!(reopened.cached_snapshot(&work_v).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn travel_mode_persists_encrypted_and_atomically_purges_excluded_vaults() {
         use dern_core::travel::{TravelModePolicy, TravelModeState};
@@ -5121,6 +5447,7 @@ mod tests {
             policy: TravelModePolicy::from_safe_vaults([safe_v.clone()]),
             updated_at: 500,
             enabled_at: Some(500),
+            ..TravelModeState::default()
         };
         let purged = store.enable_travel_mode_and_purge(&state).await.unwrap();
         assert_eq!(purged, vec![work_v.clone()]);
@@ -5170,6 +5497,115 @@ mod tests {
         .await
         .unwrap();
         assert!(store.travel_state().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_sync_in_flight_cannot_write_back_a_vault_another_process_purged() {
+        use dern_core::item::{ItemPlaintext, ItemType};
+        use dern_core::ports::OfflineWriteOp;
+        use dern_core::travel::{TravelModePolicy, TravelModeState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("travel-race.db");
+        let key = SymmetricKey::generate();
+        let safe_v = test_vault("safe");
+        let work_v = test_vault("work");
+        // The agent and the CLI each open the same store.
+        let agent = TursoTrustStore::open(&path, &key).await.unwrap();
+        let cli = TursoTrustStore::open(&path, &key).await.unwrap();
+        seed_vault_cache_for_travel(&agent, &work_v).await;
+
+        let state = TravelModeState {
+            enabled: true,
+            policy: TravelModePolicy::from_safe_vaults([safe_v.clone()]),
+            updated_at: 500,
+            enabled_at: Some(500),
+            ..TravelModeState::default()
+        };
+        assert_eq!(
+            cli.enable_travel_mode_and_purge(&state).await.unwrap(),
+            vec![work_v.clone()]
+        );
+
+        // The agent's sync of the excluded vault finishes after the purge.
+        let snapshot = VaultSnapshot {
+            vault: work_v.clone(),
+            repos: vec![],
+        };
+        assert!(matches!(
+            agent.cache_snapshot(&snapshot).await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        assert!(matches!(
+            agent
+                .upsert_item_index(
+                    &work_v,
+                    &[make_indexed_meta(&work_v, 1, IndexFlags::default())]
+                )
+                .await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        assert!(matches!(
+            agent
+                .save_sync_cursor(&SyncCursor {
+                    vault: work_v.clone(),
+                    repo_did: "did:a".into(),
+                    rev: Some("rev-2".into()),
+                    last_rkeys: BTreeMap::new(),
+                    updated_at: 600,
+                })
+                .await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        // An offline write or a rotation that saves its plan after the
+        // purge must not write the pending item or the new key back either.
+        assert!(matches!(
+            agent
+                .enqueue_write(&make_pending_write(
+                    "w-late",
+                    &work_v,
+                    "i-1",
+                    OfflineWriteOp::Upsert(ItemPlaintext::new(
+                        "entry",
+                        ItemType::parse("#Login").unwrap(),
+                    )),
+                    600,
+                ))
+                .await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        let rotation = Rotation::plan(
+            work_v.clone(),
+            1,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![],
+            false,
+        );
+        assert!(matches!(
+            agent.save_rotation(&work_v, &rotation).await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        assert_eq!(cli.pending_writes(Some(&work_v)).await.unwrap().len(), 0);
+        assert!(cli.pending_rotation(&work_v).await.unwrap().is_none());
+        assert!(cli.cached_snapshot(&work_v).await.unwrap().is_none());
+        assert!(cli.sync_cursor(&work_v, "did:a").await.unwrap().is_none());
+        assert_eq!(
+            cli.search_item_index(None, "Service", true, true)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // A safe vault still syncs.
+        agent
+            .cache_snapshot(&VaultSnapshot {
+                vault: safe_v.clone(),
+                repos: vec![],
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

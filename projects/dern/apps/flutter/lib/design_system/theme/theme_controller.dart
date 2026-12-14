@@ -17,7 +17,9 @@ class ThemeController extends ChangeNotifier {
     ThemePresetId? initialPreset,
     ThemeMode? initialThemeMode,
     MaterialYouPalette? initialDynamicPalette,
-    bool initialShowWebsiteIcons = true,
+    // Off until the user opts in: fetching icons sends each item's domain
+    // and the user's IP address to Google's favicon service.
+    bool initialShowWebsiteIcons = false,
   })  : _nativeBridge = nativeBridge ?? (kIsWeb ? null : MethodChannelBridge()),
         _preset = initialPreset ?? defaultPresetForPlatform(),
         _themeMode = initialThemeMode ?? ThemeMode.system,
@@ -132,9 +134,11 @@ class ThemeController extends ChangeNotifier {
           _darkFlavors[_preset] = loadedFlavor;
         }
       }
-      final iconsRaw = prefs['showWebsiteIcons'];
+      // Only the opt-in key counts. Older builds persisted `showWebsiteIcons`
+      // as 'true' with every appearance change, so it does not show consent.
+      final iconsRaw = prefs['showWebsiteIconsOptIn'];
       if (iconsRaw != null) {
-        _showWebsiteIcons = iconsRaw != 'false';
+        _showWebsiteIcons = iconsRaw == 'true';
       }
     }
 
@@ -202,7 +206,7 @@ class ThemeController extends ChangeNotifier {
         themePreset: _preset.wireName,
         darkFlavor: flavor,
         themeMode: modeWire,
-        showWebsiteIcons: _showWebsiteIcons,
+        showWebsiteIconsOptIn: _showWebsiteIcons,
       );
       return;
     }
@@ -210,7 +214,7 @@ class ThemeController extends ChangeNotifier {
       themePreset: _preset.wireName,
       darkFlavor: flavor,
       themeMode: modeWire,
-      showWebsiteIcons: _showWebsiteIcons,
+      showWebsiteIconsOptIn: _showWebsiteIcons,
     );
   }
 

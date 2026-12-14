@@ -127,6 +127,7 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::tauri_commands::submit_oauth_callback,
             commands::tauri_commands::cancel_oauth_sign_in,
             commands::tauri_commands::open_external_url,
+            commands::tauri_commands::open_saved_files_folder,
             commands::tauri_commands::onboarding_init_passkey,
             commands::tauri_commands::onboarding_recover,
             commands::tauri_commands::onboarding_start_pairing,

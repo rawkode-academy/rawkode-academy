@@ -53,7 +53,6 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({ status, onUnlock, on
   function protectorIcon(kind: ProtectorKind) {
     switch (kind) {
       case 'touchId':
-      case 'windowsHello':
         return <Fingerprint size={15} />;
       case 'fido2':
         return <Usb size={15} />;

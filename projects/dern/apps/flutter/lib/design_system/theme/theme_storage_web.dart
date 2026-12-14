@@ -31,23 +31,28 @@ void _setItem(String key, String? value) {
   }
 }
 
+const _showWebsiteIconsOptInKey = 'dern.appearance.showWebsiteIconsOptIn';
+const _legacyShowWebsiteIconsKey = 'dern.appearance.showWebsiteIcons';
+
 /// Loads persisted appearance preferences when running in a web browser.
 Map<String, String>? loadWebAppearancePrefs() {
   final preset = _getItem('dern.appearance.themePreset');
   final flavor = _getItem('dern.appearance.darkFlavor');
   final mode = _getItem('dern.appearance.themeMode');
-  final showWebsiteIcons = _getItem('dern.appearance.showWebsiteIcons');
+  // Only the opt-in key counts: older builds wrote the legacy
+  // `showWebsiteIcons` key as 'true' with every appearance change.
+  final showWebsiteIconsOptIn = _getItem(_showWebsiteIconsOptInKey);
   if (preset == null &&
       flavor == null &&
       mode == null &&
-      showWebsiteIcons == null) {
+      showWebsiteIconsOptIn == null) {
     return null;
   }
   return <String, String>{
     'themePreset': ?preset,
     'darkFlavor': ?flavor,
     'themeMode': ?mode,
-    'showWebsiteIcons': ?showWebsiteIcons,
+    'showWebsiteIconsOptIn': ?showWebsiteIconsOptIn,
   };
 }
 
@@ -56,13 +61,14 @@ void saveWebAppearancePrefs({
   required String themePreset,
   required String? darkFlavor,
   required String themeMode,
-  bool? showWebsiteIcons,
+  bool? showWebsiteIconsOptIn,
 }) {
   _setItem('dern.appearance.themePreset', themePreset);
   _setItem('dern.appearance.darkFlavor', darkFlavor);
   _setItem('dern.appearance.themeMode', themeMode);
-  if (showWebsiteIcons != null) {
-    _setItem('dern.appearance.showWebsiteIcons', showWebsiteIcons ? 'true' : 'false');
+  _setItem(_legacyShowWebsiteIconsKey, null);
+  if (showWebsiteIconsOptIn != null) {
+    _setItem(_showWebsiteIconsOptInKey, showWebsiteIconsOptIn ? 'true' : 'false');
   }
 }
 

@@ -11,8 +11,124 @@ use dern_core::ports::IndexedItemMeta;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::error::AgentErrorCode;
+use crate::error::{AgentError, AgentErrorCode};
+use crate::ipc::PeerIdentity;
 use crate::ssh::SshIdentity;
+
+/// Longest forwarded executable path or process name the agent accepts, in
+/// bytes. Short enough that an approval prompt shows it whole, so padding
+/// cannot push the verified relay out of view.
+const MAX_FORWARDED_FIELD_BYTES: usize = 256;
+
+/// Whether `text` is safe to show in an approval prompt: not empty, at most
+/// [`MAX_FORWARDED_FIELD_BYTES`] long, no control, format or bidirectional
+/// characters, no whitespace but single inner spaces.
+fn is_displayable_forwarded_field(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_FORWARDED_FIELD_BYTES
+        && !text.starts_with(' ')
+        && !text.ends_with(' ')
+        && !text.contains("  ")
+        && !text
+            .chars()
+            .any(|c| c.is_control() || (c.is_whitespace() && c != ' ') || is_format_character(c))
+}
+
+/// Unicode general category `Cf` (format characters), which includes the
+/// bidirectional overrides and isolates that reorder how text is shown, and
+/// the zero-width characters that hide text.
+fn is_format_character(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// Process that asked a relay, such as the standalone SSH agent proxy, to
+/// make a request.
+///
+/// The relay reports it and the agent cannot verify it. The agent honours it
+/// only from a trusted relay, checks it against its peer policy and shows it
+/// as unverified, after the verified relay.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForwardedPeer {
+    /// Process ID of the requester, if known.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Executable path of the requester, if known.
+    #[serde(default)]
+    pub executable: Option<String>,
+    /// Command name of the requester, if known.
+    #[serde(default)]
+    pub process_name: Option<String>,
+}
+
+impl ForwardedPeer {
+    /// Describes `peer` for forwarding to the agent, leaving out any field
+    /// the agent would refuse to show (too long, or with control, format or
+    /// bidirectional characters).
+    #[must_use]
+    pub fn from_peer(peer: &PeerIdentity) -> Self {
+        Self {
+            pid: peer.pid,
+            executable: peer
+                .executable
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .filter(|text| is_displayable_forwarded_field(text)),
+            process_name: peer
+                .process_name
+                .clone()
+                .filter(|text| is_displayable_forwarded_field(text)),
+        }
+    }
+
+    /// Converts a forwarded requester into a [`PeerIdentity`], refusing
+    /// oversized fields and characters that could hide or reorder text in an
+    /// approval prompt.
+    pub(crate) fn to_peer_identity(&self) -> crate::error::Result<PeerIdentity> {
+        fn checked(value: Option<&String>) -> crate::error::Result<Option<String>> {
+            match value {
+                Some(text) if !is_displayable_forwarded_field(text) => {
+                    Err(AgentError::InvalidRequest(
+                        "forwarded requester field is too long or has characters that cannot \
+                         be shown safely"
+                            .into(),
+                    ))
+                }
+                other => Ok(other.cloned()),
+            }
+        }
+        Ok(PeerIdentity {
+            uid: None,
+            gid: None,
+            pid: self.pid,
+            executable: checked(self.executable.as_ref())?.map(std::path::PathBuf::from),
+            process_name: checked(self.process_name.as_ref())?,
+        })
+    }
+}
 
 /// Reason the agent daemon locked or cleared unlocked memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -875,21 +991,26 @@ impl ZeroizeOnDrop for SshSignResult {}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum NmhWireMessage {
-    /// Browser extension handshake hello carrying an ephemeral X-Wing public key.
+    /// Browser extension handshake hello carrying an ephemeral X-Wing public key
+    /// and a commitment to the client nonce, which is revealed only after the
+    /// agent has sent its own values in [`Self::ServerHello`].
     Hello {
-        /// Protocol version (`1`).
+        /// Protocol version (`2`).
         version: u16,
         /// Caller origin (`chrome-extension://...` or `moz-extension://...`).
         origin: String,
-        /// Base64-encoded 32-byte client nonce.
-        client_nonce_b64: String,
+        /// Base64-encoded SHA-256 commitment to the 32-byte client nonce.
+        /// Defaults to empty so a version 1 `Hello`, which has no commitment,
+        /// still parses and is refused with a clear version error.
+        #[serde(default)]
+        client_nonce_commitment_b64: String,
         /// Base64-encoded X-Wing encapsulation key (1216 bytes).
         client_kem_pub_b64: String,
     },
     /// Agent handshake reply sealing the shared session secret to the browser's
     /// ephemeral X-Wing key.
     ServerHello {
-        /// Protocol version (`1`).
+        /// Protocol version (`2`).
         version: u16,
         /// Unique session identifier.
         session_id: String,
@@ -901,6 +1022,21 @@ pub enum NmhWireMessage {
         kem_ct_b64: String,
         /// Whether user confirmation of the 6-digit SAS code is required.
         pairing_required: bool,
+    },
+    /// Browser extension reveal of the client nonce committed to in
+    /// [`Self::Hello`]. Both sides derive the channel keys and the SAS code only
+    /// once it is revealed.
+    RevealNonce {
+        /// Session identifier.
+        session_id: String,
+        /// Base64-encoded 32-byte client nonce.
+        client_nonce_b64: String,
+    },
+    /// Agent acknowledgement that the revealed client nonce matched its
+    /// commitment and the session is established.
+    NonceAccepted {
+        /// Session identifier.
+        session_id: String,
     },
     /// User-confirmed 6-digit SAS pairing check sent inside or alongside handshake.
     ConfirmPairing {
@@ -951,6 +1087,14 @@ impl std::fmt::Debug for NmhWireMessage {
                 .field("session_id", session_id)
                 .field("pairing_required", pairing_required)
                 .finish_non_exhaustive(),
+            Self::RevealNonce { session_id, .. } => f
+                .debug_struct("NmhWireMessage::RevealNonce")
+                .field("session_id", session_id)
+                .finish_non_exhaustive(),
+            Self::NonceAccepted { session_id } => f
+                .debug_struct("NmhWireMessage::NonceAccepted")
+                .field("session_id", session_id)
+                .finish(),
             Self::ConfirmPairing { session_id, .. } => f
                 .debug_struct("NmhWireMessage::ConfirmPairing")
                 .field("session_id", session_id)
@@ -978,13 +1122,23 @@ impl Zeroize for NmhWireMessage {
             Self::Hello {
                 version,
                 origin,
-                client_nonce_b64,
+                client_nonce_commitment_b64,
                 client_kem_pub_b64,
             } => {
                 version.zeroize();
                 origin.zeroize();
-                client_nonce_b64.zeroize();
+                client_nonce_commitment_b64.zeroize();
                 client_kem_pub_b64.zeroize();
+            }
+            Self::RevealNonce {
+                session_id,
+                client_nonce_b64,
+            } => {
+                session_id.zeroize();
+                client_nonce_b64.zeroize();
+            }
+            Self::NonceAccepted { session_id } => {
+                session_id.zeroize();
             }
             Self::ServerHello {
                 version,
@@ -1054,6 +1208,11 @@ pub enum AgentRequest {
     },
     /// List vaults accessible to the active profile.
     ListVaults,
+    /// Resolve a vault name or `at:space/...` reference to one vault.
+    ResolveVault {
+        /// Vault name or `at:space/...` reference.
+        vault: String,
+    },
     /// Search the encrypted local item index.
     SearchItems {
         /// Optional vault filter (`at:space/...` or vault name).
@@ -1148,6 +1307,11 @@ pub enum AgentRequest {
         /// `OpenSSH` wire signature flags.
         #[serde(default)]
         flags: u32,
+        /// Process a relay (the standalone SSH agent proxy) asks on behalf
+        /// of. Honoured only from a trusted relay executable, and shown as
+        /// unverified.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<ForwardedPeer>,
     },
     /// Relayed E2E-encrypted Native Messaging frame from `dern-nmh`.
     NmhExchange {
@@ -1179,6 +1343,10 @@ impl std::fmt::Debug for AgentRequest {
                 .field("did", did)
                 .finish(),
             Self::ListVaults => f.write_str("AgentRequest::ListVaults"),
+            Self::ResolveVault { vault } => f
+                .debug_struct("AgentRequest::ResolveVault")
+                .field("vault", vault)
+                .finish(),
             Self::SearchItems {
                 vault,
                 query,
@@ -1292,7 +1460,7 @@ impl Zeroize for AgentRequest {
                 vault.zeroize();
                 item.zeroize();
             }
-            Self::EnvForVault { vault } => vault.zeroize(),
+            Self::EnvForVault { vault } | Self::ResolveVault { vault } => vault.zeroize(),
             Self::CreatePasskey { vault, request } => {
                 vault.zeroize();
                 request.zeroize();
@@ -1322,6 +1490,7 @@ impl Zeroize for AgentRequest {
                 key_id,
                 data_b64,
                 flags,
+                requested_by: _,
             } => {
                 key_id.zeroize();
                 data_b64.zeroize();
@@ -1518,5 +1687,74 @@ impl Zeroize for AgentResponse {
             Self::SshSignRaw { signature_b64 } => signature_b64.zeroize(),
             Self::NmhExchange(m) => m.zeroize(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ForwardedPeer, MAX_FORWARDED_FIELD_BYTES};
+
+    fn forwarded(executable: &str) -> ForwardedPeer {
+        ForwardedPeer {
+            pid: Some(1234),
+            executable: Some(executable.to_owned()),
+            process_name: None,
+        }
+    }
+
+    #[test]
+    fn forwarded_requester_accepts_an_ordinary_path() {
+        let peer = forwarded("/usr/bin/ssh").to_peer_identity().unwrap();
+        assert_eq!(
+            peer.executable.as_deref(),
+            Some(std::path::Path::new("/usr/bin/ssh"))
+        );
+        assert!(
+            forwarded("/Applications/Visual Studio Code.app/Contents/MacOS/Electron")
+                .to_peer_identity()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn forwarded_requester_refuses_text_that_could_hide_the_relay() {
+        let padded = format!("/usr/bin/ssh{}", " x".repeat(MAX_FORWARDED_FIELD_BYTES));
+        for hostile in [
+            // Right-to-left override and isolate reorder the prompt.
+            "/tmp/\u{202E}hss/nib/rsu/",
+            "/usr/bin/ssh\u{2067}",
+            // Zero-width and other format characters hide text.
+            "/usr/bin/s\u{200B}sh",
+            "/usr/bin/ssh\u{FEFF}",
+            "/usr/bin/ssh\u{E0041}",
+            // Line breaks, other whitespace and space padding.
+            "/usr/bin/ssh\nApproved",
+            "/usr/bin/ssh\u{2028}Approved",
+            "/usr/bin/ssh\u{00A0}",
+            "/usr/bin/ssh   ",
+            "/usr/bin/ssh  (pid 1)",
+            padded.as_str(),
+            "",
+        ] {
+            assert!(
+                forwarded(hostile).to_peer_identity().is_err(),
+                "{hostile:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarding_leaves_out_fields_the_agent_would_refuse() {
+        let peer = crate::ipc::PeerIdentity {
+            uid: Some(1000),
+            gid: Some(1000),
+            pid: Some(7),
+            executable: Some("/tmp/\u{202E}evil".into()),
+            process_name: Some("ssh".into()),
+        };
+        let forwarded = ForwardedPeer::from_peer(&peer);
+        assert_eq!(forwarded.executable, None);
+        assert_eq!(forwarded.process_name.as_deref(), Some("ssh"));
+        assert!(forwarded.to_peer_identity().is_ok());
     }
 }

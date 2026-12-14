@@ -633,11 +633,11 @@ impl PairingMailbox for DelayedSponsorMailbox {
 
     async fn posts(&self, session: &str) -> Result<Vec<PairingPost>> {
         let posts = self.inner.posts(session).await?;
-        // Once Joiner has posted Ack (seq=1), hold Sponsor's poll briefly so
+        // Once Joiner has posted Ack (seq=2), hold Sponsor's poll briefly so
         // Joiner's drive_joiner() finishes and drops MailboxChannel first.
         if posts
             .iter()
-            .any(|p| p.from == PairingRole::Joiner && p.seq == 1)
+            .any(|p| p.from == PairingRole::Joiner && p.seq == 2)
             && self.delay_ack_polls.fetch_add(1, Ordering::AcqRel) == 0
         {
             tokio::time::sleep(Duration::from_millis(80)).await;

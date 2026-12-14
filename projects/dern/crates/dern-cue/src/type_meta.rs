@@ -632,75 +632,113 @@ fn find_line_end(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
-    let len = bytes.len();
-    let mut i = start;
-    let mut depth: usize = 0;
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i = find_line_end(bytes, i + 2);
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            i = skip_string(bytes, i);
-            continue;
-        }
-        if b == open {
-            depth += 1;
-        } else if b == close {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return i + 1;
-            }
-        }
-        i += 1;
-    }
-    len
+/// Where [`skip`] is: inside brackets, or inside a string.
+enum ScanFrame {
+    /// Between `open` and `close`, `depth` levels deep.
+    Balanced { open: u8, close: u8, depth: usize },
+    /// Inside a string opened by `quote`, once or three times.
+    Str { quote: u8, triple: bool },
 }
 
+/// Index just past the bracketed group that opens at or after `start`.
+fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+    skip(
+        bytes,
+        start,
+        ScanFrame::Balanced {
+            open,
+            close,
+            depth: 0,
+        },
+    )
+}
+
+/// Index just past the string that opens at `start`.
 fn skip_string(bytes: &[u8], start: usize) -> usize {
-    let len = bytes.len();
     let quote = bytes[start];
-    if start + 2 < len && bytes[start + 1] == quote && bytes[start + 2] == quote {
-        let mut i = start + 3;
-        while i < len {
-            if bytes[i] == b'\\' {
-                if i + 1 < len && bytes[i + 1] == b'(' {
-                    i = skip_balanced(bytes, i + 1, b'(', b')');
+    let triple = start + 2 < bytes.len() && bytes[start + 1] == quote && bytes[start + 2] == quote;
+    skip(
+        bytes,
+        start + if triple { 3 } else { 1 },
+        ScanFrame::Str { quote, triple },
+    )
+}
+
+/// Scans from `start` in `frame` to where that frame ends. Strings and their
+/// `\(...)` interpolations nest in each other to any depth, so the nesting is
+/// kept on a heap stack rather than the call stack: a config nested deeply
+/// enough cannot overflow the stack, and every definition after it is still
+/// seen.
+fn skip(bytes: &[u8], start: usize, frame: ScanFrame) -> usize {
+    let len = bytes.len();
+    let mut stack = vec![frame];
+    let mut i = start;
+    while i < len {
+        let Some(top) = stack.last_mut() else {
+            return i;
+        };
+        match top {
+            ScanFrame::Balanced { open, close, depth } => {
+                let b = bytes[i];
+                if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i = find_line_end(bytes, i + 2);
                     continue;
                 }
-                i = (i + 2).min(len);
-                continue;
+                if b == b'"' || b == b'\'' {
+                    let triple = i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b;
+                    stack.push(ScanFrame::Str { quote: b, triple });
+                    i += if triple { 3 } else { 1 };
+                    continue;
+                }
+                i += 1;
+                if b == *open {
+                    *depth += 1;
+                } else if b == *close {
+                    *depth = depth.saturating_sub(1);
+                    if *depth == 0 {
+                        stack.pop();
+                    }
+                }
             }
-            if i + 2 < len && bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
-                return i + 3;
+            ScanFrame::Str { quote, triple } => {
+                let (quote, triple) = (*quote, *triple);
+                if bytes[i] == b'\\' {
+                    if i + 1 < len && bytes[i + 1] == b'(' {
+                        stack.push(ScanFrame::Balanced {
+                            open: b'(',
+                            close: b')',
+                            depth: 0,
+                        });
+                        i += 1;
+                    } else {
+                        i = (i + 2).min(len);
+                    }
+                    continue;
+                }
+                if triple {
+                    if i + 2 < len
+                        && bytes[i] == quote
+                        && bytes[i + 1] == quote
+                        && bytes[i + 2] == quote
+                    {
+                        stack.pop();
+                        i += 3;
+                        continue;
+                    }
+                } else if bytes[i] == quote {
+                    stack.pop();
+                    i += 1;
+                    continue;
+                } else if bytes[i] == b'\n' {
+                    // A single-line string ends, unterminated, at the newline.
+                    stack.pop();
+                    continue;
+                }
+                i += 1;
             }
-            i += 1;
         }
-        return len;
     }
-
-    let mut i = start + 1;
-    while i < len {
-        if bytes[i] == b'\\' {
-            if i + 1 < len && bytes[i + 1] == b'(' {
-                i = skip_balanced(bytes, i + 1, b'(', b')');
-                continue;
-            }
-            i = (i + 2).min(len);
-            continue;
-        }
-        if bytes[i] == quote {
-            return i + 1;
-        }
-        if bytes[i] == b'\n' {
-            return i;
-        }
-        i += 1;
-    }
-    len
+    if stack.is_empty() { i } else { len }
 }
 
 #[cfg(test)]
@@ -858,5 +896,27 @@ package vault
         assert_eq!(parsed[0].fields[0].tier, FieldTier::Primary);
         assert_eq!(parsed[0].fields[1].key, "note");
         assert_eq!(parsed[0].fields[1].tier, FieldTier::Tertiary);
+    }
+
+    #[test]
+    fn deeply_nested_interpolations_do_not_overflow_the_stack() {
+        // Each level is a string holding an interpolation that opens the
+        // next string. The scanner once recursed per level and aborted the
+        // process on a small stack.
+        let levels = 100_000;
+        let cue = format!(
+            "#Deep: {{\n\tx: \"{}y{}\"\n}}\n#After: {{\n\ta: string\n}}\n",
+            "\\(\"".repeat(levels),
+            "\")".repeat(levels)
+        );
+        let parsed = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || parse_types([cue.as_str()]))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(parsed.iter().any(|t| t.name == "Deep"));
+        // Every definition after the deep one is still found.
+        assert!(parsed.iter().any(|t| t.name == "After"));
     }
 }

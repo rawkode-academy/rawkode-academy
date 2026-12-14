@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dern_core::bundle::TrustAnchor;
@@ -17,6 +18,9 @@ use crate::xrpc::{Xrpc, pds_from_did_doc};
 
 const MAX_DID_LEN: usize = 2048;
 const MAX_CACHE_ENTRIES: usize = 4096;
+/// How long a resolved DID document is trusted before it is fetched again, so
+/// a PDS migration or a removed handle takes effect in long-running processes.
+const DID_DOCUMENT_CACHE_TTL: Duration = Duration::from_mins(5);
 const DEFAULT_DOH_ENDPOINT: &str = "https://cloudflare-dns.com/dns-query";
 
 /// Resolves an account's DID to its PDS and verified handles.
@@ -33,6 +37,7 @@ pub trait DidResolver: Send + Sync {
 struct CachedDidDoc {
     pds: String,
     handles: Vec<String>,
+    fetched_at: Instant,
 }
 
 /// Resolves `did:plc` through a PLC directory and `did:web` over HTTPS.
@@ -41,6 +46,7 @@ pub struct PlcResolver {
     allow_insecure_local: bool,
     http: std::result::Result<reqwest::Client, String>,
     cache: Mutex<HashMap<String, CachedDidDoc>>,
+    cache_ttl: Duration,
 }
 
 impl PlcResolver {
@@ -55,6 +61,7 @@ impl PlcResolver {
             allow_insecure_local: false,
             http: build_http_client(false),
             cache: Mutex::new(HashMap::new()),
+            cache_ttl: DID_DOCUMENT_CACHE_TTL,
         }
     }
 
@@ -108,6 +115,7 @@ impl PlcResolver {
             .lock()
             .map_err(|_| Error::port("did", "resolver cache lock poisoned"))?
             .get(did)
+            .filter(|entry| entry.fetched_at.elapsed() < self.cache_ttl)
             .cloned()
         {
             return Ok(hit);
@@ -138,13 +146,21 @@ impl PlcResolver {
         let pds = pds_from_did_doc(did, &doc, self.allow_insecure_local)?
             .ok_or_else(|| Error::NotFound(format!("PDS endpoint of {did}")))?;
         let handles = also_known_as_handles(&doc);
-        let cached = CachedDidDoc { pds, handles };
+        let cached = CachedDidDoc {
+            pds,
+            handles,
+            fetched_at: Instant::now(),
+        };
         let mut guard = self
             .cache
             .lock()
             .map_err(|_| Error::port("did", "resolver cache lock poisoned"))?;
         if guard.len() >= MAX_CACHE_ENTRIES {
-            guard.clear();
+            let ttl = self.cache_ttl;
+            guard.retain(|_, entry| entry.fetched_at.elapsed() < ttl);
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.clear();
+            }
         }
         guard.insert(did.to_owned(), cached.clone());
         Ok(cached)
@@ -834,6 +850,65 @@ mod tests {
             "https://pds.example"
         );
         assert_eq!(resolver.handles(did).await.unwrap(), vec!["alice.test"]);
+    }
+
+    #[tokio::test]
+    async fn plc_resolver_refetches_did_documents_after_the_cache_ttl() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let document = |pds: &str, handle: &str| {
+            serde_json::json!({
+                "id": did,
+                "alsoKnownAs": [format!("at://{handle}")],
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": pds
+                }]
+            })
+            .to_string()
+        };
+        // The account migrates its PDS and drops its handle between fetches.
+        let bodies = vec![
+            document("https://old-pds.example", "old.test"),
+            document("https://new-pds.example", "new.test"),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for body in bodies {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut resolver =
+            PlcResolver::new(&format!("http://localhost:{port}")).with_insecure_local(true);
+        assert_eq!(
+            resolver.pds_endpoint(did).await.unwrap(),
+            "https://old-pds.example"
+        );
+        // Within the TTL the cached document answers without a fetch.
+        assert_eq!(resolver.handles(did).await.unwrap(), vec!["old.test"]);
+
+        // Once the entry is older than the TTL, the new document is fetched.
+        resolver.cache_ttl = Duration::ZERO;
+        assert_eq!(
+            resolver.pds_endpoint(did).await.unwrap(),
+            "https://new-pds.example"
+        );
+        resolver.cache_ttl = DID_DOCUMENT_CACHE_TTL;
+        assert_eq!(resolver.handles(did).await.unwrap(), vec!["new.test"]);
     }
 
     #[test]

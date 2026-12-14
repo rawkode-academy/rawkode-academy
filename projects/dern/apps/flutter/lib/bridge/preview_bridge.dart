@@ -654,8 +654,9 @@ class PreviewBridge implements DernBridge {
   }
 
   @override
-  Future<void> changeProtection(KeyringProtection protection) async {
+  Future<void> changeProtection(KeyringProtection protection, {String? currentPassphrase}) async {
     _requireUnlocked();
+    _requireCurrentSecret(currentPassphrase);
     if (protection.kind == UnlockMethod.passphrase) {
       final p = protection.passphrase ?? '';
       if (p.length < 8) {
@@ -664,6 +665,17 @@ class PreviewBridge implements DernBridge {
       _localPassphrase = p;
     }
     _unlockMethod = protection.kind;
+  }
+
+  /// Mirrors Rust: a passphrase-sealed keyring needs its passphrase again
+  /// before its unlock secret changes or its data leaves the device.
+  void _requireCurrentSecret(String? passphrase) {
+    if (_unlockMethod == UnlockMethod.passphrase && passphrase != _localPassphrase) {
+      throw const DernBridgeException(
+        'Enter your current local passphrase to confirm.',
+        code: 'unauthorized',
+      );
+    }
   }
 
   void Function(String? url)? _pendingSignInListener;
@@ -744,8 +756,9 @@ class PreviewBridge implements DernBridge {
   }
 
   @override
-  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid) async {
+  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid, {String? reauthPassphrase}) async {
     _requireUnlocked();
+    _requireCurrentSecret(reauthPassphrase);
     if (confirmDid.trim() != _activeDid) {
       throw DernBridgeException(
         'Confirmation DID mismatch: type $_activeDid exactly to purge PDS data.',
@@ -1872,7 +1885,6 @@ class PreviewBridge implements DernBridge {
     final parsed = _parseImportItems(
       data: data,
       source: source,
-      password: password,
       defaultVaultName: fallbackVault,
     );
     final existingNames = <String, _PreviewItem>{};
@@ -1987,7 +1999,6 @@ class PreviewBridge implements DernBridge {
     final parsed = _parseImportItems(
       data: data,
       source: source,
-      password: password,
       defaultVaultName: targetName,
     );
 
@@ -2064,46 +2075,19 @@ class PreviewBridge implements DernBridge {
     );
   }
 
-  @override
-  Future<Uint8List> exportDernBackup(String backupPassword) async {
-    _requireUnlocked();
-    if (backupPassword.length < 8) {
-      throw const DernBridgeException('Backup password must be at least 8 characters.');
-    }
-    final vaultsPayload = <Map<String, dynamic>>[];
-    for (final v in _activeProfileVaults) {
-      if (_travelModeEnabled && !_travelSafeVaults.contains(v.reference)) continue;
-      vaultsPayload.add(<String, dynamic>{
-        'name': v.name,
-        'items': v.items.values
-            .where((i) => !i.trashed)
-            .map((i) => <String, dynamic>{
-                  'name': i.name,
-                  'kind': i.kind,
-                  'fields': i.fields.map((f) => f.toJson()).toList(),
-                  'notes': i.notes,
-                  'tags': i.tags,
-                })
-            .toList(),
-      });
-    }
-    final plaintext = utf8.encode(jsonEncode(<String, dynamic>{'vaults': vaultsPayload}));
-    final salt = Csprng.bytes(16);
-    final sealed = _xorKeystream(Uint8List.fromList(plaintext), backupPassword, salt);
-    final mac = Hmac(sha256, utf8.encode(backupPassword)).convert(<int>[...salt, ...sealed]).bytes;
+  /// The sandbox has no argon2id or AEAD, so it never writes a backup that
+  /// claims to be encrypted with them. Real backups come from the native app.
+  static const DernBridgeException _backupUnavailable = DernBridgeException(
+    'Encrypted .dern-backup files are only available in the native Dern app or CLI, not in the Preview Sandbox.',
+    code: 'unsupported',
+    isUnsupportedInMode: true,
+  );
 
-    final envelope = <String, dynamic>{
-      'format': 'dern-backup',
-      'version': 1,
-      'createdAt': _nowSecs(),
-      'accountDid': _activeDid,
-      'kdf': 'argon2id-v19',
-      'cipher': 'xchacha20-poly1305',
-      'salt': base64UrlEncode(salt),
-      'ciphertext': base64UrlEncode(sealed),
-      'mac': base64UrlEncode(mac),
-    };
-    return Uint8List.fromList(utf8.encode(jsonEncode(envelope)));
+  @override
+  Future<Uint8List> exportDernBackup(String backupPassword, {String? reauthPassphrase}) async {
+    _requireUnlocked();
+    // The sandbox never writes a backup, so there is nothing to re-authenticate.
+    throw _backupUnavailable;
   }
 
   @override
@@ -2142,6 +2126,7 @@ class PreviewBridge implements DernBridge {
   Future<PlaintextExportResult> exportPlaintextAuthorized({
     required ExportFormatKind format,
     required ExportAuthorization auth,
+    bool exactCsv = false,
   }) async {
     _requireUnlocked();
     if (!auth.isValidFor(format)) {
@@ -2163,7 +2148,12 @@ class PreviewBridge implements DernBridge {
       formatLabel = 'csv';
       final buf = StringBuffer('vault,name,kind,username,password,url,notes\n');
       for (final i in exportedItems) {
-        String esc(String? s) => '"${(s ?? '').replaceAll('"', '""')}"';
+        String esc(String? s) {
+          var cell = s ?? '';
+          // Spreadsheet-safe by default, like the native export.
+          if (!exactCsv && _startsLikeSpreadsheetFormula(cell)) cell = "'$cell";
+          return '"${cell.replaceAll('"', '""')}"';
+        }
         buf.writeln(
           '${esc(_vaults[i.vault]?.name)},${esc(i.name)},${esc(i.kind)},'
           '${esc(i.fieldValue('username'))},${esc(i.fieldValue('password'))},'
@@ -2229,12 +2219,12 @@ class PreviewBridge implements DernBridge {
       throw UnsupportedError('Use a native device for account recovery.');
 
   @override
-  Future<String?> manageRecoveryPasskey(
+  Future<RecoveryPasskeyResult> manageRecoveryPasskey(
     RecoveryAction action, String revision, {String? target}
   ) async => throw UnsupportedError('Use a native device for account recovery.');
 
   @override
-  Future<void> replacePasskeys(int count) async {
+  Future<List<String>> replacePasskeys(int count) async {
     throw UnsupportedError('Use a native device for account recovery.');
   }
 
@@ -2703,7 +2693,6 @@ class PreviewBridge implements DernBridge {
       _parseImportItems({
     required Uint8List data,
     required ImportSourceFormat source,
-    String? password,
     required String defaultVaultName,
   }) {
     final warnings = <ImportWarningInfo>[];
@@ -2711,47 +2700,7 @@ class PreviewBridge implements DernBridge {
     final text = utf8.decode(data, allowMalformed: true).trim();
 
     if (source == ImportSourceFormat.dernBackup) {
-      final env = jsonDecode(text) as Map<String, dynamic>;
-      if (env['format'] != 'dern-backup') {
-        throw const DernBridgeException('Invalid .dern-backup header.');
-      }
-      final pw = password ?? '';
-      if (pw.isEmpty) {
-        throw const DernBridgeException('Enter the backup password to unlock .dern-backup.');
-      }
-      final salt = base64Url.decode(env['salt'] as String);
-      final ct = base64Url.decode(env['ciphertext'] as String);
-      final mac = base64Url.decode(env['mac'] as String);
-      final expectedMac = Hmac(sha256, utf8.encode(pw)).convert(<int>[...salt, ...ct]).bytes;
-      if (!_ctBytesEq(mac, expectedMac)) {
-        throw const DernBridgeException('Wrong backup password or tampered archive.');
-      }
-      final plain = _xorKeystream(Uint8List.fromList(ct), pw, Uint8List.fromList(salt));
-      final body = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
-      final vaults = body['vaults'] as List<dynamic>? ?? const <dynamic>[];
-      for (final v in vaults) {
-        final vMap = v as Map<String, dynamic>;
-        final rawVName = (vMap['name'] as String?)?.trim();
-        final vName = (rawVName != null && rawVName.isNotEmpty)
-            ? rawVName
-            : defaultVaultName;
-        for (final rawItem in (vMap['items'] as List<dynamic>? ?? const <dynamic>[])) {
-          final m = rawItem as Map<String, dynamic>;
-          entries.add((
-            vaultName: vName,
-            item: RichItemInput(
-              name: m['name'] as String? ?? 'Restored Item',
-              kind: m['kind'] as String? ?? '#Secret',
-              fields: (m['fields'] as List<dynamic>? ?? const <dynamic>[])
-                  .map((f) => ItemField.fromJson(f as Map<String, dynamic>))
-                  .toList(),
-              notes: m['notes'] as String?,
-              tags: (m['tags'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
-            ),
-          ));
-        }
-      }
-      return (entries: entries, warnings: warnings);
+      throw _backupUnavailable;
     }
 
     if (source == ImportSourceFormat.dotEnv) {
@@ -2902,31 +2851,6 @@ class PreviewBridge implements DernBridge {
     return cols;
   }
 
-  static Uint8List _xorKeystream(Uint8List input, String password, Uint8List salt) {
-    final key = sha256.convert(<int>[...utf8.encode(password), ...salt]).bytes;
-    final out = Uint8List(input.length);
-    var counter = 0;
-    var offset = 0;
-    while (offset < input.length) {
-      final block = sha256.convert(<int>[...key, (counter >> 8) & 0xff, counter & 0xff]).bytes;
-      for (var i = 0; i < block.length && offset < input.length; i++) {
-        out[offset] = input[offset] ^ block[i];
-        offset++;
-      }
-      counter++;
-    }
-    return out;
-  }
-
-  static bool _ctBytesEq(List<int> a, List<int> b) {
-    if (a.length != b.length) return false;
-    var diff = 0;
-    for (var i = 0; i < a.length; i++) {
-      diff |= a[i] ^ b[i];
-    }
-    return diff == 0;
-  }
-
   static String _computeAuditHash({
     required String vault,
     required int seq,
@@ -2958,6 +2882,10 @@ class PreviewBridge implements DernBridge {
   }
 
   static int _nowSecs() => DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+
+  /// Whether a spreadsheet application would run [cell] as a formula.
+  static bool _startsLikeSpreadsheetFormula(String cell) =>
+      cell.isNotEmpty && '=+-@\t\r'.contains(cell[0]);
 }
 
 class _PreviewProfile {

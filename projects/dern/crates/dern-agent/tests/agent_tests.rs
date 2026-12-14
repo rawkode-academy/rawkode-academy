@@ -14,16 +14,16 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use dern_agent::clipboard::{ConcealedClipboard, MockClipboardBackend};
-use dern_agent::ipc::{IpcListener, PeerPolicy, connect_ipc};
+use dern_agent::ipc::{IpcListener, PeerIdentity, PeerPolicy, connect_ipc};
 use dern_agent::nmh::{
-    ExtensionAllowlist, MAX_NMH_FRAME_BYTES, NmhChannel, PendingNmhClientHandshake,
-    read_nmh_frame_sync, resolve_caller_origin_from_args, validate_extension_origin,
-    write_nmh_frame_sync,
+    ExtensionAllowlist, MAX_NMH_FRAME_BYTES, NmhChannel, NmhClientSession,
+    PendingNmhClientHandshake, read_nmh_frame_sync, resolve_caller_origin_from_args,
+    validate_extension_origin, write_nmh_frame_sync,
 };
 use dern_agent::protectors::{
-    AgentKeyringStore, CommandOutput, CommandRunner, Fido2HmacSecretProtector, InMemoryFido2Driver,
-    LinuxKeyringBackend, LinuxSecretServiceProtector, MacOsKeychainProtector,
-    WindowsDpapiProtector,
+    AgentKeyringStore, BoundKeychain, CommandOutput, CommandRunner, Fido2HmacSecretProtector,
+    InMemoryFido2Driver, KeychainStore, LinuxKeyringBackend, LinuxSecretServiceProtector,
+    MacOsKeychainProtector, WindowsDpapiProtector,
 };
 use dern_agent::server::{
     AgentBackend, AgentBackendFactory, AgentConfig, AgentServer, ApprovalHandler, EngineBackend,
@@ -35,10 +35,11 @@ use dern_agent::{
     MAX_COMPANION_BODY_BYTES, MAX_SSH_AGENT_FRAME_BYTES, NmhWireMessage, PairingCodeAction,
     PasskeyAssertionPayload, PasskeyCreatePayload, PutItemPayload, SSH_AGENT_FAILURE,
     SSH_AGENTC_EXTENSION, SshAgentServer, SshKeyAlgorithm, SshPrivateKey, SshSigHashAlgorithm,
-    SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod, compute_totp_now,
-    git_ssh_sign_config, git_ssh_sign_config_snippet, read_ssh_agent_frame,
-    sign_git_commit_payload, ssh_agent_request_identities, ssh_agent_sign_request,
-    ssh_socket_path_for_home, write_ssh_agent_frame,
+    SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod, companion_open_response,
+    companion_seal_request, companion_server_proof, compute_totp_now, git_ssh_sign_config,
+    git_ssh_sign_config_snippet, read_ssh_agent_frame, sign_git_commit_payload,
+    ssh_agent_request_identities, ssh_agent_sign_request, ssh_socket_path_for_home,
+    write_ssh_agent_frame,
 };
 use dern_core::crypto::{MlDsaKey, Signer as _};
 use dern_core::device::DeviceState;
@@ -303,56 +304,6 @@ impl MockRunner {
         self.calls.lock().unwrap().clone()
     }
 
-    fn run_security(&self, args: &[&str], stdin_str: Option<String>) -> CommandOutput {
-        if args == ["-i"] {
-            let script = stdin_str.unwrap_or_default();
-            let parts: Vec<&str> = script.split_whitespace().collect();
-            let find = |flag: &str| {
-                parts
-                    .windows(2)
-                    .find(|w| w[0] == flag)
-                    .map(|w| w[1].to_owned())
-                    .unwrap()
-            };
-            self.store
-                .lock()
-                .unwrap()
-                .insert((find("-s"), find("-a")), find("-w"));
-            return CommandOutput {
-                status_code: 0,
-                stdout: zeroize::Zeroizing::new(Vec::new()),
-                stderr: String::new(),
-            };
-        }
-        if args.first() == Some(&"find-generic-password") {
-            let find = |flag: &str| {
-                args.windows(2)
-                    .find(|w| w[0] == flag)
-                    .map(|w| w[1].to_owned())
-                    .unwrap()
-            };
-            if let Some(v) = self
-                .store
-                .lock()
-                .unwrap()
-                .get(&(find("-s"), find("-a")))
-                .cloned()
-            {
-                return CommandOutput {
-                    status_code: 0,
-                    stdout: zeroize::Zeroizing::new(v.into_bytes()),
-                    stderr: String::new(),
-                };
-            }
-            return CommandOutput {
-                status_code: 44,
-                stdout: zeroize::Zeroizing::new(Vec::new()),
-                stderr: "The specified item could not be found in the keychain.".into(),
-            };
-        }
-        unreachable!("unexpected security args: {args:?}")
-    }
-
     fn run_secret_tool(&self, args: &[&str], stdin_str: Option<String>) -> CommandOutput {
         let find = |key: &str| {
             args.windows(2)
@@ -527,7 +478,6 @@ impl CommandRunner for MockRunner {
             });
         }
         Ok(match program {
-            "/usr/bin/security" => self.run_security(args, stdin_str),
             "secret-tool" => self.run_secret_tool(args, stdin_str),
             "keyctl" => self.run_keyctl(args, stdin_str),
             "powershell.exe" => self.run_powershell(args, stdin_str),
@@ -1019,6 +969,284 @@ async fn lock_trigger_and_logind_parsing_immediately_lock() {
     );
 }
 
+async fn unlock_with(server: &AgentServer, passphrase: &str) -> AgentResponse {
+    server
+        .handle_request(
+            AgentRequest::Unlock {
+                method: UnlockMethod::Passphrase {
+                    passphrase: passphrase.into(),
+                },
+                profile_did: None,
+                idle_ttl_secs: None,
+            },
+            None,
+        )
+        .await
+}
+
+fn is_error(response: &AgentResponse, expected: dern_agent::AgentErrorCode) -> bool {
+    matches!(response, AgentResponse::Error { code, .. } if *code == expected)
+}
+
+#[tokio::test]
+async fn failed_unlock_attempts_back_off() {
+    use dern_agent::AgentErrorCode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig::for_home(dir.path());
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (factory, _flag) = TestBackendFactory::new("pw");
+    let server = AgentServer::with_clipboard_backend(
+        cfg,
+        Arc::clone(&clock) as Arc<_>,
+        Arc::new(MockClipboardBackend::new()),
+        Arc::new(factory),
+    );
+
+    for _ in 0..5 {
+        let response = unlock_with(&server, "guess").await;
+        assert!(is_error(&response, AgentErrorCode::Unauthorized));
+    }
+    // The sixth attempt is refused before the passphrase is tried, even
+    // when it is right.
+    assert!(is_error(
+        &unlock_with(&server, "pw").await,
+        AgentErrorCode::ActionDenied
+    ));
+
+    clock.advance(Duration::from_secs(1));
+    assert!(is_error(
+        &unlock_with(&server, "guess").await,
+        AgentErrorCode::Unauthorized
+    ));
+    // The pause doubles after each further failure.
+    clock.advance(Duration::from_secs(1));
+    assert!(is_error(
+        &unlock_with(&server, "pw").await,
+        AgentErrorCode::ActionDenied
+    ));
+    clock.advance(Duration::from_secs(1));
+    assert!(matches!(
+        unlock_with(&server, "pw").await,
+        AgentResponse::Status(status) if status.unlocked
+    ));
+
+    // A successful unlock clears the count.
+    assert!(is_error(
+        &unlock_with(&server, "guess").await,
+        AgentErrorCode::Unauthorized
+    ));
+    assert!(matches!(
+        unlock_with(&server, "pw").await,
+        AgentResponse::Status(status) if status.unlocked
+    ));
+}
+
+/// Fails every unlock as a network or PDS sign-in failure would.
+struct UnreachableBackendFactory;
+
+#[async_trait]
+impl AgentBackendFactory for UnreachableBackendFactory {
+    async fn unlock(
+        &self,
+        _method: &UnlockMethod,
+        _profile_did: Option<&str>,
+    ) -> dern_agent::Result<Box<dyn AgentBackend>> {
+        Err(dern_agent::AgentError::Ipc("PDS unreachable".into()))
+    }
+}
+
+#[tokio::test]
+async fn unlock_failures_that_are_not_wrong_credentials_do_not_back_off() {
+    use dern_agent::AgentErrorCode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = AgentServer::with_clipboard_backend(
+        AgentConfig::for_home(dir.path()),
+        Arc::new(ManualClockSource::new(1_700_000_000)),
+        Arc::new(MockClipboardBackend::new()),
+        Arc::new(UnreachableBackendFactory),
+    );
+    for _ in 0..10 {
+        assert!(is_error(
+            &unlock_with(&server, "pw").await,
+            AgentErrorCode::Internal
+        ));
+    }
+}
+
+/// Delegates to [`TestBackendFactory`] but holds each unlock open until the
+/// test releases it, so a lock can arrive while the unlock is in flight.
+struct GatedBackendFactory {
+    inner: TestBackendFactory,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl AgentBackendFactory for GatedBackendFactory {
+    async fn unlock(
+        &self,
+        method: &UnlockMethod,
+        profile_did: Option<&str>,
+    ) -> dern_agent::Result<Box<dyn AgentBackend>> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.inner.unlock(method, profile_did).await
+    }
+}
+
+async fn lock_during_unlock_keeps_daemon_locked(lock: impl AsyncFnOnce(&AgentServer)) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig::for_home(dir.path());
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (inner, zeroized_flag) = TestBackendFactory::new("pw");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let factory = GatedBackendFactory {
+        inner,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    };
+    let server = Arc::new(AgentServer::with_clipboard_backend(
+        cfg,
+        clock,
+        Arc::new(MockClipboardBackend::new()),
+        Arc::new(factory),
+    ));
+
+    let unlock_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            server
+                .handle_request(
+                    AgentRequest::Unlock {
+                        method: UnlockMethod::Passphrase {
+                            passphrase: "pw".into(),
+                        },
+                        profile_did: None,
+                        idle_ttl_secs: None,
+                    },
+                    None,
+                )
+                .await
+        })
+    };
+    entered.notified().await;
+    lock(&server).await;
+    release.notify_one();
+
+    assert!(matches!(
+        unlock_task.await.unwrap(),
+        AgentResponse::Error {
+            code: dern_agent::AgentErrorCode::Locked,
+            ..
+        }
+    ));
+    assert!(zeroized_flag.load(Ordering::SeqCst));
+    let AgentResponse::Status(status) = server.handle_request(AgentRequest::Status, None).await
+    else {
+        panic!("expected status");
+    };
+    assert!(!status.unlocked);
+    assert!(matches!(
+        server.handle_request(AgentRequest::ListVaults, None).await,
+        AgentResponse::Error {
+            code: dern_agent::AgentErrorCode::Locked,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn manual_lock_during_unlock_is_not_lost() {
+    lock_during_unlock_keeps_daemon_locked(async |server: &AgentServer| {
+        assert!(matches!(
+            server.handle_request(AgentRequest::Lock, None).await,
+            AgentResponse::Ok
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn os_lock_trigger_during_unlock_is_not_lost() {
+    lock_during_unlock_keeps_daemon_locked(async |server: &AgentServer| {
+        server.lock_trigger().trigger_lock(LockReason::OsScreenLock);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sleep_during_unlock_keeps_daemon_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig::for_home(dir.path());
+    let idle_ttl = cfg.idle_ttl;
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (inner, zeroized_flag) = TestBackendFactory::new("pw");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let factory = GatedBackendFactory {
+        inner,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    };
+    // No OS lock watcher, as on macOS or Linux without gdbus.
+    let server = Arc::new(AgentServer::with_clipboard_backend(
+        cfg,
+        Arc::clone(&clock) as Arc<_>,
+        Arc::new(MockClipboardBackend::new()),
+        Arc::new(factory),
+    ));
+
+    let unlock_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { unlock_with(&server, "pw").await })
+    };
+    entered.notified().await;
+    // The machine sleeps for longer than the idle TTL while the unlock waits.
+    clock.advance_wall_only(idle_ttl + Duration::from_secs(1));
+    release.notify_one();
+
+    assert!(matches!(
+        unlock_task.await.unwrap(),
+        AgentResponse::Error {
+            code: dern_agent::AgentErrorCode::Locked,
+            ..
+        }
+    ));
+    assert!(zeroized_flag.load(Ordering::SeqCst));
+    let AgentResponse::Status(status) = server.handle_request(AgentRequest::Status, None).await
+    else {
+        panic!("expected status");
+    };
+    assert!(!status.unlocked);
+    assert_eq!(status.last_lock_reason, Some(LockReason::SleepJump));
+
+    // A short pause in the same place does not lock.
+    let unlock_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { unlock_with(&server, "pw").await })
+    };
+    entered.notified().await;
+    clock.advance_wall_only(Duration::from_secs(5));
+    release.notify_one();
+    assert!(matches!(
+        unlock_task.await.unwrap(),
+        AgentResponse::Status(status) if status.unlocked
+    ));
+}
+
+#[tokio::test]
+async fn os_lock_trigger_checked_during_unlock_is_not_lost() {
+    lock_during_unlock_keeps_daemon_locked(async |server: &AgentServer| {
+        server.lock_trigger().trigger_lock(LockReason::OsSleep);
+        // The serve loop consumes the trigger while the unlock is in flight.
+        assert_eq!(server.check_auto_lock().await, Some(LockReason::OsSleep));
+    })
+    .await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_peer_policy_rejects_disallowed_executable_and_accepts_self() {
@@ -1098,18 +1326,375 @@ fn make_two_profile_contents() -> KeyringContents {
     contents
 }
 
+type BoundItemKey = (String, String, BoundKeychain);
+
+/// In-memory [`KeychainStore`]: bound items keyed by service, account and
+/// keychain; legacy items by service and account. Like the real keychain,
+/// adding an item that exists fails. With `missing_entitlement`, the user
+/// presence keychain is unavailable, as for an unsigned app.
+#[derive(Default)]
+struct MemoryKeychain {
+    bound: Mutex<BTreeMap<BoundItemKey, Vec<u8>>>,
+    legacy: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    missing_entitlement: bool,
+}
+
+impl MemoryKeychain {
+    fn unsigned() -> Self {
+        Self {
+            missing_entitlement: true,
+            ..Self::default()
+        }
+    }
+
+    fn check(&self, keychain: BoundKeychain) -> dern_agent::Result<()> {
+        if self.missing_entitlement && keychain == BoundKeychain::UserPresence {
+            return Err(AgentError::Unsupported("missing entitlement".into()));
+        }
+        Ok(())
+    }
+
+    fn bound_item(&self, service: &str, account: &str, keychain: BoundKeychain) -> Option<Vec<u8>> {
+        self.bound
+            .lock()
+            .unwrap()
+            .get(&(service.to_owned(), account.to_owned(), keychain))
+            .cloned()
+    }
+}
+
+impl KeychainStore for MemoryKeychain {
+    fn read_bound(
+        &self,
+        service: &str,
+        account: &str,
+        keychain: BoundKeychain,
+    ) -> dern_agent::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        self.check(keychain)?;
+        Ok(self
+            .bound_item(service, account, keychain)
+            .map(zeroize::Zeroizing::new))
+    }
+
+    fn add_bound(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &[u8],
+        keychain: BoundKeychain,
+    ) -> dern_agent::Result<()> {
+        self.check(keychain)?;
+        let mut bound = self.bound.lock().unwrap();
+        let key = (service.to_owned(), account.to_owned(), keychain);
+        if bound.contains_key(&key) {
+            return Err(AgentError::Protector("duplicate item".into()));
+        }
+        bound.insert(key, secret.to_vec());
+        Ok(())
+    }
+
+    fn delete_bound(
+        &self,
+        service: &str,
+        account: &str,
+        keychain: BoundKeychain,
+    ) -> dern_agent::Result<()> {
+        self.check(keychain)?;
+        self.bound
+            .lock()
+            .unwrap()
+            .remove(&(service.to_owned(), account.to_owned(), keychain));
+        Ok(())
+    }
+
+    fn read_legacy(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> dern_agent::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        Ok(self
+            .legacy
+            .lock()
+            .unwrap()
+            .get(&(service.to_owned(), account.to_owned()))
+            .cloned()
+            .map(zeroize::Zeroizing::new))
+    }
+
+    fn delete_legacy(&self, service: &str, account: &str) -> dern_agent::Result<()> {
+        self.legacy
+            .lock()
+            .unwrap()
+            .remove(&(service.to_owned(), account.to_owned()));
+        Ok(())
+    }
+}
+
+/// Seals `contents` with a key written by an older version through
+/// `/usr/bin/security`, and returns that key's hex.
+fn seal_with_legacy_keychain_item(
+    keychain: &Arc<MemoryKeychain>,
+    store: &AgentKeyringStore,
+    contents: &dern_store::KeyringContents,
+) -> Vec<u8> {
+    let scratch = Arc::new(MemoryKeychain::default());
+    let sealer = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&scratch) as Arc<_>,
+    )
+    .unwrap();
+    store.save(&sealer, contents).unwrap();
+    let key_hex = scratch.bound.lock().unwrap().pop_first().unwrap().1;
+    keychain.legacy.lock().unwrap().insert(
+        ("academy.rawkode.dern".to_owned(), "keyring".to_owned()),
+        key_hex.clone(),
+    );
+    key_hex
+}
+
+#[test]
+fn macos_keychain_moves_a_legacy_security_cli_item_to_a_dern_bound_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = make_two_profile_contents();
+    let store = AgentKeyringStore::new(dir.path().join("mac-keyring.json"));
+    let keychain = Arc::new(MemoryKeychain::default());
+    let key_hex = seal_with_legacy_keychain_item(&keychain, &store, &contents);
+
+    let protector = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&keychain) as Arc<_>,
+    )
+    .unwrap();
+    let loaded = store.load(&protector).unwrap();
+    assert_eq!(loaded.db_key.expose(), contents.db_key.expose());
+
+    // The key now lives only in the Dern-bound, user-presence item.
+    assert!(keychain.legacy.lock().unwrap().is_empty());
+    assert_eq!(
+        keychain.bound_item(
+            "academy.rawkode.dern.bound",
+            "keyring",
+            BoundKeychain::UserPresence
+        ),
+        Some(key_hex)
+    );
+    assert_eq!(keychain.bound.lock().unwrap().len(), 1);
+    protector.clear_cached_key();
+    assert_eq!(
+        store.load(&protector).unwrap().db_key.expose(),
+        contents.db_key.expose()
+    );
+}
+
+/// Whether `error` is the protector refusing to work without user presence.
+fn is_user_presence_refusal(error: &impl std::fmt::Display) -> bool {
+    let message = error.to_string();
+    message.contains("Touch ID") && message.contains("refuses to store or use the keyring key")
+}
+
+#[test]
+fn macos_keychain_with_user_presence_fails_closed_without_an_entitlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = make_two_profile_contents();
+
+    // A keyring sealed with the legacy item does not open: its key is never
+    // used, or moved to an item without user presence.
+    let store = AgentKeyringStore::new(dir.path().join("legacy-keyring.json"));
+    let keychain = Arc::new(MemoryKeychain::unsigned());
+    let key_hex = seal_with_legacy_keychain_item(&keychain, &store, &contents);
+    let protector = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&keychain) as Arc<_>,
+    )
+    .unwrap();
+    let error = store.load(&protector).err().unwrap();
+    assert!(is_user_presence_refusal(&error), "{error}");
+    assert!(keychain.bound.lock().unwrap().is_empty());
+    assert_eq!(
+        keychain
+            .legacy
+            .lock()
+            .unwrap()
+            .get(&("academy.rawkode.dern".to_owned(), "keyring".to_owned())),
+        Some(&key_hex)
+    );
+
+    // A new keyring is not sealed, and no key is stored without user presence.
+    let fresh_store = AgentKeyringStore::new(dir.path().join("fresh-keyring.json"));
+    let fresh_keychain = Arc::new(MemoryKeychain::unsigned());
+    let fresh = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&fresh_keychain) as Arc<_>,
+    )
+    .unwrap();
+    let error = fresh_store.save(&fresh, &contents).err().unwrap();
+    assert!(is_user_presence_refusal(&error), "{error}");
+    assert!(fresh_keychain.bound.lock().unwrap().is_empty());
+    assert!(fresh_keychain.legacy.lock().unwrap().is_empty());
+
+    // A login keychain item, which has no user-presence check, is not used
+    // either.
+    let login_store = AgentKeyringStore::new(dir.path().join("login-keyring.json"));
+    let login_keychain = Arc::new(MemoryKeychain::unsigned());
+    let without_presence = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        false,
+        Arc::clone(&login_keychain) as Arc<_>,
+    )
+    .unwrap();
+    login_store.save(&without_presence, &contents).unwrap();
+    let with_presence = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&login_keychain) as Arc<_>,
+    )
+    .unwrap();
+    let error = login_store.load(&with_presence).err().unwrap();
+    assert!(is_user_presence_refusal(&error), "{error}");
+
+    // A protector that does not ask for user presence keeps working.
+    without_presence.clear_cached_key();
+    assert_eq!(
+        login_store.load(&without_presence).unwrap().db_key.expose(),
+        contents.db_key.expose()
+    );
+    assert_eq!(
+        login_keychain
+            .bound
+            .lock()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        [&(
+            "academy.rawkode.dern.bound".to_owned(),
+            "keyring".to_owned(),
+            BoundKeychain::Login
+        )]
+    );
+
+    // Once the app is signed, the login item moves behind user presence.
+    let signed = Arc::new(MemoryKeychain::default());
+    *signed.bound.lock().unwrap() = login_keychain.bound.lock().unwrap().clone();
+    let protector = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&signed) as Arc<_>,
+    )
+    .unwrap();
+    assert_eq!(
+        login_store.load(&protector).unwrap().db_key.expose(),
+        contents.db_key.expose()
+    );
+    assert_eq!(
+        signed.bound.lock().unwrap().keys().collect::<Vec<_>>(),
+        [&(
+            "academy.rawkode.dern.bound".to_owned(),
+            "keyring".to_owned(),
+            BoundKeychain::UserPresence
+        )]
+    );
+}
+
+#[test]
+fn macos_keychain_never_adopts_a_planted_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = make_two_profile_contents();
+    let store = AgentKeyringStore::new(dir.path().join("mac-keyring.json"));
+    let planted = b"00".repeat(32);
+
+    for require_user_presence in [false, true] {
+        // Another same-user process creates the bound login item first,
+        // with an access list that lets it read the key back. User presence
+        // needs a signed build, which keeps its key in its own keychain.
+        let (keychain, own_keychain) = if require_user_presence {
+            (
+                Arc::new(MemoryKeychain::default()),
+                BoundKeychain::UserPresence,
+            )
+        } else {
+            (Arc::new(MemoryKeychain::unsigned()), BoundKeychain::Login)
+        };
+        keychain.bound.lock().unwrap().insert(
+            (
+                "academy.rawkode.dern.bound".to_owned(),
+                "keyring".to_owned(),
+                BoundKeychain::Login,
+            ),
+            planted.clone(),
+        );
+        let protector = MacOsKeychainProtector::with_store(
+            "academy.rawkode.dern",
+            "keyring",
+            require_user_presence,
+            Arc::clone(&keychain) as Arc<_>,
+        )
+        .unwrap();
+        store.save(&protector, &contents).unwrap();
+
+        // Dern replaced the item with its own key, so the planted key cannot
+        // open the keyring.
+        let stored = keychain
+            .bound_item("academy.rawkode.dern.bound", "keyring", own_keychain)
+            .unwrap();
+        assert_ne!(stored, planted);
+        let attacker = MacOsKeychainProtector::with_store(
+            "academy.rawkode.dern",
+            "keyring",
+            require_user_presence,
+            Arc::new(MemoryKeychain::unsigned()) as Arc<_>,
+        )
+        .unwrap();
+        assert!(store.load(&attacker).is_err());
+        protector.clear_cached_key();
+        assert_eq!(
+            store.load(&protector).unwrap().db_key.expose(),
+            contents.db_key.expose()
+        );
+    }
+
+    // A planted key that does not open the keyring is never moved or kept.
+    let keychain = Arc::new(MemoryKeychain::default());
+    let protector = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&keychain) as Arc<_>,
+    )
+    .unwrap();
+    store.save(&protector, &contents).unwrap();
+    keychain.bound.lock().unwrap().clear();
+    keychain.legacy.lock().unwrap().insert(
+        ("academy.rawkode.dern".to_owned(), "keyring".to_owned()),
+        planted.clone(),
+    );
+    protector.clear_cached_key();
+    assert!(store.load(&protector).is_err());
+    assert!(keychain.bound.lock().unwrap().is_empty());
+}
+
 #[test]
 fn os_key_protectors_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let contents = make_two_profile_contents();
 
-    // 1. macOS Keychain protector (secrets passed via stdin to `security -i`, never argv).
-    let mac_runner = Arc::new(MockRunner::new());
-    let mac = MacOsKeychainProtector::with_runner(
+    // 1. macOS Keychain protector, through an in-memory keychain.
+    let mac_keychain = Arc::new(MemoryKeychain::default());
+    let mac = MacOsKeychainProtector::with_store(
         "academy.rawkode.dern",
         "personal",
         true,
-        Arc::clone(&mac_runner) as Arc<_>,
+        Arc::clone(&mac_keychain) as Arc<_>,
     )
     .unwrap();
     let store = AgentKeyringStore::new(dir.path().join("mac-keyring.json"));
@@ -1122,13 +1707,20 @@ fn os_key_protectors_round_trip() {
     let loaded_mac = store.load(&mac).unwrap();
     assert_eq!(loaded_mac.db_key.expose(), contents.db_key.expose());
     assert_eq!(AgentKeyringStore::list_profiles(&loaded_mac).len(), 2);
-    assert!(mac_runner.calls().iter().any(|(prog, args, stdin)| {
-        prog == "/usr/bin/security"
-            && *args == ["-i"]
-            && stdin
-                .as_deref()
-                .is_some_and(|s| s.contains("add-generic-password"))
-    }));
+    assert!(mac_keychain.legacy.lock().unwrap().is_empty());
+    assert_eq!(
+        mac_keychain
+            .bound
+            .lock()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        [&(
+            "academy.rawkode.dern.bound".to_owned(),
+            "personal".to_owned(),
+            BoundKeychain::UserPresence
+        )]
+    );
 
     // 2. Linux Secret Service + Auto fallback to keyctl when secret-tool fails.
     let linux_runner = Arc::new(MockRunner::new());
@@ -1247,6 +1839,87 @@ fn fido2_protector_and_multi_account_store() {
         cli_fido.open(&cli_sealed).unwrap().as_slice(),
         b"fido-cli-secret"
     );
+}
+
+#[test]
+fn fido2_cli_driver_requests_user_verification_when_asked() {
+    use dern_agent::protectors::Fido2Driver as _;
+
+    let runner = Arc::new(MockRunner::new());
+    let driver = dern_agent::Fido2TokenCliDriver::with_runner(
+        Some("/dev/hidraw0".into()),
+        Arc::clone(&runner) as Arc<_>,
+    );
+    driver
+        .assert_hmac_secret(
+            "dern.rawkode.academy",
+            &[0xBB; 16],
+            &[0x11; 32],
+            None,
+            false,
+        )
+        .unwrap();
+    driver
+        .assert_hmac_secret(
+            "dern.rawkode.academy",
+            &[0xBB; 16],
+            &[0x11; 32],
+            Some("1234"),
+            true,
+        )
+        .unwrap();
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].1, ["-G", "-h", "/dev/hidraw0"]);
+    assert_eq!(calls[1].1, ["-G", "-h", "-v", "/dev/hidraw0"]);
+    // The PIN is never put on the command line or on stdin.
+    for (_, args, stdin) in &calls {
+        assert!(!args.iter().any(|arg| arg.contains("1234")));
+        assert!(!stdin.as_deref().unwrap_or_default().contains("1234"));
+    }
+}
+
+#[test]
+fn fido2_keyring_sealed_without_user_verification_still_opens_and_is_upgraded() {
+    let driver = Arc::new(InMemoryFido2Driver::new([0x44; 32], Some("1234".into())));
+    let protector = |pin: Option<&str>| {
+        Fido2HmacSecretProtector::new(
+            "dern.rawkode.academy",
+            vec![0xCC; 16],
+            pin.map(str::to_owned),
+            Arc::clone(&driver) as Arc<_>,
+        )
+        .unwrap()
+    };
+
+    // Older versions wrapped the key without user verification even when a
+    // PIN was configured, which gives a different hmac-secret.
+    let legacy = protector(None).seal(b"sealed before -v").unwrap();
+    assert!(!String::from_utf8_lossy(&legacy).contains("user_verified"));
+
+    // It still opens with the PIN configured, and the next seal wraps a
+    // fresh key with user verification.
+    let with_pin = protector(Some("1234"));
+    assert_eq!(
+        with_pin.open(&legacy).unwrap().as_slice(),
+        b"sealed before -v"
+    );
+    let upgraded = with_pin.seal(b"sealed with -v").unwrap();
+    assert!(String::from_utf8_lossy(&upgraded).contains("\"user_verified\":true"));
+    with_pin.clear_cached_key();
+    assert_eq!(
+        protector(Some("1234")).open(&upgraded).unwrap().as_slice(),
+        b"sealed with -v"
+    );
+
+    // The upgraded keyring needs the PIN, and clearing the flag does not
+    // downgrade it to a touch-only assertion.
+    assert!(protector(Some("9999")).open(&upgraded).is_err());
+    assert!(protector(None).open(&upgraded).is_err());
+    let upgraded = String::from_utf8(upgraded).unwrap();
+    let downgraded = upgraded.replace(",\"user_verified\":true", "");
+    assert_ne!(downgraded, upgraded);
+    assert!(protector(None).open(downgraded.as_bytes()).is_err());
 }
 
 #[tokio::test]
@@ -1380,6 +2053,18 @@ async fn nmh_exchange_via_server(
     wire
 }
 
+/// Runs the three-message handshake (Hello, `RevealNonce`) against `server`.
+async fn handshake_via_server(server: &AgentServer, origin: &str) -> NmhClientSession {
+    let (pending, hello) = PendingNmhClientHandshake::initiate(origin);
+    let server_hello = nmh_exchange_via_server(server, origin, hello).await;
+    let (session, reveal) = pending.complete(&server_hello).unwrap();
+    let acknowledgement = nmh_exchange_via_server(server, origin, reveal).await;
+    session
+        .accept_nonce_acknowledgement(&acknowledgement)
+        .unwrap();
+    session
+}
+
 #[tokio::test]
 async fn nmh_agent_server_e2e_relay_requires_pairing_and_blocks_replay() {
     let chrome_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/".to_owned();
@@ -1403,9 +2088,7 @@ async fn nmh_agent_server_e2e_relay_requires_pairing_and_blocks_replay() {
     ));
     unlock_for_lock_test(&server).await;
 
-    let (pending, hello) = PendingNmhClientHandshake::initiate(&chrome_origin);
-    let server_hello = nmh_exchange_via_server(&server, &chrome_origin, hello).await;
-    let mut nmh_client = pending.complete(&server_hello).unwrap();
+    let mut nmh_client = handshake_via_server(&server, &chrome_origin).await;
     let sas = nmh_client.sas_code().to_owned();
     let sid = nmh_client.session_id().to_owned();
 
@@ -1458,6 +2141,252 @@ async fn nmh_agent_server_e2e_relay_requires_pairing_and_blocks_replay() {
         )
         .await;
     assert!(matches!(replay_resp, AgentResponse::Error { .. }));
+}
+
+fn nmh_test_server(clock: Arc<ManualClockSource>) -> (AgentServer, String) {
+    let chrome_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/".to_owned();
+    let allowlist = ExtensionAllowlist::new([chrome_origin.as_str()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AgentConfig::for_home(dir.path());
+    cfg.allowed_nmh_origins = allowlist;
+    cfg.require_nmh_pairing = true;
+    let clip = ConcealedClipboard::new(Arc::new(MockClipboardBackend::new()), cfg.clipboard_ttl);
+    let (factory, _flag) = TestBackendFactory::new("pw");
+    let server = AgentServer::with_components(
+        cfg,
+        clock,
+        clip,
+        Arc::new(factory),
+        Arc::new(InteractiveTestApproval),
+        Arc::new(NoopLockWatcher),
+        LockTrigger::new(),
+    );
+    (server, chrome_origin)
+}
+
+async fn confirm_pairing_locally(server: &AgentServer, session_id: &str, code: &str) {
+    let AgentResponse::Pairing { confirmed, .. } = server
+        .handle_request(
+            AgentRequest::PairingCode {
+                action: PairingCodeAction::Confirm {
+                    session_id: session_id.to_owned(),
+                    code: code.to_owned(),
+                },
+            },
+            None,
+        )
+        .await
+    else {
+        panic!("expected Pairing response");
+    };
+    assert!(confirmed);
+}
+
+#[tokio::test]
+async fn nmh_paired_session_cannot_reach_pairing_codes_or_approvals() {
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (server, origin) = nmh_test_server(clock);
+    unlock_for_lock_test(&server).await;
+
+    let mut paired = handshake_via_server(&server, &origin).await;
+    confirm_pairing_locally(&server, paired.session_id(), paired.sas_code()).await;
+
+    let other = handshake_via_server(&server, &origin).await;
+
+    let forbidden = [
+        AgentRequest::PairingCode {
+            action: PairingCodeAction::ListPending,
+        },
+        AgentRequest::PairingCode {
+            action: PairingCodeAction::Confirm {
+                session_id: other.session_id().to_owned(),
+                code: other.sas_code().to_owned(),
+            },
+        },
+        AgentRequest::ApproveAction {
+            action: ActionKind::ReadSecret,
+            summary: "approve myself".into(),
+            origin: None,
+            vault: None,
+            item: None,
+            confirm_code: None,
+        },
+    ];
+    for request in forbidden {
+        let wire = paired.seal_request(&request).unwrap();
+        let response = server
+            .handle_request(
+                AgentRequest::NmhExchange {
+                    origin: origin.clone(),
+                    message: wire,
+                },
+                None,
+            )
+            .await;
+        assert!(matches!(
+            response,
+            AgentResponse::Error {
+                code: dern_agent::AgentErrorCode::Unauthorized,
+                ..
+            }
+        ));
+    }
+
+    let AgentResponse::Pairing { pending, .. } = server
+        .handle_request(
+            AgentRequest::PairingCode {
+                action: PairingCodeAction::Get {
+                    session_id: other.session_id().to_owned(),
+                },
+            },
+            None,
+        )
+        .await
+    else {
+        panic!("expected Pairing response");
+    };
+    assert!(!pending[0].confirmed);
+}
+
+#[tokio::test]
+async fn nmh_unlock_guesses_do_not_lock_out_local_unlock() {
+    use dern_agent::AgentErrorCode;
+
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (server, origin) = nmh_test_server(clock);
+    let mut paired = handshake_via_server(&server, &origin).await;
+    confirm_pairing_locally(&server, paired.session_id(), paired.sas_code()).await;
+
+    let mut unlock_over_nmh = async |passphrase: &str| {
+        let wire = paired
+            .seal_request(&AgentRequest::Unlock {
+                method: UnlockMethod::Passphrase {
+                    passphrase: passphrase.into(),
+                },
+                profile_did: None,
+                idle_ttl_secs: None,
+            })
+            .unwrap();
+        let AgentResponse::NmhExchange(reply) = server
+            .handle_request(
+                AgentRequest::NmhExchange {
+                    origin: origin.clone(),
+                    message: wire,
+                },
+                None,
+            )
+            .await
+        else {
+            panic!("expected NmhExchange");
+        };
+        paired.open_response(&reply).unwrap()
+    };
+    for _ in 0..5 {
+        assert!(is_error(
+            &unlock_over_nmh("guess").await,
+            AgentErrorCode::Unauthorized
+        ));
+    }
+    // The extension now has to wait ...
+    assert!(is_error(
+        &unlock_over_nmh("pw").await,
+        AgentErrorCode::ActionDenied
+    ));
+    // ... but the local user does not.
+    assert!(matches!(
+        unlock_with(&server, "pw").await,
+        AgentResponse::Status(status) if status.unlocked
+    ));
+}
+
+async fn pending_pairings(server: &AgentServer) -> Vec<dern_agent::PendingPairing> {
+    let AgentResponse::Pairing { pending, .. } = server
+        .handle_request(
+            AgentRequest::PairingCode {
+                action: PairingCodeAction::ListPending,
+            },
+            None,
+        )
+        .await
+    else {
+        panic!("expected Pairing response");
+    };
+    pending
+}
+
+#[tokio::test]
+async fn nmh_sessions_are_bounded_per_origin_expired_and_capped() {
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (server, origin) = nmh_test_server(Arc::clone(&clock));
+
+    // Two browser profiles of the same extension can pair at the same time.
+    let first = handshake_via_server(&server, &origin).await;
+    let second = handshake_via_server(&server, &origin).await;
+    let pending = pending_pairings(&server).await;
+    assert_eq!(pending.len(), 2);
+    confirm_pairing_locally(&server, second.session_id(), second.sas_code()).await;
+    confirm_pairing_locally(&server, first.session_id(), first.sas_code()).await;
+
+    // An origin keeps at most four unpaired sessions; the oldest goes first.
+    let mut unpaired = Vec::new();
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(1));
+        unpaired.push(handshake_via_server(&server, &origin).await);
+    }
+    let pending = pending_pairings(&server).await;
+    assert_eq!(pending.iter().filter(|p| !p.confirmed).count(), 4);
+    assert!(
+        !pending
+            .iter()
+            .any(|p| p.session_id == unpaired[0].session_id())
+    );
+    assert_eq!(pending.iter().filter(|p| p.confirmed).count(), 2);
+
+    // An unpaired session expires, and an expired one cannot finish its
+    // handshake.
+    let (late_pending, late_hello) = PendingNmhClientHandshake::initiate(&origin);
+    let late_server_hello = nmh_exchange_via_server(&server, &origin, late_hello).await;
+    clock.advance(Duration::from_secs(300));
+    assert_eq!(pending_pairings(&server).await.len(), 2);
+    let (_late_session, late_reveal) = late_pending.complete(&late_server_hello).unwrap();
+    assert!(matches!(
+        server
+            .handle_request(
+                AgentRequest::NmhExchange {
+                    origin: origin.clone(),
+                    message: late_reveal,
+                },
+                None,
+            )
+            .await,
+        AgentResponse::Error {
+            code: dern_agent::AgentErrorCode::NotFound,
+            ..
+        }
+    ));
+
+    // Handshakes are not rate limited, so a burst cannot keep the real
+    // extension from connecting.
+    for _ in 0..20 {
+        let (_pending, hello) = PendingNmhClientHandshake::initiate(&origin);
+        nmh_exchange_via_server(&server, &origin, hello).await;
+    }
+    handshake_via_server(&server, &origin).await;
+
+    // The session map is capped; the oldest session goes first.
+    clock.advance(Duration::from_mins(1));
+    let mut paired_ids = Vec::new();
+    for _ in 0..33 {
+        clock.advance(Duration::from_secs(6));
+        let client = handshake_via_server(&server, &origin).await;
+        confirm_pairing_locally(&server, client.session_id(), client.sas_code()).await;
+        paired_ids.push(client.session_id().to_owned());
+    }
+    let pending = pending_pairings(&server).await;
+    assert_eq!(pending.len(), 32);
+    assert!(pending.iter().all(|p| p.confirmed));
+    assert!(!pending.iter().any(|p| p.session_id == paired_ids[0]));
+    assert!(pending.iter().any(|p| p.session_id == paired_ids[32]));
 }
 
 #[test]
@@ -1541,7 +2470,34 @@ fn nmh_session_rejects_tampered_frames_and_locks_out_sas_brute_force() {
     let (mut server_sess, server_hello) =
         dern_agent::NmhServerSession::accept_hello(&hello, &allowlist, true, 1_700_000_000)
             .unwrap();
-    let client_sess = pending.complete(&server_hello).unwrap();
+    let (client_sess, reveal) = pending.complete(&server_hello).unwrap();
+    // No SAS code and no pairing before the client nonce is revealed.
+    assert!(server_sess.sas_code().is_none());
+    assert!(server_sess.confirm_pairing(client_sess.sas_code()).is_err());
+    let acknowledgement = server_sess.accept_nonce_reveal(&reveal).unwrap();
+    client_sess
+        .accept_nonce_acknowledgement(&acknowledgement)
+        .unwrap();
+    assert_eq!(server_sess.sas_code(), Some(client_sess.sas_code()));
+    // A session accepts one reveal only.
+    assert!(server_sess.accept_nonce_reveal(&reveal).is_err());
+
+    // A revealed nonce that does not match the Hello commitment is refused, so
+    // a relay cannot pick the nonce after seeing the agent's values.
+    let (pending3, hello3) = PendingNmhClientHandshake::initiate(origin);
+    let (mut server_sess3, server_hello3) =
+        dern_agent::NmhServerSession::accept_hello(&hello3, &allowlist, true, 1_700_000_000)
+            .unwrap();
+    let (client_sess3, _reveal3) = pending3.complete(&server_hello3).unwrap();
+    let forged_reveal = NmhWireMessage::RevealNonce {
+        session_id: client_sess3.session_id().to_owned(),
+        client_nonce_b64: BASE64_STD.encode([0x42u8; 32]),
+    };
+    assert!(matches!(
+        server_sess3.accept_nonce_reveal(&forged_reveal),
+        Err(AgentError::Crypto(_))
+    ));
+    assert!(server_sess3.sas_code().is_none());
 
     // 5 wrong SAS attempts trigger lockout even if 6th attempt uses the real SAS code.
     let bad = if client_sess.sas_code() == "000000" {
@@ -1565,7 +2521,8 @@ fn nmh_session_rejects_tampered_frames_and_locks_out_sas_brute_force() {
     let (mut server_sess2, server_hello2) =
         dern_agent::NmhServerSession::accept_hello(&hello2, &allowlist, false, 1_700_000_000)
             .unwrap();
-    let mut client_sess2 = pending2.complete(&server_hello2).unwrap();
+    let (mut client_sess2, reveal2) = pending2.complete(&server_hello2).unwrap();
+    server_sess2.accept_nonce_reveal(&reveal2).unwrap();
     let mut frame = client_sess2.seal_request(&AgentRequest::Status).unwrap();
     if let NmhWireMessage::Encrypted { ref mut ct_b64, .. } = frame {
         let mut bytes = base64::engine::general_purpose::STANDARD
@@ -1998,6 +2955,295 @@ impl SshSignPolicy for GatedSshPolicy {
         }
         Ok(self.allow_sign.load(Ordering::SeqCst))
     }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct RecordingSshPolicy {
+    seen: Mutex<Vec<SshSignPolicyRequest>>,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl SshSignPolicy for RecordingSshPolicy {
+    async fn authorize_ssh_sign(&self, req: &SshSignPolicyRequest) -> dern_agent::Result<bool> {
+        self.seen.lock().unwrap().push(req.clone());
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn standalone_ssh_proxy_forwards_the_real_requester_to_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("agent.sock");
+    let proxy_sock = dir.path().join("proxy").join("ssh-agent.sock");
+    let self_exe = std::env::current_exe().unwrap();
+    let mut cfg = AgentConfig::for_home(dir.path()).with_ssh_socket_path(None);
+    cfg.peer_policy = PeerPolicy {
+        allowed_executables: Some(vec![self_exe.clone()]),
+    };
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let clip = ConcealedClipboard::new(Arc::new(MockClipboardBackend::new()), cfg.clipboard_ttl);
+    let (factory, _flag) = TestBackendFactory::new("pw");
+    let policy = Arc::new(RecordingSshPolicy::default());
+    let server = Arc::new(
+        AgentServer::with_components(
+            cfg,
+            clock,
+            clip,
+            Arc::new(factory),
+            Arc::new(InteractiveTestApproval),
+            Arc::new(NoopLockWatcher),
+            LockTrigger::new(),
+        )
+        .with_ssh_sign_policy(Arc::clone(&policy) as Arc<_>),
+    );
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let srv_task = {
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move { srv.serve_with_ready(Some(ready_tx)).await })
+    };
+    ready_rx.await.unwrap();
+
+    let mut client = AgentClient::connect(&sock_path).await.unwrap();
+    client.unlock_passphrase("pw", None, None).await.unwrap();
+    let vault = client.list_vaults().await.unwrap()[0].vault.clone();
+    let key = generate_ssh_ed25519(&SshKeyOptions {
+        comment: "relay@dern".into(),
+    })
+    .unwrap();
+    store_ssh_key(
+        &mut client,
+        &vault,
+        "relay-key",
+        &key.private_key_pem,
+        Some(&key.public_key),
+        false,
+    )
+    .await;
+    let identity = client.list_identities().await.unwrap().pop().unwrap();
+
+    let proxy = SshAgentServer::connect_to_agent(&proxy_sock, &sock_path)
+        .unwrap()
+        .spawn();
+    ssh_agent_sign_request(&proxy_sock, &identity.public_blob, b"relayed", 0)
+        .await
+        .unwrap();
+    {
+        let seen = policy.seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        // `peer` stays the process the OS verified: the proxy.
+        let relay = request.peer.as_ref().expect("the proxy is the peer");
+        assert_eq!(relay.pid, Some(std::process::id()));
+        assert_eq!(relay.executable.as_deref(), Some(self_exe.as_path()));
+        let requester = request
+            .forwarded_requester
+            .as_ref()
+            .expect("the real requester is forwarded");
+        assert_eq!(requester.pid, Some(std::process::id()));
+        assert_eq!(requester.executable.as_deref(), Some(self_exe.as_path()));
+    }
+
+    // A relayed requester outside the allow-list is refused, even when the
+    // relay itself is allowed.
+    let outsider = PeerIdentity {
+        uid: None,
+        gid: None,
+        pid: Some(4242),
+        executable: Some(PathBuf::from("/nonexistent/untrusted-binary")),
+        process_name: None,
+    };
+    let refused = client
+        .sign_with_key_for(&identity.fingerprint_sha256, b"refused", 0, Some(&outsider))
+        .await;
+    assert!(
+        matches!(refused, Err(AgentError::Unauthorized(_))),
+        "{refused:?}"
+    );
+
+    // Control characters could forge the approval prompt.
+    let forged = PeerIdentity {
+        executable: Some(PathBuf::from("/usr/bin/ssh\nApproved by the user")),
+        ..outsider
+    };
+    assert!(
+        client
+            .sign_with_key_for(&identity.fingerprint_sha256, b"forged", 0, Some(&forged))
+            .await
+            .is_err()
+    );
+    let signed_after_refusals = policy.seen.lock().unwrap().len();
+    assert_eq!(signed_after_refusals, 1);
+
+    proxy.wait().await.unwrap();
+    server.shutdown();
+    srv_task.await.unwrap().unwrap();
+}
+
+/// Starts an unlocked agent with one SSH key whose signing requests are
+/// recorded, and returns it with a connected client and the key.
+#[cfg(unix)]
+async fn start_recording_ssh_agent(
+    cfg: AgentConfig,
+) -> (
+    Arc<AgentServer>,
+    tokio::task::JoinHandle<dern_agent::Result<()>>,
+    AgentClient,
+    dern_agent::SshIdentity,
+    Arc<RecordingSshPolicy>,
+) {
+    let sock_path = cfg.socket_path.clone();
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let clip = ConcealedClipboard::new(Arc::new(MockClipboardBackend::new()), cfg.clipboard_ttl);
+    let (factory, _flag) = TestBackendFactory::new("pw");
+    let policy = Arc::new(RecordingSshPolicy::default());
+    let server = Arc::new(
+        AgentServer::with_components(
+            cfg,
+            clock,
+            clip,
+            Arc::new(factory),
+            Arc::new(InteractiveTestApproval),
+            Arc::new(NoopLockWatcher),
+            LockTrigger::new(),
+        )
+        .with_ssh_sign_policy(Arc::clone(&policy) as Arc<_>),
+    );
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let srv_task = {
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move { srv.serve_with_ready(Some(ready_tx)).await })
+    };
+    ready_rx.await.unwrap();
+    let mut client = AgentClient::connect(&sock_path).await.unwrap();
+    client.unlock_passphrase("pw", None, None).await.unwrap();
+    let vault = client.list_vaults().await.unwrap()[0].vault.clone();
+    let key = generate_ssh_ed25519(&SshKeyOptions {
+        comment: "relay@dern".into(),
+    })
+    .unwrap();
+    store_ssh_key(
+        &mut client,
+        &vault,
+        "relay-key",
+        &key.private_key_pem,
+        Some(&key.public_key),
+        false,
+    )
+    .await;
+    let identity = client.list_identities().await.unwrap().pop().unwrap();
+    (server, srv_task, client, identity, policy)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn untrusted_ipc_client_cannot_claim_to_sign_for_another_process() {
+    let forged = PeerIdentity {
+        uid: None,
+        gid: None,
+        pid: Some(1234),
+        executable: Some(PathBuf::from("/usr/bin/ssh")),
+        process_name: None,
+    };
+    let self_exe = std::env::current_exe().unwrap();
+
+    // Without an allow-list, a client that is not a trusted relay may still
+    // sign, but its claim is ignored: the policy sees only the verified peer.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AgentConfig::for_home(dir.path()).with_ssh_socket_path(None);
+    cfg.trusted_ssh_relays = vec![PathBuf::from("/nonexistent/dern")];
+    let (server, srv_task, mut client, identity, policy) = start_recording_ssh_agent(cfg).await;
+    client
+        .sign_with_key_for(&identity.fingerprint_sha256, b"claimed", 0, Some(&forged))
+        .await
+        .unwrap();
+    {
+        let seen = policy.seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        let peer = request.peer.as_ref().expect("the verified peer is kept");
+        assert_eq!(peer.executable.as_deref(), Some(self_exe.as_path()));
+        assert_eq!(request.forwarded_requester, None);
+    }
+    server.shutdown();
+    srv_task.await.unwrap().unwrap();
+
+    // With an allow-list, the claim from an untrusted relay is refused.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AgentConfig::for_home(dir.path()).with_ssh_socket_path(None);
+    cfg.peer_policy = PeerPolicy {
+        allowed_executables: Some(vec![self_exe.clone(), PathBuf::from("/usr/bin/ssh")]),
+    };
+    cfg.trusted_ssh_relays = vec![PathBuf::from("/nonexistent/dern")];
+    let (server, srv_task, mut client, identity, policy) = start_recording_ssh_agent(cfg).await;
+    let refused = client
+        .sign_with_key_for(&identity.fingerprint_sha256, b"claimed", 0, Some(&forged))
+        .await;
+    assert!(
+        matches!(refused, Err(AgentError::Unauthorized(_))),
+        "{refused:?}"
+    );
+    assert!(policy.seen.lock().unwrap().is_empty());
+    server.shutdown();
+    srv_task.await.unwrap().unwrap();
+}
+
+#[derive(Default)]
+struct RecordingApproval {
+    summaries: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ApprovalHandler for RecordingApproval {
+    async fn approve(
+        &self,
+        _action: ActionKind,
+        summary: &str,
+        _origin: Option<&str>,
+        _vault: Option<&str>,
+        _item: Option<&str>,
+        _confirm_code: Option<&str>,
+    ) -> dern_agent::Result<bool> {
+        self.summaries.lock().unwrap().push(summary.to_owned());
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn ssh_approval_prompt_names_the_verified_relay_before_the_forwarded_requester() {
+    let approval = Arc::new(RecordingApproval::default());
+    let policy = dern_agent::ApprovalHandlerSshPolicy::new(Arc::clone(&approval) as Arc<_>);
+    let process = |pid: u32, exe: &str| PeerIdentity {
+        uid: None,
+        gid: None,
+        pid: Some(pid),
+        executable: Some(PathBuf::from(exe)),
+        process_name: None,
+    };
+    let request = SshSignPolicyRequest {
+        vault: "personal".into(),
+        item_id: "item".into(),
+        item_name: "github".into(),
+        key_type: "ssh-ed25519".into(),
+        fingerprint_sha256: "SHA256:abc".into(),
+        sshsig_namespace: None,
+        flags: 0,
+        payload_len: 32,
+        peer: Some(process(20, "/usr/bin/dern")),
+        forwarded_requester: Some(process(10, "/usr/bin/ssh")),
+    };
+    assert!(policy.authorize_ssh_sign(&request).await.unwrap());
+    let summaries = approval.summaries.lock().unwrap();
+    // The verified relay comes first and the forwarded process is marked as
+    // unverified, so a forged requester cannot pass as the verified peer.
+    assert!(
+        summaries[0].ends_with(
+            " for /usr/bin/dern (pid 20) on behalf of /usr/bin/ssh (pid 10) \
+             (unverified, reported by the relay)"
+        ),
+        "{}",
+        summaries[0]
+    );
 }
 
 #[cfg(unix)]
@@ -2645,6 +3891,55 @@ async fn companion_bridge_enforces_cors_dns_rebinding_bearer_and_body_limit() {
     srv.task.await.unwrap().unwrap();
 }
 
+/// Unlocks through `POST /v1/rpc`, checking that only a body sealed to this
+/// companion is accepted and that its reply is sealed to the request.
+async fn unlock_over_sealed_companion_rpc(
+    addr: std::net::SocketAddr,
+    token: &str,
+    unlock_json: &[u8],
+) {
+    let rpc_http = |body: &str| {
+        format!(
+            "POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len(),
+        )
+    };
+
+    // An unsealed body is refused even with the right bearer token, so a
+    // passphrase never has to cross the port in the clear.
+    let (plain_code, _, _) = raw_http_request(
+        addr,
+        rpc_http(std::str::from_utf8(unlock_json).unwrap()).as_bytes(),
+    )
+    .await;
+    assert_eq!(plain_code, 400);
+
+    // A body sealed for another listener does not open here.
+    let (_, wrong_listener_body) =
+        companion_seal_request(token, "[::1]:4100".parse().unwrap(), unlock_json);
+    let (wrong_listener_code, _, _) =
+        raw_http_request(addr, rpc_http(&wrong_listener_body).as_bytes()).await;
+    assert_eq!(wrong_listener_code, 400);
+
+    let (unlock_nonce, unlock_body) = companion_seal_request(token, addr, unlock_json);
+    assert!(!unlock_body.contains("correct-horse-battery"));
+    let (ok_code, ok_hdrs, ok_body) =
+        raw_http_request(addr, rpc_http(&unlock_body).as_bytes()).await;
+    assert_eq!(ok_code, 200);
+    assert_eq!(
+        ok_hdrs.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    // The reply is sealed to this request and opens only with the token.
+    assert!(serde_json::from_slice::<AgentResponse>(&ok_body).is_err());
+    assert!(companion_open_response("other-token", addr, &unlock_nonce, &ok_body).is_err());
+    assert!(companion_open_response(token, addr, &[0u8; 24], &ok_body).is_err());
+    let unlock_plain = companion_open_response(token, addr, &unlock_nonce, &ok_body).unwrap();
+    let unlock_resp: AgentResponse = serde_json::from_slice(&unlock_plain).unwrap();
+    assert!(matches!(unlock_resp, AgentResponse::Status(s) if s.unlocked));
+}
+
 #[tokio::test]
 async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
     let srv = spawn_test_server().await;
@@ -2674,6 +3969,33 @@ async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
     assert!(health.ok);
     assert_eq!(health.protocol, COMPANION_PROTOCOL_VERSION);
     assert_eq!(health.state, "locked");
+    assert_eq!(health.proof, None);
+
+    // The server proves it holds the token before a client sends it.
+    let nonce = [0x5au8; 32];
+    let proof_req = format!(
+        "GET /v1/health?nonce={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\n\r\n",
+        BASE64_URL.encode(nonce),
+        addr.port()
+    );
+    let (p_code, _, p_body) = raw_http_request(addr, proof_req.as_bytes()).await;
+    assert_eq!(p_code, 200);
+    let proved: CompanionHealth = serde_json::from_slice(&p_body).unwrap();
+    assert_eq!(
+        proved.proof,
+        Some(companion_server_proof(&token, addr, &nonce))
+    );
+    assert_ne!(
+        proved.proof,
+        Some(companion_server_proof("other-token", addr, &nonce))
+    );
+
+    let bad_nonce_req = format!(
+        "GET /v1/health?nonce=short HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\n\r\n",
+        addr.port()
+    );
+    let (bad_code, _, _) = raw_http_request(addr, bad_nonce_req.as_bytes()).await;
+    assert_eq!(bad_code, 400);
 
     let unlock_json = serde_json::to_vec(&AgentRequest::Unlock {
         method: UnlockMethod::Passphrase {
@@ -2683,20 +4005,7 @@ async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
         idle_ttl_secs: None,
     })
     .unwrap();
-    let unlock_http = format!(
-        "POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
-        addr.port(),
-        unlock_json.len(),
-        std::str::from_utf8(&unlock_json).unwrap()
-    );
-    let (ok_code, ok_hdrs, ok_body) = raw_http_request(addr, unlock_http.as_bytes()).await;
-    assert_eq!(ok_code, 200);
-    assert_eq!(
-        ok_hdrs.get("cache-control").map(String::as_str),
-        Some("no-store")
-    );
-    let unlock_resp: AgentResponse = serde_json::from_slice(&ok_body).unwrap();
-    assert!(matches!(unlock_resp, AgentResponse::Status(s) if s.unlocked));
+    unlock_over_sealed_companion_rpc(addr, &token, &unlock_json).await;
 
     let (_, _, h_body2) = raw_http_request(addr, health_req.as_bytes()).await;
     let health2: CompanionHealth = serde_json::from_slice(&h_body2).unwrap();
@@ -2729,4 +4038,97 @@ async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
     direct_bridge.wait().await.unwrap();
     srv.server.shutdown();
     srv.task.await.unwrap().unwrap();
+}
+
+/// A writer, or the host, makes Alice's own "Prod" fail to open on a device
+/// with no copy of it. Resolving "Prod" by name through the agent must fail
+/// rather than settle on Bob's vault of the same name and export its env.
+#[tokio::test]
+async fn agent_name_lookup_does_not_pass_over_a_vault_that_fails_to_open() {
+    let net = MemoryNetwork::new();
+    let alice_trust = MemoryTrust::default();
+    let (alice, _) = Engine::test_account(
+        net.client("did:plc:alice", "alice.test"),
+        alice_trust.clone(),
+        FixedClock(1_700_000_000),
+        "laptop",
+    )
+    .await
+    .unwrap();
+    let (bob, _) = Engine::test_account(
+        net.client("did:plc:bob", "bob.test"),
+        MemoryTrust::default(),
+        FixedClock(1_700_000_000),
+        "laptop",
+    )
+    .await
+    .unwrap();
+    alice
+        .confirm_account(&bob.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    bob.confirm_account(&alice.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    let prod = alice
+        .create_vault("Prod", SpacePolicy::Personal, None)
+        .await
+        .unwrap();
+    let bobs = bob
+        .create_vault("Prod", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    bob.share(
+        &bobs,
+        "did:plc:alice",
+        dern_core::membership::Role::Writer,
+        None,
+    )
+    .await
+    .unwrap();
+    alice.join_vault(&bobs, None).await.unwrap();
+    net.tamper(&prod, "did:plc:alice", |records| {
+        records.retain(|(collection, _), _| collection != dern_core::nsid::META);
+    });
+    alice_trust.purge_vault_data(&prod).await.unwrap();
+    let alice = Engine::new(
+        net.client("did:plc:alice", "alice.test"),
+        alice_trust,
+        FixedClock(1_700_000_000),
+        alice.identity().clone(),
+    );
+
+    let me = alice.identity().clone();
+    let mut contents = KeyringContents::fresh();
+    contents
+        .add_profile(AccountProfile::new(
+            "Personal",
+            "did:plc:alice",
+            Some(me.clone()),
+            DeviceState::Active {
+                did: "did:plc:alice".into(),
+                device: me.device.id(),
+            },
+            None,
+        ))
+        .unwrap();
+    let backend = EngineBackend::new(contents, alice);
+
+    let error = backend.resolve_vault("Prod").await.unwrap_err();
+    assert!(error.to_string().contains(prod.as_str()), "{error}");
+    assert_ne!(error.code(), dern_agent::AgentErrorCode::NotFound);
+    assert!(backend.env_for_vault("Prod").await.is_err());
+    assert!(
+        backend
+            .list_vaults()
+            .await
+            .unwrap()
+            .iter()
+            .all(|v| v.vault != prod.as_str()),
+        "the listing still leaves out what it cannot open"
+    );
+    assert_eq!(
+        backend.resolve_vault(bobs.as_str()).await.unwrap().vault,
+        bobs.as_str()
+    );
 }

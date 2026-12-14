@@ -228,10 +228,15 @@ as alice-laptop alice machine bundle api-prod --to "$MACHINE" --out "$WORK/old.j
 sleep 1
 as alice-laptop alice machine bundle api-prod --to "$MACHINE" --out "$WORK/new.json"
 ANCHOR=$(as alice-laptop alice anchor)
-"$DERN" machine run --key "$WORK/machine.key" --bundle "$WORK/new.json" --trust "$ANCHOR" \
-  -- sh -c 'echo "machine sees API_KEY=$API_KEY"'
-if "$DERN" machine run --key "$WORK/machine.key" --bundle "$WORK/old.json" --trust "$ANCHOR" \
+as alice-laptop alice machine crl --out "$WORK/crl.json"
+if "$DERN" machine run --key "$WORK/machine.key" --bundle "$WORK/new.json" --trust "$ANCHOR" \
   -- true 2>/dev/null; then
+  fail "a machine ran without a revocation list"
+fi
+"$DERN" machine run --key "$WORK/machine.key" --bundle "$WORK/new.json" --trust "$ANCHOR" \
+  --crl "$WORK/crl.json" -- sh -c 'echo "machine sees API_KEY=$API_KEY"'
+if "$DERN" machine run --key "$WORK/machine.key" --bundle "$WORK/old.json" --trust "$ANCHOR" \
+  --crl "$WORK/crl.json" -- true 2>/dev/null; then
   fail "an older bundle was replayed"
 fi
 echo "older bundle refused"

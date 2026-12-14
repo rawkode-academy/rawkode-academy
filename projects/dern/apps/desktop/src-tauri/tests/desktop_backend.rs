@@ -36,7 +36,8 @@ use dern_desktop_lib::commands::validate_launch_url;
 use dern_desktop_lib::state::{
     ApprovalKindDto, DesktopError, GeneratorInput, ImportConflictPolicyDto, ImportFormatDto,
     ImportPreviewInput, LockReasonDto, OnboardingInitInput, OnboardingPairInput,
-    OnboardingRecoverInput, ProtectorKind, PutItemInput, SignInSessionDto, UnlockInput,
+    OnboardingRecoverInput, ProtectorKind, PutItemInput, SavedFilesFolderDto, SignInSessionDto,
+    UnlockInput,
 };
 use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
 use dern_store::{AccountProfile, KeyringContents, SessionConfig};
@@ -548,6 +549,33 @@ async fn security_invariant_never_leaks_secrets_across_ipc_dtos() {
         .reveal_item_field(&rig.personal_vault, &pk_item.item_id, "field", "privateKey")
         .await;
     assert!(pk_err.is_err());
+
+    // A passkey attached to a Login lives in its "Passkey" section: neither
+    // reveal nor copy may hand out its private key.
+    let section_scope = format!("section:{}", dern_core::item::PASSKEY_SECTION_TITLE);
+    assert!(matches!(
+        rig.backend
+            .reveal_item_field(
+                &rig.personal_vault,
+                &github.item_id,
+                &section_scope,
+                "privateKey"
+            )
+            .await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        rig.backend
+            .copy_item_field(
+                &rig.personal_vault,
+                &github.item_id,
+                &section_scope,
+                "privateKey"
+            )
+            .await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    assert!(!rig.backend.clipboard_status().active);
 }
 
 #[tokio::test]
@@ -703,12 +731,53 @@ async fn item_history_restore_trash_attachments_and_cue_studio() {
         .await
         .expect("upload");
 
-    let dl_path = rig.tmp.path().join("downloaded-cert.pub");
-    rig.backend
-        .download_attachment_to_path(&rig.personal_vault, "GitHub", &att.blob_id, &dl_path)
+    // The backend picks the destination: a new file in Dern's private
+    // downloads directory, never replacing one already there.
+    let downloads = rig.tmp.path().join("downloads");
+    let saved = rig
+        .backend
+        .download_attachment(&rig.personal_vault, "GitHub", &att.blob_id)
         .await
         .expect("download");
-    assert_eq!(std::fs::read(&dl_path).unwrap(), payload);
+    assert_eq!(saved.attachment.filename, "cert.pub");
+    assert_eq!(
+        std::path::PathBuf::from(&saved.saved_path),
+        downloads.join("cert.pub")
+    );
+    assert_eq!(std::fs::read(&saved.saved_path).unwrap(), payload);
+    let again = rig
+        .backend
+        .download_attachment(&rig.personal_vault, "GitHub", &att.blob_id)
+        .await
+        .expect("download again");
+    assert_eq!(
+        std::path::PathBuf::from(&again.saved_path),
+        downloads.join("cert (1).pub")
+    );
+    assert_eq!(std::fs::read(&saved.saved_path).unwrap(), payload);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&downloads).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let mode = std::fs::metadata(&saved.saved_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(
+        serde_json::from_str::<SavedFilesFolderDto>("\"downloads\"").unwrap(),
+        SavedFilesFolderDto::Downloads
+    );
+    // The UI's "Show in folder" button opens the folder the backend named,
+    // which is where the attachment was saved.
+    assert_eq!(
+        rig.backend
+            .saved_files_folder(SavedFilesFolderDto::Downloads)
+            .expect("downloads folder"),
+        downloads
+    );
 
     // Trash & restore
     rig.backend
@@ -765,6 +834,89 @@ async fn item_history_restore_trash_attachments_and_cue_studio() {
         .await
         .expect("push");
     assert!(pushed.remote_version > 1);
+}
+
+#[test]
+fn windows_protector_is_named_for_dpapi_not_windows_hello() {
+    // DPAPI asks for no Windows Hello or presence check, so the protector the
+    // UI shows must not claim one. Older UIs sent `windowsHello`.
+    assert_eq!(
+        serde_json::to_value(ProtectorKind::WindowsDpapi).unwrap(),
+        serde_json::json!("windowsDpapi")
+    );
+    assert_eq!(
+        serde_json::from_value::<ProtectorKind>(serde_json::json!("windowsHello")).unwrap(),
+        ProtectorKind::WindowsDpapi
+    );
+}
+
+#[tokio::test]
+async fn sponsor_pairing_cannot_be_approved_after_lock() {
+    let rig = build_rig().await;
+    rig.backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("unlock");
+
+    let sponsor = rig
+        .backend
+        .start_pairing_sponsor(None, None)
+        .await
+        .expect("sponsor");
+    let joiner = rig
+        .backend
+        .start_pairing_joiner(
+            "Late Laptop".into(),
+            "full",
+            Some(sponsor.ticket.clone().expect("ticket")),
+        )
+        .await
+        .expect("joiner");
+
+    let mut awaiting = false;
+    for _ in 0..100 {
+        let s = rig
+            .backend
+            .pairing_status(&sponsor.session_id)
+            .await
+            .unwrap();
+        if s.state == "AwaitingApproval" {
+            awaiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(awaiting, "sponsor never reached AwaitingApproval");
+
+    // The session locks while the sponsor prompt is still open.
+    rig.backend
+        .lock_now(LockReasonDto::Manual)
+        .await
+        .expect("lock");
+    assert!(matches!(
+        rig.backend.respond_pairing(&sponsor.session_id, true).await,
+        Err(DesktopError::Locked)
+    ));
+    let _ = rig.backend.respond_pairing(&joiner.session_id, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let s = rig
+        .backend
+        .pairing_status(&sponsor.session_id)
+        .await
+        .unwrap();
+    assert_ne!(s.state, "Done", "a locked sponsor must not enrol a device");
+
+    // Denying stays possible while locked.
+    rig.backend
+        .respond_pairing(&sponsor.session_id, false)
+        .await
+        .expect("deny while locked");
 }
 
 #[tokio::test]
@@ -1456,10 +1608,8 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .preview_import(ImportPreviewInput {
             format: ImportFormatDto::BitwardenJson,
             data_b64: Some(BASE64_STD.encode(bw_json.as_bytes())),
-            file_path: None,
             password: None,
             keyfile_b64: None,
-            keyfile_path: None,
             vault_name: None,
             item_name: None,
             smart_split: None,
@@ -1504,10 +1654,8 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .preview_import(ImportPreviewInput {
             format: ImportFormatDto::DotEnv,
             data_b64: Some(BASE64_STD.encode(dotenv.as_bytes())),
-            file_path: None,
             password: None,
             keyfile_b64: None,
-            keyfile_path: None,
             vault_name: Some("Personal".into()),
             item_name: Some("app-env".into()),
             smart_split: Some(true),
@@ -1554,10 +1702,8 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .preview_import(ImportPreviewInput {
             format: ImportFormatDto::FidoCxf,
             data_b64: Some(BASE64_STD.encode(cxf_json.as_bytes())),
-            file_path: None,
             password: None,
             keyfile_b64: None,
-            keyfile_path: None,
             vault_name: Some("Personal".into()),
             item_name: None,
             smart_split: None,
@@ -1585,10 +1731,8 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .preview_import(ImportPreviewInput {
             format: ImportFormatDto::ChromeCsv,
             data_b64: Some(BASE64_STD.encode(chrome_csv.as_bytes())),
-            file_path: None,
             password: None,
             keyfile_b64: None,
-            keyfile_path: None,
             vault_name: None,
             item_name: None,
             smart_split: None,
@@ -1622,18 +1766,58 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
     assert!(matches!(wiped, Err(DesktopError::NotFound(_))));
 
     // 5) Encrypted .dern-backup export, header inspect, wrong password rejection, and restore
-    let backup_path = rig.tmp.path().join("vault-snapshot.dern-backup");
     let exported = rig
         .backend
-        .export_dern_backup("BackupPassphrase!99".into(), Some(backup_path.clone()))
+        .export_dern_backup("BackupPassphrase!99".into())
         .await
         .expect("export backup");
     assert_eq!(exported.did, rig.personal_did);
     assert!(exported.item_count >= 5);
+    // The archive stays on disk in Dern's private backups directory; the
+    // summary that crosses IPC carries no archive bytes.
+    let backup_path = std::path::PathBuf::from(&exported.saved_path);
+    assert_eq!(
+        backup_path.parent(),
+        Some(rig.tmp.path().join("backups").as_path())
+    );
+    assert_eq!(
+        std::fs::metadata(&backup_path).unwrap().len(),
+        exported.size_bytes as u64
+    );
+    let summary_json = serde_json::to_value(&exported).unwrap();
+    assert!(summary_json.get("dataB64").is_none());
+    assert_eq!(
+        Some(
+            rig.backend
+                .saved_files_folder(SavedFilesFolderDto::Backups)
+                .expect("backups folder")
+                .as_path()
+        ),
+        backup_path.parent()
+    );
+    let backup_b64 = BASE64_STD.encode(std::fs::read(&backup_path).unwrap());
+
+    // The WebView cannot make the backend read a local file by naming its
+    // path: there is no path parameter, and a stray `filePath` is ignored.
+    let by_path: ImportPreviewInput = serde_json::from_value(serde_json::json!({
+        "format": "dernBackup",
+        "filePath": backup_path.to_str().unwrap(),
+        "keyfilePath": backup_path.to_str().unwrap(),
+        "password": "BackupPassphrase!99",
+    }))
+    .unwrap();
+    assert!(matches!(
+        rig.backend.preview_import(by_path).await,
+        Err(DesktopError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        rig.backend.inspect_dern_backup(None),
+        Err(DesktopError::InvalidInput(_))
+    ));
 
     let header = rig
         .backend
-        .inspect_dern_backup(None, Some(backup_path.to_str().unwrap()))
+        .inspect_dern_backup(Some(&backup_b64))
         .expect("inspect backup header");
     assert_eq!(header.format, "dern-backup");
     assert_eq!(header.kdf, "argon2id-v19");
@@ -1642,8 +1826,7 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
     assert!(
         rig.backend
             .restore_dern_backup(
-                None,
-                Some(backup_path.to_str().unwrap()),
+                Some(&backup_b64),
                 "wrong-backup-pw".into(),
                 ImportConflictPolicyDto::Skip,
                 true,
@@ -1655,8 +1838,7 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
     let restored = rig
         .backend
         .restore_dern_backup(
-            None,
-            Some(backup_path.to_str().unwrap()),
+            Some(&backup_b64),
             "BackupPassphrase!99".into(),
             ImportConflictPolicyDto::Skip,
             true,

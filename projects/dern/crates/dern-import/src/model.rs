@@ -5,7 +5,10 @@ use std::fmt;
 
 use dern_core::blob::MAX_BLOB_PLAINTEXT_BYTES;
 use dern_core::engine::RichItemInput;
-use dern_core::item::{ItemPlaintext, PASSKEY_ITEM_TYPE};
+use dern_core::item::{
+    CustomField, CustomFieldKind, CustomSection, ItemPlaintext, PASSKEY_ITEM_TYPE,
+    PASSKEY_SECTION_TITLE,
+};
 use dern_core::passkey::{PasskeyCredential, attach_passkey};
 use dern_core::schema::ConfigModule;
 use serde::{Deserialize, Serialize};
@@ -13,6 +16,63 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{ImportError, Result};
 use crate::normalize::{guess_mime_type, sanitize_attachment_filename};
+
+/// Title of the custom section recording which source item an imported item came from.
+///
+/// Re-running the same import matches existing items by this identity, so an
+/// interrupted import converges instead of creating duplicates.
+pub const IMPORT_SOURCE_SECTION_TITLE: &str = "Import Source";
+
+/// Label of the field in [`IMPORT_SOURCE_SECTION_TITLE`] holding a stable source identity.
+pub const IMPORT_SOURCE_FIELD_LABEL: &str = "sourceId";
+
+/// Every stable source identity recorded on `pt` (several after merges).
+pub fn import_source_ids(pt: &ItemPlaintext) -> impl Iterator<Item = &str> {
+    pt.sections
+        .iter()
+        .filter(|s| s.title == IMPORT_SOURCE_SECTION_TITLE)
+        .flat_map(|s| s.fields.iter())
+        .filter(|f| f.label == IMPORT_SOURCE_FIELD_LABEL && !f.value.is_empty())
+        .map(|f| f.value.as_str())
+}
+
+/// Records `id` as the stable source identity of `pt`, replacing any previous one.
+pub fn set_import_source_id(pt: &mut ItemPlaintext, id: &str) {
+    pt.sections
+        .retain(|s| s.title != IMPORT_SOURCE_SECTION_TITLE);
+    pt.sections.push(CustomSection {
+        title: IMPORT_SOURCE_SECTION_TITLE.to_owned(),
+        fields: vec![CustomField {
+            label: IMPORT_SOURCE_FIELD_LABEL.to_owned(),
+            value: id.to_owned(),
+            kind: CustomFieldKind::Text,
+        }],
+    });
+}
+
+/// Base64url credential IDs of every passkey stored on `pt` (standalone or attached).
+#[must_use]
+pub fn stored_passkey_ids(pt: &ItemPlaintext) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    if pt.kind.as_str() == PASSKEY_ITEM_TYPE {
+        if let Some(id) = pt.fields.get("credentialId").filter(|v| !v.is_empty()) {
+            ids.insert(id.clone());
+        }
+        return ids;
+    }
+    for sec in pt
+        .sections
+        .iter()
+        .filter(|s| s.title == PASSKEY_SECTION_TITLE)
+    {
+        for f in sec.fields.iter().filter(|f| f.label == "credentialId") {
+            if !f.value.is_empty() {
+                ids.insert(f.value.clone());
+            }
+        }
+    }
+    ids
+}
 
 /// Origin format of an [`ImportBatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -99,6 +159,12 @@ pub struct ImportLimits {
     pub max_kdf_memory_bytes: u64,
     /// Maximum Argon2 iteration count accepted from an untrusted KDF header.
     pub max_argon2_iterations: u64,
+    /// Maximum Argon2 memory cost in bytes multiplied by the iteration count.
+    ///
+    /// The memory and iteration limits each allow a high value, but together
+    /// they would let an untrusted header demand hours of key derivation
+    /// before the key is checked, so their product has its own ceiling.
+    pub max_argon2_memory_iteration_product: u64,
     /// Maximum AES-KDF transform rounds accepted from an untrusted header.
     pub max_aes_kdf_rounds: u64,
 }
@@ -114,7 +180,28 @@ impl Default for ImportLimits {
             ratio_threshold_bytes: 1024 * 1024,
             max_kdf_memory_bytes: 1024 * 1024 * 1024,
             max_argon2_iterations: 1_000,
+            // 1 GiB for 8 passes, 256 MiB for 32, or 64 MiB for 128: several
+            // times what KeePassXC tunes for a one-second unlock, while a
+            // hostile header costs seconds of key derivation, not minutes.
+            max_argon2_memory_iteration_product: 8 * 1024 * 1024 * 1024,
             max_aes_kdf_rounds: 10_000_000,
+        }
+    }
+}
+
+impl ImportLimits {
+    /// Limits for a phone, where the import runs in the app's process.
+    ///
+    /// A phone can be killed for allocating the 1 GiB that
+    /// [`ImportLimits::default`] allows an untrusted Argon2 header to ask
+    /// for, so memory is capped at 256 MiB and memory times iterations at
+    /// 4 GiB: 64 MiB for 64 passes still opens.
+    #[must_use]
+    pub fn mobile() -> Self {
+        Self {
+            max_kdf_memory_bytes: 256 * 1024 * 1024,
+            max_argon2_memory_iteration_product: 4 * 1024 * 1024 * 1024,
+            ..Self::default()
         }
     }
 }
@@ -273,27 +360,74 @@ impl ImportedItem {
         }
     }
 
+    /// The first stable source identity recorded on this item, if any.
+    #[must_use]
+    pub fn source_id(&self) -> Option<&str> {
+        import_source_ids(&self.plaintext).next()
+    }
+
+    /// Number of distinct passkey credentials this item will hold once written.
+    ///
+    /// A standalone `#Passkey` item holds at most one; see [`Self::split_passkeys`].
+    #[must_use]
+    pub fn passkey_count(&self) -> usize {
+        let mut ids = stored_passkey_ids(&self.plaintext);
+        if self.plaintext.kind.as_str() == PASSKEY_ITEM_TYPE {
+            if ids.is_empty()
+                && let Some(first) = self.passkeys.first()
+            {
+                ids.insert(first.credential_id_b64());
+            }
+        } else {
+            ids.extend(
+                self.passkeys
+                    .iter()
+                    .map(PasskeyCredential::credential_id_b64),
+            );
+        }
+        ids.len()
+    }
+
+    /// Splits a standalone `#Passkey` item carrying several credentials into one
+    /// item per credential, named `"<name> (passkey 2)"` and so on, because a
+    /// `#Passkey` item can hold only one. Other items are returned unchanged.
+    #[must_use]
+    pub fn split_passkeys(mut self) -> Vec<Self> {
+        if self.plaintext.kind.as_str() != PASSKEY_ITEM_TYPE || self.passkeys.len() < 2 {
+            return vec![self];
+        }
+        let extra: Vec<PasskeyCredential> = self.passkeys.drain(1..).collect();
+        let source = self.source_id().map(ToOwned::to_owned);
+        let mut out = Vec::with_capacity(extra.len() + 1);
+        for (offset, cred) in extra.into_iter().enumerate() {
+            let number = offset + 2;
+            let name = format!("{} (passkey {number})", self.plaintext.name);
+            let mut pt = cred.to_item_plaintext(Some(&name));
+            pt.tags.clone_from(&self.plaintext.tags);
+            pt.favorite = self.plaintext.favorite;
+            pt.archived = self.plaintext.archived;
+            pt.deleted_at = self.plaintext.deleted_at;
+            pt.notes.clone_from(&self.plaintext.notes);
+            if pt.created_at == 0 {
+                pt.created_at = self.plaintext.created_at;
+            }
+            if pt.updated_at == 0 {
+                pt.updated_at = self.plaintext.updated_at;
+            }
+            if let Some(id) = &source {
+                set_import_source_id(&mut pt, &format!("{id}#passkey-{number}"));
+            }
+            let mut item = Self::new(self.vault_name.clone(), pt);
+            item.passkeys.push(cred);
+            out.push(item);
+        }
+        out.insert(0, self);
+        out
+    }
+
     /// Converts this item into a [`RichItemInput`] with any non-standalone passkeys attached.
     pub fn to_rich_item_input(&self) -> Result<RichItemInput> {
-        let mut pt = self.plaintext.clone();
-        if pt.kind.as_str() != PASSKEY_ITEM_TYPE {
-            let existing_ids: Vec<Vec<u8>> = dern_core::passkey::item_passkeys(&pt)
-                .map(|creds| {
-                    creds
-                        .into_iter()
-                        .map(|c| c.credential_id.as_slice().to_vec())
-                        .collect()
-                })
-                .unwrap_or_default();
-            for pk in &self.passkeys {
-                if !existing_ids
-                    .iter()
-                    .any(|id| id.as_slice() == pk.credential_id.as_slice())
-                {
-                    attach_passkey(&mut pt, pk)?;
-                }
-            }
-        }
+        let pt = self.with_attached_passkeys()?;
         Ok(RichItemInput {
             name: pt.name.clone(),
             kind: pt.kind.clone(),
@@ -306,6 +440,21 @@ impl ImportedItem {
             sections: pt.sections.clone(),
             attachments: pt.attachments.clone(),
         })
+    }
+
+    /// The plaintext as it will be written: [`Self::plaintext`] with every
+    /// passkey not already present attached as a passkey section.
+    pub fn with_attached_passkeys(&self) -> Result<ItemPlaintext> {
+        let mut pt = self.plaintext.clone();
+        if pt.kind.as_str() != PASSKEY_ITEM_TYPE {
+            let mut present = stored_passkey_ids(&pt);
+            for pk in &self.passkeys {
+                if present.insert(pk.credential_id_b64()) {
+                    attach_passkey(&mut pt, pk)?;
+                }
+            }
+        }
+        Ok(pt)
     }
 }
 
@@ -454,13 +603,7 @@ impl ImportBatch {
         self.vaults
             .iter()
             .flat_map(|v| v.items.iter())
-            .map(|i| {
-                if i.plaintext.kind.as_str() == PASSKEY_ITEM_TYPE && i.passkeys.is_empty() {
-                    1
-                } else {
-                    i.passkeys.len()
-                }
-            })
+            .map(ImportedItem::passkey_count)
             .sum()
     }
 
@@ -477,7 +620,15 @@ impl ImportBatch {
     }
 
     /// Inserts an item into the named vault, creating the vault entry if needed.
+    ///
+    /// A standalone `#Passkey` item with several credentials becomes one item per credential.
     pub fn push_item(&mut self, item: ImportedItem) {
+        for part in item.split_passkeys() {
+            self.push_one(part);
+        }
+    }
+
+    fn push_one(&mut self, item: ImportedItem) {
         let vault_name = if item.vault_name.trim().is_empty() {
             "Personal".to_owned()
         } else {

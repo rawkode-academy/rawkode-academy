@@ -166,6 +166,16 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
                             key: const Key('create_local_pass_field'),
                             controller: _localPassCtrl,
                             obscureText: _obscureLocal,
+                            // Secrets must never reach keyboard learning or suggestions,
+                            // even while they are shown.
+                            keyboardType: TextInputType.visiblePassword,
+                            textCapitalization: TextCapitalization.none,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            enableIMEPersonalizedLearning: false,
+                            smartDashesType: SmartDashesType.disabled,
+                            smartQuotesType: SmartQuotesType.disabled,
+                            spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                             decoration: InputDecoration(
                               labelText: 'Local device unlock passphrase (min 8 characters)',
                               suffixIcon: IconButton(
@@ -186,6 +196,16 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
                             key: const Key('create_local_pass_confirm_field'),
                             controller: _confirmLocalPassCtrl,
                             obscureText: _obscureLocal,
+                            // Secrets must never reach keyboard learning or suggestions,
+                            // even while they are shown.
+                            keyboardType: TextInputType.visiblePassword,
+                            textCapitalization: TextCapitalization.none,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            enableIMEPersonalizedLearning: false,
+                            smartDashesType: SmartDashesType.disabled,
+                            smartQuotesType: SmartQuotesType.disabled,
+                            spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                             decoration: InputDecoration(
                               labelText: 'Confirm local passphrase',
                               errorText: _confirmLocalPassCtrl.text.isNotEmpty &&

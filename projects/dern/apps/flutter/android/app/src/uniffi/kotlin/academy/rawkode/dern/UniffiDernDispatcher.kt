@@ -3,11 +3,10 @@ package academy.rawkode.dern
 import academy.rawkode.dern.core.PasskeySetup
 import academy.rawkode.dern.core.RecoveryAction
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.os.Handler
 import android.os.Looper
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
 import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.core.AccountInfo
@@ -107,6 +106,34 @@ private class UniffiDernDispatcher(
     private val client: DernClient
         get() = app.client
 
+    init {
+        // Native auto-lock (screen off, the background alarm) locks the client
+        // without calling the "lock" method. Cancel a pending add-device
+        // session on every lock, so nobody can approve it after Dern locked.
+        val epochAtStart = app.lockEpoch.value
+        activity.lifecycleScope.launch {
+            app.lockEpoch.collect { epoch ->
+                if (epoch != epochAtStart) {
+                    activeSponsor.getAndSet(null)?.cancel()
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns [session] while Dern has stayed unlocked since it started, and
+     * cancels it otherwise.
+     */
+    private suspend fun liveSponsor(session: PendingSponsorSession?): PendingSponsorSession? {
+        if (session == null) return null
+        if (session.lockEpoch == app.lockEpoch.value && client.status() == DeviceStatus.UNLOCKED) {
+            return session
+        }
+        session.cancel()
+        activeSponsor.compareAndSet(session, null)
+        return null
+    }
+
     override suspend fun dispatch(call: MethodCall): Any? {
         return try {
             dispatchInternal(call)
@@ -182,8 +209,14 @@ private class UniffiDernDispatcher(
                                         "Paste or scan this ticket on your already enrolled device:\n\n$ticket",
                                     )
                                     .setPositiveButton("Copy ticket") { _, _ ->
-                                        val cm = activity.getSystemService(ClipboardManager::class.java)
-                                        cm?.setPrimaryClip(ClipData.newPlainText("Dern pairing ticket", ticket))
+                                        // The ticket holds the pairing secret: mark it
+                                        // sensitive so it is wiped after its TTL.
+                                        DernClipboard.copy(
+                                            activity,
+                                            ticket,
+                                            sensitive = true,
+                                            label = "Dern pairing ticket",
+                                        )
                                     }
                                     .setNegativeButton("Hide", null)
                                     .show()
@@ -274,8 +307,12 @@ private class UniffiDernDispatcher(
             "changeProtection" -> {
                 val protMap = argMap(call, "protection")
                 val kind = protMap["kind"] as? String ?: "passphrase"
-                withNewProtection(protMap) { prot ->
-                    client.changeProtection(prot)
+                // The current secret must open the keyring before Rust rekeys
+                // it: a biometric unwrap of the stored key, or the passphrase.
+                withReauthProtection(argMap(call, "current")) { current ->
+                    withNewProtection(protMap) { prot ->
+                        client.changeProtection(current, prot)
+                    }
                 }
                 if (kind != "deviceKey") {
                     keystore.deleteStoredKey()
@@ -324,7 +361,11 @@ private class UniffiDernDispatcher(
             "purgePdsAndReset" -> {
                 val confirmDid = call.argument<String>("confirmDid") ?: ""
                 val wipeLocal = call.argument<Boolean>("wipeLocal") ?: true
-                val summary = client.purgePdsAndReset(confirmDid, wipeLocal)
+                // Irreversible: the current passphrase or a biometric unwrap
+                // must open the keyring first, not just the unlocked state.
+                val summary = withReauthProtection(argMap(call, "auth")) { prot ->
+                    client.purgePdsAndReset(confirmDid, prot, wipeLocal)
+                }
                 if (wipeLocal) {
                     keystore.deleteStoredKey()
                     app.onAccountReset()
@@ -653,7 +694,12 @@ private class UniffiDernDispatcher(
                 LoginIndex.clear()
                 importApplyMap(res)
             }
-            "exportDernBackup" -> client.exportDernBackup(call.argument<String>("backupPassword") ?: "")
+            "exportDernBackup" -> {
+                val backupPassword = call.argument<String>("backupPassword") ?: ""
+                withReauthProtection(argMap(call, "auth")) { prot ->
+                    client.exportDernBackup(prot, backupPassword)
+                }
+            }
             "inspectDernBackup" -> backupHeaderMap(
                 inspectDernBackup(asByteArray(call.argument<Any>("backupBytes"))),
             )
@@ -672,8 +718,10 @@ private class UniffiDernDispatcher(
                 val format = call.argument<String>("format") ?: "csv"
                 val authMap = argMap(call, "auth")
                 val acknowledged = authMap["acknowledgedRisk"] as? Boolean ?: false
+                // Spreadsheet-safe CSV unless the caller explicitly asks for exact values.
+                val exactCsv = call.argument<Boolean>("exactCsv") ?: false
                 val res = withReauthProtection(authMap) { prot ->
-                    client.exportPlaintextReauth(format, prot, acknowledged)
+                    client.exportPlaintextReauth(format, prot, acknowledged, exactCsv)
                 }
                 plaintextExportMap(res)
             }
@@ -689,24 +737,24 @@ private class UniffiDernDispatcher(
             "manageRecoveryPasskey" -> {
                 val provider = AccountRecovery(activity)
                 val action = RecoveryAction.valueOf(requireNotNull(call.argument<String>("action")).uppercase())
-                val verified = provider.perform {
+                val outcome = provider.perform {
                     client.manageRecoveryPasskey(
                         action, requireNotNull(call.argument<String>("revision")),
                         call.argument<String>("target"), provider.settings("Device"), provider
                     )
                 }
                 if (action != RecoveryAction.TEST) LoginIndex.clear()
-                verified
+                mapOf("handle" to outcome.handle, "failedVaults" to outcome.failedVaults)
             }
             "replacePasskeys" -> {
                 val provider = AccountRecovery(activity)
                 val count = requireNotNull(call.argument<Int>("count"))
                 require(count in 1..8)
-                provider.perform {
+                val failedVaults = provider.perform {
                     client.replacePasskeys(count.toUByte(), provider.settings("Device"), provider)
                 }
                 LoginIndex.clear()
-                null
+                mapOf("failedVaults" to failedVaults)
             }
             "revokeDeviceWithPasskey" -> {
                 val provider = AccountRecovery(activity)
@@ -770,7 +818,10 @@ private class UniffiDernDispatcher(
             "startAddDevice" -> {
                 val rawTicket = call.argument<String>("ticket")?.trim()?.takeIf { it.isNotEmpty() }
                 activeSponsor.getAndSet(null)?.cancel()
-                val session = PendingSponsorSession(initialTicket = rawTicket ?: "")
+                val session = PendingSponsorSession(
+                    initialTicket = rawTicket ?: "",
+                    lockEpoch = app.lockEpoch.value,
+                )
                 activeSponsor.set(session)
                 val listener = object : SponsorListener {
                     override fun showTicket(ticket: String) {
@@ -819,9 +870,11 @@ private class UniffiDernDispatcher(
                     throw t
                 }
             }
-            "pollAddDevice" -> activeSponsor.get()?.toMap()
+            "pollAddDevice" -> liveSponsor(activeSponsor.get())?.toMap()
             "approveAddDevice" -> {
-                val session = activeSponsor.get()
+                // Refuse once Dern has locked: the session kept the engine it
+                // started with, and approving wraps every vault key for the device.
+                val session = liveSponsor(activeSponsor.get())
                     ?: throw IllegalStateException("No active device pairing session.")
                 val approve = call.argument<Boolean>("approve") ?: false
                 session.approved = approve
@@ -1492,7 +1545,7 @@ private class UniffiDernDispatcher(
         "me" to m.me,
     )
 
-    private class PendingSponsorSession(initialTicket: String) {
+    private class PendingSponsorSession(initialTicket: String, val lockEpoch: Long) {
         val ticketDeferred = CompletableDeferred<String>()
         val resultDeferred = CompletableDeferred<DeviceSummary>()
         val approvalLatch = CountDownLatch(1)

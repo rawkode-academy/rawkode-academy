@@ -23,6 +23,7 @@ import java.security.MessageDigest
 object DernClipboard {
     private const val DEFAULT_CLEAR_MS = 60_000L
     private const val REQUEST_CLEAR_CLIPBOARD = 9002
+    private const val EXTRA_COPIED_WALL_TIME_MS = "academy.rawkode.dern.extra.COPIED_WALL_TIME_MS"
 
     private val lock = Any()
     private val handler = Handler(Looper.getMainLooper())
@@ -72,7 +73,7 @@ object DernClipboard {
                 clearRunnable = r
                 handler.postDelayed(r, effectiveTtlMs)
             }
-            scheduleAlarm(appCtx, deadline)
+            scheduleAlarm(appCtx, deadline, nowWall)
         }
         if (showPreTiramisuToast && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
@@ -84,6 +85,26 @@ object DernClipboard {
         val deadline = clearDeadlineMs
         if (deadline > 0L && SystemClock.elapsedRealtime() >= deadline) {
             clearIfSensitive(context)
+        }
+    }
+
+    /**
+     * Handles the wipe alarm. The alarm outlives the process, so when Android
+     * killed Dern after the copy, the in-memory state is gone. The alarm then
+     * carries the copy time, and the clipboard is cleared if it still holds a
+     * clip from that copy or earlier, or if its description is unreadable.
+     */
+    fun clearFromAlarm(context: Context, intent: Intent) {
+        if (clearDeadlineMs > 0L) {
+            clearIfExpired(context)
+            return
+        }
+        val copiedAtWall = intent.getLongExtra(EXTRA_COPIED_WALL_TIME_MS, 0L)
+        if (copiedAtWall <= 0L) return
+        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
+        val clipTimestamp = runCatching { clipboard.primaryClipDescription?.timestamp }.getOrNull()
+        if (clipIsFromCopy(clipTimestamp, copiedAtWall)) {
+            runCatching { clipboard.clearPrimaryClip() }
         }
     }
 
@@ -116,16 +137,20 @@ object DernClipboard {
         } else {
             val clipTimestamp = runCatching { clipboard.primaryClipDescription?.timestamp }.getOrNull()
             // Null description in background (Android 10+ restriction) -> clear.
-            clipTimestamp == null || clipTimestamp <= copiedAtWall + 1_500L
+            clipIsFromCopy(clipTimestamp, copiedAtWall)
         }
         if (shouldClear) {
             runCatching { clipboard.clearPrimaryClip() }
         }
     }
 
-    private fun scheduleAlarm(context: Context, deadlineMs: Long) {
+    private fun scheduleAlarm(context: Context, deadlineMs: Long, copiedAtWall: Long) {
         val am = context.getSystemService(AlarmManager::class.java) ?: return
-        am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME, deadlineMs, alarmIntent(context))
+        am.setAndAllowWhileIdle(
+            AlarmManager.ELAPSED_REALTIME,
+            deadlineMs,
+            alarmIntent(context, copiedAtWall),
+        )
     }
 
     private fun cancelAlarm(context: Context) {
@@ -133,9 +158,11 @@ object DernClipboard {
         am.cancel(alarmIntent(context))
     }
 
-    private fun alarmIntent(context: Context): PendingIntent {
+    private fun alarmIntent(context: Context, copiedAtWall: Long = 0L): PendingIntent {
         val intent = Intent(context, AutoLockReceiver::class.java).apply {
             action = AutoLockReceiver.ACTION_CLEAR_CLIPBOARD
+            // Only the copy time, never the secret or its digest.
+            if (copiedAtWall > 0L) putExtra(EXTRA_COPIED_WALL_TIME_MS, copiedAtWall)
         }
         return PendingIntent.getBroadcast(
             context,
@@ -148,3 +175,14 @@ object DernClipboard {
     private fun sha256(value: String): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
 }
+
+/** Allowed lag between the copy and the timestamp the system gives the clip. */
+private const val CLIP_TIMESTAMP_SLACK_MS = 1_500L
+
+/**
+ * Whether the current clip may be the secret Dern copied at [copiedAtWall].
+ * An unreadable timestamp (a background read on Android 10+) counts as yes, so
+ * the secret is never left behind; a later clip belongs to someone else.
+ */
+internal fun clipIsFromCopy(clipTimestamp: Long?, copiedAtWall: Long): Boolean =
+    clipTimestamp == null || clipTimestamp <= copiedAtWall + CLIP_TIMESTAMP_SLACK_MS

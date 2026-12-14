@@ -25,6 +25,7 @@ use crate::view::VaultView;
 
 mod account;
 mod enterprise;
+mod import_check;
 mod items;
 mod passkeys;
 mod recovery;
@@ -34,15 +35,16 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-pub use account::RevokeOutcome;
+pub use account::{RecoveryRotation, RevokeOutcome};
 pub use enterprise::{AccountIndex, VaultMetaEntry};
 pub use items::{
-    CompactionReport, ItemConflict, ItemInput, OutboxConflict, OutboxFlushReport, ResolvedItem,
-    RichItemInput, VaultConfig,
+    BatchAttachment, BatchItem, BatchWrite, CompactionReport, ItemConflict, ItemInput,
+    OutboxConflict, OutboxFlushReport, ResolvedItem, RichItemInput, VaultConfig,
 };
 pub use passkeys::PasskeyEntry;
 pub use sync::{
-    DiscoveredInvite, SweepOutcome, VaultInvitation, format_invite_link, parse_invite_link,
+    DiscoveredInvite, SweepOutcome, UnopenedVaults, VaultInvitation, format_invite_link,
+    parse_invite_link,
 };
 
 /// Space key of every account's personal vault.

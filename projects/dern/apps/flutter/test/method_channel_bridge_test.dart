@@ -36,6 +36,64 @@ void main() {
     expect(await ctrl.suggestedDeviceName(), 'Device');
   });
 
+  test('changeProtection sends the current secret for Rust to check', () async {
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    final bridge = MethodChannelBridge(channel: channel);
+    await bridge.changeProtection(
+      const KeyringProtection.deviceKey(),
+      currentPassphrase: 'current passphrase',
+    );
+    expect(calls.single.method, 'changeProtection');
+    expect(calls.single.arguments, <String, dynamic>{
+      'protection': const KeyringProtection.deviceKey().toJson(),
+      'current': <String, dynamic>{'reauthPassphrase': 'current passphrase'},
+    });
+  });
+
+  test('exportDernBackup sends the current secret for Rust to check', () async {
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return Uint8List(0);
+    });
+    final bridge = MethodChannelBridge(channel: channel);
+    await bridge.exportDernBackup('backup password', reauthPassphrase: 'current passphrase');
+    expect(calls.single.method, 'exportDernBackup');
+    expect(calls.single.arguments, <String, dynamic>{
+      'backupPassword': 'backup password',
+      'auth': <String, dynamic>{'reauthPassphrase': 'current passphrase'},
+    });
+  });
+
+  test('exportPlaintextAuthorized asks for a spreadsheet-safe CSV unless exact is requested',
+      () async {
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return <String, dynamic>{'format': 'csv', 'contents': '', 'securityWarning': 'WARNING'};
+    });
+    final bridge = MethodChannelBridge(channel: channel);
+    final auth = ExportAuthorization.issue(
+      format: ExportFormatKind.plaintextCsv,
+      acknowledgedRisk: true,
+      reauthenticatedAt: DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000,
+    );
+    await bridge.exportPlaintextAuthorized(format: ExportFormatKind.plaintextCsv, auth: auth);
+    await bridge.exportPlaintextAuthorized(
+      format: ExportFormatKind.plaintextCsv,
+      auth: auth,
+      exactCsv: true,
+    );
+    expect(calls.map((c) => (c.arguments as Map)['exactCsv']).toList(), <bool>[false, true]);
+  });
+
   group('MethodChannelBridge PDS purge and error round-trips', () {
     test('round-trips canonical UniffiDernDispatcher previewPurgePds and purgePdsAndReset shapes',
         () async {
@@ -88,7 +146,10 @@ void main() {
       expect(plan.ownSpaceRecordCount, 12);
       expect(plan.isEmpty, isFalse);
 
-      final summary = await bridge.purgePdsAndReset('did:plc:alice1234567890abcdef');
+      final summary = await bridge.purgePdsAndReset(
+        'did:plc:alice1234567890abcdef',
+        reauthPassphrase: 'current passphrase',
+      );
       expect(summary.did, 'did:plc:alice1234567890abcdef');
       expect(summary.deletedPublicRecords, 4);
       expect(summary.deletedSpaceRecords, 12);
@@ -104,6 +165,7 @@ void main() {
       ]);
       expect(calls.last.arguments, <String, dynamic>{
         'confirmDid': 'did:plc:alice1234567890abcdef',
+        'auth': <String, dynamic>{'reauthPassphrase': 'current passphrase'},
       });
     });
 
@@ -617,7 +679,7 @@ void main() {
         themePreset: 'catppuccin',
         darkFlavor: 'macchiato',
         themeMode: 'dark',
-        showWebsiteIcons: false,
+        showWebsiteIconsOptIn: false,
       );
       final loaded = await bridge.loadAppearancePrefs();
       expect(loaded, <String, String>{
@@ -635,7 +697,7 @@ void main() {
         themePreset: 'dern',
         darkFlavor: 'default',
         themeMode: 'system',
-        showWebsiteIcons: true,
+        showWebsiteIconsOptIn: true,
       );
     });
 

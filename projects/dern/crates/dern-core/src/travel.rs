@@ -109,9 +109,44 @@ pub struct TravelModeState {
     /// Unix timestamp in seconds when Travel Mode was enabled, if active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled_at: Option<u64>,
+    /// Vaults marked unsafe on this device whose mark has not reached the
+    /// account index yet (for example, marked offline). Syncing the index
+    /// keeps them unsafe here, so the mark is not silently undone.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsynced_unsafe: BTreeSet<VaultRef>,
 }
 
 impl TravelModeState {
+    /// Replaces the policy with one synced from the account index, keeping
+    /// unsafe every vault in [`Self::unsynced_unsafe`].
+    pub fn adopt_synced_policy(&mut self, synced: TravelModePolicy) {
+        self.policy = synced;
+        for vault in &self.unsynced_unsafe {
+            self.policy.set_safe(vault, false);
+        }
+    }
+
+    /// Marks `vault` safe or unsafe on this device. An unsafe mark is kept in
+    /// [`Self::unsynced_unsafe`] until [`Self::mark_synced`] clears it.
+    pub fn mark(&mut self, vault: &VaultRef, safe: bool) {
+        self.policy.set_safe(vault, safe);
+        if safe {
+            self.unsynced_unsafe.remove(vault);
+        } else {
+            self.unsynced_unsafe.insert(vault.clone());
+        }
+    }
+
+    /// Clears unsafe marks that `index` now records.
+    pub fn mark_synced(&mut self, index: &AccountIndex) {
+        self.unsynced_unsafe.retain(|vault| {
+            index
+                .vault_meta
+                .get(vault.as_str())
+                .is_none_or(|meta| meta.safe_for_travel)
+        });
+    }
+
     /// Returns whether Travel Mode is currently enabled on this device.
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
@@ -221,6 +256,7 @@ mod tests {
             policy: TravelModePolicy::from_safe_vaults([safe_v.clone()]),
             updated_at: 100,
             enabled_at: Some(100),
+            unsynced_unsafe: BTreeSet::new(),
         };
         assert!(state.require_vault_accessible(&safe_v).is_ok());
         let err = state.require_vault_accessible(&work_v).unwrap_err();

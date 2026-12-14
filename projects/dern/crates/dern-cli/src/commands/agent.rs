@@ -998,13 +998,13 @@ mod tests {
         assert!(url.starts_with("http://127.0.0.1:"));
         assert_eq!(token.len(), 43);
 
-        // Authorized RPC succeeds.
+        // Authorized, sealed RPC succeeds and its sealed reply opens.
         let body = serde_json::to_vec(&dern_agent::AgentRequest::Status).unwrap();
+        let (request_nonce, sealed_body) = dern_agent::companion_seal_request(&token, addr, &body);
         let rpc_req = format!(
-            "POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sealed_body}",
             addr.port(),
-            body.len(),
-            std::str::from_utf8(&body).unwrap()
+            sealed_body.len(),
         );
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream.write_all(rpc_req.as_bytes()).await.unwrap();
@@ -1012,7 +1012,11 @@ mod tests {
         stream.read_to_end(&mut raw_resp).await.unwrap();
         let resp_str = String::from_utf8(raw_resp).unwrap();
         assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
-        assert!(resp_str.contains(&sock.display().to_string()));
+        let (_, resp_body) = resp_str.split_once("\r\n\r\n").unwrap();
+        let reply =
+            dern_agent::companion_open_response(&token, addr, &request_nonce, resp_body.as_bytes())
+                .unwrap();
+        assert!(String::from_utf8_lossy(&reply).contains(&sock.display().to_string()));
 
         // Wrong bearer token is rejected (401).
         let bad_req = format!(

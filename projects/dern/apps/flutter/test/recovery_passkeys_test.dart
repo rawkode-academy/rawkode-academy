@@ -13,6 +13,7 @@ class _RecoveryBridge extends PreviewBridge {
   int version = 1;
   bool cancel = false;
   bool interrupted = false;
+  List<String> unrotated = const <String>[];
 
   @override
   Future<String> trustAnchor() async =>
@@ -25,7 +26,7 @@ class _RecoveryBridge extends PreviewBridge {
   );
 
   @override
-  Future<String?> manageRecoveryPasskey(
+  Future<RecoveryPasskeyResult> manageRecoveryPasskey(
     RecoveryAction action,
     String revision, {
     String? target,
@@ -35,12 +36,14 @@ class _RecoveryBridge extends PreviewBridge {
       throw const DernBridgeException('Cancelled', code: 'PASSKEY_FAILED');
     }
     if (interrupted) throw StateError('Interrupted after root publication');
-    if (action == RecoveryAction.test) return handles.first;
+    if (action == RecoveryAction.test) {
+      return (handle: handles.first, failedVaults: const <String>[]);
+    }
     if (target != null) expect(handles.remove(target), isTrue);
     if (action == RecoveryAction.add) handles.add('BBBBBBBBBB2');
     if (action == RecoveryAction.replace) handles.add('CCCCCCCCCC3');
     version++;
-    return null;
+    return (handle: null, failedVaults: unrotated);
   }
 }
 
@@ -94,10 +97,20 @@ void main() {
       await tap(find.text('Replace'));
       await tap(find.text('Replace'));
       expect(bridge.handles, ['AAAAAAAAAA1', 'CCCCCCCCCC3']);
+      // A removal that took effect but left an owned vault unrotated is
+      // reported as a success that names the vault, not as a failure.
+      bridge.unrotated = const ['at:space/team: member unreachable'];
       await tap(find.byTooltip('Manage CCCCCCCCCC'));
       await tap(find.text('Remove'));
       await tap(find.text('Remove'));
       expect(bridge.handles, ['AAAAAAAAAA1']);
+      expect(
+        find.textContaining('These vaults were not rotated'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('at:space/team'), findsOneWidget);
+      expect(find.textContaining('Change unconfirmed'), findsNothing);
+      bridge.unrotated = const <String>[];
       bridge.cancel = true;
       await tap(find.text('Add passkey'));
       await tap(find.text('Add'));

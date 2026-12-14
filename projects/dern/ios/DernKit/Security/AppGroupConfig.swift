@@ -88,7 +88,7 @@ public enum AppGroupConfig {
     }
 
     /// Pins temporary/cache environment variables inside app-private storage as
-    /// defense in depth alongside `dern-cue-bridge`'s pure in-memory evaluation.
+    /// defense in depth alongside `dern-cue`'s pure in-memory evaluation.
     public static func hardenEnvironment(fileManager: FileManager = .default) {
         let cache = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory

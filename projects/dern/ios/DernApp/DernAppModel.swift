@@ -200,6 +200,47 @@ public final class DernAppModel {
         lastActivityDate = Date()
     }
 
+    /// How often the foreground idle check runs.
+    private static let idleCheckIntervalNanoseconds: UInt64 = 15 * 1_000_000_000
+
+    /// The idle time in front after which the foreground check locks when
+    /// the auto-lock setting gives none: "Immediately" (0) means lock as the
+    /// app leaves the screen, not after a few seconds in front of the user.
+    private static let defaultForegroundIdleSeconds: TimeInterval = 300
+
+    /// How long the unlocked app may stay in front without user activity.
+    /// An add-device session waits on another device, so it gets at least
+    /// the default before the idle lock cancels it.
+    var foregroundIdleTimeout: TimeInterval {
+        let configured = sessionPolicy.autoLockTimeoutSeconds
+        let timeout = configured > 0 ? max(30, configured) : Self.defaultForegroundIdleSeconds
+        if addDeviceState.running {
+            return max(timeout, Self.defaultForegroundIdleSeconds)
+        }
+        return timeout
+    }
+
+    /// Locks once the unlocked app has gone without user activity for the
+    /// foreground idle timeout. Unlike `checkAutoLockDeadline`, it never
+    /// counts the check itself as activity, so it can run on a timer.
+    public func checkIdleDeadline() {
+        guard screen == .unlocked else { return }
+        let idle = Date().timeIntervalSince(lastActivityDate)
+        if idle >= foregroundIdleTimeout {
+            lockNow()
+        }
+    }
+
+    /// Re-checks the idle deadline while the app stays in the foreground, so
+    /// the vault locks after the timeout even when nothing backgrounds the
+    /// app. Runs until the calling task is cancelled.
+    public func runForegroundIdleLock() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: Self.idleCheckIntervalNanoseconds)
+            checkIdleDeadline()
+        }
+    }
+
     public func lockNow() {
         setupTask?.cancel()
         addDeviceTask?.cancel()
@@ -439,18 +480,26 @@ public final class DernAppModel {
         }
     }
 
-    public func switchToSecureEnclave(requireCurrentBiometry: Bool) async {
+    /// Reseals the keyring with a new Secure Enclave key. The current unlock
+    /// secret (a fresh Face ID / Touch ID unwrap, or `currentPassphrase`) must
+    /// open the keyring first, so an unattended unlocked phone is not enough.
+    public func switchToSecureEnclave(requireCurrentBiometry: Bool, currentPassphrase: String?) async {
         await performBusyAction {
-            let staged = try await enclave.createDeviceKey(
-                requireCurrentBiometry: requireCurrentBiometry,
-                reason: "Protect Dern with Face ID / Touch ID"
-            )
-            do {
-                try await client.changeProtection(protection: .deviceKey(key: staged.keyData))
-                try staged.commit()
-            } catch {
-                staged.rollback()
-                throw error
+            try await withReauthorizedProtection(
+                passphrase: currentPassphrase,
+                reason: "Confirm your identity before changing how Dern unlocks"
+            ) { current in
+                let staged = try await enclave.createDeviceKey(
+                    requireCurrentBiometry: requireCurrentBiometry,
+                    reason: "Protect Dern with Face ID / Touch ID"
+                )
+                do {
+                    try await client.changeProtection(current: current, protection: .deviceKey(key: staged.keyData))
+                    try staged.commit()
+                } catch {
+                    staged.rollback()
+                    throw error
+                }
             }
             unlockMethod = .deviceKey
             if let updated = try? sessionStore.update({ $0.requireCurrentBiometry = requireCurrentBiometry }) {
@@ -460,9 +509,16 @@ public final class DernAppModel {
         }
     }
 
-    public func switchToPassphrase(_ passphrase: String) async {
+    /// Reseals the keyring with `passphrase`, after the current unlock secret
+    /// (a fresh Face ID / Touch ID unwrap, or `currentPassphrase`) opens it.
+    public func switchToPassphrase(_ passphrase: String, currentPassphrase: String?) async {
         await performBusyAction {
-            try await client.changeProtection(protection: .passphrase(passphrase: passphrase))
+            try await withReauthorizedProtection(
+                passphrase: currentPassphrase,
+                reason: "Confirm your identity before changing how Dern unlocks"
+            ) { current in
+                try await client.changeProtection(current: current, protection: .passphrase(passphrase: passphrase))
+            }
             enclave.deleteStoredKey()
             unlockMethod = .passphrase
             noticeMessage = "Switched unlock method to local passphrase."
@@ -587,12 +643,24 @@ public final class DernAppModel {
 
     // MARK: - Item CRUD, History & Attachments
 
+    /// Counts `openItem` calls so a slow or failed load never leaves another
+    /// item on screen under this one's vault.
+    @ObservationIgnored private var openItemGeneration = 0
+
     public func openItem(vaultRef: String, name: String) async {
+        openItemGeneration += 1
+        let generation = openItemGeneration
+        // Loaders match the selection by name alone; clear it so a previous
+        // item (perhaps from another vault) is never shown, or edited and
+        // saved, under this vault while the load runs or after it fails.
+        selectedItem = nil
         await performBusyAction {
             if let v = vaults.first(where: { $0.reference == vaultRef }) {
                 selectedVault = v
             }
-            selectedItem = try await client.item(vault: vaultRef, name: name)
+            let detail = try await client.item(vault: vaultRef, name: name)
+            guard generation == openItemGeneration else { return }
+            selectedItem = detail
         }
     }
 
@@ -602,9 +670,17 @@ public final class DernAppModel {
         defer { busy = false }
         let existingId = selectedItem?.itemId.isEmpty == false ? selectedItem?.itemId : nil
         do {
-            let saved = try await client.putRichItem(vault: vault.reference, input: input)
-            if let originalName, originalName != input.name {
-                try await client.deleteItem(vault: vault.reference, name: originalName)
+            let renamedFrom = originalName.flatMap { $0 != input.name ? $0 : nil }
+            // A rename saves from the item under its old name, so passkey
+            // private keys the editor never saw are kept.
+            let saved: ItemDetail
+            if let renamedFrom {
+                saved = try await client.putRenamedRichItem(vault: vault.reference, originalName: renamedFrom, input: input)
+            } else {
+                saved = try await client.putRichItem(vault: vault.reference, input: input)
+            }
+            if let renamedFrom {
+                try await client.deleteItem(vault: vault.reference, name: renamedFrom)
             }
             selectedItem = saved
             await loadVaultContents(vault)
@@ -1048,11 +1124,11 @@ public final class DernAppModel {
         await performBusyAction {
             testedRecoveryHandle = nil
             do {
-                let handle = try await client.manageRecoveryPasskey(
+                let outcome = try await client.manageRecoveryPasskey(
                     action: action, revision: revision, target: target,
                     settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
                 if action == .test {
-                    testedRecoveryHandle = handle
+                    testedRecoveryHandle = outcome.handle
                     return
                 }
                 if target != nil {
@@ -1060,7 +1136,7 @@ public final class DernAppModel {
                 }
                 recoveryPasskeys = try await client.recoveryPasskeys()
                 noticeMessage = target == nil ? "Passkey added. Test it on another device."
-                    : "Recovery updated. Save the new fingerprint independently."
+                    : Self.recoveryUpdatedNotice(failedVaults: outcome.failedVaults)
             } catch {
                 if action != .test {
                     recoveryPasskeys = nil
@@ -1076,15 +1152,29 @@ public final class DernAppModel {
         recoveryPasskeys = nil
         testedRecoveryHandle = nil
         await performBusyAction {
+            let failedVaults: [String]
             do {
-                try await client.replacePasskeys(count: count, settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
+                failedVaults = try await client.replacePasskeys(count: count, settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
             } catch {
                 trustAnchor = try? await client.trustAnchor()
                 throw error
             }
             await loadUnlockedWorkspace(syncNetwork: true)
-            noticeMessage = "Recovery credentials replaced and owned vault keys rotated."
+            noticeMessage = failedVaults.isEmpty
+                ? "Recovery credentials replaced and owned vault keys rotated."
+                : Self.recoveryUpdatedNotice(failedVaults: failedVaults)
         }
+    }
+
+    /// The recovery change has taken effect even when some owned vaults
+    /// could not be rotated, so name those rather than report a failure.
+    static func recoveryUpdatedNotice(failedVaults: [String]) -> String {
+        if failedVaults.isEmpty {
+            return "Recovery updated. Save the new fingerprint independently."
+        }
+        return "Recovery updated. Save the new fingerprint independently. "
+            + "These vaults were not rotated; rotate them again: "
+            + failedVaults.joined(separator: "; ")
     }
 
     // MARK: - Outbox & Conflicts
@@ -1240,11 +1330,19 @@ public final class DernAppModel {
         }
     }
 
-    public func exportDernBackup(password: String) async -> Data? {
+    /// Requires a fresh Secure Enclave unwrap or the current passphrase
+    /// before exporting: whoever asks also chooses the backup's password.
+    public func exportDernBackup(password: String, passphrase: String? = nil) async -> Data? {
+        recordUserActivity()
         busy = true
         defer { busy = false }
         do {
-            return try await client.exportDernBackup(backupPassword: password)
+            return try await withReauthorizedProtection(
+                passphrase: passphrase,
+                reason: "Confirm your identity before exporting an encrypted backup"
+            ) { protection in
+                try await client.exportDernBackup(protection: protection, backupPassword: password)
+            }
         } catch {
             handleError(error)
             return nil
@@ -1292,7 +1390,7 @@ public final class DernAppModel {
         }
         guard let passphrase, !passphrase.isEmpty else {
             throw SecureEnclaveError.userVerificationFailed(
-                "Enter your local unlock passphrase to authorize this export."
+                "Enter your local unlock passphrase to confirm."
             )
         }
         return try await body(.passphrase(passphrase: passphrase))
@@ -1300,10 +1398,12 @@ public final class DernAppModel {
 
     /// Requires a fresh local biometric/Secure Enclave unwrap or passphrase
     /// verification immediately before generating an unencrypted plaintext export.
+    /// A CSV export neutralises spreadsheet formulas unless `exactCsv` is set.
     public func exportPlaintextAfterReauth(
         format: String,
         passphrase: String? = nil,
-        acknowledgedRisk: Bool
+        acknowledgedRisk: Bool,
+        exactCsv: Bool = false
     ) async -> PlaintextExportResult? {
         guard acknowledgedRisk else {
             errorMessage = "Acknowledge the unencrypted export warning first."
@@ -1320,7 +1420,8 @@ public final class DernAppModel {
                 try await client.exportPlaintextReauth(
                     format: format,
                     protection: protection,
-                    acknowledgedRisk: acknowledgedRisk
+                    acknowledgedRisk: acknowledgedRisk,
+                    exactCsv: exactCsv
                 )
             }
         } catch {
@@ -1387,8 +1488,9 @@ public final class DernAppModel {
     }
 
     /// Permanently deletes all Dern data on the active account's PDS after
-    /// verifying `confirmDid`, revokes its session, and resets local state.
-    public func purgePdsAndReset(confirmDid: String) async {
+    /// verifying `confirmDid` and a fresh Secure Enclave unwrap or
+    /// `passphrase`, revokes its session, and resets local state.
+    public func purgePdsAndReset(confirmDid: String, passphrase: String? = nil) async {
         let trimmed = confirmDid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             errorMessage = "Type your account DID to confirm PDS deletion."
@@ -1400,7 +1502,12 @@ public final class DernAppModel {
         busy = true
         defer { busy = false }
         do {
-            let summary = try await client.purgePdsAndReset(confirmDid: trimmed, wipeLocal: true)
+            let summary = try await withReauthorizedProtection(
+                passphrase: passphrase,
+                reason: "Confirm your identity before deleting your Dern data"
+            ) { protection in
+                try await client.purgePdsAndReset(confirmDid: trimmed, protection: protection, wipeLocal: true)
+            }
             await completeLocalResetAfterPurge(summary: summary)
         } catch is CancellationError {
             // Ignored cleanly.

@@ -6,9 +6,11 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.util.Base64
+import android.util.TypedValue
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.annotation.RequiresApi
 import androidx.credentials.GetCredentialResponse
 import androidx.credentials.GetPasswordOption
@@ -34,9 +36,12 @@ import academy.rawkode.dern.autofill.SheetScaffold
 import academy.rawkode.dern.autofill.TrustedBrowsers
 import academy.rawkode.dern.autofill.dp
 import academy.rawkode.dern.autofill.hardenSheetWindow
+import academy.rawkode.dern.autofill.infoCard
 import academy.rawkode.dern.autofill.itemAvatar
 import academy.rawkode.dern.autofill.messageOf
+import academy.rawkode.dern.autofill.outlinedButton
 import academy.rawkode.dern.autofill.primaryButton
+import academy.rawkode.dern.autofill.rememberAppForLogin
 import academy.rawkode.dern.autofill.renderUnlockSheet
 import academy.rawkode.dern.autofill.subtitleText
 import academy.rawkode.dern.autofill.titleText
@@ -87,6 +92,7 @@ class CredentialGetActivity : FragmentActivity() {
         val itemNameOrId = intent.getStringExtra(EXTRA_ITEM)
         val credentialIdB64 = intent.getStringExtra(EXTRA_CRED_ID)
         val expectedUsername = intent.getStringExtra(EXTRA_USERNAME)
+        val confirmApp = intent.getBooleanExtra(EXTRA_CONFIRM_APP, false)
 
         val pkOption = getRequest.credentialOptions.filterIsInstance<GetPublicKeyCredentialOption>().firstOrNull()
         val pwOption = getRequest.credentialOptions.filterIsInstance<GetPasswordOption>().firstOrNull()
@@ -99,7 +105,7 @@ class CredentialGetActivity : FragmentActivity() {
         when {
             pkOption != null -> startPasskeyGetFlow(getRequest, pkOption, vault, itemNameOrId, credentialIdB64)
             pwOption != null && vault != null && itemNameOrId != null ->
-                startPasswordGetFlow(getRequest, vault, itemNameOrId, expectedUsername)
+                startPasswordGetFlow(getRequest, vault, itemNameOrId, expectedUsername, confirmApp)
             else -> failAndFinish(GetCredentialUnknownException("Unsupported credential option"))
         }
     }
@@ -396,17 +402,42 @@ class CredentialGetActivity : FragmentActivity() {
         vault: String,
         itemName: String,
         expectedUsername: String?,
+        confirmApp: Boolean,
     ) {
         val caller = CredentialOriginVerifier.inspectPasswordCaller(this, getRequest.callingAppInfo)
         if (caller.untrustedOriginSpoof) {
             failAndFinish(GetCredentialUnknownException("Untrusted caller attempted to specify an origin"))
             return
         }
+        val callerPackage = caller.packageName?.takeIf { it.isNotBlank() }
+        val callerCert = caller.certSha256s.firstOrNull()
+        if (confirmApp && (caller.webDomain != null || callerPackage == null || callerCert == null)) {
+            failAndFinish(GetCredentialUnknownException("Cannot verify the calling app"))
+            return
+        }
+        // The user confirms an unpinned app login once; it is pinned after.
+        var appConfirmed = !confirmApp
 
         suspend fun deliverPassword() {
             scaffold.setQuiet(true)
             try {
                 val detail = client.item(vault, itemName)
+                if (!appConfirmed && callerPackage != null && callerCert != null) {
+                    showConfirmUnverifiedApp(detail.name, callerPackage) {
+                        appConfirmed = true
+                        lifecycleScope.launch {
+                            try {
+                                rememberAppForLogin(app, client, detail, callerPackage, callerCert)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                // Filling still goes ahead; the next fill asks again.
+                            }
+                            deliverPassword()
+                        }
+                    }
+                    return
+                }
                 val fields = detail.fields.associate { it.key to it.value }
                 val username = listOf("username", "email", "user")
                     .firstNotNullOfOrNull { fields[it] }
@@ -465,6 +496,37 @@ class CredentialGetActivity : FragmentActivity() {
         }
     }
 
+    /**
+     * Asks before a login saved for [packageName] with no certificate pin goes
+     * to the caller: any app can claim a package name. [onConfirm] fills the
+     * login and pins it to the caller's certificate.
+     */
+    private fun showConfirmUnverifiedApp(itemName: String, packageName: String, onConfirm: () -> Unit) {
+        val colors = scaffold.colors
+        scaffold.setQuiet(false)
+        scaffold.setError(null)
+        scaffold.showContent { container ->
+            container.addView(titleText(this, colors, "Fill unverified app login?", errorColor = true))
+            val box = infoCard(this, colors, isError = true)
+            box.addView(
+                TextView(this).apply {
+                    text = "\"$itemName\" is saved for the app name $packageName without the app's " +
+                        "signing certificate, so Dern cannot tell this app from another one that uses the same name.\n\n" +
+                        "Fill only if this is the app you saved the login for. Dern then pins the login to this app."
+                    setTextColor(colors.onErrorContainer)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                },
+            )
+            container.addView(box)
+            container.addView(primaryButton(this, colors, "Fill & remember for this app") { onConfirm() })
+            container.addView(
+                outlinedButton(this, colors, "Cancel") {
+                    failAndFinish(GetCredentialCancellationException())
+                },
+            )
+        }
+    }
+
     private fun failAndFinish(ex: GetCredentialException) {
         val out = Intent()
         PendingIntentHandler.setGetCredentialException(out, ex)
@@ -478,6 +540,7 @@ class CredentialGetActivity : FragmentActivity() {
         private const val EXTRA_ITEM = "item"
         private const val EXTRA_CRED_ID = "credId"
         private const val EXTRA_USERNAME = "username"
+        private const val EXTRA_CONFIRM_APP = "confirmApp"
 
         fun unlockIntent(context: Context): Intent =
             Intent(context, CredentialGetActivity::class.java)
@@ -498,9 +561,11 @@ class CredentialGetActivity : FragmentActivity() {
             vault: String,
             itemName: String,
             username: String,
+            confirmApp: Boolean = false,
         ): Intent = Intent(context, CredentialGetActivity::class.java)
             .putExtra(EXTRA_VAULT, vault)
             .putExtra(EXTRA_ITEM, itemName)
             .putExtra(EXTRA_USERNAME, username)
+            .putExtra(EXTRA_CONFIRM_APP, confirmApp)
     }
 }

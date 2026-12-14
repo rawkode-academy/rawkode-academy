@@ -30,9 +30,7 @@ import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.IdentityEntry
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.LoginEntry
-import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.TotpEntry
-import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.core.autofillMatches
 import academy.rawkode.dern.core.autofillSaveTarget
@@ -57,6 +55,7 @@ class AutofillActivity : FragmentActivity() {
     private var keyboard: InlineSuggestionsRequest? = null
     private var wholeResponse = false
     private var generateMode = false
+    private var confirmApp = false
     private var targetDisplay: String = ""
     private var picked: PickedTarget? = null
 
@@ -133,6 +132,7 @@ class AutofillActivity : FragmentActivity() {
         }
         wholeResponse = intent.getBooleanExtra(EXTRA_WHOLE_RESPONSE, false)
         generateMode = intent.getBooleanExtra(EXTRA_GENERATE, false)
+        confirmApp = intent.getBooleanExtra(EXTRA_CONFIRM_APP, false)
         val vault = intent.getStringExtra(EXTRA_VAULT)
         val name = intent.getStringExtra(EXTRA_NAME)
         val fillKind = intent.getStringExtra(EXTRA_FILL_KIND) ?: KIND_LOGIN
@@ -200,6 +200,10 @@ class AutofillActivity : FragmentActivity() {
             return
         }
         val target = picked
+        if (target != null && confirmApp) {
+            showConfirmUnverifiedApp(target)
+            return
+        }
         if (target != null) {
             openPicked(target)
             return
@@ -455,7 +459,7 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun handleIdentityDelivery(item: ItemDetail) {
+    private fun handleIdentityDelivery(item: ItemDetail, reviewed: Boolean = false) {
         if (!form.hasIdentity) {
             scaffold.setQuiet(false)
             scaffold.setError("No identity or address fields detected on this screen.")
@@ -503,8 +507,69 @@ class AutofillActivity : FragmentActivity() {
             scaffold.setError("${item.name} has no fields that match this form.")
             return
         }
+        // A page can hide inputs with stylesheet opacity or clipping, which
+        // the view structure does not report. Before the most sensitive
+        // details leave, show everything the page is about to receive.
+        val sensitiveDetails = (!bday.isNullOrBlank() && form.identity.birthDateIds.isNotEmpty()) ||
+            (!docNumber.isNullOrBlank() && form.identity.docNumberIds.isNotEmpty()) ||
+            (!docExpiry.isNullOrBlank() && form.identity.docExpiryIds.isNotEmpty())
+        if (!reviewed && sensitiveDetails) {
+            val received = listOfNotNull(
+                "full name".takeIf { !fullName.isNullOrBlank() && form.identity.fullNameIds.isNotEmpty() },
+                "first name".takeIf { !firstName.isNullOrBlank() && form.identity.firstNameIds.isNotEmpty() },
+                "last name".takeIf { !lastName.isNullOrBlank() && form.identity.lastNameIds.isNotEmpty() },
+                "email".takeIf { !email.isNullOrBlank() && form.identity.emailIds.isNotEmpty() },
+                "phone".takeIf { !phone.isNullOrBlank() && form.identity.phoneIds.isNotEmpty() },
+                "street".takeIf { !street.isNullOrBlank() && form.identity.streetIds.isNotEmpty() },
+                "city".takeIf { !city.isNullOrBlank() && form.identity.cityIds.isNotEmpty() },
+                "region".takeIf { !region.isNullOrBlank() && form.identity.regionIds.isNotEmpty() },
+                "postal code".takeIf { !postalCode.isNullOrBlank() && form.identity.postalCodeIds.isNotEmpty() },
+                "country".takeIf { !country.isNullOrBlank() && form.identity.countryIds.isNotEmpty() },
+                "birth date".takeIf { !bday.isNullOrBlank() && form.identity.birthDateIds.isNotEmpty() },
+                "company".takeIf { !company.isNullOrBlank() && form.identity.companyIds.isNotEmpty() },
+                "document number".takeIf { !docNumber.isNullOrBlank() && form.identity.docNumberIds.isNotEmpty() },
+                "document expiry".takeIf { !docExpiry.isNullOrBlank() && form.identity.docExpiryIds.isNotEmpty() },
+            )
+            showConfirmIdentityFill(item, received)
+            return
+        }
         val dataset = Suggestions(this, form, keyboard).filled(item.name, fullName ?: email, values)
         finishWithDataset(dataset)
+    }
+
+    private fun showConfirmIdentityFill(item: ItemDetail, received: List<String>) {
+        val colors = scaffold.colors
+        scaffold.setError(null)
+        scaffold.showContent { container ->
+            container.addView(titleText(this, colors, "Fill these details?"))
+            val box = infoCard(this, colors)
+            box.addView(
+                TextView(this).apply {
+                    text = "${targetDisplay.ifEmpty { "This page" }} will receive from \"${item.name}\": " +
+                        received.joinToString(", ") + ".\n\n" +
+                        "Pages can include fields you cannot see. Fill only if the page asks for all of these."
+                    setTextColor(colors.onSurface)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                },
+            )
+            container.addView(box)
+            container.addView(
+                primaryButton(this, colors, "Fill") {
+                    handleIdentityDelivery(item, reviewed = true)
+                },
+            )
+            container.addView(
+                outlinedButton(this, colors, "Back") {
+                    val allLogins = logins
+                    if (allLogins != null) {
+                        val matches = autofillMatches(allLogins, form.webDomain, form.webScheme, form.packageName, certs)
+                        showChooser(allLogins, matches, cards, identities)
+                    } else {
+                        finish()
+                    }
+                },
+            )
+        }
     }
 
     private fun addTargetBanner(container: LinearLayout) {
@@ -603,13 +668,24 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun showManualFieldPicker(item: ItemDetail) {
+    /**
+     * Lists [item]'s fields for an unrecognised target field. A secret from an
+     * item saved elsewhere needs a confirmation, unless the user has just
+     * created the item in this sheet for this screen ([createdForTarget]),
+     * which is saved with no url when the app's certificate is unknown.
+     */
+    private fun showManualFieldPicker(item: ItemDetail, createdForTarget: Boolean = false) {
         val colors = scaffold.colors
         val choices = manualFieldChoices(item)
+        val matchesTarget = createdForTarget ||
+            item.matchesFillTarget(form.webDomain, form.webScheme, form.packageName, certs)
         scaffold.setError(null)
         scaffold.showContent { container ->
             container.addView(titleText(this, colors, item.name))
             container.addView(subtitleText(this, colors, "Choose a field to fill (${item.kind.removePrefix("#")})"))
+            if (!matchesTarget) {
+                container.addView(subtitleText(this, colors, "Saved for a different site/app"))
+            }
             if (choices.isEmpty()) {
                 container.addView(subtitleText(this, colors, "This item has no text fields to fill."))
             } else {
@@ -622,7 +698,18 @@ class AutofillActivity : FragmentActivity() {
                             subtitle = choice.preview,
                             leading = null,
                         ) {
-                            deliverManualField(item.name, choice)
+                            if (choice.sensitive && !matchesTarget) {
+                                renderSecretMismatchConfirm(
+                                    scaffold = scaffold,
+                                    itemName = item.name,
+                                    fieldLabel = choice.label,
+                                    target = targetDisplay.ifEmpty { form.packageName ?: "this screen" },
+                                    onFill = { deliverManualField(item.name, choice) },
+                                    onBack = { showManualFieldPicker(item, createdForTarget) },
+                                )
+                            } else {
+                                deliverManualField(item.name, choice)
+                            }
                         },
                     )
                 }
@@ -843,19 +930,61 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun showConfirmMismatch(entry: LoginEntry, onBack: () -> Unit) {
+    /**
+     * A login saved for this app's package without a certificate pin (as
+     * imports create them) is never a match: any app can claim a package
+     * name. Ask the user to confirm the app, which then pins the login to it.
+     */
+    private suspend fun showConfirmUnverifiedApp(target: PickedTarget) {
+        scaffold.showLoading()
+        val entry = try {
+            LoginIndex.get(client).firstOrNull { it.vault == target.vault && it.name == target.name }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+        // Whatever happens next, Back goes to the full chooser.
+        picked = null
+        confirmApp = false
+        if (entry == null) {
+            onUnlockedReady()
+            return
+        }
+        showConfirmMismatch(entry, unverifiedApp = true) {
+            lifecycleScope.launch { onUnlockedReady() }
+        }
+    }
+
+    private fun showConfirmMismatch(entry: LoginEntry, unverifiedApp: Boolean = false, onBack: () -> Unit) {
         val colors = scaffold.colors
-        val canRememberApp = !form.trustedBrowser && form.webDomain == null && !form.packageName.isNullOrBlank()
+        // Remember an app only with its signing certificate: an unpinned
+        // binding would vouch for any app that reuses the package name.
+        val canRememberApp = !form.trustedBrowser && form.webDomain == null &&
+            !form.packageName.isNullOrBlank() && certs.isNotEmpty()
         var busy = false
         scaffold.setError(null)
         scaffold.showContent { container ->
-            container.addView(titleText(this, colors, "Fill mismatched login?", errorColor = true))
+            container.addView(
+                titleText(
+                    this,
+                    colors,
+                    if (unverifiedApp) "Fill unverified app login?" else "Fill mismatched login?",
+                    errorColor = true,
+                ),
+            )
             val box = infoCard(this, colors, isError = true)
             box.addView(
                 TextView(this).apply {
-                    text = "\"${entry.name}\" is saved for ${entry.url ?: "no site or app"}.\n\n" +
-                        "The screen asking for credentials is ${targetDisplay.ifEmpty { form.packageName ?: "unknown" }}. " +
-                        "Filling a credential on the wrong site or app can expose your password."
+                    text = if (unverifiedApp) {
+                        "\"${entry.name}\" is saved for the app name ${form.packageName} without the app's " +
+                            "signing certificate, so Dern cannot tell this app from another one that uses the same name.\n\n" +
+                            "Fill only if this is the app you saved the login for. Remembering it pins the login to this app."
+                    } else {
+                        "\"${entry.name}\" is saved for ${entry.url ?: "no site or app"}.\n\n" +
+                            "The screen asking for credentials is ${targetDisplay.ifEmpty { form.packageName ?: "unknown" }}. " +
+                            "Filling a credential on the wrong site or app can expose your password."
+                    }
                     setTextColor(colors.onErrorContainer)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 },
@@ -880,34 +1009,9 @@ class AutofillActivity : FragmentActivity() {
                         try {
                             val detail = client.item(entry.vault, entry.name)
                             val pkg = form.packageName
-                            if (!form.trustedBrowser && !pkg.isNullOrBlank()) {
-                                val certSha256 = certs.firstOrNull()
-                                val saveTarget = autofillSaveTarget(null, null, pkg, certSha256)
-                                val primaryUrl = detail.fields.firstOrNull { it.key == "url" }?.value
-                                val existingUrls = detail.urls.map { it.url to it.mode }
-                                if (mergeAppUrlBinding(primaryUrl, existingUrls, saveTarget.url)) {
-                                    val updatedUrls = detail.urls + UrlBindingEntry(
-                                        url = saveTarget.url,
-                                        mode = "exact",
-                                        label = pkg,
-                                    )
-                                    client.queueOfflineWrite(
-                                        detail.vault, null, "save",
-                                        RichItemInput(
-                                            name = detail.name,
-                                            kind = detail.kind,
-                                            fields = detail.fields.filterNot { it.derived },
-                                            notes = detail.notes,
-                                            tags = detail.tags,
-                                            favorite = detail.favorite,
-                                            archived = detail.archived,
-                                            urls = updatedUrls,
-                                            sections = detail.sections,
-                                        ),
-                                    )
-                                    app.runtime.scheduleSync()
-                                    LoginIndex.clear()
-                                }
+                            val certSha256 = certs.firstOrNull()
+                            if (!form.trustedBrowser && !pkg.isNullOrBlank() && certSha256 != null) {
+                                rememberAppForLogin(app, client, detail, pkg, certSha256)
                             }
                             handleLoginDelivery(detail, includeTotp = null)
                         } catch (e: CancellationException) {
@@ -1070,7 +1174,10 @@ class AutofillActivity : FragmentActivity() {
                         passInput.editText.setText("")
                         if (form.hasManual) {
                             // Never guess which secret belongs in an unrecognised field.
-                            showManualFieldPicker(client.item(targetVault.reference, trimmedName))
+                            showManualFieldPicker(
+                                client.item(targetVault.reference, trimmedName),
+                                createdForTarget = true,
+                            )
                         } else {
                             deliverGenerated(trimmedName, username.ifEmpty { null }, password)
                         }
@@ -1232,6 +1339,7 @@ class AutofillActivity : FragmentActivity() {
         private const val EXTRA_WHOLE_RESPONSE = "wholeResponse"
         private const val EXTRA_KEYBOARD = "keyboard"
         private const val EXTRA_GENERATE = "generate"
+        private const val EXTRA_CONFIRM_APP = "confirmApp"
 
         private fun base(context: Context, form: LoginForm) =
             Intent(context, AutofillActivity::class.java)
@@ -1279,6 +1387,13 @@ class AutofillActivity : FragmentActivity() {
                 .putExtra(EXTRA_VAULT, vault)
                 .putExtra(EXTRA_NAME, name)
                 .putExtra(EXTRA_FILL_KIND, KIND_LOGIN)
+
+        /**
+         * Offers the login [vault]/[name], saved for this app's package with
+         * no certificate pin, behind a confirmation that pins it to the app.
+         */
+        fun confirmAppIntent(context: Context, form: LoginForm, vault: String, name: String): Intent =
+            fillIntent(context, form, vault, name).putExtra(EXTRA_CONFIRM_APP, true)
 
         fun fillCardIntent(context: Context, form: LoginForm, vault: String, name: String): Intent =
             base(context, form)
