@@ -59,6 +59,7 @@ mod outbox;
 mod passkeys;
 mod sponsor;
 mod totp;
+mod unlock_attempts;
 mod vaults;
 mod watchtower;
 
@@ -548,6 +549,9 @@ pub struct DernClient {
     /// flow that unlocks reads it when it starts, and refuses to publish its
     /// unlocked state when a lock ran in between.
     lock_generation: AtomicU64,
+    /// Serialises every check of an unlock secret, so parallel guesses
+    /// cannot slip past the persisted wrong-attempt count.
+    unlock_attempts: Mutex<()>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -567,6 +571,7 @@ impl DernClient {
             pending_oauth: Arc::new(PendingOAuthSlot::default()),
             pending_purge: Mutex::new(None),
             lock_generation: AtomicU64::new(0),
+            unlock_attempts: Mutex::new(()),
         })
     }
 
@@ -645,9 +650,9 @@ impl DernClient {
         let protection = Zeroizing::new(protection);
         let path = self.keyring_path();
         let protector = protection.protector()?;
-        let contents = tokio::task::spawn_blocking(move || Keyring::new(&path, protector).load())
-            .await
-            .map_err(|e| DernError::new(format!("unlock task failed: {e}")))??;
+        let contents = self
+            .check_unlock_secret(move || Keyring::new(&path, protector).load())
+            .await?;
         if contents.identity.is_none() {
             return Err(DernError::new(
                 "this device is not set up yet; pair it or recover it first",
@@ -787,7 +792,7 @@ impl DernClient {
         }
         let current_protector = current.protector()?;
         let new_protector = protection.protector()?;
-        tokio::task::spawn_blocking(move || {
+        self.check_unlock_secret(move || {
             // Rekeying opens the keyring with the protector it was given, so
             // a wrong current secret fails here before anything is written.
             Keyring::new(&path, current_protector).rekey(&new_protector, |contents| {
@@ -802,8 +807,7 @@ impl DernClient {
                 }
             })
         })
-        .await
-        .map_err(|e| DernError::new(format!("rekey task failed: {e}")))??;
+        .await?;
         *self
             .protection
             .lock()
@@ -1367,6 +1371,38 @@ impl DernClient {
         Ok(TursoTrustStore::open(&self.home.join("dern.db"), &contents.db_key).await?)
     }
 
+    /// Runs `open`, which opens the keyring with a secret the user gave, under
+    /// the persisted wrong-attempt limit: it refuses while a wait from earlier
+    /// wrong secrets runs, counts a secret that fails to decrypt the keyring,
+    /// and clears the count when one succeeds.
+    async fn check_unlock_secret<T: Send + 'static>(
+        &self,
+        open: impl FnOnce() -> dern_core::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _one_at_a_time = self.unlock_attempts.lock().await;
+        let attempts = unlock_attempts::UnlockAttempts::new(&self.home);
+        let wait = attempts.wait_remaining(SystemClock.now());
+        if wait > 0 {
+            return Err(DernError::new(format!(
+                "too many wrong attempts; try again in {wait} seconds"
+            )));
+        }
+        let opened = tokio::task::spawn_blocking(open)
+            .await
+            .map_err(|e| DernError::new(format!("keyring task failed: {e}")))?;
+        match opened {
+            Ok(value) => {
+                attempts.reset();
+                Ok(value)
+            }
+            Err(e @ dern_core::Error::Decrypt(_)) => {
+                attempts.record_failure(SystemClock.now());
+                Err(e.into())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The current lock generation, read by a flow before it starts work
     /// that ends in [`Self::activate`].
     fn lock_generation(&self) -> u64 {
@@ -1463,10 +1499,9 @@ impl DernClient {
             .into());
         }
         let protector = protection.protector()?;
-        let mut contents =
-            tokio::task::spawn_blocking(move || Keyring::new(&path, protector).load())
-                .await
-                .map_err(|e| DernError::new(format!("re-authentication task failed: {e}")))??;
+        let mut contents = self
+            .check_unlock_secret(move || Keyring::new(&path, protector).load())
+            .await?;
         contents.sync_active_profile();
         let has_active_profile = has_identity_for(&contents, &active_did);
         contents.zeroize();
@@ -2131,6 +2166,25 @@ mod tests {
                 .is_err(),
             "device keys are 32 bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn wrong_passphrases_make_later_unlocks_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let ring = client.keyring(&pass("pass")).unwrap();
+        ring.save(&ring.load().unwrap()).unwrap();
+        for _ in 0..unlock_attempts::FREE_ATTEMPTS {
+            let err = client.unlock(pass("guess")).await.unwrap_err();
+            assert!(!err.to_string().contains("too many wrong attempts"));
+        }
+        // Even the right passphrase waits now, and a new client for the same
+        // directory (an app restart) keeps the count.
+        let err = client.unlock(pass("pass")).await.unwrap_err();
+        assert!(err.to_string().contains("too many wrong attempts"), "{err}");
+        let restarted = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let err = restarted.unlock(pass("pass")).await.unwrap_err();
+        assert!(err.to_string().contains("too many wrong attempts"), "{err}");
     }
 
     #[tokio::test]
