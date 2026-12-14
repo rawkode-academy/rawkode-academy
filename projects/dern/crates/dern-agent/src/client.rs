@@ -414,8 +414,10 @@ impl AgentClient {
     }
 
     /// Like [`Self::sign_with_key`], for a relay that signs on behalf of
-    /// `requested_by`. The agent checks that process against its peer policy
-    /// and names it, with this relay, in the approval prompt.
+    /// `requested_by`. The agent believes the claim only when this relay runs
+    /// a trusted executable (by default the agent's own); it then checks that
+    /// process against its peer policy and names it, as unverified, after
+    /// this relay in the approval prompt.
     pub async fn sign_with_key_for(
         &mut self,
         key_id: impl Into<String>,

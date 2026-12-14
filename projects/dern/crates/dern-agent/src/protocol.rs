@@ -15,17 +15,61 @@ use crate::error::{AgentError, AgentErrorCode};
 use crate::ipc::PeerIdentity;
 use crate::ssh::SshIdentity;
 
-/// Longest forwarded executable path the agent accepts, in bytes.
-const MAX_FORWARDED_EXECUTABLE_BYTES: usize = 4096;
+/// Longest forwarded executable path or process name the agent accepts, in
+/// bytes. Short enough that an approval prompt shows it whole, so padding
+/// cannot push the verified relay out of view.
+const MAX_FORWARDED_FIELD_BYTES: usize = 256;
 
-/// Longest forwarded process name the agent accepts, in bytes.
-const MAX_FORWARDED_PROCESS_NAME_BYTES: usize = 256;
+/// Whether `text` is safe to show in an approval prompt: not empty, at most
+/// [`MAX_FORWARDED_FIELD_BYTES`] long, no control, format or bidirectional
+/// characters, no whitespace but single inner spaces.
+fn is_displayable_forwarded_field(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_FORWARDED_FIELD_BYTES
+        && !text.starts_with(' ')
+        && !text.ends_with(' ')
+        && !text.contains("  ")
+        && !text
+            .chars()
+            .any(|c| c.is_control() || (c.is_whitespace() && c != ' ') || is_format_character(c))
+}
+
+/// Unicode general category `Cf` (format characters), which includes the
+/// bidirectional overrides and isolates that reorder how text is shown, and
+/// the zero-width characters that hide text.
+fn is_format_character(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
 
 /// Process that asked a relay, such as the standalone SSH agent proxy, to
 /// make a request.
 ///
-/// The relay reports it and the agent cannot verify it, so the agent checks
-/// it against its peer policy and shows it beside the verified relay.
+/// The relay reports it and the agent cannot verify it. The agent honours it
+/// only from a trusted relay, checks it against its peer policy and shows it
+/// as unverified, after the verified relay.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ForwardedPeer {
@@ -41,7 +85,9 @@ pub struct ForwardedPeer {
 }
 
 impl ForwardedPeer {
-    /// Describes `peer` for forwarding to the agent.
+    /// Describes `peer` for forwarding to the agent, leaving out any field
+    /// the agent would refuse to show (too long, or with control, format or
+    /// bidirectional characters).
     #[must_use]
     pub fn from_peer(peer: &PeerIdentity) -> Self {
         Self {
@@ -49,23 +95,28 @@ impl ForwardedPeer {
             executable: peer
                 .executable
                 .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            process_name: peer.process_name.clone(),
+                .map(|path| path.to_string_lossy().into_owned())
+                .filter(|text| is_displayable_forwarded_field(text)),
+            process_name: peer
+                .process_name
+                .clone()
+                .filter(|text| is_displayable_forwarded_field(text)),
         }
     }
 
     /// Converts a forwarded requester into a [`PeerIdentity`], refusing
-    /// control characters (which could forge an approval prompt) and
-    /// oversized fields.
+    /// oversized fields and characters that could hide or reorder text in an
+    /// approval prompt.
     pub(crate) fn to_peer_identity(&self) -> crate::error::Result<PeerIdentity> {
-        fn checked(value: Option<&String>, limit: usize) -> crate::error::Result<Option<String>> {
+        fn checked(value: Option<&String>) -> crate::error::Result<Option<String>> {
             match value {
-                Some(text) if text.is_empty() || text.len() > limit => Err(
-                    AgentError::InvalidRequest("forwarded requester field out of bounds".into()),
-                ),
-                Some(text) if text.chars().any(char::is_control) => Err(
-                    AgentError::InvalidRequest("forwarded requester has control characters".into()),
-                ),
+                Some(text) if !is_displayable_forwarded_field(text) => {
+                    Err(AgentError::InvalidRequest(
+                        "forwarded requester field is too long or has characters that cannot \
+                         be shown safely"
+                            .into(),
+                    ))
+                }
                 other => Ok(other.cloned()),
             }
         }
@@ -73,9 +124,8 @@ impl ForwardedPeer {
             uid: None,
             gid: None,
             pid: self.pid,
-            executable: checked(self.executable.as_ref(), MAX_FORWARDED_EXECUTABLE_BYTES)?
-                .map(std::path::PathBuf::from),
-            process_name: checked(self.process_name.as_ref(), MAX_FORWARDED_PROCESS_NAME_BYTES)?,
+            executable: checked(self.executable.as_ref())?.map(std::path::PathBuf::from),
+            process_name: checked(self.process_name.as_ref())?,
         })
     }
 }
@@ -1215,7 +1265,8 @@ pub enum AgentRequest {
         #[serde(default)]
         flags: u32,
         /// Process a relay (the standalone SSH agent proxy) asks on behalf
-        /// of. Honoured only from a verified IPC peer.
+        /// of. Honoured only from a trusted relay executable, and shown as
+        /// unverified.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_by: Option<ForwardedPeer>,
     },
@@ -1589,5 +1640,74 @@ impl Zeroize for AgentResponse {
             Self::SshSignRaw { signature_b64 } => signature_b64.zeroize(),
             Self::NmhExchange(m) => m.zeroize(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ForwardedPeer, MAX_FORWARDED_FIELD_BYTES};
+
+    fn forwarded(executable: &str) -> ForwardedPeer {
+        ForwardedPeer {
+            pid: Some(1234),
+            executable: Some(executable.to_owned()),
+            process_name: None,
+        }
+    }
+
+    #[test]
+    fn forwarded_requester_accepts_an_ordinary_path() {
+        let peer = forwarded("/usr/bin/ssh").to_peer_identity().unwrap();
+        assert_eq!(
+            peer.executable.as_deref(),
+            Some(std::path::Path::new("/usr/bin/ssh"))
+        );
+        assert!(
+            forwarded("/Applications/Visual Studio Code.app/Contents/MacOS/Electron")
+                .to_peer_identity()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn forwarded_requester_refuses_text_that_could_hide_the_relay() {
+        let padded = format!("/usr/bin/ssh{}", " x".repeat(MAX_FORWARDED_FIELD_BYTES));
+        for hostile in [
+            // Right-to-left override and isolate reorder the prompt.
+            "/tmp/\u{202E}hss/nib/rsu/",
+            "/usr/bin/ssh\u{2067}",
+            // Zero-width and other format characters hide text.
+            "/usr/bin/s\u{200B}sh",
+            "/usr/bin/ssh\u{FEFF}",
+            "/usr/bin/ssh\u{E0041}",
+            // Line breaks, other whitespace and space padding.
+            "/usr/bin/ssh\nApproved",
+            "/usr/bin/ssh\u{2028}Approved",
+            "/usr/bin/ssh\u{00A0}",
+            "/usr/bin/ssh   ",
+            "/usr/bin/ssh  (pid 1)",
+            padded.as_str(),
+            "",
+        ] {
+            assert!(
+                forwarded(hostile).to_peer_identity().is_err(),
+                "{hostile:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarding_leaves_out_fields_the_agent_would_refuse() {
+        let peer = crate::ipc::PeerIdentity {
+            uid: Some(1000),
+            gid: Some(1000),
+            pid: Some(7),
+            executable: Some("/tmp/\u{202E}evil".into()),
+            process_name: Some("ssh".into()),
+        };
+        let forwarded = ForwardedPeer::from_peer(&peer);
+        assert_eq!(forwarded.executable, None);
+        assert_eq!(forwarded.process_name.as_deref(), Some("ssh"));
+        assert!(forwarded.to_peer_identity().is_ok());
     }
 }

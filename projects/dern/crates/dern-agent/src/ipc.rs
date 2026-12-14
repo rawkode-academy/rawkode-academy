@@ -64,12 +64,7 @@ impl PeerPolicy {
                     "peer executable path could not be verified against allowlist".into(),
                 ));
             };
-            let canonical_exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
-            let matched = allowed.iter().any(|cand| {
-                let canonical_cand = std::fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
-                canonical_cand == canonical_exe
-            });
-            if !matched {
+            if !executable_matches(exe, allowed) {
                 return Err(AgentError::Unauthorized(format!(
                     "peer executable {} is not in the allowed list",
                     exe.display()
@@ -78,6 +73,15 @@ impl PeerPolicy {
         }
         Ok(())
     }
+}
+
+/// Whether `executable` is one of `allowed`, comparing canonical paths.
+pub(crate) fn executable_matches(executable: &Path, allowed: &[PathBuf]) -> bool {
+    let canonical_exe =
+        std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
+    allowed.iter().any(|candidate| {
+        std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone()) == canonical_exe
+    })
 }
 
 /// Returns the default OS-appropriate IPC socket path or Named Pipe address.

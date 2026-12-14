@@ -1289,6 +1289,10 @@ pub struct AgentConfig {
     pub allowed_nmh_origins: ExtensionAllowlist,
     /// Optional peer executable allowlist on local IPC.
     pub peer_policy: PeerPolicy,
+    /// Executables trusted to sign SSH requests on behalf of another process
+    /// (the standalone SSH agent proxy). Defaults to the agent's own
+    /// executable, which is also what `dern ssh-agent` runs.
+    pub trusted_ssh_relays: Vec<PathBuf>,
     /// Whether Native Messaging sessions require 6-digit SAS pairing confirmation.
     pub require_nmh_pairing: bool,
 }
@@ -1312,6 +1316,7 @@ impl AgentConfig {
             clipboard_ttl: DEFAULT_CLIPBOARD_TTL,
             allowed_nmh_origins: ExtensionAllowlist::from_env_and_defaults(),
             peer_policy: PeerPolicy::default(),
+            trusted_ssh_relays: std::env::current_exe().ok().into_iter().collect(),
             require_nmh_pairing: true,
         }
     }
@@ -1712,19 +1717,19 @@ struct ServerConnHandles {
     state: Arc<Mutex<DaemonState>>,
 }
 
-/// Who asked for an SSH signature: the process itself, or a process served
-/// by a verified relay (`relayed_by`).
+/// Who asked for an SSH signature: the verified peer, and the process a
+/// trusted relay says it serves (`forwarded`), which the OS did not verify.
 #[derive(Clone, Copy, Default)]
 struct SshRequester<'a> {
     peer: Option<&'a PeerIdentity>,
-    relayed_by: Option<&'a PeerIdentity>,
+    forwarded: Option<&'a PeerIdentity>,
 }
 
 impl<'a> SshRequester<'a> {
     fn direct(peer: Option<&'a PeerIdentity>) -> Self {
         Self {
             peer,
-            relayed_by: None,
+            forwarded: None,
         }
     }
 }
@@ -1801,6 +1806,14 @@ fn resolve_ssh_signing_key(
 }
 
 impl ServerConnHandles {
+    /// Whether the OS-verified `relay` runs an executable trusted to forward
+    /// the process it serves.
+    fn is_trusted_ssh_relay(&self, relay: &PeerIdentity) -> bool {
+        relay.executable.as_deref().is_some_and(|executable| {
+            crate::ipc::executable_matches(executable, &self.config.trusted_ssh_relays)
+        })
+    }
+
     async fn serve_connection(self, mut stream: IpcStream) {
         let peer = stream.peer().clone();
         while let Ok(Some(req)) = stream.recv::<AgentRequest>().await {
@@ -1925,7 +1938,7 @@ impl ServerConnHandles {
             flags: effective_flags,
             payload_len: data.len(),
             peer: requester.peer.cloned(),
-            relayed_by: requester.relayed_by.cloned(),
+            forwarded_requester: requester.forwarded.cloned(),
         };
         if !self.ssh_sign_policy.authorize_ssh_sign(&policy_req).await? {
             return Err(AgentError::ActionDenied(
@@ -2295,23 +2308,33 @@ impl ServerConnHandles {
             } => {
                 let data = Zeroizing::new(decode_b64_any(&data_b64, "SSH raw sign data")?);
                 // A relay such as the standalone SSH agent proxy names the
-                // process it serves. Only a verified IPC peer may relay, the
-                // relayed process must pass the same peer policy, and both are
-                // shown to the approval policy.
-                let relayed = match (requested_by.as_ref(), peer) {
-                    (Some(forwarded), Some(_)) => {
+                // process it serves. Only a relay running a trusted executable
+                // (by default the agent's own) is believed; the forwarded
+                // process must pass the same peer policy, and the approval
+                // policy sees it as unverified, beside the verified relay.
+                let forwarded = match (requested_by.as_ref(), peer) {
+                    (Some(forwarded), Some(relay)) if self.is_trusted_ssh_relay(relay) => {
                         let requester = forwarded.to_peer_identity()?;
                         self.config.peer_policy.check(&requester)?;
                         Some(requester)
                     }
+                    (Some(_), _) if self.config.peer_policy.allowed_executables.is_some() => {
+                        // With an executable allow-list, a request through an
+                        // untrusted relay could reach the agent for a process
+                        // the list refuses, so it is refused too.
+                        return Err(AgentError::Unauthorized(
+                            "only a trusted relay may sign on behalf of another process; \
+                             restart dern-agent if it was upgraded"
+                                .into(),
+                        ));
+                    }
+                    // Any other process may claim a requester, so the claim is
+                    // ignored and the verified peer alone is judged and shown.
                     _ => None,
                 };
-                let requester = match relayed.as_ref() {
-                    Some(requester) => SshRequester {
-                        peer: Some(requester),
-                        relayed_by: peer,
-                    },
-                    None => SshRequester::direct(peer),
+                let requester = SshRequester {
+                    peer,
+                    forwarded: forwarded.as_ref(),
                 };
                 let sig = self
                     .sign_ssh_raw_by_selector(&key_id, &data, flags, requester)

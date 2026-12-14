@@ -2182,13 +2182,12 @@ async fn standalone_ssh_proxy_forwards_the_real_requester_to_the_agent() {
     {
         let seen = policy.seen.lock().unwrap();
         let request = seen.last().unwrap();
-        let relay = request
-            .relayed_by
-            .as_ref()
-            .expect("the proxy is named as relay");
+        // `peer` stays the process the OS verified: the proxy.
+        let relay = request.peer.as_ref().expect("the proxy is the peer");
         assert_eq!(relay.pid, Some(std::process::id()));
+        assert_eq!(relay.executable.as_deref(), Some(self_exe.as_path()));
         let requester = request
-            .peer
+            .forwarded_requester
             .as_ref()
             .expect("the real requester is forwarded");
         assert_eq!(requester.pid, Some(std::process::id()));
@@ -2231,6 +2230,113 @@ async fn standalone_ssh_proxy_forwards_the_real_requester_to_the_agent() {
     srv_task.await.unwrap().unwrap();
 }
 
+/// Starts an unlocked agent with one SSH key whose signing requests are
+/// recorded, and returns it with a connected client and the key.
+#[cfg(unix)]
+async fn start_recording_ssh_agent(
+    cfg: AgentConfig,
+) -> (
+    Arc<AgentServer>,
+    tokio::task::JoinHandle<dern_agent::Result<()>>,
+    AgentClient,
+    dern_agent::SshIdentity,
+    Arc<RecordingSshPolicy>,
+) {
+    let sock_path = cfg.socket_path.clone();
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let clip = ConcealedClipboard::new(Arc::new(MockClipboardBackend::new()), cfg.clipboard_ttl);
+    let (factory, _flag) = TestBackendFactory::new("pw");
+    let policy = Arc::new(RecordingSshPolicy::default());
+    let server = Arc::new(
+        AgentServer::with_components(
+            cfg,
+            clock,
+            clip,
+            Arc::new(factory),
+            Arc::new(InteractiveTestApproval),
+            Arc::new(NoopLockWatcher),
+            LockTrigger::new(),
+        )
+        .with_ssh_sign_policy(Arc::clone(&policy) as Arc<_>),
+    );
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let srv_task = {
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move { srv.serve_with_ready(Some(ready_tx)).await })
+    };
+    ready_rx.await.unwrap();
+    let mut client = AgentClient::connect(&sock_path).await.unwrap();
+    client.unlock_passphrase("pw", None, None).await.unwrap();
+    let vault = client.list_vaults().await.unwrap()[0].vault.clone();
+    let key = generate_ssh_ed25519(&SshKeyOptions {
+        comment: "relay@dern".into(),
+    })
+    .unwrap();
+    store_ssh_key(
+        &mut client,
+        &vault,
+        "relay-key",
+        &key.private_key_pem,
+        Some(&key.public_key),
+        false,
+    )
+    .await;
+    let identity = client.list_identities().await.unwrap().pop().unwrap();
+    (server, srv_task, client, identity, policy)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn untrusted_ipc_client_cannot_claim_to_sign_for_another_process() {
+    let forged = PeerIdentity {
+        uid: None,
+        gid: None,
+        pid: Some(1234),
+        executable: Some(PathBuf::from("/usr/bin/ssh")),
+        process_name: None,
+    };
+    let self_exe = std::env::current_exe().unwrap();
+
+    // Without an allow-list, a client that is not a trusted relay may still
+    // sign, but its claim is ignored: the policy sees only the verified peer.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AgentConfig::for_home(dir.path()).with_ssh_socket_path(None);
+    cfg.trusted_ssh_relays = vec![PathBuf::from("/nonexistent/dern")];
+    let (server, srv_task, mut client, identity, policy) = start_recording_ssh_agent(cfg).await;
+    client
+        .sign_with_key_for(&identity.fingerprint_sha256, b"claimed", 0, Some(&forged))
+        .await
+        .unwrap();
+    {
+        let seen = policy.seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        let peer = request.peer.as_ref().expect("the verified peer is kept");
+        assert_eq!(peer.executable.as_deref(), Some(self_exe.as_path()));
+        assert_eq!(request.forwarded_requester, None);
+    }
+    server.shutdown();
+    srv_task.await.unwrap().unwrap();
+
+    // With an allow-list, the claim from an untrusted relay is refused.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AgentConfig::for_home(dir.path()).with_ssh_socket_path(None);
+    cfg.peer_policy = PeerPolicy {
+        allowed_executables: Some(vec![self_exe.clone(), PathBuf::from("/usr/bin/ssh")]),
+    };
+    cfg.trusted_ssh_relays = vec![PathBuf::from("/nonexistent/dern")];
+    let (server, srv_task, mut client, identity, policy) = start_recording_ssh_agent(cfg).await;
+    let refused = client
+        .sign_with_key_for(&identity.fingerprint_sha256, b"claimed", 0, Some(&forged))
+        .await;
+    assert!(
+        matches!(refused, Err(AgentError::Unauthorized(_))),
+        "{refused:?}"
+    );
+    assert!(policy.seen.lock().unwrap().is_empty());
+    server.shutdown();
+    srv_task.await.unwrap().unwrap();
+}
+
 #[derive(Default)]
 struct RecordingApproval {
     summaries: Mutex<Vec<String>>,
@@ -2253,7 +2359,7 @@ impl ApprovalHandler for RecordingApproval {
 }
 
 #[tokio::test]
-async fn ssh_approval_prompt_names_the_requester_and_its_relay() {
+async fn ssh_approval_prompt_names_the_verified_relay_before_the_forwarded_requester() {
     let approval = Arc::new(RecordingApproval::default());
     let policy = dern_agent::ApprovalHandlerSshPolicy::new(Arc::clone(&approval) as Arc<_>);
     let process = |pid: u32, exe: &str| PeerIdentity {
@@ -2272,13 +2378,18 @@ async fn ssh_approval_prompt_names_the_requester_and_its_relay() {
         sshsig_namespace: None,
         flags: 0,
         payload_len: 32,
-        peer: Some(process(10, "/usr/bin/ssh")),
-        relayed_by: Some(process(20, "/usr/bin/dern")),
+        peer: Some(process(20, "/usr/bin/dern")),
+        forwarded_requester: Some(process(10, "/usr/bin/ssh")),
     };
     assert!(policy.authorize_ssh_sign(&request).await.unwrap());
     let summaries = approval.summaries.lock().unwrap();
+    // The verified relay comes first and the forwarded process is marked as
+    // unverified, so a forged requester cannot pass as the verified peer.
     assert!(
-        summaries[0].ends_with(" for /usr/bin/ssh (pid 10) via /usr/bin/dern (pid 20)"),
+        summaries[0].ends_with(
+            " for /usr/bin/dern (pid 20) on behalf of /usr/bin/ssh (pid 10) \
+             (unverified, reported by the relay)"
+        ),
         "{}",
         summaries[0]
     );
