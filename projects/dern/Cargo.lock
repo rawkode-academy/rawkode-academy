@@ -1411,6 +1411,7 @@ dependencies = [
  "dern-watchtower",
  "futures-util",
  "hmac 0.12.1",
+ "p256",
  "psl",
  "rand 0.8.8",
  "reqwest",

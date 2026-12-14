@@ -17,7 +17,7 @@ use dern_core::vault::VaultRef;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use crate::{DernClient, DernError, Protection, Result};
+use crate::{DernClient, DernError, Protection, ReauthTicket, Result};
 
 const ASSET_LINKS_MAX_BYTES: usize = 512 * 1024;
 const ASSET_LINKS_TIMEOUT: Duration = Duration::from_secs(8);
@@ -252,6 +252,67 @@ impl DernClient {
         Ok((*json).clone())
     }
 
+    /// [`Self::export_passkeys_cxf`] authorised by `reauth`, an
+    /// [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+    /// user's risk acknowledgement, instead of the unlock secret and a
+    /// separate acknowledgement flag.
+    pub async fn export_passkeys_cxf_with_reauth(
+        &self,
+        vault: Option<String>,
+        reauth: ReauthTicket,
+    ) -> Result<String> {
+        let started = self.lock_generation.start();
+        let json = async {
+            let (auth, _) = self
+                .authorize_export_with_reauth(ExportFormat::FidoCxf, &reauth)
+                .await?;
+            let engine = self.engine().await?;
+            export_passkeys_cxf_with(engine.as_ref(), vault.as_deref(), true, &auth).await
+        }
+        .await;
+        // Copied out of its wiped buffer only once no lock ran meanwhile.
+        let json = self.release(started, json).await?;
+        Ok((*json).clone())
+    }
+
+    /// [`Self::assert_passkey`] with the user-verified flag taken from a
+    /// proof instead of the caller's word: `presence_signature` is the
+    /// enrolled presence key's signature over
+    /// [`crate::passkey_user_verification_message`] of
+    /// `params.client_data_hash_b64`, made after a fresh biometric or
+    /// device-credential check. With a valid signature the assertion is
+    /// user-verified; with none it is not, whatever `params.user_verified`
+    /// says; an invalid signature, or one without a client data hash, fails
+    /// the call rather than quietly asserting without verification.
+    pub async fn assert_passkey_with_presence(
+        &self,
+        params: PasskeyAssertionParams,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<PasskeyAssertionResult> {
+        let mut params = params;
+        params.user_verified = match presence_signature {
+            None => false,
+            Some(signature) => {
+                let hash = params.client_data_hash_b64.as_deref().ok_or_else(|| {
+                    DernError::new("user verification needs the client data hash it vouches for")
+                })?;
+                let hash: [u8; 32] = decode_b64_any(hash, "client_data_hash_b64")?
+                    .try_into()
+                    .map_err(|_| {
+                        DernError::new("client_data_hash_b64 must decode to exactly 32 bytes")
+                    })?;
+                self.verify_presence(
+                    &dern_session::presence::user_verification_message(&hash),
+                    &signature,
+                )
+                .await?;
+                true
+            }
+        };
+        let engine = self.engine().await?;
+        assert_passkey_with(engine.as_ref(), params, true).await
+    }
+
     /// Imports passkey credentials from a FIDO Alliance CXF JSON document into
     /// `vault` as `#Passkey` items and returns their summaries.
     pub async fn import_passkeys_cxf(
@@ -282,6 +343,22 @@ impl DernClient {
             .delete_passkey(&vref, &item_name_or_id, cid.as_deref())
             .await?;
         Ok(())
+    }
+
+    /// [`Self::delete_passkey`] that needs `reauth`, a
+    /// [`crate::ReauthScope::DeletePasskey`] ticket, spent before anything
+    /// is deleted.
+    pub async fn delete_passkey_with_reauth(
+        &self,
+        vault: String,
+        item_name_or_id: String,
+        credential_id_b64: Option<String>,
+        reauth: ReauthTicket,
+    ) -> Result<()> {
+        self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::DeletePasskey)
+            .await?;
+        self.delete_passkey(vault, item_name_or_id, credential_id_b64)
+            .await
     }
 }
 

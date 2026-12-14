@@ -24,7 +24,7 @@ use dern_session::{Clock, Decision, Moment};
 use dern_store::{Keyring, StoredSessionPolicy};
 use zeroize::Zeroizing;
 
-use crate::{DernClient, DernError, DeviceStatus, Protection, Result, locked};
+use crate::{DernClient, DernError, DeviceStatus, Protection, ReauthTicket, Result, locked};
 
 /// The longest the idle task sleeps before it checks the deadline again.
 /// Its timer pauses while the device sleeps on some platforms, so it never
@@ -268,7 +268,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn now(&self) -> Moment {
+    pub(crate) fn now(&self) -> Moment {
         self.clock.now()
     }
 
@@ -522,6 +522,47 @@ impl DernClient {
 			})?;
             self.reauthenticate(&protection).await?;
         }
+        self.seal_session_policy(session, requested, generation)
+            .await
+    }
+
+    /// [`Self::set_session_policy`] with loosening authorised by `reauth`,
+    /// a [`crate::ReauthScope::LoosenPolicy`] ticket, instead of the unlock
+    /// secret. Tightening needs none, and a ticket passed with it is left
+    /// unspent.
+    pub async fn set_session_policy_with_reauth(
+        &self,
+        policy: SessionPolicy,
+        reauth: Option<ReauthTicket>,
+    ) -> Result<SessionPolicy> {
+        let session = self.require_session()?;
+        let requested = dern_session::SessionPolicy::from(policy);
+        let generation = self.lock_generation();
+        if self.unlocked_guard().await.is_none() {
+            return Err(locked());
+        }
+        let current = session.machine().policy();
+        if requested.is_looser_than(current) {
+            let reauth = reauth.ok_or_else(|| {
+                DernError::new("a longer idle timeout or background grace needs re-authentication")
+            })?;
+            self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::LoosenPolicy)
+                .await?;
+        }
+        self.seal_session_policy(session, requested, generation)
+            .await
+    }
+}
+
+impl DernClient {
+    /// Seals `requested` in the keyring and applies it, unless a lock ran
+    /// since `generation`.
+    async fn seal_session_policy(
+        &self,
+        session: &Session,
+        requested: dern_session::SessionPolicy,
+        generation: u64,
+    ) -> Result<SessionPolicy> {
         let protection = self
             .protection
             .lock()
@@ -556,9 +597,7 @@ impl DernClient {
         }
         Ok(requested.into())
     }
-}
 
-impl DernClient {
     /// [`DernClient::with_session`] on `clock`, for tests that move time by
     /// hand. Call it inside a Tokio runtime: it spawns the idle task.
     #[must_use]

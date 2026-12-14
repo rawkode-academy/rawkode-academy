@@ -1047,6 +1047,15 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func changeProtection(current: Protection, protection: Protection) async throws 
     
     /**
+     * [`Self::change_protection`] authorised by `reauth`, a
+     * [`ReauthScope::ChangeProtection`] ticket, instead of the current
+     * passphrase or device key: the keyring is re-sealed from the
+     * protection this unlocked session holds. The presence key and the
+     * session policy stay sealed in it.
+     */
+    func changeProtectionWithReauth(reauth: ReauthTicket, protection: Protection) async throws 
+    
+    /**
      * This account's devices (active and revoked, with vouch lineage).
      */
     func devices() async throws  -> [DeviceSummary]
@@ -1115,6 +1124,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * (`wipe_local = true`).
      */
     func purgePdsAndReset(confirmDid: String, protection: Protection, wipeLocal: Bool) async throws  -> PdsPurgeSummary
+    
+    /**
+     * [`Self::purge_pds_and_reset`] authorised by `reauth`, a
+     * [`ReauthScope::Purge`] ticket, instead of the unlock secret. The
+     * typed `confirm_did` is still checked.
+     */
+    func purgePdsAndResetWithReauth(confirmDid: String, reauth: ReauthTicket, wipeLocal: Bool) async throws  -> PdsPurgeSummary
     
     /**
      * Reuses a valid pending preview OAuth session for `confirm_did` (or runs
@@ -1310,6 +1326,12 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func exportDernBackup(protection: Protection, backupPassword: String) async throws  -> Data
     
     /**
+     * [`Self::export_dern_backup`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
+     */
+    func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String) async throws  -> Data
+    
+    /**
      * Exports all readable items as unencrypted `csv` or `json`, requiring
      * fresh local keyring re-authentication (`protection`) and explicit
      * plaintext risk acknowledgement.
@@ -1320,6 +1342,16 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * `exact_csv` is ignored for `json`.
      */
     func exportPlaintextReauth(format: String, protection: Protection, acknowledgedRisk: Bool, exactCsv: Bool) async throws  -> PlaintextExportResult
+    
+    /**
+     * [`Self::export_plaintext_reauth`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+     * user's risk acknowledgement ([`Self::begin_reauth`] with
+     * `acknowledged_risk`), instead of the unlock secret and a separate
+     * acknowledgement flag. A ticket without the acknowledgement is
+     * refused and spent.
+     */
+    func exportPlaintextWithReauth(format: String, reauth: ReauthTicket, exactCsv: Bool) async throws  -> PlaintextExportResult
     
     /**
      * Parses an import payload in memory and builds a dry-run preview against
@@ -1505,6 +1537,19 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func assertPasskey(params: PasskeyAssertionParams) async throws  -> PasskeyAssertionResult
     
     /**
+     * [`Self::assert_passkey`] with the user-verified flag taken from a
+     * proof instead of the caller's word: `presence_signature` is the
+     * enrolled presence key's signature over
+     * [`crate::passkey_user_verification_message`] of
+     * `params.client_data_hash_b64`, made after a fresh biometric or
+     * device-credential check. With a valid signature the assertion is
+     * user-verified; with none it is not, whatever `params.user_verified`
+     * says; an invalid signature, or one without a client data hash, fails
+     * the call rather than quietly asserting without verification.
+     */
+    func assertPasskeyWithPresence(params: PasskeyAssertionParams, presenceSignature: Data?) async throws  -> PasskeyAssertionResult
+    
+    /**
      * Creates a new `WebAuthn` passkey in `params.vault` (either as a standalone
      * `#Passkey` item or attached to `params.attach_to_login`).
      */
@@ -1517,12 +1562,27 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func deletePasskey(vault: String, itemNameOrId: String, credentialIdB64: String?) async throws 
     
     /**
+     * [`Self::delete_passkey`] that needs `reauth`, a
+     * [`crate::ReauthScope::DeletePasskey`] ticket, spent before anything
+     * is deleted.
+     */
+    func deletePasskeyWithReauth(vault: String, itemNameOrId: String, credentialIdB64: String?, reauth: ReauthTicket) async throws 
+    
+    /**
      * Exports passkey credentials from `vault` (or all vaults when `None`) as
      * a FIDO Alliance Credential Exchange Format (CXF) JSON document, requiring
      * fresh local keyring re-authentication (`protection`) and explicit risk
      * acknowledgement.
      */
     func exportPasskeysCxf(vault: String?, protection: Protection, acknowledgedRisk: Bool) async throws  -> String
+    
+    /**
+     * [`Self::export_passkeys_cxf`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+     * user's risk acknowledgement, instead of the unlock secret and a
+     * separate acknowledgement flag.
+     */
+    func exportPasskeysCxfWithReauth(vault: String?, reauth: ReauthTicket) async throws  -> String
     
     /**
      * Imports passkey credentials from a FIDO Alliance CXF JSON document into
@@ -1536,6 +1596,51 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * key material.
      */
     func listPasskeys(vault: String?, rpId: String?) async throws  -> [PasskeySummary]
+    
+    /**
+     * Issues a challenge for `scope` on the active account. Needs the app
+     * unlocked. For a plaintext or CXF export, show the risk warning first
+     * and pass `acknowledged_risk = true`: the acknowledgement belongs to
+     * the ticket and cannot be added later. Only [`ReauthScope::Export`]
+     * takes one.
+     */
+    func beginReauth(scope: ReauthScope, acknowledgedRisk: Bool) async throws  -> ReauthChallenge
+    
+    /**
+     * Answers the challenge `nonce` with `proof` and returns the ticket.
+     * A passphrase must open the keyring and counts against the
+     * wrong-secret limit; a presence signature must verify over the
+     * challenge's signed message with the enrolled presence key. A failed
+     * proof spends the challenge: begin again.
+     */
+    func completeReauth(nonce: Data, proof: ReauthProof) async throws  -> ReauthTicket
+    
+    /**
+     * Seals `public_key`, the public half of this device's presence key
+     * (an X.509 `SubjectPublicKeyInfo` or a SEC1 point), in the keyring,
+     * replacing any earlier one. Needs the app unlocked and the `current`
+     * passphrase or device key, which must open the keyring (and counts
+     * against the wrong-secret limit when it is a passphrase), so being
+     * unlocked alone never lets anyone enrol a key. Call it at set-up, and
+     * whenever the platform invalidated the old key.
+     */
+    func enrolPresenceKey(current: Protection, publicKey: Data) async throws 
+    
+    /**
+     * Whether the keyring holds a presence key. Needs the app unlocked.
+     */
+    func presenceKeyEnrolled() async throws  -> Bool
+    
+    /**
+     * Unlocks like [`DernClient::unlock_from`] and, with the same secret,
+     * seals `public_key` as this device's presence key when the keyring
+     * holds no key or another one. This is how a keyring sealed before
+     * presence keys existed enrols one, on its first unlock after the
+     * upgrade. A malformed key is refused before anything is opened; if
+     * sealing the key fails after the unlock, the client locks again and
+     * the call fails.
+     */
+    func unlockEnrollingPresenceKey(protection: Protection, origin: UnlockOrigin, publicKey: Data) async throws  -> AccountInfo
     
     /**
      * The main app went to the background. With the default grace of 0
@@ -1609,6 +1714,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?) async throws  -> SessionPolicy
     
     /**
+     * [`Self::set_session_policy`] with loosening authorised by `reauth`,
+     * a [`crate::ReauthScope::LoosenPolicy`] ticket, instead of the unlock
+     * secret. Tightening needs none, and a ticket passed with it is left
+     * unspent.
+     */
+    func setSessionPolicyWithReauth(policy: SessionPolicy, reauth: ReauthTicket?) async throws  -> SessionPolicy
+    
+    /**
      * The system is about to sleep. Always locks, whatever the policy and
      * whichever constructor made the client.
      */
@@ -1632,6 +1745,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func addDevice(ticket: String?, listener: SponsorListener) async throws  -> DeviceSummary
     
     /**
+     * [`Self::add_device`] that needs `reauth`, a
+     * [`crate::ReauthScope::AddDevice`] ticket, spent before any ticket is
+     * shown or the pairing mailbox is opened.
+     */
+    func addDeviceWithReauth(reauth: ReauthTicket, ticket: String?, listener: SponsorListener) async throws  -> DeviceSummary
+    
+    /**
      * Resolves a handle or DID and fetches the fingerprint it publishes,
      * for the user to compare before sharing with it.
      */
@@ -1649,6 +1769,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * nothing, if the account publishes a different key now.
      */
     func confirmAccount(did: String, fingerprint: String) async throws 
+    
+    /**
+     * [`Self::confirm_account`] that needs `reauth`, a
+     * [`crate::ReauthScope::ConfirmAccount`] ticket, spent before anything
+     * is pinned.
+     */
+    func confirmAccountWithReauth(did: String, fingerprint: String, reauth: ReauthTicket) async throws 
     
     /**
      * Creates a vault. A personal vault can never be shared. New vaults
@@ -1682,11 +1809,26 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func shareItem(vault: String, name: String, did: String, role: String, expiresIn: UInt64?) async throws  -> ShareInvite
     
     /**
+     * [`Self::share_item`] that needs `reauth`, a
+     * [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+     * role, as [`Self::share_vault_with_reauth`] does.
+     */
+    func shareItemWithReauth(vault: String, name: String, did: String, role: String, expiresIn: UInt64?, reauth: ReauthTicket?) async throws  -> ShareInvite
+    
+    /**
      * Shares a vault with a confirmed account as `role` (`reader`,
      * `writer` or `owner`), until `expires_in` seconds from now if given.
      * Lowering an existing role rotates the vault's key.
      */
     func shareVault(vault: String, did: String, role: String, expiresIn: UInt64?) async throws  -> ShareInvite
+    
+    /**
+     * [`Self::share_vault`] that needs `reauth`, a
+     * [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+     * role; other roles need none, and a ticket passed with one is left
+     * unspent.
+     */
+    func shareVaultWithReauth(vault: String, did: String, role: String, expiresIn: UInt64?, reauth: ReauthTicket?) async throws  -> ShareInvite
     
     /**
      * Removes members whose time is up, rotating the key if anyone was
@@ -1905,6 +2047,29 @@ open func changeProtection(current: Protection, protection: Protection)async thr
 }
     
     /**
+     * [`Self::change_protection`] authorised by `reauth`, a
+     * [`ReauthScope::ChangeProtection`] ticket, instead of the current
+     * passphrase or device key: the keyring is re-sealed from the
+     * protection this unlocked session holds. The presence key and the
+     * session policy stay sealed in it.
+     */
+open func changeProtectionWithReauth(reauth: ReauthTicket, protection: Protection)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_change_protection_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterTypeProtection_lower(protection)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * This account's devices (active and revoked, with vouch lineage).
      */
 open func devices()async throws  -> [DeviceSummary]  {
@@ -2105,6 +2270,27 @@ open func purgePdsAndReset(confirmDid: String, protection: Protection, wipeLocal
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_purge_pds_and_reset(
                         self.uniffiCloneHandle(),FfiConverterString.lower(confirmDid),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(wipeLocal)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePdsPurgeSummary_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::purge_pds_and_reset`] authorised by `reauth`, a
+     * [`ReauthScope::Purge`] ticket, instead of the unlock secret. The
+     * typed `confirm_did` is still checked.
+     */
+open func purgePdsAndResetWithReauth(confirmDid: String, reauth: ReauthTicket, wipeLocal: Bool)async throws  -> PdsPurgeSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_purge_pds_and_reset_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(confirmDid),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterBool.lower(wipeLocal)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -2712,6 +2898,26 @@ open func exportDernBackup(protection: Protection, backupPassword: String)async 
 }
     
     /**
+     * [`Self::export_dern_backup`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
+     */
+open func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_export_dern_backup_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterString.lower(backupPassword)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Exports all readable items as unencrypted `csv` or `json`, requiring
      * fresh local keyring re-authentication (`protection`) and explicit
      * plaintext risk acknowledgement.
@@ -2727,6 +2933,30 @@ open func exportPlaintextReauth(format: String, protection: Protection, acknowle
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_export_plaintext_reauth(
                         self.uniffiCloneHandle(),FfiConverterString.lower(format),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(acknowledgedRisk),FfiConverterBool.lower(exactCsv)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePlaintextExportResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::export_plaintext_reauth`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+     * user's risk acknowledgement ([`Self::begin_reauth`] with
+     * `acknowledged_risk`), instead of the unlock secret and a separate
+     * acknowledgement flag. A ticket without the acknowledgement is
+     * refused and spent.
+     */
+open func exportPlaintextWithReauth(format: String, reauth: ReauthTicket, exactCsv: Bool = false)async throws  -> PlaintextExportResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_export_plaintext_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(format),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterBool.lower(exactCsv)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -3378,6 +3608,33 @@ open func assertPasskey(params: PasskeyAssertionParams)async throws  -> PasskeyA
 }
     
     /**
+     * [`Self::assert_passkey`] with the user-verified flag taken from a
+     * proof instead of the caller's word: `presence_signature` is the
+     * enrolled presence key's signature over
+     * [`crate::passkey_user_verification_message`] of
+     * `params.client_data_hash_b64`, made after a fresh biometric or
+     * device-credential check. With a valid signature the assertion is
+     * user-verified; with none it is not, whatever `params.user_verified`
+     * says; an invalid signature, or one without a client data hash, fails
+     * the call rather than quietly asserting without verification.
+     */
+open func assertPasskeyWithPresence(params: PasskeyAssertionParams, presenceSignature: Data?)async throws  -> PasskeyAssertionResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_assert_passkey_with_presence(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyAssertionParams_lower(params),FfiConverterOptionData.lower(presenceSignature)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyAssertionResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Creates a new `WebAuthn` passkey in `params.vault` (either as a standalone
      * `#Passkey` item or attached to `params.attach_to_login`).
      */
@@ -3418,6 +3675,27 @@ open func deletePasskey(vault: String, itemNameOrId: String, credentialIdB64: St
 }
     
     /**
+     * [`Self::delete_passkey`] that needs `reauth`, a
+     * [`crate::ReauthScope::DeletePasskey`] ticket, spent before anything
+     * is deleted.
+     */
+open func deletePasskeyWithReauth(vault: String, itemNameOrId: String, credentialIdB64: String?, reauth: ReauthTicket)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_delete_passkey_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(itemNameOrId),FfiConverterOptionString.lower(credentialIdB64),FfiConverterTypeReauthTicket_lower(reauth)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Exports passkey credentials from `vault` (or all vaults when `None`) as
      * a FIDO Alliance Credential Exchange Format (CXF) JSON document, requiring
      * fresh local keyring re-authentication (`protection`) and explicit risk
@@ -3429,6 +3707,28 @@ open func exportPasskeysCxf(vault: String?, protection: Protection, acknowledged
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_export_passkeys_cxf(
                         self.uniffiCloneHandle(),FfiConverterOptionString.lower(vault),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(acknowledgedRisk)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::export_passkeys_cxf`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+     * user's risk acknowledgement, instead of the unlock secret and a
+     * separate acknowledgement flag.
+     */
+open func exportPasskeysCxfWithReauth(vault: String?, reauth: ReauthTicket)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_export_passkeys_cxf_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(vault),FfiConverterTypeReauthTicket_lower(reauth)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -3476,6 +3776,121 @@ open func listPasskeys(vault: String?, rpId: String?)async throws  -> [PasskeySu
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypePasskeySummary.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Issues a challenge for `scope` on the active account. Needs the app
+     * unlocked. For a plaintext or CXF export, show the risk warning first
+     * and pass `acknowledged_risk = true`: the acknowledgement belongs to
+     * the ticket and cannot be added later. Only [`ReauthScope::Export`]
+     * takes one.
+     */
+open func beginReauth(scope: ReauthScope, acknowledgedRisk: Bool = false)async throws  -> ReauthChallenge  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_begin_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeReauthScope_lower(scope),FfiConverterBool.lower(acknowledgedRisk)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeReauthChallenge_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Answers the challenge `nonce` with `proof` and returns the ticket.
+     * A passphrase must open the keyring and counts against the
+     * wrong-secret limit; a presence signature must verify over the
+     * challenge's signed message with the enrolled presence key. A failed
+     * proof spends the challenge: begin again.
+     */
+open func completeReauth(nonce: Data, proof: ReauthProof)async throws  -> ReauthTicket  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_complete_reauth(
+                        self.uniffiCloneHandle(),FfiConverterData.lower(nonce),FfiConverterTypeReauthProof_lower(proof)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeReauthTicket_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Seals `public_key`, the public half of this device's presence key
+     * (an X.509 `SubjectPublicKeyInfo` or a SEC1 point), in the keyring,
+     * replacing any earlier one. Needs the app unlocked and the `current`
+     * passphrase or device key, which must open the keyring (and counts
+     * against the wrong-secret limit when it is a passphrase), so being
+     * unlocked alone never lets anyone enrol a key. Call it at set-up, and
+     * whenever the platform invalidated the old key.
+     */
+open func enrolPresenceKey(current: Protection, publicKey: Data)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_enrol_presence_key(
+                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(current),FfiConverterData.lower(publicKey)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether the keyring holds a presence key. Needs the app unlocked.
+     */
+open func presenceKeyEnrolled()async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_presence_key_enrolled(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Unlocks like [`DernClient::unlock_from`] and, with the same secret,
+     * seals `public_key` as this device's presence key when the keyring
+     * holds no key or another one. This is how a keyring sealed before
+     * presence keys existed enrols one, on its first unlock after the
+     * upgrade. A malformed key is refused before anything is opened; if
+     * sealing the key fails after the unlock, the client locks again and
+     * the call fails.
+     */
+open func unlockEnrollingPresenceKey(protection: Protection, origin: UnlockOrigin, publicKey: Data)async throws  -> AccountInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_unlock_enrolling_presence_key(
+                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(protection),FfiConverterTypeUnlockOrigin_lower(origin),FfiConverterData.lower(publicKey)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeAccountInfo_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -3684,6 +4099,28 @@ open func setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?)
 }
     
     /**
+     * [`Self::set_session_policy`] with loosening authorised by `reauth`,
+     * a [`crate::ReauthScope::LoosenPolicy`] ticket, instead of the unlock
+     * secret. Tightening needs none, and a ticket passed with it is left
+     * unspent.
+     */
+open func setSessionPolicyWithReauth(policy: SessionPolicy, reauth: ReauthTicket?)async throws  -> SessionPolicy  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_set_session_policy_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeSessionPolicy_lower(policy),FfiConverterOptionTypeReauthTicket.lower(reauth)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeSessionPolicy_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * The system is about to sleep. Always locks, whatever the policy and
      * whichever constructor made the client.
      */
@@ -3750,6 +4187,27 @@ open func addDevice(ticket: String?, listener: SponsorListener)async throws  -> 
 }
     
     /**
+     * [`Self::add_device`] that needs `reauth`, a
+     * [`crate::ReauthScope::AddDevice`] ticket, spent before any ticket is
+     * shown or the pairing mailbox is opened.
+     */
+open func addDeviceWithReauth(reauth: ReauthTicket, ticket: String?, listener: SponsorListener)async throws  -> DeviceSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_add_device_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterOptionString.lower(ticket),FfiConverterTypeSponsorListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeDeviceSummary_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Resolves a handle or DID and fetches the fingerprint it publishes,
      * for the user to compare before sharing with it.
      */
@@ -3800,6 +4258,27 @@ open func confirmAccount(did: String, fingerprint: String)async throws   {
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_confirm_account(
                         self.uniffiCloneHandle(),FfiConverterString.lower(did),FfiConverterString.lower(fingerprint)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::confirm_account`] that needs `reauth`, a
+     * [`crate::ReauthScope::ConfirmAccount`] ticket, spent before anything
+     * is pinned.
+     */
+open func confirmAccountWithReauth(did: String, fingerprint: String, reauth: ReauthTicket)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_confirm_account_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(did),FfiConverterString.lower(fingerprint),FfiConverterTypeReauthTicket_lower(reauth)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_void,
@@ -3912,6 +4391,27 @@ open func shareItem(vault: String, name: String, did: String, role: String, expi
 }
     
     /**
+     * [`Self::share_item`] that needs `reauth`, a
+     * [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+     * role, as [`Self::share_vault_with_reauth`] does.
+     */
+open func shareItemWithReauth(vault: String, name: String, did: String, role: String, expiresIn: UInt64?, reauth: ReauthTicket?)async throws  -> ShareInvite  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_share_item_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(name),FfiConverterString.lower(did),FfiConverterString.lower(role),FfiConverterOptionUInt64.lower(expiresIn),FfiConverterOptionTypeReauthTicket.lower(reauth)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeShareInvite_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Shares a vault with a confirmed account as `role` (`reader`,
      * `writer` or `owner`), until `expires_in` seconds from now if given.
      * Lowering an existing role rotates the vault's key.
@@ -3922,6 +4422,28 @@ open func shareVault(vault: String, did: String, role: String, expiresIn: UInt64
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_share_vault(
                         self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(did),FfiConverterString.lower(role),FfiConverterOptionUInt64.lower(expiresIn)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeShareInvite_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::share_vault`] that needs `reauth`, a
+     * [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+     * role; other roles need none, and a ticket passed with one is left
+     * unspent.
+     */
+open func shareVaultWithReauth(vault: String, did: String, role: String, expiresIn: UInt64?, reauth: ReauthTicket?)async throws  -> ShareInvite  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_share_vault_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(did),FfiConverterString.lower(role),FfiConverterOptionUInt64.lower(expiresIn),FfiConverterOptionTypeReauthTicket.lower(reauth)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -10433,6 +10955,195 @@ public func FfiConverterTypePlannedImportVaultInfo_lift(_ buf: RustBuffer) throw
 
 
 /**
+ * A request for proof that the user is present.
+ */
+public struct ReauthChallenge: Equatable, Hashable {
+    /**
+     * The challenge's 32-byte nonce, passed back to
+     * [`DernClient::complete_reauth`].
+     */
+    public var nonce: Data
+    /**
+     * What the ticket will allow.
+     */
+    public var scope: ReauthScope
+    /**
+     * The account it is for: the active account when it was issued.
+     */
+    public var did: String
+    /**
+     * The exact bytes a presence key signs:
+     * `"dern-reauth-v1" || nonce || len(scope) || scope || did`, with a
+     * one-byte scope length. Sign these, never a message built in the app.
+     */
+    public var signedMessage: Data
+    /**
+     * Whether the user acknowledged the export's risk before it was
+     * issued. A plaintext or CXF export needs it.
+     */
+    public var acknowledgedRisk: Bool
+    /**
+     * How long the challenge, and the ticket it becomes, lasts, in
+     * seconds from when it was issued.
+     */
+    public var expiresInSecs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The challenge's 32-byte nonce, passed back to
+         * [`DernClient::complete_reauth`].
+         */nonce: Data, 
+        /**
+         * What the ticket will allow.
+         */scope: ReauthScope, 
+        /**
+         * The account it is for: the active account when it was issued.
+         */did: String, 
+        /**
+         * The exact bytes a presence key signs:
+         * `"dern-reauth-v1" || nonce || len(scope) || scope || did`, with a
+         * one-byte scope length. Sign these, never a message built in the app.
+         */signedMessage: Data, 
+        /**
+         * Whether the user acknowledged the export's risk before it was
+         * issued. A plaintext or CXF export needs it.
+         */acknowledgedRisk: Bool, 
+        /**
+         * How long the challenge, and the ticket it becomes, lasts, in
+         * seconds from when it was issued.
+         */expiresInSecs: UInt64) {
+        self.nonce = nonce
+        self.scope = scope
+        self.did = did
+        self.signedMessage = signedMessage
+        self.acknowledgedRisk = acknowledgedRisk
+        self.expiresInSecs = expiresInSecs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ReauthChallenge: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReauthChallenge: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReauthChallenge {
+        return
+            try ReauthChallenge(
+                nonce: FfiConverterData.read(from: &buf), 
+                scope: FfiConverterTypeReauthScope.read(from: &buf), 
+                did: FfiConverterString.read(from: &buf), 
+                signedMessage: FfiConverterData.read(from: &buf), 
+                acknowledgedRisk: FfiConverterBool.read(from: &buf), 
+                expiresInSecs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ReauthChallenge, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.nonce, into: &buf)
+        FfiConverterTypeReauthScope.write(value.scope, into: &buf)
+        FfiConverterString.write(value.did, into: &buf)
+        FfiConverterData.write(value.signedMessage, into: &buf)
+        FfiConverterBool.write(value.acknowledgedRisk, into: &buf)
+        FfiConverterUInt64.write(value.expiresInSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReauthChallenge_lift(_ buf: RustBuffer) throws -> ReauthChallenge {
+    return try FfiConverterTypeReauthChallenge.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReauthChallenge_lower(_ value: ReauthChallenge) -> RustBuffer {
+    return FfiConverterTypeReauthChallenge.lower(value)
+}
+
+
+/**
+ * A single-use permission for one scope and one account, for 60 seconds
+ * and until the next lock.
+ */
+public struct ReauthTicket: Equatable, Hashable {
+    /**
+     * The opaque value Rust redeems.
+     */
+    public var id: Data
+    /**
+     * What it allows.
+     */
+    public var scope: ReauthScope
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The opaque value Rust redeems.
+         */id: Data, 
+        /**
+         * What it allows.
+         */scope: ReauthScope) {
+        self.id = id
+        self.scope = scope
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ReauthTicket: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReauthTicket: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReauthTicket {
+        return
+            try ReauthTicket(
+                id: FfiConverterData.read(from: &buf), 
+                scope: FfiConverterTypeReauthScope.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ReauthTicket, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.id, into: &buf)
+        FfiConverterTypeReauthScope.write(value.scope, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReauthTicket_lift(_ buf: RustBuffer) throws -> ReauthTicket {
+    return try FfiConverterTypeReauthTicket.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReauthTicket_lower(_ value: ReauthTicket) -> RustBuffer {
+    return FfiConverterTypeReauthTicket.lower(value)
+}
+
+
+/**
  * Local platform assertion. Never log, persist or send this to a server.
  */
 public struct RecoveryAssertion: Equatable, Hashable {
@@ -14125,6 +14836,239 @@ public func FfiConverterTypeProtection_lift(_ buf: RustBuffer) throws -> Protect
 
 
 /**
+ * How the user proves they are present.
+ */
+
+public enum ReauthProof: Equatable, Hashable {
+    
+    /**
+     * The keyring's passphrase. Counts against the wrong-secret limit.
+     */
+    case passphrase(
+        /**
+         * The passphrase.
+         */passphrase: String
+    )
+    /**
+     * A signature over [`ReauthChallenge::signed_message`] by the enrolled
+     * presence key: P-256 ECDSA with SHA-256, DER or 64-byte `r || s`.
+     */
+    case presenceSignature(
+        /**
+         * The signature.
+         */signature: Data
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ReauthProof: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReauthProof: FfiConverterRustBuffer {
+    typealias SwiftType = ReauthProof
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReauthProof {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .passphrase(passphrase: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .presenceSignature(signature: try FfiConverterData.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ReauthProof, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .passphrase(passphrase):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(passphrase, into: &buf)
+            
+        
+        case let .presenceSignature(signature):
+            writeInt(&buf, Int32(2))
+            FfiConverterData.write(signature, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReauthProof_lift(_ buf: RustBuffer) throws -> ReauthProof {
+    return try FfiConverterTypeReauthProof.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReauthProof_lower(_ value: ReauthProof) -> RustBuffer {
+    return FfiConverterTypeReauthProof.lower(value)
+}
+
+
+
+/**
+ * What a re-authentication allows.
+ */
+
+public enum ReauthScope: Equatable, Hashable {
+    
+    /**
+     * A plaintext, CXF or backup export.
+     */
+    case export
+    /**
+     * Changing how the keyring is protected.
+     */
+    case changeProtection
+    /**
+     * Purging the account's PDS data.
+     */
+    case purge
+    /**
+     * Adding a device.
+     */
+    case addDevice
+    /**
+     * Granting the owner role.
+     */
+    case grantOwner
+    /**
+     * Pinning an account's trust anchor.
+     */
+    case confirmAccount
+    /**
+     * Loosening the session policy.
+     */
+    case loosenPolicy
+    /**
+     * Deleting a passkey.
+     */
+    case deletePasskey
+    /**
+     * Revoking a device.
+     */
+    case revokeDevice
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ReauthScope: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReauthScope: FfiConverterRustBuffer {
+    typealias SwiftType = ReauthScope
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReauthScope {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .export
+        
+        case 2: return .changeProtection
+        
+        case 3: return .purge
+        
+        case 4: return .addDevice
+        
+        case 5: return .grantOwner
+        
+        case 6: return .confirmAccount
+        
+        case 7: return .loosenPolicy
+        
+        case 8: return .deletePasskey
+        
+        case 9: return .revokeDevice
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ReauthScope, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .export:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .changeProtection:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .purge:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .addDevice:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .grantOwner:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .confirmAccount:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .loosenPolicy:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .deletePasskey:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .revokeDevice:
+            writeInt(&buf, Int32(9))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReauthScope_lift(_ buf: RustBuffer) throws -> ReauthScope {
+    return try FfiConverterTypeReauthScope.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReauthScope_lower(_ value: ReauthScope) -> RustBuffer {
+    return FfiConverterTypeReauthScope.lower(value)
+}
+
+
+
+/**
  * A single user-confirmed change to the signed recovery set.
  */
 
@@ -14637,6 +15581,30 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterData.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeReauthTicket: FfiConverterRustBuffer {
+    typealias SwiftType = ReauthTicket?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeReauthTicket.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeReauthTicket.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -15775,6 +16743,21 @@ public func verifyAndroidAssetLinks(rpId: String, packageName: String, certSha25
         )
 }
 /**
+ * The message a presence key signs to vouch for user verification in a
+ * passkey ceremony: `"dern-passkey-uv-v1" || client_data_hash`. Sign these
+ * bytes with the enrolled presence key, after a fresh biometric or
+ * device-credential check, and pass the signature to
+ * [`DernClient::assert_passkey_with_presence`].
+ */
+public func passkeyUserVerificationMessage(clientDataHash: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeDernError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_passkey_user_verification_message(
+        FfiConverterData.lower(clientDataHash),uniffiCallStatus
+    )
+})
+}
+/**
  * The limits and defaults of the session policy, as `dern-session`
  * enforces them.
  */
@@ -15845,6 +16828,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_func_verify_android_asset_links() != 4443) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_func_passkey_user_verification_message() != 37220) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_func_session_policy_limits() != 43949) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15864,6 +16850,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_change_protection() != 27520) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_change_protection_with_reauth() != 13594) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_devices() != 48392) {
@@ -15894,6 +16883,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_and_reset() != 61068) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_and_reset_with_reauth() != 30834) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_with_sign_in() != 15676) {
@@ -15986,7 +16978,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 7526) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup_with_reauth() != 60233) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_reauth() != 29256) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_with_reauth() != 34067) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_preview_import() != 60655) {
@@ -16088,19 +17086,43 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey() != 10490) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_with_presence() != 36970) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey() != 52382) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_delete_passkey() != 40814) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_delete_passkey_with_reauth() != 2897) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_export_passkeys_cxf() != 34281) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_passkeys_cxf_with_reauth() != 16339) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_import_passkeys_cxf() != 21654) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_list_passkeys() != 17735) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_begin_reauth() != 18384) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_complete_reauth() != 28102) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_enrol_presence_key() != 45919) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_presence_key_enrolled() != 28024) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_unlock_enrolling_presence_key() != 46154) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_app_backgrounded() != 64109) {
@@ -16133,6 +17155,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_set_session_policy() != 391) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_set_session_policy_with_reauth() != 11747) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_system_sleep() != 48408) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -16142,6 +17167,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_add_device() != 34318) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_add_device_with_reauth() != 61708) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_check_account() != 58279) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -16149,6 +17177,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_confirm_account() != 59300) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_confirm_account_with_reauth() != 29540) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_create_vault() != 9904) {
@@ -16166,7 +17197,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_share_item() != 17683) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_share_item_with_reauth() != 58624) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_share_vault() != 10984) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_share_vault_with_reauth() != 32102) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_sweep_vault() != 26128) {
