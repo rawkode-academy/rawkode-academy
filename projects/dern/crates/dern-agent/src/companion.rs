@@ -17,6 +17,10 @@
 //!   exact `http://localhost:<port>`, `http://127.0.0.1:<port>`, and
 //!   `http://[::1]:<port>` origins are allowed; when configured, only exact
 //!   matches from `allowed_origins` are accepted.
+//! * **Bounded connections:** At most [`MAX_COMPANION_CONNECTIONS`] connections
+//!   are served at once (extra ones are closed on accept), and the whole
+//!   request head must arrive within one 10 s deadline, so an unauthenticated
+//!   local caller cannot hold sockets open by trickling header bytes.
 //! * **Bounded & zeroized I/O:** Headers are capped at 16 KiB, request bodies
 //!   are bounded to `<= 1 MiB` ([`MAX_COMPANION_BODY_BYTES`]), `Transfer-Encoding`
 //!   and duplicate `Content-Length`/`Authorization`/`Origin` headers are
@@ -38,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -59,8 +63,28 @@ const MAX_COMPANION_HEADER_BYTES: usize = 16 * 1024;
 /// Maximum number of HTTP headers accepted in a single request.
 const MAX_COMPANION_HEADERS: usize = 64;
 
-/// Per-connection I/O timeout for local HTTP requests.
+/// Per-connection I/O timeout for local HTTP requests. It bounds the whole
+/// request head, and separately the whole request body.
 const COMPANION_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum number of companion connections served at the same time.
+pub const MAX_COMPANION_CONNECTIONS: usize = 64;
+
+/// Resource limits applied by [`CompanionBridgeServer::serve`].
+#[derive(Debug, Clone, Copy)]
+struct CompanionLimits {
+    max_connections: usize,
+    head_timeout: Duration,
+}
+
+impl Default for CompanionLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_COMPANION_CONNECTIONS,
+            head_timeout: COMPANION_IO_TIMEOUT,
+        }
+    }
+}
 
 /// Configuration for [`CompanionBridgeServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,20 +340,37 @@ impl CompanionBridgeServer {
     }
 
     /// Runs the HTTP/1.1 accept loop until `shutdown` becomes `true`.
-    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<()> {
+        self.serve_with_limits(shutdown, CompanionLimits::default())
+            .await
+    }
+
+    async fn serve_with_limits(
+        self,
+        mut shutdown: watch::Receiver<bool>,
+        limits: CompanionLimits,
+    ) -> Result<()> {
         let state = Arc::new(CompanionSharedState {
             bearer_token: self.bearer_token,
             auth_hmac_key: Zeroizing::new(random::<32>()),
             cors: self.cors,
             backend: self.backend,
+            head_timeout: limits.head_timeout,
         });
+        let connections = Arc::new(Semaphore::new(limits.max_connections));
         loop {
             tokio::select! {
                 accept_res = self.listener.accept() => {
-                    if let Ok((stream, peer_addr)) = accept_res && peer_addr.ip().is_loopback() {
+                    // Over the cap, the new socket is dropped (closed) at once
+                    // instead of being queued, since no token is checked yet.
+                    if let Ok((stream, peer_addr)) = accept_res
+                        && peer_addr.ip().is_loopback()
+                        && let Ok(permit) = Arc::clone(&connections).try_acquire_owned()
+                    {
                         let shared = Arc::clone(&state);
                         tokio::spawn(async move {
                             let _ = handle_connection(stream, &shared).await;
+                            drop(permit);
                         });
                     }
                 }
@@ -426,6 +467,8 @@ struct CompanionSharedState {
     auth_hmac_key: Zeroizing<[u8; 32]>,
     cors: CompanionCorsPolicy,
     backend: Arc<CompanionBackend>,
+    /// Deadline for the whole request head, counted from accept.
+    head_timeout: Duration,
 }
 
 fn validate_loopback_origin(raw: &str) -> Result<String> {
@@ -686,8 +729,11 @@ fn parse_http_head(header_bytes: &[u8]) -> Result<ParsedHttpHead> {
 async fn handle_connection(mut stream: TcpStream, state: &CompanionSharedState) -> Result<()> {
     let mut raw = Zeroizing::new(Vec::with_capacity(2048));
     let mut chunk = Zeroizing::new([0u8; 2048]);
+    // One deadline for the whole head: a timeout on each read would let a
+    // caller keep the connection open by sending a byte every few seconds.
+    let head_deadline = tokio::time::Instant::now() + state.head_timeout;
     let header_end = loop {
-        let read_res = tokio::time::timeout(COMPANION_IO_TIMEOUT, stream.read(&mut *chunk)).await;
+        let read_res = tokio::time::timeout_at(head_deadline, stream.read(&mut *chunk)).await;
         let n = match read_res {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(e.into()),
@@ -1204,6 +1250,82 @@ async fn send_http_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn spawn_limited_bridge(limits: CompanionLimits) -> (SocketAddr, watch::Sender<bool>) {
+        let server = CompanionBridgeServer::connect_to_agent(
+            CompanionBridgeConfig::new(),
+            "/nonexistent/dern-agent.sock",
+        )
+        .await
+        .unwrap();
+        let addr = server.addr();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::spawn(server.serve_with_limits(shutdown_rx, limits));
+        (addr, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn trickled_request_head_is_cut_off_at_one_deadline() {
+        let head_timeout = Duration::from_millis(300);
+        let (addr, _shutdown) = spawn_limited_bridge(CompanionLimits {
+            max_connections: 4,
+            head_timeout,
+        })
+        .await;
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        let started = tokio::time::Instant::now();
+        // Each byte arrives well inside the old per-read timeout.
+        let trickle = tokio::spawn(async move {
+            for byte in b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n" {
+                if writer.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let mut response = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), reader.read(&mut response))
+            .await
+            .expect("server closes a trickled head at its deadline")
+            .unwrap();
+        assert!(response[..read].starts_with(b"HTTP/1.1 408"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        trickle.abort();
+    }
+
+    #[tokio::test]
+    async fn connections_over_the_cap_are_closed_until_a_slot_frees() {
+        let (addr, _shutdown) = spawn_limited_bridge(CompanionLimits {
+            max_connections: 2,
+            head_timeout: Duration::from_secs(30),
+        })
+        .await;
+        let first = TcpStream::connect(addr).await.unwrap();
+        let _second = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut third = TcpStream::connect(addr).await.unwrap();
+        let mut buffer = [0u8; 16];
+        let closed = tokio::time::timeout(Duration::from_secs(2), third.read(&mut buffer))
+            .await
+            .expect("an over-cap connection is closed at once");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut fourth = TcpStream::connect(addr).await.unwrap();
+        fourth
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), fourth.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 503"));
+    }
 
     #[test]
     fn cors_policy_rejects_wildcards_null_and_spoofed_loopback_hosts() {
