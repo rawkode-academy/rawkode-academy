@@ -892,6 +892,12 @@ pub mod fido2 {
 
     /// FIDO2 `hmac-secret` driver backed by the `fido2-assert` CLI (from
     /// `libfido2-tools`) without any C library linkage in Dern.
+    ///
+    /// `fido2-assert` reads a PIN only from the terminal, so this driver
+    /// cannot pass the configured PIN itself. When a PIN is configured it
+    /// asks for user verification (`-v`): the authenticator then checks the
+    /// PIN that `fido2-assert` prompts for, and the assertion fails without
+    /// it, instead of the PIN being silently dropped.
     pub struct Fido2TokenCliDriver {
         device_path: Option<String>,
         runner: Arc<dyn CommandRunner>,
@@ -921,7 +927,7 @@ pub mod fido2 {
             rp_id: &str,
             credential_id: &[u8],
             salt: &[u8; 32],
-            _pin: Option<&str>,
+            pin: Option<&str>,
         ) -> Result<Zeroizing<[u8; 32]>> {
             // `fido2-assert -G -h` accepts line-oriented inputs:
             // 1. clientDataHash (base64, 32 bytes)
@@ -937,6 +943,11 @@ pub mod fido2 {
                 BASE64_STD.encode(salt),
             ));
             let mut args = vec!["-G", "-h"];
+            if pin.is_some() {
+                // A configured PIN means the caller wants user verification;
+                // never fall back to a touch-only assertion.
+                args.push("-v");
+            }
             let dev_owned;
             if let Some(dev) = &self.device_path {
                 dev_owned = dev.clone();

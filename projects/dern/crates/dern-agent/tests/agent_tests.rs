@@ -1249,6 +1249,37 @@ fn fido2_protector_and_multi_account_store() {
     );
 }
 
+#[test]
+fn fido2_cli_driver_requests_user_verification_when_a_pin_is_configured() {
+    use dern_agent::protectors::Fido2Driver as _;
+
+    let runner = Arc::new(MockRunner::new());
+    let driver = dern_agent::Fido2TokenCliDriver::with_runner(
+        Some("/dev/hidraw0".into()),
+        Arc::clone(&runner) as Arc<_>,
+    );
+    driver
+        .assert_hmac_secret("dern.rawkode.academy", &[0xBB; 16], &[0x11; 32], None)
+        .unwrap();
+    driver
+        .assert_hmac_secret(
+            "dern.rawkode.academy",
+            &[0xBB; 16],
+            &[0x11; 32],
+            Some("1234"),
+        )
+        .unwrap();
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].1, ["-G", "-h", "/dev/hidraw0"]);
+    assert_eq!(calls[1].1, ["-G", "-h", "-v", "/dev/hidraw0"]);
+    // The PIN is never put on the command line or on stdin.
+    for (_, args, stdin) in &calls {
+        assert!(!args.iter().any(|arg| arg.contains("1234")));
+        assert!(!stdin.as_deref().unwrap_or_default().contains("1234"));
+    }
+}
+
 #[tokio::test]
 async fn concealed_clipboard_auto_clears_and_respects_external_copies() {
     let backend = Arc::new(MockClipboardBackend::new());
