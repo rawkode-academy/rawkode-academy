@@ -54,9 +54,11 @@ CI runs the cuenv pipelines in `env.cue`: `pullRequest` and `default` run
 `advisories` runs `deny` and `desktopTauriDeny` daily. `iosBindings` fails
 when `ios/Generated` differs from what `scripts/ios.sh --bindings-only`
 generates, so commit the regenerated bindings with any change to a
-`dern-mobile` export. `desktopTauri` lints and tests the Tauri backend in
-`apps/desktop/src-tauri`, which is its own workspace. Run the first three
-before every commit:
+`dern-mobile` export. `desktopTauri` lints and tests the Tauri command layer
+in `apps/desktop/src-tauri`, which is its own workspace, without the
+`tauri-desktop` feature (that needs WebKitGTK); the backend it wraps,
+`crates/dern-desktop-core`, is tested by `test`. Run the first three before
+every commit:
 
 ```sh
 cuenv task fmt        # cargo fmt --all --check
