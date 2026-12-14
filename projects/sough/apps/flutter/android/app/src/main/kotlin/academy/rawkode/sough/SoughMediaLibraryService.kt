@@ -119,6 +119,7 @@ class SoughMediaLibraryService : MediaLibraryService() {
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && finished != null) {
                     serviceScope.launch(Dispatchers.IO) {
                         runCatching { runtime.consumeQueueEntry(finished) }
+                        (application as SoughApplication).queueChanged.emit(Unit)
                     }
                 }
                 val status = mediaItem?.mediaMetadata?.extras?.getInt(MediaConstants.EXTRAS_KEY_COMPLETION_STATUS)
@@ -145,6 +146,7 @@ class SoughMediaLibraryService : MediaLibraryService() {
                                     played = true,
                                 )
                                 runtime.consumeQueueEntry(epId)
+                                (application as SoughApplication).queueChanged.emit(Unit)
                             }
                         }
                     }
