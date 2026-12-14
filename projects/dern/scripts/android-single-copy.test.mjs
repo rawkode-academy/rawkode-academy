@@ -27,6 +27,12 @@ const packagePath = path => {
 
 const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex')
 
+// Each app declares its own launcher activity under the one class name the
+// shared module's settings, auto-lock and notifications point at
+// (MAIN_ACTIVITY_CLASS). The two files share that path but not their code:
+// the digest check below still fails on a copy.
+const perAppPaths = new Set(['academy/rawkode/dern/MainActivity.kt'])
+
 test('no Kotlin source exists in both apps/flutter/android and apps/android', () => {
   const sharedSources = kotlinSources(shared)
   assert.ok(sharedSources.length > 0, 'expected the shared Kotlin under apps/android')
@@ -35,7 +41,7 @@ test('no Kotlin source exists in both apps/flutter/android and apps/android', ()
   const sharedDigests = new Map(sharedSources.map(path => [digest(path), path]))
 
   for (const path of kotlinSources(flutter)) {
-    assert.ok(!sharedPaths.has(packagePath(path)),
+    assert.ok(perAppPaths.has(packagePath(path)) || !sharedPaths.has(packagePath(path)),
       `${relative(root, path)} is also in apps/android: keep one copy, in apps/android`)
     const copy = sharedDigests.get(digest(path))
     assert.equal(copy, undefined,

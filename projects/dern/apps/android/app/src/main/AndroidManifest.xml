@@ -13,5 +13,22 @@
         <meta-data
             android:name="asset_statements"
             android:resource="@string/asset_statements" />
+
+        <!-- The class name, singleTask and the configChanges list are the
+             Flutter app's: the autofill and credential settings point at
+             this name, and a rotation during a BiometricPrompt, a document
+             picker or a pairing code dialog must not recreate it. -->
+        <activity
+            android:name="academy.rawkode.dern.MainActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.Dern"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

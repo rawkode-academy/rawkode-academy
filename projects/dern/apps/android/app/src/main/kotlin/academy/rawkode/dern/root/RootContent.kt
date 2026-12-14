@@ -1,0 +1,138 @@
+package academy.rawkode.dern.root
+
+import academy.rawkode.dern.ui.secure.LocalSessionActivity
+import academy.rawkode.dern.ui.secure.LocalWindowProtection
+import academy.rawkode.dern.ui.secure.SessionActivity
+import academy.rawkode.dern.ui.secure.ShieldedContent
+import academy.rawkode.dern.ui.secure.WindowProtection
+import academy.rawkode.dern.ui.theme.DernTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+
+/** Test tags of the root graphs. */
+object RootTags {
+    const val ONBOARDING = "root-onboarding"
+    const val LOCK_SCREEN = "root-lock-screen"
+    const val UNLOCKED = "root-unlocked"
+}
+
+/**
+ * The whole main window: the theme, the window protection every Dern
+ * dialog reads, and the graph [state] picks, behind the privacy shield.
+ *
+ * The shield covers the window while [windowShielded] (the activity is not
+ * resumed, or not the focused window in multi-window), while the root waits
+ * for its first status, and between a lock and the first frame of the
+ * locked root ([RootUiState.epoch] behind [lockEpoch]).
+ */
+@Composable
+fun DernRoot(
+    state: RootUiState,
+    lockEpoch: Long,
+    windowShielded: Boolean,
+    captureAllowed: Boolean,
+    sessionActivity: SessionActivity,
+    onLock: () -> Unit,
+) {
+    val shielded = windowShielded || state.epoch != lockEpoch || state.root is Root.Loading
+    DernTheme {
+        WithoutInstanceState {
+            CompositionLocalProvider(
+                LocalWindowProtection provides WindowProtection(
+                    captureAllowed = captureAllowed,
+                    shieldVisible = shielded,
+                    lockEpoch = lockEpoch,
+                ),
+                LocalSessionActivity provides sessionActivity,
+            ) {
+                ShieldedContent(shielded = shielded, modifier = Modifier.fillMaxSize()) {
+                    when (val root = state.root) {
+                        Root.Loading -> Box(Modifier.fillMaxSize())
+                        Root.NotSetUp -> OnboardingGraph()
+                        Root.Locked -> LockScreen()
+                        is Root.Unlocked -> SessionScope(root.session) {
+                            UnlockedShell(session = root.session, onLock = onLock)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Keeps [content]'s `rememberSaveable` state in memory only: it survives
+ * recomposition but is never written to the activity's instance state, so
+ * no screen can leak a value to a saved `Bundle` by accident.
+ */
+@Composable
+internal fun WithoutInstanceState(content: @Composable () -> Unit) {
+    val registry = remember { SaveableStateRegistry(restoredValues = null) { true } }
+    CompositionLocalProvider(LocalSaveableStateRegistry provides registry, content = content)
+}
+
+/**
+ * Makes [session] the ViewModel store owner of [content], so every
+ * ViewModel created inside is cleared when the session ends. Draws nothing
+ * once the session has ended.
+ */
+@Composable
+private fun SessionScope(session: SessionHolder, content: @Composable () -> Unit) {
+    if (!session.isActive || session.backStack.isEmpty()) return
+    CompositionLocalProvider(LocalViewModelStoreOwner provides session, content = content)
+}
+
+/** The onboarding graph. Its screens (welcome, create, pair, recover) replace this placeholder. */
+@Composable
+private fun OnboardingGraph() {
+    RootPlaceholder(
+        title = "Welcome to Dern",
+        body = "Set up this device to get started.",
+        modifier = Modifier.testTag(RootTags.ONBOARDING),
+    )
+}
+
+/** The lock screen. Unlocking with the passphrase or the device key replaces this placeholder. */
+@Composable
+private fun LockScreen() {
+    RootPlaceholder(
+        title = "Dern is locked",
+        body = "Unlock to see your vaults.",
+        modifier = Modifier.testTag(RootTags.LOCK_SCREEN),
+    )
+}
+
+/** A screen still to be built: its title and a line of text. */
+@Composable
+internal fun RootPlaceholder(title: String, body: String, modifier: Modifier = Modifier) {
+    Surface(modifier = modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .safeDrawingPadding()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(text = title, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+            Text(text = body, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+        }
+    }
+}
