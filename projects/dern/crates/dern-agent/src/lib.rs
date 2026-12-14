@@ -39,8 +39,9 @@ pub use clipboard::{
     SystemClipboardBackend,
 };
 pub use companion::{
-    COMPANION_PROTOCOL_VERSION, CompanionBridgeConfig, CompanionBridgeHandle,
-    CompanionBridgeServer, CompanionCorsPolicy, CompanionHealth, MAX_COMPANION_BODY_BYTES,
+    COMPANION_PROOF_CONTEXT, COMPANION_PROTOCOL_VERSION, CompanionBridgeConfig,
+    CompanionBridgeHandle, CompanionBridgeServer, CompanionCorsPolicy, CompanionHealth,
+    MAX_COMPANION_BODY_BYTES, companion_server_proof,
 };
 pub use error::{AgentError, AgentErrorCode, Result};
 pub use ipc::{

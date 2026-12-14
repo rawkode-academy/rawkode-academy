@@ -11,6 +11,11 @@
 //!   bind and verifies `Authorization: Bearer <token>` on every `POST /v1/rpc`
 //!   request in constant time via `HMAC-SHA256` (`hmac::Mac::verify_slice`)
 //!   keyed by an ephemeral per-server 256-bit key.
+//! * **Server proof before secrets:** `GET /v1/health?nonce=<base64url>`
+//!   answers with `proof = HMAC-SHA256(token, context || nonce)`
+//!   ([`companion_server_proof`]). The web client sends a fresh nonce and
+//!   checks the proof before it sends the bearer token or a passphrase, so a
+//!   process that takes over the loopback port cannot collect them.
 //! * **Strict CORS allowlist:** Wildcard `*`, `"null"`, and non-allowlisted
 //!   origins are rejected with `403 Forbidden` (without emitting
 //!   `Access-Control-Allow-Origin`). When `allowed_origins` is empty, only
@@ -53,6 +58,15 @@ use crate::server::AgentServer;
 
 /// Companion bridge protocol identifier reported by `GET /v1/health`.
 pub const COMPANION_PROTOCOL_VERSION: &str = "dern-companion-v1";
+
+/// Domain-separation context for [`companion_server_proof`].
+pub const COMPANION_PROOF_CONTEXT: &[u8] = b"dern-companion-proof-v1";
+
+/// Smallest client nonce accepted on `GET /v1/health?nonce=` (16 bytes).
+const MIN_COMPANION_NONCE_BYTES: usize = 16;
+
+/// Largest client nonce accepted on `GET /v1/health?nonce=` (64 bytes).
+const MAX_COMPANION_NONCE_BYTES: usize = 64;
 
 /// Maximum request body size accepted by `POST /v1/rpc` (1 MiB).
 pub const MAX_COMPANION_BODY_BYTES: usize = 1024 * 1024;
@@ -196,6 +210,43 @@ pub struct CompanionHealth {
     pub protocol: String,
     /// Non-secret agent state (`"locked"`, `"unlocked"`, or `"unavailable"`).
     pub state: String,
+    /// Proof that the server holds the bearer token, present when the
+    /// request carried a nonce: [`companion_server_proof`] over that nonce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+}
+
+/// Computes the companion's proof that it holds `bearer_token`: base64url
+/// (no padding) of `HMAC-SHA256(key = bearer_token, COMPANION_PROOF_CONTEXT || nonce)`.
+///
+/// The web client sends a fresh random nonce and checks this in constant time
+/// before it sends the token or a passphrase to the loopback port.
+///
+/// # Panics
+///
+/// Never: HMAC accepts keys of any length.
+#[must_use]
+pub fn companion_server_proof(bearer_token: &str, nonce: &[u8]) -> String {
+    let mut mac = <Hmac<Sha256>>::new_from_slice(bearer_token.as_bytes())
+        .expect("HMAC accepts keys of any length");
+    mac.update(COMPANION_PROOF_CONTEXT);
+    mac.update(nonce);
+    BASE64_URL.encode(mac.finalize().into_bytes())
+}
+
+/// Reads the client nonce from the `GET /v1/health` query. No query means no
+/// proof was asked for; anything but a single well-formed `nonce` is refused.
+fn parse_proof_nonce(query: Option<&str>) -> std::result::Result<Option<Vec<u8>>, ()> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let encoded = query.strip_prefix("nonce=").ok_or(())?;
+    let nonce = BASE64_URL.decode(encoded).map_err(|_| ())?;
+    if (MIN_COMPANION_NONCE_BYTES..=MAX_COMPANION_NONCE_BYTES).contains(&nonce.len()) {
+        Ok(Some(nonce))
+    } else {
+        Err(())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -590,6 +641,7 @@ fn is_loopback_host_header(raw_host: &str) -> bool {
 struct ParsedHttpHead {
     method: String,
     path: String,
+    query: Option<String>,
     host: Option<String>,
     origin: Option<String>,
     authorization: Option<String>,
@@ -604,7 +656,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn parse_request_line(request_line: &str) -> Result<(String, String)> {
+fn parse_request_line(request_line: &str) -> Result<(String, String, Option<String>)> {
     let mut parts = request_line.split(' ');
     let method = parts
         .next()
@@ -630,8 +682,11 @@ fn parse_request_line(request_line: &str) -> Result<(String, String)> {
     {
         return Err(AgentError::Protocol("malformed HTTP request path".into()));
     }
-    let path = target.split('?').next().unwrap_or(target).to_owned();
-    Ok((method.to_owned(), path))
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query.to_owned())),
+        None => (target, None),
+    };
+    Ok((method.to_owned(), path.to_owned(), query))
 }
 
 fn parse_http_head(header_bytes: &[u8]) -> Result<ParsedHttpHead> {
@@ -641,7 +696,7 @@ fn parse_http_head(header_bytes: &[u8]) -> Result<ParsedHttpHead> {
     let request_line = lines
         .next()
         .ok_or_else(|| AgentError::Protocol("missing HTTP request line".into()))?;
-    let (method, path) = parse_request_line(request_line)?;
+    let (method, path, query) = parse_request_line(request_line)?;
 
     let mut host = None;
     let mut origin = None;
@@ -714,6 +769,7 @@ fn parse_http_head(header_bytes: &[u8]) -> Result<ParsedHttpHead> {
     Ok(ParsedHttpHead {
         method,
         path,
+        query,
         host,
         origin,
         authorization,
@@ -939,6 +995,22 @@ async fn handle_connection(mut stream: TcpStream, state: &CompanionSharedState) 
                 .await?;
                 return Ok(());
             }
+            let Ok(nonce) = parse_proof_nonce(head.query.as_deref()) else {
+                send_error_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    cors_origin.as_deref(),
+                    "bad_request",
+                    "nonce must be 16 to 64 bytes of unpadded base64url",
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            };
+            let proof = nonce
+                .as_deref()
+                .map(|nonce| companion_server_proof(&state.bearer_token, nonce));
             let (status_code, status_text, health) =
                 match state.backend.dispatch(AgentRequest::Status).await {
                     Ok(AgentResponse::Status(st)) => (
@@ -952,6 +1024,7 @@ async fn handle_connection(mut stream: TcpStream, state: &CompanionSharedState) 
                             } else {
                                 "locked".to_owned()
                             },
+                            proof,
                         },
                     ),
                     _ => (
@@ -961,6 +1034,7 @@ async fn handle_connection(mut stream: TcpStream, state: &CompanionSharedState) 
                             ok: false,
                             protocol: COMPANION_PROTOCOL_VERSION.to_owned(),
                             state: "unavailable".to_owned(),
+                            proof,
                         },
                     ),
                 };
@@ -1411,6 +1485,38 @@ mod tests {
         assert!(!is_loopback_host_header("localhost.evil.example:8080"));
         assert!(!is_loopback_host_header("127.0.0.1:0"));
         assert!(!is_loopback_host_header(""));
+    }
+
+    #[test]
+    fn server_proof_binds_token_and_nonce() {
+        let nonce = [7u8; 32];
+        let proof = companion_server_proof("token-a", &nonce);
+        assert_eq!(proof, companion_server_proof("token-a", &nonce));
+        assert_ne!(proof, companion_server_proof("token-b", &nonce));
+        assert_ne!(proof, companion_server_proof("token-a", &[8u8; 32]));
+        assert_eq!(BASE64_URL.decode(&proof).unwrap().len(), 32);
+        // Shared with the Flutter web client's test, so both sides agree.
+        assert_eq!(proof, "Ja6Oe5KmCiEfIygXfuuZNtEaJKvlKVIxKxNaW_bKJAY");
+    }
+
+    #[test]
+    fn proof_nonce_parsing_is_strict() {
+        let nonce = [1u8; 32];
+        let encoded = BASE64_URL.encode(nonce);
+        assert_eq!(parse_proof_nonce(None), Ok(None));
+        assert_eq!(
+            parse_proof_nonce(Some(&format!("nonce={encoded}"))),
+            Ok(Some(nonce.to_vec()))
+        );
+        assert!(parse_proof_nonce(Some("")).is_err());
+        assert!(parse_proof_nonce(Some("other=abc")).is_err());
+        assert!(parse_proof_nonce(Some(&format!("nonce={encoded}&x=1"))).is_err());
+        assert!(
+            parse_proof_nonce(Some(&format!("nonce={}", BASE64_URL.encode([1u8; 8])))).is_err()
+        );
+        assert!(
+            parse_proof_nonce(Some(&format!("nonce={}", BASE64_URL.encode([1u8; 65])))).is_err()
+        );
     }
 
     #[test]

@@ -35,8 +35,8 @@ use dern_agent::{
     MAX_COMPANION_BODY_BYTES, MAX_SSH_AGENT_FRAME_BYTES, NmhWireMessage, PairingCodeAction,
     PasskeyAssertionPayload, PasskeyCreatePayload, PutItemPayload, SSH_AGENT_FAILURE,
     SSH_AGENTC_EXTENSION, SshAgentServer, SshKeyAlgorithm, SshPrivateKey, SshSigHashAlgorithm,
-    SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod, compute_totp_now,
-    git_ssh_sign_config, git_ssh_sign_config_snippet, read_ssh_agent_frame,
+    SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod, companion_server_proof,
+    compute_totp_now, git_ssh_sign_config, git_ssh_sign_config_snippet, read_ssh_agent_frame,
     sign_git_commit_payload, ssh_agent_request_identities, ssh_agent_sign_request,
     ssh_socket_path_for_home, write_ssh_agent_frame,
 };
@@ -3871,6 +3871,30 @@ async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
     assert!(health.ok);
     assert_eq!(health.protocol, COMPANION_PROTOCOL_VERSION);
     assert_eq!(health.state, "locked");
+    assert_eq!(health.proof, None);
+
+    // The server proves it holds the token before a client sends it.
+    let nonce = [0x5au8; 32];
+    let proof_req = format!(
+        "GET /v1/health?nonce={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\n\r\n",
+        BASE64_URL.encode(nonce),
+        addr.port()
+    );
+    let (p_code, _, p_body) = raw_http_request(addr, proof_req.as_bytes()).await;
+    assert_eq!(p_code, 200);
+    let proved: CompanionHealth = serde_json::from_slice(&p_body).unwrap();
+    assert_eq!(proved.proof, Some(companion_server_proof(&token, &nonce)));
+    assert_ne!(
+        proved.proof,
+        Some(companion_server_proof("other-token", &nonce))
+    );
+
+    let bad_nonce_req = format!(
+        "GET /v1/health?nonce=short HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\n\r\n",
+        addr.port()
+    );
+    let (bad_code, _, _) = raw_http_request(addr, bad_nonce_req.as_bytes()).await;
+    assert_eq!(bad_code, 400);
 
     let unlock_json = serde_json::to_vec(&AgentRequest::Unlock {
         method: UnlockMethod::Passphrase {

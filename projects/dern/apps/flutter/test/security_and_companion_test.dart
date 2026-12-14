@@ -11,6 +11,24 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+/// Answers `GET /v1/health` as a companion holding [token] would, or with no
+/// proof when [token] is null (a process squatting the loopback port).
+http.Response _companionHealth(http.Request req, {required String? token}) {
+  final body = <String, dynamic>{
+    'ok': true,
+    'protocol': 'dern-companion-v1',
+    'state': 'unlocked',
+  };
+  final nonce = req.url.queryParameters['nonce'];
+  if (token != null && nonce != null) {
+    body['proof'] = WebCompanionBridge.expectedServerProof(
+      token,
+      base64Url.decode(base64Url.normalize(nonce)),
+    );
+  }
+  return http.Response(jsonEncode(body), 200);
+}
+
 class _FakeClipboard implements ClipboardPort {
   String? currentText;
   bool? lastSensitive;
@@ -127,14 +145,7 @@ void main() {
       final mockClient = MockClient((req) async {
         expect(req.headers['Cache-Control'], 'no-store');
         if (req.url.path == '/v1/health') {
-          return http.Response(
-            jsonEncode(<String, dynamic>{
-              'ok': true,
-              'protocol': 'dern-companion-v1',
-              'state': 'unlocked',
-            }),
-            200,
-          );
+          return _companionHealth(req, token: 'test-ephemeral-token');
         }
         expect(req.url.path, '/v1/rpc');
         expect(req.headers['Authorization'], 'Bearer test-ephemeral-token');
@@ -195,6 +206,59 @@ void main() {
       bridge.disconnect();
       expect(bridge.isConnected, isFalse);
       expect(() => bridge.vaults(), throwsA(isA<DernBridgeException>()));
+    });
+
+    test('server proof matches dern-agent', () {
+      // Same vector as `server_proof_binds_token_and_nonce` in dern-agent.
+      expect(
+        WebCompanionBridge.expectedServerProof('token-a', List<int>.filled(32, 7)),
+        'Ja6Oe5KmCiEfIygXfuuZNtEaJKvlKVIxKxNaW_bKJAY',
+      );
+    });
+
+    test('never sends the token or passphrase to a listener that cannot prove the token', () async {
+      String? healthToken = 'real-token';
+      final rpcBodies = <String>[];
+      final mockClient = MockClient((req) async {
+        if (req.url.path == '/v1/health') {
+          return _companionHealth(req, token: healthToken);
+        }
+        rpcBodies.add(req.body);
+        return http.Response(
+          jsonEncode(<String, dynamic>{'status': 'status', 'unlocked': false}),
+          200,
+        );
+      });
+
+      // A squatter that does not know the token gets nothing at connect.
+      healthToken = null;
+      final bridge = WebCompanionBridge(httpClient: mockClient);
+      await expectLater(
+        bridge.connect(baseUrl: 'http://127.0.0.1:4100', bearerToken: 'real-token'),
+        throwsA(isA<DernBridgeException>()),
+      );
+      expect(bridge.isConnected, isFalse);
+      expect(rpcBodies, isEmpty);
+
+      // A listener proving a different token is refused too.
+      healthToken = 'other-token';
+      await expectLater(
+        bridge.connect(baseUrl: 'http://127.0.0.1:4100', bearerToken: 'real-token'),
+        throwsA(isA<DernBridgeException>()),
+      );
+      expect(rpcBodies, isEmpty);
+
+      // The real companion connects; then the port changes hands before unlock.
+      healthToken = 'real-token';
+      await bridge.connect(baseUrl: 'http://127.0.0.1:4100', bearerToken: 'real-token');
+      expect(rpcBodies, hasLength(1));
+      healthToken = null;
+      await expectLater(
+        bridge.unlock(const KeyringProtection.passphrase('keyring-passphrase')),
+        throwsA(isA<DernBridgeException>()),
+      );
+      expect(rpcBodies, hasLength(1));
+      expect(rpcBodies.any((body) => body.contains('keyring-passphrase')), isFalse);
     });
   });
 

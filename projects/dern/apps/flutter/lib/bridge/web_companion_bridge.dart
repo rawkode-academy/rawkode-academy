@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import '../security/csprng.dart';
@@ -18,12 +19,40 @@ import 'models.dart';
 /// - In-memory-only bearer token (`Authorization: Bearer <token>`), NEVER written
 ///   to `localStorage`, `sessionStorage`, `IndexedDB`, or cookies.
 /// - `Cache-Control: no-store` on requests.
+/// - Server proof before secrets: before every request that carries the bearer
+///   token (and so before `unlock` sends a passphrase), the companion must
+///   answer a fresh nonce with `HMAC-SHA256(token, context || nonce)`. A
+///   process that took over the loopback port cannot, so it never sees them.
 class WebCompanionBridge implements DernBridge {
   WebCompanionBridge({
     http.Client? httpClient,
   }) : _http = httpClient ?? http.Client();
 
   static const String expectedProtocol = 'dern-companion-v1';
+
+  /// Domain-separation context of the companion's server proof; matches
+  /// `COMPANION_PROOF_CONTEXT` in `dern-agent`.
+  static const String serverProofContext = 'dern-companion-proof-v1';
+
+  /// The proof a companion holding [bearerToken] gives for [nonce]: unpadded
+  /// base64url of `HMAC-SHA256(key = token, serverProofContext || nonce)`.
+  static String expectedServerProof(String bearerToken, List<int> nonce) {
+    final mac = Hmac(sha256, utf8.encode(bearerToken))
+        .convert(<int>[...utf8.encode(serverProofContext), ...nonce]);
+    return _unpaddedBase64Url(mac.bytes);
+  }
+
+  static String _unpaddedBase64Url(List<int> bytes) =>
+      base64Url.encode(bytes).replaceAll('=', '');
+
+  static bool _constantTimeEquals(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+  }
 
   final http.Client _http;
   String? _baseUrl;
@@ -87,8 +116,32 @@ class WebCompanionBridge implements DernBridge {
   /// Queries `GET /v1/health` without persisting any secrets.
   Future<CompanionHealth> checkHealth(String rawBaseUrl) async {
     final base = validateLoopbackBaseUrl(rawBaseUrl);
+    final body = await _getHealth(Uri.parse('$base/v1/health'));
+    return _healthFromBody(body, base);
+  }
+
+  /// Makes the companion at [base] prove it holds [bearerToken] for a fresh
+  /// random nonce, before the token or any passphrase is sent to it.
+  Future<CompanionHealth> _verifyServer(String base, String bearerToken) async {
+    final nonce = Csprng.bytes(32);
+    final body = await _getHealth(
+      Uri.parse('$base/v1/health?nonce=${_unpaddedBase64Url(nonce)}'),
+    );
+    final proof = body['proof'];
+    final expected = expectedServerProof(bearerToken, nonce);
+    if (proof is! String ||
+        !_constantTimeEquals(utf8.encode(proof), utf8.encode(expected))) {
+      throw const DernBridgeException(
+        'The local companion could not prove it holds the bearer token, so nothing was sent to it. Restart dern-agent and use the token it prints.',
+        code: 'unauthorized',
+      );
+    }
+    return _healthFromBody(body, base);
+  }
+
+  Future<Map<String, dynamic>> _getHealth(Uri url) async {
     final resp = await _http.get(
-      Uri.parse('$base/v1/health'),
+      url,
       headers: const <String, String>{
         'Accept': 'application/json',
         'Cache-Control': 'no-store',
@@ -100,7 +153,10 @@ class WebCompanionBridge implements DernBridge {
         code: 'unavailable',
       );
     }
-    final body = jsonDecode(resp.body) as Map<String, dynamic>;
+    return jsonDecode(resp.body) as Map<String, dynamic>;
+  }
+
+  CompanionHealth _healthFromBody(Map<String, dynamic> body, String base) {
     final protocol = body['protocol'] as String? ?? '';
     if (protocol != expectedProtocol) {
       throw DernBridgeException(
@@ -131,7 +187,7 @@ class WebCompanionBridge implements DernBridge {
       );
     }
 
-    final health = await checkHealth(canonical);
+    final health = await _verifyServer(canonical, cleanToken);
     _baseUrl = canonical;
     _bearerToken = cleanToken;
 
@@ -165,6 +221,10 @@ class WebCompanionBridge implements DernBridge {
         code: 'unauthorized',
       );
     }
+
+    // The port may have changed hands since connect(): re-check the proof
+    // before the token (and any passphrase in [request]) leaves this page.
+    await _verifyServer(base, token);
 
     final resp = await _http.post(
       Uri.parse('$base/v1/rpc'),
