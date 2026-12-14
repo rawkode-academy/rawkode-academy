@@ -331,6 +331,9 @@ pub(crate) fn build_http_client(
         // Never follow redirects: OAuth and XRPC endpoints are fixed
         // by metadata, and a redirect could leak a DPoP-bound token or bypass SSRF guards.
         .redirect(reqwest::redirect::Policy::none())
+        // Ignore HTTP(S)_PROXY and ALL_PROXY: a proxy resolves the target name
+        // itself, so the SSRF DNS guard below would only ever see the proxy.
+        .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .dns_resolver(Arc::new(SsrfDnsResolver {
@@ -632,6 +635,49 @@ mod tests {
             .collect();
         assert_ne!(addrs, [] as [SocketAddr; 0]);
         assert!(addrs.iter().all(|a| a.ip().is_loopback()));
+    }
+
+    /// Set in the child process that [`client_ignores_proxy_environment`] starts.
+    const PROXY_PROBE_VARIABLE: &str = "DERN_TEST_PROXY_PROBE";
+
+    /// The client must connect directly, never through a proxy named in the
+    /// environment: a proxy resolves names itself and bypasses the SSRF DNS
+    /// guard. reqwest reads the proxy variables once per process, so the
+    /// request runs in a child test process with the variables set.
+    #[tokio::test]
+    async fn client_ignores_proxy_environment() {
+        if std::env::var_os(PROXY_PROBE_VARIABLE).is_some() {
+            let client = build_http_client(false).unwrap();
+            // The guard refuses this name before any connection. Through a
+            // proxy, the name would be sent to the proxy unchecked.
+            let request = client.get("https://metadata.google.internal/").send();
+            let _ = tokio::time::timeout(Duration::from_secs(5), request).await;
+            return;
+        }
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "endpoint::tests::client_ignores_proxy_environment",
+                "--test-threads=1",
+            ])
+            .env(PROXY_PROBE_VARIABLE, "1")
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("HTTP_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .status()
+            .unwrap();
+        assert!(status.success(), "probe process failed: {status}");
+        match proxy.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("the client sent a request through the environment proxy"),
+            Err(error) => panic!("proxy listener failed: {error}"),
+        }
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
