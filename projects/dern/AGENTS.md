@@ -47,9 +47,14 @@ its repository. When that rev changes, set `cargoLock.outputHashes` in
 reports.
 
 CI runs the cuenv pipelines in `env.cue`: `pullRequest` and `default` run
-`fmt`, `clippy`, `test`, `deny`, `quint` and `build`; `devnet` and `fuzz` run
-as their own jobs; `advisories` runs `deny` daily. Run the first three before
-every commit:
+`fmt`, `clippy`, `test`, `deny`, `desktopTauriDeny`, `quint`, `build`,
+`iosBindings` and `desktopTauri`; `devnet` and `fuzz` run as their own jobs;
+`advisories` runs `deny` and `desktopTauriDeny` daily. `iosBindings` fails
+when `ios/Generated` differs from what `scripts/ios.sh --bindings-only`
+generates, so commit the regenerated bindings with any change to a
+`dern-mobile` export. `desktopTauri` lints and tests the Tauri backend in
+`apps/desktop/src-tauri`, which is its own workspace. Run the first three
+before every commit:
 
 ```sh
 cuenv task fmt        # cargo fmt --all --check
