@@ -161,6 +161,7 @@ fn plaintext() -> impl Strategy<Value = ItemPlaintext> {
                 urls,
                 sections,
                 attachments,
+                origin: None,
             },
         )
 }

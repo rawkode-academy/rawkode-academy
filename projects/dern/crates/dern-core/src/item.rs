@@ -425,6 +425,11 @@ pub struct ItemPlaintext {
     /// Encrypted file attachments referenced by this item.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
+    /// The account that chose this content, when an owner re-encrypted a
+    /// non-owner's version in a key rotation. Owner-only rules treat the
+    /// item as that account's, not the re-encrypting owner's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 impl ItemPlaintext {
@@ -448,6 +453,7 @@ impl ItemPlaintext {
             urls: Vec::new(),
             sections: Vec::new(),
             attachments: Vec::new(),
+            origin: None,
         }
     }
 
@@ -527,6 +533,7 @@ impl Zeroize for ItemPlaintext {
         while let Some(mut att) = self.attachments.pop() {
             att.zeroize();
         }
+        self.origin.zeroize();
     }
 }
 

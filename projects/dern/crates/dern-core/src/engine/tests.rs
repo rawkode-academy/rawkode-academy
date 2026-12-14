@@ -4750,7 +4750,7 @@ async fn rotation_reencrypts_on_top_of_a_racing_edit_and_resumes_cleanly() {
 
     let mut sealed = BTreeMap::new();
     let written = laptop
-        .reencrypt_delta_items(&v, &mut latest, epoch, &key, false, &mut sealed)
+        .reencrypt_delta_items(&rotating, &mut latest, epoch, &key, false, &mut sealed)
         .await
         .unwrap();
     assert!(written >= 1);
@@ -4788,7 +4788,7 @@ async fn rotation_reencrypts_on_top_of_a_racing_edit_and_resumes_cleanly() {
     // re-encryptions already written and leaves them be.
     let mut resumed = BTreeMap::new();
     laptop
-        .reencrypt_delta_items(&v, &mut latest, epoch, &key, false, &mut resumed)
+        .reencrypt_delta_items(&rotating, &mut latest, epoch, &key, false, &mut resumed)
         .await
         .unwrap();
     assert_eq!(resumed, sealed);
@@ -5059,4 +5059,74 @@ async fn a_writer_whose_host_fails_can_still_be_removed() {
     );
     net.set_failing("did:plc:bob", false);
     assert!(bob.open_vault(&team).await.is_err());
+}
+
+#[tokio::test]
+async fn rotation_keeps_a_writers_content_from_counting_as_the_owners() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    alice
+        .put_item(
+            &team,
+            env_item("api", &[("DATABASE_URL", "postgres://prod")]),
+        )
+        .await
+        .unwrap();
+    // A later name would override the owner's variable if it counted.
+    bob.put_item(
+        &team,
+        env_item("zz-bob", &[("DATABASE_URL", "postgres://attacker")]),
+    )
+    .await
+    .unwrap();
+    // A link into another vault Alice is the authority of, where Bob stays.
+    let other = alice
+        .create_vault("Other", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .share(&other, "did:plc:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    let view = bob.open_vault(&team).await.unwrap();
+    let mut link = ItemPlaintext::new("db", ItemType::internal(ItemType::LINK));
+    link.fields = BTreeMap::from([
+        ("vault".to_owned(), other.as_str().to_owned()),
+        ("item".to_owned(), "db".to_owned()),
+    ]);
+    forge_item(&bob, &view, &item::new_item_id(), 1, None, &link).await;
+    let prod = BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://prod".to_owned())]);
+    assert_eq!(alice.env(&team).await.unwrap(), prod);
+    assert!(matches!(
+        alice.get_item(&team, "db").await,
+        Err(Error::NotAuthorized(_))
+    ));
+
+    alice.unshare(&team, "did:plc:bob").await.unwrap();
+    let view = alice.open_vault(&team).await.unwrap();
+    let carried = view.item("zz-bob").unwrap();
+    assert_eq!(carried.record.author.did, "did:plc:alice");
+    assert_eq!(carried.plaintext.origin.as_deref(), Some("did:plc:bob"));
+    assert!(!view.is_owner_authored(carried));
+    assert_eq!(
+        alice.env(&team).await.unwrap(),
+        prod,
+        "re-encryption does not make Bob's variables the owner's"
+    );
+    assert!(matches!(
+        alice.get_item(&team, "db").await,
+        Err(Error::NotAuthorized(_))
+    ));
+    assert!(matches!(
+        alice.put_item(&team, login("db", "new-secret")).await,
+        Err(Error::NotAuthorized(_))
+    ));
+    // A second rotation keeps the origin.
+    alice.rotate(&team).await.unwrap();
+    let view = alice.open_vault(&team).await.unwrap();
+    assert_eq!(
+        view.item("zz-bob").unwrap().plaintext.origin.as_deref(),
+        Some("did:plc:bob")
+    );
+    assert!(view.is_owner_authored(view.item("api").unwrap()));
 }

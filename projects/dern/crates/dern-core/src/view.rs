@@ -113,10 +113,16 @@ impl VaultView {
         })
     }
 
-    fn is_owner_authored(&self, item: &ViewItem) -> bool {
-        self.log
-            .role_during(&item.record.author.did, item.record.epoch)
-            == Some(Role::Owner)
+    /// Whether an owner chose `item`'s content: an owner wrote this
+    /// version, and it is not a non-owner's version an owner re-encrypted
+    /// in a key rotation.
+    #[must_use]
+    pub fn is_owner_authored(&self, item: &ViewItem) -> bool {
+        item.plaintext.origin.is_none()
+            && self
+                .log
+                .role_during(&item.record.author.did, item.record.epoch)
+                == Some(Role::Owner)
     }
 
     fn outranks(&self, candidate: &ViewItem, existing: &ViewItem) -> bool {
@@ -607,6 +613,8 @@ fn validate_item_plaintext(
     is_owner: bool,
     warnings: &mut Vec<String>,
 ) -> bool {
+    // A non-owner's content re-encrypted by an owner is still theirs.
+    let is_owner = is_owner && plaintext.origin.is_none();
     if matches!(
         plaintext.kind.as_str(),
         ItemType::CONFIG | ItemType::CONTACTS | ItemType::INDEX

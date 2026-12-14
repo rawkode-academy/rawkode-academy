@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Engine;
-use crate::membership::Role;
 use crate::ports::{Clock, Network, TrustStore};
 use crate::schema::{self, ConfigModule, ItemData};
 use crate::view::VaultView;
@@ -35,11 +34,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut protected: BTreeSet<String> = view.map_or_default(|v| {
             v.items()
                 .into_iter()
-                .filter(|(_, i)| {
-                    !i.plaintext.kind.is_internal()
-                        && v.log.role_during(&i.record.author.did, i.record.epoch)
-                            == Some(Role::Owner)
-                })
+                .filter(|(_, i)| !i.plaintext.kind.is_internal() && v.is_owner_authored(i))
                 .map(|(name, _)| name.to_owned())
                 .collect()
         });

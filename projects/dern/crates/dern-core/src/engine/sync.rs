@@ -1366,17 +1366,21 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// device of this account wrote meanwhile is never replaced: the vault is
     /// synced again and the item re-encrypted on top of it. A record that
     /// already holds exactly this re-encryption (a resumed rotation) counts
-    /// as written. Returns how many items were written, or stops early once
+    /// as written. A version a non-owner wrote keeps that account in its
+    /// `origin`. Returns how many items were written, or stops early once
     /// the vault is already in `epoch`.
     pub(super) async fn reencrypt_delta_items(
         &self,
-        vault: &VaultRef,
+        source: &VaultView,
         items: &mut BTreeMap<String, ViewItem>,
         epoch: u64,
         key: &VaultKey,
         flag_items: bool,
         sealed_sources: &mut BTreeMap<String, (u64, [u8; 32])>,
     ) -> Result<usize> {
+        // The log of any view of the vault says who could write each
+        // earlier epoch, which is all the source versions need.
+        let (vault, log) = (&source.vault, &source.log);
         let now = self.clock.now();
         let mut count = 0usize;
         let ids: Vec<String> = items.keys().cloned().collect();
@@ -1391,6 +1395,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     break;
                 }
                 let mut plaintext = cur.plaintext.clone();
+                // The new version is signed by this owner, but a non-owner
+                // chose its content: keep that, so owner-only rules (exported
+                // variables, links, name collisions) still refuse it.
+                if plaintext.origin.is_none()
+                    && log.role_during(&cur.record.author.did, cur.record.epoch)
+                        != Some(Role::Owner)
+                {
+                    plaintext.origin = Some(cur.record.author.did.clone());
+                }
                 plaintext.needs_rotation |=
                     flag_items && !plaintext.deleted && !plaintext.kind.is_internal();
                 if flag_items {
@@ -1522,7 +1535,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 }
                 *preserved_latest = merge_latest_items(Some(preserved_latest), &view.latest);
                 self.reencrypt_delta_items(
-                    &vault,
+                    &view,
                     preserved_latest,
                     epoch,
                     &key,
@@ -1552,7 +1565,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         merge_latest_items(Some(preserved_latest), &fresh_view.latest);
                     let delta = self
                         .reencrypt_delta_items(
-                            &vault,
+                            &fresh_view,
                             preserved_latest,
                             epoch,
                             &key,

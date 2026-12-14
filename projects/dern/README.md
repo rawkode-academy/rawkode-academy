@@ -146,7 +146,9 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
 - **Authority-only membership log & crash-resumable rotation.** Only the
   vault authority's devices sign `MembershipLog` entries. `Rotation` persists
   plans encrypted in `TursoTrustStore` before each step and performs a
-  pre-`Activating` delta re-sync so racing writes are never lost.
+  pre-`Activating` delta re-sync so racing writes are never lost. A
+  non-owner's item that the owner re-encrypts keeps its `origin`, so it still
+  counts as the non-owner's for owner-only rules.
 - **Rollback, type safety & environment hygiene.** `TursoTrustStore` pins
   monotonic item `(version, epoch, digest)` and `meta_heads` inside AEAD
   column blobs; non-owner items cannot shadow owner items or `.dern/config`;

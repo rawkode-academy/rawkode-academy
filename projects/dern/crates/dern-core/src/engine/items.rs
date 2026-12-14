@@ -440,11 +440,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     fn owner_item_names(view: &VaultView) -> BTreeSet<String> {
         view.items()
             .into_iter()
-            .filter(|(_, i)| {
-                !i.plaintext.kind.is_internal()
-                    && view.log.role_during(&i.record.author.did, i.record.epoch)
-                        == Some(Role::Owner)
-            })
+            .filter(|(_, i)| !i.plaintext.kind.is_internal() && view.is_owner_authored(i))
             .map(|(name, _)| name.to_owned())
             .collect()
     }
@@ -2189,9 +2185,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             view.items()
                 .values()
                 .filter(|i| i.plaintext.kind.as_str() == ItemType::ENV)
-                .filter(|i| {
-                    view.log.role_during(&i.record.author.did, i.record.epoch) == Some(Role::Owner)
-                })
+                .filter(|i| view.is_owner_authored(i))
                 .flat_map(|i| i.plaintext.fields.clone())
                 .collect()
         };
@@ -2309,9 +2303,7 @@ pub(super) fn trusted_link(
         return Ok(None);
     };
     let author = &item.record.author.did;
-    if view.log.role_during(author, item.record.epoch) != Some(Role::Owner)
-        || target.authority() != author
-    {
+    if !view.is_owner_authored(item) || target.authority() != author {
         return Err(Error::NotAuthorized(format!(
             "link {} was not written by the owner of its target",
             item.plaintext.name
