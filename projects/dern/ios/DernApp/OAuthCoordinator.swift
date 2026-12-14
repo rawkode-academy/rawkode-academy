@@ -20,9 +20,9 @@ public final class OAuthPresentationController: @unchecked Sendable {
 
     @MainActor
     public func openAuthSession(urlString: String, onCancel: (@Sendable () -> Void)? = nil) {
-        guard let url = URL(string: urlString),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
+        // Only https sign-in pages with a host and no user information, for
+        // the browser sheet and its fallback alike (`OAuthURLPolicy`).
+        guard let url = OAuthURLPolicy.allowedURL(urlString) else {
             return
         }
         #if canImport(UIKit)
