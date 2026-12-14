@@ -22,7 +22,7 @@ use dern_agent::nmh::{
 };
 use dern_agent::protectors::{
     AgentKeyringStore, CommandOutput, CommandRunner, Fido2HmacSecretProtector, InMemoryFido2Driver,
-    LinuxKeyringBackend, LinuxSecretServiceProtector, MacOsKeychainProtector,
+    KeychainStore, LinuxKeyringBackend, LinuxSecretServiceProtector, MacOsKeychainProtector,
     WindowsDpapiProtector,
 };
 use dern_agent::server::{
@@ -303,56 +303,6 @@ impl MockRunner {
         self.calls.lock().unwrap().clone()
     }
 
-    fn run_security(&self, args: &[&str], stdin_str: Option<String>) -> CommandOutput {
-        if args == ["-i"] {
-            let script = stdin_str.unwrap_or_default();
-            let parts: Vec<&str> = script.split_whitespace().collect();
-            let find = |flag: &str| {
-                parts
-                    .windows(2)
-                    .find(|w| w[0] == flag)
-                    .map(|w| w[1].to_owned())
-                    .unwrap()
-            };
-            self.store
-                .lock()
-                .unwrap()
-                .insert((find("-s"), find("-a")), find("-w"));
-            return CommandOutput {
-                status_code: 0,
-                stdout: zeroize::Zeroizing::new(Vec::new()),
-                stderr: String::new(),
-            };
-        }
-        if args.first() == Some(&"find-generic-password") {
-            let find = |flag: &str| {
-                args.windows(2)
-                    .find(|w| w[0] == flag)
-                    .map(|w| w[1].to_owned())
-                    .unwrap()
-            };
-            if let Some(v) = self
-                .store
-                .lock()
-                .unwrap()
-                .get(&(find("-s"), find("-a")))
-                .cloned()
-            {
-                return CommandOutput {
-                    status_code: 0,
-                    stdout: zeroize::Zeroizing::new(v.into_bytes()),
-                    stderr: String::new(),
-                };
-            }
-            return CommandOutput {
-                status_code: 44,
-                stdout: zeroize::Zeroizing::new(Vec::new()),
-                stderr: "The specified item could not be found in the keychain.".into(),
-            };
-        }
-        unreachable!("unexpected security args: {args:?}")
-    }
-
     fn run_secret_tool(&self, args: &[&str], stdin_str: Option<String>) -> CommandOutput {
         let find = |key: &str| {
             args.windows(2)
@@ -527,7 +477,6 @@ impl CommandRunner for MockRunner {
             });
         }
         Ok(match program {
-            "/usr/bin/security" => self.run_security(args, stdin_str),
             "secret-tool" => self.run_secret_tool(args, stdin_str),
             "keyctl" => self.run_keyctl(args, stdin_str),
             "powershell.exe" => self.run_powershell(args, stdin_str),
@@ -1098,18 +1047,137 @@ fn make_two_profile_contents() -> KeyringContents {
     contents
 }
 
+/// In-memory [`KeychainStore`]: bound items keyed by service, account and
+/// whether user presence is required; legacy items by service and account.
+#[derive(Default)]
+struct MemoryKeychain {
+    bound: Mutex<BTreeMap<(String, String, bool), Vec<u8>>>,
+    legacy: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+}
+
+impl KeychainStore for MemoryKeychain {
+    fn read_bound(
+        &self,
+        service: &str,
+        account: &str,
+        require_user_presence: bool,
+    ) -> dern_agent::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        Ok(self
+            .bound
+            .lock()
+            .unwrap()
+            .get(&(
+                service.to_owned(),
+                account.to_owned(),
+                require_user_presence,
+            ))
+            .cloned()
+            .map(zeroize::Zeroizing::new))
+    }
+
+    fn write_bound(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &[u8],
+        require_user_presence: bool,
+    ) -> dern_agent::Result<()> {
+        self.bound.lock().unwrap().insert(
+            (
+                service.to_owned(),
+                account.to_owned(),
+                require_user_presence,
+            ),
+            secret.to_vec(),
+        );
+        Ok(())
+    }
+
+    fn read_legacy(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> dern_agent::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        Ok(self
+            .legacy
+            .lock()
+            .unwrap()
+            .get(&(service.to_owned(), account.to_owned()))
+            .cloned()
+            .map(zeroize::Zeroizing::new))
+    }
+
+    fn delete_legacy(&self, service: &str, account: &str) -> dern_agent::Result<()> {
+        self.legacy
+            .lock()
+            .unwrap()
+            .remove(&(service.to_owned(), account.to_owned()));
+        Ok(())
+    }
+}
+
+#[test]
+fn macos_keychain_moves_a_legacy_security_cli_item_to_a_dern_bound_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = make_two_profile_contents();
+    let store = AgentKeyringStore::new(dir.path().join("mac-keyring.json"));
+
+    // Seal with a key, then pretend an older version left it in an item
+    // written by `/usr/bin/security`, which any same-user process can read.
+    let keychain = Arc::new(MemoryKeychain::default());
+    let sealer = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&keychain) as Arc<_>,
+    )
+    .unwrap();
+    store.save(&sealer, &contents).unwrap();
+    let key_hex = keychain.bound.lock().unwrap().pop_first().unwrap().1;
+    keychain.legacy.lock().unwrap().insert(
+        ("academy.rawkode.dern".to_owned(), "keyring".to_owned()),
+        key_hex.clone(),
+    );
+
+    let protector = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&keychain) as Arc<_>,
+    )
+    .unwrap();
+    let loaded = store.load(&protector).unwrap();
+    assert_eq!(loaded.db_key.expose(), contents.db_key.expose());
+
+    // The key now lives only in the Dern-bound, user-presence item.
+    assert!(keychain.legacy.lock().unwrap().is_empty());
+    assert_eq!(
+        keychain.bound.lock().unwrap().get(&(
+            "academy.rawkode.dern.bound".to_owned(),
+            "keyring".to_owned(),
+            true
+        )),
+        Some(&key_hex)
+    );
+    protector.clear_cached_key();
+    assert_eq!(
+        store.load(&protector).unwrap().db_key.expose(),
+        contents.db_key.expose()
+    );
+}
+
 #[test]
 fn os_key_protectors_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let contents = make_two_profile_contents();
 
-    // 1. macOS Keychain protector (secrets passed via stdin to `security -i`, never argv).
-    let mac_runner = Arc::new(MockRunner::new());
-    let mac = MacOsKeychainProtector::with_runner(
+    // 1. macOS Keychain protector, through an in-memory keychain.
+    let mac_keychain = Arc::new(MemoryKeychain::default());
+    let mac = MacOsKeychainProtector::with_store(
         "academy.rawkode.dern",
         "personal",
         true,
-        Arc::clone(&mac_runner) as Arc<_>,
+        Arc::clone(&mac_keychain) as Arc<_>,
     )
     .unwrap();
     let store = AgentKeyringStore::new(dir.path().join("mac-keyring.json"));
@@ -1122,13 +1190,20 @@ fn os_key_protectors_round_trip() {
     let loaded_mac = store.load(&mac).unwrap();
     assert_eq!(loaded_mac.db_key.expose(), contents.db_key.expose());
     assert_eq!(AgentKeyringStore::list_profiles(&loaded_mac).len(), 2);
-    assert!(mac_runner.calls().iter().any(|(prog, args, stdin)| {
-        prog == "/usr/bin/security"
-            && *args == ["-i"]
-            && stdin
-                .as_deref()
-                .is_some_and(|s| s.contains("add-generic-password"))
-    }));
+    assert!(mac_keychain.legacy.lock().unwrap().is_empty());
+    assert_eq!(
+        mac_keychain
+            .bound
+            .lock()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        [&(
+            "academy.rawkode.dern.bound".to_owned(),
+            "personal".to_owned(),
+            true
+        )]
+    );
 
     // 2. Linux Secret Service + Auto fallback to keyctl when secret-tool fails.
     let linux_runner = Arc::new(MockRunner::new());

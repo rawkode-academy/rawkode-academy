@@ -5,7 +5,7 @@
 //!   client with idle TTL, monotonic vs. wall-clock suspend/sleep-jump
 //!   detection, OS sleep/screen-lock watchers, and immediate secret zeroization
 //!   on lock.
-//! * [`protectors`]: Pure-Rust OS keychain (`MacOsKeychainProtector`), Linux
+//! * [`protectors`]: macOS Keychain (`MacOsKeychainProtector`), Linux
 //!   Secret Service / `keyctl` (`LinuxSecretServiceProtector`), Windows DPAPI
 //!   (`WindowsDpapiProtector`), FIDO2 `hmac-secret` (`Fido2HmacSecretProtector`),
 //!   and multi-account [`AgentKeyringStore`].
@@ -55,9 +55,9 @@ pub use nmh::{
 };
 pub use protectors::{
     AgentKeyringStore, AnyAgentProtector, CommandOutput, CommandRunner, Fido2Driver,
-    Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver, LinuxKeyringBackend,
-    LinuxSecretServiceProtector, MacOsKeychainProtector, SystemCommandRunner,
-    WindowsDpapiProtector,
+    Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver, KeychainStore,
+    LinuxKeyringBackend, LinuxSecretServiceProtector, MacOsKeychainProtector, SystemCommandRunner,
+    SystemKeychain, WindowsDpapiProtector,
 };
 pub use protocol::{
     ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ForwardedPeer,

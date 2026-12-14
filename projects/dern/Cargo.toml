@@ -68,6 +68,8 @@ url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+# macOS Keychain items created in process, bound to Dern's code identity.
+security-framework = { version = "3.7", features = ["OSX_10_15"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

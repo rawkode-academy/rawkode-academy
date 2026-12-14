@@ -1227,6 +1227,7 @@ dependencies = [
  "rand 0.8.8",
  "ring",
  "rustix 1.1.6",
+ "security-framework",
  "serde",
  "serde_json",
  "sha1 0.10.7",

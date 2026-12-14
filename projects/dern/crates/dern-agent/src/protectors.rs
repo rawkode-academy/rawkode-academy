@@ -1,10 +1,12 @@
 //! OS `KeyProtector` adapters, FIDO2 `hmac-secret` hardware unlock, and
 //! multi-account [`AgentKeyringStore`].
 //!
-//! All OS adapters use pure-Rust process execution with `DERN_*` environment
-//! scrubbing and stdin secret passing (no C libraries such as `libudev`,
-//! `libdbus`, or `security-framework`), and expose clean runner/driver traits
-//! for cross-platform unit testing.
+//! The Linux, Windows and FIDO2 adapters use process execution with `DERN_*`
+//! environment scrubbing and stdin secret passing (no C libraries such as
+//! `libudev` or `libdbus`). The macOS adapter calls the Security framework in
+//! process, because an item created through `/usr/bin/security` trusts that
+//! shared binary and so any same-user process. All of them expose
+//! runner, store or driver traits for cross-platform unit testing.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -40,7 +42,7 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
-/// Abstraction over running OS helper CLIs (`security`, `secret-tool`,
+/// Abstraction over running OS helper CLIs (`secret-tool`,
 /// `keyctl`, `powershell`, `fido2-assert`) so tests can mock subprocess I/O
 /// deterministically on any host platform.
 pub trait CommandRunner: Send + Sync {
@@ -204,49 +206,243 @@ fn core_err(e: AgentError) -> CoreError {
     }
 }
 
-/// macOS Keychain protector backed by `/usr/bin/security` (zero C linking).
+/// macOS Keychain protector backed by the Security framework, called in
+/// process so the keychain item is bound to Dern rather than to a shared CLI.
 pub mod macos {
     use super::{
-        AgentError, Arc, CommandRunner, CoreError, CoreResult, KeyProtector, Mutex, Result,
-        SymmetricKey, SystemCommandRunner, Zeroize, Zeroizing, core_err, decode_hex_key_32, hex,
-        open_with_key, sanitize_identifier, seal_with_key,
+        AgentError, Arc, CoreError, CoreResult, KeyProtector, Mutex, Result, SymmetricKey, Zeroize,
+        Zeroizing, core_err, decode_hex_key_32, hex, open_with_key, sanitize_identifier,
+        seal_with_key,
     };
 
     /// Keyring scheme identifier for [`MacOsKeychainProtector`].
     pub const SCHEME: &str = "macos-keychain-xchacha20poly1305";
 
-    /// Wraps a random 32-byte keyring key stored inside the macOS Keychain
-    /// (passing secrets via `security -i` stdin so they never appear in `argv`).
+    /// Suffix of the keychain service under which Dern stores its own item,
+    /// kept apart from the items older versions wrote with `/usr/bin/security`.
+    const BOUND_SERVICE_SUFFIX: &str = ".bound";
+
+    /// Keychain item storage behind [`MacOsKeychainProtector`].
+    pub trait KeychainStore: Send + Sync {
+        /// Reads the item Dern wrote with [`Self::write_bound`], or `None`.
+        fn read_bound(
+            &self,
+            service: &str,
+            account: &str,
+            require_user_presence: bool,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>>;
+
+        /// Stores `secret` in an item whose access list trusts only the
+        /// calling Dern binary, and that asks for user presence (Touch ID or
+        /// the login password) on every read when `require_user_presence`.
+        fn write_bound(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &[u8],
+            require_user_presence: bool,
+        ) -> Result<()>;
+
+        /// Reads an item that older versions wrote with `/usr/bin/security`.
+        fn read_legacy(&self, service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>>;
+
+        /// Deletes the item that older versions wrote with `/usr/bin/security`.
+        fn delete_legacy(&self, service: &str, account: &str) -> Result<()>;
+    }
+
+    /// [`KeychainStore`] on the macOS Security framework.
+    ///
+    /// Items are created in process, so macOS trusts only this binary to read
+    /// them; any other process, `/usr/bin/security` included, gets a prompt
+    /// that names itself. With user presence the item lives in the data
+    /// protection keychain behind a `SecAccessControl` user-presence check.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct SystemKeychain;
+
+    #[cfg(target_os = "macos")]
+    mod system {
+        use security_framework::access_control::{ProtectionMode, SecAccessControl};
+        use security_framework::base::Error as SecurityError;
+        use security_framework::passwords::{
+            AccessControlOptions, PasswordOptions, delete_generic_password_options,
+            generic_password, set_generic_password_options,
+        };
+
+        use super::{AgentError, Result, Zeroizing};
+
+        /// `errSecItemNotFound`.
+        const ITEM_NOT_FOUND: i32 = -25300;
+
+        fn options(service: &str, account: &str, require_user_presence: bool) -> PasswordOptions {
+            let mut options = PasswordOptions::new_generic_password(service, account);
+            if require_user_presence {
+                options.use_protected_keychain();
+            }
+            options
+        }
+
+        fn protector_error(action: &str, error: SecurityError) -> AgentError {
+            AgentError::Protector(format!(
+                "macOS Keychain {action} failed ({}): {}",
+                error.code(),
+                error.message().unwrap_or_default()
+            ))
+        }
+
+        fn read(options: PasswordOptions) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            match generic_password(options) {
+                Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+                Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
+                Err(error) => Err(protector_error("lookup", error)),
+            }
+        }
+
+        pub(super) fn read_bound(
+            service: &str,
+            account: &str,
+            require_user_presence: bool,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            read(options(service, account, require_user_presence))
+        }
+
+        pub(super) fn write_bound(
+            service: &str,
+            account: &str,
+            secret: &[u8],
+            require_user_presence: bool,
+        ) -> Result<()> {
+            let mut item = options(service, account, require_user_presence);
+            if require_user_presence {
+                let access = SecAccessControl::create_with_protection(
+                    Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+                    AccessControlOptions::USER_PRESENCE.bits(),
+                )
+                .map_err(|error| protector_error("access control", error))?;
+                item.set_access_control(access);
+            }
+            set_generic_password_options(secret, item)
+                .map_err(|error| protector_error("store", error))
+        }
+
+        pub(super) fn read_legacy(
+            service: &str,
+            account: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            read(PasswordOptions::new_generic_password(service, account))
+        }
+
+        pub(super) fn delete_legacy(service: &str, account: &str) -> Result<()> {
+            match delete_generic_password_options(PasswordOptions::new_generic_password(
+                service, account,
+            )) {
+                Err(error) if error.code() != ITEM_NOT_FOUND => {
+                    Err(protector_error("delete", error))
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    mod system {
+        use super::{AgentError, Result, Zeroizing};
+
+        fn unsupported() -> AgentError {
+            AgentError::Unsupported("the macOS Keychain is only available on macOS".into())
+        }
+
+        pub(super) fn read_bound(
+            _service: &str,
+            _account: &str,
+            _require_user_presence: bool,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            Err(unsupported())
+        }
+
+        pub(super) fn write_bound(
+            _service: &str,
+            _account: &str,
+            _secret: &[u8],
+            _require_user_presence: bool,
+        ) -> Result<()> {
+            Err(unsupported())
+        }
+
+        pub(super) fn read_legacy(
+            _service: &str,
+            _account: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            Err(unsupported())
+        }
+
+        pub(super) fn delete_legacy(_service: &str, _account: &str) -> Result<()> {
+            Err(unsupported())
+        }
+    }
+
+    impl KeychainStore for SystemKeychain {
+        fn read_bound(
+            &self,
+            service: &str,
+            account: &str,
+            require_user_presence: bool,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            system::read_bound(service, account, require_user_presence)
+        }
+
+        fn write_bound(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &[u8],
+            require_user_presence: bool,
+        ) -> Result<()> {
+            system::write_bound(service, account, secret, require_user_presence)
+        }
+
+        fn read_legacy(&self, service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            system::read_legacy(service, account)
+        }
+
+        fn delete_legacy(&self, service: &str, account: &str) -> Result<()> {
+            system::delete_legacy(service, account)
+        }
+    }
+
+    /// Wraps a random 32-byte keyring key stored inside the macOS Keychain.
     pub struct MacOsKeychainProtector {
         service: String,
         account: String,
         require_user_presence: bool,
-        runner: Arc<dyn CommandRunner>,
+        store: Arc<dyn KeychainStore>,
         cached_key: Mutex<Option<SymmetricKey>>,
     }
 
     impl MacOsKeychainProtector {
         /// Creates a new macOS Keychain protector for `(service, account)`.
+        ///
+        /// With `require_user_presence`, macOS asks for Touch ID or the login
+        /// password every time the key is read.
         pub fn new(
             service: impl Into<String>,
             account: impl Into<String>,
             require_user_presence: bool,
         ) -> Result<Self> {
-            Self::with_runner(
+            Self::with_store(
                 service,
                 account,
                 require_user_presence,
-                Arc::new(SystemCommandRunner),
+                Arc::new(SystemKeychain),
             )
         }
 
-        /// Creates a macOS Keychain protector using a custom [`CommandRunner`]
+        /// Creates a macOS Keychain protector using a custom [`KeychainStore`]
         /// (for unit tests).
-        pub fn with_runner(
+        pub fn with_store(
             service: impl Into<String>,
             account: impl Into<String>,
             require_user_presence: bool,
-            runner: Arc<dyn CommandRunner>,
+            store: Arc<dyn KeychainStore>,
         ) -> Result<Self> {
             let service = sanitize_identifier(&service.into(), "keychain service")?;
             let account = sanitize_identifier(&account.into(), "keychain account")?;
@@ -254,7 +450,7 @@ pub mod macos {
                 service,
                 account,
                 require_user_presence,
-                runner,
+                store,
                 cached_key: Mutex::new(None),
             })
         }
@@ -272,58 +468,43 @@ pub mod macos {
             format!("{}:{}", self.service, self.account)
         }
 
+        fn bound_service(&self) -> String {
+            format!("{}{BOUND_SERVICE_SUFFIX}", self.service)
+        }
+
         fn load_key_from_keychain(&self) -> Result<Option<SymmetricKey>> {
-            let out = self.runner.run(
-                "/usr/bin/security",
-                &[
-                    "find-generic-password",
-                    "-s",
-                    &self.service,
-                    "-a",
-                    &self.account,
-                    "-w",
-                ],
-                None,
-            )?;
-            if out.status_code == 0 {
-                let key = decode_hex_key_32(&out.stdout)?;
-                return Ok(Some(key));
+            let bound_service = self.bound_service();
+            if let Some(raw) =
+                self.store
+                    .read_bound(&bound_service, &self.account, self.require_user_presence)?
+            {
+                return Ok(Some(decode_hex_key_32(&raw)?));
             }
-            // Exit status 44 (`errSecItemNotFound`) indicates item does not exist yet.
-            if out.status_code == 44 || out.stderr.contains("could not be found") {
+            // Older versions stored the key through `/usr/bin/security`, whose
+            // item any process can read through that same binary. Move it to
+            // an item bound to Dern, then delete the old one.
+            let Some(raw) = self.store.read_legacy(&self.service, &self.account)? else {
                 return Ok(None);
-            }
-            Err(AgentError::Protector(format!(
-                "macOS Keychain lookup failed ({}): {}",
-                out.status_code, out.stderr
-            )))
+            };
+            let key = decode_hex_key_32(&raw)?;
+            self.store.write_bound(
+                &bound_service,
+                &self.account,
+                &raw,
+                self.require_user_presence,
+            )?;
+            self.store.delete_legacy(&self.service, &self.account)?;
+            Ok(Some(key))
         }
 
         fn store_key_in_keychain(&self, key: &SymmetricKey) -> Result<()> {
             let hex_key = Zeroizing::new(hex(key.expose()));
-            // Feed interactive command via stdin (`security -i`) so the secret
-            // never appears in process command-line arguments.
-            let access_flag = if self.require_user_presence {
-                " -T \"\""
-            } else {
-                ""
-            };
-            let script = Zeroizing::new(format!(
-                "add-generic-password -U -s {} -a {} -w {}{access_flag}\n",
-                self.service,
-                self.account,
-                hex_key.as_str()
-            ));
-            let out = self
-                .runner
-                .run("/usr/bin/security", &["-i"], Some(script.as_bytes()))?;
-            if out.status_code != 0 {
-                return Err(AgentError::Protector(format!(
-                    "macOS Keychain store failed ({}): {}",
-                    out.status_code, out.stderr
-                )));
-            }
-            Ok(())
+            self.store.write_bound(
+                &self.bound_service(),
+                &self.account,
+                hex_key.as_bytes(),
+                self.require_user_presence,
+            )
         }
 
         fn ensure_key(&self) -> Result<SymmetricKey> {
@@ -1268,7 +1449,7 @@ pub mod fido2 {
 
 pub use fido2::{Fido2Driver, Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver};
 pub use linux::{LinuxKeyringBackend, LinuxSecretServiceProtector};
-pub use macos::MacOsKeychainProtector;
+pub use macos::{KeychainStore, MacOsKeychainProtector, SystemKeychain};
 pub use windows::WindowsDpapiProtector;
 
 /// Runtime selector across all supported `KeyProtector` implementations.
