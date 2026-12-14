@@ -66,6 +66,39 @@ final class DernKitTests: XCTestCase {
         XCTAssertEqual(targets, [CredentialServiceMatcher.WebTarget(domain: "accounts.google.com", scheme: "https")])
     }
 
+    func testQuickTypeRegistersOnlyDomainModeURLs() {
+        // A primary URL copied from a host binding keeps the narrower mode.
+        XCTAssertEqual(
+            CredentialServiceMatcher.quickTypeURLs(
+                primaryURL: "https://auth.example.com/login",
+                bindings: [(url: "https://auth.example.com", mode: "host")]
+            ),
+            []
+        )
+        // Never, exact, startsWith and unknown modes are not registered.
+        XCTAssertEqual(
+            CredentialServiceMatcher.quickTypeURLs(
+                primaryURL: nil,
+                bindings: [
+                    (url: "https://never.example.com", mode: "never"),
+                    (url: "https://exact.example.com/a", mode: "exact"),
+                    (url: "https://prefix.example.com/a", mode: "startsWith"),
+                    (url: "https://odd.example.com", mode: "regex"),
+                    (url: "https://corp.example.org", mode: "domain"),
+                ]
+            ),
+            ["https://corp.example.org"]
+        )
+        // A primary URL that no binding names is still registered.
+        XCTAssertEqual(
+            CredentialServiceMatcher.quickTypeURLs(
+                primaryURL: "https://github.com",
+                bindings: [(url: "https://api.github.com", mode: "host")]
+            ),
+            ["https://github.com"]
+        )
+    }
+
     func testAppGroupSessionStoreExcludesSecretsAndTracksAutoLock() throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("dern-ios-test-\(UUID().uuidString)", isDirectory: true)

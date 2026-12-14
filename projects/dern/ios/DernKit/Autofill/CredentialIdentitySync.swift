@@ -66,6 +66,57 @@ public enum CredentialServiceMatcher {
         return out
     }
 
+    /// The URLs to register as QuickType `.URL` identities for one item.
+    ///
+    /// iOS matches a registered URL by its domain and completes the request
+    /// from the record locator alone, so the binding's match mode is lost.
+    /// Only domain-mode bindings, and a primary URL that no narrower binding
+    /// names, are registered; host, exact, startsWith, never and unknown
+    /// modes stay in the list flow, which applies them through Rust.
+    public static func quickTypeURLs(
+        primaryURL: String?,
+        bindings: [(url: String, mode: String)]
+    ) -> [String] {
+        var out: [String] = []
+        func add(_ raw: String) {
+            if !raw.isEmpty, !out.contains(raw) {
+                out.append(raw)
+            }
+        }
+        let trimmedBindings = bindings.map {
+            (
+                url: $0.url.trimmingCharacters(in: .whitespacesAndNewlines),
+                mode: $0.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            )
+        }
+        if let primary = primaryURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !primary.isEmpty,
+           !trimmedBindings.contains(where: { !isDomainMode($0.mode) && sameURLOrOrigin($0.url, primary) }) {
+            add(primary)
+        }
+        for binding in trimmedBindings where isDomainMode(binding.mode) {
+            add(binding.url)
+        }
+        return out
+    }
+
+    private static func isDomainMode(_ mode: String) -> Bool {
+        mode.isEmpty || mode == "domain"
+    }
+
+    private static func sameURLOrOrigin(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        guard let left = URLComponents(string: lhs),
+              let right = URLComponents(string: rhs),
+              let leftHost = left.host?.lowercased(),
+              let rightHost = right.host?.lowercased(),
+              let leftScheme = left.scheme?.lowercased(),
+              let rightScheme = right.scheme?.lowercased() else {
+            return false
+        }
+        return leftScheme == rightScheme && leftHost == rightHost && left.port == right.port
+    }
+
     /// Converts an `ASCredentialServiceIdentifier` string and type into `(domain, scheme)`.
     public static func webTarget(identifier: String, isURL: Bool) -> WebTarget? {
         let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -240,16 +291,10 @@ public enum CredentialIdentitySync {
         primaryURL: String?,
         bindings: [UrlBindingEntry]
     ) -> [ASCredentialServiceIdentifier] {
-        var rawURLs: [String] = []
-        if let primaryURL, !primaryURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            rawURLs.append(primaryURL.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        for binding in bindings where binding.mode.lowercased() != "never" {
-            let trimmed = binding.url.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, !rawURLs.contains(trimmed) {
-                rawURLs.append(trimmed)
-            }
-        }
+        let rawURLs = CredentialServiceMatcher.quickTypeURLs(
+            primaryURL: primaryURL,
+            bindings: bindings.map { (url: $0.url, mode: $0.mode) }
+        )
         return rawURLs.compactMap { raw in
             guard let url = URL(string: raw),
                   let scheme = url.scheme?.lowercased(),
