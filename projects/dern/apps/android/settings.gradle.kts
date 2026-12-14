@@ -6,8 +6,9 @@
 // includes this same module, so there is one copy of that code.
 //
 // :core:data is the typed repository over DernClient that the native app's
-// screens call. It needs the UniFFI bindings (scripts/android.sh), so the
-// Flutter build does not include it.
+// screens call, and :app is the native app, which wires the repository to
+// :platform through small adapters. Both need the UniFFI bindings
+// (scripts/android.sh), so the Flutter build includes neither.
 pluginManagement {
     repositories {
         google()
@@ -28,3 +29,4 @@ rootProject.name = "dern-android"
 
 include(":platform")
 include(":core:data")
+include(":app")
