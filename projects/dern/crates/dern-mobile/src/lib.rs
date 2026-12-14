@@ -1422,22 +1422,33 @@ impl DernClient {
         acknowledged_risk: bool,
     ) -> Result<(ExportAuthorization, u64)> {
         let protection = Zeroizing::new(protection);
-        let active_did = {
-            let guard = self.unlocked.lock().await;
-            let unlocked = guard.as_ref().ok_or_else(locked)?;
-            unlocked.engine.identity().did.clone()
-        };
+        self.engine().await?;
         if !acknowledged_risk {
             return Err(dern_core::Error::NotAuthorized(format!(
                 "{format} export requires explicit risk acknowledgement"
             ))
             .into());
         }
+        self.reauthenticate(&protection).await?;
+        let now = SystemClock.now();
+        let auth = ExportAuthorization::new(format, acknowledged_risk, now, now)?;
+        Ok((auth, now))
+    }
+
+    /// Checks that `protection` opens the stored keyring and that the keyring
+    /// holds the active account, as fresh proof that the person holding the
+    /// unlocked app knows its unlock secret.
+    pub(crate) async fn reauthenticate(&self, protection: &Protection) -> Result<()> {
+        let active_did = {
+            let guard = self.unlocked.lock().await;
+            let unlocked = guard.as_ref().ok_or_else(locked)?;
+            unlocked.engine.identity().did.clone()
+        };
         let path = self.keyring_path();
         if !path.exists() {
-            return Err(dern_core::Error::NotAuthorized(format!(
-                "{format} export requires an initialized local keyring"
-            ))
+            return Err(dern_core::Error::NotAuthorized(
+                "re-authentication requires an initialized local keyring".into(),
+            )
             .into());
         }
         let protector = protection.protector()?;
@@ -1454,9 +1465,7 @@ impl DernClient {
             )
             .into());
         }
-        let now = SystemClock.now();
-        let auth = ExportAuthorization::new(format, acknowledged_risk, now, now)?;
-        Ok((auth, now))
+        Ok(())
     }
 
     async fn wipe_local_account(&self, did: &str) -> Result<()> {

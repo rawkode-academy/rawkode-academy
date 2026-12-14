@@ -657,7 +657,12 @@ private class UniffiDernDispatcher(
                 LoginIndex.clear()
                 importApplyMap(res)
             }
-            "exportDernBackup" -> client.exportDernBackup(call.argument<String>("backupPassword") ?: "")
+            "exportDernBackup" -> {
+                val backupPassword = call.argument<String>("backupPassword") ?: ""
+                withReauthProtection(argMap(call, "auth")) { prot ->
+                    client.exportDernBackup(prot, backupPassword)
+                }
+            }
             "inspectDernBackup" -> backupHeaderMap(
                 inspectDernBackup(asByteArray(call.argument<Any>("backupBytes"))),
             )

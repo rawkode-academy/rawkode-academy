@@ -333,8 +333,18 @@ impl DernClient {
 
     /// Exports all readable vaults, configs, items, passkeys, and decrypted
     /// attachments into a password-encrypted `.dern-backup` byte archive.
-    pub async fn export_dern_backup(&self, backup_password: String) -> Result<Vec<u8>> {
+    ///
+    /// Whoever asks for the backup also chooses its password, so it carries
+    /// the same secrets as a plaintext or CXF export. It needs the same fresh
+    /// re-authentication: `protection` must open the local keyring.
+    pub async fn export_dern_backup(
+        &self,
+        protection: Protection,
+        backup_password: String,
+    ) -> Result<Vec<u8>> {
+        let protection = Zeroizing::new(protection);
         let backup_password = Zeroizing::new(backup_password);
+        self.reauthenticate(&protection).await?;
         let engine = self.engine().await?;
         let batch = collect_mobile_engine_batch(&engine).await?;
         let options = BackupOptions {
@@ -768,9 +778,38 @@ mod tests {
         assert_eq!(preview.conflicts.len(), 1);
         assert_eq!(preview.conflicts[0].existing_name, "Existing Service");
 
+        // Exporting a backup needs the current unlock secret: the holder of
+        // an unlocked phone picks the backup password, so a wrong secret or
+        // a device key for a passphrase-sealed keyring is refused.
+        assert!(
+            client
+                .export_dern_backup(
+                    Protection::Passphrase {
+                        passphrase: "wrong-pass".into(),
+                    },
+                    "attacker-backup-pass".into(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .export_dern_backup(
+                    Protection::DeviceKey { key: vec![9; 32] },
+                    "attacker-backup-pass".into(),
+                )
+                .await
+                .is_err()
+        );
+
         // Export encrypted .dern-backup from cached Personal vault.
         let backup = client
-            .export_dern_backup("strong-backup-pass".into())
+            .export_dern_backup(
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                "strong-backup-pass".into(),
+            )
             .await
             .unwrap();
         let header = inspect_dern_backup(backup.clone()).unwrap();

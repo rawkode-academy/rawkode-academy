@@ -26,6 +26,7 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   final TextEditingController _importPayloadCtrl = TextEditingController();
   final TextEditingController _importPasswordCtrl = TextEditingController();
   final TextEditingController _backupPassCtrl = TextEditingController();
+  final TextEditingController _backupReauthCtrl = TextEditingController();
 
   PickedImportFile? _pickedFile;
   ImportPreviewInfo? _preview;
@@ -39,6 +40,7 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
     _importPayloadCtrl.dispose();
     _importPasswordCtrl.dispose();
     _backupPassCtrl.dispose();
+    _backupReauthCtrl.dispose();
     super.dispose();
   }
 
@@ -159,6 +161,9 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
+    // The backup's password is chosen here, so creating one needs the
+    // current unlock secret: the passphrase, or a biometric prompt.
+    final backupNeedsPassphrase = ctrl.unlockMethod != UnlockMethod.deviceKey;
     final scheme = Theme.of(context).colorScheme;
     final canPreviewOrImport = _activeImportBytes != null;
 
@@ -438,17 +443,33 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
                   labelText: 'Backup password (min 8 chars)',
                 ),
               ),
+              if (backupNeedsPassphrase) ...<Widget>[
+                const SizedBox(height: DernSpacing.sm),
+                TextField(
+                  key: const Key('backup_reauth_field'),
+                  controller: _backupReauthCtrl,
+                  obscureText: true,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(
+                    labelText: 'Current local passphrase',
+                  ),
+                ),
+              ],
               const SizedBox(height: DernSpacing.sm),
               Wrap(
                 spacing: DernSpacing.xs,
                 runSpacing: DernSpacing.xs,
                 children: <Widget>[
                   FilledButton.icon(
-                    onPressed: _backupPassCtrl.text.length < 8
+                    onPressed: _backupPassCtrl.text.length < 8 ||
+                            (backupNeedsPassphrase && _backupReauthCtrl.text.isEmpty)
                         ? null
                         : () async {
+                            final reauth = backupNeedsPassphrase ? _backupReauthCtrl.text : null;
+                            _backupReauthCtrl.clear();
                             final bytes = await ctrl.bridge.exportDernBackup(
                               _backupPassCtrl.text,
+                              reauthPassphrase: reauth,
                             );
                             final hdr = await ctrl.bridge.inspectDernBackup(
                               bytes,

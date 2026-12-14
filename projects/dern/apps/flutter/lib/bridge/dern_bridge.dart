@@ -170,7 +170,10 @@ abstract class DernBridge {
     bool sharedNewVaults = false,
     bool continueOnItemError = true,
   });
-  Future<Uint8List> exportDernBackup(String backupPassword);
+  /// Seals every readable vault under [backupPassword]. The current unlock
+  /// secret must open the keyring first: [reauthPassphrase] for a
+  /// passphrase-sealed keyring, or a biometric unwrap of the device key.
+  Future<Uint8List> exportDernBackup(String backupPassword, {String? reauthPassphrase});
   Future<DernBackupHeaderInfo> inspectDernBackup(Uint8List backupBytes);
   Future<ImportApplyResult> restoreDernBackup({
     required Uint8List backupBytes,

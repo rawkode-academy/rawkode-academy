@@ -2077,8 +2077,9 @@ class PreviewBridge implements DernBridge {
   }
 
   @override
-  Future<Uint8List> exportDernBackup(String backupPassword) async {
+  Future<Uint8List> exportDernBackup(String backupPassword, {String? reauthPassphrase}) async {
     _requireUnlocked();
+    _requireCurrentSecret(reauthPassphrase);
     if (backupPassword.length < 8) {
       throw const DernBridgeException('Backup password must be at least 8 characters.');
     }

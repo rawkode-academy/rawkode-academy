@@ -841,9 +841,10 @@ class MethodChannelBridge implements DernBridge {
   }
 
   @override
-  Future<Uint8List> exportDernBackup(String backupPassword) =>
+  Future<Uint8List> exportDernBackup(String backupPassword, {String? reauthPassphrase}) =>
       _invoke<Uint8List>('exportDernBackup', <String, dynamic>{
         'backupPassword': backupPassword,
+        'auth': <String, dynamic>{'reauthPassphrase': ?reauthPassphrase},
       });
 
   @override

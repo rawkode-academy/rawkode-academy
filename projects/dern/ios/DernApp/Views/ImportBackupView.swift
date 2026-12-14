@@ -44,8 +44,15 @@ struct ImportBackupView: View {
 
     @State private var backupExportPassword = ""
     @State private var backupExportConfirm = ""
+    @State private var backupReauthPassphrase = ""
     @State private var exportedBackupData: Data?
     @State private var exportingBackupFile = false
+
+    /// The backup password is chosen here, so exporting needs the current
+    /// unlock secret: this passphrase, or Face ID for a Secure Enclave key.
+    private var backupNeedsPassphrase: Bool {
+        model.unlockMethod != .deviceKey
+    }
 
     @State private var sensitiveExportFormat = "csv"
     @State private var acknowledgePlaintextRisk = false
@@ -198,9 +205,14 @@ struct ImportBackupView: View {
                     .foregroundStyle(.secondary)
                 SecureField("Backup Password (min 8 chars)", text: $backupExportPassword)
                 SecureField("Confirm Backup Password", text: $backupExportConfirm)
+                if backupNeedsPassphrase {
+                    SecureField("Current Local Passphrase", text: $backupReauthPassphrase)
+                }
                 Button {
+                    let reauth = backupNeedsPassphrase ? backupReauthPassphrase : nil
+                    backupReauthPassphrase = ""
                     Task {
-                        if let bytes = await model.exportDernBackup(password: backupExportPassword) {
+                        if let bytes = await model.exportDernBackup(password: backupExportPassword, passphrase: reauth) {
                             exportedBackupData = bytes
                             exportingBackupFile = true
                             backupExportPassword = ""
@@ -210,7 +222,12 @@ struct ImportBackupView: View {
                 } label: {
                     Label("Export Encrypted .dern-backup", systemImage: "lock.doc.fill")
                 }
-                .disabled(backupExportPassword.count < 8 || backupExportPassword != backupExportConfirm || model.busy)
+                .disabled(
+                    backupExportPassword.count < 8
+                        || backupExportPassword != backupExportConfirm
+                        || (backupNeedsPassphrase && backupReauthPassphrase.isEmpty)
+                        || model.busy
+                )
             }
 
             Section("Unencrypted Plaintext & Passkey Export (Dangerous)") {

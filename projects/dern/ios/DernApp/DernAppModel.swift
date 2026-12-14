@@ -1269,11 +1269,19 @@ public final class DernAppModel {
         }
     }
 
-    public func exportDernBackup(password: String) async -> Data? {
+    /// Requires a fresh Secure Enclave unwrap or the current passphrase
+    /// before exporting: whoever asks also chooses the backup's password.
+    public func exportDernBackup(password: String, passphrase: String? = nil) async -> Data? {
+        recordUserActivity()
         busy = true
         defer { busy = false }
         do {
-            return try await client.exportDernBackup(backupPassword: password)
+            return try await withReauthorizedProtection(
+                passphrase: passphrase,
+                reason: "Confirm your identity before exporting an encrypted backup"
+            ) { protection in
+                try await client.exportDernBackup(protection: protection, backupPassword: password)
+            }
         } catch {
             handleError(error)
             return nil

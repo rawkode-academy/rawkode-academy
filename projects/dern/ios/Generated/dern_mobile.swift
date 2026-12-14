@@ -913,8 +913,12 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     /**
      * Exports all readable vaults, configs, items, passkeys, and decrypted
      * attachments into a password-encrypted `.dern-backup` byte archive.
+     *
+     * Whoever asks for the backup also chooses its password, so it carries
+     * the same secrets as a plaintext or CXF export. It needs the same fresh
+     * re-authentication: `protection` must open the local keyring.
      */
-    func exportDernBackup(backupPassword: String) async throws  -> Data
+    func exportDernBackup(protection: Protection, backupPassword: String) async throws  -> Data
     
     /**
      * Exports all readable items as unencrypted `csv` or `json`, requiring
@@ -2023,13 +2027,17 @@ open func applyImport(data: Data, source: ImportSourceFormat, password: String?,
     /**
      * Exports all readable vaults, configs, items, passkeys, and decrypted
      * attachments into a password-encrypted `.dern-backup` byte archive.
+     *
+     * Whoever asks for the backup also chooses its password, so it carries
+     * the same secrets as a plaintext or CXF export. It needs the same fresh
+     * re-authentication: `protection` must open the local keyring.
      */
-open func exportDernBackup(backupPassword: String)async throws  -> Data  {
+open func exportDernBackup(protection: Protection, backupPassword: String)async throws  -> Data  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_export_dern_backup(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(backupPassword)
+                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(protection),FfiConverterString.lower(backupPassword)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -13649,7 +13657,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_apply_import() != 18468) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 10430) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 7526) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_reauth() != 41499) {

@@ -55,6 +55,22 @@ void main() {
     });
   });
 
+  test('exportDernBackup sends the current secret for Rust to check', () async {
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return Uint8List(0);
+    });
+    final bridge = MethodChannelBridge(channel: channel);
+    await bridge.exportDernBackup('backup password', reauthPassphrase: 'current passphrase');
+    expect(calls.single.method, 'exportDernBackup');
+    expect(calls.single.arguments, <String, dynamic>{
+      'backupPassword': 'backup password',
+      'auth': <String, dynamic>{'reauthPassphrase': 'current passphrase'},
+    });
+  });
+
   group('MethodChannelBridge PDS purge and error round-trips', () {
     test('round-trips canonical UniffiDernDispatcher previewPurgePds and purgePdsAndReset shapes',
         () async {
