@@ -58,7 +58,7 @@ impl RootRecord {
 }
 
 /// Public record: a signed rotation from an account's previous root and
-/// account keys to a new pair. `rkey = r<seq>`.
+/// account keys to a new pair, at [`RootRotationRecord::rkey`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RootRotationRecord {
@@ -80,10 +80,24 @@ pub struct RootRotationRecord {
 }
 
 impl RootRotationRecord {
-    /// Record key for a rotation sequence number.
+    /// Record key of this rotation: its sequence number and a digest of
+    /// the signed record. Two rotations never share a key, so a second
+    /// successor of a root, signed by whoever else holds that root's seed,
+    /// cannot replace the real one at the same key: both stay listed, and
+    /// verification refuses a root with two successors.
     #[must_use]
-    pub fn rkey_for(seq: u64) -> String {
-        format!("r{seq:012}")
+    pub fn rkey(&self, did: &str) -> String {
+        format!(
+            "r{:012}-{}",
+            self.seq,
+            crate::encoding::hex(&self.digest(did)[..12])
+        )
+    }
+
+    /// Record key older versions published a rotation at (`r<seq>`).
+    #[must_use]
+    pub fn legacy_rkey(&self) -> String {
+        format!("r{:012}", self.seq)
     }
 
     /// Transcript the previous root key (`old_root_key`) signs.

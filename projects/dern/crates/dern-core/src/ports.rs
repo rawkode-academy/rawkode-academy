@@ -64,8 +64,12 @@ pub trait Publisher: Send + Sync {
     fn did(&self) -> &str;
     /// Publishes the root record.
     async fn publish_root(&self, record: &RootRecord) -> Result<()>;
-    /// Publishes a signed root and account key rotation record.
+    /// Publishes a signed root and account key rotation record at
+    /// [`RootRotationRecord::rkey`], create-only: never replaces a record.
     async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()>;
+    /// Deletes a rotation record this account published that never took
+    /// effect, at its key and at the key older versions used.
+    async fn withdraw_root_rotation(&self, record: &RootRotationRecord) -> Result<()>;
     /// Publishes a device certificate.
     async fn publish_device(&self, record: &DeviceRecord) -> Result<()>;
     /// Publishes a revocation.

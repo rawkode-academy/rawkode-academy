@@ -163,7 +163,7 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 | Collection / Type | Where | Content |
 | --- | --- | --- |
 | `.root` | public repo | Root ML-DSA-65 and account X-Wing public keys (`rkey = self`) |
-| `.rootRotation` | public repo | Signed `RootRotationRecord` key transition (`rkey = r<seq>`) |
+| `.rootRotation` | public repo | Signed `RootRotationRecord` key transition (`rkey = r<seq>-<digest>`, create-only) |
 | `.device` / `.revocation` | public repo | Device certificates (root or device-vouched) and revocations |
 | `.passkeyRecovery` | personal vault | Root-signed PRF envelopes keyed by root digest, with append generations suffixed by slot count |
 | `.vault` / `.pairing` | space types | Space declarations for vaults and ephemeral pairing mailboxes |

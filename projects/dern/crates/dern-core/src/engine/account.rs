@@ -565,6 +565,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .map(|id| cert::revoke_device(&self.me.did, new_account.root(), id, now))
             .collect();
 
+        // The current root has never been replaced, so any rotation away
+        // from it is left from an attempt that stopped before publishing its
+        // root. Withdraw it: verification refuses a root with two
+        // successors, and rotation records are never overwritten.
+        for orphan in records
+            .root_rotations
+            .iter()
+            .filter(|r| r.old_root_key.as_slice() == old_vk.as_slice())
+        {
+            self.net.withdraw_root_rotation(orphan).await?;
+        }
         // Publish the transition record BEFORE the new RootRecord so peers
         // never observe the new root without the signed transition chain.
         self.net.publish_root_rotation(&rotation_rec).await?;

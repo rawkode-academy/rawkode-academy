@@ -5461,3 +5461,54 @@ async fn superseded_recovery_is_deleted_even_when_the_root_rotation_fails_late()
         "the old root's recovery envelopes are gone"
     );
 }
+
+#[tokio::test]
+async fn a_forged_successor_of_a_retired_root_cannot_replace_the_real_one() {
+    use crate::ports::Publisher as _;
+    let net = MemoryNetwork::new();
+    let did = "did:plc:alice";
+    let (alice, old_keys) = account(&net, did).await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    let (carol, _) = account(&net, "did:plc:carol").await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+
+    // An attempt that published its rotation but not its root is withdrawn
+    // by the next rotation instead of becoming a second successor.
+    let abandoned = AccountKeys::generate();
+    net.client(did, "alice.test")
+        .publish_root_rotation(&cert::sign_root_rotation(
+            did,
+            old_keys.root(),
+            &abandoned,
+            1,
+            SystemClock.now(),
+        ))
+        .await
+        .unwrap();
+    let new_keys = AccountKeys::generate();
+    let real = alice.rotate_root_key(&old_keys, &new_keys).await.unwrap();
+    assert_eq!(
+        bob.verified_account(did).await.unwrap().root,
+        new_keys.root().verifying_key()
+    );
+
+    // Whoever still holds the retired root's seed, and can write to
+    // Alice's repo, signs another successor at the same sequence number
+    // and publishes a root of their own. The real rotation is not
+    // replaced, so Carol, who still pins the retired root, sees two
+    // successors and trusts neither.
+    let forged = AccountKeys::generate();
+    let attacker = net.client(did, "alice.test");
+    let fork = cert::sign_root_rotation(did, old_keys.root(), &forged, real.seq, real.rotated_at);
+    assert_ne!(fork.rkey(did), real.rkey(did));
+    attacker.publish_root_rotation(&fork).await.unwrap();
+    attacker
+        .publish_root(&cert::sign_root(did, &forged, real.rotated_at))
+        .await
+        .unwrap();
+    assert!(matches!(
+        carol.verified_account(did).await,
+        Err(Error::RootKeyChanged { .. })
+    ));
+}

@@ -388,9 +388,25 @@ impl Publisher for MemoryClient {
     async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
         self.with(|w| {
             let acct = w.public.entry(self.did.clone()).or_default();
-            acct.root_rotations.retain(|r| r.seq != record.seq);
+            if acct
+                .root_rotations
+                .iter()
+                .any(|r| r.rkey(&self.did) == record.rkey(&self.did))
+            {
+                return Err(Error::port("conflict", "root rotation record exists"));
+            }
             acct.root_rotations.push(record.clone());
             acct.root_rotations.sort_by_key(|r| r.seq);
+            Ok(())
+        })
+    }
+
+    async fn withdraw_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
+        self.with(|w| {
+            if let Some(acct) = w.public.get_mut(&self.did) {
+                acct.root_rotations
+                    .retain(|r| r.rkey(&self.did) != record.rkey(&self.did));
+            }
         });
         Ok(())
     }
