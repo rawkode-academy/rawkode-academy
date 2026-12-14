@@ -5321,3 +5321,71 @@ async fn discovered_invites_take_role_and_expiry_from_the_membership_log() {
     assert_eq!(found[0].vault_name.as_deref(), Some("Team"));
     assert_eq!(found[0].role, Some(Role::Reader));
 }
+
+#[tokio::test]
+async fn rotating_recovery_removes_expired_grants_instead_of_wrapping_them() {
+    use crate::passkey::{
+        PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
+    };
+    use crate::recovery_prf::Challenge;
+    use zeroize::Zeroizing;
+    let net = MemoryNetwork::new();
+    let did = "did:plc:alice";
+    let (rp, origin) = ("example.com", "https://example.com");
+    let time = FixedClock(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+        SystemClock.now(),
+    )));
+    let (alice, keys) = Engine::test_account(
+        net.client(did, "alice.test"),
+        MemoryTrust::default(),
+        time.clone(),
+        "laptop",
+    )
+    .await
+    .unwrap();
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    introduce(&alice, &bob).await;
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice.put_item(&team, login("aws", "pw")).await.unwrap();
+    let expires_at = time.now() + 100;
+    alice
+        .share(&team, "did:plc:bob", Role::Reader, Some(expires_at))
+        .await
+        .unwrap();
+    time.0
+        .store(expires_at + 1, std::sync::atomic::Ordering::SeqCst);
+
+    let mut request = PasskeyCreateRequest::new(
+        rp,
+        origin,
+        Bytes(vec![42; 16]),
+        "alice",
+        Bytes(vec![55; 32]),
+    );
+    request.pub_key_cred_params = vec![-7];
+    let credential = create_credential(&request, 1_700_000_100).unwrap();
+    let challenge = Challenge::new(did, rp, origin);
+    let get = PasskeyGetRequest::new(rp, origin, Bytes::from(challenge.nonce()));
+    let assertion = get_assertion(&credential.credential, &get).unwrap();
+    let factor = challenge
+        .finish(
+            &credential.public_key_cose,
+            &assertion,
+            Zeroizing::new(vec![42; 32]),
+        )
+        .unwrap();
+    let outcome = alice
+        .rotate_recovery(&keys, rp, &[factor], None)
+        .await
+        .unwrap();
+    assert!(outcome.rotated.contains(&team), "{:?}", outcome.failed);
+    let view = alice.open_vault(&team).await.unwrap();
+    assert!(
+        !view.log.members().contains_key("did:plc:bob"),
+        "the expired grant is removed, not carried into the new epoch"
+    );
+    assert!(bob.open_vault(&team).await.is_err());
+}

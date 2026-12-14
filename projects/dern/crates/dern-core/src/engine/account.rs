@@ -353,7 +353,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             let result = async {
                 let view = self.open_for_rotation(&vault).await?;
                 self.require_authority_owner(&view)?;
-                self.run_rotation(&view, vec![], true).await
+                // A rotation opened this way does not refuse expired grants,
+                // so it must remove them rather than wrap them the new key.
+                let expired = view.log.expired(self.clock.now());
+                self.run_rotation(&view, expired, true).await
             }
             .await;
             match result {
@@ -972,7 +975,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 if view.vault.authority() == self.me.did
                     && view.log.members().get(&self.me.did) == Some(&Role::Owner)
                 {
-                    self.run_rotation(&view, vec![], true).await.map(Some)
+                    let expired = view.log.expired(self.clock.now());
+                    self.run_rotation(&view, expired, true).await.map(Some)
                 } else {
                     Ok(None)
                 }
