@@ -66,6 +66,16 @@ class _ReauthExportDialogState extends State<ReauthExportDialog> {
               key: const Key('reauth_export_confirm_field'),
               controller: _reauthCtrl,
               obscureText: _obscure,
+              // Secrets must never reach keyboard learning or suggestions,
+              // even while they are shown.
+              keyboardType: TextInputType.visiblePassword,
+              textCapitalization: TextCapitalization.none,
+              autocorrect: false,
+              enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
+              smartDashesType: SmartDashesType.disabled,
+              smartQuotesType: SmartQuotesType.disabled,
+              spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
               decoration: InputDecoration(
                 labelText: 'Re-authenticate locally (passphrase or confirmation)',
                 hintText: 'Enter passphrase to authorise export',

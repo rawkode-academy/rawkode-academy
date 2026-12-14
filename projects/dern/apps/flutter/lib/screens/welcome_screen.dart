@@ -68,6 +68,16 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
           key: const Key('companion_token_field'),
           controller: _companionTokenCtrl,
           obscureText: _obscureCompanionToken,
+          // Secrets must never reach keyboard learning or suggestions,
+          // even while they are shown.
+          keyboardType: TextInputType.visiblePassword,
+          textCapitalization: TextCapitalization.none,
+          autocorrect: false,
+          enableSuggestions: false,
+          enableIMEPersonalizedLearning: false,
+          smartDashesType: SmartDashesType.disabled,
+          smartQuotesType: SmartQuotesType.disabled,
+          spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
           decoration: InputDecoration(
             labelText: 'Ephemeral Bearer Token',
             suffixIcon: IconButton(
@@ -290,11 +300,23 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                     ),
                   const SizedBox(height: DernSpacing.sm),
                   TextField(
+                    key: const Key('pair_local_pass_field'),
                     controller: passCtrl,
                     obscureText: obscurePass,
+                    // Secrets must never reach keyboard learning or suggestions,
+                    // even while they are shown.
+                    keyboardType: TextInputType.visiblePassword,
+                    textCapitalization: TextCapitalization.none,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    enableIMEPersonalizedLearning: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
+                    spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                     decoration: InputDecoration(
                       labelText: 'Local device passphrase (min 8 chars)',
                       suffixIcon: IconButton(
+                        tooltip: obscurePass ? 'Show passphrase' : 'Hide passphrase',
                         onPressed: () => setDialogState(() => obscurePass = !obscurePass),
                         icon: Icon(
                           obscurePass

@@ -293,6 +293,16 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
                 TextField(
                   controller: _importPasswordCtrl,
                   obscureText: true,
+                  // Secrets must never reach keyboard learning or suggestions,
+                  // even while they are shown.
+                  keyboardType: TextInputType.visiblePassword,
+                  textCapitalization: TextCapitalization.none,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
+                  smartDashesType: SmartDashesType.disabled,
+                  smartQuotesType: SmartQuotesType.disabled,
+                  spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                   decoration: const InputDecoration(
                     labelText: 'Archive / database password',
                   ),
@@ -438,6 +448,16 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
               TextField(
                 controller: _backupPassCtrl,
                 obscureText: true,
+                // Secrets must never reach keyboard learning or suggestions,
+                // even while they are shown.
+                keyboardType: TextInputType.visiblePassword,
+                textCapitalization: TextCapitalization.none,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                smartDashesType: SmartDashesType.disabled,
+                smartQuotesType: SmartQuotesType.disabled,
+                spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                 onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(
                   labelText: 'Backup password (min 8 chars)',
