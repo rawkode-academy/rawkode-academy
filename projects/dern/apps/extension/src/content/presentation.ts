@@ -103,6 +103,26 @@ function isNone(value: string | undefined): boolean {
   return !value || value === "none";
 }
 
+/**
+ * Where an activation happened. A pointer click carries its position; a click
+ * made with the keyboard (Enter or Space on a focused button) or by assistive
+ * technology has `detail === 0` and reports (0, 0), so the centre of the
+ * activated element stands in for it. That element must still be the one
+ * painted there, so a keyboard click on covered UI is refused as well.
+ */
+function activationPoint(event: Event): { x: number; y: number } {
+  const pointer = event as Partial<MouseEvent>;
+  const target = event.currentTarget as Partial<Element> | null;
+  if (pointer.detail === 0 && typeof target?.getBoundingClientRect === "function") {
+    const rect = target.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  }
+  return {
+    x: typeof pointer.clientX === "number" ? pointer.clientX : Number.NaN,
+    y: typeof pointer.clientY === "number" ? pointer.clientY : Number.NaN
+  };
+}
+
 export interface PresentationGuardOptions {
   now?: () => number;
   minimumVisibleMs?: number;
@@ -197,9 +217,7 @@ export class PresentationGuard {
    * minimum time. A failed check restarts the clock.
    */
   acceptsActivation(event: Event): boolean {
-    const pointer = event as Partial<MouseEvent>;
-    const x = typeof pointer.clientX === "number" ? pointer.clientX : Number.NaN;
-    const y = typeof pointer.clientY === "number" ? pointer.clientY : Number.NaN;
+    const { x, y } = activationPoint(event);
     if (!this.isPresentedAt(x, y)) {
       this.visibleSince = null;
       return false;

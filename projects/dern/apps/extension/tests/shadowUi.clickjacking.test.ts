@@ -178,6 +178,41 @@ describe("Clickjacking defences for in-page Dern UI", () => {
     ui.destroyAll();
   });
 
+  it("accepts a keyboard activation on the presented button, where the click carries no position", () => {
+    const { doc, win, anchor, ui, paint } = setup();
+    const activated = vi.fn();
+    ui.showFieldIcon(anchor, activated);
+    const host = doc.querySelector("dern-ui-portal[data-dern-icon]") as HTMLElement;
+    const button = ui._getInternalShadowsForTest().icon!.querySelector(".dern-icon-btn") as HTMLButtonElement;
+    // The button is laid out at (200, 40)-(260, 80); only there is Dern painted.
+    paint((x, y) => (x >= 200 && x <= 260 && y >= 40 && y <= 80 ? host : doc.body));
+    vi.advanceTimersByTime(1_000);
+
+    const MouseEventCtor = (win as unknown as { MouseEvent: typeof MouseEvent }).MouseEvent;
+    // Enter or Space on a focused button: detail 0 and no pointer position.
+    button.dispatchEvent(new MouseEventCtor("click", { bubbles: true, detail: 0, clientX: 0, clientY: 0 }));
+    expect(activated).toHaveBeenCalledTimes(1);
+
+    // A pointer click still has to land on Dern.
+    vi.advanceTimersByTime(1_000);
+    button.dispatchEvent(new MouseEventCtor("click", { bubbles: true, detail: 1, clientX: 5, clientY: 5 }));
+    expect(activated).toHaveBeenCalledTimes(1);
+    ui.destroyAll();
+  });
+
+  it("refuses a keyboard activation when the focused button is covered", () => {
+    const { doc, win, anchor, ui, paint } = setup();
+    const activated = vi.fn();
+    ui.showFieldIcon(anchor, activated);
+    const button = ui._getInternalShadowsForTest().icon!.querySelector(".dern-icon-btn") as HTMLButtonElement;
+    paint(() => doc.getElementById("decoy"));
+    vi.advanceTimersByTime(1_000);
+    const MouseEventCtor = (win as unknown as { MouseEvent: typeof MouseEvent }).MouseEvent;
+    button.dispatchEvent(new MouseEventCtor("click", { bubbles: true, detail: 0 }));
+    expect(activated).not.toHaveBeenCalled();
+    ui.destroyAll();
+  });
+
   it("treats a page-made dern-ui-portal in the top layer as foreign", () => {
     const { doc, anchor, ui, paint, topLayer } = setupWithTopLayer();
     const activated = vi.fn();
