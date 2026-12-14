@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 const BASE: &str = "/-/api/tree/acme/app/-";
 const CONFIG: &str = r#"package tartan
-extensions: "issues.tartan.rawkode.academy": version: "0.11.0"
+extensions: "issues.tartan.rawkode.academy": version: "0.11.1"
 extensions: "delivery.tartan.rawkode.academy": version: "0.1.0"
 extensions: "reviews.tartan.rawkode.academy": version: "0.1.0"
 "#;
@@ -52,7 +52,7 @@ async fn planning_review_and_release_follow_their_sources() {
             "acme/app",
             &[
                 "delivery.tartan.rawkode.academy@0.1.0",
-                "issues.tartan.rawkode.academy@0.11.0",
+                "issues.tartan.rawkode.academy@0.11.1",
                 "reviews.tartan.rawkode.academy@0.1.0",
             ],
         )

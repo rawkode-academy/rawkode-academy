@@ -16,7 +16,7 @@ set -euo pipefail
 registry="${1:?usage: scripts/publish-modules.sh <registry>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cue="${CUE_BIN:-cue}"
-types_version="${TYPES_VERSION:-v0.2.0}"
+types_version="${TYPES_VERSION:-v0.2.1}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 scheme=https

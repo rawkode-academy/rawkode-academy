@@ -26,6 +26,8 @@ extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: prop
 	labels:   types.#MultiSelect & {options: ["bug", "docs"]}
 	owner:    types.#Person
 	estimate: types.#Number & {min: 0}
+	summary:  types.#ShortText & {maxLength: 2, default: "é🐙"}
+	notes:    types.#LongText & {default: "No local limit"}
 }}
 "#;
 
@@ -154,8 +156,8 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
     assert_eq!(
         registered,
         vec![
-            "issues.tartan.rawkode.academy@0.11.0",
-            "kanban.tartan.rawkode.academy@0.4.2"
+            "issues.tartan.rawkode.academy@0.11.1",
+            "kanban.tartan.rawkode.academy@0.4.3"
         ],
         "{report:?}"
     );
@@ -182,7 +184,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
     // Issues alone first: an issue filed before Kanban is installed still reaches its boards.
     push(&forge, "acme/api", &config(ISSUES)).await;
     forge
-        .until_installed("acme/api", &["issues.tartan.rawkode.academy@0.11.0"])
+        .until_installed("acme/api", &["issues.tartan.rawkode.academy@0.11.1"])
         .await;
     let issues_tool = |tool: &str| {
         format!("/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/{tool}")
@@ -201,6 +203,10 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         created["issue"]["properties"]["status"], "todo",
         "{created}"
     );
+    // A local limit counts characters rather than bytes. A missing limit does not
+    // make a default incomplete when the native evaluator loads this configuration.
+    assert_eq!(created["issue"]["properties"]["summary"], "é🐙");
+    assert_eq!(created["issue"]["properties"]["notes"], "No local limit");
     // The owner's token is an agent acting for her account (spec: extension-runtime).
     let author = &created["issue"]["author"];
     assert_eq!(author["kind"], "agent", "{created}");
@@ -217,8 +223,8 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         .until_installed(
             "acme/api",
             &[
-                "issues.tartan.rawkode.academy@0.11.0",
-                "kanban.tartan.rawkode.academy@0.4.2",
+                "issues.tartan.rawkode.academy@0.11.1",
+                "kanban.tartan.rawkode.academy@0.4.3",
             ],
         )
         .await;
@@ -369,6 +375,13 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
     assert_eq!(status, 404, "{body}");
     let untouched = forge.ok(&issues_tool("get"), json!({"number": 2})).await;
     assert_eq!(untouched["issue"]["properties"]["status"], "doing");
+
+    // As with cue export, rejecting an overlong default keeps the last good board.
+    let overlong = ISSUES.replace("é🐙", "é🐙a");
+    assert_ne!(overlong, ISSUES);
+    push(&forge, "acme/api", &config(&format!("{overlong}{KANBAN}"))).await;
+    refusal(&forge, "properties.summary").await;
+    assert_eq!(forge.ok(&kanban("list_boards"), json!({})).await, listed);
 
     // A board whose columns are not one of Issues' select properties fails evaluation, so the
     // configuration is refused and the boards stay as they were.

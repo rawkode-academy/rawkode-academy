@@ -352,7 +352,7 @@ publish() {
 	fi
 	echo "$path@$version"
 }
-modules+=("$(publish "$root/cue/types" v0.2.0)")
+modules+=("$(publish "$root/cue/types" v0.2.1)")
 modules+=("$(publish "$issues_dir" "v$issues_version")")
 modules+=("$(publish "$kanban_dir" "v$kanban_version")")
 modules+=("$(publish "$reviews_dir" "v$reviews_version")")
@@ -626,7 +626,7 @@ seed_gateway() {
 module: "example.com/acme/platform/gateway"
 language: version: "v0.14.1"
 deps: {
-	"tartan.rawkode.academy/types@v0": v: "v0.2.0"
+	"tartan.rawkode.academy/types@v0": v: "v0.2.1"
 	"tartan.rawkode.academy/issues@v0": v: "v$issues_version"
 	"tartan.rawkode.academy/kanban@v0": v: "v$kanban_version"
 	"tartan.rawkode.academy/fixture@v0": v: "v$fixture_version"
@@ -709,7 +709,7 @@ write_configuration() {
 module: "example.com/acme/api"
 language: version: "v0.14.1"
 deps: {
-	"tartan.rawkode.academy/types@v0": v: "v0.2.0"
+	"tartan.rawkode.academy/types@v0": v: "v0.2.1"
 	"tartan.rawkode.academy/issues@v0": v: "v$issues_version"
 	"tartan.rawkode.academy/kanban@v0": v: "v$kanban_version"
 	"tartan.rawkode.academy/reviews@v0": v: "v$reviews_version"
