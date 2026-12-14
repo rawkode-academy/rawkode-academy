@@ -106,11 +106,13 @@ device and build for a manual check, in the PR that delivers it.
 
 - Android: `:app` `SecurityConformanceTest` (one test per row, Android
   design A24) and the Robolectric and Compose suites of the Android design
-  §12; manual items in [Android device](#android-device).
+  §12; manual items in [Android device](#android-device). The Android design
+  maps every row in §12.4.
 - iOS: L1 XCTests and `DernUITests` (iOS design E1, §7); manual items in
-  [iOS device](#ios-device).
-- GPUI: headless GPUI tests of the GPUI design §10 and its 8x view WPs;
-  manual items in [Linux desktop](#linux-desktop).
+  [iOS device](#ios-device). The iOS design maps every row in §6.1.
+- GPUI: headless GPUI tests of the GPUI design §12 and its 8x view WPs;
+  manual items in [Linux desktop](#linux-desktop). The GPUI design maps every
+  row in §12.5.
 
 | ID | Android | iOS | GPUI (Linux) |
 | --- | --- | --- | --- |
@@ -127,7 +129,7 @@ device and build for a manual check, in the PR that delivers it.
 | S11 | Open: warning dialog test | Open: warning sheet test | Open: warning dialog test |
 | S12 | Open: typed-DID dialog test | Open: typed-DID sheet test | Open: typed-DID dialog test |
 | S13 | Open: `StructureTest`, `LoginFieldsTest`; `autofill_fill` adoption (WP-C5) | Open: `ASCredentialServiceIdentifier` passed as target (WP-C5) | N/A: no OS autofill service on Linux |
-| S14 | Open: `CallerInfo` adoption (WP-C5); device check A4 | Open: RP from the request as `CallerInfo` (WP-C5) | N/A: passkeys go through the browser extension |
+| S14 | Open: `CallerInfo` adoption (WP-C5); device check A4 | Open: RP from the request as `CallerInfo` (WP-C5) | Open: a `uv_required` extension passkey approval is refused without a `UserVerification` ticket (GPUI design §8.4) |
 | S15 | Open: `SecretTextField` `EditorInfo` flags in both states; sheet IME flags (WP-C14) | Open: keyboard veto and `SecureField` tests (WP-C14) | Open: headless `accepts_text_input` test; desktop check L3 (IBus, Fcitx5) |
 | S16 | Open: `:core:security` field policy table calls Rust | Open: L1 table tests incl. `#CreditCard.number` (WP-C14) | Open: masked DTOs from the desktop core |
 | S17 | Open: icons off → repository never calls `website_icon` | Open: no remote image URL loaded | Open: no URL passed to `img()`, no HTTP client in the GPUI app |
