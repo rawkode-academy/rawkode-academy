@@ -12,11 +12,12 @@ complete, that client cannot be released (see [Rules](#rules)).
 
 1. [Rules](#rules)
 2. [Shared defaults](#shared-defaults)
-3. [Protection catalogue](#protection-catalogue)
-4. [Evidence per client](#evidence-per-client)
-5. [Feature parity](#feature-parity)
-6. [Flutter tests and their replacements](#flutter-tests-and-their-replacements)
-7. [Manual checklists](#manual-checklists)
+3. [Open items](#open-items)
+4. [Protection catalogue](#protection-catalogue)
+5. [Evidence per client](#evidence-per-client)
+6. [Feature parity](#feature-parity)
+7. [Flutter tests and their replacements](#flutter-tests-and-their-replacements)
+8. [Manual checklists](#manual-checklists)
 
 ## Rules
 
@@ -57,6 +58,16 @@ every client shows the value Rust returns.
 | Re-auth ticket lifetime | 60 s on the boot clock, single use, void after a lock | `dern_session::reauth::TICKET_TTL_SECS` |
 | HIBP breach check | Off by default | client default (WP for each client's Watchtower) |
 | Website icons | Off by default (opt-in); the old Flutter pref is not migrated | WP-C5 |
+
+## Open items
+
+Work-package acceptance criteria that are not met yet, and the decisions
+they wait on. An item leaves this list only with the evidence that closes it.
+
+| Item | State | What closes it |
+| --- | --- | --- |
+| WP-C7, `ssh-mldsa44-ed25519` SSH keys: "fixtures from Dart round-trip" | **Partly met.** Rust generates the kind (`generate_ssh_key`), and the public key lines Flutter wrote parse and keep their fingerprints. The Dart generator never made a keypair: its private keys do not parse (`crates/dern-core/tests/flutter_fixtures.rs`, `dart_ssh_mldsa44_ed25519_private_keys_were_never_keypairs`), so every such key a Flutter user generated is unusable, and the public half they may have installed on servers matches no private key. `dern item generate` and the desktop generator still refuse the kind. | **Owner decision, then a user-facing plan.** Proposed: keep the kind; add a Rust check that flags a stored `ssh-mldsa44-ed25519` item whose private key does not parse, shown in Watchtower and the item view as "This key was never usable: generate a new one and replace the public key on your servers", with a one-tap regenerate that keeps the item; then turn on generation in the CLI and desktop. The alternative is to drop the kind and flag the same items for deletion. Record the decision in the owner decisions and update this row. |
+| WP-C5, Android source check: "fails if any class under `autofill/` or `credential/` calls `item(` or `totp_now(`" | **Open (deferred to A30).** The check applies once the autofill and credential classes switch to `autofill_fill` / `totp_code`, which is A30; it is not in the Android pipeline yet (see the S13 Android cell). `scripts/client-crypto.test.mjs` already lets one-line wrappers over the bindings' `totpNow` / `totpCode` through, so A30's wrappers will not trip it. | A30 adds the check to the Android task in `env.cue`, with a test that it fails on a direct `item(` or `totpNow(` call under those packages. |
 
 ## Protection catalogue
 
@@ -169,7 +180,7 @@ feature's name. "Q3" refers to the open owner question in design-core §8.
 | Vaults: home, favourites, all items, filters, search, create vault (personal), join vault | `vaults`, `items*`, `search_items`, `create_vault`, `join_vault` | port; add confirmation and error handling for join | partial (no cross-vault home) | |
 | Item detail: tiered fields, reveal, sensitive copy, live TOTP, version history, diff and restore, archive, trash, favourite, rotation callout | `item`, `item_history`, `item_version_diff`, `restore_item_version`, new `copy_item_field`, `totp_code` | port | yes (fix S9, S16) | No Dart TOTP; S5 |
 | Attachments | `upload_attachment`, `download_attachment`, `delete_attachment` | port; upgrade to real files (Flutter is text-only, no download) | yes | S20 |
-| Item editor: CUE types, generate in field, IME rules, URL bindings including `androidapp://`, custom sections, tags, notes, `#Env` editor, SSH keypair | `item_types`, `put_rich_item`, `generate_secret`, `generate_ssh_key` | port | partial | `ssh-ed25519` and `ssh-mldsa44-ed25519` keypairs from Rust (`generate_ssh_key`). Flutter's Dart ML-DSA generator wrote random bytes, not a keypair: its public key lines parse, its private keys do not (`crates/dern-core/tests/flutter_fixtures.rs`) |
+| Item editor: CUE types, generate in field, IME rules, URL bindings including `androidapp://`, custom sections, tags, notes, `#Env` editor, SSH keypair | `item_types`, `put_rich_item`, `generate_secret`, `generate_ssh_key` | port | partial | `ssh-ed25519` and `ssh-mldsa44-ed25519` keypairs from Rust (`generate_ssh_key`). Flutter's Dart ML-DSA generator wrote random bytes, not a keypair: its public key lines parse, its private keys do not (`crates/dern-core/tests/flutter_fixtures.rs`). Affected users need a plan; see [Open items](#open-items) |
 | Contact card: link and sync from a system contact | `put_rich_item` | port (the contact picker intent needs no permission) | no | Preferences are not secret |
 | Watchtower: HIBP toggle, include archived, severities, open item, dismiss | `run_watchtower`, `dismiss_watchtower_alert` | port | yes | HIBP off by default (owner decision) |
 | Generator: kinds, regenerate and record, history (masked, sensitive copy, clear), save and reset defaults, strength checker | `generate_secret`, `generator_history`, `measure_secret_strength` | port (strength checker in Rust, IME-protected) | partial (no defaults, no checker) | S5, S15 |
