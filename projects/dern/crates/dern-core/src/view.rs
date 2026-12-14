@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cert::{VerifiedAccount, VerifiedDevice};
 use crate::item::{self, CONFIG_ITEM_ID, CONTACTS_ITEM_ID, INDEX_ITEM_ID, ItemPlaintext, ItemType};
-use crate::keys::{DeviceId, LocalIdentity};
+use crate::keys::{DeviceId, DeviceKind, LocalIdentity};
 use crate::membership::{MembershipLog, Role};
 use crate::nsid;
 use crate::ports::{ItemMark, VaultSnapshot};
@@ -545,6 +545,8 @@ struct Authentic<'a> {
     rec: &'a ItemRecord,
     digest: [u8; 32],
     active: bool,
+    /// Whether a full device, not a machine, signed it.
+    full_device: bool,
 }
 
 fn authenticate<'a>(
@@ -615,6 +617,7 @@ fn authenticate<'a>(
         rec,
         digest,
         active: account.devices.contains_key(&rec.author.device),
+        full_device: device.kind == DeviceKind::Full,
     })
 }
 
@@ -634,6 +637,22 @@ fn validate_item_plaintext(
         warnings.push(format!(
             "{} from non-owner {} ignored",
             plaintext.kind.as_str(),
+            a.rec.author.did
+        ));
+        return false;
+    }
+    // Contact pins and the account index (Travel Mode policy) set trust, so
+    // only a person's full device may write them, never a machine that was
+    // given the owner's Personal vault.
+    if matches!(
+        plaintext.kind.as_str(),
+        ItemType::CONTACTS | ItemType::INDEX
+    ) && !a.full_device
+    {
+        warnings.push(format!(
+            "{} from machine device {} of {} ignored",
+            plaintext.kind.as_str(),
+            a.rec.author.device,
             a.rec.author.did
         ));
         return false;
@@ -744,6 +763,13 @@ fn resolve_item(
             warnings.push(format!(
                 "config from non-owner {} ignored",
                 a.rec.author.did
+            ));
+            continue;
+        }
+        if (a.rec.item_id == CONTACTS_ITEM_ID || a.rec.item_id == INDEX_ITEM_ID) && !a.full_device {
+            warnings.push(format!(
+                "item {} from machine device {} of {} ignored",
+                a.rec.item_id, a.rec.author.device, a.rec.author.did
             ));
             continue;
         }
@@ -1528,6 +1554,108 @@ mod tests {
             view.item("github").unwrap().plaintext.fields["password"],
             "pw1"
         );
+    }
+
+    #[test]
+    fn a_machine_device_of_the_owner_cannot_write_contacts_or_the_index() {
+        let mut tv = setup_test_vault();
+        let machine = DeviceKeys::generate();
+        let alice_recs = cert::AccountRecords {
+            root: Some(cert::sign_root(&tv.alice.did, &tv.alice.acct, 1)),
+            root_rotations: vec![],
+            devices: vec![
+                cert::certify_device(
+                    &tv.alice.did,
+                    tv.alice.acct.root(),
+                    &tv.alice.dev.public(),
+                    "dev",
+                    DeviceKind::Full,
+                    1,
+                )
+                .unwrap(),
+                cert::certify_device(
+                    &tv.alice.did,
+                    tv.alice.acct.root(),
+                    &machine.public(),
+                    "ci",
+                    DeviceKind::Machine,
+                    1,
+                )
+                .unwrap(),
+            ],
+            revocations: vec![],
+        };
+        tv.accounts.insert(
+            tv.alice.did.clone(),
+            VerifiedAccount::verify(&tv.alice.did, &alice_recs, None, &BTreeSet::new()).unwrap(),
+        );
+        let by_machine = |item_id: &str, pt: &ItemPlaintext| {
+            item::seal(
+                &SealItem {
+                    vault: &tv.vault_ref,
+                    item_id,
+                    epoch: 2,
+                    key: &tv.key2,
+                    version: 1,
+                    prev: None,
+                    created_at: Some(1_001),
+                    author: &AuthorRef {
+                        did: tv.alice.did.clone(),
+                        device: machine.id(),
+                    },
+                },
+                machine.signer(),
+                pt,
+            )
+            .unwrap()
+        };
+        let mut index_pt = ItemPlaintext::new(".dern/index", ItemType::internal(ItemType::INDEX));
+        index_pt.fields.insert("version".into(), "1".into());
+        let mut contacts_pt =
+            ItemPlaintext::new(".dern/contacts", ItemType::internal(ItemType::CONTACTS));
+        contacts_pt
+            .fields
+            .insert("did:plc:mallory".into(), "planted".into());
+        let mut secret_pt = ItemPlaintext::new("deploy", ItemType::parse("#Secret").unwrap());
+        secret_pt.fields.insert("value".into(), "ok".into());
+
+        let mut records = tv.base_alice_records.clone();
+        for (id, pt) in [
+            (INDEX_ITEM_ID, &index_pt),
+            (CONTACTS_ITEM_ID, &contacts_pt),
+            ("other-contacts", &contacts_pt),
+            ("item-secret", &secret_pt),
+        ] {
+            records.push(raw(
+                nsid::ITEM,
+                ItemRecord::rkey_for(id, 1),
+                to_value(&by_machine(id, pt)),
+            ));
+        }
+        let snap = VaultSnapshot {
+            vault: tv.vault_ref.clone(),
+            repos: vec![RepoSnapshot {
+                did: tv.alice.did.clone(),
+                rev: None,
+                records,
+            }],
+        };
+        let me = tv.alice.identity();
+        let view = build(
+            &snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+        assert!(view.index_item().is_none());
+        assert!(view.contacts_item().is_none());
+        // Ordinary items from the machine are still accepted.
+        assert!(view.items().contains_key("deploy"));
     }
 
     #[test]
