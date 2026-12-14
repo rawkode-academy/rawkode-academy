@@ -32,8 +32,10 @@ const forbidden = [
   { what: 'a Shamir split or combine', pattern: /\b(fun|func|fn)\s+`?(shamir\w*|split_?[sS]ecret|combine_?[sS]hares)\s*[(<]/ },
   // One-time codes: HMAC-SHA1 and a TOTP or HOTP function.
   { what: 'HMAC-SHA1', pattern: /hmac_?sha_?1|Insecure\.SHA1|kCCHmacAlgSHA1|Hmac\s*<\s*Sha1/i },
-  { what: 'a TOTP or HOTP function', pattern: /\b(fun|func|fn)\s+`?(totp|hotp)(_?(at|now|code|generate|compute))?\s*[(<]/i },
-  { what: 'a TOTP or HOTP generator', pattern: /\b(fun|func|fn)\s+`?(generate|compute|calculate)_?(totp|hotp)/i },
+  // A wrapper whose whole body, on its declaration line, calls the Rust
+  // export (`totp_now` or `totp_code` in the bindings) is not one.
+  { what: 'a TOTP or HOTP function', pattern: /\b(fun|func|fn)\s+`?(totp|hotp)(_?(at|now|code|generate|compute))?\s*[(<]/i, delegable: true },
+  { what: 'a TOTP or HOTP generator', pattern: /\b(fun|func|fn)\s+`?(generate|compute|calculate)_?(totp|hotp)/i, delegable: true },
   // SSH keys: writing the private key format.
   { what: 'an OpenSSH private key writer', pattern: /openssh-key-v1/ },
   // Rust crates that would carry the same in the GPUI client.
@@ -47,12 +49,35 @@ const sources = ({ directories, extensions }) =>
       .filter(path => !path.split(sep).some(part => skipped.has(part)))
       .map(path => join(root, directory, path)))
 
+// A one-line function whose body only calls the bindings' one-time code
+// export: a Kotlin expression body (`fun totpNow(...) = ...totpNow(...)`) or
+// a Swift or Rust body closed on the same line. A body that does more than
+// call into Rust needs more than one line, or names HMAC-SHA1, and is
+// still found. An interface member with no body (the next line opens
+// none) implements nothing either.
+const declaration =
+  /^\s*(?:(?:public|private|internal|protected|override|suspend|open|actual|static|async|pub(?:\([\w:]+\))?)\s+)*(?:fun|func|fn)\s+`?\w+`?\s*(?:<[^>]*>)?\([^()]*\)\s*(?:(?:async\s+)?(?:throws\s+)?(?::|->)\s*[\w.<>?, :]+?)?\s*(?:=\s*(?<expression>.+)|\{\s*(?:return\s+)?(?<block>.+?)\s*\}\s*)$/
+const bindingCall = /\b(?:totpNow|totpCode|totp_now|totp_code)\s*\(/
+const bodiless =
+  /^\s*(?:(?:public|private|internal|protected|suspend|abstract)\s+)*fun\s+`?\w+`?\s*\([^()]*\)\s*(?::\s*[\w.<>?, ]+)?\s*$/
+export const delegatesToRust = (line, next = '') => {
+  if (bodiless.test(line)) return !/^\s*[{=]/.test(next)
+  const match = declaration.exec(line)
+  if (!match) return false
+  const body = match.groups.expression ?? match.groups.block
+  return bindingCall.test(body) && !/[;]/.test(body)
+}
+
 // Every forbidden line in `text`, with its line number.
-export const findings = text =>
-  text.split('\n').flatMap((line, index) =>
+export const findings = text => {
+  const lines = text.split('\n')
+  const following = index => lines.slice(index + 1).find(line => line.trim() !== '') ?? ''
+  return lines.flatMap((line, index) =>
     forbidden
       .filter(({ pattern }) => pattern.test(line))
+      .filter(({ delegable }) => !(delegable && delegatesToRust(line, following(index))))
       .map(({ what }) => `${index + 1}: ${what}: ${line.trim()}`))
+}
 
 for (const [platform, spec] of Object.entries(platforms)) {
   test(`the ${platform} client implements no cryptography`, () => {
@@ -76,6 +101,13 @@ test('the check finds the obvious implementations and passes calls into Rust', (
     'func generateTOTP(secret: Data) -> String {',
     'out.write("openssh-key-v1\\u0000".toByteArray())',
     'let code = totp_rs::TOTP::new(algorithm, 6, 1, 30, secret)?;',
+    // Named like a delegation, but the body is not only a call into Rust.
+    'fun totpNow(secret: String): TotpCode {',
+    'fun totpNow(secret: String): TotpCode = hotp(secret, counter())',
+    'fun totpCode(secret: String) = run { val counter = now() / 30; totpNow(secret) }; mac(secret)',
+    'func totpCode(_ secret: String) -> String { let c = counter(); return totpNow(secret) }',
+    'fun totpNow(secret: String): TotpCode\n{\n    return hotp(secret, counter())\n}',
+    'fun totpNow(secret: String): TotpCode\n    = hotp(secret, counter())',
   ]) {
     assert.notDeepEqual(findings(implementation), [], implementation)
   }
@@ -86,6 +118,13 @@ test('the check finds the obvious implementations and passes calls into Rust', (
     'val split = client.shamirSplit(secret, threshold.toUInt(), total.toUInt())',
     'let matrix = try qrMatrix(text: share.encoded)',
     'private fun showConfirmTotp(item: ItemDetail) {',
+    // One-line wrappers over the export, as the design names them.
+    'interface DernFunctions {\n    fun totpNow(totp: String): TotpCode\n}',
+    'override fun totpNow(totp: String): TotpCode = academy.rawkode.dern.core.totpNow(totp)',
+    'suspend fun totpNow(totp: String): TotpCode = function(CallKind.Secret) { it.totpNow(totp) }',
+    'suspend fun totpCode(vault: String, item: String): TotpCode = client.totpCode(vault, item)',
+    'func totpCode(vault: String, item: String) async throws -> TotpCode { try await client.totpCode(vault: vault, item: item) }',
+    'pub fn totp_code(&self, vault: &str, item: &str) -> Result<TotpCode> { self.client.totp_code(vault, item) }',
   ]) {
     assert.deepEqual(findings(call), [], call)
   }
