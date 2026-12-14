@@ -678,6 +678,334 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
+ * The platform clipboard, as the app adapts it. Called from Rust's
+ * threads, while Rust holds the client's clipboard state: a sink must not
+ * call back into the client's clipboard methods. A sink must not throw;
+ * it reports a failure by doing nothing.
+ */
+public protocol ClipboardSink: AnyObject, Sendable {
+    
+    /**
+     * Puts `value` on the clipboard. When `sensitive`, marks it sensitive
+     * or concealed for the OS and its clipboard history (Android
+     * `EXTRA_IS_SENSITIVE`); when `local_only`, keeps it off other devices
+     * (iOS `localOnly`, no Universal Clipboard); when `expires_in_secs` is
+     * set, also asks the OS to expire it then where it can (iOS
+     * `expirationDate`). Returns an opaque token that identifies this clip
+     * later, such as the Android clip timestamp or the iOS `changeCount`.
+     */
+    func write(value: String, sensitive: Bool, localOnly: Bool, expiresInSecs: UInt64?)  -> String?
+    
+    /**
+     * Whether the clipboard still holds the clip `record` describes. When
+     * the platform cannot tell (Android 10+ hides the clip from background
+     * apps), answer [`ClipboardOwnership::Unknown`]: the wipe then clears.
+     */
+    func ownership(record: ClipboardSinkRecord)  -> ClipboardOwnership
+    
+    /**
+     * Clears the clipboard.
+     */
+    func clear() 
+    
+}
+/**
+ * The platform clipboard, as the app adapts it. Called from Rust's
+ * threads, while Rust holds the client's clipboard state: a sink must not
+ * call back into the client's clipboard methods. A sink must not throw;
+ * it reports a failure by doing nothing.
+ */
+open class ClipboardSinkImpl: ClipboardSink, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_dern_mobile_fn_clone_clipboardsink(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_dern_mobile_fn_free_clipboardsink(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Puts `value` on the clipboard. When `sensitive`, marks it sensitive
+     * or concealed for the OS and its clipboard history (Android
+     * `EXTRA_IS_SENSITIVE`); when `local_only`, keeps it off other devices
+     * (iOS `localOnly`, no Universal Clipboard); when `expires_in_secs` is
+     * set, also asks the OS to expire it then where it can (iOS
+     * `expirationDate`). Returns an opaque token that identifies this clip
+     * later, such as the Android clip timestamp or the iOS `changeCount`.
+     */
+open func write(value: String, sensitive: Bool, localOnly: Bool, expiresInSecs: UInt64?) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_clipboardsink_write(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(value),
+        FfiConverterBool.lower(sensitive),
+        FfiConverterBool.lower(localOnly),
+        FfiConverterOptionUInt64.lower(expiresInSecs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether the clipboard still holds the clip `record` describes. When
+     * the platform cannot tell (Android 10+ hides the clip from background
+     * apps), answer [`ClipboardOwnership::Unknown`]: the wipe then clears.
+     */
+open func ownership(record: ClipboardSinkRecord) -> ClipboardOwnership  {
+    return try!  FfiConverterTypeClipboardOwnership_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_clipboardsink_ownership(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeClipboardSinkRecord_lower(record),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Clears the clipboard.
+     */
+open func clear()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_clipboardsink_clear(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceClipboardSink {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceClipboardSink = UniffiVTableCallbackInterfaceClipboardSink(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeClipboardSink.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface ClipboardSink: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeClipboardSink.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface ClipboardSink: handle missing in uniffiClone")
+            }
+        },
+        write: { (
+            uniffiHandle: UInt64,
+            value: RustBuffer,
+            sensitive: Int8,
+            localOnly: Int8,
+            expiresInSecs: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let value = value
+            nonisolated(unsafe) let expiresInSecs = expiresInSecs
+
+            let makeCall: @Sendable () throws -> String? = {
+                () throws -> String? in
+                guard let uniffiObj = try? FfiConverterTypeClipboardSink.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.write(
+                     value: try FfiConverterString.lift(value),
+                     sensitive: try FfiConverterBool.lift(sensitive),
+                     localOnly: try FfiConverterBool.lift(localOnly),
+                     expiresInSecs: try FfiConverterOptionUInt64.lift(expiresInSecs)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionString.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        ownership: { (
+            uniffiHandle: UInt64,
+            record: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let record = record
+
+            let makeCall: @Sendable () throws -> ClipboardOwnership = {
+                () throws -> ClipboardOwnership in
+                guard let uniffiObj = try? FfiConverterTypeClipboardSink.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.ownership(
+                     record: try FfiConverterTypeClipboardSinkRecord_lift(record)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterTypeClipboardOwnership_lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        clear: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeClipboardSink.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.clear(
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceClipboardSink> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceClipboardSink>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitClipboardSink() {
+    uniffi_dern_mobile_fn_init_callback_vtable_clipboardsink(UniffiCallbackInterfaceClipboardSink.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClipboardSink: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<ClipboardSink>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = ClipboardSink
+
+    public static func lift(_ handle: UInt64) throws -> ClipboardSink {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return ClipboardSinkImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: ClipboardSink) -> UInt64 {
+         if let rustImpl = value as? ClipboardSinkImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClipboardSink {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: ClipboardSink, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClipboardSink_lift(_ handle: UInt64) throws -> ClipboardSink {
+    return try FfiConverterTypeClipboardSink.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClipboardSink_lower(_ value: ClipboardSink) -> UInt64 {
+    return FfiConverterTypeClipboardSink.lower(value)
+}
+
+
+
+
+
+
+/**
  * The Dern client for one app install.
  */
 public protocol DernClientProtocol: AnyObject, Sendable {
@@ -909,6 +1237,50 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Vaults this account can write to, for saving a new login.
      */
     func writableVaults() async throws  -> [VaultSummary]
+    
+    /**
+     * Wipes the live secret clip now, unless the user has replaced it.
+     */
+    func clearClipboard() async  -> ClipboardStatus
+    
+    /**
+     * The live secret clip, for the countdown.
+     */
+    func clipboardStatus() async  -> ClipboardStatus
+    
+    /**
+     * Copies the field `field` of the item `item` in `vault`. Rust reads
+     * the value and decides from the item's type whether it is a secret,
+     * so the app never holds it. A passkey's private key is never copied.
+     */
+    func copyItemField(vault: String, item: String, field: String) async throws  -> ClipboardStatus
+    
+    /**
+     * Copies a value that is not a secret, such as a URL or an account's
+     * trust anchor. A live secret clip keeps its record, so its wipe still
+     * runs; the sink then reports the clipboard as no longer Dern's.
+     */
+    func copyPublic(value: String) async throws  -> ClipboardStatus
+    
+    /**
+     * Copies a secret that is not an item field: a pairing ticket,
+     * generator output, a TOTP code or a Shamir share. It is always written
+     * sensitive and local-only, and wiped after the TTL and on lock.
+     */
+    func copySecret(kind: SecretCopyKind, value: String) async throws  -> ClipboardStatus
+    
+    /**
+     * Wipes the live secret clip if its deadline has passed. The Android
+     * alarm receiver calls it, and every app start, so a clip outlives
+     * neither its TTL nor the process.
+     */
+    func expireClipboard() async  -> ClipboardStatus
+    
+    /**
+     * Registers the platform clipboard. Copies fail until one is
+     * registered; a later registration replaces it.
+     */
+    func registerClipboardSink(sink: ClipboardSink) 
     
     /**
      * Parses an import payload in memory and applies it into Dern vaults,
@@ -2142,6 +2514,144 @@ open func writableVaults()async throws  -> [VaultSummary]  {
             liftFunc: FfiConverterSequenceTypeVaultSummary.lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
+}
+    
+    /**
+     * Wipes the live secret clip now, unless the user has replaced it.
+     */
+open func clearClipboard()async  -> ClipboardStatus  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_clear_clipboard(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * The live secret clip, for the countdown.
+     */
+open func clipboardStatus()async  -> ClipboardStatus  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_clipboard_status(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Copies the field `field` of the item `item` in `vault`. Rust reads
+     * the value and decides from the item's type whether it is a secret,
+     * so the app never holds it. A passkey's private key is never copied.
+     */
+open func copyItemField(vault: String, item: String, field: String)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_copy_item_field(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterString.lower(field)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Copies a value that is not a secret, such as a URL or an account's
+     * trust anchor. A live secret clip keeps its record, so its wipe still
+     * runs; the sink then reports the clipboard as no longer Dern's.
+     */
+open func copyPublic(value: String)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_copy_public(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(value)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Copies a secret that is not an item field: a pairing ticket,
+     * generator output, a TOTP code or a Shamir share. It is always written
+     * sensitive and local-only, and wiped after the TTL and on lock.
+     */
+open func copySecret(kind: SecretCopyKind, value: String)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_copy_secret(
+                        self.uniffiCloneHandle(),FfiConverterTypeSecretCopyKind_lower(kind),FfiConverterString.lower(value)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Wipes the live secret clip if its deadline has passed. The Android
+     * alarm receiver calls it, and every app start, so a clip outlives
+     * neither its TTL nor the process.
+     */
+open func expireClipboard()async  -> ClipboardStatus  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_expire_clipboard(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Registers the platform clipboard. Copies fail until one is
+     * registered; a later registration replaces it.
+     */
+open func registerClipboardSink(sink: ClipboardSink)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_dernclient_register_clipboard_sink(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeClipboardSink_lower(sink),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -5408,6 +5918,128 @@ public func FfiConverterTypeCardEntry_lift(_ buf: RustBuffer) throws -> CardEntr
 #endif
 @Sendable public func FfiConverterTypeCardEntry_lower(_ value: CardEntry) -> RustBuffer {
     return FfiConverterTypeCardEntry.lower(value)
+}
+
+
+/**
+ * What the sink is told about a live secret clip.
+ */
+public struct ClipboardSinkRecord: Equatable, Hashable {
+    /**
+     * The token [`ClipboardSink::write`] returned for it, or `None` when
+     * the process died before the sink answered.
+     */
+    public var platformToken: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The token [`ClipboardSink::write`] returned for it, or `None` when
+         * the process died before the sink answered.
+         */platformToken: String?) {
+        self.platformToken = platformToken
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ClipboardSinkRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClipboardSinkRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClipboardSinkRecord {
+        return
+            try ClipboardSinkRecord(
+                platformToken: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ClipboardSinkRecord, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.platformToken, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClipboardSinkRecord_lift(_ buf: RustBuffer) throws -> ClipboardSinkRecord {
+    return try FfiConverterTypeClipboardSinkRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClipboardSinkRecord_lower(_ value: ClipboardSinkRecord) -> RustBuffer {
+    return FfiConverterTypeClipboardSinkRecord.lower(value)
+}
+
+
+/**
+ * The live secret clip, for the countdown and "wipe now".
+ */
+public struct ClipboardStatus: Equatable, Hashable {
+    /**
+     * Seconds until the wipe, 0 when it is due, or `None` when no secret
+     * clip is live.
+     */
+    public var expiresInSecs: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Seconds until the wipe, 0 when it is due, or `None` when no secret
+         * clip is live.
+         */expiresInSecs: UInt64?) {
+        self.expiresInSecs = expiresInSecs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ClipboardStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClipboardStatus: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClipboardStatus {
+        return
+            try ClipboardStatus(
+                expiresInSecs: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ClipboardStatus, into buf: inout [UInt8]) {
+        FfiConverterOptionUInt64.write(value.expiresInSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClipboardStatus_lift(_ buf: RustBuffer) throws -> ClipboardStatus {
+    return try FfiConverterTypeClipboardStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClipboardStatus_lower(_ value: ClipboardStatus) -> RustBuffer {
+    return FfiConverterTypeClipboardStatus.lower(value)
 }
 
 
@@ -12246,6 +12878,91 @@ public func FfiConverterTypeWatchtowerSummaryInfo_lift(_ buf: RustBuffer) throws
 
 
 /**
+ * Who owns the clipboard now, as the sink sees it.
+ */
+
+public enum ClipboardOwnership: Equatable, Hashable {
+    
+    /**
+     * It still holds the clip Dern wrote.
+     */
+    case owned
+    /**
+     * The user or another app has replaced it.
+     */
+    case notOwned
+    /**
+     * The platform cannot tell.
+     */
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ClipboardOwnership: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClipboardOwnership: FfiConverterRustBuffer {
+    typealias SwiftType = ClipboardOwnership
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClipboardOwnership {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .owned
+        
+        case 2: return .notOwned
+        
+        case 3: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ClipboardOwnership, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .owned:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .notOwned:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClipboardOwnership_lift(_ buf: RustBuffer) throws -> ClipboardOwnership {
+    return try FfiConverterTypeClipboardOwnership.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClipboardOwnership_lower(_ value: ClipboardOwnership) -> RustBuffer {
+    return FfiConverterTypeClipboardOwnership.lower(value)
+}
+
+
+
+/**
  * Anything that went wrong, as a message for the user.
  */
 public 
@@ -13400,6 +14117,102 @@ public func FfiConverterTypeRecoveryAction_lift(_ buf: RustBuffer) throws -> Rec
 #endif
 @Sendable public func FfiConverterTypeRecoveryAction_lower(_ value: RecoveryAction) -> RustBuffer {
     return FfiConverterTypeRecoveryAction.lower(value)
+}
+
+
+
+/**
+ * A secret that is not an item field, copied with
+ * [`DernClient::copy_secret`].
+ */
+
+public enum SecretCopyKind: Equatable, Hashable {
+    
+    /**
+     * A pairing ticket.
+     */
+    case pairingTicket
+    /**
+     * Generator output.
+     */
+    case generatedSecret
+    /**
+     * A TOTP code.
+     */
+    case totpCode
+    /**
+     * A Shamir share.
+     */
+    case shamirShare
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SecretCopyKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSecretCopyKind: FfiConverterRustBuffer {
+    typealias SwiftType = SecretCopyKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SecretCopyKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .pairingTicket
+        
+        case 2: return .generatedSecret
+        
+        case 3: return .totpCode
+        
+        case 4: return .shamirShare
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SecretCopyKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .pairingTicket:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .generatedSecret:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .totpCode:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .shamirShare:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSecretCopyKind_lift(_ buf: RustBuffer) throws -> SecretCopyKind {
+    return try FfiConverterTypeSecretCopyKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSecretCopyKind_lower(_ value: SecretCopyKind) -> RustBuffer {
+    return FfiConverterTypeSecretCopyKind.lower(value)
 }
 
 
@@ -15048,6 +15861,27 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_writable_vaults() != 53739) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_clear_clipboard() != 59573) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_clipboard_status() != 32303) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_item_field() != 2414) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_public() != 9333) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_secret() != 50045) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_expire_clipboard() != 62290) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_register_clipboard_sink() != 39953) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_apply_import() != 18468) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15276,6 +16110,15 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_recoveryprovider_assert_passkey() != 21354) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_clipboardsink_write() != 44692) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_clipboardsink_ownership() != 34796) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_clipboardsink_clear() != 54766) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_locklistener_on_locked() != 11752) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15292,6 +16135,7 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitClipboardSink()
     uniffiCallbackInitLockListener()
     uniffiCallbackInitRecoveryProvider()
     uniffiCallbackInitSetupListener()

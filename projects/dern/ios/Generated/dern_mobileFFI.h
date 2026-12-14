@@ -278,6 +278,27 @@ typedef void (*UniffiCallbackInterfaceRecoveryProviderMethod0)(uint64_t, RustBuf
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLIPBOARD_SINK_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLIPBOARD_SINK_METHOD0
+typedef void (*UniffiCallbackInterfaceClipboardSinkMethod0)(uint64_t, RustBuffer, int8_t, int8_t, RustBuffer, RustBuffer* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLIPBOARD_SINK_METHOD1
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLIPBOARD_SINK_METHOD1
+typedef void (*UniffiCallbackInterfaceClipboardSinkMethod1)(uint64_t, RustBuffer, RustBuffer* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLIPBOARD_SINK_METHOD2
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLIPBOARD_SINK_METHOD2
+typedef void (*UniffiCallbackInterfaceClipboardSinkMethod2)(uint64_t, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOCK_LISTENER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOCK_LISTENER_METHOD0
 typedef void (*UniffiCallbackInterfaceLockListenerMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
@@ -326,6 +347,17 @@ typedef struct UniffiVTableCallbackInterfaceRecoveryProvider {
     UniffiCallbackInterfaceClone _Nonnull uniffiClone;
     UniffiCallbackInterfaceRecoveryProviderMethod0 _Nonnull assertPasskey;
 } UniffiVTableCallbackInterfaceRecoveryProvider;
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_CLIPBOARD_SINK
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_CLIPBOARD_SINK
+typedef struct UniffiVTableCallbackInterfaceClipboardSink {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceClipboardSinkMethod0 _Nonnull write;
+    UniffiCallbackInterfaceClipboardSinkMethod1 _Nonnull ownership;
+    UniffiCallbackInterfaceClipboardSinkMethod2 _Nonnull clear;
+} UniffiVTableCallbackInterfaceClipboardSink;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LOCK_LISTENER
@@ -540,6 +572,41 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_totp_entries(uint64_t ptr
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_WRITABLE_VAULTS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_WRITABLE_VAULTS
 uint64_t uniffi_dern_mobile_fn_method_dernclient_writable_vaults(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CLEAR_CLIPBOARD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CLEAR_CLIPBOARD
+uint64_t uniffi_dern_mobile_fn_method_dernclient_clear_clipboard(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CLIPBOARD_STATUS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CLIPBOARD_STATUS
+uint64_t uniffi_dern_mobile_fn_method_dernclient_clipboard_status(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_ITEM_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_ITEM_FIELD
+uint64_t uniffi_dern_mobile_fn_method_dernclient_copy_item_field(uint64_t ptr, RustBuffer vault, RustBuffer item, RustBuffer field
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_PUBLIC
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_PUBLIC
+uint64_t uniffi_dern_mobile_fn_method_dernclient_copy_public(uint64_t ptr, RustBuffer value
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_SECRET
+uint64_t uniffi_dern_mobile_fn_method_dernclient_copy_secret(uint64_t ptr, RustBuffer kind, RustBuffer value
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_EXPIRE_CLIPBOARD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_EXPIRE_CLIPBOARD
+uint64_t uniffi_dern_mobile_fn_method_dernclient_expire_clipboard(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REGISTER_CLIPBOARD_SINK
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REGISTER_CLIPBOARD_SINK
+void uniffi_dern_mobile_fn_method_dernclient_register_clipboard_sink(uint64_t ptr, uint64_t sink, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_APPLY_IMPORT
@@ -965,6 +1032,36 @@ void uniffi_dern_mobile_fn_init_callback_vtable_recoveryprovider(const UniffiVTa
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
 RustBuffer uniffi_dern_mobile_fn_method_recoveryprovider_assert_passkey(uint64_t ptr, RustBuffer rp_id, int8_t register, RustBuffer challenge, RustBuffer prf_input, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_CLIPBOARDSINK
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_CLIPBOARDSINK
+uint64_t uniffi_dern_mobile_fn_clone_clipboardsink(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FREE_CLIPBOARDSINK
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FREE_CLIPBOARDSINK
+void uniffi_dern_mobile_fn_free_clipboardsink(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_INIT_CALLBACK_VTABLE_CLIPBOARDSINK
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_INIT_CALLBACK_VTABLE_CLIPBOARDSINK
+void uniffi_dern_mobile_fn_init_callback_vtable_clipboardsink(const UniffiVTableCallbackInterfaceClipboardSink* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_CLIPBOARDSINK_WRITE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_CLIPBOARDSINK_WRITE
+RustBuffer uniffi_dern_mobile_fn_method_clipboardsink_write(uint64_t ptr, RustBuffer value, int8_t sensitive, int8_t local_only, RustBuffer expires_in_secs, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_CLIPBOARDSINK_OWNERSHIP
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_CLIPBOARDSINK_OWNERSHIP
+RustBuffer uniffi_dern_mobile_fn_method_clipboardsink_ownership(uint64_t ptr, RustBuffer record, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_CLIPBOARDSINK_CLEAR
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_CLIPBOARDSINK_CLEAR
+void uniffi_dern_mobile_fn_method_clipboardsink_clear(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_LOCKLISTENER
@@ -1593,6 +1690,48 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_writable_vaults(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CLEAR_CLIPBOARD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CLEAR_CLIPBOARD
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_clear_clipboard(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CLIPBOARD_STATUS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CLIPBOARD_STATUS
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_clipboard_status(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_ITEM_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_ITEM_FIELD
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_copy_item_field(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_PUBLIC
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_PUBLIC
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_copy_public(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_SECRET
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_copy_secret(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_EXPIRE_CLIPBOARD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_EXPIRE_CLIPBOARD
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_expire_clipboard(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REGISTER_CLIPBOARD_SINK
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REGISTER_CLIPBOARD_SINK
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_register_clipboard_sink(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_APPLY_IMPORT
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_APPLY_IMPORT
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_apply_import(void
@@ -2046,6 +2185,24 @@ uint16_t uniffi_dern_mobile_checksum_method_signinlistener_open_sign_in(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
 uint16_t uniffi_dern_mobile_checksum_method_recoveryprovider_assert_passkey(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_CLIPBOARDSINK_WRITE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_CLIPBOARDSINK_WRITE
+uint16_t uniffi_dern_mobile_checksum_method_clipboardsink_write(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_CLIPBOARDSINK_OWNERSHIP
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_CLIPBOARDSINK_OWNERSHIP
+uint16_t uniffi_dern_mobile_checksum_method_clipboardsink_ownership(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_CLIPBOARDSINK_CLEAR
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_CLIPBOARDSINK_CLEAR
+uint16_t uniffi_dern_mobile_checksum_method_clipboardsink_clear(void
     
 );
 #endif
