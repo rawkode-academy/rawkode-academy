@@ -995,6 +995,19 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.resolve(&view, name, item)
     }
 
+    /// Where the link `name_or_id` in `vault` points, active or archived:
+    /// `None` if that item is not a link. Fails for a link that may not be
+    /// followed, one not written by an owner of `vault` into a vault that
+    /// owner is the authority of.
+    pub async fn trusted_link_target(
+        &self,
+        vault: &VaultRef,
+        name_or_id: &str,
+    ) -> Result<Option<(VaultRef, String)>> {
+        let view = self.open_vault(vault).await?;
+        trusted_link(&view, find_user_item(&view, name_or_id)?)
+    }
+
     /// Reads an item as [`Engine::get_item`] does, but from the copy this
     /// device holds when it has one: see [`Engine::read_vault`].
     pub async fn read_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {

@@ -2530,9 +2530,11 @@ async fn resolve_edit_target<N: Network, T: TrustStore, C: Clock>(
     .await?;
 
     if resolved.plaintext.kind.as_str() == ItemType::LINK {
-        let got = engine
-            .get_item(&resolved.vault, &resolved.item_name)
-            .await?;
+        let (target_vault, target_item) = engine
+            .trusted_link_target(&resolved.vault, &resolved.item_name)
+            .await?
+            .context("malformed link missing its target")?;
+        let got = engine.get_item(&target_vault, &target_item).await?;
         Ok((got.vault, got.plaintext.name.clone(), got.plaintext))
     } else {
         Ok((resolved.vault, resolved.item_name, resolved.plaintext))
@@ -3243,6 +3245,7 @@ mod tests {
     /// victim's own vault. Editing the shared item by name must not follow
     /// it, or the edit would land in a vault the writer cannot reach.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario: a planted link, a shared link, then that link archived
     async fn edit_refuses_a_link_planted_by_a_writer() {
         let net = MemoryNetwork::new();
         let (alice, _) = Engine::test_account(
@@ -3345,6 +3348,17 @@ mod tests {
         assert_eq!(vault, share);
         assert_eq!(name, "netflix");
         assert_eq!(plaintext.fields["password"], "pw");
+
+        // So is that link once archived.
+        alice
+            .set_item_archived(&personal, "netflix", true)
+            .await
+            .unwrap();
+        let (vault, name, _) = resolve_edit_target(&alice, &edit_args("netflix", Some("Personal")))
+            .await
+            .unwrap();
+        assert_eq!(vault, share);
+        assert_eq!(name, "netflix");
     }
 
     /// An item search across vaults must not pass over a vault that fails to
