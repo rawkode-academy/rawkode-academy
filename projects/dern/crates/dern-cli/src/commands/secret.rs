@@ -1070,6 +1070,23 @@ fn env_needs_quoting(val: &str) -> bool {
     }) || has_line_break_or_control(val)
 }
 
+/// Whether `val` cannot be written as it is inside an unquoted .env word
+/// that follows `previous`: whitespace and line breaks end the word, and
+/// quotes, escapes, comments, expansions and shell operators change it.
+/// Glob and brace characters stay literal in a shell assignment, but `~`
+/// after `=` or `:` expands to a home directory.
+fn env_embedded_is_unsafe(val: &str, previous: Option<char>) -> bool {
+    val.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '#' | '"' | '\'' | '\\' | '$' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+            )
+    }) || val.contains(":~")
+        || (val.starts_with('~') && matches!(previous, Some('=' | ':')))
+}
+
 /// Quotes a standalone .env value. Values with `$` or a backtick go in single
 /// quotes, the only form in which shells and dotenv parsers expand nothing.
 fn quote_env_value(val: &str) -> Result<Zeroizing<String>> {
@@ -1144,7 +1161,7 @@ fn format_injected_value(
                     } else {
                         Ok(Zeroizing::new(val.to_owned()))
                     }
-                } else if env_needs_quoting(val) {
+                } else if env_embedded_is_unsafe(val, line_prefix.chars().next_back()) {
                     bail!(
                         "cannot inject secret with line breaks, spaces or shell syntax characters into unquoted .env text; make the placeholder the whole value or quote it"
                     );
@@ -2616,5 +2633,26 @@ mod tests {
             "token.1"
         );
         assert!(inject_one("key: |2\n  {{ x }}\n", "a\nb", InjectFormat::Yaml).is_err());
+    }
+
+    #[test]
+    fn inject_keeps_env_values_that_shells_and_dotenv_read_literally() {
+        // Inside an unquoted word, glob, brace and history characters stay
+        // literal in a shell assignment and in dotenv parsers.
+        for value in ["p!a*s?s[w]o{r}d", "a~b", "@%^+,.=-_/"] {
+            assert_eq!(
+                inject_one("URL=postgres://u:{{ x }}@db", value, InjectFormat::Env).unwrap(),
+                value,
+                "{value:?}"
+            );
+        }
+        // A tilde after `:` or `=` expands to a home directory, and shell
+        // operators, quotes and expansions change the word.
+        for value in ["~root", "a:~b", "a(b", "a|b", "a<b", "a'b", "$HOME"] {
+            assert!(
+                inject_one("URL=postgres://u:{{ x }}@db", value, InjectFormat::Env).is_err(),
+                "{value:?}"
+            );
+        }
     }
 }
