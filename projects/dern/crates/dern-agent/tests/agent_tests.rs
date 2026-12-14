@@ -1515,7 +1515,7 @@ fn fido2_protector_and_multi_account_store() {
 }
 
 #[test]
-fn fido2_cli_driver_requests_user_verification_when_a_pin_is_configured() {
+fn fido2_cli_driver_requests_user_verification_when_asked() {
     use dern_agent::protectors::Fido2Driver as _;
 
     let runner = Arc::new(MockRunner::new());
@@ -1524,7 +1524,13 @@ fn fido2_cli_driver_requests_user_verification_when_a_pin_is_configured() {
         Arc::clone(&runner) as Arc<_>,
     );
     driver
-        .assert_hmac_secret("dern.rawkode.academy", &[0xBB; 16], &[0x11; 32], None)
+        .assert_hmac_secret(
+            "dern.rawkode.academy",
+            &[0xBB; 16],
+            &[0x11; 32],
+            None,
+            false,
+        )
         .unwrap();
     driver
         .assert_hmac_secret(
@@ -1532,6 +1538,7 @@ fn fido2_cli_driver_requests_user_verification_when_a_pin_is_configured() {
             &[0xBB; 16],
             &[0x11; 32],
             Some("1234"),
+            true,
         )
         .unwrap();
     let calls = runner.calls();
@@ -1543,6 +1550,49 @@ fn fido2_cli_driver_requests_user_verification_when_a_pin_is_configured() {
         assert!(!args.iter().any(|arg| arg.contains("1234")));
         assert!(!stdin.as_deref().unwrap_or_default().contains("1234"));
     }
+}
+
+#[test]
+fn fido2_keyring_sealed_without_user_verification_still_opens_and_is_upgraded() {
+    let driver = Arc::new(InMemoryFido2Driver::new([0x44; 32], Some("1234".into())));
+    let protector = |pin: Option<&str>| {
+        Fido2HmacSecretProtector::new(
+            "dern.rawkode.academy",
+            vec![0xCC; 16],
+            pin.map(str::to_owned),
+            Arc::clone(&driver) as Arc<_>,
+        )
+        .unwrap()
+    };
+
+    // Older versions wrapped the key without user verification even when a
+    // PIN was configured, which gives a different hmac-secret.
+    let legacy = protector(None).seal(b"sealed before -v").unwrap();
+    assert!(!String::from_utf8_lossy(&legacy).contains("user_verified"));
+
+    // It still opens with the PIN configured, and the next seal wraps a
+    // fresh key with user verification.
+    let with_pin = protector(Some("1234"));
+    assert_eq!(
+        with_pin.open(&legacy).unwrap().as_slice(),
+        b"sealed before -v"
+    );
+    let upgraded = with_pin.seal(b"sealed with -v").unwrap();
+    assert!(String::from_utf8_lossy(&upgraded).contains("\"user_verified\":true"));
+    with_pin.clear_cached_key();
+    assert_eq!(
+        protector(Some("1234")).open(&upgraded).unwrap().as_slice(),
+        b"sealed with -v"
+    );
+
+    // The upgraded keyring needs the PIN, and clearing the flag does not
+    // downgrade it to a touch-only assertion.
+    assert!(protector(Some("9999")).open(&upgraded).is_err());
+    assert!(protector(None).open(&upgraded).is_err());
+    let upgraded = String::from_utf8(upgraded).unwrap();
+    let downgraded = upgraded.replace(",\"user_verified\":true", "");
+    assert_ne!(downgraded, upgraded);
+    assert!(protector(None).open(downgraded.as_bytes()).is_err());
 }
 
 #[tokio::test]

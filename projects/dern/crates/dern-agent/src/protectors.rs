@@ -1190,12 +1190,18 @@ pub mod fido2 {
     pub trait Fido2Driver: Send + Sync {
         /// Evaluates the authenticator's CTAP2 `hmac-secret` extension over
         /// `salt` for `(rp_id, credential_id)`.
+        ///
+        /// With `user_verification` the assertion must verify the user (with
+        /// `pin`, or however the driver asks for it). The authenticator
+        /// returns a different secret with and without user verification, so
+        /// a key wrapped one way only unwraps the same way.
         fn assert_hmac_secret(
             &self,
             rp_id: &str,
             credential_id: &[u8],
             salt: &[u8; 32],
             pin: Option<&str>,
+            user_verification: bool,
         ) -> Result<Zeroizing<[u8; 32]>>;
     }
 
@@ -1203,10 +1209,10 @@ pub mod fido2 {
     /// `libfido2-tools`) without any C library linkage in Dern.
     ///
     /// `fido2-assert` reads a PIN only from the terminal, so this driver
-    /// cannot pass the configured PIN itself. When a PIN is configured it
-    /// asks for user verification (`-v`): the authenticator then checks the
-    /// PIN that `fido2-assert` prompts for, and the assertion fails without
-    /// it, instead of the PIN being silently dropped.
+    /// cannot pass the configured PIN itself. When user verification is
+    /// asked for it passes `-v`: the authenticator then checks the PIN that
+    /// `fido2-assert` prompts for, and the assertion fails without it,
+    /// instead of the PIN being silently dropped.
     pub struct Fido2TokenCliDriver {
         device_path: Option<String>,
         runner: Arc<dyn CommandRunner>,
@@ -1236,7 +1242,8 @@ pub mod fido2 {
             rp_id: &str,
             credential_id: &[u8],
             salt: &[u8; 32],
-            pin: Option<&str>,
+            _pin: Option<&str>,
+            user_verification: bool,
         ) -> Result<Zeroizing<[u8; 32]>> {
             // `fido2-assert -G -h` accepts line-oriented inputs:
             // 1. clientDataHash (base64, 32 bytes)
@@ -1252,9 +1259,9 @@ pub mod fido2 {
                 BASE64_STD.encode(salt),
             ));
             let mut args = vec!["-G", "-h"];
-            if pin.is_some() {
-                // A configured PIN means the caller wants user verification;
-                // never fall back to a touch-only assertion.
+            if user_verification {
+                // Never fall back to a touch-only assertion when user
+                // verification was asked for.
                 args.push("-v");
             }
             let dev_owned;
@@ -1320,14 +1327,18 @@ pub mod fido2 {
     }
 
     impl Fido2Driver for InMemoryFido2Driver {
+        /// Like a real authenticator, checks the PIN only with user
+        /// verification, and returns a different secret with and without it.
         fn assert_hmac_secret(
             &self,
             rp_id: &str,
             credential_id: &[u8],
             salt: &[u8; 32],
             pin: Option<&str>,
+            user_verification: bool,
         ) -> Result<Zeroizing<[u8; 32]>> {
-            if let Some(expected) = &self.required_pin
+            if user_verification
+                && let Some(expected) = &self.required_pin
                 && pin != Some(expected.as_str())
             {
                 return Err(AgentError::Unauthorized("invalid FIDO2 PIN".into()));
@@ -1338,6 +1349,9 @@ pub mod fido2 {
             t.append_str("rp_id", rp_id)
                 .append("credential_id", credential_id)
                 .append("salt", salt);
+            if user_verification {
+                t.append_str("user_verification", "required");
+            }
             mac.update(t.as_bytes());
             let mut out = Zeroizing::new([0u8; 32]);
             out.copy_from_slice(&mac.finalize().into_bytes());
@@ -1352,6 +1366,11 @@ pub mod fido2 {
         salt: Bytes,
         wrap_nonce: Bytes,
         wrap_ct: Bytes,
+        /// Whether the hmac-secret that wraps the key came from an assertion
+        /// with user verification. Envelopes from before this field were
+        /// wrapped without it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_verified: bool,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -1434,12 +1453,20 @@ pub mod fido2 {
             SymmetricKey::from_bytes(*kek)
         }
 
-        fn wrap_aad(rp_id: &str, credential_id: &[u8], salt: &[u8]) -> Transcript {
+        fn wrap_aad(
+            rp_id: &str,
+            credential_id: &[u8],
+            salt: &[u8],
+            user_verified: bool,
+        ) -> Transcript {
             let mut t = Transcript::new("dern/v3/fido2-wrap");
             t.append_str("scheme", SCHEME)
                 .append_str("rp_id", rp_id)
                 .append("credential_id", credential_id)
                 .append("salt", salt);
+            if user_verified {
+                t.append_str("user_verification", "required");
+            }
             t
         }
 
@@ -1466,15 +1493,18 @@ pub mod fido2 {
             }
             let salt: [u8; 32] = random();
             let pin = self.pin_clone();
+            // A configured PIN means the caller wants user verification.
+            let user_verified = pin.is_some();
             let hmac_secret = self.driver.assert_hmac_secret(
                 &self.rp_id,
                 &self.credential_id,
                 &salt,
                 pin.as_deref().map(String::as_str),
+                user_verified,
             )?;
             let kek = Self::derive_kek(&hmac_secret, &salt, &self.rp_id, &self.credential_id);
             let seal_key = SymmetricKey::generate();
-            let aad = Self::wrap_aad(&self.rp_id, &self.credential_id, &salt);
+            let aad = Self::wrap_aad(&self.rp_id, &self.credential_id, &salt, user_verified);
             let (wrap_nonce, wrap_ct) = kek.seal(aad.as_bytes(), seal_key.expose());
             let wrapped = Fido2WrappedKey {
                 rp_id: self.rp_id.clone(),
@@ -1482,6 +1512,7 @@ pub mod fido2 {
                 salt: Bytes::from(salt),
                 wrap_nonce,
                 wrap_ct,
+                user_verified,
             };
             let cached = CachedFido2Key { seal_key, wrapped };
             if let Ok(mut guard) = self.cached.lock() {
@@ -1531,6 +1562,10 @@ pub mod fido2 {
             }
             let salt: [u8; 32] = env.wrapped_key.salt.to_array("FIDO2 salt")?;
             let pin = self.pin_clone();
+            // Assert the way the key was wrapped: the authenticator's secret
+            // differs with and without user verification. Clearing the flag
+            // only yields the other secret, which does not unwrap the key.
+            let user_verified = env.wrapped_key.user_verified;
             let hmac_secret = self
                 .driver
                 .assert_hmac_secret(
@@ -1538,10 +1573,11 @@ pub mod fido2 {
                     &self.credential_id,
                     &salt,
                     pin.as_deref().map(String::as_str),
+                    user_verified,
                 )
                 .map_err(core_err)?;
             let kek = Self::derive_kek(&hmac_secret, &salt, &self.rp_id, &self.credential_id);
-            let wrap_aad = Self::wrap_aad(&self.rp_id, &self.credential_id, &salt);
+            let wrap_aad = Self::wrap_aad(&self.rp_id, &self.credential_id, &salt, user_verified);
             let raw_seal = kek.open(
                 "keyring (FIDO2 unwrap)",
                 &env.wrapped_key.wrap_nonce,
@@ -1564,11 +1600,18 @@ pub mod fido2 {
                 data_aad.as_bytes(),
                 env.ct.as_slice(),
             )?;
-            if let Ok(mut guard) = self.cached.lock() {
-                *guard = Some(CachedFido2Key {
-                    seal_key,
-                    wrapped: env.wrapped_key,
-                });
+            // A key wrapped without user verification while a PIN is now
+            // configured is not reused: the next seal wraps a fresh key with
+            // user verification.
+            if user_verified || pin.is_none() {
+                if let Ok(mut guard) = self.cached.lock() {
+                    *guard = Some(CachedFido2Key {
+                        seal_key,
+                        wrapped: env.wrapped_key,
+                    });
+                }
+            } else if let Ok(mut guard) = self.cached.lock() {
+                *guard = None;
             }
             Ok(plaintext)
         }
