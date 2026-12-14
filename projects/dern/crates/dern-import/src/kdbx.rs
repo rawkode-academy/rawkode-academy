@@ -1,10 +1,17 @@
 //! Direct encrypted `KeePassXC` / `KeePass2` (`.kdbx` v3 & v4) database importer.
 //!
 //! Enforces [`ImportLimits`] against unencrypted `KDBX3`/`KDBX4` outer headers
-//! before running any key derivation or decompression, validates XML/hex/raw
-//! keyfiles cleanly, delegates decryption and XML parsing to the `keepass` crate,
-//! and maps groups, Recycle Bin state, history, bounded attachments, custom
-//! fields, and `TOTP` secrets into an [`ImportBatch`].
+//! and the ciphertext length before running any key derivation, validates
+//! XML/hex/raw keyfiles cleanly, delegates decryption and XML parsing to the
+//! `keepass` crate, and maps groups, Recycle Bin state, history, bounded
+//! attachments, custom fields, and `TOTP` secrets into an [`ImportBatch`].
+//!
+//! The `keepass` crate decompresses a gzip inner payload, and gzip-compressed
+//! KDBX3 binaries, in full and without an output cap, and it offers no hook
+//! to bound them. The decompressed size is only counted here after
+//! [`keepass::Database::open`] returns, so a file whose password the user
+//! was given can still expand far beyond `max_total_decompressed_bytes` in
+//! memory and end the importing process.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -129,6 +136,8 @@ pub fn import_kdbx_with_limits(
     validate_kdbx_envelope_and_limits(bytes, limits)?;
     let db_key = build_database_key(creds)?;
     let mut cursor = Cursor::new(bytes);
+    // keepass decompresses the inner payload without an output cap, so the
+    // limits below only apply once it has returned. See the module docs.
     let db = keepass::Database::open(&mut cursor, db_key).map_err(map_keepass_error)?;
 
     let mut tracker = TraversalTracker::new(limits);
