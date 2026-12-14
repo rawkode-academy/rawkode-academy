@@ -203,13 +203,30 @@ public final class DernAppModel {
     /// How often the foreground idle check runs.
     private static let idleCheckIntervalNanoseconds: UInt64 = 15 * 1_000_000_000
 
+    /// The idle time in front after which the foreground check locks when
+    /// the auto-lock setting gives none: "Immediately" (0) means lock as the
+    /// app leaves the screen, not after a few seconds in front of the user.
+    private static let defaultForegroundIdleSeconds: TimeInterval = 300
+
+    /// How long the unlocked app may stay in front without user activity.
+    /// An add-device session waits on another device, so it gets at least
+    /// the default before the idle lock cancels it.
+    var foregroundIdleTimeout: TimeInterval {
+        let configured = sessionPolicy.autoLockTimeoutSeconds
+        let timeout = configured > 0 ? max(30, configured) : Self.defaultForegroundIdleSeconds
+        if addDeviceState.running {
+            return max(timeout, Self.defaultForegroundIdleSeconds)
+        }
+        return timeout
+    }
+
     /// Locks once the unlocked app has gone without user activity for the
-    /// auto-lock timeout. Unlike `checkAutoLockDeadline`, it never counts the
-    /// check itself as activity, so it can run on a timer.
+    /// foreground idle timeout. Unlike `checkAutoLockDeadline`, it never
+    /// counts the check itself as activity, so it can run on a timer.
     public func checkIdleDeadline() {
         guard screen == .unlocked else { return }
         let idle = Date().timeIntervalSince(lastActivityDate)
-        if idle >= max(30, sessionPolicy.autoLockTimeoutSeconds) {
+        if idle >= foregroundIdleTimeout {
             lockNow()
         }
     }

@@ -8,9 +8,9 @@ struct DernIOSApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(model: model)
-                // Taps anywhere count as activity for the idle auto-lock,
-                // without taking the gesture from the views underneath.
-                .simultaneousGesture(TapGesture().onEnded { model.recordUserActivity() })
+                // Touches anywhere in the window, sheets included, and typing
+                // count as activity for the idle auto-lock.
+                .dernUserActivity { model.recordUserActivity() }
                 .dernPrivacyShield(
                     isUnlocked: model.screen == .unlocked,
                     onAppBackgrounded: { model.onAppBackgrounded() },
