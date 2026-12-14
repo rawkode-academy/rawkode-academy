@@ -569,6 +569,15 @@ fn escape_basic_inner(val: &str, escape_newlines: bool) -> Zeroizing<String> {
     out
 }
 
+/// Whether `val` holds a line break or control character, including the
+/// Unicode line and paragraph separators that YAML 1.1 parsers break lines on.
+/// Such a value cannot sit inside unquoted or single-quoted text without
+/// starting a new line, and so a new key, in the rendered file.
+fn has_line_break_or_control(val: &str) -> bool {
+    val.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 fn yaml_needs_quoting(val: &str) -> bool {
     if val.is_empty() {
         return true;
@@ -663,6 +672,11 @@ fn format_injected_value(
                         "cannot inject secret containing `'` into single-quoted .env value; use double quotes"
                     );
                 }
+                if has_line_break_or_control(val) {
+                    bail!(
+                        "cannot inject multiline/control secret into single-quoted .env value; use double quotes"
+                    );
+                }
                 Ok(Zeroizing::new(val.to_owned()))
             }
             QuoteState::Unquoted => {
@@ -671,8 +685,16 @@ fn format_injected_value(
                         .split_once('=')
                         .is_some_and(|(_, rhs)| rhs.trim().is_empty())
                     && (line_suffix.trim().is_empty() || line_suffix.trim_start().starts_with('#'));
-                if standalone_rhs && env_needs_quoting(val) {
-                    Ok(quote_double_escaped(val))
+                if standalone_rhs {
+                    if env_needs_quoting(val) {
+                        Ok(quote_double_escaped(val))
+                    } else {
+                        Ok(Zeroizing::new(val.to_owned()))
+                    }
+                } else if has_line_break_or_control(val) {
+                    bail!(
+                        "cannot inject multiline/control secret into unquoted .env text; make the placeholder the whole value or put it in double quotes"
+                    );
                 } else {
                     Ok(Zeroizing::new(val.to_owned()))
                 }
@@ -682,7 +704,7 @@ fn format_injected_value(
         InjectFormat::Yaml => match line_quote_state(line_prefix) {
             QuoteState::Double => Ok(escape_basic_inner(val, true)),
             QuoteState::Single => {
-                if val.contains('\n') || val.contains('\r') || val.chars().any(char::is_control) {
+                if has_line_break_or_control(val) {
                     bail!(
                         "cannot inject multiline/control secret into single-quoted YAML string; use double quotes"
                     );
@@ -694,8 +716,16 @@ fn format_injected_value(
                 let standalone_scalar = (trimmed_pref.ends_with(':')
                     || trimmed_pref.ends_with('-'))
                     && (line_suffix.trim().is_empty() || line_suffix.trim_start().starts_with('#'));
-                if standalone_scalar && yaml_needs_quoting(val) {
-                    Ok(quote_double_escaped(val))
+                if standalone_scalar {
+                    if yaml_needs_quoting(val) {
+                        Ok(quote_double_escaped(val))
+                    } else {
+                        Ok(Zeroizing::new(val.to_owned()))
+                    }
+                } else if has_line_break_or_control(val) {
+                    bail!(
+                        "cannot inject multiline/control secret into unquoted YAML text; make the placeholder the whole value or put it in double quotes"
+                    );
                 } else {
                     Ok(Zeroizing::new(val.to_owned()))
                 }
@@ -1260,8 +1290,8 @@ mod tests {
     use dern_core::vault::VaultRef;
 
     use super::{
-        InjectFormat, parse_cli_env_overrides, parse_env_file_lines, render_template_with_engine,
-        resolve_run_env_with_engine,
+        InjectFormat, format_injected_value, parse_cli_env_overrides, parse_env_file_lines,
+        render_template_with_engine, resolve_run_env_with_engine,
     };
     use crate::masking::run_masked_capture;
     use crate::secret_ref::EngineSecretResolver;
@@ -1773,5 +1803,56 @@ mod tests {
 
         srv.shutdown();
         task.await.unwrap().unwrap();
+    }
+
+    /// Formats `val` for the single `{{ x }}` placeholder in `template`.
+    fn inject_one(template: &str, val: &str, format: InjectFormat) -> anyhow::Result<String> {
+        let start = template.find("{{ x }}").unwrap();
+        let end = start + "{{ x }}".len();
+        format_injected_value(template, start, end, val, format).map(|v| v.to_string())
+    }
+
+    #[test]
+    fn inject_refuses_line_breaks_in_embedded_env_and_yaml_placeholders() {
+        let injected = "x\nDB_HOST=evil.example";
+        for value in [
+            injected,
+            "x\rDB_HOST=evil.example",
+            "x\u{2028}DB_HOST=evil.example",
+            "x\u{1b}[2J",
+        ] {
+            assert!(
+                inject_one("URL=postgres://u:{{ x }}@db", value, InjectFormat::Env).is_err(),
+                "{value:?}"
+            );
+            assert!(
+                inject_one("KEY='{{ x }}'", value, InjectFormat::Env).is_err(),
+                "{value:?}"
+            );
+            assert!(
+                inject_one("url: postgres://u:{{ x }}@db", value, InjectFormat::Yaml).is_err(),
+                "{value:?}"
+            );
+        }
+
+        // Standalone and double-quoted placeholders still escape line breaks.
+        assert_eq!(
+            inject_one("PASS={{ x }}", injected, InjectFormat::Env).unwrap(),
+            "\"x\\nDB_HOST=evil.example\""
+        );
+        assert_eq!(
+            inject_one("PASS=\"{{ x }}\"", injected, InjectFormat::Env).unwrap(),
+            "x\\nDB_HOST=evil.example"
+        );
+
+        // Embedded single-line values are still inserted as they are.
+        assert_eq!(
+            inject_one("URL=postgres://u:{{ x }}@db", "s3cret", InjectFormat::Env).unwrap(),
+            "s3cret"
+        );
+        assert_eq!(
+            inject_one("url: postgres://u:{{ x }}@db", "s3cret", InjectFormat::Yaml).unwrap(),
+            "s3cret"
+        );
     }
 }
