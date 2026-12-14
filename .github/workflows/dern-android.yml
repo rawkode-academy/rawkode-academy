@@ -54,6 +54,8 @@ on:
     - projects/dern/scripts/android-single-copy.test.mjs/**
     - projects/dern/scripts/android.sh
     - projects/dern/scripts/android.sh/**
+    - projects/dern/scripts/client-crypto.test.mjs
+    - projects/dern/scripts/client-crypto.test.mjs/**
   pull_request:
     branches:
     - main
@@ -105,6 +107,8 @@ on:
     - projects/dern/scripts/android-single-copy.test.mjs/**
     - projects/dern/scripts/android.sh
     - projects/dern/scripts/android.sh/**
+    - projects/dern/scripts/client-crypto.test.mjs
+    - projects/dern/scripts/client-crypto.test.mjs/**
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}

@@ -85,6 +85,7 @@ let _androidInputs = list.Concat([
 		"scripts/android.sh",
 		"scripts/android-signer.test.mjs",
 		"scripts/android-single-copy.test.mjs",
+		"scripts/client-crypto.test.mjs",
 	],
 ])
 
@@ -338,18 +339,20 @@ tasks: {
 	// The iOS app compiles the committed Swift bindings in ios/Generated.
 	// Regenerate them from dern-mobile and fail when they differ, so a change
 	// to an export cannot leave the iOS app behind. Kotlin bindings are
-	// generated at build time and checked by the Android build.
+	// generated at build time and checked by the Android build. The Swift
+	// sources are also checked for client-side cryptography.
 	iosBindings: schema.#Task & {
-		description: "Check that ios/Generated matches the dern-mobile exports"
+		description: "Check that ios/Generated matches the dern-mobile exports and the Swift implements no cryptography"
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
+			node --test --test-name-pattern='ios|obvious' scripts/client-crypto.test.mjs
 			scripts/ios.sh --bindings-only
 			if ! git diff --exit-code -- ios/Generated || [ -n "$(git ls-files --others --exclude-standard -- ios/Generated)" ]; then
 			  echo "ios/Generated is out of date: run scripts/ios.sh --bindings-only and commit the result." >&2
 			  exit 1
 			fi
 			"""]
-		inputs: list.Concat([_rust, ["ios/Generated/**", "scripts/ios.sh"]])
+		inputs: list.Concat([_rust, ["ios/**", "scripts/ios.sh", "scripts/client-crypto.test.mjs"]])
 	}
 
 	// The Tauri backend links the workspace crates but is not a workspace
@@ -382,14 +385,15 @@ tasks: {
 		inputs: ["apps/desktop-gpui/Cargo.toml", "apps/desktop-gpui/Cargo.lock", "apps/desktop-gpui/deny.toml"]
 	}
 
-	// Lint the GPUI workspace in the dev shell, which carries its Wayland, X11
-	// and Vulkan libraries, then build and test the dern-gpui package. The
-	// root workspace jobs never see these libraries.
+	// Check the GPUI sources for client-side cryptography, lint the GPUI
+	// workspace in the dev shell, which carries its Wayland, X11 and Vulkan
+	// libraries, then build and test the dern-gpui package. The root
+	// workspace jobs never see these libraries.
 	desktopGpui: schema.#Task & {
 		description: "Lint, build and test the GPUI desktop app"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "nix develop --accept-flake-config -c cargo clippy --locked --manifest-path apps/desktop-gpui/Cargo.toml --all-targets -- -D warnings && nix build --no-link -L .#dern-gpui"]
-		inputs: ["apps/desktop-gpui/**", "flake.nix", "flake.lock"]
+		args: ["-euo", "pipefail", "-c", "node --test --test-name-pattern='gpui|obvious' scripts/client-crypto.test.mjs && nix develop --accept-flake-config -c cargo clippy --locked --manifest-path apps/desktop-gpui/Cargo.toml --all-targets -- -D warnings && nix build --no-link -L .#dern-gpui"]
+		inputs: ["apps/desktop-gpui/**", "flake.nix", "flake.lock", "scripts/client-crypto.test.mjs"]
 	}
 
 	quint: schema.#Task & {
@@ -422,11 +426,12 @@ tasks: {
 	}
 
 	// The shared Android module, with dern-mobile bound for arm64-v8a: the
-	// signing pin, the single-copy check, the JVM security tests and lint.
+	// signing pin, the single-copy check, no client-side cryptography, the
+	// JVM security tests and lint.
 	android: schema.#Task & {
-		description: "Check the Android signing pin and single copy, then test and lint the shared Android module"
+		description: "Check the Android signing pin, single copy and client-side cryptography, then test and lint the shared Android module"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest lintDebug"]
+		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest lintDebug"]
 		inputs: list.Concat([_rust, _androidInputs])
 		ci: github: steps: before: [_gradleWrapperValidationStep]
 	}
