@@ -35,10 +35,25 @@ class DernController extends ChangeNotifier {
       };
     }
     this.security.onAutoLockTriggered = () {
+      // Lock the backend too: the native or companion client is shared with
+      // autofill and the credential provider, and a relaunch reads its status.
+      final backendLock = _bridge.lock();
       _wipeDecryptedState();
       _status = DeviceStatus.locked;
       notifyListeners();
+      unawaited(_awaitAutoLockOfBackend(backendLock));
     };
+  }
+
+  Future<void> _awaitAutoLockOfBackend(Future<void> backendLock) async {
+    final session = _session;
+    try {
+      await backendLock;
+    } on DernBridgeException catch (e) {
+      if (session != _session) return;
+      _error = 'Dern locked here, but the backend could not be locked: ${e.message}';
+      notifyListeners();
+    }
   }
 
   static DernBridge _defaultBridge() {
