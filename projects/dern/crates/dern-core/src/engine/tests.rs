@@ -3209,6 +3209,56 @@ async fn encrypted_file_attachments_upload_download_tamper_and_delete() {
 }
 
 #[tokio::test]
+async fn a_decoy_blob_record_does_not_block_an_attachment_download() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let att = bob
+        .upload_attachment(&team, "aws", "notes.txt", "text/plain", b"genuine")
+        .await
+        .unwrap();
+    // Alice's repo comes first in the snapshot. She publishes a record under
+    // the same rkey, bound to another item.
+    bob.open_vault(&team).await.unwrap();
+    let snap = bob.trust().cached_snapshot(&team).await.unwrap().unwrap();
+    let mut decoy = snap
+        .repos
+        .iter()
+        .flat_map(|r| r.records.iter())
+        .find(|r| r.collection == nsid::BLOB && r.rkey == att.blob_id)
+        .unwrap()
+        .value
+        .clone();
+    decoy["itemId"] = "someone-else".into();
+    alice
+        .network()
+        .put_record(
+            &team,
+            &RawRecord {
+                collection: nsid::BLOB.into(),
+                rkey: att.blob_id.clone(),
+                value: decoy,
+            },
+        )
+        .await
+        .unwrap();
+    bob.open_vault(&team).await.unwrap();
+    let snap = bob.trust().cached_snapshot(&team).await.unwrap().unwrap();
+    assert_eq!(snap.repos[0].did, "did:plc:alice");
+    assert!(
+        snap.repos[0]
+            .records
+            .iter()
+            .any(|r| r.collection == nsid::BLOB && r.rkey == att.blob_id)
+    );
+
+    let (_, bytes) = bob
+        .download_attachment(&team, "aws", &att.blob_id)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_slice(), b"genuine");
+}
+
+#[tokio::test]
 async fn a_writer_cannot_plant_an_attachment_name_that_escapes_a_directory() {
     let net = MemoryNetwork::new();
     let (alice, bob, team) = team_with_bob(&net).await;

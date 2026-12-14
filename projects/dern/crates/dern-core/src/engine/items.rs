@@ -20,7 +20,7 @@ use crate::ports::{
     Clock, IndexedItemMeta, ItemIndexFilter, Network, OfflineWriteOp, OutboxStore, PendingWrite,
     RecordPrecondition, RotationStore, SpacePolicy, TravelStore, TrustStore, VaultCacheStore,
 };
-use crate::records::{BlobRecord, ItemRecord};
+use crate::records::{BlobRecord, ItemRecord, RawRecord};
 use crate::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData, PassThrough};
 use crate::vault::VaultRef;
 use crate::view::{self, VaultView, ViewItem};
@@ -1512,14 +1512,70 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             Some(s) => s,
             None => self.net.snapshot(&view.vault, None).await?,
         };
-        let (repo_did, blob_rec) = snapshot
+        // Any member can publish a blob record under this rkey in their own
+        // repo, so skip every candidate that does not match the reference
+        // instead of failing on the first one.
+        let mut rec = None;
+        let mut last_error = Error::NotFound(format!("blob record {blob_id}"));
+        // Collected first: the iterator's closures are not `Send` across the
+        // awaits below in every caller.
+        let candidates: Vec<(&str, &RawRecord)> = snapshot
             .repos
             .iter()
-            .flat_map(|repo| repo.records.iter().map(move |raw| (&repo.did, raw)))
-            .find(|(_, raw)| raw.collection == nsid::BLOB && raw.rkey == blob_id)
-            .ok_or_else(|| Error::NotFound(format!("blob record {blob_id}")))?;
-        let rec: BlobRecord = blob_rec.parse()?;
-        if rec.author.did != *repo_did
+            .flat_map(|repo| {
+                repo.records
+                    .iter()
+                    .filter(|raw| raw.collection == nsid::BLOB && raw.rkey == blob_id)
+                    .map(|raw| (repo.did.as_str(), raw))
+            })
+            .collect();
+        for (repo_did, raw) in candidates {
+            match self
+                .verified_blob_record(view, cur, blob_id, &expected_sha, repo_did, raw)
+                .await
+            {
+                Ok(candidate) => {
+                    rec = Some(candidate);
+                    break;
+                }
+                Err(e) => last_error = e,
+            }
+        }
+        let rec = rec.ok_or(last_error)?;
+
+        let ciphertext = self
+            .net
+            .get_blob(&view.vault, &rec.author.did, &rec.cid, Some(expected_sha))
+            .await?;
+        let ctx = BlobContext {
+            vault: view.vault.as_str(),
+            item_id: &cur.record.item_id,
+            blob_id,
+        };
+        let plain = blob::decrypt_blob_chunks(
+            &ctx,
+            &SymmetricKey::from_bytes(*key_bytes),
+            &expected_sha,
+            &ciphertext,
+        )?;
+        Ok((att, plain))
+    }
+
+    /// Parses and verifies one candidate blob record for an attachment of
+    /// `cur`: stored in its author's repo, bound to this vault, item and
+    /// blob, holding the expected ciphertext digest and signed by a
+    /// certified device of its author.
+    async fn verified_blob_record(
+        &self,
+        view: &VaultView,
+        cur: &ViewItem,
+        blob_id: &str,
+        expected_sha: &[u8; 32],
+        repo_did: &str,
+        raw: &RawRecord,
+    ) -> Result<BlobRecord> {
+        let rec: BlobRecord = raw.parse()?;
+        if rec.author.did != repo_did
             || rec.vault != view.vault.as_str()
             || rec.item_id != cur.record.item_id
             || rec.blob_id != blob_id
@@ -1538,23 +1594,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .any_device(&rec.author.device)
             .ok_or_else(|| Error::NotFound(format!("device {}", rec.author.device)))?;
         rec.verify(&device.public.sign)?;
-
-        let ciphertext = self
-            .net
-            .get_blob(&view.vault, &rec.author.did, &rec.cid, Some(expected_sha))
-            .await?;
-        let ctx = BlobContext {
-            vault: view.vault.as_str(),
-            item_id: &cur.record.item_id,
-            blob_id,
-        };
-        let plain = blob::decrypt_blob_chunks(
-            &ctx,
-            &SymmetricKey::from_bytes(*key_bytes),
-            &expected_sha,
-            &ciphertext,
-        )?;
-        Ok((att, plain))
+        Ok(rec)
     }
 
     /// Removes an attachment reference from an item and deletes the
