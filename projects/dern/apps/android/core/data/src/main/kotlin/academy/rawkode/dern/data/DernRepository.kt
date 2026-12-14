@@ -639,7 +639,7 @@ class DernRepository(
         call(CallKind.Read) { it.measureSecretStrength(secret) }
 
     /** The current TOTP code. */
-    suspend fun currentTotpCode(totp: String): TotpCode = function(CallKind.Secret) { it.currentTotpCode(totp) }
+    suspend fun totpNow(totp: String): TotpCode = function(CallKind.Secret) { it.totpNow(totp) }
 
     /** A TOTP secret, normalised; fails when it is invalid. */
     suspend fun validateTotpSecret(totp: String): String = function(CallKind.Secret) { it.validateTotpSecret(totp) }

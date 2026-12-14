@@ -13,7 +13,7 @@ import academy.rawkode.dern.core.TotpCode
 interface DernFunctions {
     /** The current code for an `otpauth://` URI or base32 secret. */
     @Throws(DernException::class)
-    fun currentTotpCode(totp: String): TotpCode
+    fun totpNow(totp: String): TotpCode
 
     /** The secret normalised, or a failure when it is not a valid TOTP secret. */
     @Throws(DernException::class)
@@ -32,7 +32,7 @@ interface DernFunctions {
 
 /** [DernFunctions] over the generated bindings. */
 object BindingsFunctions : DernFunctions {
-    override fun currentTotpCode(totp: String): TotpCode = academy.rawkode.dern.core.totpNow(totp)
+    override fun totpNow(totp: String): TotpCode = academy.rawkode.dern.core.totpNow(totp)
 
     override fun validateTotpSecret(totp: String): String =
         academy.rawkode.dern.core.validateTotpSecret(totp)
