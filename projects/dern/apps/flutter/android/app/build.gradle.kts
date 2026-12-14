@@ -91,6 +91,14 @@ android {
         }
     }
 
+    testOptions {
+        unitTests {
+            // Robolectric reads the merged manifest (DernApplication and the
+            // sheet activities) and the app's themes.
+            isIncludeAndroidResources = true
+        }
+    }
+
     buildTypes {
         release {
             // Debug-signed unless a release keystore is given, so local release
@@ -113,6 +121,7 @@ kotlin {
 dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
+    testImplementation("org.robolectric:robolectric:4.18.1")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.1")
     implementation("androidx.autofill:autofill:1.3.0")

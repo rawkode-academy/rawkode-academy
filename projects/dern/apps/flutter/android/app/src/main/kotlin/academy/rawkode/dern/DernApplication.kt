@@ -175,7 +175,9 @@ class DernApplication : Application() {
         if (secure) activity.window.addFlags(flag) else activity.window.clearFlags(flag)
     }
 
-    private val lifecycleCallbacks = object : ActivityLifecycleCallbacks {
+    // Internal so a Robolectric test can resume MainActivity, whose Flutter
+    // onCreate cannot run off device, through the same callbacks.
+    internal val lifecycleCallbacks = object : ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
             if (Build.VERSION.SDK_INT >= 33) activity.setRecentsScreenshotEnabled(false)
         }
