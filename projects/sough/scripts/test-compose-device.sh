@@ -36,6 +36,7 @@ session() {
 }
 session
 adb shell am start -W -n "$pkg/academy.rawkode.sough.MainActivity"
+adb shell pidof "$pkg"
 for _ in $(seq 1 90); do
   if adb shell run-as "$pkg" test -f shared_prefs/feed_refresh.xml; then break; fi
   sleep 2

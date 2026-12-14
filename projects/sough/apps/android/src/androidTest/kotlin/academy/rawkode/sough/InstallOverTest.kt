@@ -47,7 +47,10 @@ class InstallOverTest {
     @Test fun verifyAfterRestart() {
         verifyStorage()
         runBlocking { assertTrue(app.client.listQueue().first().positionMs.toLong() > 1500L) }
-        waitFor("Offline article")
+        waitFor("Up Next (2)")
+        ui.onNodeWithText("Up Next (2)").performClick()
+        waitFor("Test tone")
+        waitFor("Second tone")
     }
 
     private fun waitFor(text: String) {
@@ -67,6 +70,7 @@ class InstallOverTest {
         ui.waitUntil(180_000) {
             ui.onAllNodes(hasText("Play") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
+        waitFor("Test tone")
         ui.onAllNodesWithText("Play").onFirst().performClick()
         waitFor("Pause")
         Thread.sleep(1500)

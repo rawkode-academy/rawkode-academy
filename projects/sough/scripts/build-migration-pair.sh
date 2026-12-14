@@ -27,6 +27,12 @@ import pathlib,sys
 p=pathlib.Path(sys.argv[1])
 p.write_text(p.read_text().replace('super.onCreate()', '''super.onCreate()
         check(packageName == "academy.rawkode.sough.migration")
+        kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+            check(client.accountStatus().handle == "fixture.example")
+            check(client.listSubscriptions().size == 2)
+            check(client.listQueue().map { it.title } == listOf("Test tone", "Second tone"))
+            check(client.savedItems().single().readLater)
+        }
         if (!BriefingStorage(this).hasKey()) {
             BriefingStorage(this).apply {
                 setKey("synthetic-local-value")
