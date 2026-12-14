@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Fingerprint, KeyRound, Lock, ShieldCheck, Usb } from 'lucide-react';
 import type { DesktopStatus, ProtectorKind, UnlockInput } from '../types';
-import { formatLockReason, formatProtectorLabel } from '../utils/format';
+import { formatLockReason, formatProtectorLabel, formatUnlockError } from '../utils/format';
 
 interface UnlockScreenProps {
   status: DesktopStatus;
@@ -31,7 +31,7 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({ status, onUnlock, on
     try {
       await onUnlock({ kind: 'passphrase', passphrase: entered });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUnlockError(err));
     } finally {
       setBusy(false);
     }
@@ -44,7 +44,7 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({ status, onUnlock, on
     try {
       await onUnlock({ kind: 'systemProtector', protector });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUnlockError(err));
     } finally {
       setBusy(false);
     }
