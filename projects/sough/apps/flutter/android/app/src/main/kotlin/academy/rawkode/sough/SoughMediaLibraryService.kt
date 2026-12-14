@@ -69,6 +69,7 @@ class SoughMediaLibraryService : MediaLibraryService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val finishingEpisodes = mutableSetOf<String>()
     private var exoPlayer: ExoPlayer? = null
     private var mediaLibrarySession: MediaLibrarySession? = null
 
@@ -282,24 +283,47 @@ class SoughMediaLibraryService : MediaLibraryService() {
             val position = player.currentPosition.coerceAtLeast(0L)
             val duration = player.duration.takeIf { it > 0L }
             return serviceScope.future {
+                if (!finishingEpisodes.add(id)) {
+                    return@future SessionResult(SessionError.ERROR_INVALID_STATE)
+                }
                 try {
-                    withContext(Dispatchers.IO) {
+                    val next = withContext(Dispatchers.IO) {
+                        val queue = runtime.listQueue()
+                        val index = queue.indexOfFirst { it.id == id }
                         runtime.updatePlaybackProgress(id, position, duration, played = true)
+                        if (index >= 0) runtime.consumeQueueEntry(id)
+                        queue.getOrNull(index + 1)
                     }
+                    // The driver or natural completion may have moved on already.
+                    if (id == extractEpisodeId(player.currentMediaItem?.mediaId)) {
+                        if (next != null && player.playWhenReady) {
+                            val nextMediaIndex = player.nextMediaItemIndex
+                            if (nextMediaIndex != C.INDEX_UNSET &&
+                                extractEpisodeId(player.getMediaItemAt(nextMediaIndex).mediaId) == next.id
+                            ) {
+                                player.seekToNextMediaItem()
+                            } else {
+                                player.setMediaItem(episodeToMediaItem(next), next.positionMs.coerceAtLeast(0L))
+                                player.prepare()
+                            }
+                            player.play()
+                        } else {
+                            player.pause()
+                            session.setMediaButtonPreferences(listOf(playedButton(true)))
+                        }
+                    }
+                    (application as SoughApplication).playedEpisodes.emit(id)
+                    session.notifyChildrenChanged(QUEUE_ID, Int.MAX_VALUE, null)
+                    session.notifyChildrenChanged(LATEST_ID, Int.MAX_VALUE, null)
+                    session.notifyChildrenChanged(PODCASTS_ID, Int.MAX_VALUE, null)
+                    SessionResult(SessionResult.RESULT_SUCCESS)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    return@future SessionResult(SessionError.ERROR_IO)
+                    SessionResult(SessionError.ERROR_IO)
+                } finally {
+                    finishingEpisodes.remove(id)
                 }
-                // The driver may have changed tracks while the write was pending.
-                if (id == extractEpisodeId(player.currentMediaItem?.mediaId)) {
-                    player.pause()
-                    session.setMediaButtonPreferences(listOf(playedButton(true)))
-                }
-                (application as SoughApplication).playedEpisodes.emit(id)
-                mediaLibrarySession?.notifyChildrenChanged(LATEST_ID, Int.MAX_VALUE, null)
-                mediaLibrarySession?.notifyChildrenChanged(PODCASTS_ID, Int.MAX_VALUE, null)
-                SessionResult(SessionResult.RESULT_SUCCESS)
             }
         }
 

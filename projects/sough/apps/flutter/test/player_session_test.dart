@@ -5,11 +5,13 @@ import 'package:sough/bridge/models.dart';
 import 'package:sough/state/sough_controller.dart';
 
 class _SessionBridge extends MethodChannelSoughBridge {
-  _SessionBridge({required super.channel});
+  _SessionBridge({required super.channel, this.isPlaying = false});
+
+  final bool isPlaying;
 
   @override
   Stream<PlaybackState> get playbackStream =>
-      Stream.value(const PlaybackState(episodeId: 'current'));
+      Stream.value(PlaybackState(episodeId: 'current', isPlaying: isPlaying));
 }
 
 void main() {
@@ -58,4 +60,64 @@ void main() {
     expect(controller.counts.episodes, 1);
     expect(calls, isNot(contains('updatePlaybackProgress')));
   });
+
+  for (final hasNext in [true, false]) {
+    testWidgets('Mark as played removes the current episode '
+        'and ${hasNext ? 'plays its successor' : 'does not wrap the queue'}', (tester) async {
+      const channel = MethodChannel('test.sough/session/finish');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final bridge = _SessionBridge(channel: channel, isPlaying: true);
+      final controller = SoughController(bridge: bridge);
+      addTearDown(() {
+        controller.dispose();
+        bridge.dispose();
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+
+      final queue = [
+        {'id': 'earlier'},
+        {'id': 'current'},
+        if (hasNext) {'id': 'next'},
+      ];
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'updatePlaybackProgress':
+            expect(call.arguments['itemId'], 'current');
+            expect(call.arguments['played'], isTrue);
+            calls.add('mark');
+            return null;
+          case 'removeFromQueue':
+            expect(call.arguments['itemId'], 'current');
+            calls.add('remove');
+            queue.removeWhere((item) => item['id'] == 'current');
+            return queue;
+          case 'playEpisode':
+            calls.add('play:${call.arguments['episode']['id']}');
+            return null;
+          case 'pausePlayback':
+            calls.add('pause');
+            return null;
+          case 'listQueue':
+            return queue;
+          case 'listItems':
+            return <Object>[];
+          case 'countNewByFeed':
+            return <String, int>{};
+          case 'countNewItems':
+            return <String, int>{};
+          default:
+            throw StateError(call.method);
+        }
+      });
+
+      await tester.pump();
+      await controller.markPlayingEpisode('current');
+      expect(calls, ['mark', 'remove', if (hasNext) 'play:next' else 'pause']);
+      expect(controller.queue.map((item) => item.id), [
+        'earlier',
+        if (hasNext) 'next',
+      ]);
+    });
+  }
 }

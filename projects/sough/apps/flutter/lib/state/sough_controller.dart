@@ -691,14 +691,33 @@ class SoughController extends ChangeNotifier {
   bool? _currentPlayed;
   bool? get currentPlayed => _currentPlayed;
 
+  final _finishingEpisodes = <String>{};
+
   Future<void> markPlayingEpisode(String id) async {
     final current = _playback;
-    if (id != current.episodeId) return;
-    await bridge.updatePlaybackProgress(id, current.positionMs, played: true);
-    if (id == _playback.episodeId && _playback.isPlaying) {
-      await bridge.pausePlayback();
+    if (id != current.episodeId || !_finishingEpisodes.add(id)) return;
+    try {
+      final queue = await bridge.listQueue();
+      final index = queue.indexWhere((item) => item.id == id);
+      final nextIndex = index + 1;
+      final next = nextIndex < queue.length ? queue[nextIndex] : null;
+      await bridge.updatePlaybackProgress(id, current.positionMs, played: true);
+      if (index >= 0) await removeFromQueue(id);
+
+      // Natural completion or a manual skip may have selected a new episode.
+      // Do not advance again, or start playback if the user paused meanwhile.
+      if (id == _playback.episodeId &&
+          (_playback.isPlaying || _playback.isBuffering)) {
+        if (next != null) {
+          await playEpisode(next);
+        } else {
+          await bridge.pausePlayback();
+        }
+      }
+      await _applyPlayed(id, true);
+    } finally {
+      _finishingEpisodes.remove(id);
     }
-    await _applyPlayed(id, true);
   }
 
   Future<void> markEpisodePlayed(FeedItem episode, bool played) async {
