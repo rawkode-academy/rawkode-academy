@@ -1064,7 +1064,7 @@ fn protector_for_input(input: &UnlockInput) -> Result<Arc<AnyAgentProtector>> {
                 )?;
                 Ok(Arc::new(AnyAgentProtector::LinuxSecretService(p)))
             }
-            ProtectorKind::WindowsHello => {
+            ProtectorKind::WindowsDpapi => {
                 let p = WindowsDpapiProtector::new("academy.rawkode.dern", None)?;
                 Ok(Arc::new(AnyAgentProtector::WindowsDpapi(p)))
             }
@@ -1109,7 +1109,7 @@ pub fn host_available_protectors() -> Vec<ProtectorKind> {
     {
         vec![
             ProtectorKind::Passphrase,
-            ProtectorKind::WindowsHello,
+            ProtectorKind::WindowsDpapi,
             ProtectorKind::Fido2,
         ]
     }

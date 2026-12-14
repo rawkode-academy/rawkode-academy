@@ -95,8 +95,12 @@ pub enum ProtectorKind {
     Passphrase,
     /// macOS Touch ID / Keychain.
     TouchId,
-    /// Windows Hello / DPAPI.
-    WindowsHello,
+    /// Windows DPAPI bound to the current Windows account. It asks for no
+    /// Windows Hello or other user-presence check, so any process running as
+    /// that user can unwrap the keyring. Older builds called it
+    /// `windowsHello`, which is still accepted.
+    #[serde(alias = "windowsHello")]
+    WindowsDpapi,
     /// Linux Freedesktop Secret Service / keyctl.
     SecretService,
     /// Hardware FIDO2 `hmac-secret` token.
@@ -169,7 +173,7 @@ pub enum UnlockInput {
         /// Keyring passphrase, wiped on drop.
         passphrase: String,
     },
-    /// Unlock using an OS/hardware `KeyProtector` (`Touch ID`, `Windows Hello`,
+    /// Unlock using an OS/hardware `KeyProtector` (`Touch ID`, Windows DPAPI,
     /// `Secret Service`, `FIDO2`).
     SystemProtector {
         /// Selected protector option.

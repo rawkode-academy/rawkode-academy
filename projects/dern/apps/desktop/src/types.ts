@@ -9,7 +9,7 @@ export type LockReason =
 export type ProtectorKind =
   | 'passphrase'
   | 'touchId'
-  | 'windowsHello'
+  | 'windowsDpapi'
   | 'secretService'
   | 'fido2';
 

@@ -1174,7 +1174,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       idleRemainingSecs: unlocked ? 887 : null,
       lastLockReason,
       pairedNmhSessions: approvals.filter((a) => a.kind === 'nmhPairing' && a.status === 'approved').length,
-      availableProtectors: ['passphrase', 'touchId', 'windowsHello', 'secretService', 'fido2'],
+      availableProtectors: ['passphrase', 'touchId', 'windowsDpapi', 'secretService', 'fido2'],
       clipboardClearSecs: 30,
       pendingAuthCount: approvals.filter((a) => a.status === 'pending').length,
       socketPath: '/tmp/dern-desktop-preview.sock',

@@ -823,6 +823,20 @@ async fn item_history_restore_trash_attachments_and_cue_studio() {
     assert!(pushed.remote_version > 1);
 }
 
+#[test]
+fn windows_protector_is_named_for_dpapi_not_windows_hello() {
+    // DPAPI asks for no Windows Hello or presence check, so the protector the
+    // UI shows must not claim one. Older UIs sent `windowsHello`.
+    assert_eq!(
+        serde_json::to_value(ProtectorKind::WindowsDpapi).unwrap(),
+        serde_json::json!("windowsDpapi")
+    );
+    assert_eq!(
+        serde_json::from_value::<ProtectorKind>(serde_json::json!("windowsHello")).unwrap(),
+        ProtectorKind::WindowsDpapi
+    );
+}
+
 #[tokio::test]
 async fn sponsor_pairing_cannot_be_approved_after_lock() {
     let rig = build_rig().await;
