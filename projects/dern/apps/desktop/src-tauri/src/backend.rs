@@ -4064,12 +4064,8 @@ impl DesktopBackend {
 
     /// Inspects the authenticated unencrypted header of a `.dern-backup` archive
     /// without running Argon2id key derivation.
-    pub fn inspect_dern_backup(
-        &self,
-        data_b64: Option<&str>,
-        file_path: Option<&str>,
-    ) -> Result<BackupHeaderDto> {
-        let bytes = read_import_bytes(data_b64, file_path)?;
+    pub fn inspect_dern_backup(&self, data_b64: Option<&str>) -> Result<BackupHeaderDto> {
+        let bytes = read_import_bytes(data_b64)?;
         let header = inspect_backup_header(&bytes)?;
         Ok(map_backup_header(&header))
     }
@@ -4129,7 +4125,6 @@ impl DesktopBackend {
     pub async fn restore_dern_backup(
         &self,
         data_b64: Option<&str>,
-        file_path: Option<&str>,
         backup_password: String,
         default_policy: ImportConflictPolicyDto,
         new_vault_personal: bool,
@@ -4140,7 +4135,7 @@ impl DesktopBackend {
                 "backup password must not be empty".into(),
             ));
         }
-        let bytes = read_import_bytes(data_b64, file_path)?;
+        let bytes = read_import_bytes(data_b64)?;
         let engine = self.active_engine().await?;
         let options = ApplyOptions {
             destination: None,
@@ -5814,57 +5809,38 @@ fn map_strength(st: &GeneratorStrength) -> GeneratorStrengthDto {
     }
 }
 
-fn read_import_bytes(
-    data_b64: Option<&str>,
-    file_path: Option<&str>,
-) -> Result<Zeroizing<Vec<u8>>> {
-    if let Some(b64) = data_b64.filter(|s| !s.trim().is_empty()) {
-        let trimmed = b64.trim();
-        if trimmed.len() > MAX_IMPORT_B64_BYTES {
-            return Err(DesktopError::InvalidInput(
-                "import payload exceeds 64 MiB limit".into(),
-            ));
-        }
-        let decoded = Zeroizing::new(
-            BASE64_STD
-                .decode(trimmed)
-                .map_err(|e| DesktopError::InvalidInput(format!("invalid base64 import: {e}")))?,
-        );
-        if decoded.len() > MAX_IMPORT_FILE_BYTES {
-            return Err(DesktopError::InvalidInput(
-                "import payload exceeds 64 MiB limit".into(),
-            ));
-        }
-        return Ok(decoded);
+/// Decodes an import file the `WebView` read through the user's file picker.
+///
+/// There is deliberately no path form: a path from the `WebView` would let
+/// script there read any file the user can.
+fn read_import_bytes(data_b64: Option<&str>) -> Result<Zeroizing<Vec<u8>>> {
+    let Some(b64) = data_b64.filter(|s| !s.trim().is_empty()) else {
+        return Err(DesktopError::InvalidInput(
+            "provide the file contents as base64".into(),
+        ));
+    };
+    let trimmed = b64.trim();
+    if trimmed.len() > MAX_IMPORT_B64_BYTES {
+        return Err(DesktopError::InvalidInput(
+            "import payload exceeds 64 MiB limit".into(),
+        ));
     }
-    if let Some(path) = file_path.filter(|s| !s.trim().is_empty()) {
-        let meta = std::fs::metadata(path).map_err(|e| {
-            DesktopError::InvalidInput(format!("reading import file metadata: {e}"))
-        })?;
-        if meta.len() > MAX_IMPORT_FILE_BYTES as u64 {
-            return Err(DesktopError::InvalidInput(
-                "import file exceeds 64 MiB limit".into(),
-            ));
-        }
-        let bytes = Zeroizing::new(
-            std::fs::read(path)
-                .map_err(|e| DesktopError::InvalidInput(format!("reading import file: {e}")))?,
-        );
-        return Ok(bytes);
+    let decoded = Zeroizing::new(
+        BASE64_STD
+            .decode(trimmed)
+            .map_err(|e| DesktopError::InvalidInput(format!("invalid base64 import: {e}")))?,
+    );
+    if decoded.len() > MAX_IMPORT_FILE_BYTES {
+        return Err(DesktopError::InvalidInput(
+            "import payload exceeds 64 MiB limit".into(),
+        ));
     }
-    Err(DesktopError::InvalidInput(
-        "provide either base64 file contents or a local file path".into(),
-    ))
+    Ok(decoded)
 }
 
-fn read_optional_bytes(
-    data_b64: Option<&str>,
-    file_path: Option<&str>,
-) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    if data_b64.is_some_and(|s| !s.trim().is_empty())
-        || file_path.is_some_and(|s| !s.trim().is_empty())
-    {
-        Ok(Some(read_import_bytes(data_b64, file_path)?))
+fn read_optional_bytes(data_b64: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if data_b64.is_some_and(|s| !s.trim().is_empty()) {
+        Ok(Some(read_import_bytes(data_b64)?))
     } else {
         Ok(None)
     }
@@ -5877,7 +5853,7 @@ fn utf8_from_bytes(bytes: &[u8]) -> Result<Zeroizing<String>> {
 }
 
 fn parse_import_input(input: &ImportPreviewInput) -> Result<ImportBatch> {
-    let bytes = read_import_bytes(input.data_b64.as_deref(), input.file_path.as_deref())?;
+    let bytes = read_import_bytes(input.data_b64.as_deref())?;
     let limits = ImportLimits::default();
     let vname = input
         .vault_name
@@ -5897,8 +5873,7 @@ fn parse_import_input(input: &ImportPreviewInput) -> Result<ImportBatch> {
         ImportFormatDto::BitwardenJson => import_bitwarden_json(&utf8_from_bytes(&bytes)?)?,
         ImportFormatDto::BitwardenCsv => import_bitwarden_csv(&utf8_from_bytes(&bytes)?)?,
         ImportFormatDto::Kdbx => {
-            let keyfile =
-                read_optional_bytes(input.keyfile_b64.as_deref(), input.keyfile_path.as_deref())?;
+            let keyfile = read_optional_bytes(input.keyfile_b64.as_deref())?;
             let creds = KdbxCredentials {
                 password: input.password.as_deref().filter(|p| !p.is_empty()),
                 keyfile: keyfile.as_deref().map(Vec::as_slice),

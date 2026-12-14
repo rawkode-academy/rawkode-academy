@@ -903,10 +903,10 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
               api.commitImport(id, policy, ov, personal, cont)
             }
             onCancelImport={(id) => api.cancelImport(id)}
-            onInspectBackup={(b64, path) => api.inspectDernBackup(b64, path)}
+            onInspectBackup={(b64) => api.inspectDernBackup(b64)}
             onExportBackup={(pw) => api.exportDernBackup(pw)}
-            onRestoreBackup={(pw, policy, personal, b64, path) =>
-              api.restoreDernBackup(pw, policy, personal, b64, path)
+            onRestoreBackup={(pw, policy, personal, b64) =>
+              api.restoreDernBackup(pw, policy, personal, b64)
             }
             onWorkspaceChanged={loadWorkspaceData}
           />

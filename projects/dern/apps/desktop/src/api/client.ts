@@ -148,14 +148,13 @@ export interface DesktopApi {
     continueOnItemError: boolean,
   ): Promise<ImportApplyReport>;
   cancelImport(previewId: string): Promise<void>;
-  inspectDernBackup(dataB64?: string, filePath?: string): Promise<BackupHeader>;
+  inspectDernBackup(dataB64: string): Promise<BackupHeader>;
   exportDernBackup(backupPassword: string): Promise<BackupExportSummary>;
   restoreDernBackup(
     backupPassword: string,
     defaultPolicy: ImportConflictPolicy,
     newVaultPersonal: boolean,
-    dataB64?: string,
-    filePath?: string,
+    dataB64: string,
   ): Promise<ImportApplyReport>;
 
   startOauthSignIn(handle: string, plcUrl?: string, pdsUrl?: string): Promise<SignInSession>;
@@ -307,13 +306,11 @@ export function createTauriApi(): DesktopApi {
         continueOnItemError,
       }),
     cancelImport: (previewId) => tauriInvoke('cancel_import', { previewId }),
-    inspectDernBackup: (dataB64, filePath) =>
-      tauriInvoke('inspect_dern_backup', { dataB64, filePath }),
+    inspectDernBackup: (dataB64) => tauriInvoke('inspect_dern_backup', { dataB64 }),
     exportDernBackup: (backupPassword) => tauriInvoke('export_dern_backup', { backupPassword }),
-    restoreDernBackup: (backupPassword, defaultPolicy, newVaultPersonal, dataB64, filePath) =>
+    restoreDernBackup: (backupPassword, defaultPolicy, newVaultPersonal, dataB64) =>
       tauriInvoke('restore_dern_backup', {
         dataB64,
-        filePath,
         backupPassword,
         defaultPolicy,
         newVaultPersonal,

@@ -1485,10 +1485,8 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .preview_import(ImportPreviewInput {
             format: ImportFormatDto::BitwardenJson,
             data_b64: Some(BASE64_STD.encode(bw_json.as_bytes())),
-            file_path: None,
             password: None,
             keyfile_b64: None,
-            keyfile_path: None,
             vault_name: None,
             item_name: None,
             smart_split: None,
@@ -1533,10 +1531,8 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .preview_import(ImportPreviewInput {
             format: ImportFormatDto::DotEnv,
             data_b64: Some(BASE64_STD.encode(dotenv.as_bytes())),
-            file_path: None,
             password: None,
             keyfile_b64: None,
-            keyfile_path: None,
             vault_name: Some("Personal".into()),
             item_name: Some("app-env".into()),
             smart_split: Some(true),
@@ -1583,10 +1579,8 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .preview_import(ImportPreviewInput {
             format: ImportFormatDto::FidoCxf,
             data_b64: Some(BASE64_STD.encode(cxf_json.as_bytes())),
-            file_path: None,
             password: None,
             keyfile_b64: None,
-            keyfile_path: None,
             vault_name: Some("Personal".into()),
             item_name: None,
             smart_split: None,
@@ -1614,10 +1608,8 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .preview_import(ImportPreviewInput {
             format: ImportFormatDto::ChromeCsv,
             data_b64: Some(BASE64_STD.encode(chrome_csv.as_bytes())),
-            file_path: None,
             password: None,
             keyfile_b64: None,
-            keyfile_path: None,
             vault_name: None,
             item_name: None,
             smart_split: None,
@@ -1671,10 +1663,29 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
     );
     let summary_json = serde_json::to_value(&exported).unwrap();
     assert!(summary_json.get("dataB64").is_none());
+    let backup_b64 = BASE64_STD.encode(std::fs::read(&backup_path).unwrap());
+
+    // The WebView cannot make the backend read a local file by naming its
+    // path: there is no path parameter, and a stray `filePath` is ignored.
+    let by_path: ImportPreviewInput = serde_json::from_value(serde_json::json!({
+        "format": "dernBackup",
+        "filePath": backup_path.to_str().unwrap(),
+        "keyfilePath": backup_path.to_str().unwrap(),
+        "password": "BackupPassphrase!99",
+    }))
+    .unwrap();
+    assert!(matches!(
+        rig.backend.preview_import(by_path).await,
+        Err(DesktopError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        rig.backend.inspect_dern_backup(None),
+        Err(DesktopError::InvalidInput(_))
+    ));
 
     let header = rig
         .backend
-        .inspect_dern_backup(None, Some(backup_path.to_str().unwrap()))
+        .inspect_dern_backup(Some(&backup_b64))
         .expect("inspect backup header");
     assert_eq!(header.format, "dern-backup");
     assert_eq!(header.kdf, "argon2id-v19");
@@ -1683,8 +1694,7 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
     assert!(
         rig.backend
             .restore_dern_backup(
-                None,
-                Some(backup_path.to_str().unwrap()),
+                Some(&backup_b64),
                 "wrong-backup-pw".into(),
                 ImportConflictPolicyDto::Skip,
                 true,
@@ -1696,8 +1706,7 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
     let restored = rig
         .backend
         .restore_dern_backup(
-            None,
-            Some(backup_path.to_str().unwrap()),
+            Some(&backup_b64),
             "BackupPassphrase!99".into(),
             ImportConflictPolicyDto::Skip,
             true,

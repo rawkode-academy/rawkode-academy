@@ -1547,21 +1547,16 @@ pub struct ImportPreviewInput {
     /// Source import format.
     #[zeroize(skip)]
     pub format: ImportFormatDto,
-    /// Base64-encoded file bytes (when uploaded via `WebView` file picker).
+    /// Base64-encoded file bytes, read through the `WebView` file picker.
+    /// There is no path form, so the `WebView` cannot name other files.
     #[serde(default)]
     pub data_b64: Option<String>,
-    /// Optional local file path (for native/test invocation).
-    #[serde(default)]
-    pub file_path: Option<String>,
     /// Optional master password (for `.kdbx` or `.dern-backup`).
     #[serde(default)]
     pub password: Option<String>,
     /// Optional Base64-encoded `.kdbx` keyfile bytes.
     #[serde(default)]
     pub keyfile_b64: Option<String>,
-    /// Optional `.kdbx` keyfile path on disk.
-    #[serde(default)]
-    pub keyfile_path: Option<String>,
     /// Target vault display name (used by `.env`, `jsonSecrets`, `fidoCxf`).
     #[serde(default)]
     pub vault_name: Option<String>,
@@ -1578,12 +1573,8 @@ impl std::fmt::Debug for ImportPreviewInput {
         f.debug_struct("ImportPreviewInput")
             .field("format", &self.format)
             .field("has_data_b64", &self.data_b64.is_some())
-            .field("file_path", &self.file_path)
             .field("has_password", &self.password.is_some())
-            .field(
-                "has_keyfile",
-                &(self.keyfile_b64.is_some() || self.keyfile_path.is_some()),
-            )
+            .field("has_keyfile", &self.keyfile_b64.is_some())
             .field("vault_name", &self.vault_name)
             .field("item_name", &self.item_name)
             .field("smart_split", &self.smart_split)

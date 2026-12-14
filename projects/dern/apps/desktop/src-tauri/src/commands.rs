@@ -687,9 +687,8 @@ pub async fn dispatch_cancel_import(
 pub fn dispatch_inspect_dern_backup(
     backend: &DesktopBackend,
     data_b64: Option<&str>,
-    file_path: Option<&str>,
 ) -> std::result::Result<BackupHeaderDto, String> {
-    map_err(backend.inspect_dern_backup(data_b64, file_path))
+    map_err(backend.inspect_dern_backup(data_b64))
 }
 
 /// Exports all readable vaults into an encrypted `.dern-backup` archive.
@@ -704,7 +703,6 @@ pub async fn dispatch_export_dern_backup(
 pub async fn dispatch_restore_dern_backup(
     backend: &DesktopBackend,
     data_b64: Option<String>,
-    file_path: Option<String>,
     backup_password: String,
     default_policy: ImportConflictPolicyDto,
     new_vault_personal: bool,
@@ -713,7 +711,6 @@ pub async fn dispatch_restore_dern_backup(
         backend
             .restore_dern_backup(
                 data_b64.as_deref(),
-                file_path.as_deref(),
                 backup_password,
                 default_policy,
                 new_vault_personal,
@@ -1381,9 +1378,8 @@ pub mod tauri_commands {
     pub fn inspect_dern_backup(
         state: State<'_, AppState>,
         data_b64: Option<String>,
-        file_path: Option<String>,
     ) -> std::result::Result<BackupHeaderDto, String> {
-        dispatch_inspect_dern_backup(&state.backend, data_b64.as_deref(), file_path.as_deref())
+        dispatch_inspect_dern_backup(&state.backend, data_b64.as_deref())
     }
 
     #[tauri::command]
@@ -1398,7 +1394,6 @@ pub mod tauri_commands {
     pub async fn restore_dern_backup(
         state: State<'_, AppState>,
         data_b64: Option<String>,
-        file_path: Option<String>,
         backup_password: String,
         default_policy: ImportConflictPolicyDto,
         new_vault_personal: bool,
@@ -1406,7 +1401,6 @@ pub mod tauri_commands {
         dispatch_restore_dern_backup(
             &state.backend,
             data_b64,
-            file_path,
             backup_password,
             default_policy,
             new_vault_personal,

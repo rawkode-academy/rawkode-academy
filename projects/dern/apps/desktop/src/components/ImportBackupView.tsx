@@ -32,14 +32,13 @@ interface ImportBackupViewProps {
     continueOnItemError: boolean,
   ) => Promise<ImportApplyReport>;
   onCancelImport: (previewId: string) => Promise<void>;
-  onInspectBackup: (dataB64?: string, filePath?: string) => Promise<BackupHeader>;
+  onInspectBackup: (dataB64: string) => Promise<BackupHeader>;
   onExportBackup: (backupPassword: string) => Promise<BackupExportSummary>;
   onRestoreBackup: (
     backupPassword: string,
     defaultPolicy: ImportConflictPolicy,
     newVaultPersonal: boolean,
-    dataB64?: string,
-    filePath?: string,
+    dataB64: string,
   ) => Promise<ImportApplyReport>;
   onWorkspaceChanged: () => Promise<void>;
 }

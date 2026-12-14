@@ -2699,7 +2699,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       stagedImports.delete(previewId);
     },
 
-    async inspectDernBackup(dataB64?: string): Promise<BackupHeader> {
+    async inspectDernBackup(dataB64: string): Promise<BackupHeader> {
       const ts = Math.floor(Date.now() / 1000);
       if (dataB64) {
         try {
@@ -2770,15 +2770,13 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       backupPassword: string,
       defaultPolicy: ImportConflictPolicy,
       newVaultPersonal: boolean,
-      dataB64?: string,
-      filePath?: string,
+      dataB64: string,
     ): Promise<ImportApplyReport> {
       requireUnlocked();
       if (!backupPassword) throw new Error('backup password must not be empty');
       const preview = await this.previewImport({
         format: 'dernBackup',
         dataB64,
-        filePath,
         password: backupPassword,
       });
       return this.commitImport(preview.previewId, defaultPolicy, [], newVaultPersonal, false);

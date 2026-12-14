@@ -561,10 +561,8 @@ export type ImportConflictPolicy = 'skip' | 'merge' | 'rename' | 'overwrite';
 export interface ImportPreviewInput {
   format: ImportFormat;
   dataB64?: string | null;
-  filePath?: string | null;
   password?: string | null;
   keyfileB64?: string | null;
-  keyfilePath?: string | null;
   vaultName?: string | null;
   itemName?: string | null;
   smartSplit?: boolean | null;
