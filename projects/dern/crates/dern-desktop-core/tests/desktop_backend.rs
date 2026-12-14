@@ -1,4 +1,4 @@
-//! Integration tests for `dern-desktop`'s pure-Rust backend exercising real
+//! Integration tests for `dern-desktop-core` exercising real
 //! post-quantum cryptography (`dern-core`), CUE evaluation (`dern-cue`),
 //! pairing (`dern-pairing`), concealed clipboard & auto-lock (`dern-agent`),
 //! and strict `WebView` IPC security invariants.
@@ -28,12 +28,12 @@ use dern_core::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
 use dern_core::ports::{Directory as _, Publisher as _, SpacePolicy, SystemClock};
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;
-use dern_desktop_lib::backend::{
+use dern_desktop_core::backend::{
     AuthenticatedSignIn, DesktopBackend, DesktopFactory, EnginePort, InMemoryDesktopFactory,
     PendingSignInHandle, RootAuthInput, SampleCueItemInput, UnlockedSession, open_browser_url,
 };
-use dern_desktop_lib::commands::validate_launch_url;
-use dern_desktop_lib::state::{
+use dern_desktop_core::commands::validate_launch_url;
+use dern_desktop_core::state::{
     ApprovalKindDto, DesktopError, GeneratorInput, ImportConflictPolicyDto, ImportFormatDto,
     ImportPreviewInput, LockReasonDto, OnboardingInitInput, OnboardingPairInput,
     OnboardingRecoverInput, ProtectorKind, PutItemInput, SavedFilesFolderDto, SignInSessionDto,
@@ -393,7 +393,7 @@ async fn build_rig() -> TestRig {
         Arc::clone(&clip_backend) as Arc<dyn ClipboardBackend>,
         Duration::from_secs(30),
     ));
-    let approvals = Arc::new(dern_desktop_lib::state::ApprovalCoordinator::new());
+    let approvals = Arc::new(dern_desktop_core::state::ApprovalCoordinator::new());
 
     let backend = DesktopBackend::with_components(
         tmp.path().to_path_buf(),
@@ -1874,7 +1874,7 @@ impl MockOnboardingFactory {
 
 #[async_trait::async_trait]
 impl DesktopFactory for MockOnboardingFactory {
-    fn keyring_info(&self) -> dern_desktop_lib::state::Result<(bool, Option<String>)> {
+    fn keyring_info(&self) -> dern_desktop_core::state::Result<(bool, Option<String>)> {
         let exists = self
             .keyring_exists
             .load(std::sync::atomic::Ordering::Acquire);
@@ -1892,7 +1892,7 @@ impl DesktopFactory for MockOnboardingFactory {
         &self,
         _input: &UnlockInput,
         _profile_did: Option<&str>,
-    ) -> dern_desktop_lib::state::Result<UnlockedSession> {
+    ) -> dern_desktop_core::state::Result<UnlockedSession> {
         Err(DesktopError::NotFound("no keyring".into()))
     }
 
@@ -1901,7 +1901,7 @@ impl DesktopFactory for MockOnboardingFactory {
         handle: &str,
         _plc_url: Option<&str>,
         _pds_url: Option<&str>,
-    ) -> dern_desktop_lib::state::Result<PendingSignInHandle> {
+    ) -> dern_desktop_core::state::Result<PendingSignInHandle> {
         let clean = handle.trim().trim_start_matches('@').to_owned();
         if clean.is_empty() {
             return Err(DesktopError::InvalidInput("empty handle".into()));
@@ -1988,7 +1988,7 @@ impl DesktopFactory for MockOnboardingFactory {
         &self,
         auth: &AuthenticatedSignIn,
         input: &OnboardingInitInput,
-    ) -> dern_desktop_lib::state::Result<(UnlockedSession, String)> {
+    ) -> dern_desktop_core::state::Result<(UnlockedSession, String)> {
         let client = self.net.client(&auth.did, &auth.handle);
         let trust = MemoryTrust::default();
         let (engine, _) =
@@ -2026,7 +2026,7 @@ impl DesktopFactory for MockOnboardingFactory {
         &self,
         auth: &AuthenticatedSignIn,
         input: &OnboardingRecoverInput,
-    ) -> dern_desktop_lib::state::Result<(UnlockedSession, Vec<String>)> {
+    ) -> dern_desktop_core::state::Result<(UnlockedSession, Vec<String>)> {
         let client = self.net.client(&auth.did, &auth.handle);
         let trust = MemoryTrust::default();
         let (engine, failed) = Engine::test_recover(
@@ -2071,7 +2071,7 @@ impl DesktopFactory for MockOnboardingFactory {
         &self,
         auth: &AuthenticatedSignIn,
         secret: &dern_core::pairing::PairingSecret,
-    ) -> dern_desktop_lib::state::Result<MailboxChannel<'static>> {
+    ) -> dern_desktop_core::state::Result<MailboxChannel<'static>> {
         let client = Arc::new(self.net.client(&auth.did, &self.handle));
         Ok(
             MailboxChannel::open_shared(client, secret, dern_core::pairing::PairingRole::Joiner)
@@ -2085,7 +2085,7 @@ impl DesktopFactory for MockOnboardingFactory {
         _keyring_passphrase: Zeroizing<String>,
         identity: LocalIdentity,
         root: dern_core::records::RootRecord,
-    ) -> dern_desktop_lib::state::Result<UnlockedSession> {
+    ) -> dern_desktop_core::state::Result<UnlockedSession> {
         let client = self.net.client(&auth.did, &self.handle);
         let trust = MemoryTrust::default();
         trust
@@ -2174,7 +2174,7 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
             Arc::new(MockClipboard::default()),
             Duration::from_secs(30),
         )),
-        Arc::new(dern_desktop_lib::state::ApprovalCoordinator::new()),
+        Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
         Duration::from_mins(15),
         Duration::from_secs(30),
     );
@@ -2257,7 +2257,7 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
             Arc::new(MockClipboard::default()),
             Duration::from_secs(30),
         )),
-        Arc::new(dern_desktop_lib::state::ApprovalCoordinator::new()),
+        Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
         Duration::from_mins(15),
         Duration::from_secs(30),
     );
@@ -2311,7 +2311,7 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
             Arc::new(MockClipboard::default()),
             Duration::from_secs(30),
         )),
-        Arc::new(dern_desktop_lib::state::ApprovalCoordinator::new()),
+        Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
         Duration::from_mins(15),
         Duration::from_secs(30),
     );

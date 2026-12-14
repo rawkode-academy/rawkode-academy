@@ -1334,6 +1334,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "dern-desktop-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "dern-agent",
+ "dern-atproto",
+ "dern-core",
+ "dern-ctap",
+ "dern-cue",
+ "dern-import",
+ "dern-pairing",
+ "dern-store",
+ "dern-watchtower",
+ "qrcode",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "dern-import"
 version = "0.1.0"
 dependencies = [

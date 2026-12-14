@@ -1,33 +1,14 @@
-//! `dern-desktop`: Tauri v2 desktop application and Authorization Host for
-//! Dern.
+//! `dern-desktop`: the Tauri v2 desktop application for Dern.
+//!
+//! The backend lives in `dern-desktop-core`; this crate only wraps its
+//! dispatchers in Tauri commands and forwards its events to the `WebView`.
 
-pub mod backend;
 pub mod commands;
-pub mod state;
 
-use std::path::PathBuf;
+pub use dern_desktop_core::{backend, build_app_state, default_dern_home, state};
+
+#[cfg(feature = "tauri-desktop")]
 use std::sync::Arc;
-
-use backend::DesktopBackend;
-use commands::AppState;
-
-/// Resolves the default Dern home directory (`DERN_HOME` or `$HOME/.dern`).
-#[must_use]
-pub fn default_dern_home() -> PathBuf {
-    if let Some(h) = std::env::var_os("DERN_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(h);
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".dern");
-    }
-    PathBuf::from(".dern")
-}
-
-/// Builds a production [`AppState`] rooted at `home`.
-#[must_use]
-pub fn build_app_state(home: PathBuf) -> AppState {
-    AppState::new(Arc::new(DesktopBackend::new(home)))
-}
 
 /// Launches the native Tauri v2 desktop window when compiled with
 /// `--features tauri-desktop`.

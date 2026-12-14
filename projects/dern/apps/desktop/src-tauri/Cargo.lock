@@ -1451,9 +1451,19 @@ dependencies = [
 name = "dern-desktop"
 version = "0.1.0"
 dependencies = [
+ "dern-core",
+ "dern-desktop-core",
+ "tauri",
+ "tauri-build",
+ "tokio",
+]
+
+[[package]]
+name = "dern-desktop-core"
+version = "0.1.0"
+dependencies = [
  "async-trait",
  "base64 0.22.1",
- "data-encoding",
  "dern-agent",
  "dern-atproto",
  "dern-core",
@@ -1463,22 +1473,13 @@ dependencies = [
  "dern-pairing",
  "dern-store",
  "dern-watchtower",
- "hmac 0.12.1",
- "ml-dsa",
- "ml-kem",
  "qrcode",
  "rand 0.8.8",
  "serde",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "tauri",
- "tauri-build",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
- "x-wing",
  "zeroize",
 ]
 

@@ -1,0 +1,36 @@
+[package]
+name = "dern-desktop-core"
+description = "The desktop client's backend: keyring, engines, items, pairing, import and the session lifecycle, with no UI toolkit. Tauri links it in process; the agent hosts it for the GPUI client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+dern-agent.workspace = true
+dern-atproto.workspace = true
+dern-core.workspace = true
+dern-ctap.workspace = true
+dern-cue.workspace = true
+dern-import.workspace = true
+dern-pairing.workspace = true
+dern-store.workspace = true
+dern-watchtower.workspace = true
+qrcode = { workspace = true, features = ["svg"] }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+dern-core = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

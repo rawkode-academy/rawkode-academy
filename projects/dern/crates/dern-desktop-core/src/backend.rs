@@ -2817,8 +2817,7 @@ impl DesktopBackend {
                 let value = if f.preserve_if_empty && f.value.is_empty() {
                     prev_sec
                         .and_then(|ps| ps.fields.iter().find(|pf| pf.label == f.label))
-                        .map(|pf| pf.value.clone())
-                        .unwrap_or_default()
+                        .map_or_default(|pf| pf.value.clone())
                 } else {
                     f.value.clone()
                 };
@@ -3351,8 +3350,7 @@ impl DesktopBackend {
         for (id, (dev, revoked)) in &all_devices {
             let children: Vec<String> = children_map
                 .get(id)
-                .map(|v| v.iter().map(|c| c.0.clone()).collect())
-                .unwrap_or_default();
+                .map_or_default(|v| v.iter().map(|c| c.0.clone()).collect());
             let cascade = collect_descendants(id, &children_map);
             let would_revoke_self = *id == my_id || cascade.iter().any(|c| c == &my_id.0);
             nodes.push(DeviceTreeNodeDto {

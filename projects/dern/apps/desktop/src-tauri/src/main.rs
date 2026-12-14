@@ -22,7 +22,7 @@ fn main() {
     };
     rt.block_on(async {
         let state = dern_desktop_lib::build_app_state(dern_desktop_lib::default_dern_home());
-        match dern_desktop_lib::commands::dispatch_status(&state.backend).await {
+        match dern_desktop_core::commands::dispatch_status(&state.backend).await {
             Ok(status) => {
                 println!(
                     "dern-desktop pure-Rust backend ready (home={}, keyring_exists={}, profiles={})",
