@@ -3,4 +3,14 @@ title: Tartan
 description: An event-driven Git forge, configured from the repository.
 ---
 
-Tartan is a Git forge built from events: every change to a group, a repository or an extension is an event that subscribers and extensions can follow.
+Tartan keeps Git history, project work and review decisions together. Developers, product teams and agents can follow the same changes through the web interface, the command line or a stream of events.
+
+## Start with a repository
+
+1. [Import from GitHub](/importing/) or refresh an existing copy of `main` after comparing both commits.
+2. [Find cuenv projects](/projects/) and check which ones a commit touches. Open a project to see its issues and installed tools.
+3. [Plan and review work](/delivery/) with the Delivery and Reviews extensions. Claim an issue, request a review at a specific commit and record what happened in staging or production.
+
+## Connect an agent or service
+
+[Run the MCP server](/agents/) for one repository or project. Start with read access, then grant a single action if the agent needs to change something. To keep another system in sync, [follow the event log](/events/) and save the cursor between reads.

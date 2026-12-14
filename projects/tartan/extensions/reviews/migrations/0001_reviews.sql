@@ -15,11 +15,13 @@ CREATE TABLE review_entries (
     ref_name TEXT NOT NULL,
     sha TEXT NOT NULL,
     issue INTEGER,
+    reviewer TEXT,
     state TEXT NOT NULL,
     snapshot TEXT NOT NULL,
     feedback TEXT NOT NULL,
     UNIQUE (review_id, version)
 );
+CREATE INDEX review_assignments ON review_entries(reviewer, seq);
 CREATE INDEX review_refs ON review_entries(ref_name, seq);
 CREATE INDEX review_commits ON review_entries(sha, seq);
 CREATE INDEX review_issues ON review_entries(issue, seq);

@@ -51,6 +51,10 @@ fn summary(ctx: &SlotContext, review: &Review, detail: bool) -> Value {
         ));
     }
     row.push(person(&review.requester));
+    if let Some(reviewer) = &review.reviewer {
+        row.push(ui::text("Reviewer"));
+        row.push(ui::person(reviewer));
+    }
     ui::row(row)
 }
 
@@ -102,9 +106,12 @@ fn detail(ctx: &SlotContext, id: &str, before: Option<u32>) -> Result<Value, Err
     } else if review.state.active() {
         let payload = json!({"id": id, "version":review.version});
         let write = has_right(ctx, "write");
-        let self_review = Author::of(ctx.viewer.as_ref())
-            .is_ok_and(|actor| actor.account == review.requester.account);
-        if write || has_right(ctx, "participate") {
+        let viewer = Author::of(ctx.viewer.as_ref()).ok();
+        let self_review = viewer
+            .as_ref()
+            .is_some_and(|actor| actor.account == review.requester.account);
+        let participate = write || has_right(ctx, "participate");
+        if participate {
             nodes.push(ui::form(
                 vec![ui::textarea("body", Some("Comment"), true)],
                 "Comment",
@@ -121,7 +128,11 @@ fn detail(ctx: &SlotContext, id: &str, before: Option<u32>) -> Result<Value, Err
                 ui::action("withdraw", Some(payload), Some("Withdraw this review?")),
                 Some(Tone::Danger),
             ));
-        } else if write {
+        } else if participate
+            && viewer
+                .as_ref()
+                .is_some_and(|actor| review.can_decide(actor, write))
+        {
             nodes.push(ui::form(
                 vec![
                     ui::select(
@@ -144,14 +155,20 @@ fn detail(ctx: &SlotContext, id: &str, before: Option<u32>) -> Result<Value, Err
 }
 
 fn queue(ctx: &SlotContext, filter: Filter, panel: bool) -> Result<Value, Error> {
+    let mine = filter.reviewer.is_some();
     let (reviews, next) = store::list(filter)?;
     let mut nodes = vec![];
     if !panel {
         nodes.push(ui::heading_subtitled(
-            "Reviews",
+            if mine { "Assigned to me" } else { "Reviews" },
             2,
             "Decisions apply to one commit and expire when the branch moves.",
         ));
+        if mine {
+            nodes.push(ui::link("All reviews", "older"));
+        } else if has_right(ctx, "write") || has_right(ctx, "participate") {
+            nodes.push(ui::link("Assigned to me", "mine"));
+        }
         if has_right(ctx, "write") {
             nodes.push(ui::link("Request review", "new"));
         }
@@ -164,7 +181,8 @@ fn queue(ctx: &SlotContext, filter: Filter, panel: bool) -> Result<Value, Error>
         nodes.push(ui::empty("No reviews yet", None));
     }
     if !panel && let Some(before) = next {
-        nodes.push(ui::link("Older reviews", format!("older/{before}")));
+        let route = if mine { "mine" } else { "older" };
+        nodes.push(ui::link("Older reviews", format!("{route}/{before}")));
     }
     Ok(ui::stack(nodes))
 }
@@ -227,6 +245,11 @@ fn request_form(mut fields: Vec<Value>, payload: Value) -> Value {
     fields.extend([
         ui::input("title", Some("What should the reviewer check?"), true),
         ui::input("issue", Some("Related issue number (optional)"), false),
+        ui::account_input(
+            "reviewer",
+            Some("Reviewer (optional, otherwise any other writer)"),
+            false,
+        ),
     ]);
     ui::form(
         fields,
@@ -285,6 +308,16 @@ pub fn render(renderer: &str, ctx: &SlotContext) -> Result<String, Error> {
                     ctx,
                     page.and_then(|s| s.parse().ok())
                         .ok_or_else(|| Error::invalid("branch tip required"))?,
+                )?,
+                Some("mine") => queue(
+                    ctx,
+                    Filter {
+                        reviewer: Some(Author::of(ctx.viewer.as_ref())?.account),
+                        active: Some(true),
+                        before: page.and_then(|s| s.parse().ok()),
+                        ..Filter::default()
+                    },
+                    false,
                 )?,
                 Some("older") => queue(
                     ctx,

@@ -34,7 +34,13 @@ Use Delivery's `summary`, `list` and `get` tools to read work. Filter the list w
 
 Choose a branch in **Reviews**, inspect the commit, name the question for the reviewer and optionally enter the issue number. The branch picker shows tips from the repository's push log. Agents can call `heads` and pass the exact `ref_name` and `sha` to `request`. A branch can have one active review per scope.
 
-Participants can comment. A writer on a different account can approve or request changes. A second access token belonging to the requester cannot approve the request. Review actions use the review's own version. The requester can withdraw.
+To nominate a reviewer, enter a forge account ID, linked DID or verified handle in **Reviewer**. The form resolves the person to a forge account before submitting. Agents pass that account ID in `reviewer`. The person needs participation rights on the forge. Assignment grants no access to the repository.
+
+- **Assigned** requests can be decided only by the nominated participant. Open **Reviews** → **Assigned to me** to see active requests, or follow the link in your inbox. Agents can filter `list` by `reviewer` and `active`.
+- **Unassigned** requests can be decided by any other writer. On a forge with a single writer, nominate an independent participant.
+- Participants can comment. Choose **Approve** or **Request changes** to decide. Explain requested changes. The requester receives the decision in their inbox.
+
+The requester and their agents cannot approve their own request. Actions require the current review version. To change the reviewer, withdraw the request and create a new one.
 
 When a push changes or deletes the branch, Reviews marks its active request superseded. Even a return to the same commit requires a new request. Delivery shows linked reviews on the issue's timeline. The decision is advisory. It does not merge code or block a Git push.
 

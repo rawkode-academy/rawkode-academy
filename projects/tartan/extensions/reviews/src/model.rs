@@ -53,6 +53,8 @@ pub struct Review {
     pub title: String,
     pub issue: Option<u32>,
     pub requester: Author,
+    /// Only this account may decide an assigned review. Unassigned reviews need a writer.
+    pub reviewer: Option<String>,
     pub state: State,
     pub version: u32,
     pub updated_ms: u64,
@@ -65,6 +67,7 @@ pub struct Request {
     pub sha: String,
     pub title: String,
     pub issue: Option<u32>,
+    pub reviewer: Option<String>,
 }
 
 pub fn valid_sha(sha: &str) -> bool {
@@ -76,7 +79,17 @@ pub fn valid_sha(sha: &str) -> bool {
 }
 
 impl Request {
-    pub fn validate(&self) -> Result<(), Error> {
+    pub fn validate(&self, requester: &Author) -> Result<(), Error> {
+        if let Some(account) = self.reviewer.as_deref() {
+            if !tartan_ext::account::is_account_id(account) {
+                return Err(Error::invalid("choose a forge account as reviewer"));
+            }
+            if account == requester.account {
+                return Err(Error::denied(
+                    "choose a different account to review this change",
+                ));
+            }
+        }
         if !self.ref_name.starts_with("refs/heads/")
             || self.ref_name.len() > 512
             || !valid_sha(&self.sha)
@@ -109,6 +122,16 @@ pub struct Feedback {
 }
 
 impl Review {
+    /// The host requires participation. Only the nominated participant may decide.
+    /// Without a nomination, require an independent writer as before.
+    pub fn can_decide(&self, author: &Author, write: bool) -> bool {
+        author.account != self.requester.account
+            && self
+                .reviewer
+                .as_ref()
+                .map_or(write, |id| *id == author.account)
+    }
+
     /// A comment never changes a decision. An agent and its owner are one account for
     /// independence checks. Terminal states cannot be reopened by a stale client.
     pub fn apply(
@@ -116,6 +139,7 @@ impl Review {
         op: &str,
         input: &Feedback,
         author: &Author,
+        write: bool,
         now: u64,
     ) -> Result<(), Error> {
         if self.id != input.id || self.version != input.version || !self.state.active() {
@@ -134,10 +158,12 @@ impl Review {
             "comment" => return Err(Error::invalid("comment text required")),
             "withdraw" if author.account == self.requester.account => State::Withdrawn,
             "withdraw" => return Err(Error::denied("only the requester can withdraw a review")),
-            "decide" if author.account == self.requester.account => {
-                return Err(Error::denied(
-                    "a different account must review this request",
-                ));
+            "decide" if !self.can_decide(author, write) => {
+                return Err(Error::denied(if self.reviewer.is_some() {
+                    "only the assigned reviewer can decide this request"
+                } else {
+                    "a different writer must review this request"
+                }));
             }
             "decide" => match input.decision.as_deref() {
                 Some("approve") => State::Approved,
@@ -182,6 +208,7 @@ mod tests {
             title: "API contract".into(),
             issue: Some(2),
             requester: user("alice"),
+            reviewer: None,
             state: State::Pending,
             version: 1,
             updated_ms: 1,
@@ -205,11 +232,11 @@ mod tests {
         };
         let mut r = review();
         assert!(matches!(
-            r.apply("decide", &approval(), &agent, 2),
+            r.apply("decide", &approval(), &agent, true, 2),
             Err(Error::Denied(_))
         ));
         assert!(matches!(
-            r.apply("comment", &approval(), &user("bob"), 2),
+            r.apply("comment", &approval(), &user("bob"), true, 2),
             Err(Error::Invalid(_))
         ));
         assert_eq!(r.state, State::Pending);
@@ -217,13 +244,44 @@ mod tests {
     }
 
     #[test]
+    fn nomination_is_exclusive_and_unassigned_reviews_require_write() {
+        let mut r = review();
+        let bob = user("acct_01jdzx3v6q8k9m2n4p5r7s8t9w");
+        assert!(matches!(
+            r.apply("decide", &approval(), &bob, false, 2),
+            Err(Error::Denied(_))
+        ));
+        let mut draft = Request {
+            ref_name: r.ref_name.clone(),
+            sha: r.sha.clone(),
+            title: r.title.clone(),
+            issue: None,
+            reviewer: Some(bob.account.clone()),
+        };
+        assert!(draft.validate(&bob).is_err());
+        draft.validate(&r.requester).expect("another reviewer");
+        r.reviewer = draft.reviewer.take();
+        draft.reviewer = Some("@someone".into());
+        assert!(draft.validate(&r.requester).is_err());
+        assert!(matches!(
+            r.apply("decide", &approval(), &user("carol"), true, 2),
+            Err(Error::Denied(_))
+        ));
+        r.apply("decide", &approval(), &bob, false, 2)
+            .expect("assigned participant");
+        assert_eq!(r.state, State::Approved);
+        assert!(r.supersede(&"b".repeat(40), 3));
+        assert!(!r.state.active());
+    }
+
+    #[test]
     fn no_vote_carries_over_to_the_next_tip_or_resurrects_on_rewind() {
         let mut r = review();
-        r.apply("decide", &approval(), &user("bob"), 2)
+        r.apply("decide", &approval(), &user("bob"), true, 2)
             .expect("approve");
         assert_eq!(r.state, State::Approved);
         assert!(matches!(
-            r.apply("decide", &approval(), &user("bob"), 3),
+            r.apply("decide", &approval(), &user("bob"), true, 3),
             Err(Error::Conflict(_))
         ));
         assert!(!r.supersede(&"a".repeat(40), 3));
@@ -235,7 +293,7 @@ mod tests {
             version: 3,
             ..approval()
         };
-        assert!(r.apply("decide", &latest, &user("bob"), 6).is_err());
+        assert!(r.apply("decide", &latest, &user("bob"), true, 6).is_err());
     }
 
     #[test]
@@ -245,18 +303,18 @@ mod tests {
             decision: Some("request_changes".into()),
             ..approval()
         };
-        assert!(r.apply("decide", &input, &user("bob"), 2).is_err());
+        assert!(r.apply("decide", &input, &user("bob"), true, 2).is_err());
         input.body = "Add a migration".into();
-        r.apply("decide", &input, &user("bob"), 3)
+        r.apply("decide", &input, &user("bob"), true, 3)
             .expect("request changes");
         input.version = 2;
         input.decision = None;
-        r.apply("comment", &input, &user("alice"), 4)
+        r.apply("comment", &input, &user("alice"), true, 4)
             .expect("comment");
         assert_eq!(r.state, State::ChangesRequested);
         input.version = 3;
-        assert!(r.apply("withdraw", &input, &user("bob"), 5).is_err());
-        r.apply("withdraw", &input, &user("alice"), 5)
+        assert!(r.apply("withdraw", &input, &user("bob"), true, 5).is_err());
+        r.apply("withdraw", &input, &user("alice"), true, 5)
             .expect("withdraw");
         assert_eq!(r.state, State::Withdrawn);
     }

@@ -51,8 +51,23 @@ the applied configuration. Results SHALL identify the applied commit when known.
 ### Requirement: Reviews follow observed branch heads
 
 A review SHALL identify one observed branch and commit. Only one active request may
-exist for a branch in a scope. A decision MUST come from a writer whose account differs
-from the requester's. Feedback SHALL require the expected version.
+exist for a branch in a scope. A decision MUST come from a different account.
+For a nominated review only that participant may decide. For an unassigned
+review only a writer may decide. Feedback SHALL require the expected version.
+
+#### Scenario: A participant reviews work without administration rights
+
+- **WHEN** a writer nominates another account and the participant signs in
+- **THEN** the active request appears under Assigned to me and in their inbox
+- **AND** the nominee can approve or request changes without receiving other write rights
+- **AND** the requester receives the decision in their inbox
+
+#### Scenario: An extension addresses a notification
+
+- **WHEN** an authenticated action names recipients and a summary in an event
+- **THEN** the host derives attribution, installation, repository and project
+- **AND** the inbox omits the other recipients and private event data
+- **AND** the actor receives no notification for their own action
 
 #### Scenario: Token on the requester's account
 
@@ -117,6 +132,7 @@ tokens without a grant retain their scopes. An MCP allowlist MAY reduce these ri
 - **THEN** it can claim eligible work with the token's own identity
 - **AND** the same operation at repository scope, other mutations, Git writes,
   UI actions and token creation are refused
+- **AND** a call from the granted tool to another extension retains only read access
 
 #### Scenario: A package changes
 

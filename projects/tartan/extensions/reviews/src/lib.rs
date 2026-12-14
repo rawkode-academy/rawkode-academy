@@ -82,6 +82,9 @@ impl Extension for Reviews {
                 )
             };
         }
+        if action == "request" && args["reviewer"].as_str() == Some("") {
+            args["reviewer"] = Value::Null;
+        }
         let review = mutate(&action, args, &ctx)?;
         let result = if action == "request" {
             ui::result::navigate(&review.id)

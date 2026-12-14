@@ -325,6 +325,15 @@ pub fn input(name: &str, label: Option<&str>, required: bool) -> Node {
 	field("input", name, label, required)
 }
 
+/// A forge account field. The web resolves a linked handle or DID to an account id
+/// before submitting the form. An empty optional field is submitted as an empty string.
+pub fn account_input(name: &str, label: Option<&str>, required: bool) -> Node {
+	let mut node = input(name, label, required);
+	node["inputType"] = json!("account");
+	node["placeholder"] = json!("@handle or acct_…");
+	node
+}
+
 /// A multi-line text field of a [`form`].
 pub fn textarea(name: &str, label: Option<&str>, required: bool) -> Node {
 	field("textarea", name, label, required)

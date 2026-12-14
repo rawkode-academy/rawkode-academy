@@ -224,14 +224,16 @@ async fn planning_review_and_release_follow_their_sources() {
         )
         .await;
     assert_eq!(project_issue["issue"]["number"], 1, "{project_issue}");
-    let reviewed = forge.ok(&scoped(&tool("reviews","request")),
-        json!({"title":"Only for Website","sha":project_sha,"ref_name":"refs/heads/main","issue":1})).await;
+    let reviewed = participant_review(&forge, &project_sha).await;
     let project_get = scoped(&tool("delivery", "get"));
     let project_work = forge
         .until(
             "project review",
             async || forge.post(&project_get, json!({"number":1})).await.1,
-            |v| v["reviews"][0]["id"] == reviewed["review"]["id"],
+            |v| {
+                v["reviews"][0]["id"] == reviewed["review"]["id"]
+                    && v["reviews"][0]["state"] == "approved"
+            },
         )
         .await;
     assert_eq!(project_work["work"]["title"], "Independent project work");
@@ -257,6 +259,118 @@ async fn planning_review_and_release_follow_their_sources() {
     assert_eq!(original["work"]["production"]["sha"], sha);
     one_tool_agent(&forge, &project_work["work"]["version"]).await;
     forge.stop().await;
+}
+
+/// Academy has one writer. A contributor can approve a nominated request without
+/// being granted forge administration. Another participant cannot take their place.
+async fn participant_review(forge: &Forge, sha: &str) -> Value {
+    use tartan_config::deployment::Readers;
+    let base = forge
+        .gateway_participating(Readers::SignedIn, Readers::SignedIn)
+        .await;
+    let session = async |name: &str| {
+        let did = forge
+            .identity
+            .devnet
+            .did(name)
+            .await
+            .expect("test identity");
+        common::cli_session(forge, &did).await
+    };
+    let bob = session("bob.test").await;
+    let carol = session("carol.test").await;
+    let get = async |token: &str, path: &str| -> Value {
+        forge
+            .http
+            .get(format!("{base}{path}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("gateway")
+            .error_for_status()
+            .expect("read")
+            .json()
+            .await
+            .expect("json")
+    };
+    let me = get(&bob, "/-/api/me").await;
+    assert_eq!(me["rights"], json!(["read", "participate"]));
+    let scoped = |path: &str| path.replacen("/-/extensions/", "/-/projects/web/extensions/", 1);
+    let ask = scoped(&tool("reviews", "request"));
+    let reviewed = forge.ok(&ask,
+        json!({"title":"Only for Website","sha":sha,"ref_name":"refs/heads/main","issue":1,"reviewer":me["account"]})).await;
+    let review = &reviewed["review"];
+    assert_eq!(review["reviewer"], me["account"]);
+    let id = &review["id"];
+    let call = async |token: &str, path: &str, args: Value| {
+        forge
+            .http
+            .post(format!("{base}{path}"))
+            .bearer_auth(token)
+            .json(&args)
+            .send()
+            .await
+            .expect("gateway")
+    };
+    let mine = scoped(&route("reviews", "render", "review"));
+    let queue = call(&bob, &mine, json!({"route":"mine"}))
+        .await
+        .json::<Value>()
+        .await
+        .expect("render");
+    assert!(queue.to_string().contains("Only for Website"), "{queue}");
+    let decision = scoped(&tool("reviews", "decide"));
+    let args = json!({"id":id,"version":1,"decision":"approve"});
+    assert_eq!(
+        call(&carol, &decision, args.clone())
+            .await
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(call(&bob, &ask, json!({})).await.status().as_u16(), 403);
+    let answer = call(&bob, &decision, args).await;
+    let status = answer.status();
+    let answer: Value = answer.json().await.expect("decision");
+    assert_eq!(status.as_u16(), 200, "{answer}");
+    assert_eq!(answer["review"]["state"], "approved");
+    let owner = common::cli_session(forge, &forge.identity.owner).await;
+    for (token, event) in [(&bob, "created"), (&owner, "updated")] {
+        let kind = format!("x.reviews.tartan.rawkode.academy.review.{event}");
+        let page = forge
+            .until(
+                "review inbox",
+                async || get(token, "/-/api/notifications").await,
+                |v| {
+                    v["notifications"].as_array().is_some_and(|ns| {
+                        ns.iter()
+                            .any(|n| n["type"] == kind && &n["data"]["id"] == id)
+                    })
+                },
+            )
+            .await;
+        let notifications = page["notifications"].as_array().expect("notifications");
+        assert_eq!(
+            notifications
+                .iter()
+                .filter(|n| &n["data"]["id"] == id
+                    && n["repo_path"] == "acme/app"
+                    && n["data"]["project"] == "web"
+                    && n["data"]["extension"] == "reviews.tartan.rawkode.academy"
+                    && n["data"].get("notify").is_none()
+                    && n["data"].get("sha").is_none())
+                .count(),
+            1,
+            "{page}"
+        );
+    }
+    assert!(
+        !get(&carol, "/-/api/notifications")
+            .await
+            .to_string()
+            .contains("Only for Website")
+    );
+    reviewed
 }
 
 /// Exercise the raw gateway, independently of MCP's own write allowlist.

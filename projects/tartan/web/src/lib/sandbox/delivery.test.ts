@@ -15,6 +15,27 @@ const repository = async () => startRepository("r1", "academy/mono",
 		{ kind: "ref.updated", data: { ref_name: branch, new: sha, action: "create" } },
 	]);
 
+test("a nominated participant can find and decide only their own assignment", async () => {
+	const repo = await repository();
+	const participant: Caller = { ...bob, rights: ["read", "participate"] };
+	const other: Caller = { ...alice, account: "acct_00000000000000000000000003" };
+	const draft = { title: "Check links", ref_name: branch, sha };
+	expect(() => repo.tool(reviews, "request", { ...draft, reviewer: alice.account }, alice)).toThrow();
+	const created = repo.tool(reviews, "request", { ...draft, reviewer: bob.account }, alice) as { review: { id: string } };
+	const id = created.review.id;
+	const render = (route: string, caller: Caller) => JSON.stringify(repo.render(reviews, "review", { route }, caller));
+	expect(render("mine", participant)).toContain("Check links");
+	expect(render("mine", other)).not.toContain("Check links");
+	expect(render(id, participant)).toContain("Submit review");
+	expect(render(id, other)).not.toContain("Submit review");
+	expect(repo.tool(reviews, "list", { reviewer: bob.account }, alice)).toMatchObject({ reviews: [{ id }] });
+	const decide = { id, version: 1, decision: "approve" };
+	expect(() => repo.tool(reviews, "decide", decide, other)).toThrow();
+	expect(repo.tool(reviews, "decide", decide, participant)).toMatchObject({ review: { state: "approved" } });
+	repo.emit({ kind: "ref.updated", data: { ref_name: branch, new: "c".repeat(40) } });
+	expect(render("mine", participant)).not.toContain("Check links");
+});
+
 test("review decisions expire on pushes and are projected onto the linked work item", async () => {
 	const repo = await repository();
 	repo.tool(issues, "create", { title: "Launch website" }, alice);

@@ -76,7 +76,7 @@
 			{
 				"id": "request",
 				"right": "write",
-				"description": "Request an independent review of a pushed branch tip. Optionally link an issue in this scope.",
+				"description": "Request review of a pushed branch tip. Optionally link an issue and nominate a participant by forge account ID.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -96,6 +96,10 @@
 						"issue": {
 							"type": "string",
 							"maxLength": 10
+						},
+						"reviewer": {
+							"type": "string",
+							"maxLength": 31
 						}
 					},
 					"required": [
@@ -147,8 +151,8 @@
 			},
 			{
 				"id": "decide",
-				"right": "write",
-				"description": "Approve or request changes on the current version as an independent account. Explain requested changes.",
+				"right": "participate",
+				"description": "Approve or request changes as the nominated reviewer, or as an independent writer for an unassigned review.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -220,7 +224,7 @@
 			{
 				"name": "list",
 				"access": "read",
-				"description": "List twenty recent review snapshots, optionally for an issue or commit. Use before to page.",
+				"description": "List reviews in this scope. Filter by reviewer account, commit, issue or active state.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -239,6 +243,11 @@
 						},
 						"active": {
 							"type": "boolean"
+						},
+						"reviewer": {
+							"type": "string",
+							"maxLength": 31,
+							"pattern": "^acct_[0-7][0-9a-hjkmnp-tv-z]{25}$"
 						}
 					}
 				},
@@ -399,7 +408,7 @@
 			{
 				"name": "request",
 				"access": "write",
-				"description": "Request an independent review of a pushed branch tip. Optionally link an issue in this scope.",
+				"description": "Request review of a pushed branch tip. Optionally link an issue and nominate a participant by forge account ID.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -419,6 +428,11 @@
 						"issue": {
 							"type": "integer",
 							"minimum": 1
+						},
+						"reviewer": {
+							"type": "string",
+							"maxLength": 31,
+							"pattern": "^acct_[0-7][0-9a-hjkmnp-tv-z]{25}$"
 						}
 					},
 					"required": [
@@ -480,8 +494,8 @@
 			},
 			{
 				"name": "decide",
-				"access": "write",
-				"description": "Approve or request changes on the current version as an independent account. Explain requested changes.",
+				"access": "participate",
+				"description": "Approve or request changes as the nominated reviewer, or as an independent writer for an unassigned review.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,

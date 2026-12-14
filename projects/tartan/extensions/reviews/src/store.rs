@@ -37,21 +37,39 @@ fn save(review: &Review, action: &str, author: Option<Author>, body: String) -> 
         author,
         body,
     };
-    let value = json!(review);
+    let mut value = json!(review);
     sql::execute(
-        "INSERT INTO review_entries (review_id,version,ref_name,sha,issue,state,snapshot,feedback)
-         VALUES (?,?,?,?,?,?,?,?)",
+        "INSERT INTO review_entries (review_id,version,ref_name,sha,issue,reviewer,state,snapshot,feedback)
+         VALUES (?,?,?,?,?,?,?,?,?)",
         &params![
             &review.id,
             review.version,
             &review.ref_name,
             &review.sha,
             review.issue,
+            review.reviewer.as_deref(),
             value["state"].as_str(),
             value.to_string(),
             json!(entry).to_string()
         ],
     )?;
+    // Inbox routing belongs to the event only. Neither the stored snapshot nor
+    // the notification contains feedback text. The path comes from the host.
+    let recipient = match action {
+        "requested" | "withdraw" => review.reviewer.as_deref(),
+        "approve" | "request_changes" => Some(review.requester.account.as_str()),
+        _ => None,
+    };
+    if let Some(to) = recipient {
+        value["notify"] = json!([to]);
+        let summary = match action {
+            "requested" => "requested your review",
+            "withdraw" => "withdrew a review request",
+            "approve" => "approved your change",
+            _ => "requested changes",
+        };
+        value["summary"] = json!(format!("{summary} · {}", review.title));
+    }
     effects::emit(
         if review.version == 1 {
             "review.created"
@@ -96,6 +114,7 @@ pub struct Filter {
     pub issue: Option<u32>,
     pub before: Option<i64>,
     pub active: Option<bool>,
+    pub reviewer: Option<String>,
 }
 
 pub fn list(filter: Filter) -> Result<(Vec<Review>, Option<i64>), Error> {
@@ -103,6 +122,7 @@ pub fn list(filter: Filter) -> Result<(Vec<Review>, Option<i64>), Error> {
         &format!(
             "SELECT seq,snapshot FROM review_entries r WHERE {CURRENT}
          AND (? IS NULL OR sha=?) AND (? IS NULL OR issue=?) AND (? IS NULL OR seq<?)
+         AND (? IS NULL OR reviewer=?)
          AND (?=0 OR state NOT IN ('superseded','withdrawn')) ORDER BY seq DESC LIMIT 21"
         ),
         &params![
@@ -112,6 +132,8 @@ pub fn list(filter: Filter) -> Result<(Vec<Review>, Option<i64>), Error> {
             filter.issue,
             filter.before,
             filter.before,
+            filter.reviewer.as_deref(),
+            filter.reviewer.as_deref(),
             filter.active.unwrap_or(false)
         ],
     )?;
@@ -221,8 +243,8 @@ fn require_head(name: &str, sha: &str) -> Result<(), Error> {
 }
 
 pub fn request(input: Request, ctx: &SlotContext) -> Result<Review, Error> {
-    input.validate()?;
     let requester = Author::of(ctx.viewer.as_ref())?;
+    input.validate(&requester)?;
     require_head(&input.ref_name, &input.sha)?;
     if let Some(existing) = active(&input.ref_name)? {
         return Err(Error::conflict(format!(
@@ -244,6 +266,7 @@ pub fn request(input: Request, ctx: &SlotContext) -> Result<Review, Error> {
         sha: input.sha,
         title: input.title.trim().into(),
         issue: input.issue,
+        reviewer: input.reviewer,
         requester: requester.clone(),
         state: State::Pending,
         version: 1,
@@ -257,7 +280,13 @@ pub fn feedback(op: &str, input: Feedback, ctx: &SlotContext) -> Result<Review, 
     let author = Author::of(ctx.viewer.as_ref())?;
     let mut review = read(&input.id)?;
     require_head(&review.ref_name, &review.sha)?;
-    review.apply(op, &input, &author, host::now_ms())?;
+    review.apply(
+        op,
+        &input,
+        &author,
+        tartan_ext::has_right(ctx, "write"),
+        host::now_ms(),
+    )?;
     let action = input.decision.as_deref().unwrap_or(op);
     save(&review, action, Some(author), input.body.trim().into())?;
     Ok(review)
