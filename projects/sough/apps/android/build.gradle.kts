@@ -5,10 +5,14 @@ plugins {
 
 val shared = file("../flutter/android/app/src")
 val abi = providers.gradleProperty("sough.abi").getOrElse("arm64-v8a")
+val migration = providers.gradleProperty("sough.migration").orNull == "true"
+// Produce an unsigned candidate only when explicitly requested. Never read Play credentials.
+val candidate = providers.gradleProperty("sough.candidate").orNull == "true"
+require(!candidate || !migration)
 val engine = layout.buildDirectory.dir("engine")
 val sharedAndroid by tasks.registering(Sync::class) {
     from(shared.resolve("main/kotlin"), shared.resolve("uniffi/kotlin"))
-    include("**/AutoBrowse.kt", "**/AutoCatalogModels.kt", "**/BriefingStorage.kt",
+    include("**/OAuthKeepAliveService.kt", "**/Nano.kt", "**/AutoBrowse.kt", "**/AutoCatalogModels.kt", "**/BriefingStorage.kt",
         "**/FeedRefresh*.kt", "**/SoughApplication.kt", "**/SoughMediaLibraryService.kt",
         "**/SoughNativeRuntime*.kt")
     into(layout.buildDirectory.dir("sharedAndroid"))
@@ -18,15 +22,37 @@ android {
     namespace = "academy.rawkode.sough"
     compileSdk = 36
     defaultConfig {
-        applicationId = "academy.rawkode.sough.compose"
+        applicationId = when {
+            candidate -> "academy.rawkode.sough"
+            migration -> "academy.rawkode.sough.migration"
+            else -> "academy.rawkode.sough.compose"
+        }
+        manifestPlaceholders["appLabel"] = if (candidate) "Sough" else "Sough Preview"
+        val notebook = providers.gradleProperty("sough.notebookProject").orNull.orEmpty()
+        require(notebook.matches(Regex("[a-zA-Z0-9-]*")))
+        buildConfigField("String", "NOTEBOOK_PROJECT", "\"$notebook\"")
+        buildConfigField("boolean", "MIGRATION_TEST", migration.toString())
         ndk.abiFilters.add(abi)
+        if (candidate) ndk.abiFilters.add("armeabi-v7a")
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
+        versionCode = when {
+            candidate -> {
+                val previous = providers.gradleProperty("sough.previousVersion").get().toInt()
+                providers.gradleProperty("sough.versionCode").get().toInt().also {
+                    require(previous > 0 && it > previous && it <= 2100000000)
+                }
+            }
+            migration -> 102
+            else -> 1
+        }
         versionName = "0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -39,7 +65,7 @@ android {
 }
 
 androidComponents {
-    beforeVariants(selector().withBuildType("release")) { it.enable = false }
+    beforeVariants { it.enable = if (candidate) it.buildType == "release" else it.buildType == "debug" }
 }
 
 kotlin {
@@ -54,6 +80,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-session:1.11.1")
+    implementation("com.google.mlkit:genai-prompt:1.0.0")
+    implementation("com.google.android.gms:play-services-auth:21.5.1")
+    implementation("androidx.browser:browser:1.8.0")
     implementation("com.google.crypto.tink:tink-android:1.24.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.10.2")
     implementation("net.java.dev.jna:jna:5.17.0@aar")
@@ -67,9 +96,10 @@ dependencies {
 
 val buildEngine by tasks.registering(Exec::class) {
     inputs.property("abi", abi)
+    inputs.property("candidate", candidate)
     inputs.files("../../Cargo.toml", "../../Cargo.lock", "../../scripts/android-engine.sh")
     inputs.dir("../../crates")
     outputs.dir(engine)
-    commandLine("bash", "../../scripts/android-engine.sh", abi)
+    commandLine("bash", "../../scripts/android-engine.sh", abi, if (candidate) "release" else "debug")
 }
 tasks.named("preBuild") { dependsOn(buildEngine, sharedAndroid) }

@@ -1,0 +1,61 @@
+package academy.rawkode.sough
+
+import androidx.compose.material3.*
+import androidx.compose.ui.graphics.Color
+
+// Match theme_presets.dart identifiers and base colours for existing installations.
+internal val palettes = mapOf(
+    "sough" to mapOf(
+        "light" to colours(0xFFF6FAFA, 0xFF161D1E, 0xFF0D6E6E, 0xFF4A6365, 0xFF6B5780, 0xFFE8F0F1),
+        "default" to colours(0xFF0F1416, 0xFFDEE4E5, 0xFF7FD5D5, 0xFFA9C5C7, 0xFFCBB2E5, 0xFF1C2428),
+    ),
+    "catppuccin" to mapOf(
+        "light" to colours(0xFFEFF1F5, 0xFF4C4F69, 0xFF8839EF, 0xFF179299, 0xFF1E66F5, 0xFFDCE0E8),
+        "mocha" to colours(0xFF1E1E2E, 0xFFCDD6F4, 0xFFCBA6F7, 0xFF94E2D5, 0xFF89B4FA, 0xFF26273A),
+        "macchiato" to colours(0xFF24273A, 0xFFCAD3F5, 0xFFC6A0F6, 0xFF8BD5CA, 0xFF8AADF4, 0xFF2D3145),
+        "frappe" to colours(0xFF303446, 0xFFC6D0F5, 0xFFCA9EE6, 0xFF81C8BE, 0xFF8CAAEE, 0xFF393D52),
+    ),
+    "rosePine" to mapOf(
+        "light" to colours(0xFFFAF4ED, 0xFF575279, 0xFF907AA9, 0xFF286983, 0xFFD7827E, 0xFFF2E9E1),
+        "main" to colours(0xFF191724, 0xFFE0DEF4, 0xFFC4A7E7, 0xFF9CCFD8, 0xFFEBBCBA, 0xFF26233A),
+        "moon" to colours(0xFF232136, 0xFFE0DEF4, 0xFFC4A7E7, 0xFF9CCFD8, 0xFFEA9A97, 0xFF322E49),
+    ),
+    "nord" to mapOf(
+        "light" to colours(0xFFECEFF4, 0xFF2E3440, 0xFF4C6E99, 0xFF3E7878, 0xFF8F5D8A, 0xFFDDE3EC),
+        "polarNight" to colours(0xFF2E3440, 0xFFECEFF4, 0xFF88C0D0, 0xFF81A1C1, 0xFFB48EAD, 0xFF434C5E),
+    ),
+    "tokyoNight" to mapOf(
+        "light" to colours(0xFFE1E2E7, 0xFF343B58, 0xFF2E7DE9, 0xFF007197, 0xFF7847BD, 0xFFDCDDE3),
+        "night" to colours(0xFF1A1B26, 0xFFC0CAF5, 0xFF7AA2F7, 0xFF7DCFFF, 0xFFBB9AF7, 0xFF202330),
+        "storm" to colours(0xFF24283B, 0xFFC0CAF5, 0xFF7AA2F7, 0xFF7DCFFF, 0xFFBB9AF7, 0xFF292E42),
+    ),
+    "gruvbox" to mapOf(
+        "light" to colours(0xFFFBF1C7, 0xFF3C3836, 0xFF076678, 0xFF427B58, 0xFFAF3A03, 0xFFEBDBB2),
+        "dark" to colours(0xFF282828, 0xFFEBDBB2, 0xFF83A598, 0xFF8EC07C, 0xFFFABD2F, 0xFF3C3836),
+    ),
+    "dracula" to mapOf(
+        "light" to colours(0xFFFFFBEB, 0xFF1F1F1F, 0xFF644AC9, 0xFF036A96, 0xFFA3144D, 0xFFEDE8D7),
+        "dracula" to colours(0xFF282A36, 0xFFF8F8F2, 0xFFBD93F9, 0xFF8BE9FD, 0xFFFF79C6, 0xFF313341),
+    ),
+    "solarized" to mapOf(
+        "light" to colours(0xFFFDF6E3, 0xFF073642, 0xFF2075B8, 0xFF1F877E, 0xFF5E62B5, 0xFFEEE8D5),
+        "dark" to colours(0xFF002B36, 0xFFEEE8D5, 0xFF399CE0, 0xFF2AA198, 0xFF8388DB, 0xFF0B3E4B),
+    ),
+    "everforest" to mapOf(
+        "light" to colours(0xFFFDF6E3, 0xFF5C6A72, 0xFF3A94C5, 0xFF8DA101, 0xFFDF69BA, 0xFFEFebd4),
+        "medium" to colours(0xFF2D353B, 0xFFD3C6AA, 0xFFA7C080, 0xFF83C092, 0xFF7FBBB3, 0xFF3D484D),
+    ),
+)
+private fun colours(vararg values: Long) = values.map { Color(it) }
+
+internal fun palette(name: String, flavour: String, dark: Boolean): ColorScheme {
+    val options = palettes[name] ?: palettes.getValue("sough")
+    val base = if (dark) darkColorScheme() else lightColorScheme()
+    val scheme = if (!dark) options.getValue("light") else options[flavour.takeUnless { it == "light" }]
+        ?: options.values.elementAt(1)
+    return base.copy(
+        background = scheme[0], surface = scheme[0], onBackground = scheme[1], onSurface = scheme[1],
+        primary = scheme[2], onPrimary = scheme[0], secondary = scheme[3], tertiary = scheme[4],
+        surfaceContainer = scheme[5],
+    )
+}

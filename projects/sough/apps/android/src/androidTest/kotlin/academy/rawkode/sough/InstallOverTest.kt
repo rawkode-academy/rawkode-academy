@@ -13,44 +13,66 @@ class InstallOverTest {
 
     private val app get() = ui.activity.application as SoughApplication
 
-    @Test fun seedKey() {
-        check(app.packageName == "academy.rawkode.sough.compose")
+    private fun verifyStorage() {
+        check(app.packageName == "academy.rawkode.sough.migration")
         val store = BriefingStorage(app)
-        check(!store.hasKey())
-        store.setKey("synthetic-local-value")
-    }
-
-    private fun waitFor(text: String) {
-        ui.waitUntil(60_000) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
-    }
-
-    @Test fun verifyAfterReinstall() {
-        assertEquals("synthetic-local-value", BriefingStorage(app).readKey())
+        assertEquals("synthetic-local-value", store.readKey())
+        assertEquals("synthetic-gemini", store.readKey(BriefingStorage.Provider.GEMINI))
+        assertEquals("firstFixture", store.voices()["first"])
+        assertEquals("secondFixture", store.voices()["second"])
+        assertFalse(store.autoEnabled())
+        assertEquals("fixture", app.getSharedPreferences("article_priority", 0).getString("prompt", null))
+        assertEquals("nord", app.getSharedPreferences("sough_appearance_prefs", 0).getString("themePreset", null))
+        assertEquals(360, app.feedRefresh.minutes)
+        val scheduler = app.getSystemService(android.app.job.JobScheduler::class.java)!!
+        val job = scheduler.getPendingJob(FeedRefreshScheduler.JOB_ID)!!
+        assertTrue(job.isPersisted)
+        assertEquals(360, job.extras.getInt("minutes"))
         runBlocking {
             val client = app.client
+            assertTrue(client.accountStatus().signedIn)
+            assertEquals("fixture.example", client.accountStatus().handle)
+            assertEquals(1740000000L, client.caughtUpThrough())
             assertEquals(2, client.listSubscriptions().size)
             assertEquals("Field notes", client.listFolders().single().name)
             val saved = client.savedItems().single()
             assertTrue(saved.bookmark && saved.readLater)
-            val episode = client.listQueue().single()
-            assertEquals(saved.id, episode.id)
-            assertEquals(1500L, episode.positionMs.toLong())
+            val queue = client.listQueue()
+            assertEquals(listOf("Test tone", "Second tone"), queue.map { it.title })
+            assertEquals(saved.id, queue.first().id)
+            assertTrue(java.io.File(queue.first().downloadedPath!!).isFile)
         }
+    }
+
+    @Test fun verifyAfterRestart() {
+        verifyStorage()
+        runBlocking { assertTrue(app.client.listQueue().first().positionMs.toLong() > 1500L) }
+        waitFor("Offline article")
+    }
+
+    private fun waitFor(text: String) {
+        ui.waitUntil(180_000) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun verifyAfterReinstall() {
+        verifyStorage()
+        runBlocking { assertEquals(1500L, app.client.listQueue().first().positionMs.toLong()) }
         waitFor("Offline article")
         ui.onNodeWithText("Offline article").performClick()
         waitFor("Read without a connection")
         ui.activityRule.scenario.recreate()
         waitFor("Read without a connection")
         ui.onNodeWithText("Back").performClick()
-        ui.onNodeWithText("Up Next (1)").performClick()
-        ui.waitUntil(60_000) {
+        ui.onNodeWithText("Up Next (2)").performClick()
+        ui.waitUntil(180_000) {
             ui.onAllNodes(hasText("Play") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
-        ui.onNodeWithText("Play").performClick()
+        ui.onAllNodesWithText("Play").onFirst().performClick()
         waitFor("Pause")
+        Thread.sleep(1500)
         ui.onAllNodesWithText("Pause").onFirst().performClick()
-        ui.waitUntil(30_000) {
-            runBlocking { app.client.listQueue().single().positionMs.toLong() > 1500L }
+        ui.waitUntil(120_000) {
+            runBlocking { app.client.listQueue().first().positionMs.toLong() > 1500L }
         }
     }
 }

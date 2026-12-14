@@ -1,12 +1,10 @@
 //! Create a disposable, offline Android preview fixture. Never open an existing directory.
 
-#[cfg(test)]
 use sough_atproto::OAuthGrant;
 use sough_core::model::{DownloadedEpisode, FeedItem, item_id_for};
 use sough_core::ports::LocalStore;
 use sough_mobile::SoughClient;
 use sough_store::TursoLibraryStore;
-#[cfg(test)]
 use sough_store::{PersistedSession, SessionStore};
 use std::path::Path;
 
@@ -53,17 +51,28 @@ async fn seed(path: &Path) {
             chapters: vec![],
         };
         if audio {
+            let mut next = item.clone();
+            next.title = "Second tone".into();
+            next.guid = next.title.clone();
+            next.id = item_id_for(&sub.id, &next.title);
             store
-                .upsert_download(&DownloadedEpisode {
-                    item_id: item.id.clone(),
-                    local_path: "/data/user/0/academy.rawkode.sough.compose/files/sough/tone.wav"
-                        .into(),
-                    size_bytes: 480_044,
-                    mime_type: "audio/wav".into(),
-                    downloaded_at: 1_750_000_001,
-                })
+                .upsert_items(&sub.id, std::slice::from_ref(&next))
                 .await
                 .unwrap();
+            for item in [&item, &next] {
+                store
+                    .upsert_download(&DownloadedEpisode {
+                        item_id: item.id.clone(),
+                        local_path:
+                            "/data/user/0/academy.rawkode.sough.migration/files/sough/tone.wav"
+                                .into(),
+                        size_bytes: 480_044,
+                        mime_type: "audio/wav".into(),
+                        downloaded_at: 1_750_000_001,
+                    })
+                    .await
+                    .unwrap();
+            }
         }
         store.upsert_items(&sub.id, &[item]).await.unwrap();
     }
@@ -74,6 +83,17 @@ async fn seed(path: &Path) {
         "Test tone",
     );
     client.enqueue_item(episode.clone(), false).await.unwrap();
+    client
+        .enqueue_item(
+            item_id_for(
+                &sough_core::model::feed_id_for_url("https://pod.example/feed").unwrap(),
+                "Second tone",
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    client.catch_up_through(1_740_000_000).await.unwrap();
     client.toggle_bookmark(episode.clone(), true).await.unwrap();
     client.read_later(episode.clone(), true).await.unwrap();
     client
@@ -86,6 +106,7 @@ async fn seed(path: &Path) {
 async fn main() {
     let path = std::env::args_os().nth(1).expect("new fixture directory");
     seed(Path::new(&path)).await;
+    credentials(Path::new(&path));
 }
 
 #[tokio::test]
@@ -93,7 +114,31 @@ async fn reopens_cached_library_and_synthetic_session_without_network() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("sough");
     seed(&path).await;
-    SessionStore::in_dir(&path)
+    credentials(&path);
+    let session = path.join("oauth_session.json");
+    let before = std::fs::read(&session).unwrap();
+    let client = SoughClient::new(path.to_str().unwrap().into());
+    assert!(client.account_status().await.unwrap().signed_in);
+    assert_eq!(client.list_folders().await.unwrap()[0].name, "Field notes");
+    assert_eq!(client.list_subscriptions().await.unwrap().len(), 2);
+    let queue = client.list_queue().await.unwrap();
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[1].title, "Second tone");
+    assert_eq!(
+        client.caught_up_through().await.unwrap(),
+        Some(1_740_000_000)
+    );
+    assert_eq!(queue[0].position_ms, 1500);
+    let saved = client.saved_items().await.unwrap();
+    assert_eq!(saved[0].id, queue[0].id);
+    assert!(saved[0].bookmark && saved[0].read_later);
+    let detail = client.get_item_detail(queue[0].id.clone()).await.unwrap();
+    assert_eq!(detail.content_text, "Read without a connection");
+    assert_eq!(before, std::fs::read(session).unwrap());
+}
+
+fn credentials(path: &Path) {
+    SessionStore::in_dir(path)
         .save(&PersistedSession {
             handle: "fixture.example".into(),
             grant: OAuthGrant {
@@ -110,19 +155,4 @@ async fn reopens_cached_library_and_synthetic_session_without_network() {
             },
         })
         .unwrap();
-    let session = path.join("oauth_session.json");
-    let before = std::fs::read(&session).unwrap();
-    let client = SoughClient::new(path.to_str().unwrap().into());
-    assert!(client.account_status().await.unwrap().signed_in);
-    assert_eq!(client.list_folders().await.unwrap()[0].name, "Field notes");
-    assert_eq!(client.list_subscriptions().await.unwrap().len(), 2);
-    let queue = client.list_queue().await.unwrap();
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue[0].position_ms, 1500);
-    let saved = client.saved_items().await.unwrap();
-    assert_eq!(saved[0].id, queue[0].id);
-    assert!(saved[0].bookmark && saved[0].read_later);
-    let detail = client.get_item_detail(queue[0].id.clone()).await.unwrap();
-    assert_eq!(detail.content_text, "Read without a connection");
-    assert_eq!(before, std::fs::read(session).unwrap());
 }

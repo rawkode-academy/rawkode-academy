@@ -24,6 +24,30 @@ internal class Playback : Player.Listener {
     var error by mutableStateOf(false)
         private set
 
+    var position by mutableStateOf(0L)
+    var duration by mutableStateOf(0L)
+    var title by mutableStateOf("")
+    var rate by mutableStateOf(1f)
+
+    fun seek(time: Long) { controller?.seekTo(time.coerceAtLeast(0)) }
+    fun speed(value: Float) { controller?.setPlaybackSpeed(value) }
+    fun next(queue: List<Story>) {
+        val player = controller ?: return
+        if (player.hasNextMediaItem()) player.seekToNextMediaItem()
+        else queue.getOrNull(queue.indexOfFirst { it.id == activeId } + 1)?.let { toggle(it.id) }
+    }
+    fun previous(queue: List<Story>) {
+        val player = controller ?: return
+        if (position > 4000) seek(0)
+        else if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem()
+        else queue.getOrNull(queue.indexOfFirst { it.id == activeId } - 1)?.let { toggle(it.id) }
+    }
+
+    fun markPlayed() {
+        val command = androidx.media3.session.SessionCommand("academy.rawkode.sough.MARK_PLAYED", android.os.Bundle.EMPTY)
+        controller?.sendCustomCommand(command, android.os.Bundle.EMPTY)
+    }
+
     suspend fun connect(context: Context) {
         val token = SessionToken(context, ComponentName(context, SoughMediaLibraryService::class.java))
         val future = MediaController.Builder(context, token).buildAsync()
@@ -32,9 +56,12 @@ internal class Playback : Player.Listener {
             connected = true
             controller = player
             player.addListener(this)
-            update(player)
+            while (true) {
+                update(player)
+                kotlinx.coroutines.delay(500)
+            }
         } catch (e: CancellationException) {
-            MediaController.releaseFuture(future)
+            if (controller == null) MediaController.releaseFuture(future)
             throw e
         } catch (_: Exception) {
             error = true
@@ -44,7 +71,11 @@ internal class Playback : Player.Listener {
     override fun onEvents(player: Player, events: Player.Events) = update(player)
 
     private fun update(player: Player) {
-        activeId = SoughMediaLibraryService.extractEpisodeId(player.currentMediaItem?.mediaId)
+        activeId = player.currentMediaItem?.mediaId?.removePrefix(SoughMediaLibraryService.EPISODE_PREFIX)
+        position = player.currentPosition.coerceAtLeast(0)
+        duration = player.duration.coerceAtLeast(0)
+        title = player.mediaMetadata.title?.toString().orEmpty()
+        rate = player.playbackParameters.speed
         playing = player.isPlaying
         error = player.playerError != null
     }

@@ -1,5 +1,12 @@
 package academy.rawkode.sough
 
+import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -21,6 +28,46 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val playback = Playback()
 
+    private var notebookReply: ((String?) -> Unit)? = null
+    private val notebookConsent = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        val token = runCatching {
+            Identity.getAuthorizationClient(this)
+                .getAuthorizationResultFromIntent(result.data).accessToken
+        }.getOrNull()
+        finishNotebookAuth(token)
+    }
+
+    private fun finishNotebookAuth(token: String?) {
+        notebookReply?.invoke(token)
+        notebookReply = null
+    }
+
+    internal fun authoriseNotebook(reply: (String?) -> Unit) {
+        if (notebookReply != null) {
+            reply(null)
+            return
+        }
+        notebookReply = reply
+        val request = AuthorizationRequest.builder()
+            .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/notebook")))
+            .build()
+        Identity.getAuthorizationClient(this).authorize(request)
+            .addOnSuccessListener { result ->
+                if (notebookReply !== reply) return@addOnSuccessListener
+                val intent = result.pendingIntent
+                if (intent == null) {
+                    finishNotebookAuth(result.accessToken)
+                } else {
+                    runCatching {
+                        notebookConsent.launch(IntentSenderRequest.Builder(intent).build())
+                    }.onFailure { finishNotebookAuth(null) }
+                }
+            }
+            .addOnFailureListener { finishNotebookAuth(null) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -31,6 +78,10 @@ class MainActivity : ComponentActivity() {
                 addInitializer(ReaderModel::class) { ReaderModel(RustReader(app)) }
             },
         )[ReaderModel::class]
+        val workspace = ViewModelProvider.create(
+            this,
+            viewModelFactory { addInitializer(WorkspaceModel::class) { WorkspaceModel(app, model) } },
+        )[WorkspaceModel::class]
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
@@ -41,13 +92,24 @@ class MainActivity : ComponentActivity() {
                         playback.disconnect()
                     }
                 }
-                model.refresh()
-                merge(app.feedsRefreshed, app.queueChanged, app.playedEpisodes).collect { model.refresh() }
+                launch {
+                    workspace.requests.collect { url ->
+                        runCatching { CustomTabsIntent.Builder().build().launchUrl(this@MainActivity, Uri.parse(url)) }
+                            .onFailure { workspace.message = "Could not open the sign-in browser." }
+                    }
+                }
+                workspace.refresh()
+                merge(app.feedsRefreshed, app.queueChanged, app.playedEpisodes).collect { workspace.refresh() }
             }
         }
         setContent {
-            val dark = isSystemInDarkTheme()
+            val dark = when (workspace.mode) {
+                "light" -> false
+                "dark" -> true
+                else -> isSystemInDarkTheme()
+            }
             val colours = when {
+                workspace.preset != "materialYou" -> palette(workspace.preset, workspace.flavour, dark)
                 Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(this)
                 Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(this)
                 dark -> darkColorScheme()
@@ -55,17 +117,8 @@ class MainActivity : ComponentActivity() {
             }
             MaterialTheme(colorScheme = colours) {
                 val state by model.state.collectAsStateWithLifecycle()
-                ReaderScreen(state, model, playback)
+                ReaderScreen(state, model, playback, workspace)
             }
         }
     }
-}
-
-// The current generator requires a Flutter engine. Never offer a paid action here.
-internal class AutoBriefings(@Suppress("UNUSED_PARAMETER") app: SoughApplication) {
-    val changes = kotlinx.coroutines.flow.emptyFlow<Long>()
-    val status = "Unavailable"
-    fun enabled() = false
-    fun start() = false
-    companion object { const val BUSY = "Generating" }
 }

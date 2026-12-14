@@ -288,21 +288,35 @@ tasks: {
 			"scripts/android-engine.sh",
 			"scripts/check-compose.sh",
 		]])
-		ci: github: steps: before: [
-			{
-				name: "Setup Rust Android target"
-				uses: "dtolnay/rust-toolchain@stable"
-				with: targets: "aarch64-linux-android"
-			},
-			_cargoNdkStep,
-			_javaSetupStep,
-			_androidSdkSetupStep,
-			{
-				name: "Setup Gradle"
-				uses: "gradle/actions/setup-gradle@v4"
-				with: "gradle-version": "9.5.0"
-			},
-		]
+		ci: github: steps: {
+			before: [
+				{
+					name: "Setup Rust Android target"
+					uses: "dtolnay/rust-toolchain@stable"
+					with: targets: "aarch64-linux-android"
+				},
+				_cargoNdkStep,
+				_javaSetupStep,
+				_androidSdkSetupStep,
+				{
+					name: "Setup Gradle"
+					uses: "gradle/actions/setup-gradle@v4"
+					with: "gradle-version": "9.5.0"
+				},
+			]
+			after: [{
+				name: "Archive debug APK and test results"
+				uses: "actions/upload-artifact@v4"
+				with: {
+					name: "sough-compose-debug"
+					path: """
+						projects/sough/apps/android/build/outputs/apk/debug/*.apk
+						projects/sough/apps/android/build/test-results/testDebugUnitTest/*.xml
+						"""
+					"if-no-files-found": "error"
+				}
+			}]
+		}
 	}
 
 	androidApk: schema.#Task & {

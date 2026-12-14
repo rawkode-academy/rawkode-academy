@@ -16,18 +16,32 @@ import androidx.compose.ui.unit.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Playback) {
+internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Playback, w: WorkspaceModel) {
     val filter = state.filter
     val library = state.library
     val nested = state.story != null || filter.source != null
     var adding by rememberSaveable { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<Source?>(null) }
+    var folder by remember { mutableStateOf("") }
     BackHandler(nested) { model.back() }
-    if (adding) {
-        SubscribeDialog({ adding = false }) {
-            adding = false
-            model.subscribe(it)
-        }
+    if (adding || editing != null) SourceEditor(editing, w) { adding = false; editing = null }
+    AccountPrompts(w)
+    w.pending?.let { (ids, episodes) ->
+        val label = if (episodes) "played" else "read"
+        AlertDialog(onDismissRequest = { w.pending = null },
+            title = { Text("Mark ${ids.size} items $label?") },
+            text = { Text("Includes matches beyond the loaded page.") },
+            dismissButton = { TextButton({ w.pending = null }) { Text("Cancel") } },
+            confirmButton = { Button({
+                w.pending = null
+                w.edit {
+                    ids.forEach { id ->
+                        if (episodes) updatePlaybackProgress(id, 0uL, null, true) else markItemRead(id, true)
+                    }
+                }
+            }, enabled = !w.busy && ids.isNotEmpty()) { Text("Mark $label") } })
     }
+    LaunchedEffect(state.story?.id) { w.readChapters(state.story?.id) }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -49,21 +63,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
             )
         },
         bottomBar = {
-            val activeId = playback.activeId
-            if (activeId != null) {
-                val story = library.queue.find { it.id == activeId }
-                BottomAppBar {
-                    Text(
-                        story?.title ?: "Now playing",
-                        Modifier.weight(1f).padding(horizontal = 16.dp),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    FilledTonalButton(onClick = { playback.toggle(activeId) }, enabled = playback.connected) {
-                        Text(if (playback.playing && !playback.error) "Pause" else "Play")
-                    }
-                }
-            }
+            PlayerBar(playback, library.queue, w)
         },
     ) { padding ->
         Column(Modifier.padding(padding)) {
@@ -81,7 +81,10 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                     }
                 }
             }
-            if (state.loading || state.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+            w.message?.let { message ->
+                TextButton({ w.message = null }) { Text("$message  ×") }
+            }
+            if (state.loading || state.saving || w.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (playback.error) Text("Playback unavailable", Modifier.padding(16.dp))
             state.error?.let {
                 Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error)
@@ -90,10 +93,21 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
             val list = key(filter.shelf, filter.source) { rememberLazyListState() }
             val queuedIds = remember(library.queue) { library.queue.mapTo(mutableSetOf()) { it.id } }
             val story = state.story
-            if (story != null) {
+            if (filter.shelf == Shelf.Settings) {
+                Settings(w, playback)
+            } else if (story != null) {
                 LazyColumn(contentPadding = PaddingValues(20.dp)) {
                     item {
                         Text(story.title, style = MaterialTheme.typography.headlineMedium)
+                        StoryActions(w.selected?.takeIf { it.id == story.id } ?: story, library.queue, w, playback)
+                        library.stories.firstOrNull { it.id != story.id && it.item?.isRead == false && !it.audio }?.let { next ->
+                            TextButton({ model.open(next) }) { Text("Next unread · ${next.title}") }
+                        }
+                        if (story.audio) w.chapters.forEach { chapter ->
+                            TextButton({ playback.seek(chapter.startMs.toLong()) }, enabled = playback.activeId == story.id) {
+                                Text(chapter.title)
+                            }
+                        }
                         Spacer(Modifier.height(16.dp))
                     }
                     item {
@@ -103,19 +117,88 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                     }
                 }
             } else {
+                val rows = library.stories
+                val rankable = filter.shelf == Shelf.Articles || filter.shelf == Shelf.Unread
+                val ordered = if (!rankable) rows else rows.sortedBy {
+                    when (w.ranks[it.id]?.substringBefore('|')?.trim()) {
+                        "Worth reading" -> 0
+                        "Maybe" -> 1
+                        "Low priority" -> 3
+                        else -> 2
+                    }
+                }
                 LazyColumn(state = list) {
+                    item {
+                        if (filter.shelf == Shelf.Queue) {
+                            Confirm("Clear queue", "Remove every episode from Up Next?", !w.busy && rows.isNotEmpty()) {
+                                w.edit { clearQueue() }
+                            }
+                        } else {
+                            if (filter.shelf == Shelf.Unread) w.totals?.let {
+                                Text("${it.articles} articles · ${it.episodes} episodes · ${it.videos} videos",
+                                    Modifier.padding(horizontal = 16.dp))
+                            }
+                            OutlinedTextField(filter.query, { model.refresh(filter.copy(query = it, limit = 50)) },
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp), singleLine = true, label = { Text("Search") })
+                            Strip {
+                                TextButton({ w.refreshFeeds(filter.source?.takeUnless { it.folder }?.id) },
+                                    enabled = !w.busy) { Text("Refresh") }
+                                if (filter.shelf == Shelf.Saved) {
+                                    FilterChip(filter.laterOnly, { model.refresh(filter.copy(laterOnly = !filter.laterOnly)) },
+                                        { Text("Read later") })
+                                } else if (filter.shelf != Shelf.Unread && (nested || filter.shelf != Shelf.Library)) {
+                                    FilterChip(filter.unread, { model.refresh(filter.copy(unread = !filter.unread)) },
+                                        { Text("Unread only") })
+                                }
+                                if (rankable) TextButton({ w.rank(rows) }, enabled = !w.busy) { Text("Rank on device") }
+                                if (filter.shelf == Shelf.Articles) {
+                                    FilterChip(filter.bookmarks, {
+                                        model.refresh(filter.copy(bookmarks = !filter.bookmarks, unread = false))
+                                    }, { Text("Bookmarks") })
+                                }
+                                if (rows.isNotEmpty() && filter.shelf !in listOf(Shelf.Saved, Shelf.Downloads)) {
+                                    val label = if (filter.shelf == Shelf.Episodes) "Mark played" else "Mark read"
+                                    Choice(label, "Age", listOf("All", "1 day", "7 days", "30 days")) {
+                                        if (!w.busy) w.previewBulk(filter, it.substringBefore(" ").toIntOrNull() ?: 0)
+                                    }
+                                }
+                            }
+                            if (!nested && filter.shelf == Shelf.Library) Strip {
+                                OutlinedTextField(folder, { folder = it }, singleLine = true, label = { Text("Folder name") })
+                                TextButton({
+                                    val name = folder.trim()
+                                    w.edit { upsertFolder(name, null) }
+                                    folder = ""
+                                }, enabled = !w.busy && folder.isNotBlank()) { Text("Add folder") }
+                            }
+                        }
+                    }
                     items(library.sources, key = { it.id }) { source ->
                         ListItem(
                             headlineContent = { Text(source.title) },
-                            overlineContent = { Text(if (source.folder) "Folder" else "Feed") },
+                            overlineContent = {
+                                val count = if (!source.folder) w.counts[source.id]?.toInt() ?: 0
+                                    else w.subscriptions.filter { source.id in it.folderIds }.sumOf { w.counts[it.id]?.toInt() ?: 0 }
+                                Text((if (source.folder) "Folder" else "Feed") + " · $count new")
+                            },
+                            trailingContent = { TextButton({ editing = source }) { Text("Edit") } },
                             modifier = Modifier.clickable { model.refresh(Filter(Shelf.Library, source)) },
                         )
                     }
-                    items(library.stories, key = { it.id }) { row ->
+                    items(ordered, key = { it.id }) { row ->
                         val queued = row.id in queuedIds
                         ListItem(
                             overlineContent = { Text(row.feed, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             headlineContent = { Text(row.title) },
+                            supportingContent = {
+                                w.ranks[row.id]?.let { Text(it) }
+                                row.item?.let {
+                                    val date = java.text.DateFormat.getDateInstance().format(java.util.Date(it.publishedAt * 1000))
+                                    Text((if (it.isPlayed || it.isRead) "✓ " else "") + date +
+                                        (if (it.downloadedPath != null) " · Downloaded" else "") +
+                                        (if (it.positionMs > 0uL) " · ${it.positionMs / 1000uL}s" else ""))
+                                }
+                            },
                             modifier = Modifier.clickable { model.open(row) },
                             trailingContent = {
                                 if (queued) {
@@ -124,12 +207,13 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                         Text(if (pause) "Pause" else "Play")
                                     }
                                 } else if (row.audio) {
-                                    TextButton(onClick = { model.enqueue(row.id) }, enabled = !state.saving) {
+                                    TextButton(onClick = { w.edit { enqueueItem(row.id, false) } }, enabled = !w.busy) {
                                         Text("Queue")
                                     }
                                 }
                             },
                         )
+                        if (filter.shelf == Shelf.Queue) QueueActions(row.id, library.queue, w)
                         HorizontalDivider()
                     }
                     if (library.hasMore) item {
@@ -145,6 +229,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                     Shelf.Episodes -> "No cached episodes."
                                     Shelf.Queue -> "Queue an episode from Episodes to play it here."
                                     Shelf.Library -> if (nested) "No cached items." else "Add a feed to get started."
+                                    else -> if (filter.query.isEmpty()) "Nothing here yet." else "No matches."
                                 },
                                 Modifier.padding(24.dp),
                             )
@@ -154,25 +239,4 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
             }
         }
     }
-}
-
-@Composable
-private fun SubscribeDialog(dismiss: () -> Unit, subscribe: (String) -> Unit) {
-    var url by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("Add feed") },
-        text = {
-            OutlinedTextField(
-                value = url,
-                onValueChange = { url = it },
-                singleLine = true,
-                label = { Text("Feed URL") },
-            )
-        },
-        confirmButton = {
-            TextButton(onClick = { subscribe(url) }, enabled = url.isNotBlank()) { Text("Subscribe") }
-        },
-        dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
-    )
 }
