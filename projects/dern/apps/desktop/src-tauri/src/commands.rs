@@ -6,6 +6,16 @@ pub mod tauri_commands {
     //! Native Tauri v2 `#[tauri::command]` bindings delegating directly to
     //! the pure-Rust dispatchers.
 
+    // Each wrapper is documented by the dispatcher it calls, takes the owned
+    // values Tauri deserialises and returns whatever the WebView asked for,
+    // and the dispatchers are meant to be taken whole.
+    #![allow(
+        missing_docs,
+        clippy::needless_pass_by_value,
+        clippy::must_use_candidate,
+        clippy::wildcard_imports
+    )]
+
     use std::collections::BTreeMap;
 
     use dern_core::schema::ConfigModule;
