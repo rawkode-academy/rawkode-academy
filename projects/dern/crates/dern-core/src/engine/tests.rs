@@ -6160,3 +6160,16 @@ async fn a_forged_successor_of_a_retired_root_cannot_replace_the_real_one() {
         Err(Error::RootKeyChanged { .. })
     ));
 }
+
+#[tokio::test]
+async fn crls_are_signed_by_the_account_root_key() {
+    let net = MemoryNetwork::new();
+    let (alice, alice_account) = account(&net, "did:plc:alice").await;
+    let (_bob, bob_account) = account(&net, "did:plc:bob").await;
+    let crl = alice.issue_crl(&alice_account, 60).await.unwrap();
+    assert!(crl.issuer_device.is_none());
+    let anchor = alice.published_anchor("did:plc:alice").await.unwrap();
+    crate::bundle::verify_crl(&crl, &anchor, crl.issued_at).unwrap();
+    // Another account's keys cannot sign this account's CRL.
+    assert!(alice.issue_crl(&bob_account, 60).await.is_err());
+}

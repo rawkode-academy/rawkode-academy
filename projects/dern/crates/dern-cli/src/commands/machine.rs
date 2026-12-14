@@ -43,7 +43,8 @@ pub enum MachineCommand {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Issue a short-lived signed revocation list (CRL) for offline machines.
+    /// Issue a short-lived revocation list (CRL) for offline machines,
+    /// signed by the account root key after verifying a recovery credential.
     Crl {
         /// Lifetime (`90s`, `30m`, `12h`, up to `7d`).
         #[arg(long)]
@@ -308,7 +309,9 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             let (engine, contents) = ctx.engine().await?;
             drop(ctx);
             let ttl = ttl.map_or(Ok(DEFAULT_TTL), |t| parse_duration(&t))?;
-            let crl = engine.issue_crl(ttl).await?;
+            let account = crate::security_key::authorise(&engine).await?;
+            let crl = engine.issue_crl(&account, ttl).await?;
+            drop(account);
             drop(contents);
             drop(engine);
             std::fs::write(&out, serde_json::to_vec_pretty(&crl)?)?;
@@ -608,7 +611,7 @@ mod tests {
 
     #[test]
     fn open_bundle_locked_enforces_crl_and_issuer_allowlist() {
-        use dern_core::bundle::{CrlSigner, IssueCrl, issue_crl};
+        use dern_core::bundle::{IssueCrl, issue_crl};
         use dern_core::keys::DeviceId;
         use std::collections::BTreeSet;
 
@@ -645,7 +648,7 @@ mod tests {
             issuer_did: ti.did,
             issuer_root: &ti.root,
             revoked: &BTreeSet::from([ti.issuer.device.id()]),
-            signer: CrlSigner::Root(ti.account.root()),
+            root: ti.account.root(),
             now: 105,
             ttl: 60,
         })
@@ -686,7 +689,7 @@ mod tests {
             issuer_did: ti.did,
             issuer_root: &ti.root,
             revoked: &BTreeSet::new(),
-            signer: CrlSigner::Root(ti.account.root()),
+            root: ti.account.root(),
             now: 100,
             ttl: 60,
         })

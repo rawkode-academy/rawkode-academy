@@ -13,8 +13,9 @@
 //! the vault it is bound to, the newest bundle `(epoch, issued_at, digest)`
 //! it applied and the devices that issued it, and the newest CRL it applied
 //! with every device a CRL has revoked. An old bundle, a same-second swap, one
-//! from another vault, an older CRL, or a CRL signed by a device an earlier
-//! CRL revoked is refused, and revocations stay in force once seen.
+//! from another vault, or an older CRL is refused, and revocations stay in
+//! force once seen. Only the account root key signs CRLs, so neither a revoked
+//! device nor a stolen one can vouch that it is not revoked, or revoke others.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -307,8 +308,7 @@ pub struct ReplayGuard {
     #[serde(default)]
     pub crl_issued_at: u64,
     /// Every device revoked by a CRL this machine has applied. A later CRL
-    /// cannot lift these revocations, and a CRL signed by one of these devices
-    /// is refused.
+    /// cannot lift these revocations.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub revoked: BTreeSet<DeviceId>,
 }
@@ -359,11 +359,11 @@ pub struct SignedCrl {
     pub issuer_did: String,
     /// Issuer's root record.
     pub issuer_root: RootRecord,
-    /// Issuing full device's certificate, or absent when signed directly by the
-    /// account root key.
+    /// Issuing full device's certificate. Always absent: only the account
+    /// root key signs CRLs, and [`verify_crl`] refuses one that carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer_device: Option<DeviceRecord>,
-    /// Certificates above `issuer_device`, when vouched for by another device.
+    /// Certificates above `issuer_device`. Always empty, like `issuer_device`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issuer_chain: Vec<DeviceRecord>,
     /// Revoked device IDs included in this snapshot (sorted, unique).
@@ -403,40 +403,7 @@ impl SignedCrl {
     }
 }
 
-/// Authority signing a [`SignedCrl`].
-pub enum CrlSigner<'a> {
-    /// Signed directly by the account's root key.
-    Root(&'a dyn Signer),
-    /// Signed by an active full device.
-    Device {
-        /// Issuing full device identity.
-        keys: &'a LocalIdentity,
-        /// Certificate of `keys.device`.
-        cert: &'a DeviceRecord,
-        /// Certificates above `cert` up to a root-certified device.
-        chain: &'a [DeviceRecord],
-    },
-}
-
-impl std::fmt::Debug for CrlSigner<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Root(signer) => f
-                .debug_tuple("Root")
-                .field(&signer.verifying_key())
-                .finish(),
-            Self::Device { keys, cert, chain } => f
-                .debug_struct("Device")
-                .field("keys", keys)
-                .field("cert", cert)
-                .field("chain", chain)
-                .finish(),
-        }
-    }
-}
-
 /// Inputs for issuing a [`SignedCrl`].
-#[derive(Debug)]
 pub struct IssueCrl<'a> {
     /// Account DID.
     pub issuer_did: &'a str,
@@ -444,12 +411,25 @@ pub struct IssueCrl<'a> {
     pub issuer_root: &'a RootRecord,
     /// Revoked device IDs to include in the snapshot.
     pub revoked: &'a BTreeSet<DeviceId>,
-    /// Signing authority (root key or active full device).
-    pub signer: CrlSigner<'a>,
+    /// The account's root key. Only the root signs CRLs: a device-signed
+    /// CRL could come from the very device it should revoke.
+    pub root: &'a dyn Signer,
     /// Unix seconds.
     pub now: u64,
     /// Lifetime in seconds (`1..=MAX_TTL`).
     pub ttl: u64,
+}
+
+impl std::fmt::Debug for IssueCrl<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssueCrl")
+            .field("issuer_did", &self.issuer_did)
+            .field("revoked", &self.revoked)
+            .field("root", &self.root.verifying_key())
+            .field("now", &self.now)
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Issues and signs a short-lived [`SignedCrl`] snapshot.
@@ -464,56 +444,24 @@ pub fn issue_crl(args: &IssueCrl<'_>) -> Result<SignedCrl> {
         .checked_add(args.ttl)
         .ok_or_else(|| Error::Protocol("crl expiry overflows".into()))?;
 
-    let (issuer_device, issuer_chain, signer): (
-        Option<DeviceRecord>,
-        Vec<DeviceRecord>,
-        &dyn Signer,
-    ) = match args.signer {
-        CrlSigner::Root(signer) => {
-            if signer.verifying_key().as_slice() != args.issuer_root.root_key.as_slice() {
-                return Err(Error::NotAuthorized(
-                    "root signer does not match issuer_root".into(),
-                ));
-            }
-            (None, Vec::new(), signer)
-        }
-        CrlSigner::Device { keys, cert, chain } => {
-            if keys.kind != DeviceKind::Full {
-                return Err(Error::NotAuthorized("only full devices issue crls".into()));
-            }
-            if keys.did != args.issuer_did {
-                return Err(Error::NotAuthorized(
-                    "crl signer belongs to a different account".into(),
-                ));
-            }
-            if cert.device_id != keys.device.id() {
-                return Err(Error::NotAuthorized(
-                    "crl device certificate does not match signer".into(),
-                ));
-            }
-            if args.revoked.contains(&cert.device_id)
-                || chain.iter().any(|c| args.revoked.contains(&c.device_id))
-            {
-                return Err(Error::NotAuthorized(
-                    "revoked device cannot issue a crl".into(),
-                ));
-            }
-            (Some(cert.clone()), chain.to_vec(), keys.device.signer())
-        }
-    };
+    if args.root.verifying_key().as_slice() != args.issuer_root.root_key.as_slice() {
+        return Err(Error::NotAuthorized(
+            "root signer does not match issuer_root".into(),
+        ));
+    }
 
     let mut crl = SignedCrl {
         ty: nsid::CRL.into(),
         issuer_did: args.issuer_did.into(),
         issuer_root: args.issuer_root.clone(),
-        issuer_device,
-        issuer_chain,
+        issuer_device: None,
+        issuer_chain: Vec::new(),
         revoked: args.revoked.clone(),
         issued_at: args.now,
         expires_at,
         sig: Bytes::default(),
     };
-    crl.sig = signer.sign(crl.transcript().as_bytes());
+    crl.sig = args.root.sign(crl.transcript().as_bytes());
     Ok(crl)
 }
 
@@ -551,49 +499,30 @@ pub fn verify_crl(crl: &SignedCrl, anchor: &TrustAnchor, now: u64) -> Result<()>
     if now > crl.expires_at {
         return Err(Error::NotAuthorized("crl has expired".into()));
     }
-    if let Some(issuer_device) = &crl.issuer_device {
-        let device = cert::verify_chain(
-            &anchor.did,
-            &crl.issuer_root,
-            &crl.issuer_chain,
-            issuer_device,
-        )?;
-        if device.kind != DeviceKind::Full {
-            return Err(Error::NotAuthorized("crl issued by a machine".into()));
-        }
-        if crl.revoked.contains(&device.public.id)
-            || crl
-                .issuer_chain
-                .iter()
-                .any(|c| crl.revoked.contains(&c.device_id))
-        {
-            return Err(Error::NotAuthorized(
-                "crl signed by a revoked device".into(),
-            ));
-        }
-        device
-            .public
-            .sign
-            .verify("crl", crl.transcript().as_bytes(), &crl.sig)?;
-    } else {
-        if !crl.issuer_chain.is_empty() {
-            return Err(Error::Protocol(
-                "root-signed crl must not carry an issuer chain".into(),
-            ));
-        }
-        root.verify("crl", crl.transcript().as_bytes(), &crl.sig)?;
+    // A device-signed CRL is refused: the device it should revoke could sign
+    // a fresh, empty one, and a device not yet known to be revoked could
+    // revoke every other device. Only the root key speaks for the account.
+    if crl.issuer_device.is_some() || !crl.issuer_chain.is_empty() {
+        return Err(Error::NotAuthorized(
+            "crl is signed by a device; only the account root key may sign one".into(),
+        ));
     }
+    root.verify("crl", crl.transcript().as_bytes(), &crl.sig)?;
     Ok(())
 }
 
 /// Verifies `crl` against `anchor` and `now`, checks it against what the
 /// machine already applied, and returns `guard` with the CRL merged in.
 ///
-/// An older CRL than the newest applied is refused, as is a CRL signed by a
-/// device (or a device above it) that an earlier CRL revoked. Revocations
-/// accumulate and are never lifted. When the CRL revokes a device that issued
-/// the newest bundle applied, the epoch and digest that bundle set are
-/// cleared; its issue time is kept, so older bundles stay refused.
+/// Only root-signed CRLs verify, so every revocation comes from the account
+/// root. An older CRL than the newest applied is refused. Revocations
+/// accumulate, as revocations in the account itself are permanent, so a CRL
+/// built from a PDS that withheld a revocation does not lift it. When the CRL
+/// revokes a device that issued the newest bundle applied, the epoch and
+/// digest that bundle set are cleared; its issue time is kept, so older
+/// bundles stay refused. The issue time recorded is capped at `now`, so a
+/// CRL dated ahead within the allowed clock skew does not make the next
+/// legitimate one look older.
 ///
 /// A machine should persist the result even if the bundle it is about to open
 /// is then refused, so the revocations are not lost.
@@ -609,19 +538,8 @@ pub fn apply_crl(
             "crl is older than one already applied".into(),
         ));
     }
-    if let Some(issuer_device) = &crl.issuer_device
-        && (guard.revoked.contains(&issuer_device.device_id)
-            || crl
-                .issuer_chain
-                .iter()
-                .any(|c| guard.revoked.contains(&c.device_id)))
-    {
-        return Err(Error::NotAuthorized(
-            "crl signed by a device that an earlier crl revoked".into(),
-        ));
-    }
     let mut next = guard.clone();
-    next.crl_issued_at = crl.issued_at;
+    next.crl_issued_at = crl.issued_at.min(now).max(guard.crl_issued_at);
     next.revoked.extend(crl.revoked.iter().cloned());
     if next.issuers.iter().any(|id| next.revoked.contains(id)) {
         next.epoch = 0;
@@ -1140,11 +1058,7 @@ mod tests {
             issuer_did: "did:plc:alice",
             issuer_root: &f.root,
             revoked: &revoked_child,
-            signer: CrlSigner::Device {
-                keys: &f.issuer,
-                cert: &f.cert,
-                chain: &[],
-            },
+            root: f.account.root(),
             now: 115,
             ttl: 60,
         })
@@ -1196,7 +1110,7 @@ mod tests {
             issuer_did: "did:plc:alice",
             issuer_root: &f.root,
             revoked: &revoked_parent,
-            signer: CrlSigner::Root(f.account.root()),
+            root: f.account.root(),
             now: 115,
             ttl: 120,
         })
@@ -1218,15 +1132,12 @@ mod tests {
                 issuer_did: "did:plc:alice",
                 issuer_root: &f.root,
                 revoked: &revoked_parent,
-                signer: CrlSigner::Device {
-                    keys: &f.issuer,
-                    cert: &f.cert,
-                    chain: &[],
-                },
+                root: f.issuer.device.signer(),
                 now: 115,
                 ttl: 60,
             })
-            .is_err()
+            .is_err(),
+            "a device key is not the root key"
         );
 
         let only_child = BTreeSet::from([f.child.device.id()]);
@@ -1261,15 +1172,81 @@ mod tests {
             issuer_did: "did:plc:alice",
             issuer_root: &f.root,
             revoked: &BTreeSet::from([f.child.device.id()]),
-            signer: CrlSigner::Device {
-                keys: &f.issuer,
-                cert: &f.cert,
-                chain: &[],
-            },
+            root: f.account.root(),
             now,
             ttl: 60,
         })
         .unwrap()
+    }
+
+    /// A CRL in the device-signed form earlier versions issued.
+    fn device_signed_crl(
+        f: &VouchedFixture,
+        keys: &LocalIdentity,
+        cert: &DeviceRecord,
+        chain: &[DeviceRecord],
+        revoked: BTreeSet<DeviceId>,
+        now: u64,
+    ) -> SignedCrl {
+        let mut crl = SignedCrl {
+            ty: nsid::CRL.into(),
+            issuer_did: "did:plc:alice".into(),
+            issuer_root: f.root.clone(),
+            issuer_device: Some(cert.clone()),
+            issuer_chain: chain.to_vec(),
+            revoked,
+            issued_at: now,
+            expires_at: now + 60,
+            sig: Bytes::default(),
+        };
+        crl.sig = keys.device.signer().sign(crl.transcript().as_bytes());
+        crl
+    }
+
+    #[test]
+    fn device_signed_crls_are_refused() {
+        let f = vouched_fixture();
+        let child_cert = f.bundle_from_child.issuer_device.clone();
+
+        // A revoked device signs a fresh, empty CRL, holding back the one
+        // that revokes it. Even a machine that never saw the revocation
+        // refuses it, and with no other CRL the child's bundle is refused.
+        let empty = device_signed_crl(
+            &f,
+            &f.child,
+            &child_cert,
+            std::slice::from_ref(&f.cert),
+            BTreeSet::new(),
+            118,
+        );
+        assert!(matches!(
+            verify_crl(&empty, &f.anchor, 120),
+            Err(Error::NotAuthorized(_))
+        ));
+        assert!(matches!(
+            open_with_crl(
+                &f.bundle_from_child,
+                &f.machine,
+                &f.anchor,
+                &ReplayGuard::default(),
+                Some(&empty),
+                None,
+                120,
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
+
+        // A stolen device not yet revoked cannot revoke the others, or the
+        // machine itself, and lock them out.
+        let lockout = device_signed_crl(
+            &f,
+            &f.child,
+            &child_cert,
+            std::slice::from_ref(&f.cert),
+            BTreeSet::from([f.issuer.device.id(), MachinePublic::of(&f.machine).id()]),
+            118,
+        );
+        assert!(apply_crl(&lockout, &f.anchor, &ReplayGuard::default(), 120).is_err());
     }
 
     #[test]
@@ -1280,23 +1257,16 @@ mod tests {
         assert!(guard.revoked.contains(&f.child.device.id()));
         assert_eq!(guard.crl_issued_at, 115);
 
-        // The revoked child signs a fresh, empty CRL. On its own it verifies,
-        // but a machine that already applied the revocation refuses it.
+        // The revoked child signs a fresh, empty CRL: refused.
         let child_cert = f.bundle_from_child.issuer_device.clone();
-        let empty = issue_crl(&IssueCrl {
-            issuer_did: "did:plc:alice",
-            issuer_root: &f.root,
-            revoked: &BTreeSet::new(),
-            signer: CrlSigner::Device {
-                keys: &f.child,
-                cert: &child_cert,
-                chain: std::slice::from_ref(&f.cert),
-            },
-            now: 118,
-            ttl: 60,
-        })
-        .unwrap();
-        assert!(verify_crl(&empty, &f.anchor, 120).is_ok());
+        let empty = device_signed_crl(
+            &f,
+            &f.child,
+            &child_cert,
+            std::slice::from_ref(&f.cert),
+            BTreeSet::new(),
+            118,
+        );
         assert!(matches!(
             apply_crl(&empty, &f.anchor, &guard, 120),
             Err(Error::NotAuthorized(_))
@@ -1333,7 +1303,7 @@ mod tests {
             issuer_did: "did:plc:alice",
             issuer_root: &f.root,
             revoked: &BTreeSet::new(),
-            signer: CrlSigner::Root(f.account.root()),
+            root: f.account.root(),
             now: 119,
             ttl: 60,
         })
@@ -1361,7 +1331,7 @@ mod tests {
             issuer_did: "did:plc:alice",
             issuer_root: &f.root,
             revoked: &BTreeSet::new(),
-            signer: CrlSigner::Root(f.account.root()),
+            root: f.account.root(),
             now: 105,
             ttl: 120,
         })
@@ -1386,6 +1356,22 @@ mod tests {
         );
         // Re-applying the same CRL is idempotent.
         assert_eq!(apply_crl(&newer, &f.anchor, &guard, 120).unwrap(), guard);
+
+        // A CRL dated ahead, within the allowed skew, records no later than
+        // now, so the next legitimate CRL is not refused as older.
+        let ahead = issue_crl(&IssueCrl {
+            issuer_did: "did:plc:alice",
+            issuer_root: &f.root,
+            revoked: &BTreeSet::new(),
+            root: f.account.root(),
+            now: 120 + MAX_SKEW,
+            ttl: 120,
+        })
+        .unwrap();
+        let skewed = apply_crl(&ahead, &f.anchor, &guard, 120).unwrap();
+        assert_eq!(skewed.crl_issued_at, 120);
+        let next = crl_revoking_child(&f, 121);
+        assert!(apply_crl(&next, &f.anchor, &skewed, 121).is_ok());
     }
 
     #[test]

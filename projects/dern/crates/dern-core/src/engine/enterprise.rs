@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{Engine, INDEX_ITEM};
 use crate::audit_log::{AuditAction, AuditChain, AuditEntry};
-use crate::bundle::{self, Bundle, CrlSigner, IssueCrl, MachinePublic, SealBundle, SignedCrl};
+use crate::bundle::{self, Bundle, IssueCrl, MachinePublic, SealBundle, SignedCrl};
 use crate::crypto::KemKey;
 use crate::item::{self, ItemPlaintext, ItemType};
-use crate::keys::DeviceKind;
+use crate::keys::{AccountKeys, DeviceKind};
 use crate::ports::{Clock, Network, TravelStore, TrustStore};
 use crate::records::ItemRecord;
 use crate::shamir::{self, RecoveryShareRecord, SealRecoveryShare, ShamirShare};
@@ -205,22 +205,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Issues a short-lived [`SignedCrl`] snapshot listing this account's
     /// verified revoked devices (published and locally remembered), signed by
-    /// this device.
-    pub async fn issue_crl(&self, ttl: u64) -> Result<SignedCrl> {
+    /// the account root key in `account`, which [`Self::authorise_passkey`]
+    /// unlocks. Machines accept only root-signed CRLs: a device could sign a
+    /// CRL that leaves itself out, or that revokes every other device.
+    pub async fn issue_crl(&self, account: &AccountKeys, ttl: u64) -> Result<SignedCrl> {
+        self.check_account_keys(account).await?;
         let verified = self.verified_account(&self.me.did).await?;
-        let (root, chain) = self.my_chain().await?;
-        let (cert, above) = chain
-            .split_first()
-            .ok_or_else(|| Error::NotFound("own device certificate".into()))?;
+        let (root, _) = self.my_chain().await?;
         bundle::issue_crl(&IssueCrl {
             issuer_did: &self.me.did,
             issuer_root: &root,
             revoked: &verified.revoked,
-            signer: CrlSigner::Device {
-                keys: &self.me,
-                cert,
-                chain: above,
-            },
+            root: account.root(),
             now: self.clock.now(),
             ttl,
         })

@@ -350,7 +350,7 @@ dern device rotate-root --credentials 2
 # Offline machines & signed CRLs
 dern machine keygen --out machine.key
 dern machine bundle api-prod --to dern-machine:... --ttl 1h --out bundle.json
-dern machine crl --ttl 1h --out crl.json
+dern machine crl --ttl 7d --out crl.json            # signed by the root: verify a recovery credential
 dern machine run --key machine.key --bundle bundle.json --trust "$(dern anchor)" --crl crl.json -- ./server
 # --crl is required (or --no-revocation-check); revocations it lists stay in the machine state
 ```

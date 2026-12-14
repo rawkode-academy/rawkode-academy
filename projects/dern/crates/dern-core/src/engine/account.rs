@@ -965,7 +965,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(cert)
     }
 
-    async fn check_account_keys(&self, account: &AccountKeys) -> Result<()> {
+    pub(super) async fn check_account_keys(&self, account: &AccountKeys) -> Result<()> {
         let published = self.verified_account(&self.me.did).await?;
         if published.root != account.root().verifying_key() {
             return Err(Error::Protocol(

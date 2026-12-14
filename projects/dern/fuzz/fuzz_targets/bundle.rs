@@ -7,19 +7,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use dern_core::bundle::{
-    self, Bundle, CrlSigner, IssueCrl, MachinePublic, ReplayGuard, SealBundle, SignedCrl,
-    TrustAnchor,
+    self, Bundle, IssueCrl, MachinePublic, ReplayGuard, SealBundle, SignedCrl, TrustAnchor,
 };
 use dern_core::cert;
 use dern_core::encoding::Bytes;
 use dern_core::env_policy;
 use dern_core::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, LocalIdentity};
-use dern_core::records::{DeviceRecord, RootRecord};
+use dern_core::records::DeviceRecord;
 use libfuzzer_sys::fuzz_target;
 
 struct Fixture {
-    account: AccountKeys,
-    root: RootRecord,
     issuer_dev: DeviceKeys,
     issuer_cert: DeviceRecord,
     vouched_dev: DeviceKeys,
@@ -88,14 +85,12 @@ fn fixture() -> &'static Fixture {
             issuer_did: "did:plc:alice",
             issuer_root: &root,
             revoked: &revoked,
-            signer: CrlSigner::Root(account.root()),
+            root: account.root(),
             now: 1_000,
             ttl: 3_600,
         })
         .unwrap();
         Fixture {
-            account,
-            root,
             issuer_dev,
             issuer_cert,
             vouched_dev,
@@ -207,28 +202,11 @@ fuzz_target!(|data: &[u8]| {
             _ => {
                 use_crl = (arg1 & 1) == 0;
                 if arg2 & 1 == 0 {
-                    // Re-sign valid CRL with issuer_dev to exercise Device-signed CRLs.
-                    let _ = &f.account;
-                    if let Ok(dev_crl) = bundle::issue_crl(&IssueCrl {
-                        issuer_did: "did:plc:alice",
-                        issuer_root: &f.root,
-                        revoked: &crl.revoked,
-                        signer: CrlSigner::Device {
-                            keys: &LocalIdentity {
-                                did: "did:plc:alice".into(),
-                                device: f.issuer_dev.clone(),
-                                kind: DeviceKind::Full,
-                                name: "laptop".into(),
-                                account: None,
-                            },
-                            cert: &f.issuer_cert,
-                            chain: &[],
-                        },
-                        now: 1_000,
-                        ttl: 3_600,
-                    }) {
-                        crl = dev_crl;
-                    }
+                    // Re-sign the CRL with issuer_dev in the device-signed
+                    // form, which machines must refuse.
+                    crl.issuer_device = Some(f.issuer_cert.clone());
+                    crl.issuer_chain = Vec::new();
+                    crl.sig = f.issuer_dev.signer().sign(crl.transcript().as_bytes());
                 }
             }
         }
@@ -245,6 +223,10 @@ fuzz_target!(|data: &[u8]| {
             assert!(next_guard.issued_at >= guard.issued_at);
         }
         if let Some(c) = crl_opt {
+            assert!(
+                c.issuer_device.is_none(),
+                "a device-signed crl was accepted"
+            );
             assert!(!c.revoked.contains(&b.issuer_device.device_id));
             assert!(
                 !b.issuer_chain
