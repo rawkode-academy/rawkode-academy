@@ -40,8 +40,19 @@ run_fails() { # run_fails <file> <module> <invariant> <sim_steps> <bmc_steps>
   local file=$1 mod=$2 inv=$3 sim_steps=$4 bmc_steps=$5
   if [ "$MODE" = "run" ] || [ "$MODE" = "all" ]; then
     echo "== [run] $mod: $inv is violated (expected)"
-    if quint run "specs/$file" --main="$mod" --invariant="$inv" --max-steps="$sim_steps" \
-      --max-samples="$SAMPLES" --backend="$BACKEND" --verbosity=0; then
+    # Random simulation can miss a deep attack trace on one seed, so an
+    # expected violation gets up to three independent runs; any one that
+    # finds it shows the property is not vacuous.
+    local attempt found=false
+    for attempt in 1 2 3; do
+      if ! quint run "specs/$file" --main="$mod" --invariant="$inv" --max-steps="$sim_steps" \
+        --max-samples="$SAMPLES" --backend="$BACKEND" --verbosity=0; then
+        found=true
+        break
+      fi
+      echo "no violation of $inv in $mod on run $attempt"
+    done
+    if [ "$found" = false ]; then
       echo "expected a simulation violation of $inv in $mod"
       exit 1
     fi
