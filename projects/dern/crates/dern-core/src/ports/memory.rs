@@ -1030,13 +1030,15 @@ impl MemoryTrust {
             .collect()
     }
 
-    fn save_rotation_inner(&self, vault: &VaultRef, rotation: &Rotation) {
+    fn save_rotation_inner(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()> {
         let mut guard = self.state.lock().expect("lock");
         if rotation.plan_ref().is_none() {
             guard.rotations.remove(vault);
         } else {
+            guard.travel_state.require_vault_accessible(vault)?;
             guard.rotations.insert(vault.clone(), rotation.clone());
         }
+        Ok(())
     }
 
     fn pending_rotation_inner(&self, vault: &VaultRef) -> Option<Rotation> {
@@ -1148,13 +1150,15 @@ impl MemoryTrust {
         out
     }
 
-    fn enqueue_write_inner(&self, entry: &PendingWrite) {
+    fn enqueue_write_inner(&self, entry: &PendingWrite) -> Result<()> {
         let mut guard = self.state.lock().expect("lock");
+        guard.travel_state.require_vault_accessible(&entry.vault)?;
         if let Some(pos) = guard.outbox.iter().position(|w| w.id == entry.id) {
             guard.outbox[pos] = entry.clone();
         } else {
             guard.outbox.push(entry.clone());
         }
+        Ok(())
     }
 
     fn pending_writes_inner(&self, vault: Option<&VaultRef>) -> Vec<PendingWrite> {
@@ -1445,8 +1449,7 @@ impl MemoryTrust {
         vault: &VaultRef,
         rotation: &Rotation,
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.save_rotation_inner(vault, rotation);
-        std::future::ready(Ok(()))
+        std::future::ready(self.save_rotation_inner(vault, rotation))
     }
 
     /// Loads an interrupted key rotation for `vault`, if any.
@@ -1514,8 +1517,7 @@ impl MemoryTrust {
         &self,
         entry: &PendingWrite,
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.enqueue_write_inner(entry);
-        std::future::ready(Ok(()))
+        std::future::ready(self.enqueue_write_inner(entry))
     }
 
     /// Lists unsynced pending writes in FIFO order.
@@ -1756,8 +1758,7 @@ impl VaultCacheStore for MemoryTrust {
 #[async_trait]
 impl OutboxStore for MemoryTrust {
     async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()> {
-        self.enqueue_write_inner(entry);
-        Ok(())
+        self.enqueue_write_inner(entry)
     }
 
     async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
@@ -1778,8 +1779,7 @@ impl OutboxStore for MemoryTrust {
 #[async_trait]
 impl RotationStore for MemoryTrust {
     async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()> {
-        self.save_rotation_inner(vault, rotation);
-        Ok(())
+        self.save_rotation_inner(vault, rotation)
     }
 
     async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>> {

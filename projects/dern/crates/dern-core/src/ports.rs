@@ -661,6 +661,7 @@ pub trait VaultCacheStore: Send + Sync {
 #[async_trait]
 pub trait OutboxStore: Send + Sync {
     /// Enqueues (or updates by `entry.id`) an offline item write in the outbox.
+    /// Fails, writing nothing, when Travel Mode excludes `entry.vault`.
     async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()>;
     /// Lists unsynced pending writes in FIFO order, optionally filtered by `vault`.
     async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>>;
@@ -674,6 +675,7 @@ pub trait OutboxStore: Send + Sync {
 #[async_trait]
 pub trait RotationStore: Send + Sync {
     /// Persists the current state of an in-progress key rotation for `vault`.
+    /// Fails, writing nothing, when Travel Mode excludes `vault`.
     async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()>;
     /// Loads an interrupted key rotation for `vault`, if any.
     async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>>;

@@ -1136,7 +1136,8 @@ impl TursoTrustStore {
             SCHEMA_VERSION,
             plan_bytes,
         );
-        self.exec(
+        self.exec_if_travel_accessible(
+            vault,
             "INSERT INTO rotation_plans (vault, plan) VALUES (?1, ?2)
              ON CONFLICT (vault) DO UPDATE SET plan = excluded.plan",
             vec![text(vault.as_str()), Value::Blob(sealed)],
@@ -1957,7 +1958,8 @@ impl TursoTrustStore {
             "write outbox",
             entry,
         )?;
-        self.exec(
+        self.exec_if_travel_accessible(
+            &entry.vault,
             "INSERT INTO write_outbox (id, vault, item_id, created_at, blob)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (id) DO UPDATE
@@ -5225,6 +5227,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_sync_in_flight_cannot_write_back_a_vault_another_process_purged() {
+        use dern_core::item::{ItemPlaintext, ItemType};
+        use dern_core::ports::OfflineWriteOp;
         use dern_core::travel::{TravelModePolicy, TravelModeState};
 
         let dir = tempfile::tempdir().unwrap();
@@ -5278,6 +5282,37 @@ mod tests {
                 .await,
             Err(Error::TravelModeActive { .. })
         ));
+        // An offline write or a rotation that saves its plan after the
+        // purge must not write the pending item or the new key back either.
+        assert!(matches!(
+            agent
+                .enqueue_write(&make_pending_write(
+                    "w-late",
+                    &work_v,
+                    "i-1",
+                    OfflineWriteOp::Upsert(ItemPlaintext::new(
+                        "entry",
+                        ItemType::parse("#Login").unwrap(),
+                    )),
+                    600,
+                ))
+                .await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        let rotation = Rotation::plan(
+            work_v.clone(),
+            1,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![],
+            false,
+        );
+        assert!(matches!(
+            agent.save_rotation(&work_v, &rotation).await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        assert_eq!(cli.pending_writes(Some(&work_v)).await.unwrap().len(), 0);
+        assert!(cli.pending_rotation(&work_v).await.unwrap().is_none());
         assert!(cli.cached_snapshot(&work_v).await.unwrap().is_none());
         assert!(cli.sync_cursor(&work_v, "did:a").await.unwrap().is_none());
         assert_eq!(
