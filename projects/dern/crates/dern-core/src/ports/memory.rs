@@ -83,6 +83,9 @@ struct World {
     unreachable: bool,
     /// Pairing mailboxes by (account, session).
     pairing: BTreeMap<(String, String), Vec<PairingPost>>,
+    /// Accounts whose own host answers every request for their repos and
+    /// records with an error.
+    failing: BTreeSet<String>,
 }
 
 /// A shared in-memory network of accounts and spaces.
@@ -212,6 +215,18 @@ impl MemoryNetwork {
         self.world.lock().expect("lock").unreachable = unreachable;
     }
 
+    /// Makes the host of `did` answer every request for its repos and
+    /// account records with an error, as a member who runs their own PDS
+    /// might.
+    pub fn set_failing(&self, did: &str, failing: bool) {
+        let mut w = self.world.lock().expect("lock");
+        if failing {
+            w.failing.insert(did.to_owned());
+        } else {
+            w.failing.remove(did);
+        }
+    }
+
     /// Mutates a pairing mailbox in place, as a malicious PDS might.
     pub fn tamper_pairing(&self, did: &str, session: &str, f: impl FnOnce(&mut Vec<PairingPost>)) {
         let mut w = self.world.lock().expect("lock");
@@ -337,6 +352,9 @@ impl Directory for MemoryClient {
 
     async fn account_records(&self, did: &str) -> Result<AccountRecords> {
         self.reachable()?;
+        if self.with(|w| w.failing.contains(did)) {
+            return Err(Error::port("network", format!("{did}'s host failed")));
+        }
         Ok(self
             .with(|w| w.public.get(did).cloned())
             .unwrap_or_default())
@@ -695,6 +713,9 @@ impl VaultTransport for MemoryClient {
         cursor: Option<&SyncCursor>,
     ) -> Result<RepoDelta> {
         self.reachable()?;
+        if self.with(|w| w.failing.contains(repo_did)) {
+            return Err(Error::Protocol(format!("{repo_did}'s host failed")));
+        }
         self.with(|w| {
             let leaky = w.leaky;
             let space = w

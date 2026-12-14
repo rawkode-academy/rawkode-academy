@@ -955,25 +955,36 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         dids: &[String],
         warnings: &mut Vec<String>,
     ) -> Result<BTreeMap<String, VerifiedAccount>> {
-        self.accounts_for_sync(dids, warnings, true).await
+        self.accounts_for_sync(dids, warnings, true, false).await
     }
 
+    /// Verifies the accounts involved in a vault. With `tolerate_others`,
+    /// used when opening a vault to rotate it, another account that cannot
+    /// be fetched or no longer matches its pin is left out with a warning,
+    /// so a member cannot stop their own removal. A rotation still refuses
+    /// to wrap the new key to a member left out.
     pub(super) async fn accounts_for_sync(
         &self,
         dids: &[String],
         warnings: &mut Vec<String>,
         allow_cached: bool,
+        tolerate_others: bool,
     ) -> Result<BTreeMap<String, VerifiedAccount>> {
         let fetched =
             futures_util::future::join_all(dids.iter().map(|did| self.verified_account(did))).await;
         let mut out = BTreeMap::new();
         for (did, account) in dids.iter().zip(fetched) {
+            let tolerate = tolerate_others && *did != self.me.did;
             // Offline, the records cached when the account last verified
             // stand in, verified again.
             let account = match account {
-                Err(e @ Error::Port { .. }) if allow_cached => {
+                Err(e @ Error::Port { .. }) if allow_cached || tolerate => {
                     warnings.push(format!("using cached account for {did}"));
-                    self.cached_account(did).await?.ok_or(e)
+                    match self.cached_account(did).await {
+                        Ok(cached) => cached.ok_or(e),
+                        Err(cached) if tolerate => Err(cached),
+                        Err(cached) => return Err(cached),
+                    }
                 }
                 Err(e @ Error::Port { .. }) => return Err(e),
                 other => other,
@@ -982,7 +993,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 Ok(a) => {
                     out.insert(did.clone(), a);
                 }
-                Err(e @ Error::RootKeyChanged { .. }) => return Err(e),
+                Err(e @ Error::RootKeyChanged { .. }) if !tolerate => return Err(e),
                 Err(e) if *did == self.me.did => return Err(e),
                 Err(e) => warnings.push(format!("account {did}: {e}")),
             }

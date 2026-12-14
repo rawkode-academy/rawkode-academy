@@ -82,6 +82,10 @@ pub struct VaultView {
     pub revocation_alerts: Vec<RevocationAlert>,
     /// Problems that were skipped rather than fatal.
     pub warnings: Vec<String>,
+    /// Writers whose repository could not be fetched when the vault was
+    /// opened for a key rotation. Their items may be missing or stale, so a
+    /// rotation may remove them but must not keep them as members.
+    pub unsynced: BTreeSet<String>,
 }
 
 fn is_hidden_internal(kind: &ItemType) -> bool {
@@ -972,6 +976,7 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
         expired_grants,
         revocation_alerts,
         warnings,
+        unsynced: BTreeSet::new(),
     })
 }
 

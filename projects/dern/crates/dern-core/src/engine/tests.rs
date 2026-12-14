@@ -5017,3 +5017,46 @@ async fn replacing_recovery_passkeys_survives_vaults_it_cannot_rotate() {
     );
     assert!(recover(1).await.is_ok());
 }
+
+#[tokio::test]
+async fn a_writer_whose_host_fails_can_still_be_removed() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    introduce(&alice, &bob).await;
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .put_item(&team, login("aws", "root-pw"))
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:plc:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    bob.put_item(&team, login("gcp", "bob-wrote-this"))
+        .await
+        .unwrap();
+    alice.open_vault(&team).await.unwrap();
+
+    // Bob makes his own host answer every request with an error.
+    net.set_failing("did:plc:bob", true);
+    assert!(
+        alice.rotate(&team).await.is_err(),
+        "a rotation that keeps Bob would lose what his repo holds"
+    );
+    let epoch = alice.unshare(&team, "did:plc:bob").await.unwrap();
+    assert_eq!(epoch, 2);
+    let view = alice.open_vault(&team).await.unwrap();
+    assert_eq!(view.epoch(), 2);
+    assert!(!view.log.members().contains_key("did:plc:bob"));
+    assert_eq!(
+        view.item("gcp").unwrap().plaintext.fields["password"],
+        "bob-wrote-this",
+        "Bob's items are carried from the cached copy"
+    );
+    net.set_failing("did:plc:bob", false);
+    assert!(bob.open_vault(&team).await.is_err());
+}

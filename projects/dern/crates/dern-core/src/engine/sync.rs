@@ -207,14 +207,22 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(vault)
     }
 
+    /// Lists every writer's repo, reusing unchanged ones from `cached`.
+    /// With `tolerate_others`, a repo other than this account's that cannot
+    /// be fetched does not fail the sync: its cached copy stands in, or it
+    /// is left out, and its account is returned in the set of unsynced
+    /// repos. A member who makes their own host fail must not be able to
+    /// stop the owner removing them.
     async fn sync_snapshot_incremental(
         &self,
         vault: &VaultRef,
         cached: Option<&VaultSnapshot>,
-    ) -> Result<(VaultSnapshot, Vec<SyncCursor>)> {
+        tolerate_others: bool,
+    ) -> Result<(VaultSnapshot, Vec<SyncCursor>, BTreeSet<String>)> {
         let writers = self.net.space_writers(vault).await?;
         let mut repos = Vec::with_capacity(writers.len());
         let mut new_cursors = Vec::new();
+        let mut unsynced = BTreeSet::new();
         for (did, remote_rev) in writers {
             let cached_repo = cached.and_then(|c| c.repos.iter().find(|r| r.did == did));
             let cursor = self.trust.sync_cursor(vault, &did).await?;
@@ -231,11 +239,22 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     .as_ref()
                     .filter(|c| prev.rev.is_some() && prev.rev == c.rev)
             });
-            match self
+            let delta = match self
                 .net
                 .list_space_records_since(vault, &did, remote_rev.as_deref(), effective_cursor)
-                .await?
+                .await
             {
+                Ok(delta) => delta,
+                Err(_) if tolerate_others && did != self.me.did => {
+                    if let Some(prev_repo) = cached_repo {
+                        repos.push(prev_repo.clone());
+                    }
+                    unsynced.insert(did);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match delta {
                 RepoDelta::Unchanged { .. } => {
                     if let Some(prev_repo) = cached_repo {
                         repos.push(prev_repo.clone());
@@ -293,6 +312,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 repos,
             },
             new_cursors,
+            unsynced,
         ))
     }
 
@@ -324,6 +344,37 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.sync_view(vault, false, true).await
     }
 
+    /// Syncs `vault`'s snapshot. Offline, falls back to `cached` when
+    /// `allow_cached`. Returns the snapshot, whether it is fresh, the delta
+    /// cursors to save and the repos that could not be fetched.
+    async fn fetch_snapshot(
+        &self,
+        vault: &VaultRef,
+        cached: &mut Option<VaultSnapshot>,
+        allow_cached: bool,
+        rotating: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<(VaultSnapshot, bool, Vec<SyncCursor>, BTreeSet<String>)> {
+        let (snapshot, fresh, cursors, unsynced) = match self
+            .sync_snapshot_incremental(vault, cached.as_ref(), rotating)
+            .await
+        {
+            Ok((s, cursors, unsynced)) => (s, true, cursors, unsynced),
+            Err(e @ Error::Port { .. }) if allow_cached => {
+                warnings.push(format!("offline, using cached copy: {e}"));
+                (cached.take().ok_or(e)?, false, Vec::new(), BTreeSet::new())
+            }
+            Err(e) => return Err(e),
+        };
+        if snapshot.vault != *vault {
+            return Err(Error::Protocol("unexpected vault snapshot".into()));
+        }
+        for did in &unsynced {
+            warnings.push(format!("cannot fetch the repository of {did}"));
+        }
+        Ok((snapshot, fresh, cursors, unsynced))
+    }
+
     async fn sync_view(
         &self,
         vault: &VaultRef,
@@ -336,20 +387,16 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut warnings = Vec::new();
         // A cache that no longer parses is only a cache: list everything.
         let mut cached = self.trust.cached_snapshot(vault).await.ok().flatten();
-        let (snapshot, fresh, pending_cursors) =
-            match self.sync_snapshot_incremental(vault, cached.as_ref()).await {
-                Ok((s, cursors)) => (s, true, cursors),
-                Err(e @ Error::Port { .. }) if allow_cached => {
-                    warnings.push(format!("offline, using cached copy: {e}"));
-                    (cached.take().ok_or(e)?, false, Vec::new())
-                }
-                Err(e) => return Err(e),
-            };
-        if snapshot.vault != *vault {
-            return Err(Error::Protocol("unexpected vault snapshot".into()));
-        }
+        let (snapshot, fresh, pending_cursors, unsynced) = self
+            .fetch_snapshot(vault, &mut cached, allow_cached, rotating, &mut warnings)
+            .await?;
         let mut accounts = self
-            .accounts_for_sync(&view::involved_dids(&snapshot), &mut warnings, allow_cached)
+            .accounts_for_sync(
+                &view::involved_dids(&snapshot),
+                &mut warnings,
+                allow_cached,
+                rotating,
+            )
             .await?;
         let (mut view, mut item_hw) = self.build_view(&snapshot, &accounts).await?;
         // Members without a repository in this snapshot can still hold an
@@ -377,6 +424,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             (view, item_hw) = self.build_view(&snapshot, &accounts).await?;
         }
         view.warnings.splice(0..0, warnings);
+        view.unsynced = unsynced;
         self.trust.remember_vault(vault).await?;
         self.trust
             .set_item_high_water(vault, &view.high_water(&item_hw))
@@ -414,6 +462,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         // overwriting the pre-removal snapshot while a rotation is pending.
         if fresh {
             if !rotation_pending
+                && view.unsynced.is_empty()
                 && (!pending_cursors.is_empty() || cached.as_ref() != Some(&snapshot))
             {
                 persist_fresh_cache_in(&self.trust, &snapshot, &pending_cursors).await?;
@@ -1206,6 +1255,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         // member stops the rotation instead of leaving it half done.
         for did in members.keys().filter(|d| !removed.contains(d)) {
             self.confirmed_account(did).await?;
+        }
+        // A repo that could not be fetched may hold items the new epoch
+        // would lose. Only a member being removed may be left behind.
+        if let Some(did) = view
+            .unsynced
+            .iter()
+            .find(|d| members.contains_key(*d) && !removed.contains(d))
+        {
+            return Err(Error::port(
+                "network",
+                format!("cannot fetch the repository of vault member {did}"),
+            ));
         }
         let machine = Rotation::plan(
             view.vault.clone(),
