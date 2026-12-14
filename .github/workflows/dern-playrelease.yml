@@ -16,6 +16,7 @@ on:
     - projects/dern/Cargo.lock/**
     - projects/dern/Cargo.toml
     - projects/dern/Cargo.toml/**
+    - projects/dern/apps/android/**
     - projects/dern/apps/flutter/android/**
     - projects/dern/apps/flutter/lib/**
     - projects/dern/apps/flutter/pubspec.lock
@@ -31,6 +32,8 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/android.sh
+    - projects/dern/scripts/android.sh/**
     - projects/dern/scripts/flutter.sh
     - projects/dern/scripts/flutter.sh/**
     - projects/dern/scripts/publish-play.mjs

@@ -12,8 +12,8 @@ name:        "dern"
 displayName: "Dern"
 group:       "Applications"
 
-// Tools (Rust, Node 24, jq, cargo-deny, cargo-fuzz, Flutter and the
-// Android SDK) come from flake.nix, locally and in CI.
+// Tools (Rust, Node 24, jq, cargo-deny, cargo-fuzz, Flutter, JDK 17, the
+// Android SDK and NDK, and cargo-ndk) come from flake.nix, locally and in CI.
 
 // playRelease reads the Android upload key and the Play publisher service
 // account from Infisical via GitHub OIDC (`labels: ["infisical"]`). No other
@@ -53,6 +53,16 @@ let _rust = [
 	"env.cue",
 ]
 
+// The shared Android Kotlin (apps/android) and the Flutter Android shell that
+// builds it, with the scripts that bundle dern-mobile and check them.
+let _androidInputs = [
+	"apps/android/**",
+	"apps/flutter/android/**",
+	"scripts/android.sh",
+	"scripts/android-signer.test.mjs",
+	"scripts/android-single-copy.test.mjs",
+]
+
 // The Play release builds the Android App Bundle from the Flutter app with
 // dern-mobile bundled.
 let _playInputs = list.Concat([
@@ -62,6 +72,8 @@ let _playInputs = list.Concat([
 		"apps/flutter/pubspec.lock",
 		"apps/flutter/lib/**",
 		"apps/flutter/android/**",
+		"apps/android/**",
+		"scripts/android.sh",
 		"scripts/flutter.sh",
 		"scripts/publish-play.mjs",
 		"scripts/publish-play.test.mjs",
@@ -187,6 +199,9 @@ ci: pipelines: {
 	}
 	fuzz: _readOnly & _onPullRequestAndMain & {
 		tasks: [_t.fuzz]
+	}
+	android: _readOnly & _onPullRequestAndMain & {
+		tasks: [_t.android]
 	}
 
 	// Publishes to Google Play: the internal track on every change to main, any
@@ -347,6 +362,15 @@ tasks: {
 		command:     "bash"
 		args: ["scripts/fuzz.sh", "120"]
 		inputs: list.Concat([_rust, ["fuzz/**", "scripts/fuzz.sh"]])
+	}
+
+	// The shared Android module, with dern-mobile bound for arm64-v8a: the
+	// signing pin, the single-copy check, the JVM security tests and lint.
+	android: schema.#Task & {
+		description: "Check the Android signing pin and single copy, then test and lint the shared Android module"
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest lintDebug"]
+		inputs: list.Concat([_rust, _androidInputs])
 	}
 
 	playRelease: schema.#Task & {

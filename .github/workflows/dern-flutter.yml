@@ -22,7 +22,9 @@ on:
       - 'projects/dern/crates/dern-session/**'
       - 'projects/dern/crates/dern-mobile/**'
       - 'projects/dern/apps/flutter/**'
+      - 'projects/dern/apps/android/**'
       - 'projects/dern/scripts/flutter.sh'
+      - 'projects/dern/scripts/android.sh'
       - 'projects/dern/scripts/android-signer.test.mjs'
       - 'infrastructure/dns/dern.cue'
       - '.github/workflows/dern-flutter.yml'
@@ -41,7 +43,9 @@ on:
       - 'projects/dern/crates/dern-session/**'
       - 'projects/dern/crates/dern-mobile/**'
       - 'projects/dern/apps/flutter/**'
+      - 'projects/dern/apps/android/**'
       - 'projects/dern/scripts/flutter.sh'
+      - 'projects/dern/scripts/android.sh'
       - 'projects/dern/scripts/android-signer.test.mjs'
       - 'infrastructure/dns/dern.cue'
       - '.github/workflows/dern-flutter.yml'
@@ -106,7 +110,7 @@ jobs:
       - name: Test Android recovery and autofill
         run: |
           cd apps/flutter/android
-          ./gradlew :app:testDebugUnitTest
+          ./gradlew :platform:testDebugUnitTest
       - uses: actions/upload-artifact@v4
         with:
           name: dern-flutter-debug-apk
