@@ -548,6 +548,411 @@ fn line_quote_state(line_prefix: &str) -> QuoteState {
     state
 }
 
+/// Where a placeholder sits in a YAML document, judged from the text before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YamlContext {
+    /// Inside a double-quoted scalar.
+    Double,
+    /// Inside a single-quoted scalar.
+    Single,
+    /// Inside a comment.
+    Comment,
+    /// Inside a literal (`|`) or folded (`>`) block scalar. Every further line
+    /// of the value needs `indentation` spaces to stay inside it. When
+    /// `sets_indentation` is true the placeholder line is the block's first
+    /// line, so the value's own leading spaces would set the block's
+    /// indentation.
+    BlockScalar {
+        indentation: usize,
+        sets_indentation: bool,
+    },
+    /// Outside quotes. `node_start` is true when the placeholder begins a new
+    /// node, and `in_flow` when it sits inside a `[...]` or `{...}` collection.
+    Plain { node_start: bool, in_flow: bool },
+    /// Syntax this scanner does not follow, such as an explicit block
+    /// indentation indicator or a placeholder that spans lines.
+    Unknown,
+}
+
+/// Scans the YAML text before a placeholder, across lines, and reports where
+/// the placeholder sits. Earlier `{{ ... }}` placeholders count as plain text.
+/// Where it cannot tell whether the placeholder begins a node, it says it
+/// does not, which is the stricter answer.
+#[allow(clippy::too_many_lines)] // one state machine over the YAML text, read top to bottom
+fn yaml_context_before(prefix: &str) -> YamlContext {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Double,
+        Single,
+    }
+    let blank = |c: char| c == ' ' || c == '\t';
+    let mut quote = Quote::None;
+    let mut flow_depth = 0usize;
+    let mut node_start = true;
+    // A plain scalar is open and may continue on a more indented line.
+    let mut plain_open = false;
+    let mut plain_line_indentation = 0usize;
+    // The last token was a quoted scalar or a flow collection, after which a
+    // flow mapping may put `:` right next to it.
+    let mut after_json_like = false;
+    let mut in_comment = false;
+    // A block scalar: the column of its parent node, and the indentation of
+    // its content once its first line fixes it.
+    let mut block: Option<(usize, Option<usize>)> = None;
+    let mut pending_block: Option<usize> = None;
+
+    let lines: Vec<&str> = prefix.split('\n').collect();
+    let last_line = lines.len() - 1;
+    for (number, line) in lines.iter().enumerate() {
+        let placeholder_line = number == last_line;
+        let indentation = line.len() - line.trim_start_matches(' ').len();
+        in_comment = false;
+        if let Some(parent) = pending_block.take() {
+            block = Some((parent, None));
+        }
+        if let Some((parent, content)) = block {
+            if !placeholder_line && line.trim().is_empty() {
+                continue;
+            }
+            let inside = match content {
+                None => indentation > parent,
+                Some(content) => indentation >= content,
+            };
+            if inside {
+                if placeholder_line {
+                    return YamlContext::BlockScalar {
+                        indentation,
+                        sets_indentation: content.is_none() && line.chars().all(|c| c == ' '),
+                    };
+                }
+                if content.is_none() {
+                    block = Some((parent, Some(indentation)));
+                }
+                continue;
+            }
+            block = None;
+            node_start = true;
+            plain_open = false;
+            after_json_like = false;
+        } else if number > 0 && quote == Quote::None && flow_depth == 0 {
+            if !placeholder_line && line.trim().is_empty() {
+                continue;
+            }
+            // In block context a new line begins a node unless it continues
+            // a plain scalar from a less indented line.
+            if plain_open && indentation > plain_line_indentation {
+                node_start = false;
+            } else {
+                node_start = true;
+                plain_open = false;
+                after_json_like = false;
+            }
+        }
+
+        let chars: Vec<char> = line.chars().collect();
+        let mut parent_column = indentation;
+        let mut previous: Option<char> = None;
+        let mut index = 0usize;
+        while index < chars.len() {
+            let ch = chars[index];
+            let next = chars.get(index + 1).copied();
+            // At the end of a line before the placeholder, a line break
+            // follows; on the placeholder line, the value follows.
+            let next_blank = next.map_or(!placeholder_line, blank);
+            if in_comment {
+                break;
+            }
+            if ch == '{' && next == Some('{') {
+                let Some(close) = chars[index + 2..]
+                    .windows(2)
+                    .position(|pair| pair == ['}', '}'])
+                else {
+                    return YamlContext::Unknown;
+                };
+                if quote == Quote::None {
+                    if node_start {
+                        parent_column = index;
+                        plain_line_indentation = indentation;
+                    }
+                    node_start = false;
+                    plain_open = true;
+                    after_json_like = false;
+                }
+                index += close + 4;
+                previous = Some('}');
+                continue;
+            }
+            match quote {
+                Quote::Double => {
+                    if ch == '\\' {
+                        index += 2;
+                        previous = None;
+                        continue;
+                    }
+                    if ch == '"' {
+                        quote = Quote::None;
+                        after_json_like = true;
+                    }
+                }
+                Quote::Single => {
+                    if ch == '\'' {
+                        if next == Some('\'') {
+                            index += 2;
+                            continue;
+                        }
+                        quote = Quote::None;
+                        after_json_like = true;
+                    }
+                }
+                Quote::None => {
+                    if blank(ch) {
+                    } else if ch == '#' && previous.is_none_or(blank) {
+                        in_comment = true;
+                        plain_open = false;
+                    } else if index == 0
+                        && flow_depth == 0
+                        && (line.starts_with("---") || line.starts_with("..."))
+                        && chars.get(3).is_none_or(|&c| blank(c))
+                    {
+                        node_start = true;
+                        plain_open = false;
+                        index += 3;
+                        previous = None;
+                        continue;
+                    } else if index == 0 && ch == '%' && flow_depth == 0 {
+                        in_comment = true;
+                    } else if node_start && (ch == '"' || ch == '\'') {
+                        parent_column = index;
+                        quote = if ch == '"' {
+                            Quote::Double
+                        } else {
+                            Quote::Single
+                        };
+                        node_start = false;
+                        plain_open = false;
+                    } else if node_start && matches!(ch, '-' | '?') && next_blank {
+                        parent_column = index;
+                    } else if ch == ':'
+                        && (next_blank
+                            || (flow_depth > 0
+                                && (after_json_like
+                                    || matches!(next, Some(',' | '[' | ']' | '{' | '}')))))
+                    {
+                        node_start = true;
+                        plain_open = false;
+                        after_json_like = false;
+                    } else if node_start && flow_depth == 0 && matches!(ch, '|' | '>') {
+                        let header: String = chars[index + 1..].iter().collect();
+                        let indicators = header
+                            .find(|c: char| !matches!(c, '+' | '-' | '1'..='9'))
+                            .unwrap_or(header.len());
+                        let rest = &header[indicators..];
+                        if placeholder_line
+                            || header[..indicators].contains(|c: char| c.is_ascii_digit())
+                            || !(rest.trim().is_empty()
+                                || (rest.starts_with(blank) && rest.trim_start().starts_with('#')))
+                        {
+                            return YamlContext::Unknown;
+                        }
+                        pending_block = Some(parent_column);
+                        break;
+                    } else if node_start && matches!(ch, '&' | '!') {
+                        // An anchor or tag comes before the node it names.
+                        while index < chars.len() && !blank(chars[index]) {
+                            index += 1;
+                        }
+                        previous = None;
+                        continue;
+                    } else if matches!(ch, '[' | '{') && (node_start || flow_depth > 0) {
+                        if flow_depth == 0 {
+                            parent_column = index;
+                        }
+                        flow_depth += 1;
+                        node_start = true;
+                        plain_open = false;
+                        after_json_like = false;
+                    } else if matches!(ch, ']' | '}') && flow_depth > 0 {
+                        flow_depth -= 1;
+                        node_start = false;
+                        plain_open = false;
+                        after_json_like = true;
+                    } else if ch == ',' && flow_depth > 0 {
+                        node_start = true;
+                        plain_open = false;
+                        after_json_like = false;
+                    } else {
+                        if node_start {
+                            parent_column = index;
+                            plain_line_indentation = indentation;
+                            plain_open = true;
+                        }
+                        node_start = false;
+                        after_json_like = false;
+                    }
+                }
+            }
+            previous = Some(ch);
+            index += 1;
+        }
+    }
+    if in_comment {
+        return YamlContext::Comment;
+    }
+    match quote {
+        Quote::Double => YamlContext::Double,
+        Quote::Single => YamlContext::Single,
+        Quote::None => YamlContext::Plain {
+            node_start,
+            in_flow: flow_depth > 0,
+        },
+    }
+}
+
+/// Whether the text after a YAML placeholder ends the node the placeholder
+/// begins, so the value can be written as a whole, quoted scalar.
+fn yaml_suffix_ends_node(suffix: &str, in_flow: bool) -> bool {
+    let rest = suffix.trim_start_matches([' ', '\t']);
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some('#') => rest.len() < suffix.len(),
+        Some(',' | ']' | '}') => in_flow,
+        Some(':') => match chars.next() {
+            None | Some(' ' | '\t') => true,
+            Some(',' | '[' | ']' | '{' | '}') => in_flow,
+            Some(_) => false,
+        },
+        Some(_) => false,
+    }
+}
+
+/// Whether `val`, written as it is into plain YAML text between `previous`
+/// and `next` (the characters around the placeholder on its line, `None` at
+/// the start, after indentation, or at the end of the line), could end
+/// the scalar or start other syntax. `suffix_ends_node` says whether the text
+/// after the placeholder ends the node. Inside a flow collection, flow
+/// indicators would add elements or keys; in block context they are text.
+fn yaml_plain_text_is_unsafe(
+    val: &str,
+    in_flow: bool,
+    node_start: bool,
+    previous: Option<char>,
+    next: Option<char>,
+    suffix_ends_node: bool,
+) -> bool {
+    if val.is_empty() {
+        return false;
+    }
+    if has_line_break_or_control(val) {
+        return true;
+    }
+    if in_flow && val.contains([',', '[', ']', '{', '}']) {
+        return true;
+    }
+    let blank = |c: char| c == ' ' || c == '\t';
+    let mut window = Zeroizing::new(String::with_capacity(val.len() + 2));
+    window.push(previous.unwrap_or(' '));
+    window.push_str(val);
+    window.push(next.unwrap_or(' '));
+    if window.contains(": ")
+        || window.contains(":\t")
+        || window.contains(" #")
+        || window.contains("\t#")
+    {
+        return true;
+    }
+    if in_flow
+        && window
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] == b':' && matches!(pair[1], b',' | b'[' | b']' | b'{' | b'}'))
+    {
+        return true;
+    }
+    // Where the value may open the scalar, its first character must not be
+    // an indicator, and where it may also be the whole scalar it must not
+    // read as another type. At the start of a line the scanner may not know
+    // that a node begins there, so the line start counts as one.
+    if node_start || previous.is_none() {
+        if val.starts_with(|c: char| {
+            blank(c)
+                || matches!(
+                    c,
+                    '-' | '?'
+                        | ':'
+                        | ','
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '#'
+                        | '&'
+                        | '*'
+                        | '!'
+                        | '|'
+                        | '>'
+                        | '\''
+                        | '"'
+                        | '%'
+                        | '@'
+                        | '`'
+                )
+        }) {
+            return true;
+        }
+        if suffix_ends_node && yaml_needs_quoting(val) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `val` holds only characters that are text wherever they stand in
+/// YAML, for placeholders whose context the scanner cannot follow.
+fn yaml_value_is_inert(val: &str) -> bool {
+    val.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '/' | '='))
+}
+
+/// Writes `val` into a block scalar, indenting each further line so that it
+/// stays inside the block.
+fn format_yaml_block_scalar_value(
+    val: &str,
+    indentation: usize,
+    sets_indentation: bool,
+) -> Result<Zeroizing<String>> {
+    if val
+        .chars()
+        .any(|c| (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        bail!(
+            "cannot inject secret with carriage returns, Unicode line separators or control characters into a YAML block scalar"
+        );
+    }
+    if sets_indentation
+        && val
+            .split('\n')
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|line| line.starts_with(' '))
+    {
+        bail!(
+            "cannot inject secret starting with spaces as the first line of a YAML block scalar; put text before the placeholder or add an indentation indicator"
+        );
+    }
+    let mut out = Zeroizing::new(String::with_capacity(val.len()));
+    for (number, line) in val.split('\n').enumerate() {
+        if number > 0 {
+            out.push('\n');
+            for _ in 0..indentation {
+                out.push(' ');
+            }
+        }
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
 fn escape_basic_inner(val: &str, escape_newlines: bool) -> Zeroizing<String> {
     use std::fmt::Write as _;
     let mut out = Zeroizing::new(String::with_capacity(val.len()));
@@ -749,37 +1154,75 @@ fn format_injected_value(
             }
             QuoteState::TomlMultilineDouble | QuoteState::TomlMultilineSingle => unreachable!(),
         },
-        InjectFormat::Yaml => match line_quote_state(line_prefix) {
-            QuoteState::Double => Ok(escape_basic_inner(val, true)),
-            QuoteState::Single => {
-                if has_line_break_or_control(val) {
-                    bail!(
-                        "cannot inject multiline/control secret into single-quoted YAML string; use double quotes"
-                    );
-                }
-                Ok(Zeroizing::new(val.replace('\'', "''")))
+        InjectFormat::Yaml => format_yaml_value(template, ph_start, line_prefix, line_suffix, val),
+    }
+}
+
+fn format_yaml_value(
+    template: &str,
+    ph_start: usize,
+    line_prefix: &str,
+    line_suffix: &str,
+    val: &str,
+) -> Result<Zeroizing<String>> {
+    match yaml_context_before(&template[..ph_start]) {
+        YamlContext::Double => Ok(escape_basic_inner(val, true)),
+        YamlContext::Single => {
+            if has_line_break_or_control(val) {
+                bail!(
+                    "cannot inject multiline/control secret into single-quoted YAML string; use double quotes"
+                );
             }
-            QuoteState::Unquoted => {
-                let trimmed_pref = line_prefix.trim_end();
-                let standalone_scalar = (trimmed_pref.ends_with(':')
-                    || trimmed_pref.ends_with('-'))
-                    && (line_suffix.trim().is_empty() || line_suffix.trim_start().starts_with('#'));
-                if standalone_scalar {
-                    if yaml_needs_quoting(val) {
-                        Ok(quote_double_escaped(val))
-                    } else {
-                        Ok(Zeroizing::new(val.to_owned()))
-                    }
-                } else if !val.is_empty() && yaml_needs_quoting(val) {
-                    bail!(
-                        "cannot inject secret with YAML syntax characters or line breaks into unquoted YAML text; make the placeholder the whole value or put it in double quotes"
-                    );
+            Ok(Zeroizing::new(val.replace('\'', "''")))
+        }
+        YamlContext::Comment => {
+            if has_line_break_or_control(val) {
+                bail!("cannot inject multiline/control secret into a YAML comment");
+            }
+            Ok(Zeroizing::new(val.to_owned()))
+        }
+        YamlContext::BlockScalar {
+            indentation,
+            sets_indentation,
+        } => format_yaml_block_scalar_value(val, indentation, sets_indentation),
+        YamlContext::Plain {
+            node_start,
+            in_flow,
+        } => {
+            if node_start && yaml_suffix_ends_node(line_suffix, in_flow) {
+                if yaml_needs_quoting(val) {
+                    Ok(quote_double_escaped(val))
                 } else {
                     Ok(Zeroizing::new(val.to_owned()))
                 }
+            } else if yaml_plain_text_is_unsafe(
+                val,
+                in_flow,
+                node_start,
+                // Indentation alone counts as the start of the line.
+                line_prefix
+                    .chars()
+                    .next_back()
+                    .filter(|_| !line_prefix.trim().is_empty()),
+                line_suffix.chars().next(),
+                yaml_suffix_ends_node(line_suffix, in_flow),
+            ) {
+                bail!(
+                    "cannot inject secret with YAML syntax characters or line breaks into unquoted YAML text; make the placeholder the whole value or put it in double quotes"
+                );
+            } else {
+                Ok(Zeroizing::new(val.to_owned()))
             }
-            QuoteState::TomlMultilineDouble | QuoteState::TomlMultilineSingle => unreachable!(),
-        },
+        }
+        YamlContext::Unknown => {
+            if yaml_value_is_inert(val) {
+                Ok(Zeroizing::new(val.to_owned()))
+            } else {
+                bail!(
+                    "cannot tell where this YAML placeholder sits; put it in double quotes to inject this secret"
+                );
+            }
+        }
     }
 }
 
@@ -1906,13 +2349,36 @@ mod tests {
 
     #[test]
     fn inject_keeps_yaml_flow_collections_and_unicode_line_separators_intact() {
-        // Inside a flow collection the value cannot add elements or keys.
+        // Inside a flow collection the value cannot add elements or keys: a
+        // whole element is double-quoted, and part of one is refused.
+        for (template, value, expected) in [
+            ("roles: [{{ x }}]", "reader, admin", "\"reader, admin\""),
+            (
+                "roles: [ {{ x }} ]",
+                "reader]\nadmin: [x",
+                "\"reader]\\nadmin: [x\"",
+            ),
+            (
+                "db: {password: {{ x }}, host: db}",
+                "x, host: evil.example",
+                "\"x, host: evil.example\"",
+            ),
+            ("db: {password: {{ x }}}", "x}", "\"x}\""),
+            ("roles: [{{ x }}]", "*anchor", "\"*anchor\""),
+        ] {
+            assert_eq!(
+                inject_one(template, value, InjectFormat::Yaml).unwrap(),
+                expected,
+                "{template:?} {value:?}"
+            );
+        }
         for (template, value) in [
-            ("roles: [{{ x }}]", "reader, admin"),
-            ("roles: [ {{ x }} ]", "reader]\nadmin: [x"),
-            ("db: {password: {{ x }}, host: db}", "x, host: evil.example"),
-            ("db: {password: {{ x }}}", "x}"),
-            ("roles: [{{ x }}]", "*anchor"),
+            ("roles: [reader-{{ x }}]", "x, admin"),
+            (
+                "db: {password: p{{ x }}, host: db}",
+                "x, host: evil.example",
+            ),
+            ("db: {password: p{{ x }}}", "x}"),
         ] {
             assert!(
                 inject_one(template, value, InjectFormat::Yaml).is_err(),
@@ -1984,5 +2450,171 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    #[test]
+    fn inject_follows_yaml_structure_across_lines_and_inside_plain_text() {
+        // Scalar text before `-` or `:` keeps the placeholder inside that
+        // scalar, so flow indicators in the value are refused, even when the
+        // flow collection closes on a later line.
+        for template in [
+            "roles: [reader-{{ x }}\n]",
+            "db: {url: http://host:{{ x }}\n}",
+            "roles: [\n  reader-{{ x }}\n]",
+            "roles: [reader\n  {{ x }}]",
+            "names: [O'Brien-{{ x }}]",
+            "sizes: [5\" {{ x }}]",
+        ] {
+            assert!(
+                inject_one(template, "x, admin", InjectFormat::Yaml).is_err(),
+                "{template:?}"
+            );
+            assert_eq!(
+                inject_one(template, "x", InjectFormat::Yaml).unwrap(),
+                "x",
+                "{template:?}"
+            );
+        }
+
+        // A placeholder that begins an element of a multi-line flow
+        // collection is quoted as a whole.
+        assert_eq!(
+            inject_one("roles: [\n  {{ x }}\n]", "x, admin", InjectFormat::Yaml).unwrap(),
+            "\"x, admin\""
+        );
+        assert_eq!(
+            inject_one(
+                "roles: [reader,\n  {{ x }}]",
+                "x, admin",
+                InjectFormat::Yaml
+            )
+            .unwrap(),
+            "\"x, admin\""
+        );
+
+        // Quotes only open a quoted scalar where a node begins.
+        assert_eq!(
+            inject_one("name: O'Brien {{ x }}", "it's, ok", InjectFormat::Yaml).unwrap(),
+            "it's, ok"
+        );
+        assert_eq!(
+            inject_one("name: 'O''Brien {{ x }}'", "it's", InjectFormat::Yaml).unwrap(),
+            "it''s"
+        );
+        assert_eq!(
+            inject_one("key: \"first\n  {{ x }}\"", "a\"b", InjectFormat::Yaml).unwrap(),
+            "a\\\"b"
+        );
+
+        // A sequence entry and a key with text attached are not standalone.
+        assert_eq!(
+            inject_one("args:\n  - --flag\n  - {{ x }}", "a,b", InjectFormat::Yaml).unwrap(),
+            "\"a,b\""
+        );
+        assert!(inject_one("key: foo - {{ x }}\n", "y: z", InjectFormat::Yaml).is_err());
+
+        // Earlier placeholders count as plain text, not as flow mappings.
+        assert_eq!(
+            inject_one(
+                "user: {{ dern://Personal/App/username }}\npass: {{ x }}",
+                "a, b",
+                InjectFormat::Yaml
+            )
+            .unwrap(),
+            "\"a, b\""
+        );
+    }
+
+    #[test]
+    fn inject_keeps_yaml_block_context_values_that_are_plain_text() {
+        // In block context, flow indicators, leading indicators after other
+        // text and words like `yes` are plain text inside a scalar.
+        for value in [
+            "p,a[s]s{w}ord",
+            "@start",
+            "!bang",
+            "%percent",
+            "&amp",
+            "*star",
+            "-dash",
+            "?query",
+            "yes",
+            "null",
+        ] {
+            assert_eq!(
+                inject_one("url: postgres://u:{{ x }}@db", value, InjectFormat::Yaml).unwrap(),
+                value,
+                "{value:?}"
+            );
+        }
+        // What would end the scalar or start a comment is still refused.
+        for value in ["a: b", "a #b", " leading", "x\ny: z"] {
+            assert!(
+                inject_one("url: postgres://u:{{ x }}@db", value, InjectFormat::Yaml).is_err(),
+                "{value:?}"
+            );
+        }
+        assert!(inject_one("url: a{{ x }} tail", "b:", InjectFormat::Yaml).is_err());
+        assert_eq!(
+            inject_one("url: a {{ x }}", "[b]", InjectFormat::Yaml).unwrap(),
+            "[b]"
+        );
+        assert!(inject_one("- key: a\n  {{ x }}: 1", "[b]", InjectFormat::Yaml).is_err());
+    }
+
+    #[test]
+    fn inject_indents_multiline_values_inside_yaml_block_scalars() {
+        assert_eq!(
+            inject_one(
+                "key: |\n  {{ x }}\nnext: 1\n",
+                "line1\nline2",
+                InjectFormat::Yaml
+            )
+            .unwrap(),
+            "line1\n  line2"
+        );
+        // Each further line keeps the placeholder line's indentation, so a
+        // value cannot fall out of the block and add keys.
+        assert_eq!(
+            inject_one(
+                "outer:\n  key: >-\n    first\n    {{ x }}\n",
+                "a\nevil: x",
+                InjectFormat::Yaml
+            )
+            .unwrap(),
+            "a\n    evil: x"
+        );
+        assert_eq!(
+            inject_one(
+                "key: |\n  first\n  {{ x }}\n",
+                "  more\nnext",
+                InjectFormat::Yaml
+            )
+            .unwrap(),
+            "  more\n  next"
+        );
+        // A leading space on the block's first line would set a deeper
+        // indentation that later lines fall out of.
+        assert!(inject_one("key: |\n  {{ x }}\n", "   a\nevil: x", InjectFormat::Yaml).is_err());
+        // Carriage returns and Unicode line separators are line breaks to
+        // some parsers but would not be indented.
+        for value in ["a\revil: x", "a\u{2028}evil: x", "a\u{85}evil: x"] {
+            assert!(
+                inject_one("key: |\n  {{ x }}\n", value, InjectFormat::Yaml).is_err(),
+                "{value:?}"
+            );
+        }
+        // Once the block ends, the line is YAML structure again.
+        assert_eq!(
+            inject_one("key: |\n  text\n{{ x }}: 1\n", "a\nb", InjectFormat::Yaml).unwrap(),
+            "\"a\\nb\""
+        );
+        // An explicit indentation indicator is not followed, so only inert
+        // values are accepted.
+        assert_eq!(
+            inject_one("key: |2\n  {{ x }}\n", "token.1", InjectFormat::Yaml).unwrap(),
+            "token.1"
+        );
+        assert!(inject_one("key: |2\n  {{ x }}\n", "a\nb", InjectFormat::Yaml).is_err());
     }
 }
