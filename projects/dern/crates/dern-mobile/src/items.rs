@@ -437,28 +437,6 @@ impl DernClient {
             .await
     }
 
-    async fn save_rich_item(
-        &self,
-        vault: String,
-        stored_name: &str,
-        input: RichItemInput,
-    ) -> Result<ItemDetail> {
-        let engine = self.engine().await?;
-        let vref = VaultRef::parse(&vault)?;
-        let name = input.name.trim().to_owned();
-        let mut input = to_core_rich(input)?;
-        restore_stored_passkey_keys(
-            &engine,
-            &vref,
-            EditedItem::NameFollowingLinks(stored_name),
-            &mut input,
-        )
-        .await;
-        engine.edit_rich_item(&vref, input).await?;
-        drop(engine);
-        self.item(vault, name).await
-    }
-
     /// Deletes an item immediately. Deleting a shared item's link deletes only
     /// the link.
     pub async fn delete_item(&self, vault: String, name: String) -> Result<()> {
@@ -698,6 +676,32 @@ impl DernClient {
     #[must_use]
     pub fn generate_password(&self, length: u32, symbols: bool) -> String {
         generate_password(length, symbols)
+    }
+}
+
+impl DernClient {
+    /// Saves an app-edited rich item, restoring the passkey private keys of
+    /// the stored item called `stored_name` first.
+    async fn save_rich_item(
+        &self,
+        vault: String,
+        stored_name: &str,
+        input: RichItemInput,
+    ) -> Result<ItemDetail> {
+        let engine = self.engine().await?;
+        let vref = VaultRef::parse(&vault)?;
+        let name = input.name.trim().to_owned();
+        let mut input = to_core_rich(input)?;
+        restore_stored_passkey_keys(
+            &engine,
+            &vref,
+            EditedItem::NameFollowingLinks(stored_name),
+            &mut input,
+        )
+        .await;
+        engine.edit_rich_item(&vref, input).await?;
+        drop(engine);
+        self.item(vault, name).await
     }
 }
 

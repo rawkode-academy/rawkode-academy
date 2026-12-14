@@ -611,6 +611,11 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_purge_trashed_item(uint64_t ptr
 uint64_t uniffi_dern_mobile_fn_method_dernclient_put_item(uint64_t ptr, RustBuffer vault, RustBuffer input
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PUT_RENAMED_RICH_ITEM
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PUT_RENAMED_RICH_ITEM
+uint64_t uniffi_dern_mobile_fn_method_dernclient_put_renamed_rich_item(uint64_t ptr, RustBuffer vault, RustBuffer original_name, RustBuffer input
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PUT_RICH_ITEM
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PUT_RICH_ITEM
 uint64_t uniffi_dern_mobile_fn_method_dernclient_put_rich_item(uint64_t ptr, RustBuffer vault, RustBuffer input
@@ -1553,6 +1558,12 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_purge_trashed_item(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_PUT_ITEM
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_PUT_ITEM
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_put_item(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_PUT_RENAMED_RICH_ITEM
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_PUT_RENAMED_RICH_ITEM
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_put_renamed_rich_item(void
     
 );
 #endif

@@ -1011,6 +1011,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func putItem(vault: String, input: ItemInput) async throws  -> ItemDetail
     
     /**
+     * Saves `input` as the new version of the item called `original_name`
+     * under a new name, keeping its stored passkey private keys. The caller
+     * deletes the item under its old name once this succeeds.
+     */
+    func putRenamedRichItem(vault: String, originalName: String, input: RichItemInput) async throws  -> ItemDetail
+    
+    /**
      * Creates or updates a full rich item (tags, multi-URLs, favourite,
      * archived, custom sections), preserving existing attachments.
      */
@@ -2349,6 +2356,27 @@ open func putItem(vault: String, input: ItemInput)async throws  -> ItemDetail  {
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_put_item(
                         self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterTypeItemInput_lower(input)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeItemDetail_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Saves `input` as the new version of the item called `original_name`
+     * under a new name, keeping its stored passkey private keys. The caller
+     * deletes the item under its old name once this succeeds.
+     */
+open func putRenamedRichItem(vault: String, originalName: String, input: RichItemInput)async throws  -> ItemDetail  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_put_renamed_rich_item(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(originalName),FfiConverterTypeRichItemInput_lower(input)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -13710,6 +13738,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_put_item() != 36711) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_put_renamed_rich_item() != 53720) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_put_rich_item() != 36051) {
