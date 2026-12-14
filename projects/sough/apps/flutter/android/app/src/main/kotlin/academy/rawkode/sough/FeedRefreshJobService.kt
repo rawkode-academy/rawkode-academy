@@ -20,7 +20,9 @@ class FeedRefreshJobService : JobService() {
         val app = application as SoughApplication
         val interval = params.extras.getInt(FeedRefreshScheduler.INTERVAL_KEY)
         val schedule = params.extras.getString(FeedRefreshScheduler.SCHEDULE_KEY) ?: return false
-        active?.second?.cancel()
+        val previous = active
+        active = null
+        previous?.second?.cancel()
         val run = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val ran = withContext(Dispatchers.IO) {

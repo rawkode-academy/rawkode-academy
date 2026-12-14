@@ -17,7 +17,8 @@ void main() {
         case 'backgroundFeedRefreshMinutes':
           return stored;
         case 'setBackgroundFeedRefreshMinutes':
-          stored = call.arguments['minutes'] as int;
+          final arguments = call.arguments as Map<Object?, Object?>;
+          stored = arguments['minutes']! as int;
           writes.add(stored);
           return null;
         default:
@@ -33,7 +34,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     const dropdown = Key('background_feed_refresh_schedule');
-    expect(find.text('Every hour'), findsOneWidget);
+    expect(tester.widget<DropdownButton<int>>(find.byKey(dropdown)).value, 60);
 
     for (final choice in ['Every 6 hours', 'Every day', 'Off']) {
       await tester.tap(find.byKey(dropdown));
@@ -43,6 +44,6 @@ void main() {
     }
 
     expect(writes, [360, 1440, 0]);
-    expect(find.text('Off'), findsOneWidget);
+    expect(tester.widget<DropdownButton<int>>(find.byKey(dropdown)).value, 0);
   });
 }
