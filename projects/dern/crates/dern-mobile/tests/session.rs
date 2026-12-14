@@ -658,9 +658,6 @@ async fn the_listener_fires_once_per_lock_for_every_reason_and_may_call_back() {
 /// in `src/lib.rs` drives it against a mock one.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_real_trigger_tells_the_listener_once() {
-    let dir = tempfile::tempdir().unwrap();
-    enrolled(dir.path()).await;
-
     async fn after(
         dir: &tempfile::TempDir,
         trigger: impl AsyncFnOnce(&DernClient, &ManualClock),
@@ -678,6 +675,9 @@ async fn each_real_trigger_tells_the_listener_once() {
         let _ = client.session_state().await;
         recorder.reasons()
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    enrolled(dir.path()).await;
 
     assert_eq!(
         after(&dir, async |client, _| client.lock().await).await,

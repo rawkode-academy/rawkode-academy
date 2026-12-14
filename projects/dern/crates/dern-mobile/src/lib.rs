@@ -4155,7 +4155,7 @@ mod tests {
             kind: DeviceKind::Full,
         });
         let (mut sponsor_channel, mut joiner_channel) = dern_pairing::MemoryChannel::pair();
-        let (_, joined) = tokio::join!(
+        let (_, joiner_outcome) = tokio::join!(
             dern_pairing::drive_sponsor(sponsor, &mut sponsor_channel, &SponsorOnTheOtherDevice),
             drive_joiner(joiner, &mut joiner_channel, &hooks)
         );
@@ -4166,7 +4166,7 @@ mod tests {
                 .unwrap()
                 .profile(SETUP_DID)
                 .is_some_and(|profile| profile.identity.is_some());
-        (joined.is_ok(), enrolled_in_keyring)
+        (joiner_outcome.is_ok(), enrolled_in_keyring)
     }
 
     /// The Flutter set-up flow on the legacy client: the real joiner hooks
