@@ -35,7 +35,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-pub use account::RevokeOutcome;
+pub use account::{RecoveryRotation, RevokeOutcome};
 pub use enterprise::{AccountIndex, VaultMetaEntry};
 pub use items::{
     BatchAttachment, BatchItem, BatchWrite, CompactionReport, ItemConflict, ItemInput,

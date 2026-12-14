@@ -4902,3 +4902,118 @@ async fn importing_a_batch_syncs_once_and_reports_each_item() {
         Err(Error::NotAuthorized(_))
     ));
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One account across a shared vault, a broken member and recovery.
+async fn replacing_recovery_passkeys_survives_vaults_it_cannot_rotate() {
+    use crate::passkey::{
+        PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
+    };
+    use crate::recovery_prf::{Challenge, Proof};
+    use zeroize::Zeroizing;
+    let net = MemoryNetwork::new();
+    let did = "did:plc:alice";
+    let rp = "example.com";
+    let origin = "https://example.com";
+    let client = || net.client(did, "alice.test");
+    let create = || {
+        let mut req = PasskeyCreateRequest::new(
+            rp,
+            origin,
+            Bytes(vec![42; 16]),
+            "alice",
+            Bytes(vec![55; 32]),
+        );
+        req.pub_key_cred_params = vec![-7];
+        create_credential(&req, 1_700_000_100).unwrap()
+    };
+    let credentials = [create(), create()];
+    let request = |i: usize| {
+        let challenge = Challenge::new(did, rp, origin);
+        let get = PasskeyGetRequest::new(rp, origin, Bytes::from(challenge.nonce()));
+        let assertion = get_assertion(&credentials[i].credential, &get).unwrap();
+        (challenge, assertion)
+    };
+    let output = |i: usize| Zeroizing::new(vec![[42, 17][i]; 32]);
+    let factor = |i: usize| {
+        let (challenge, assertion) = request(i);
+        challenge
+            .finish(&credentials[i].public_key_cose, &assertion, output(i))
+            .unwrap()
+    };
+    let recover = async |i: usize| {
+        let (challenge, assertion) = request(i);
+        TestEngine::recover_with_passkey(
+            client(),
+            MemoryTrust::default(),
+            SystemClock,
+            Proof {
+                challenge,
+                assertion: &assertion,
+                output: output(i),
+            },
+            "new",
+            None,
+        )
+        .await
+    };
+    let alice = TestEngine::init_with_passkeys(
+        client(),
+        MemoryTrust::default(),
+        SystemClock,
+        rp,
+        &[factor(0)],
+        "first",
+    )
+    .await
+    .unwrap();
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    let (carol, _) = account(&net, "did:plc:carol").await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+
+    // A vault another account owns, which Alice has opened.
+    let theirs = bob
+        .create_vault("Bob's", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    bob.share(&theirs, did, Role::Writer, None).await.unwrap();
+    alice.open_vault(&theirs).await.unwrap();
+    // A vault Alice owns with a member whose account no longer verifies.
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:plc:carol", Role::Reader, None)
+        .await
+        .unwrap();
+    net.tamper_account("did:plc:carol", |records| records.root = None);
+
+    let personal = TestEngine::personal_vault(did).unwrap();
+    let epoch = alice.open_vault(&personal).await.unwrap().epoch();
+    let (challenge, assertion) = request(0);
+    let outcome = alice
+        .replace_passkeys(
+            Proof {
+                challenge,
+                assertion: &assertion,
+                output: output(0),
+            },
+            rp,
+            &[factor(1)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.rotated, vec![personal.clone()]);
+    assert_eq!(
+        outcome.failed.iter().map(|(v, _)| v).collect::<Vec<_>>(),
+        vec![&team]
+    );
+    assert!(alice.open_vault(&personal).await.unwrap().epoch() > epoch);
+    assert!(
+        recover(0).await.is_err(),
+        "the retired passkey no longer recovers the account"
+    );
+    assert!(recover(1).await.is_ok());
+}

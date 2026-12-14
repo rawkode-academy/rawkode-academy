@@ -31,6 +31,19 @@ pub struct RevokeOutcome {
     pub failed: Vec<(VaultRef, String)>,
 }
 
+/// What replacing or retiring recovery passkeys did.
+#[derive(Debug)]
+pub struct RecoveryRotation {
+    /// The signed transition from the old root key to the new one.
+    pub record: RootRotationRecord,
+    /// Vaults this account owns that were rotated to a new key.
+    pub rotated: Vec<VaultRef>,
+    /// Vaults this account owns that could not be rotated, with the reason.
+    /// The old account key still opens their current epoch until they are
+    /// rotated.
+    pub failed: Vec<(VaultRef, String)>,
+}
+
 /// Checks local trust pins and remembered revocations using only [`PinStore`]
 /// and [`RollbackStore`].
 pub(super) async fn load_pin_and_revocations<S: PinStore + RollbackStore>(
@@ -289,18 +302,23 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         proof: Proof<'_>,
         rp: &str,
         factors: &[Factor],
-    ) -> Result<RootRotationRecord> {
+    ) -> Result<RecoveryRotation> {
         let old = self.authorise_passkey(proof).await?;
         self.rotate_recovery(&old, rp, factors, None).await
     }
 
+    /// Publishes a new recovery set and root, then rotates every vault this
+    /// account owns. Retiring a credential must always take effect, so a
+    /// vault that cannot be rotated (one owned by another account, or one
+    /// with a member that does not verify) never stops the new set or root
+    /// from being published: owned vaults that fail are reported instead.
     pub(super) async fn rotate_recovery(
         &self,
         old: &AccountKeys,
         rp: &str,
         factors: &[Factor],
         expected: Option<&str>,
-    ) -> Result<RootRotationRecord> {
+    ) -> Result<RecoveryRotation> {
         let did = &self.me.did;
         let next = AccountKeys::generate();
         let root = next.root().verifying_key();
@@ -311,29 +329,37 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             });
         }
         let personal = Self::personal_vault(did)?;
-        let mut vaults = self.list_vaults().await?;
-        if !vaults.contains(&personal) {
-            vaults.push(personal.clone());
-        }
-        for v in &vaults {
-            let view = self.open_for_write(v).await?;
-            self.require_authority_owner(&view)?;
-            for member in view.log.members().keys() {
-                self.confirmed_account(member).await?;
-            }
-        }
         self.publish_recovery_set(&personal, rp, &root, &set)
             .await?;
         if let Some(revision) = expected {
             self.recovery_edit(rp).await?.check_revision(revision)?;
         }
         let record = self.rotate_root_key(old, &next).await?;
-        for v in &vaults {
-            let view = self.open_for_write(v).await?;
-            self.require_authority_owner(&view)?;
-            self.run_rotation(&view, vec![], true).await?;
+        let mut vaults = self.list_vaults().await?;
+        if !vaults.contains(&personal) {
+            vaults.push(personal);
         }
-        Ok(record)
+        let mut rotated = Vec::new();
+        let mut failed = Vec::new();
+        // Vaults another account owns are rotated by their owner; the new
+        // account key was wrapped into them by `rotate_root_key`.
+        for vault in vaults.into_iter().filter(|v| v.authority() == did) {
+            let result = async {
+                let view = self.open_for_rotation(&vault).await?;
+                self.require_authority_owner(&view)?;
+                self.run_rotation(&view, vec![], true).await
+            }
+            .await;
+            match result {
+                Ok(_) => rotated.push(vault),
+                Err(e) => failed.push((vault, e.to_string())),
+            }
+        }
+        Ok(RecoveryRotation {
+            record,
+            rotated,
+            failed,
+        })
     }
 
     async fn recover_with_account(

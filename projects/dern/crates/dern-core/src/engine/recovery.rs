@@ -1,6 +1,6 @@
 //! Recovery edits are short-lived, local and tied to one signed set.
 //! Never persist a proof, PRF or the unwrapped account keys.
-use super::Engine;
+use super::{Engine, RecoveryRotation};
 use crate::crypto::{KemPublicKey, VerifyingKey};
 use crate::keys::{AccountKeys, DeviceKind};
 use crate::ports::{Clock, Network, RecordPrecondition, TrustStore};
@@ -123,12 +123,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Retire a credential and optionally replace it. Each survivor must have
     /// opened its own envelope so it can protect the newly generated keys.
+    /// Owned vaults that could not be rotated are listed in the result.
     pub async fn retire_recovery_passkey(
         &self,
         edit: RecoveryEdit,
         target: &str,
         replacement: Option<Factor>,
-    ) -> Result<()> {
+    ) -> Result<RecoveryRotation> {
         let revision = edit.revision();
         let mut handles = edit.handles();
         if !handles.iter().any(|id| id == target)
@@ -168,7 +169,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .await?
             .check_revision(&revision)?;
         self.rotate_recovery(&keys, &edit.rp, &retained, Some(&revision))
-            .await?;
-        Ok(())
+            .await
     }
 }

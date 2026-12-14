@@ -16,7 +16,25 @@ use crate::{
     MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener, default_profile_label, nsid,
     session_config,
 };
+use dern_core::engine::RecoveryRotation;
 use dern_core::fsm::StateMachine as _;
+
+/// The passkey change has already taken effect. Owned vaults that could not
+/// be rotated still open with the old account key, so say which ones.
+fn report_unrotated(outcome: &RecoveryRotation) -> Result<()> {
+    if outcome.failed.is_empty() {
+        return Ok(());
+    }
+    let vaults: Vec<String> = outcome
+        .failed
+        .iter()
+        .map(|(vault, reason)| format!("{vault}: {reason}"))
+        .collect();
+    Err(DernError::new(format!(
+        "Recovery passkeys were updated, but these vaults were not rotated. Rotate them now: {}",
+        vaults.join("; ")
+    )))
+}
 
 /// Stable settings bundled with the app. Never take these from the PDS.
 #[derive(uniffi::Record)]
@@ -240,9 +258,10 @@ impl DernClient {
         }
         match (target, new) {
             (Some(id), replacement) => {
-                engine
+                let outcome = engine
                     .retire_recovery_passkey(edit, &id, replacement)
                     .await?;
+                report_unrotated(&outcome)?;
             }
             (None, Some(factor)) => engine.add_recovery_passkey(edit, factor).await?,
             (None, None) => return Err(DernError::new("Missing recovery credential.")),
@@ -292,7 +311,7 @@ impl DernClient {
             let (a, key, prf) = request(provider.clone(), &settings, &next, true).await?;
             factors.push(next.finish(&key, &a, prf)?);
         }
-        engine
+        let outcome = engine
             .replace_passkeys(
                 Proof {
                     challenge: c,
@@ -303,7 +322,7 @@ impl DernClient {
                 &factors,
             )
             .await?;
-        Ok(())
+        report_unrotated(&outcome)
     }
 
     /// Use OAuth for transport and the platform's PRF-capable passkeys for account recovery.

@@ -574,11 +574,18 @@ async fn rotate_root(ctx: &Ctx, credentials: u8) -> Result<i32> {
     let a = crate::security_key::existing(&engine.identity().did)?;
     let signed = a.signed.clone();
     let factors = crate::security_key::register(&engine.identity().did, credentials)?;
-    let rot = engine
+    let outcome = engine
         .replace_passkeys(a.proof(&signed), dern_core::recovery_prf::RP_ID, &factors)
         .await?;
-    println!("Rotated account root key (seq {}).", rot.seq);
+    println!("Rotated account root key (seq {}).", outcome.record.seq);
     let anchor = engine.trust_anchor().await?;
     println!("New trust anchor: {anchor}");
-    Ok(0)
+    for (vault, why) in &outcome.failed {
+        eprintln!(
+            "warning: {} was not rotated ({}); run `dern vault rotate` on it",
+            sanitize_terminal(vault.as_str()),
+            sanitize_terminal(why)
+        );
+    }
+    Ok(i32::from(!outcome.failed.is_empty()))
 }
