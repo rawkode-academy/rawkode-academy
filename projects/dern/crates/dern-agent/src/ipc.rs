@@ -296,9 +296,11 @@ const PIPE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// HMAC challenge-response that proves both ends of a Windows named pipe know
 /// the per-bind key in a file only the agent's user can read.
 ///
-/// It is compiled on every platform for tests, because the protocol is plain
-/// framed I/O and does not need a real pipe.
-#[cfg(any(windows, test))]
+/// Only the Windows pipe uses it, but it is plain framed I/O that needs no
+/// real pipe, so it is compiled, linted and tested on every platform.
+// Unused outside Windows; compiled there anyway so every platform's lints
+// and tests cover it.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod pipe_handshake {
     use std::path::{Path, PathBuf};
 
@@ -311,22 +313,48 @@ mod pipe_handshake {
     use zeroize::Zeroizing;
 
     use super::{read_ipc_frame, write_ipc_frame};
-    use crate::error::{AgentError, Result};
+    use crate::error::{AgentError, AgentErrorCode, Result};
+    use crate::protocol::AgentResponse;
 
     /// Length of the pipe key and of each nonce.
     pub(crate) const PIPE_KEY_BYTES: usize = 32;
 
+    /// Names this handshake on the wire, so either end can tell a peer from
+    /// before it (or from a later version) and say so.
+    pub(crate) const PROTOCOL: &str = "dern-agent-pipe/1";
+
+    /// Shown to a client that sent a request without the handshake: one
+    /// built before the named pipe was authenticated.
+    pub(crate) const OLDER_CLIENT: &str = "this dern-agent authenticates its named pipe; \
+        update the program that connected, which is older than the agent";
+
+    /// Shown when the server does not answer the handshake: most likely an
+    /// agent built before the named pipe was authenticated.
+    pub(crate) const OLDER_AGENT: &str = "dern-agent did not prove itself on the named pipe; \
+        if it is an older version, restart it";
+
     #[derive(Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct ClientHello {
+        protocol: String,
         client_nonce: Bytes,
     }
 
     #[derive(Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct ServerProof {
+    struct ServerHello {
+        protocol: String,
         server_nonce: Bytes,
         server_proof: Bytes,
+    }
+
+    /// The first frame each end reads: the expected message, or anything
+    /// else, which is skipped without being kept.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Expected<T> {
+        Message(T),
+        Other(serde::de::IgnoredAny),
     }
 
     #[derive(Serialize, Deserialize)]
@@ -382,11 +410,18 @@ mod pipe_handshake {
         write_ipc_frame(
             stream,
             &ClientHello {
+                protocol: PROTOCOL.to_owned(),
                 client_nonce: Bytes::from(client_nonce),
             },
         )
         .await?;
-        let reply: ServerProof = expect_frame(stream).await?;
+        let reply = match read_ipc_frame::<_, Expected<ServerHello>>(stream).await {
+            Ok(Some(Expected::Message(reply))) if reply.protocol == PROTOCOL => reply,
+            Ok(_) | Err(AgentError::Json(_)) => {
+                return Err(AgentError::Unauthorized(OLDER_AGENT.into()));
+            }
+            Err(error) => return Err(error),
+        };
         check_nonce(&reply.server_nonce)?;
         proof(key, "server", &client_nonce, reply.server_nonce.as_slice())
             .verify_slice(reply.server_proof.as_slice())
@@ -413,7 +448,22 @@ mod pipe_handshake {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let hello: ClientHello = expect_frame(stream).await?;
+        let hello = match expect_frame::<_, Expected<ClientHello>>(stream).await? {
+            Expected::Message(hello) if hello.protocol == PROTOCOL => hello,
+            _ => {
+                // An older client sends its request at once. Answer in the
+                // form it reads, so it can say what is wrong, then hang up.
+                let _ = write_ipc_frame(
+                    stream,
+                    &AgentResponse::Error {
+                        code: AgentErrorCode::Unauthorized,
+                        message: OLDER_CLIENT.into(),
+                    },
+                )
+                .await;
+                return Err(AgentError::Unauthorized(OLDER_CLIENT.into()));
+            }
+        };
         check_nonce(&hello.client_nonce)?;
         let server_nonce = random::<PIPE_KEY_BYTES>();
         let server_proof = proof(key, "server", hello.client_nonce.as_slice(), &server_nonce)
@@ -421,7 +471,8 @@ mod pipe_handshake {
             .into_bytes();
         write_ipc_frame(
             stream,
-            &ServerProof {
+            &ServerHello {
+                protocol: PROTOCOL.to_owned(),
                 server_nonce: Bytes::from(server_nonce),
                 server_proof: Bytes::from(server_proof.as_slice()),
             },
@@ -1005,7 +1056,10 @@ mod tests {
             let nonce = dern_core::encoding::Bytes::from([3u8; pipe_handshake::PIPE_KEY_BYTES]);
             write_ipc_frame(
                 &mut client_end,
-                &serde_json::json!({ "clientNonce": nonce }),
+                &serde_json::json!({
+                    "protocol": pipe_handshake::PROTOCOL,
+                    "clientNonce": nonce,
+                }),
             )
             .await
             .unwrap();
@@ -1023,6 +1077,79 @@ mod tests {
             pipe_handshake::server(&mut server_end, &user_key),
         );
         assert!(matches!(server, Err(AgentError::Unauthorized(_))));
+    }
+
+    #[tokio::test]
+    async fn pipe_handshake_tells_an_older_client_what_is_wrong() {
+        let user_key = [7u8; pipe_handshake::PIPE_KEY_BYTES];
+        let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+        // A client from before the handshake sends its request at once.
+        let older_client = async {
+            write_ipc_frame(&mut client_end, &crate::protocol::AgentRequest::Status)
+                .await
+                .unwrap();
+            read_ipc_frame::<_, crate::protocol::AgentResponse>(&mut client_end)
+                .await
+                .unwrap()
+        };
+        let (reply, server) = tokio::join!(
+            older_client,
+            pipe_handshake::server(&mut server_end, &user_key),
+        );
+        assert!(matches!(server, Err(AgentError::Unauthorized(_))));
+        match reply {
+            Some(crate::protocol::AgentResponse::Error { code, message }) => {
+                assert_eq!(code, crate::error::AgentErrorCode::Unauthorized);
+                assert_eq!(message, pipe_handshake::OLDER_CLIENT);
+            }
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pipe_handshake_tells_the_client_when_the_agent_is_older() {
+        let user_key = [7u8; pipe_handshake::PIPE_KEY_BYTES];
+        // An agent from before the handshake cannot parse the hello as a
+        // request: it answers with an error, or hangs up.
+        let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+        let older_agent = async {
+            let _: Option<serde_json::Value> = read_ipc_frame(&mut server_end).await.unwrap();
+            write_ipc_frame(
+                &mut server_end,
+                &crate::protocol::AgentResponse::Error {
+                    code: crate::error::AgentErrorCode::InvalidRequest,
+                    message: "invalid request".into(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (client, ()) = tokio::join!(
+            pipe_handshake::client(&mut client_end, &user_key),
+            older_agent,
+        );
+        match client {
+            Err(AgentError::Unauthorized(message)) => {
+                assert_eq!(message, pipe_handshake::OLDER_AGENT);
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
+
+        let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+        let hanging_up = async {
+            let _: Option<serde_json::Value> = read_ipc_frame(&mut server_end).await.unwrap();
+            drop(server_end);
+        };
+        let (client, ()) = tokio::join!(
+            pipe_handshake::client(&mut client_end, &user_key),
+            hanging_up,
+        );
+        match client {
+            Err(AgentError::Unauthorized(message)) => {
+                assert_eq!(message, pipe_handshake::OLDER_AGENT);
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
     }
 
     #[test]
