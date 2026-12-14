@@ -292,6 +292,20 @@ class DernController extends ChangeNotifier {
     }
   }
 
+  /// Best-effort cancellation of a browser OAuth sign-in that the backend is
+  /// still waiting on. It runs once the caller has finished updating state,
+  /// so a bridge that reports the cleared sign-in synchronously does not
+  /// notify listeners halfway through a lock.
+  void _cancelBackendSignIn(DernBridge bridge) {
+    unawaited(Future<void>.microtask(() async {
+      try {
+        await bridge.cancelPendingOAuth();
+      } on DernBridgeException {
+        // Best-effort cancellation on the host bridge.
+      }
+    }));
+  }
+
   Future<void> initialise() async {
     await _runGuarded(() async {
       try {
@@ -1262,6 +1276,11 @@ class DernController extends ChangeNotifier {
 
   void _wipeDecryptedState({bool keepPurgeSummary = false}) {
     _session++;
+    if (_pendingSignInUrl != null) {
+      // Screens that would cancel the sign-in when popped are removed on
+      // lock without running their pop handlers, so cancel it here.
+      _cancelBackendSignIn(_bridge);
+    }
     _pendingSignInUrl = null;
     _oauthCallbackError = null;
     _account = null;

@@ -9,9 +9,33 @@ import 'package:dern/widgets/pds_purge_sheet.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-Future<DernController> _pumpUnlockedApp(WidgetTester tester) async {
-  final ctrl = DernController(bridge: PreviewBridge());
-  await ctrl.enterPreviewSandbox(unlockImmediately: true);
+/// Records backend OAuth cancellations and lets a test start a pending
+/// browser sign-in.
+class _SignInRecordingBridge extends PreviewBridge {
+  void Function(String? url)? pendingSignInListener;
+  int cancelPendingOAuthCalls = 0;
+
+  @override
+  void setPendingSignInListener(void Function(String? url)? listener) {
+    pendingSignInListener = listener;
+    super.setPendingSignInListener(listener);
+  }
+
+  @override
+  Future<void> cancelPendingOAuth() async {
+    cancelPendingOAuthCalls++;
+    await super.cancelPendingOAuth();
+  }
+}
+
+Future<DernController> _pumpUnlockedApp(
+  WidgetTester tester, {
+  DernController? controller,
+}) async {
+  final ctrl = controller ?? DernController(bridge: PreviewBridge());
+  if (controller == null) {
+    await ctrl.enterPreviewSandbox(unlockImmediately: true);
+  }
   addTearDown(() async {
     await tester.pumpWidget(const SizedBox.shrink());
     ctrl.dispose();
@@ -131,5 +155,40 @@ void main() {
       expect(find.byType(LockScreen), findsOneWidget);
     });
 
+    testWidgets('locking cancels a pending sign-in on the backend', (tester) async {
+      final bridge = _SignInRecordingBridge();
+      final ctrl = DernController(bridge: bridge);
+      await ctrl.unlock(const KeyringProtection.passphrase('preview-passphrase'));
+      await _pumpUnlockedApp(tester, controller: ctrl);
+      await _openPurgeSheet(tester, ctrl);
+
+      bridge.pendingSignInListener!('https://pds.example/oauth/authorize');
+      await tester.pump();
+      expect(ctrl.pendingSignInUrl, isNotNull);
+
+      await ctrl.lock();
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PdsPurgeSheet), findsNothing);
+      expect(bridge.cancelPendingOAuthCalls, 1);
+      expect(ctrl.pendingSignInUrl, isNull);
+    });
+
+    testWidgets('idle auto-lock cancels a pending sign-in on the backend', (tester) async {
+      final bridge = _SignInRecordingBridge();
+      final ctrl = DernController(bridge: bridge);
+      await ctrl.unlock(const KeyringProtection.passphrase('preview-passphrase'));
+      await _pumpUnlockedApp(tester, controller: ctrl);
+
+      bridge.pendingSignInListener!('https://pds.example/oauth/authorize');
+      await tester.pump();
+
+      await tester.pump(Duration(seconds: ctrl.security.idleTtlSeconds + 1));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.status, DeviceStatus.locked);
+      expect(bridge.cancelPendingOAuthCalls, 1);
+      expect(ctrl.pendingSignInUrl, isNull);
+    });
   });
 }
