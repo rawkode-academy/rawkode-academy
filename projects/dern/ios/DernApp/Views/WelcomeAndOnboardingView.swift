@@ -384,7 +384,7 @@ private struct SetupProgressSheet: View {
                     if let signInURL = model.setupProgress.signInURL,
                        model.setupProgress.ticket == nil && model.setupProgress.pairingCode == nil {
                         Button("Open Sign-In Page Again") {
-                            model.oauthController.openAuthSession(urlString: signInURL)
+                            model.openSignInPage(signInURL)
                         }
                         .buttonStyle(.bordered)
                     }

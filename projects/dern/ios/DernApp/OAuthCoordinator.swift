@@ -18,12 +18,18 @@ public final class OAuthPresentationController: @unchecked Sendable {
 
     public init() {}
 
+    /// Opens the sign-in page and returns `true`, or returns `false` without
+    /// opening anything when `OAuthURLPolicy` refuses the URL. A refusal also
+    /// calls `onCancel`, so a caller is never left waiting for a sign-in that
+    /// was never shown.
     @MainActor
-    public func openAuthSession(urlString: String, onCancel: (@Sendable () -> Void)? = nil) {
+    @discardableResult
+    public func openAuthSession(urlString: String, onCancel: (@Sendable () -> Void)? = nil) -> Bool {
         // Only https sign-in pages with a host and no user information, for
         // the browser sheet and its fallback alike (`OAuthURLPolicy`).
         guard let url = OAuthURLPolicy.allowedURL(urlString) else {
-            return
+            onCancel?()
+            return false
         }
         #if canImport(UIKit)
         dismissActiveSession()
@@ -56,6 +62,9 @@ public final class OAuthPresentationController: @unchecked Sendable {
             _ = clearSessionIfMatching(token)
             UIApplication.shared.open(url)
         }
+        return true
+        #else
+        return false
         #endif
     }
 
