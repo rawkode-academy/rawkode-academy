@@ -23,10 +23,6 @@ use crate::workload::{
 };
 use crate::{Error, Result};
 
-/// How many times [`Engine::append_audit_event`] appends again after losing
-/// a concurrent append of the same `seq`.
-pub const AUDIT_APPEND_ATTEMPTS: usize = 3;
-
 /// Per-vault UI ordering and display metadata synced via [`AccountIndex`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -408,13 +404,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// audit log and publishes it via [`crate::ports::VaultTransport::put_audit_entry`].
     ///
     /// Each member writes to their own repository, so two members appending at
-    /// once can both write the same `seq`. After publishing, the log is read
-    /// again; if another entry won that `seq`, the event is appended again on
-    /// the new head, up to [`AUDIT_APPEND_ATTEMPTS`] times.
+    /// once can both write the same `seq`. Readers keep both entries and
+    /// report the fork, so the event is published once and never lost.
     ///
-    /// If entries verified before have since been deleted, the event is still
-    /// recorded on what remains, but the verified head does not move, so
-    /// [`Self::audit_log`] keeps reporting the deletion.
+    /// If the entry this device verified as the head before has since been
+    /// deleted, the event is still recorded on what remains, but the verified
+    /// head does not move, so [`Self::audit_log`] keeps reporting the deletion
+    /// until [`Self::reset_audit_head`] accepts it.
     pub async fn append_audit_event(
         &self,
         vault: &VaultRef,
@@ -423,46 +419,42 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         metadata: BTreeMap<String, String>,
     ) -> Result<AuditEntry> {
         self.require_travel_accessible(vault).await?;
-        let (mut chain, _) = self.audit_log_for_append(vault).await?;
-        for _ in 0..AUDIT_APPEND_ATTEMPTS {
-            chain.append(
+        let pinned = self.trust.audit_high_water(vault).await?;
+        let (mut chain, intact) = match self.load_audit_log(vault, pinned).await {
+            Ok(chain) => (chain, true),
+            Err(Error::Rollback(_)) => (self.load_audit_log(vault, None).await?, false),
+            Err(e) => return Err(e),
+        };
+        let entry = chain
+            .append(
                 action,
                 self.clock.now(),
                 &self.author(),
                 self.me.device.signer(),
                 target,
-                metadata.clone(),
-            )?;
-            let entry = chain
-                .head()
-                .cloned()
-                .ok_or_else(|| Error::Protocol("missing newly appended audit entry".into()))?;
-            self.net.put_audit_entry(vault, &entry).await?;
-            let (reread, intact) = self.audit_log_for_append(vault).await?;
-            chain = reread;
-            if chain.entries().contains(&entry) {
-                if intact {
-                    self.trust
-                        .set_audit_high_water(vault, (entry.seq, entry.entry_hash()))
-                        .await?;
-                }
-                return Ok(entry);
-            }
+                metadata,
+            )?
+            .clone();
+        self.net.put_audit_entry(vault, &entry).await?;
+        if intact {
+            self.trust
+                .set_audit_high_water(vault, (entry.seq, entry.entry_hash()))
+                .await?;
         }
-        Err(Error::Protocol(format!(
-            "audit entry for {vault} lost {AUDIT_APPEND_ATTEMPTS} concurrent appends; try again"
-        )))
+        Ok(entry)
     }
 
-    /// The audit log to append to, and whether it still holds the head this
-    /// device verified before.
-    async fn audit_log_for_append(&self, vault: &VaultRef) -> Result<(AuditChain, bool)> {
-        let pinned = self.trust.audit_high_water(vault).await?;
-        match self.load_audit_log(vault, pinned).await {
-            Ok(chain) => Ok((chain, true)),
-            Err(Error::Rollback(_)) => Ok((self.load_audit_log(vault, None).await?, false)),
-            Err(e) => Err(e),
-        }
+    /// Forgets the audit head this device verified for `vault`, after an
+    /// [`Error::Rollback`] from [`Self::audit_log`] has been looked into, and
+    /// returns the log as it now stands, whose head becomes the new one.
+    /// Until then the deletion keeps being reported.
+    pub async fn reset_audit_head(&self, vault: &VaultRef) -> Result<AuditChain> {
+        self.require_travel_accessible(vault).await?;
+        let chain = self.load_audit_log(vault, None).await?;
+        self.trust
+            .replace_audit_high_water(vault, chain.head().map(|h| (h.seq, h.entry_hash())))
+            .await?;
+        Ok(chain)
     }
 
     /// Fetches and verifies `vault`'s signed, hash-chained audit log against
@@ -471,11 +463,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// are rejected; entries from former members or revoked devices count
     /// only when a current member's later entry confirms them.
     ///
-    /// The chain is rebuilt with [`AuditChain::verify_unordered`]: entries that
-    /// fail verification or fall off the chosen chain are reported in
-    /// [`AuditChain::warnings`] rather than failing the whole log. The head is
-    /// remembered in the [`TrustStore`], and a later read that no longer holds
-    /// it, because entries were deleted, fails with [`Error::Rollback`].
+    /// The log is rebuilt with [`AuditChain::verify_unordered`], which keeps
+    /// every entry that verifies on any branch and reports forks, gaps and
+    /// entries that fail verification in [`AuditChain::warnings`] rather than
+    /// failing the whole log. The head is remembered in the [`TrustStore`],
+    /// and a later read that no longer lists it, because it was deleted,
+    /// fails with [`Error::Rollback`] until [`Self::reset_audit_head`].
     pub async fn audit_log(&self, vault: &VaultRef) -> Result<AuditChain> {
         let pinned = self.trust.audit_high_water(vault).await?;
         let chain = self.load_audit_log(vault, pinned).await?;

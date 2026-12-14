@@ -1538,6 +1538,26 @@ impl TursoTrustStore {
         harden_db_files(&self.path)
     }
 
+    async fn replace_audit_high_water_inner(
+        &self,
+        vault: &VaultRef,
+        head: Option<(u64, [u8; 32])>,
+    ) -> Result<()> {
+        {
+            let _busy = self.busy.lock().await;
+            exec_with(
+                &self.conn,
+                "DELETE FROM audit_heads WHERE vault = ?1",
+                vec![text(vault.as_str())],
+            )
+            .await?;
+        }
+        match head {
+            Some(head) => self.set_audit_high_water_inner(vault, head).await,
+            None => harden_db_files(&self.path),
+        }
+    }
+
     async fn revocations_inner(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
         let rows = self
             .rows(
@@ -2702,6 +2722,14 @@ impl RollbackStore for TursoTrustStore {
         self.set_audit_high_water_inner(vault, head).await
     }
 
+    async fn replace_audit_high_water(
+        &self,
+        vault: &VaultRef,
+        head: Option<(u64, [u8; 32])>,
+    ) -> Result<()> {
+        self.replace_audit_high_water_inner(vault, head).await
+    }
+
     async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
         self.revocations_inner(did).await
     }
@@ -3580,6 +3608,16 @@ mod tests {
             store.audit_high_water(&vault).await.unwrap(),
             Some((2, [3; 32]))
         );
+        store
+            .replace_audit_high_water(&vault, Some((1, [1; 32])))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.audit_high_water(&vault).await.unwrap(),
+            Some((1, [1; 32]))
+        );
+        store.replace_audit_high_water(&vault, None).await.unwrap();
+        assert_eq!(store.audit_high_water(&vault).await.unwrap(), None);
     }
 
     #[tokio::test]

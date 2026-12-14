@@ -1726,6 +1726,19 @@ impl RollbackStore for MemoryTrust {
         Ok(())
     }
 
+    async fn replace_audit_high_water(
+        &self,
+        vault: &VaultRef,
+        head: Option<(u64, [u8; 32])>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().expect("lock");
+        match head {
+            Some(head) => state.audits.insert(vault.clone(), head),
+            None => state.audits.remove(vault),
+        };
+        Ok(())
+    }
+
     async fn revocations(&self, did: &str) -> Result<BTreeSet<crate::keys::DeviceId>> {
         Ok(self.revocations_inner(did))
     }

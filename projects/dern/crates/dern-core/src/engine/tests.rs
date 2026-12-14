@@ -4630,6 +4630,7 @@ async fn team_audit_log_multi_member_verify_and_siem_export() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario, read top to bottom
 async fn audit_log_survives_duplicate_seq_and_deleted_entries() {
     use crate::audit_log::{AuditAction, AuditEntry};
     use crate::records::AuthorRef;
@@ -4677,12 +4678,12 @@ async fn audit_log_survives_duplicate_seq_and_deleted_entries() {
             .unwrap();
     }
     let forked = alice.audit_log(&team).await.unwrap();
-    assert_eq!(forked.len(), 2);
+    assert_eq!(forked.len(), 3, "both entries at seq 1 are kept");
     assert_eq!(forked.warnings().len(), 1, "{:?}", forked.warnings());
     assert_eq!(
-        bob.audit_log(&team).await.unwrap().entries(),
-        forked.entries(),
-        "every reader chooses the same branch"
+        bob.audit_log(&team).await.unwrap().head(),
+        forked.head(),
+        "every reader appends on the same head"
     );
 
     // Appending, exporting and verifying keep working.
@@ -4698,45 +4699,83 @@ async fn audit_log_survives_duplicate_seq_and_deleted_entries() {
             .unwrap()
             .lines()
             .count(),
-        3
+        4
     );
 
-    // Deleting a middle entry: a reader that verified the log before reports
-    // the deletion, yet can still record events.
-    let winner = &forked.entries()[1];
-    let winner_repo = winner.actor.did.clone();
-    net.tamper(&team, &winner_repo, |recs| {
+    // Deleting a middle entry: the entries after it stay, every reader sees
+    // the gap, and the next entry extends the log after it.
+    let winner = forked.head().unwrap().clone();
+    net.tamper(&team, &winner.actor.did, |recs| {
         recs.remove(&(nsid::AUDIT_LOG.to_owned(), AuditEntry::rkey_for(1)));
     });
-    assert!(matches!(
-        alice.audit_log(&team).await,
-        Err(Error::Rollback(_))
-    ));
-    alice
+    let gapped = alice.audit_log(&team).await.unwrap();
+    assert!(!gapped.entries().contains(&winner));
+    assert!(gapped.entries().contains(&appended));
+    assert!(
+        gapped
+            .warnings()
+            .iter()
+            .any(|w| w.contains("seq 2") && w.contains("deleted")),
+        "{:?}",
+        gapped.warnings()
+    );
+    let after_gap = alice
         .append_audit_event(&team, AuditAction::ItemExported, None, BTreeMap::new())
         .await
         .unwrap();
-    assert!(matches!(
-        alice.audit_log(&team).await,
-        Err(Error::Rollback(_))
-    ));
+    assert_eq!(after_gap.seq, 3);
+    assert_eq!(
+        after_gap.prev_hash.as_ref().unwrap().as_slice(),
+        appended.entry_hash().as_slice()
+    );
 
-    // A reader that never saw the deleted entry gets what remains, with the
-    // orphaned entries reported.
+    // A reader that never saw the deleted entry gets every remaining entry,
+    // with the gap reported.
     let (carol, _) = account(&net, "did:plc:carol").await;
     introduce(&alice, &carol).await;
     alice
         .share(&team, "did:plc:carol", Role::Reader, None)
         .await
         .unwrap();
-    let gapped = carol.audit_log(&team).await.unwrap();
-    assert_ne!(&gapped.entries()[1], winner);
+    let seen_by_carol = carol.audit_log(&team).await.unwrap();
+    assert_eq!(
+        seen_by_carol.entries(),
+        alice.audit_log(&team).await.unwrap().entries()
+    );
     assert!(
-        gapped
+        seen_by_carol
             .warnings()
             .iter()
-            .any(|w| w.contains("seq 2") && w.contains("not on the verified chain"))
+            .any(|w| w.contains("deleted"))
     );
+
+    // Deleting the newest entry is a rollback for a reader that verified it,
+    // which persists, even across appends, until the operator accepts the
+    // log as it now stands.
+    net.tamper(&team, "did:plc:alice", |recs| {
+        recs.remove(&(nsid::AUDIT_LOG.to_owned(), AuditEntry::rkey_for(3)));
+    });
+    assert!(matches!(
+        alice.audit_log(&team).await,
+        Err(Error::Rollback(_))
+    ));
+    bob.append_audit_event(&team, AuditAction::ItemAccessed, None, BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice.audit_log(&team).await,
+        Err(Error::Rollback(_))
+    ));
+    alice
+        .append_audit_event(&team, AuditAction::ItemAccessed, None, BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice.export_audit_jsonl(&team).await,
+        Err(Error::Rollback(_))
+    ));
+    let accepted = alice.reset_audit_head(&team).await.unwrap();
+    assert_eq!(alice.audit_log(&team).await.unwrap(), accepted);
 }
 
 #[tokio::test]

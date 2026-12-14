@@ -370,6 +370,7 @@ dern audit-log append Team itemAccessed --target item-1 --meta client=cli
 dern audit-log verify Team
 dern audit-log list Team --limit 20
 dern audit-log export Team --out-file audit.jsonl
+dern audit-log reset-head Team                  # accept the log after a reported deletion
 
 
 # OIDC workload identity federation & Kubernetes External Secrets

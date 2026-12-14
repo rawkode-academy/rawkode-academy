@@ -40,6 +40,13 @@ pub enum AuditLogCommand {
         #[arg(long = "out-file", short = 'o')]
         out_file: Option<PathBuf>,
     },
+    /// Accept the vault's audit log as it now stands after a reported
+    /// rollback (an entry this device verified before was deleted) has been
+    /// looked into, so list, verify and export work again.
+    ResetHead {
+        /// Vault name or reference.
+        vault: String,
+    },
     /// Append a signed, hash-chained audit event to a vault's audit log.
     Append {
         /// Vault name or reference.
@@ -68,6 +75,7 @@ pub async fn run(ctx: &Ctx, cmd: AuditLogCommand) -> Result<i32> {
         AuditLogCommand::Export { vault, out_file } => {
             export_chain(ctx, &engine, &vault, out_file.as_deref()).await
         }
+        AuditLogCommand::ResetHead { vault } => reset_head(ctx, &engine, &vault).await,
         AuditLogCommand::Append {
             vault,
             action,
@@ -196,6 +204,32 @@ async fn export_chain(
         print_json(&serde_json::Value::Array(records))?;
     } else {
         print!("{jsonl}");
+    }
+    Ok(0)
+}
+
+async fn reset_head(ctx: &Ctx, engine: &crate::context::DernEngine, vault: &str) -> Result<i32> {
+    let vref = resolve_vault(engine, vault).await?;
+    let chain = engine.reset_audit_head(&vref).await?;
+    print_warnings(chain.warnings());
+    let head_hash = chain.head_hash().map(|h| hex(&h));
+    let head_seq = chain.head().map(|e| e.seq);
+    if ctx.is_json() {
+        print_json(&serde_json::json!({
+            "vault": chain.vault(),
+            "entryCount": chain.len(),
+            "headSeq": head_seq,
+            "headHash": head_hash,
+            "warnings": chain.warnings(),
+        }))?;
+    } else {
+        println!(
+            "Accepted {} audit entry(ies) for {} as they now stand (head seq={:?}, hash={}).",
+            chain.len(),
+            sanitize_terminal(chain.vault()),
+            head_seq,
+            head_hash.as_deref().unwrap_or("-"),
+        );
     }
     Ok(0)
 }

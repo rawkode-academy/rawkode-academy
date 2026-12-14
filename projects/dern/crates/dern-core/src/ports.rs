@@ -616,6 +616,13 @@ pub trait RollbackStore: Send + Sync {
     /// is ignored; an equal one replaces it, since a fork at the head may
     /// resolve the other way once both branches are seen.
     async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()>;
+    /// Replaces the stored audit head, even with a lower `seq`, or forgets
+    /// it with `None`. Only for an operator accepting a reported deletion.
+    async fn replace_audit_high_water(
+        &self,
+        vault: &VaultRef,
+        head: Option<(u64, [u8; 32])>,
+    ) -> Result<()>;
     /// Device revocations seen for an account, kept even if the PDS later
     /// hides them.
     async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>>;

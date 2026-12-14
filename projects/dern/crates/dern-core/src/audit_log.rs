@@ -7,10 +7,11 @@
 //!
 //! Entries live in each author's own repository, so nothing stops two members
 //! writing the same `seq`, or one deleting an entry of their own. When reading
-//! the log, [`AuditChain::verify_unordered`] follows the hash links from the
-//! genesis entry and picks one branch deterministically. Entries that fail
-//! verification, conflict with the chosen branch, or follow a missing entry
-//! are reported as warnings instead of rejecting the whole log.
+//! the log, [`AuditChain::verify_unordered`] keeps every entry that verifies,
+//! whatever branch it is on, and reports forks, gaps left by deleted entries,
+//! and entries that fail verification as warnings instead of rejecting the
+//! whole log. No member can push another member's entries out of the log, and
+//! a reader that verified a head before refuses a log that no longer lists it.
 //!
 //! An entry is checked against the signer's validity now, not at the time it
 //! claims, since that time is the signer's own word. An entry signed by a
@@ -226,6 +227,9 @@ pub struct SiemAuditRecord {
 pub struct AuditChain {
     vault: String,
     entries: Vec<AuditEntry>,
+    /// Index in `entries` of the entry the next one chains onto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<usize>,
     /// Listed entries left out of the chain, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
@@ -314,6 +318,11 @@ fn check_entry(
     })
 }
 
+/// Most entries a missing stretch of the log may span and still be bridged
+/// when choosing the head to append on. Entries after a longer gap are still
+/// listed; only new appends do not continue from them.
+pub const MAX_AUDIT_GAP: u64 = 1024;
+
 /// One verified entry in [`AuditTree`].
 struct AuditNode {
     entry: AuditEntry,
@@ -328,12 +337,21 @@ struct AuditNode {
     depth: usize,
 }
 
+impl AuditNode {
+    fn counts(&self) -> bool {
+        self.depth > 0
+    }
+}
+
 /// Verified entries linked by `prev_hash`, for [`AuditChain::verify_unordered`].
 #[derive(Default)]
 struct AuditTree {
     nodes: Vec<AuditNode>,
     by_hash: BTreeMap<EntryHash, usize>,
+    /// Genesis entries (`seq == 0`).
     roots: Vec<usize>,
+    /// Entries whose predecessor is not among the verified entries.
+    detached: Vec<usize>,
 }
 
 impl AuditTree {
@@ -362,6 +380,8 @@ impl AuditTree {
                     {
                         self.nodes[i].parent = Some(parent);
                         self.nodes[parent].children.push(i);
+                    } else {
+                        self.detached.push(i);
                     }
                 }
             }
@@ -370,17 +390,12 @@ impl AuditTree {
 
     /// Entries up to one this reader verified before count whoever signed
     /// them: they were accepted while their signer was in good standing.
-    /// Returns whether that entry is still listed and linked all the way back
-    /// to a genesis entry.
-    fn confirm_ancestors(&mut self, hash: &EntryHash) -> bool {
+    fn confirm_ancestors(&mut self, hash: &EntryHash) {
         let mut at = self.by_hash.get(hash).copied();
-        let mut last = None;
         while let Some(i) = at {
             self.nodes[i].pinned = true;
-            last = Some(i);
             at = self.nodes[i].parent;
         }
-        last.is_some_and(|i| self.nodes[i].entry.seq == 0)
     }
 
     /// Children first: an entry counts if it is confirmed, pinned, or a
@@ -402,49 +417,98 @@ impl AuditTree {
         }
     }
 
-    fn best(&self, candidates: &[usize]) -> Option<usize> {
-        candidates
-            .iter()
-            .copied()
-            .filter(|&i| self.nodes[i].depth > 0)
-            .max_by(|&a, &b| {
-                let (a, b) = (&self.nodes[a], &self.nodes[b]);
-                a.depth.cmp(&b.depth).then_with(|| b.hash.cmp(&a.hash))
-            })
+    /// The highest `seq` the longest counted branch from entry `i` reaches.
+    fn reach(&self, i: usize) -> u64 {
+        let node = &self.nodes[i];
+        node.entry
+            .seq
+            .saturating_add(u64::try_from(node.depth).unwrap_or(u64::MAX))
+            .saturating_sub(1)
     }
 
-    fn choose(&self) -> Vec<usize> {
-        let mut path = Vec::new();
-        let mut next = self.best(&self.roots);
-        while let Some(i) = next {
-            path.push(i);
-            next = self.best(&self.nodes[i].children);
+    /// The entry to append on. Starting before genesis, each step moves to
+    /// the counted entry that reaches the highest `seq`, and the lowest hash
+    /// on a tie, among the children of the current entry and the entries
+    /// that follow a missing one within [`MAX_AUDIT_GAP`] after it. So where
+    /// an entry was deleted, new entries extend the log after the gap
+    /// instead of forking it there, and every reader picks the same head.
+    fn head(&self) -> Option<usize> {
+        let mut tip: Option<usize> = None;
+        loop {
+            let (children, first) = match tip {
+                None => (&self.roots, 0),
+                Some(t) => (
+                    &self.nodes[t].children,
+                    self.nodes[t].entry.seq.saturating_add(1),
+                ),
+            };
+            let across_gap = self.detached.iter().copied().filter(|&i| {
+                let seq = self.nodes[i].entry.seq;
+                seq >= first && seq - first <= MAX_AUDIT_GAP
+            });
+            let next = children
+                .iter()
+                .copied()
+                .chain(across_gap)
+                .filter(|&i| self.nodes[i].counts())
+                .max_by(|&a, &b| {
+                    self.reach(a)
+                        .cmp(&self.reach(b))
+                        .then_with(|| self.nodes[b].hash.cmp(&self.nodes[a].hash))
+                });
+            match next {
+                Some(next) => tip = Some(next),
+                None => return tip,
+            }
         }
-        path
     }
 
-    fn off_path_warnings(&self, path: &[usize]) -> Vec<String> {
-        let on_path: BTreeSet<usize> = path.iter().copied().collect();
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !on_path.contains(i))
-            .map(|(_, node)| {
-                let reason = match node.standing {
-                    Standing::Unconfirmed(why) if node.depth == 0 => {
-                        format!("it was {why}, and no later entry confirms it")
-                    }
-                    _ => "it conflicts with another entry at that seq or follows a missing entry"
-                        .to_owned(),
+    /// Warnings about entries left out, entries whose predecessor is missing,
+    /// and sequence numbers that hold more than one entry.
+    fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut by_seq: BTreeMap<u64, usize> = BTreeMap::new();
+        for node in &self.nodes {
+            let short = &hex(&node.hash)[..16];
+            if !node.counts() {
+                let Standing::Unconfirmed(why) = node.standing else {
+                    continue;
                 };
-                format!(
-                    "audit entry seq {} by {} ({}) is not on the verified chain: {reason}",
-                    node.entry.seq,
-                    node.entry.actor.did,
-                    &hex(&node.hash)[..16],
-                )
-            })
-            .collect()
+                warnings.push(format!(
+                    "audit entry seq {} by {} ({short}) is left out: it was {why}, \
+                     and no later entry confirms it",
+                    node.entry.seq, node.entry.actor.did,
+                ));
+                continue;
+            }
+            *by_seq.entry(node.entry.seq).or_default() += 1;
+        }
+        for &i in &self.detached {
+            let node = &self.nodes[i];
+            if !node.counts() {
+                continue;
+            }
+            let prev = prev_hash_of(&node.entry).map_or_else(String::new, |h| hex(&h));
+            warnings.push(format!(
+                "audit entry seq {} by {} ({}) follows entry {} at seq {}, which is not \
+                 among the verified entries: it was deleted, never published, or failed \
+                 verification",
+                node.entry.seq,
+                node.entry.actor.did,
+                &hex(&node.hash)[..16],
+                &prev[..16.min(prev.len())],
+                node.entry.seq.saturating_sub(1),
+            ));
+        }
+        for (seq, count) in by_seq {
+            if count > 1 {
+                warnings.push(format!(
+                    "audit log holds {count} entries at seq {seq}: members appended at once, \
+                     or one forked the log"
+                ));
+            }
+        }
+        warnings
     }
 }
 
@@ -462,6 +526,7 @@ impl AuditChain {
         Self {
             vault: vault.into(),
             entries: Vec::new(),
+            head: None,
             warnings: Vec::new(),
         }
     }
@@ -472,7 +537,9 @@ impl AuditChain {
         &self.vault
     }
 
-    /// All entries in chronological sequence order (`0..len`).
+    /// Every verified entry, ordered by `seq` and then entry hash. A log
+    /// read with [`Self::verify_unordered`] may hold two entries at one `seq`
+    /// (a fork) or skip one (a deleted entry); [`Self::warnings`] says where.
     #[must_use]
     pub fn entries(&self) -> &[AuditEntry] {
         &self.entries
@@ -496,9 +563,10 @@ impl AuditChain {
         self.entries.is_empty()
     }
 
-    /// Listed entries that were left out of the chain, and why: entries that
-    /// failed verification, conflict with the chosen branch, or follow an
-    /// entry that is missing.
+    /// What is wrong with the listed log: entries that failed verification
+    /// or that no current member confirms (left out), entries whose
+    /// predecessor is missing, and sequence numbers holding more than one
+    /// entry.
     #[must_use]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -509,22 +577,22 @@ impl AuditChain {
         self.warnings.extend(warnings);
     }
 
-    /// Most recent entry in the chain, if non-empty.
+    /// The entry the next appended entry chains onto, if any.
     #[must_use]
     pub fn head(&self) -> Option<&AuditEntry> {
-        self.entries.last()
+        self.head.and_then(|i| self.entries.get(i))
     }
 
     /// SHA-256 digest of the chain head, if non-empty.
     #[must_use]
     pub fn head_hash(&self) -> Option<[u8; 32]> {
-        self.entries.last().map(AuditEntry::entry_hash)
+        self.head().map(AuditEntry::entry_hash)
     }
 
     /// Next expected sequence number (`0` for an empty chain).
     #[must_use]
     pub fn next_seq(&self) -> u64 {
-        u64::try_from(self.entries.len()).unwrap_or(u64::MAX)
+        self.head().map_or(0, |e| e.seq.saturating_add(1))
     }
 
     /// Appends and ML-DSA-65 signs a new entry chained onto the current head.
@@ -552,9 +620,14 @@ impl AuditChain {
                 format!("metadata exceeds {MAX_AUDIT_METADATA_ENTRIES} entries"),
             ));
         }
-        let seq = u64::try_from(self.entries.len())
-            .map_err(|_| Error::Protocol("audit log sequence overflow".into()))?;
-        let prev_hash = self.entries.last().map(|e| Bytes::from(e.entry_hash()));
+        let seq = match self.head() {
+            None => 0,
+            Some(head) => head
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| Error::Protocol("audit log sequence overflow".into()))?,
+        };
+        let prev_hash = self.head().map(|e| Bytes::from(e.entry_hash()));
         let mut entry = AuditEntry {
             ty: types::AUDIT_LOG.into(),
             vault: self.vault.clone(),
@@ -568,8 +641,13 @@ impl AuditChain {
             sig: Bytes::default(),
         };
         entry.sig = signer.sign(entry.transcript().as_bytes());
-        self.entries.push(entry);
-        Ok(self.entries.last().expect("entry was just pushed"))
+        let hash = entry.entry_hash();
+        let at = self
+            .entries
+            .partition_point(|e| (e.seq, e.entry_hash()) < (seq, hash));
+        self.entries.insert(at, entry);
+        self.head = Some(at);
+        Ok(&self.entries[at])
     }
 
     /// Strictly verifies `entries` in the exact slice order supplied:
@@ -616,30 +694,35 @@ impl AuditChain {
         Ok(Self {
             vault: vault.to_owned(),
             entries: entries.to_vec(),
+            head: entries.len().checked_sub(1),
             warnings: Vec::new(),
         })
     }
 
-    /// Rebuilds the chain from entries listed in any order, across every
-    /// member's repository.
+    /// Rebuilds the log from entries listed in any order, across every
+    /// member's repository, keeping every entry that verifies.
     ///
     /// Entries that fail [`Self::verify`]'s per-entry checks are left out.
-    /// The rest form a tree through their `prev_hash` links. An entry signed
-    /// by a device revoked since, or by an actor not in `members` (the
-    /// vault's current members), counts only if an entry from a current
-    /// member's active device follows it, or if it is part of the chain up to
-    /// `pinned`. Starting at a genesis entry, each step takes the next entry
-    /// with the longest counted branch below it, and the lowest entry hash on
-    /// a tie, so every reader chooses the same chain. A duplicate `seq` from
-    /// two members appending at once, or an entry whose predecessor was
-    /// deleted, therefore costs only the entries off the chosen chain, which
-    /// are reported in [`Self::warnings`].
+    /// The rest are linked through their `prev_hash`. An entry signed by a
+    /// device revoked since, or by an actor not in `members` (the vault's
+    /// current members), counts only if an entry from a current member's
+    /// active device follows it, or if it is part of the chain up to
+    /// `pinned`; otherwise it is left out. Every other entry is kept, so no
+    /// member can push another member's entries out of the log: two entries
+    /// at one `seq` (members appending at once, or a fork) are both kept, and
+    /// entries after a deleted one are kept. [`Self::warnings`] reports each
+    /// fork, gap and left-out entry.
+    ///
+    /// The head that new entries chain onto follows the longest counted
+    /// branch from genesis, the lowest entry hash on a tie, and continues
+    /// across a gap of up to [`MAX_AUDIT_GAP`] missing entries, so every
+    /// reader appends on the same entry.
     ///
     /// `pinned` is the head `(seq, entry hash)` this reader verified before.
-    /// If that entry, or one before it, is no longer listed, or the chain is
-    /// now shorter than it, entries were deleted: the log is refused with
-    /// [`Error::Rollback`]. The pinned entry may sit on a losing branch of a
-    /// fork, since a concurrent append can resolve either way.
+    /// If that entry is no longer listed, it was deleted, and nothing later
+    /// would show it was ever there: the log is refused with
+    /// [`Error::Rollback`]. A listed entry that no longer verifies is not a
+    /// deletion; it is reported like any other.
     pub fn verify_unordered(
         vault: &str,
         entries: Vec<AuditEntry>,
@@ -649,6 +732,13 @@ impl AuditChain {
     ) -> Result<Self> {
         if vault.trim().is_empty() {
             return Err(Error::malformed("audit chain", "vault must not be empty"));
+        }
+        if let Some((seq, hash)) = pinned
+            && !entries.iter().any(|e| e.entry_hash() == hash)
+        {
+            return Err(Error::Rollback(format!(
+                "audit log of {vault} no longer holds entry seq {seq} verified before"
+            )));
         }
         let mut warnings = Vec::new();
         let mut tree = AuditTree::default();
@@ -665,30 +755,24 @@ impl AuditChain {
             }
         }
         tree.link();
-        if let Some((seq, hash)) = pinned
-            && !tree.confirm_ancestors(&hash)
-        {
-            return Err(Error::Rollback(format!(
-                "audit log of {vault} no longer holds entry seq {seq} verified before, \
-                 or an entry before it"
-            )));
+        if let Some((_, hash)) = pinned {
+            tree.confirm_ancestors(&hash);
         }
         tree.measure();
-        let path = tree.choose();
-        if let Some((seq, _)) = pinned
-            && u64::try_from(path.len()).unwrap_or(u64::MAX) <= seq
-        {
-            return Err(Error::Rollback(format!(
-                "audit log of {vault} is shorter than the seq {seq} verified before"
-            )));
-        }
-        warnings.extend(tree.off_path_warnings(&path));
-        let mut nodes: Vec<Option<AuditEntry>> =
-            tree.nodes.into_iter().map(|n| Some(n.entry)).collect();
-        let entries = path.into_iter().filter_map(|i| nodes[i].take()).collect();
+        warnings.extend(tree.warnings());
+        let head_hash = tree.head().map(|i| tree.nodes[i].hash);
+        let mut kept: Vec<(u64, EntryHash, AuditEntry)> = tree
+            .nodes
+            .into_iter()
+            .filter(AuditNode::counts)
+            .map(|n| (n.entry.seq, n.hash, n.entry))
+            .collect();
+        kept.sort_by_key(|(seq, hash, _)| (*seq, *hash));
+        let head = head_hash.and_then(|h| kept.iter().position(|(_, hash, _)| *hash == h));
         Ok(Self {
             vault: vault.to_owned(),
-            entries,
+            entries: kept.into_iter().map(|(_, _, e)| e).collect(),
+            head,
             warnings,
         })
     }
@@ -968,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_unordered_resolves_forks_and_reports_orphans() {
+    fn verify_unordered_keeps_both_sides_of_a_fork() {
         let alice = Actor::new("did:plc:alice");
         let bob = Actor::new("did:plc:bob");
         let accounts = BTreeMap::from([
@@ -982,8 +1066,8 @@ mod tests {
         let left_entry = left.entries()[1].clone();
         let right_entry = right.entries()[1].clone();
 
-        // Two entries with the same seq: one wins, by the lower hash, in any
-        // listing order, and the other is reported.
+        // Two entries with the same seq are both kept, in any listing order,
+        // and the fork is reported. The head is the lower hash.
         let listed = vec![
             right_entry.clone(),
             genesis.entries()[0].clone(),
@@ -997,36 +1081,100 @@ mod tests {
             AuditChain::verify_unordered(VAULT, reversed, &accounts, &members, None).unwrap(),
             chain
         );
-        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.len(), 3);
+        assert!(chain.entries().contains(&left_entry));
+        assert!(chain.entries().contains(&right_entry));
         assert_eq!(chain.warnings().len(), 1);
+        assert!(chain.warnings()[0].contains("2 entries at seq 1"));
         let winner = if left_entry.entry_hash() < right_entry.entry_hash() {
             &left_entry
         } else {
             &right_entry
         };
-        assert_eq!(&chain.entries()[1], winner);
+        assert_eq!(chain.head(), Some(winner));
+        assert_eq!(chain.next_seq(), 2);
 
-        // The longer branch wins whatever the hashes.
+        // A longer branch moves the head, but the other branch stays listed:
+        // no member can push another member's entries out of the log.
         let loser = if winner == &left_entry { &right } else { &left };
-        let extended = append_on(loser, &bob, 102);
+        let extended = append_on(&append_on(loser, &bob, 102), &bob, 103);
         let mut listed = extended.entries().to_vec();
         listed.push(winner.clone());
         let chain = AuditChain::verify_unordered(VAULT, listed, &accounts, &members, None).unwrap();
-        assert_eq!(chain.entries(), extended.entries());
-        assert!(AuditChain::verify(VAULT, chain.entries(), &accounts).is_ok());
-
-        // A deleted middle entry drops only the entries after it.
-        let gapped = vec![extended.entries()[0].clone(), extended.entries()[2].clone()];
-        let chain = AuditChain::verify_unordered(VAULT, gapped, &accounts, &members, None).unwrap();
-        assert_eq!(chain.len(), 1);
-        assert_eq!(chain.warnings().len(), 1);
+        assert_eq!(chain.len(), 5);
+        assert!(chain.entries().contains(winner));
+        assert_eq!(chain.head(), extended.head());
+        assert!(chain.to_jsonl().contains(&hex(&winner.entry_hash())));
 
         // An entry that fails verification is reported, not fatal.
         let mut forged = extended.entries().to_vec();
-        forged[2].target = Some("forged".into());
+        forged[3].target = Some("forged".into());
         let chain = AuditChain::verify_unordered(VAULT, forged, &accounts, &members, None).unwrap();
-        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.len(), 3);
         assert!(chain.warnings()[0].contains("rejected"));
+    }
+
+    #[test]
+    fn verify_unordered_keeps_entries_after_a_deleted_one_and_appends_past_the_gap() {
+        let alice = Actor::new("did:plc:alice");
+        let bob = Actor::new("did:plc:bob");
+        let accounts = BTreeMap::from([
+            (alice.did.clone(), alice.verified.clone()),
+            (bob.did.clone(), bob.verified.clone()),
+        ]);
+        let members: BTreeSet<String> = accounts.keys().cloned().collect();
+        let mut log = append_on(&AuditChain::new(VAULT), &alice, 100);
+        log = append_on(&log, &bob, 101);
+        log = append_on(&log, &bob, 102);
+        log = append_on(&log, &alice, 103);
+        log = append_on(&log, &alice, 104);
+        let all = log.entries().to_vec();
+
+        // Bob deletes both of his entries: Alice's later entries stay, and
+        // the gap is reported.
+        let gapped = vec![all[0].clone(), all[3].clone(), all[4].clone()];
+        let chain =
+            AuditChain::verify_unordered(VAULT, gapped.clone(), &accounts, &members, None).unwrap();
+        assert_eq!(chain.entries(), gapped.as_slice());
+        assert!(
+            chain
+                .warnings()
+                .iter()
+                .any(|w| w.contains("seq 3") && w.contains("deleted")),
+            "{:?}",
+            chain.warnings()
+        );
+
+        // The next entry extends the log after the gap instead of forking it.
+        assert_eq!(chain.head(), Some(&all[4]));
+        let next = append_on(&chain, &alice, 105);
+        assert_eq!(next.head().unwrap().seq, 5);
+        assert_eq!(
+            next.head().unwrap().prev_hash.as_ref().unwrap().as_slice(),
+            all[4].entry_hash().as_slice()
+        );
+
+        // Even the genesis entry can be missing.
+        let chain =
+            AuditChain::verify_unordered(VAULT, all[1..].to_vec(), &accounts, &members, None)
+                .unwrap();
+        assert_eq!(chain.len(), 4);
+        assert_eq!(chain.head(), Some(&all[4]));
+
+        // A gap wider than MAX_AUDIT_GAP is not bridged, but its entries are
+        // still listed.
+        let mut far = AuditChain::new(VAULT);
+        far.entries.push(all[4].clone());
+        far.entries[0].seq = MAX_AUDIT_GAP + 10;
+        far.entries[0].sig = alice
+            .dev
+            .signer()
+            .sign(far.entries[0].transcript().as_bytes());
+        let mut listed = all[..2].to_vec();
+        listed.push(far.entries[0].clone());
+        let chain = AuditChain::verify_unordered(VAULT, listed, &accounts, &members, None).unwrap();
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain.head(), Some(&all[1]));
     }
 
     fn revoked(actor: &Actor) -> VerifiedAccount {
@@ -1165,23 +1313,42 @@ mod tests {
             Err(Error::Rollback(_))
         ));
 
+        // Bob cannot hide it by forking before it and appending a longer
+        // branch either: the pinned entry stays in the log.
+        let fork = append_on(&append_on(&first, &bob, 102), &bob, 103);
+        let mut listed = fork.entries().to_vec();
+        listed.push(all[1].clone());
+        let chain =
+            AuditChain::verify_unordered(VAULT, listed, &accounts, &members, pinned).unwrap();
+        assert!(chain.entries().contains(&all[1]));
+        assert!(chain.to_jsonl().contains(&hex(&all[1].entry_hash())));
+
         // Alice deletes the middle of a longer log: the pinned entry is still
-        // listed, but no longer on a chain from genesis.
+        // listed, so the deletion shows as a gap rather than a rollback.
         let third = append_on(&second, &alice, 102);
         let head = third.head().unwrap();
         let pinned = Some((head.seq, head.entry_hash()));
         let gapped = vec![third.entries()[0].clone(), third.entries()[2].clone()];
-        assert!(matches!(
-            AuditChain::verify_unordered(VAULT, gapped, &accounts, &members, pinned),
-            Err(Error::Rollback(_))
-        ));
+        let chain =
+            AuditChain::verify_unordered(VAULT, gapped.clone(), &accounts, &members, pinned)
+                .unwrap();
+        assert_eq!(chain.entries(), gapped.as_slice());
+        assert!(chain.warnings().iter().any(|w| w.contains("deleted")));
+
+        // A listed entry that no longer verifies, because its signer's
+        // account cannot be verified now, is reported, not a rollback.
+        let alice_only = BTreeMap::from([(alice.did.clone(), alice.verified.clone())]);
+        let pinned = Some((1, all[1].entry_hash()));
+        let chain = AuditChain::verify_unordered(VAULT, all.clone(), &alice_only, &members, pinned)
+            .unwrap();
+        assert_eq!(chain.entries(), &all[..1]);
+        assert!(chain.warnings()[0].contains("rejected"));
 
         // An entry seen before stays on the chain even if its signer has
         // since left the vault.
-        let alice_only = BTreeSet::from([alice.did.clone()]);
-        let pinned = Some((1, second.entries()[1].entry_hash()));
+        let alice_members = BTreeSet::from([alice.did.clone()]);
         let chain =
-            AuditChain::verify_unordered(VAULT, all, &accounts, &alice_only, pinned).unwrap();
+            AuditChain::verify_unordered(VAULT, all, &accounts, &alice_members, pinned).unwrap();
         assert_eq!(chain.entries(), second.entries());
     }
 }
