@@ -50,15 +50,16 @@ reports.
 
 CI runs the cuenv pipelines in `env.cue`: `pullRequest` and `default` run
 `fmt`, `clippy`, `test`, `deny`, `desktopTauriDeny`, `quint`, `build`,
-`iosBindings` and `desktopTauri`; `devnet` and `fuzz` run as their own jobs;
-`advisories` runs `deny` and `desktopTauriDeny` daily. `iosBindings` fails
-when `ios/Generated` differs from what `scripts/ios.sh --bindings-only`
-generates, so commit the regenerated bindings with any change to a
-`dern-mobile` export. `desktopTauri` lints and tests the Tauri command layer
-in `apps/desktop/src-tauri`, which is its own workspace, without the
-`tauri-desktop` feature (that needs WebKitGTK); the backend it wraps,
-`crates/dern-desktop-core`, is tested by `test`. Run the first three before
-every commit:
+`iosBindings`, `desktopTauri` and `desktopTauriShell`; `devnet` and `fuzz`
+run as their own jobs; `advisories` runs `deny` and `desktopTauriDeny`
+daily. `iosBindings` fails when `ios/Generated` differs from what
+`scripts/ios.sh --bindings-only` generates, so commit the regenerated
+bindings with any change to a `dern-mobile` export. `desktopTauri` lints and
+tests the Tauri command layer in `apps/desktop/src-tauri`, which is its own
+workspace, without the `tauri-desktop` feature; `desktopTauriShell` repeats
+it with the feature in the flake's Linux `tauri` shell, which adds WebKitGTK
+(`nix develop .#tauri`). The backend they wrap, `crates/dern-desktop-core`,
+is tested by `test`. Run the first three before every commit:
 
 ```sh
 cuenv task fmt        # cargo fmt --all --check

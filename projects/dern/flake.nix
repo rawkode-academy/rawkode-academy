@@ -184,6 +184,22 @@
             }
           );
         }
+        # The Tauri shell (apps/desktop/src-tauri with the tauri-desktop
+        # feature) links WebKitGTK, which the default shell leaves out. CI's
+        # desktopTauriShell task lints and tests it here.
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          tauri = pkgs.mkShell {
+            packages = [
+              rustToolchain
+              pkgs.pkg-config
+              pkgs.webkitgtk_4_1
+              pkgs.gtk3
+              pkgs.libsoup_3
+              pkgs.openssl
+              pkgs.glib
+            ];
+          };
+        }
       );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);

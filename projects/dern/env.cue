@@ -156,7 +156,7 @@ ci: pipelines: {
 	// bindings and the Tauri desktop backend, which sits outside the workspace.
 	pullRequest: {
 		when: pullRequest: true
-		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri]
+		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri, _t.desktopTauriShell]
 	}
 	default: {
 		when: {
@@ -164,7 +164,7 @@ ci: pipelines: {
 			defaultBranch: true
 			manual:        true
 		}
-		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri]
+		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri, _t.desktopTauriShell]
 	}
 
 	// Slower layers get their own jobs so they run alongside the checks.
@@ -282,6 +282,16 @@ tasks: {
 		description: "Lint and test the Tauri desktop backend without the WebView shell"
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", "cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml"]
+		inputs: list.Concat([_rust, ["apps/desktop/src-tauri/**"]])
+	}
+
+	// The same checks with the tauri-desktop feature, which compiles the
+	// window, the event wiring and the quit hook. It needs WebKitGTK, so it
+	// runs in the flake's tauri shell (Linux only).
+	desktopTauriShell: schema.#Task & {
+		description: "Lint and test the Tauri desktop shell with WebKitGTK"
+		command:     "nix"
+		args: ["develop", "--accept-flake-config", ".#tauri", "-c", "bash", "-euo", "pipefail", "-c", "cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --features tauri-desktop -- -D warnings && cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri-desktop"]
 		inputs: list.Concat([_rust, ["apps/desktop/src-tauri/**"]])
 	}
 
