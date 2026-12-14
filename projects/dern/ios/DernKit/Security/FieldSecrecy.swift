@@ -10,8 +10,10 @@ import Foundation
 /// field, including any key this client has never seen, is secret.
 public enum FieldSecrecy {
     /// Keys that are not secret when no type spec decides. This must stay
-    /// identical to the allowlist in `is_secret_field_key`; a key missing
-    /// here only makes a field masked, never exposed.
+    /// identical to `NON_SECRET_FIELD_KEYS` in `dern-mobile`; a key missing
+    /// here only makes a field masked, never exposed. `FieldSecrecyTests`
+    /// compares it with `Tests/Fixtures/secret-allowlist.json`, which a Rust
+    /// test regenerates from that list and fails on when it is stale.
     public static let nonSecretKeys: Set<String> = [
         "username",
         "email",

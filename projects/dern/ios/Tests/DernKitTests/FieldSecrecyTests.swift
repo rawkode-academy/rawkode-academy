@@ -35,15 +35,18 @@ final class FieldSecrecyTests: XCTestCase {
         }
     }
 
-    func testAllowlistMatchesDernMobile() {
-        // Mirrors `is_secret_field_key` in crates/dern-mobile/src/items.rs.
-        XCTAssertEqual(
-            FieldSecrecy.nonSecretKeys,
-            [
-                "username", "email", "user", "url", "website", "host", "hostname", "port", "database",
-                "name", "tags", "favorite", "archived", "kind", "holder", "expiry", "rpid", "rpname",
-            ]
-        )
+    func testAllowlistMatchesTheRustFixture() throws {
+        // Written by `secret_allowlist_fixture_is_current` in
+        // crates/dern-mobile/src/items.rs, which fails when it is stale.
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+            .appendingPathComponent("secret-allowlist.json")
+        let data = try Data(contentsOf: fixture)
+        let decoded = try JSONDecoder().decode(SecretAllowlistFixture.self, from: data)
+        XCTAssertEqual(FieldSecrecy.nonSecretKeys, Set(decoded.nonSecretKeys))
+        XCTAssertEqual(FieldSecrecy.nonSecretKeys.count, decoded.nonSecretKeys.count)
     }
 
     func testSpecOverridesTheAllowlist() {
@@ -76,4 +79,8 @@ final class FieldSecrecyTests: XCTestCase {
         XCTAssertTrue(FieldSecrecy.isSecret(key: "\u{212A}ind", specSecret: nil))
         XCTAssertFalse(FieldSecrecy.isSecret(key: "KIND", specSecret: nil))
     }
+}
+
+private struct SecretAllowlistFixture: Decodable {
+    let nonSecretKeys: [String]
 }

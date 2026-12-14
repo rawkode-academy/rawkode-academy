@@ -880,29 +880,19 @@ fn history_entry_of(item: &ViewItem) -> ItemHistoryVersion {
     }
 }
 
+/// Field keys that are not secret. Every other key is, so a key this list
+/// has never seen is masked. The iOS app keeps a copy in
+/// `ios/DernKit/Security/FieldSecrecy.swift`; the
+/// `secret_allowlist_fixture_is_current` test keeps the fixture that copy is
+/// checked against (`ios/Tests/Fixtures/secret-allowlist.json`) in step.
+const NON_SECRET_FIELD_KEYS: &[&str] = &[
+    "username", "email", "user", "url", "website", "host", "hostname", "port", "database", "name",
+    "tags", "favorite", "archived", "kind", "holder", "expiry", "rpid", "rpname",
+];
+
 fn is_secret_field_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        "username"
-            | "email"
-            | "user"
-            | "url"
-            | "website"
-            | "host"
-            | "hostname"
-            | "port"
-            | "database"
-            | "name"
-            | "tags"
-            | "favorite"
-            | "archived"
-            | "kind"
-            | "holder"
-            | "expiry"
-            | "rpid"
-            | "rpname"
-    )
+    !NON_SECRET_FIELD_KEYS.contains(&lower.as_str())
 }
 
 fn diff_view_items(old_v: &ViewItem, new_v: &ViewItem) -> Vec<ItemVersionDiffEntry> {
@@ -1649,6 +1639,49 @@ fn types_in<'a>(files: impl Iterator<Item = &'a str>) -> Vec<ItemTypeInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The iOS fixture that `FieldSecrecyTests` compares Swift's allowlist
+    /// with. Run with `DERN_WRITE_FIXTURES=1` to rewrite it after changing
+    /// [`NON_SECRET_FIELD_KEYS`].
+    #[test]
+    fn secret_allowlist_fixture_is_current() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ios/Tests/Fixtures/secret-allowlist.json");
+        let mut expected = serde_json::to_string_pretty(&serde_json::json!({
+            "source": "crates/dern-mobile/src/items.rs NON_SECRET_FIELD_KEYS",
+            "nonSecretKeys": NON_SECRET_FIELD_KEYS,
+        }))
+        .unwrap();
+        expected.push('\n');
+        if std::env::var_os("DERN_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, &expected).unwrap();
+        }
+        let actual = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            actual,
+            expected,
+            "{} is stale; rerun with DERN_WRITE_FIXTURES=1 and update FieldSecrecy.swift",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn only_allowlisted_keys_are_public() {
+        for key in NON_SECRET_FIELD_KEYS {
+            assert!(!is_secret_field_key(key));
+            assert!(!is_secret_field_key(&key.to_ascii_uppercase()));
+        }
+        for key in [
+            "password",
+            "number",
+            "cvc",
+            "DATABASE_URL",
+            "privateKey",
+            "",
+        ] {
+            assert!(is_secret_field_key(key), "{key}");
+        }
+    }
 
     #[test]
     fn secret_fields_follow_the_shared_classification() {
