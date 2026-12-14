@@ -1,3 +1,8 @@
+import {
+	withTelemetry,
+	type TelemetryEnv,
+} from "@rawkodeacademy/worker-telemetry";
+
 interface AnalyticsService {
 	trackMetric(
 		name: string,
@@ -6,7 +11,7 @@ interface AnalyticsService {
 	): Promise<{ success: boolean; error?: string }>;
 }
 
-interface Env {
+interface Env extends TelemetryEnv {
 	ANALYTICS: AnalyticsService;
 }
 
@@ -16,7 +21,7 @@ const REPOSITORIES = [
 	"rawkode-academy/rawkode-academy",
 ];
 
-export default {
+export default withTelemetry<Env, ExportedHandler<Env>>({
 	async scheduled(
 		controller: ScheduledController,
 		env: Env,
@@ -33,7 +38,7 @@ export default {
 			}
 		}
 	},
-};
+});
 
 async function fetchStarCount(repo: string): Promise<number | null> {
 	const response = await fetch(`https://api.github.com/repos/${repo}`, {

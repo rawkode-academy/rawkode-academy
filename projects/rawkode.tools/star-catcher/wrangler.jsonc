@@ -17,7 +17,15 @@
 	"triggers": {
 		"crons": ["0 6 * * *"]
 	},
+	"version_metadata": { "binding": "CF_VERSION_METADATA" },
 	"services": [
-		{ "binding": "ANALYTICS", "service": "rawkode-tools-observability-collector" }
+		{ "binding": "ANALYTICS", "service": "rawkode-tools-observability-collector" },
+		// Errors and logs, via the staging collector for milestone 1.
+		{
+			"binding": "TELEMETRY",
+			"service": "rawkode-tools-telemetry-collector-staging",
+			"entrypoint": "Ingest",
+			"props": { "project": "star-catcher" }
+		}
 	]
 }

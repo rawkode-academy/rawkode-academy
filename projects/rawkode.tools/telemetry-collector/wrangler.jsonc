@@ -1,0 +1,44 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "rawkode-tools-telemetry-collector",
+	"main": "./src/index.ts",
+	"compatibility_date": "2025-05-01",
+	"workers_dev": false,
+	"preview_urls": false,
+	"routes": [],
+	// No errors or logs bindings here yet: the stream IDs come from the first
+	// apply of infrastructure.cue. Without them the collector answers 503, so it
+	// is safe to deploy first.
+	"observability": {
+		"enabled": true,
+		"logs": { "enabled": true, "invocation_logs": false },
+		"traces": { "enabled": false }
+	},
+	"ratelimits": [
+		{
+			"name": "QUOTA",
+			"namespace_id": "20260101",
+			"simple": { "limit": 300, "period": 60 }
+		}
+	],
+	"env": {
+		"staging": {
+			"name": "rawkode-tools-telemetry-collector-staging",
+			"workers_dev": false,
+			"preview_urls": false,
+			"routes": [],
+			"observability": {
+				"enabled": true,
+				"logs": { "enabled": true, "invocation_logs": false },
+				"traces": { "enabled": false }
+			},
+			"ratelimits": [
+				{
+					"name": "QUOTA",
+					"namespace_id": "20260102",
+					"simple": { "limit": 300, "period": 60 }
+				}
+			]
+		}
+	}
+}

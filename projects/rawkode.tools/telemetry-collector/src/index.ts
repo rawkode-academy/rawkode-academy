@@ -1,16 +1,13 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { ingest, type Env } from "./collector";
 
-export class Links extends WorkerEntrypoint<Env> {
+// Producers bind to this with props: { project: "<their name>" }.
+export class Ingest extends WorkerEntrypoint<Env, { project?: string }> {
 	fetch(request: Request) {
-		return ingest(request, this.env, "1");
+		return ingest(request, this.env, this.ctx.props?.project);
 	}
 }
-export class Stars extends WorkerEntrypoint<Env> {
-	fetch(request: Request) {
-		return ingest(request, this.env, "2");
-	}
-}
+
 export default {
 	fetch() {
 		return new Response(null, { status: 404 });
