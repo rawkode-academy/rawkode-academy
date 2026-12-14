@@ -9,6 +9,33 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
+  testWidgets('Locking pops screens pushed above the shell, such as the Devices pane',
+      (tester) async {
+    final ctrl = DernController(bridge: PreviewBridge());
+    await ctrl.enterPreviewSandbox(unlockImmediately: true);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      ctrl.dispose();
+    });
+
+    await tester.pumpWidget(DernFlutterApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    final shellContext = tester.element(find.byType(Scaffold).first);
+    Navigator.of(shellContext).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const Scaffold(body: Text('pushed above the shell')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('pushed above the shell'), findsOneWidget);
+
+    await ctrl.lock();
+    await tester.pumpAndSettle();
+    expect(find.text('pushed above the shell'), findsNothing);
+    expect(ctrl.status, DeviceStatus.locked);
+  });
+
   testWidgets(
       'Adaptive navigation renders NavigationRail on wide screens and NavigationBar on narrow phones',
       (tester) async {

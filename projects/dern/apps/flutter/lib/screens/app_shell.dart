@@ -41,6 +41,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   int _selectedIndex = 0;
   String? _lastShownError;
   String? _lastShownNotice;
+  DeviceStatus? _lastStatus;
   Timer? _bannerTick;
   ThemeController? _fallbackThemeCtrl;
   GeneratorSettingsController? _fallbackGenSettingsCtrl;
@@ -87,6 +88,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _lastStatus = widget.controller.status;
     widget.controller.addListener(_onControllerChanged);
     _bannerTick = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && widget.controller.security.hasPendingClipboardSecret) {
@@ -118,6 +120,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final err = widget.controller.error;
     final notice = widget.controller.notice;
     if (!mounted) return;
+    final status = widget.controller.status;
+    if (_lastStatus == DeviceStatus.unlocked && status != DeviceStatus.unlocked) {
+      // Locking swaps only this shell's body for the lock screen. Pop every
+      // route pushed above it too, such as the Devices pane with its
+      // add-device approval, so none stays usable after Dern locked.
+      scheduleMicrotask(() {
+        if (!mounted || widget.controller.status == DeviceStatus.unlocked) return;
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      });
+    }
+    _lastStatus = status;
     if (err != null && err != _lastShownError) {
       _lastShownError = err;
       WidgetsBinding.instance.addPostFrameCallback((_) {

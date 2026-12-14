@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.os.Handler
 import android.os.Looper
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
 import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.core.AccountInfo
@@ -106,6 +107,34 @@ private class UniffiDernDispatcher(
 
     private val client: DernClient
         get() = app.client
+
+    init {
+        // Native auto-lock (screen off, the background alarm) locks the client
+        // without calling the "lock" method. Cancel a pending add-device
+        // session on every lock, so nobody can approve it after Dern locked.
+        val epochAtStart = app.lockEpoch.value
+        activity.lifecycleScope.launch {
+            app.lockEpoch.collect { epoch ->
+                if (epoch != epochAtStart) {
+                    activeSponsor.getAndSet(null)?.cancel()
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns [session] while Dern has stayed unlocked since it started, and
+     * cancels it otherwise.
+     */
+    private suspend fun liveSponsor(session: PendingSponsorSession?): PendingSponsorSession? {
+        if (session == null) return null
+        if (session.lockEpoch == app.lockEpoch.value && client.status() == DeviceStatus.UNLOCKED) {
+            return session
+        }
+        session.cancel()
+        activeSponsor.compareAndSet(session, null)
+        return null
+    }
 
     override suspend fun dispatch(call: MethodCall): Any? {
         return try {
@@ -783,7 +812,10 @@ private class UniffiDernDispatcher(
             "startAddDevice" -> {
                 val rawTicket = call.argument<String>("ticket")?.trim()?.takeIf { it.isNotEmpty() }
                 activeSponsor.getAndSet(null)?.cancel()
-                val session = PendingSponsorSession(initialTicket = rawTicket ?: "")
+                val session = PendingSponsorSession(
+                    initialTicket = rawTicket ?: "",
+                    lockEpoch = app.lockEpoch.value,
+                )
                 activeSponsor.set(session)
                 val listener = object : SponsorListener {
                     override fun showTicket(ticket: String) {
@@ -832,9 +864,11 @@ private class UniffiDernDispatcher(
                     throw t
                 }
             }
-            "pollAddDevice" -> activeSponsor.get()?.toMap()
+            "pollAddDevice" -> liveSponsor(activeSponsor.get())?.toMap()
             "approveAddDevice" -> {
-                val session = activeSponsor.get()
+                // Refuse once Dern has locked: the session kept the engine it
+                // started with, and approving wraps every vault key for the device.
+                val session = liveSponsor(activeSponsor.get())
                     ?: throw IllegalStateException("No active device pairing session.")
                 val approve = call.argument<Boolean>("approve") ?: false
                 session.approved = approve
@@ -1505,7 +1539,7 @@ private class UniffiDernDispatcher(
         "me" to m.me,
     )
 
-    private class PendingSponsorSession(initialTicket: String) {
+    private class PendingSponsorSession(initialTicket: String, val lockEpoch: Long) {
         val ticketDeferred = CompletableDeferred<String>()
         val resultDeferred = CompletableDeferred<DeviceSummary>()
         val approvalLatch = CountDownLatch(1)

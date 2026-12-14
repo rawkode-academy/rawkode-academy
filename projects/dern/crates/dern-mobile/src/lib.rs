@@ -1409,6 +1409,11 @@ impl DernClient {
         self.lock_generation.load(Ordering::Acquire)
     }
 
+    /// Whether no [`Self::lock`] has run since `generation` was read.
+    pub(crate) fn unlocked_since(&self, generation: u64) -> bool {
+        self.lock_generation() == generation
+    }
+
     /// Builds the engine for an enrolled keyring and keeps it, unless
     /// [`Self::lock`] ran since the caller read `generation`.
     async fn activate(
@@ -2366,7 +2371,7 @@ mod tests {
             "rt-2"
         );
 
-        client.lock().await;
+        lock_ends_add_device_session(&client).await;
         assert_eq!(client.status().await, DeviceStatus::Locked);
         assert!(client.protection.lock().unwrap().is_none());
 
@@ -2840,6 +2845,43 @@ mod tests {
         assert_eq!(client.pending_writes(None).await.unwrap().len(), 1);
         client.drop_pending_write(queued.id).await.unwrap();
         assert_eq!(client.pending_writes(None).await.unwrap(), vec![]);
+    }
+
+    struct ApprovesEverything;
+
+    impl SponsorListener for ApprovesEverything {
+        fn show_ticket(&self, _ticket: String) {}
+        fn approve(&self, _name: String, _kind: String, _code: String) -> bool {
+            true
+        }
+    }
+
+    /// Locks the unlocked `client` while an add-device session is pending,
+    /// and checks that session can then neither approve the new device nor
+    /// wrap vault keys for it with the engine it kept.
+    async fn lock_ends_add_device_session(client: &DernClient) {
+        let engine = client.engine().await.unwrap();
+        let session = sponsor::PhoneSponsor {
+            client,
+            generation: client.lock_generation(),
+            engine: &engine,
+            listener: Arc::new(ApprovesEverything),
+        };
+        let joiner = DeviceKeys::generate();
+        let pending = dern_core::pairing::PendingDevice {
+            public: joiner.public(),
+            name: "attacker".into(),
+            kind: DeviceKind::Full,
+            sas: "123456".into(),
+        };
+        assert!(dern_pairing::SponsorHooks::approve(&session, &pending).await);
+        client.lock().await;
+        assert!(!dern_pairing::SponsorHooks::approve(&session, &pending).await);
+        assert!(
+            dern_pairing::SponsorHooks::wrap_vault_keys(&session, &joiner.public())
+                .await
+                .is_err()
+        );
     }
 
     fn pass(p: &str) -> Protection {
