@@ -126,7 +126,7 @@ describe("Computed Visibility & Anti-Exfiltration Filtering", () => {
     expect(isElementFillableAndVisible(doc.getElementById("i-ok-faded")!, win)).toBe(true);
   });
 
-  it("blocks fields covered by another element and accepts the field, its label or Dern's icon", () => {
+  it("blocks fields covered by another element, even by their own label, and accepts Dern's icon", () => {
     const dom = new JSDOM(
       `<!doctype html><html><body>
         <label id="phone-label" for="phone">Phone</label>
@@ -153,7 +153,14 @@ describe("Computed Visibility & Anti-Exfiltration Filtering", () => {
     });
 
     expect(isElementFillableAndVisible(phone, win)).toBe(true);
-    expect(probes.at(-1)).toEqual([120, 35]);
+    // The centre and four points spread over the field are probed.
+    expect(probes).toEqual([
+      [120, 35],
+      [70, 27.5],
+      [170, 27.5],
+      [70, 42.5],
+      [170, 42.5]
+    ]);
 
     painted = doc.getElementById("cover");
     expect(isElementFillableAndVisible(phone, win)).toBe(false);
@@ -161,8 +168,9 @@ describe("Computed Visibility & Anti-Exfiltration Filtering", () => {
     painted = null;
     expect(isElementFillableAndVisible(phone, win)).toBe(false);
 
+    // An opaque label laid over the whole field hides it like any cover.
     painted = doc.getElementById("phone-label");
-    expect(isElementFillableAndVisible(phone, win)).toBe(true);
+    expect(isElementFillableAndVisible(phone, win)).toBe(false);
 
     lockHost(doc.getElementById("dern")!);
     painted = doc.getElementById("dern");
@@ -171,5 +179,78 @@ describe("Computed Visibility & Anti-Exfiltration Filtering", () => {
     // A `dern-ui-portal` the page made itself is just another cover.
     painted = doc.getElementById("spoofed-dern");
     expect(isElementFillableAndVisible(phone, win)).toBe(false);
+  });
+
+  it("blocks a cover with a hole over the centre and accepts a floating label over part of the field", () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <span id="floating-label">Email</span>
+        <input id="email" type="email" />
+        <div id="cover"></div>
+      </body></html>`,
+      { url: "https://shop.example/checkout" }
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const email = doc.getElementById("email")!;
+    makeVisibleRect(email, { left: 0, top: 0, width: 200, height: 40 });
+    let paint: (x: number, y: number) => Element | null = () => email;
+    Object.defineProperty(doc, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) => paint(x, y)
+    });
+
+    // An opaque cover with a hole only where the centre probe lands.
+    paint = (x, y) => (Math.abs(x - 100) < 5 && Math.abs(y - 20) < 5 ? email : doc.getElementById("cover"));
+    expect(isElementFillableAndVisible(email, win)).toBe(false);
+
+    // A long floating label, one line of text across the middle of the field
+    // (centre included), without pointer-events: none.
+    paint = (x, y) => (x >= 12 && x <= 180 && y >= 12 && y <= 28 ? doc.getElementById("floating-label") : email);
+    expect(isElementFillableAndVisible(email, win)).toBe(true);
+  });
+
+  it("probes only the part of the field inside a scrolled container", () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <div id="scroller" style="overflow: auto"><input id="name" type="text" /></div>
+      </body></html>`,
+      { url: "https://shop.example/checkout" }
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const name = doc.getElementById("name")!;
+    // Two thirds of the field are scrolled out of the top of its container.
+    makeVisibleRect(doc.getElementById("scroller")!, { left: 0, top: 100, width: 300, height: 200 });
+    makeVisibleRect(name, { left: 0, top: 60, width: 200, height: 60 });
+    Object.defineProperty(doc, "elementFromPoint", {
+      configurable: true,
+      // Above the container's top edge, the page around it is painted.
+      value: (_x: number, y: number) => (y >= 100 ? name : doc.body)
+    });
+    expect(isElementFillableAndVisible(name, win)).toBe(true);
+  });
+
+  it("blocks fields whose text cannot be seen", () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body style="background-color: rgb(255, 255, 255)">
+        <input id="faint-text" type="tel" style="color: rgba(0, 0, 0, 0.01)" />
+        <input id="same-colour" type="tel" style="color: rgb(250, 250, 250); background-color: rgb(255, 255, 255)" />
+        <input id="no-font" type="tel" style="font-size: 0px" />
+        <input id="indented" type="tel" style="text-indent: -9999px" />
+        <input id="clipped" type="tel" style="clip-path: circle(0px)" />
+        <input id="ok" type="tel" style="color: rgb(20, 20, 20); font-size: 14px" />
+      </body></html>`,
+      { url: "https://shop.example/checkout" }
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    for (const id of ["faint-text", "same-colour", "no-font", "indented", "clipped", "ok"]) {
+      makeVisibleRect(doc.getElementById(id)!, { left: 20, top: 20, width: 200, height: 30 });
+    }
+    for (const id of ["faint-text", "same-colour", "no-font", "indented", "clipped"]) {
+      expect(isElementFillableAndVisible(doc.getElementById(id)!, win), id).toBe(false);
+    }
+    expect(isElementFillableAndVisible(doc.getElementById("ok")!, win)).toBe(true);
   });
 });

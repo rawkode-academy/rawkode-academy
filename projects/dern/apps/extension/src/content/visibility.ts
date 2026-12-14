@@ -36,30 +36,110 @@ export const MINIMUM_FILLABLE_SIDE_PX = 8;
  */
 export const MINIMUM_FILLABLE_OPACITY = 0.5;
 
-/** True when a computed CSS colour is fully transparent. */
-function isTransparentColour(colour: string | undefined): boolean {
-  if (!colour) return false;
+/** Smallest alpha of the text colour of a control Dern will fill. */
+export const MINIMUM_TEXT_ALPHA = 0.4;
+/** Smallest font size, in CSS pixels, of a control Dern will fill. */
+export const MINIMUM_FONT_SIZE_PX = 6;
+/**
+ * Text closer than this to its background on every RGB channel (0-255) is
+ * taken as invisible: same-colour text on its own background.
+ */
+const INVISIBLE_TEXT_CHANNEL_DISTANCE = 24;
+/** Points of a field probed for cover, and how many must show the field. */
+const OCCLUSION_PROBES: ReadonlyArray<readonly [number, number]> = [
+  [0.5, 0.5],
+  [0.25, 0.25],
+  [0.75, 0.25],
+  [0.25, 0.75],
+  [0.75, 0.75]
+];
+const MINIMUM_UNCOVERED_PROBES = 3;
+
+interface Colour {
+  red: number;
+  green: number;
+  blue: number;
+  alpha: number;
+}
+
+/** Parses a computed `rgb()` / `rgba()` / `hsl()` / `hsla()` / `transparent` colour. */
+function parseColour(colour: string | undefined): Colour | null {
+  if (!colour) return null;
   const value = colour.trim().toLowerCase();
-  if (value === "transparent") return true;
-  const functional = /^(?:rgba?|hsla?)\((.*)\)$/.exec(value);
-  if (!functional?.[1]) return false;
-  const parts = functional[1].split(/\s*[,/]\s*|\s+/).filter(Boolean);
-  if (parts.length < 4) return false;
-  const alphaText = parts[3]!;
-  const alpha = alphaText.endsWith("%")
-    ? Number.parseFloat(alphaText) / 100
-    : Number.parseFloat(alphaText);
-  return !Number.isNaN(alpha) && alpha <= 0;
+  if (value === "transparent") return { red: 0, green: 0, blue: 0, alpha: 0 };
+  const functional = /^(rgba?|hsla?)\((.*)\)$/.exec(value);
+  if (!functional?.[2]) return null;
+  const parts = functional[2].split(/\s*[,/]\s*|\s+/).filter(Boolean);
+  if (parts.length < 3) return null;
+  const alphaText = parts[3];
+  const alpha =
+    alphaText === undefined
+      ? 1
+      : alphaText.endsWith("%")
+        ? Number.parseFloat(alphaText) / 100
+        : Number.parseFloat(alphaText);
+  if (Number.isNaN(alpha)) return null;
+  if (functional[1]!.startsWith("hsl")) {
+    // Only the alpha of an hsl() colour is used.
+    return { red: Number.NaN, green: Number.NaN, blue: Number.NaN, alpha };
+  }
+  const [red, green, blue] = parts.slice(0, 3).map((part) =>
+    part.endsWith("%") ? (Number.parseFloat(part) * 255) / 100 : Number.parseFloat(part)
+  ) as [number, number, number];
+  return { red, green, blue, alpha };
+}
+
+/** The first opaque background colour behind `el`, if any. */
+function backgroundBehind(el: Element, view: Window): Colour | null {
+  let cur: Element | null = el;
+  while (cur) {
+    const background = parseColour(view.getComputedStyle(cur).backgroundColor);
+    if (background && background.alpha >= 0.9) return background;
+    if (background && background.alpha > 0) return null;
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function pixels(value: string | undefined): number | null {
+  if (!value) return null;
+  const match = /^(-?[\d.]+)px$/.exec(value.trim());
+  if (!match?.[1]) return null;
+  const parsed = Number.parseFloat(match[1]);
+  return Number.isNaN(parsed) ? null : parsed;
 }
 
 /**
- * True when the element painted at the centre of the field's visible area is
- * the field itself (or something standing for it, such as its label or the
- * shadow host that contains it). A field covered by another element is not one
- * the user can see. Skipped when the document has no hit testing (jsdom); every
- * browser the extension runs in has it.
+ * True when the text a control shows can be read: not faint, not the colour of
+ * its background, not too small, and not pushed out of the box by text-indent.
  */
-function isUnobstructedAt(el: Element, doc: Document, x: number, y: number): boolean {
+function showsReadableText(el: Element, style: CSSStyleDeclaration, view: Window, width: number): boolean {
+  const text = parseColour(style.getPropertyValue("-webkit-text-fill-color") || style.color);
+  if (text) {
+    if (text.alpha < MINIMUM_TEXT_ALPHA) return false;
+    const background = backgroundBehind(el, view);
+    if (background && !Number.isNaN(text.red)) {
+      const distance = Math.max(
+        Math.abs(text.red - background.red),
+        Math.abs(text.green - background.green),
+        Math.abs(text.blue - background.blue)
+      );
+      if (distance < INVISIBLE_TEXT_CHANNEL_DISTANCE) return false;
+    }
+  }
+  const fontSize = pixels(style.fontSize);
+  if (fontSize !== null && fontSize < MINIMUM_FONT_SIZE_PX) return false;
+  const indent = pixels(style.textIndent);
+  if (indent !== null && Math.abs(indent) >= width) return false;
+  return true;
+}
+
+/**
+ * True when the element painted at (x, y) is the field itself or something
+ * standing for it: the shadow host that contains it, or Dern's own icon. A
+ * label or any other element painted there covers the field.
+ */
+function isFieldPaintedAt(el: Element, doc: Document, x: number, y: number): boolean {
   const hitTest = (doc as Partial<Pick<Document, "elementFromPoint">>).elementFromPoint;
   if (typeof hitTest !== "function") return true;
   const hit = hitTest.call(doc, x, y);
@@ -68,7 +148,6 @@ function isUnobstructedAt(el: Element, doc: Document, x: number, y: number): boo
   // Dern's own icon may sit over the edge of the field. Only a host Dern made
   // counts: the page can create a `dern-ui-portal` element of its own.
   if (isDernHost(hit)) return true;
-  if (hit.tagName.toUpperCase() === "LABEL" && (hit as HTMLLabelElement).control === el) return true;
   // A field inside a web component's shadow root hit-tests as its host.
   let root = el.getRootNode();
   while (root && root !== doc && (root as ShadowRoot).host) {
@@ -77,6 +156,38 @@ function isUnobstructedAt(el: Element, doc: Document, x: number, y: number): boo
     root = host.getRootNode();
   }
   return false;
+}
+
+/**
+ * True when most of several points spread over the field's visible area show
+ * the field. One probe at the centre missed a cover with a hole there; a small
+ * floating label or an eye button over part of the field still leaves most of
+ * it showing. Skipped when the document has no hit testing (jsdom).
+ */
+function isMostlyUncovered(el: Element, doc: Document, visible: Box): boolean {
+  let uncovered = 0;
+  for (const [fractionX, fractionY] of OCCLUSION_PROBES) {
+    const x = visible.left + (visible.right - visible.left) * fractionX;
+    const y = visible.top + (visible.bottom - visible.top) * fractionY;
+    if (isFieldPaintedAt(el, doc, x, y)) uncovered += 1;
+  }
+  return uncovered >= MINIMUM_UNCOVERED_PROBES;
+}
+
+interface Box {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function intersection(a: Box, b: Box): Box {
+  return {
+    left: Math.max(a.left, b.left),
+    top: Math.max(a.top, b.top),
+    right: Math.min(a.right, b.right),
+    bottom: Math.min(a.bottom, b.bottom)
+  };
 }
 
 function rectsIntersect(
@@ -127,10 +238,9 @@ export function isElementFillableAndVisible(el: Element | null | undefined, win?
 
     if (cur === el) {
       if (style.pointerEvents === "none") return false;
-      const textFill = style.getPropertyValue("-webkit-text-fill-color");
-      if (isTransparentColour(textFill || style.color)) return false;
+      if (!showsReadableText(el, style, view, el.getBoundingClientRect().width)) return false;
       const clipPath = (style as unknown as { clipPath?: string }).clipPath;
-      if (clipPath && /^inset\(\s*50%/i.test(clipPath)) return false;
+      if (clipPath && clipPath !== "none") return false;
       if (style.clip && /^rect\(\s*0(px)?\s*,\s*0(px)?\s*,\s*0(px)?\s*,\s*0(px)?\s*\)$/i.test(style.clip)) {
         return false;
       }
@@ -152,31 +262,41 @@ export function isElementFillableAndVisible(el: Element | null | undefined, win?
   const vh = view.innerHeight || doc.documentElement?.clientHeight || 0;
   if (vw <= 0 || vh <= 0) return false;
 
-  const inViewport = rectsIntersect(rect, { left: 0, top: 0, right: vw, bottom: vh });
-  if (!inViewport) {
+  // The part of the field the user can see: inside the viewport and inside
+  // every `overflow: hidden` / `overflow: clip` ancestor.
+  let visible = intersection(rect, { left: 0, top: 0, right: vw, bottom: vh });
+  if (!rectsIntersect(rect, { left: 0, top: 0, right: vw, bottom: vh })) {
     return false;
   }
-
-  // Ensure no `overflow: hidden` / `overflow: clip` ancestor collapses the visible region to zero
   let parent: Element | null = el.parentElement;
   while (parent && parent !== doc.documentElement && parent !== doc.body) {
     const pStyle = view.getComputedStyle(parent);
     const ox = pStyle.overflowX || pStyle.overflow;
     const oy = pStyle.overflowY || pStyle.overflow;
-    if (ox === "hidden" || ox === "clip" || oy === "hidden" || oy === "clip") {
+    const clipsX = ox === "hidden" || ox === "clip" || ox === "auto" || ox === "scroll";
+    const clipsY = oy === "hidden" || oy === "clip" || oy === "auto" || oy === "scroll";
+    if (clipsX || clipsY) {
       const pRect = parent.getBoundingClientRect();
-      if (pRect.width <= 0 || pRect.height <= 0 || !rectsIntersect(rect, pRect)) {
+      if ((ox === "hidden" || ox === "clip" || oy === "hidden" || oy === "clip") &&
+        (pRect.width <= 0 || pRect.height <= 0 || !rectsIntersect(rect, pRect))) {
         return false;
+      }
+      if (pRect.width > 0 && pRect.height > 0) {
+        visible = intersection(visible, {
+          left: clipsX ? pRect.left : visible.left,
+          top: clipsY ? pRect.top : visible.top,
+          right: clipsX ? pRect.right : visible.right,
+          bottom: clipsY ? pRect.bottom : visible.bottom
+        });
       }
     }
     parent = parent.parentElement;
   }
+  if (visible.right <= visible.left || visible.bottom <= visible.top) {
+    return false;
+  }
 
-  const visibleLeft = Math.max(rect.left, 0);
-  const visibleTop = Math.max(rect.top, 0);
-  const visibleRight = Math.min(rect.right, vw);
-  const visibleBottom = Math.min(rect.bottom, vh);
-  if (!isUnobstructedAt(el, doc, (visibleLeft + visibleRight) / 2, (visibleTop + visibleBottom) / 2)) {
+  if (!isMostlyUncovered(el, doc, visible)) {
     return false;
   }
 
