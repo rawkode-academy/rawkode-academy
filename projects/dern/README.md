@@ -407,9 +407,13 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 - `apps/desktop` — Tauri v2 desktop app (`src-tauri/` + Vite/React UI;
   see [apps/desktop/README.md](apps/desktop/README.md)).
 - `apps/extension` — Manifest V3 Chromium/Firefox browser extension.
+- `apps/android` — Gradle build whose `:platform` library holds the Android
+  Kotlin every Android app shares: autofill, the credential provider, the
+  Keystore, the clipboard, auto-lock, the OAuth keep-alive and recovery.
 - `apps/flutter` — Flutter app for Android & iOS via `MethodChannelBridge` +
   `dern-mobile`, being replaced by native clients. There is no Flutter web
-  client.
+  client. Its Android app builds `apps/android/platform` and keeps only its
+  Flutter shell.
 - `ios/` — iOS SwiftUI app, `DernKit`, and `DernCredentialProvider`.
 - `lexicons/`, `specs/`, `fuzz/`, `devnet/`, `scripts/`, `flake.nix`,
   `env.cue`, `deny.toml`.
@@ -443,6 +447,20 @@ cargo deny check advisories sources licenses    # or: cuenv task deny
 ```sh
 (cd apps/extension && npm install && npm run check)  # typecheck, vitest run, builds dist/chrome & dist/firefox
 ```
+
+### Shared Android Kotlin (`apps/android`)
+
+The security-critical Android code lives once, in `apps/android/platform`.
+The Flutter Android app includes that module; no Kotlin source exists in
+both trees (`scripts/android-single-copy.test.mjs` checks it in CI).
+
+```sh
+scripts/android.sh [--release] [--abis arm64-v8a]   # dern-mobile for Android + Kotlin bindings into apps/android/platform
+(cd apps/android && ./gradlew testDebugUnitTest lintDebug)   # JVM security tests and lint
+cuenv task android                              # both, plus the signing-pin and single-copy checks
+```
+
+Without the generated bindings, `:platform` compiles its stub sources.
 
 ### Flutter (`apps/flutter`)
 
