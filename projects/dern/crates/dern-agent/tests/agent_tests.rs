@@ -968,6 +968,79 @@ async fn lock_trigger_and_logind_parsing_immediately_lock() {
     );
 }
 
+async fn unlock_with(server: &AgentServer, passphrase: &str) -> AgentResponse {
+    server
+        .handle_request(
+            AgentRequest::Unlock {
+                method: UnlockMethod::Passphrase {
+                    passphrase: passphrase.into(),
+                },
+                profile_did: None,
+                idle_ttl_secs: None,
+            },
+            None,
+        )
+        .await
+}
+
+fn is_error(response: &AgentResponse, expected: dern_agent::AgentErrorCode) -> bool {
+    matches!(response, AgentResponse::Error { code, .. } if *code == expected)
+}
+
+#[tokio::test]
+async fn failed_unlock_attempts_back_off() {
+    use dern_agent::AgentErrorCode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig::for_home(dir.path());
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (factory, _flag) = TestBackendFactory::new("pw");
+    let server = AgentServer::with_clipboard_backend(
+        cfg,
+        Arc::clone(&clock) as Arc<_>,
+        Arc::new(MockClipboardBackend::new()),
+        Arc::new(factory),
+    );
+
+    for _ in 0..5 {
+        let response = unlock_with(&server, "guess").await;
+        assert!(is_error(&response, AgentErrorCode::Unauthorized));
+    }
+    // The sixth attempt is refused before the passphrase is tried, even
+    // when it is right.
+    assert!(is_error(
+        &unlock_with(&server, "pw").await,
+        AgentErrorCode::ActionDenied
+    ));
+
+    clock.advance(Duration::from_secs(1));
+    assert!(is_error(
+        &unlock_with(&server, "guess").await,
+        AgentErrorCode::Unauthorized
+    ));
+    // The pause doubles after each further failure.
+    clock.advance(Duration::from_secs(1));
+    assert!(is_error(
+        &unlock_with(&server, "pw").await,
+        AgentErrorCode::ActionDenied
+    ));
+    clock.advance(Duration::from_secs(1));
+    assert!(matches!(
+        unlock_with(&server, "pw").await,
+        AgentResponse::Status(status) if status.unlocked
+    ));
+
+    // A successful unlock clears the count.
+    assert!(is_error(
+        &unlock_with(&server, "guess").await,
+        AgentErrorCode::Unauthorized
+    ));
+    assert!(matches!(
+        unlock_with(&server, "pw").await,
+        AgentResponse::Status(status) if status.unlocked
+    ));
+}
+
 /// Delegates to [`TestBackendFactory`] but holds each unlock open until the
 /// test releases it, so a lock can arrive while the unlock is in flight.
 struct GatedBackendFactory {

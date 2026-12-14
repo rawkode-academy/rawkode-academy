@@ -58,6 +58,21 @@ pub const DEFAULT_IDLE_TTL: Duration = Duration::from_mins(15);
 /// Default interval between idle / sleep-jump checks.
 pub const DEFAULT_SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Unlock attempts allowed without a pause. Each attempt counts until one
+/// succeeds; from this attempt on, the next one must wait.
+const FREE_UNLOCK_ATTEMPTS: u32 = 5;
+
+/// Longest pause enforced between failed unlock attempts.
+const MAX_UNLOCK_BACKOFF: Duration = Duration::from_mins(5);
+
+/// Pause before the next unlock attempt after `attempts` unsuccessful ones:
+/// one second at [`FREE_UNLOCK_ATTEMPTS`], doubling up to [`MAX_UNLOCK_BACKOFF`].
+fn unlock_backoff(attempts: u32) -> Option<Duration> {
+    let over = attempts.checked_sub(FREE_UNLOCK_ATTEMPTS)?;
+    let seconds = 1u64.checked_shl(over).unwrap_or(u64::MAX);
+    Some(Duration::from_secs(seconds).min(MAX_UNLOCK_BACKOFF))
+}
+
 /// Monotonic + wall-clock source for idle TTL and suspend/sleep-jump detection.
 pub trait ClockSource: Send + Sync {
     /// Monotonic elapsed duration since an arbitrary fixed origin (pauses when
@@ -1347,6 +1362,10 @@ struct DaemonState {
     /// Counts every lock, including one that finds the daemon already locked,
     /// so an unlock in flight can tell that a lock arrived while it waited.
     lock_generation: u64,
+    /// Unlock attempts started since the last successful one, from any caller.
+    unlock_attempts: u32,
+    /// Monotonic time before which a new unlock attempt is refused.
+    unlock_retry_after: Option<Duration>,
     nmh_sessions: BTreeMap<String, NmhServerSession>,
     shutdown: bool,
 }
@@ -2045,13 +2064,32 @@ impl ServerConnHandles {
                         Duration::from_secs(s)
                     }
                 });
-                // Dispatch has already applied any pending lock trigger.
-                let lock_generation_at_start = self.state.lock().await.lock_generation;
+                let lock_generation_at_start = {
+                    let mut guard = self.state.lock().await;
+                    let now_mono = self.clock.now_mono();
+                    if let Some(retry_after) = guard.unlock_retry_after
+                        && now_mono < retry_after
+                    {
+                        let wait = retry_after.saturating_sub(now_mono).as_secs().max(1);
+                        return Err(AgentError::ActionDenied(format!(
+                            "too many unlock attempts; try again in {wait}s"
+                        )));
+                    }
+                    // Count the attempt before the backend runs, so guesses
+                    // sent in parallel are limited as well.
+                    guard.unlock_attempts = guard.unlock_attempts.saturating_add(1);
+                    guard.unlock_retry_after =
+                        unlock_backoff(guard.unlock_attempts).map(|pause| now_mono + pause);
+                    // Dispatch has already applied any pending lock trigger.
+                    guard.lock_generation
+                };
                 let mut backend = self.factory.unlock(&method, profile_did.as_deref()).await?;
                 let now_mono = self.clock.now_mono();
                 let now_wall = self.clock.now_wall();
                 let status = {
                     let mut guard = self.state.lock().await;
+                    guard.unlock_attempts = 0;
+                    guard.unlock_retry_after = None;
                     // A lock trigger raised while the backend was opening may
                     // not have reached the state yet; apply it now.
                     let (trigger_seq, _) = *self.lock_trigger.tx.borrow();
