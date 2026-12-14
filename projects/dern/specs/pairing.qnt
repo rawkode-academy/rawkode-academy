@@ -11,6 +11,12 @@
  *  - `expected_did` enforcement on `Joiner::on_welcome`;
  *  - the code covering the sponsor's root, which the joiner then requires
  *    of the welcome before it pins that root;
+ *  - the joiner's nonce, committed to in `Hello` and revealed in `Reveal`
+ *    after the sponsor's challenge, which the sponsor checks against the
+ *    commitment before it shows a code. Codes are modelled as exact tuples,
+ *    so grinding an 8-digit code is outside this model; what it checks is
+ *    that a revealed nonce is always the one committed to before the
+ *    sponsor's nonce was known, which is what makes grinding hopeless;
  *  - non-vacuous `noAccountKeysOnWire` checked directly over wire messages.
  *
  * Run:
@@ -25,6 +31,9 @@ module pairingSpec {
   // Whether the code covers the sponsor's root and the joiner requires the
   // welcome to carry that root, as Dern does.
   const BIND_ROOT: bool
+  // Whether the sponsor requires the revealed joiner nonce to open the
+  // commitment in the hello, as Dern does.
+  const COMMIT: bool
 
   pure val EXPECTED_DID = "did:alice"
   pure val OTHER_DID = "did:mallory"
@@ -33,6 +42,8 @@ module pairingSpec {
   pure val SPONSOR_DEV = "laptop"
   pure val ATTACKER_KEYS = Set("mallory1", "mallory2")
   pure val NONCES = Set(1, 2)
+  // The nonce the honest joiner commits to.
+  pure val JOINER_NONCE = 1
   pure val ROOT_KEY = "root"
   pure val ATTACKER_ROOT = "mallory-root"
   pure val ROOTS = Set(ROOT_KEY, ATTACKER_ROOT)
@@ -46,7 +57,8 @@ module pairingSpec {
   }
 
   type WirePayload =
-    | Hello(str)
+    | Hello({ key: str, commit: int })
+    | Reveal({ nonce: int, challengeNonce: int })
     | Challenge({ nonce: int, helloKey: str, root: str })
     | Welcome({
         did: str,
@@ -70,7 +82,8 @@ module pairingSpec {
 
   type SponsorState =
     | SAwaitingHello
-    | SAwaitingApproval({ hello: str, nonce: int })
+    | SAwaitingReveal({ hello: str, commit: int, nonce: int })
+    | SAwaitingApproval({ hello: str, nonce: int, commit: int, joinerNonce: int })
     | SAwaitingAck({ dev: str, nonce: int })
     | SDone(str)
     | SFailed(str)
@@ -89,15 +102,15 @@ module pairingSpec {
   var toSponsor: Set[WireMsg]
   var toJoiner: Set[WireMsg]
   var ticketLeaked: bool
-  var sponsorScreen: Set[(str, int, str)]
-  var joinerScreen: Set[(str, int, str)]
+  var sponsorScreen: Set[(str, int, int, str)]
+  var joinerScreen: Set[(str, int, int, str)]
   var approvedBySponsor: Set[str]
   var joinerApproved: bool
   var sponsorRejected: bool
   var joinerRejected: bool
 
-  pure def code(hello: str, nonce: int, root: str): (str, int, str) =
-    (hello, if (CHALLENGE) nonce else 0, if (BIND_ROOT) root else "")
+  pure def code(hello: str, nonce: int, joinerNonce: int, root: str): (str, int, int, str) =
+    (hello, if (CHALLENGE) nonce else 0, joinerNonce, if (BIND_ROOT) root else "")
 
   // Models `cert::verify_chain` on the Welcome's `(root, chain, cert)`.
   pure def validWelcomeChain(root: str, chain: List[Cert], leaf: Cert): bool = {
@@ -124,8 +137,8 @@ module pairingSpec {
     j: JoinerState,
     ts: Set[WireMsg],
     tj: Set[WireMsg],
-    sc: Set[(str, int, str)],
-    jc: Set[(str, int, str)],
+    sc: Set[(str, int, int, str)],
+    jc: Set[(str, int, int, str)],
     appS: Set[str],
     appJ: bool,
     rejS: bool,
@@ -175,7 +188,7 @@ module pairingSpec {
     unchangedAll(
       sponsor,
       JAwaitingChallenge,
-      toSponsor.union(Set({ payload: Hello(JOINER_KEY), from: "joiner", seq: 0, authValid: true })),
+      toSponsor.union(Set({ payload: Hello({ key: JOINER_KEY, commit: JOINER_NONCE }), from: "joiner", seq: 0, authValid: true })),
       toJoiner,
       sponsorScreen,
       joinerScreen,
@@ -198,10 +211,11 @@ module pairingSpec {
                   unchangedAll(
                     sponsor,
                     JAwaitingApproval({ nonce: c.nonce, root: c.root }),
-                    toSponsor,
+                    // The sponsor's nonce is fixed, so the joiner reveals its own.
+                    toSponsor.union(Set({ payload: Reveal({ nonce: JOINER_NONCE, challengeNonce: c.nonce }), from: "joiner", seq: 1, authValid: true })),
                     toJoiner,
                     sponsorScreen,
-                    Set(code(JOINER_KEY, c.nonce, c.root)),
+                    Set(code(JOINER_KEY, c.nonce, JOINER_NONCE, c.root)),
                     approvedBySponsor,
                     joinerApproved,
                     sponsorRejected,
@@ -237,7 +251,7 @@ module pairingSpec {
                       root: p.root,
                       viaDeviceChain: p.cert.issuer != p.root,
                     }),
-                    toSponsor.union(Set({ payload: Ack(a.nonce), from: "joiner", seq: 1, authValid: true })),
+                    toSponsor.union(Set({ payload: Ack(a.nonce), from: "joiner", seq: 2, authValid: true })),
                     toJoiner,
                     sponsorScreen,
                     joinerScreen,
@@ -262,14 +276,14 @@ module pairingSpec {
     match sponsor {
       | SAwaitingHello =>
           if (w.from == "joiner" and w.seq == 0) match w.payload {
-            | Hello(k) =>
+            | Hello(h) =>
                 nondet n = NONCES.oneOf()
                 unchangedAll(
-                  SAwaitingApproval({ hello: k, nonce: n }),
+                  SAwaitingReveal({ hello: h.key, commit: h.commit, nonce: n }),
                   joiner,
                   toSponsor,
-                  toJoiner.union(Set({ payload: Challenge({ nonce: n, helloKey: k, root: ROOT_KEY }), from: "sponsor", seq: 0, authValid: true })),
-                  Set(code(k, n, ROOT_KEY)),
+                  toJoiner.union(Set({ payload: Challenge({ nonce: n, helloKey: h.key, root: ROOT_KEY }), from: "sponsor", seq: 0, authValid: true })),
+                  sponsorScreen,
                   joinerScreen,
                   approvedBySponsor,
                   joinerApproved,
@@ -280,14 +294,36 @@ module pairingSpec {
                 unchangedAll(SFailed(r.reason), joiner, toSponsor, toJoiner, Set(), joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
             | _ => stuck
           } else stuck
-      | SAwaitingApproval(_) =>
+      | SAwaitingReveal(a) =>
           if (w.from == "joiner" and w.seq == 1) match w.payload {
+            | Reveal(r) =>
+                if (r.challengeNonce == a.nonce and (not(COMMIT) or r.nonce == a.commit))
+                  unchangedAll(
+                    SAwaitingApproval({ hello: a.hello, nonce: a.nonce, commit: a.commit, joinerNonce: r.nonce }),
+                    joiner,
+                    toSponsor,
+                    toJoiner,
+                    Set(code(a.hello, a.nonce, r.nonce, ROOT_KEY)),
+                    joinerScreen,
+                    approvedBySponsor,
+                    joinerApproved,
+                    sponsorRejected,
+                    joinerRejected
+                  )
+                else
+                  unchangedAll(SFailed("bad reveal"), joiner, toSponsor, toJoiner, Set(), joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | Reject(r) =>
+                unchangedAll(SFailed(r.reason), joiner, toSponsor, toJoiner, Set(), joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | _ => stuck
+          } else stuck
+      | SAwaitingApproval(_) =>
+          if (w.from == "joiner" and w.seq == 2) match w.payload {
             | Reject(r) =>
                 unchangedAll(SFailed(r.reason), joiner, toSponsor, toJoiner, Set(), joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
             | _ => stuck
           } else stuck
       | SAwaitingAck(a) =>
-          if (w.from == "joiner" and w.seq == 1) match w.payload {
+          if (w.from == "joiner" and w.seq == 2) match w.payload {
             | Ack(n) =>
                 if (n == a.nonce)
                   unchangedAll(SDone(a.dev), joiner, toSponsor, toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
@@ -380,7 +416,7 @@ module pairingSpec {
     unchangedAll(
       sponsor,
       JFailed("user-rejected"),
-      toSponsor.union(Set({ payload: Reject({ from: "joiner", reason: "user-rejected" }), from: "joiner", seq: 1, authValid: true })),
+      toSponsor.union(Set({ payload: Reject({ from: "joiner", reason: "user-rejected" }), from: "joiner", seq: 2, authValid: true })),
       toJoiner,
       sponsorScreen,
       Set(),
@@ -399,7 +435,12 @@ module pairingSpec {
       ticketLeaked,
       any {
         nondet k = ATTACKER_KEYS.oneOf()
-        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Hello(k), from: "joiner", seq: 0, authValid: true })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+        nondet c = NONCES.oneOf()
+        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Hello({ key: k, commit: c }), from: "joiner", seq: 0, authValid: true })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+        // A reveal chosen after seeing the sponsor's nonce.
+        nondet rn = NONCES.oneOf()
+        nondet cn = NONCES.oneOf()
+        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Reveal({ nonce: rn, challengeNonce: cn }), from: "joiner", seq: 1, authValid: true })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
         nondet n = NONCES.oneOf()
         nondet r = ROOTS.oneOf()
         unchangedAll(sponsor, joiner, toSponsor, toJoiner.union(Set({ payload: Challenge({ nonce: n, helloKey: JOINER_KEY, root: r }), from: "sponsor", seq: 0, authValid: true })), sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
@@ -422,14 +463,14 @@ module pairingSpec {
           seq: 1,
           authValid: true,
         })), sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
-        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Reject({ from: "joiner", reason: "forged-reject" }), from: "joiner", seq: 1, authValid: true })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Reject({ from: "joiner", reason: "forged-reject" }), from: "joiner", seq: 2, authValid: true })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
         unchangedAll(sponsor, joiner, toSponsor, toJoiner.union(Set({ payload: Reject({ from: "sponsor", reason: "forged-reject" }), from: "sponsor", seq: 1, authValid: true })), sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
       },
     },
     all {
       not(ticketLeaked),
       any {
-        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Reject({ from: "joiner", reason: "spoofed-reject" }), from: "joiner", seq: 1, authValid: false })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Reject({ from: "joiner", reason: "spoofed-reject" }), from: "joiner", seq: 2, authValid: false })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
         unchangedAll(sponsor, joiner, toSponsor, toJoiner.union(Set({ payload: Reject({ from: "sponsor", reason: "spoofed-reject" }), from: "sponsor", seq: 1, authValid: false })), sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
       },
     },
@@ -457,6 +498,13 @@ module pairingSpec {
   }
 
   // ── Safety Properties ──────────────────────────────────────────────────
+
+  // The sponsor shows a code only for the joiner nonce the hello committed
+  // to, which was fixed before the sponsor's nonce was known.
+  val revealOpensCommitment = match sponsor {
+    | SAwaitingApproval(p) => p.joinerNonce == p.commit
+    | _ => true
+  }
 
   // Sponsor only certifies keys the user approved.
   val certifiedWereApproved = match sponsor {
@@ -487,6 +535,7 @@ module pairingSpec {
        and match joiner { | JFailed(_) => false | _ => true })
 
   val safety = and {
+    revealOpensCommitment,
     certifiedWereApproved,
     onlyJoinerApproved,
     enrolledIsOwnKeysAndDid,
@@ -497,17 +546,17 @@ module pairingSpec {
 
 // Dern as built.
 module pairing {
-  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = false, BIND_ROOT = true).*
+  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = false, BIND_ROOT = true, COMMIT = true).*
 }
 
 // Without challenge nonce, codes depend only on keys.
 module pairingWithoutChallenge {
-  import pairingSpec(CHALLENGE = false, LEAK_ACCOUNT_KEYS = false, BIND_ROOT = true).*
+  import pairingSpec(CHALLENGE = false, LEAK_ACCOUNT_KEYS = false, BIND_ROOT = true, COMMIT = true).*
 }
 
 // Sanity check (expected to FAIL): pairing completes (both Root and Device chain).
 module pairingCompletes {
-  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = false, BIND_ROOT = true).*
+  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = false, BIND_ROOT = true, COMMIT = true).*
   val notEnrolled = match joiner { | JEnrolled(_) => false | _ => true }
   val notEnrolledViaDeviceChain = match joiner {
     | JEnrolled(e) => not(e.viaDeviceChain)
@@ -517,12 +566,19 @@ module pairingCompletes {
 
 // Sanity check (expected to FAIL): verifies `noAccountKeysOnWire` is non-vacuous.
 module pairingLeakyWire {
-  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = true, BIND_ROOT = true).*
+  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = true, BIND_ROOT = true, COMMIT = true).*
 }
 
 // Expected to FAIL: when the code does not cover the root, a ticket holder
 // relays the real hello and challenge, then swaps in a welcome with its own
 // root and the joiner pins it.
 module pairingWithoutRootBinding {
-  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = false, BIND_ROOT = false).*
+  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = false, BIND_ROOT = false, COMMIT = true).*
+}
+
+// Expected to FAIL: when the sponsor does not check the reveal against the
+// hello's commitment, the joiner side can pick its nonce after seeing the
+// sponsor's.
+module pairingWithoutCommitment {
+  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = false, BIND_ROOT = true, COMMIT = false).*
 }

@@ -122,7 +122,7 @@ effects for a driver to execute:
 
 | Machine | States |
 | --- | --- |
-| `pairing::Sponsor` | `AwaitingHello -> AwaitingApproval -> AwaitingAck -> Done \| Failed` |
+| `pairing::Sponsor` | `AwaitingHello -> AwaitingReveal -> AwaitingApproval -> AwaitingAck -> Done \| Failed` |
 | `pairing::Joiner` | `Start -> AwaitingChallenge -> AwaitingApproval -> AwaitingWelcome -> Enrolled \| Failed` |
 | `rotation::Rotation` | `Planned -> RevokingAccess -> WrappingKeys -> Reencrypting -> Activating -> Done` |
 | `device::DeviceState` | `Fresh -> Pairing -> Active -> Revoked` |
@@ -175,7 +175,7 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 | `.invite` | vault space | Encrypted in-app shared-vault invitation metadata |
 | `.audit` | vault space | Hash-chained, ML-DSA-65 signed append-only team audit entry (`a<seq>`) |
 | `.recoveryShare` | vault space | X-Wing + XChaCha20-Poly1305 wrapped Shamir recovery share |
-| `.pairingMessage` | pairing space | AEAD-encrypted pairing message (`Hello`, `Challenge`, `Welcome`, `Ack`, `Reject`) |
+| `.pairingMessage` | pairing space | AEAD-encrypted pairing message (`Hello`, `Challenge`, `Reveal`, `Welcome`, `Ack`, `Reject`) |
 | `.bundle` / `.crl` | file / artifact | Offline machine bundle and signed revocation snapshot (`SignedCrl`) |
 
 ## Workflows & CLI Quick-Reference

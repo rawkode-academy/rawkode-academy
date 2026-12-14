@@ -2613,7 +2613,12 @@ async fn joiner_requires_expected_did_approval_and_authenticates_reject() {
         })
         .unwrap();
     let (joiner, jfx) = joiner.handle(JoinerEvent::Received(challenge)).unwrap();
-    assert!(matches!(jfx.as_slice(), [JoinerEffect::AskApproval(_)]));
+    let [JoinerEffect::Send(reveal), JoinerEffect::AskApproval(_)] = jfx.as_slice() else {
+        panic!("expected reveal and approval prompt")
+    };
+    let (sponsor, _) = sponsor
+        .handle(SponsorEvent::Received(reveal.clone()))
+        .unwrap();
 
     let (failed_joiner, rfx) = joiner.handle(JoinerEvent::Rejected).unwrap();
     assert!(matches!(failed_joiner, Joiner::Failed(_)));

@@ -71,6 +71,7 @@ run_fails pairing.qnt pairingCompletes notEnrolled 16 10
 run_fails pairing.qnt pairingCompletes notEnrolledViaDeviceChain 16 10
 run_fails pairing.qnt pairingLeakyWire safety 16 10
 run_fails pairing.qnt pairingWithoutRootBinding safety 16 10
+run_fails pairing.qnt pairingWithoutCommitment safety 16 10
 
 run_holds certs.qnt certs safety 10 8
 run_fails certs.qnt certsWithoutCascade theftContained 10 8
