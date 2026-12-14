@@ -1,0 +1,124 @@
+package academy.rawkode.dern.root
+
+import academy.rawkode.dern.adapters.ActivityHost
+import academy.rawkode.dern.core.DeviceStatus
+import academy.rawkode.dern.core.LockReason
+import academy.rawkode.dern.core.UnlockOrigin
+import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.LockController
+import academy.rawkode.dern.data.SessionActivity
+import android.app.Application
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+
+/** A lock controller whose epoch the test bumps, as the lock fan-out does. */
+class FakeLockController : LockController {
+    private val epoch = MutableStateFlow(0L)
+    private val capture = MutableStateFlow(false)
+    val lockReasons = mutableListOf<LockReason>()
+
+    override val lockEpoch: StateFlow<Long> = epoch
+    override val screenCaptureAllowed: StateFlow<Boolean> = capture
+
+    override fun allowScreenCapture(allowed: Boolean) {
+        capture.value = allowed
+    }
+
+    override fun lockNow(reason: LockReason) {
+        lockReasons += reason
+        bump()
+    }
+
+    override fun onUnlocked(origin: UnlockOrigin) {}
+
+    override fun onAccountReset() = bump()
+
+    /** What the lock fan-out does first: bump the epoch and reset the capture opt-in. */
+    fun bump() {
+        capture.value = false
+        epoch.update { it + 1 }
+    }
+}
+
+/** The status and account the root reads, set by the test. */
+class FakeRootSource(
+    @Volatile var status: DeviceStatus = DeviceStatus.LOCKED,
+    @Volatile var did: String = "did:plc:first",
+) : RootSource {
+    /** When set, the next status read waits for it. */
+    @Volatile var gate: CompletableDeferred<Unit>? = null
+    @Volatile var statusReads = 0
+    @Volatile var failure: DernFailure? = null
+    val switches = mutableListOf<String>()
+
+    override suspend fun status(): DeviceStatus {
+        statusReads++
+        gate?.let { gate = null; it.await() }
+        failure?.let { throw it }
+        return status
+    }
+
+    override suspend fun activeAccountDid(): String = did
+
+    override suspend fun switchAccount(did: String): String {
+        switches += did
+        this.did = did
+        return did
+    }
+}
+
+/** Counts the main activity's upkeep calls. */
+class FakeSessionUpkeep : SessionUpkeep {
+    var foregrounds = 0
+    var destroyed = 0
+
+    override fun onForeground() {
+        foregrounds++
+    }
+
+    override fun onMainActivityDestroyed() {
+        destroyed++
+    }
+}
+
+/** Fake root dependencies; tests replace them before launching the activity. */
+class FakeRootDependencies : RootDependencies {
+    override val activityHost = ActivityHost()
+    override val lockController = FakeLockController()
+    var activityReports = 0
+    override val sessionActivity = SessionActivity { activityReports++ }
+    override val rootSource = FakeRootSource()
+    override val sessionUpkeep = FakeSessionUpkeep()
+}
+
+/**
+ * The application the root tests run in: no native runtime, and the
+ * dependencies of the test in progress.
+ */
+class TestRootApplication : Application(), RootDependencies.Provider {
+    var dependencies = FakeRootDependencies()
+    override val rootDependencies: RootDependencies
+        get() = dependencies
+}
+
+/** A session ViewModel that records being cleared, as one holding decrypted data would. */
+class ProbeViewModel : ViewModel() {
+    var cleared = false
+        private set
+
+    override fun onCleared() {
+        cleared = true
+    }
+
+    companion object {
+        /** The probe in [session]'s own store. */
+        fun of(session: SessionHolder): ProbeViewModel =
+            ViewModelProvider.create(session, viewModelFactory { initializer { ProbeViewModel() } })[ProbeViewModel::class]
+    }
+}

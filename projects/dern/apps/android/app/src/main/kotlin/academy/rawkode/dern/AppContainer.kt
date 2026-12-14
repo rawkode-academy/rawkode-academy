@@ -5,6 +5,8 @@ import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.adapters.ApplicationClientHandle
 import academy.rawkode.dern.adapters.ApplicationLockController
 import academy.rawkode.dern.adapters.KeystoreDeviceKeyVault
+import academy.rawkode.dern.adapters.PlatformSessionUpkeep
+import academy.rawkode.dern.adapters.RepositoryRootSource
 import academy.rawkode.dern.adapters.RuntimeAutofillCaches
 import academy.rawkode.dern.adapters.RuntimeSyncScheduler
 import academy.rawkode.dern.adapters.SystemDeviceName
@@ -17,6 +19,9 @@ import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PendingApprovals
 import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.SessionActivity
+import academy.rawkode.dern.root.RootDependencies
+import academy.rawkode.dern.root.RootSource
+import academy.rawkode.dern.root.SessionUpkeep
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,20 +32,20 @@ import kotlinx.coroutines.SupervisorJob
  * [DernApplication] and the repository the screens call. One per process,
  * like the client it wraps.
  */
-class AppContainer(application: DernApplication) {
+class AppContainer(application: DernApplication) : RootDependencies {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /** The activity BiometricPrompt, Credential Manager and the pickers use. */
-    val activityHost = ActivityHost()
+    override val activityHost = ActivityHost()
 
     /** The process's one client. */
     val clientHandle: ClientHandle = ApplicationClientHandle(application)
 
     /** Lock state; its epoch is the lock signal every screen watches. */
-    val lockController: LockController = ApplicationLockController(application, scope)
+    override val lockController: LockController = ApplicationLockController(application, scope)
 
     /** Moves the idle deadline on user activity. */
-    val sessionActivity: SessionActivity = ThrottledSessionActivity(clientHandle, scope, Dispatchers.IO)
+    override val sessionActivity: SessionActivity = ThrottledSessionActivity(clientHandle, scope, Dispatchers.IO)
 
     /** Pairing codes waiting for the user. */
     val approvals = PendingApprovals(lockController)
@@ -65,6 +70,12 @@ class AppContainer(application: DernApplication) {
 
     /** New protections, unlock protections and re-authentication, a fresh prompt every time. */
     val protection = ProtectionProvider(deviceKeys, repository)
+
+    /** The device status and active account the root graph follows. */
+    override val rootSource: RootSource = RepositoryRootSource(repository)
+
+    /** The deadline and clipboard checks the main activity runs on start and resume. */
+    override val sessionUpkeep: SessionUpkeep = PlatformSessionUpkeep(application, repository, scope)
 
     companion object {
         @Volatile

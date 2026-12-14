@@ -1,9 +1,11 @@
 // The native Android app. It keeps the Flutter app's identity (package,
 // signer lineage, filesDir/dern) so it installs over it, and wires
 // :core:data's repository to :platform through the adapters in
-// academy.rawkode.dern.adapters. MainActivity arrives with the root UI.
+// academy.rawkode.dern.adapters. MainActivity hosts the Compose root: the
+// root state, the session holder and the privacy shield.
 plugins {
     id("com.android.application")
+    alias(libs.plugins.kotlin.compose)
 }
 
 android {
@@ -22,6 +24,18 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    buildFeatures {
+        compose = true
+    }
+
+    testOptions {
+        unitTests {
+            // Robolectric launches MainActivity from the merged manifest
+            // and needs its theme.
+            isIncludeAndroidResources = true
+        }
+    }
 }
 
 kotlin {
@@ -33,7 +47,16 @@ kotlin {
 dependencies {
     implementation(project(":platform"))
     implementation(project(":core:data"))
+    implementation(project(":core:ui"))
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.compose.material.icons.core)
+    implementation(libs.androidx.compose.material3.adaptive.navigation.suite)
     implementation(libs.androidx.fragment.ktx)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.navigation3.runtime)
+    implementation(libs.androidx.navigation3.ui)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.jna) {
         artifact {
@@ -41,5 +64,11 @@ dependencies {
         }
     }
 
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    testImplementation(libs.androidx.test.core)
+    testImplementation(libs.androidx.test.ext.junit)
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 }

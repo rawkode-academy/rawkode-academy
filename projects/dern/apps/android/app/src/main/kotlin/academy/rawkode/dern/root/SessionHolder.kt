@@ -1,0 +1,71 @@
+package academy.rawkode.dern.root
+
+import academy.rawkode.dern.ui.navigation.DernRoute
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+
+/**
+ * One unlocked session: the store that owns every ViewModel holding
+ * decrypted data, and the back stack of the unlocked graph.
+ *
+ * [RootViewModel] creates one on every unlock and account switch and owns
+ * it, not composition, so it survives rotation and is torn down by [end]
+ * even while the activity is stopped and nothing recomposes. Nothing in it
+ * is ever written to instance state.
+ *
+ * @property epoch the lock epoch the session was unlocked in.
+ * @property did the account the session belongs to.
+ */
+class SessionHolder(val epoch: Long, val did: String) : ViewModelStoreOwner {
+    override val viewModelStore: ViewModelStore = ViewModelStore()
+
+    /** The unlocked graph's back stack, starting at the vault list. Route keys only. */
+    val backStack: SnapshotStateList<DernRoute> = mutableStateListOf(DernRoute.Vaults)
+
+    /** False once [end] ran: nothing may be shown or created from this session again. */
+    var isActive: Boolean by mutableStateOf(true)
+        private set
+
+    /**
+     * The stored sign-in expired while unlocked. The shell shows the
+     * banner that offers to sign in again; the root does not change.
+     */
+    var sessionExpired: Boolean by mutableStateOf(false)
+
+    /**
+     * Ends the session: clears every session ViewModel (each drops its
+     * decrypted state in `onCleared`) and empties the back stack. Main
+     * thread; idempotent.
+     */
+    fun end() {
+        if (!isActive) return
+        isActive = false
+        backStack.clear()
+        viewModelStore.clear()
+    }
+
+    /** Shows [route], a tab's screen, as the only entry of the back stack. */
+    fun selectTab(route: DernRoute) {
+        if (!isActive) return
+        if (backStack.size == 1 && backStack.first() == route) return
+        backStack.clear()
+        backStack.add(route)
+    }
+
+    /** Pushes [route] on top of the back stack. */
+    fun open(route: DernRoute) {
+        if (isActive) backStack.add(route)
+    }
+
+    /** Pops the top entry; the first entry stays. Returns whether one was popped. */
+    fun back(): Boolean {
+        if (!isActive || backStack.size <= 1) return false
+        backStack.removeAt(backStack.lastIndex)
+        return true
+    }
+}
