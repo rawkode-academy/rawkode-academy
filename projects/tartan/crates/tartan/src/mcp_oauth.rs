@@ -261,6 +261,7 @@ pub(crate) fn routes() -> Router<GatewayState> {
         .route("/-/oauth/api/repo", get(repository))
         .route("/-/oauth/api/pulls", post(open))
         .route("/-/oauth/api/runner", post(authorize_runner))
+        .route("/-/oauth/api/git-credentials", post(git_credentials))
         .layer(axum::extract::DefaultBodyLimit::max(65536))
         .layer(axum::middleware::map_response(oauth_headers))
 }
@@ -772,4 +773,35 @@ async fn authorize_runner(
     let until = user.until;
     *pending = Some(user);
     Ok(Json(json!({"expires_at":until})).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credentials {
+    push: bool,
+}
+
+/// Mints a Git-only token for one repository, for clients with plain `git` and no runner.
+/// The token reaches the caller, so it is short-lived: two minutes to push, five to read.
+async fn git_credentials(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<Credentials>,
+) -> Result<Response, ApiError> {
+    let (mut user, principal, repo) = api(&state, &headers).await?;
+    if request.push && !principal.rights.write {
+        return Err(forbidden());
+    }
+    let at = now(&state);
+    let ttl = if request.push { 120_000 } else { 300_000 };
+    tracing::info!(
+        repository = %repo.path,
+        account = %principal.account,
+        push = request.push,
+        "minted Git credentials"
+    );
+    user.restriction = Some((repo.path, repo.id));
+    user.write = request.push;
+    user.until = user.until.min(at + ttl);
+    server(&state)?.issue(user, Audience::Git, at)
 }

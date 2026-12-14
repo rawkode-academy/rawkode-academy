@@ -76,6 +76,21 @@ for client discovery and OAuth requirements.
   Retrying identical input retrieves the existing draft. A conflicting
   request for the same pair fails. There is no merge or arbitrary shell tool.
 
+## Plain git without the runner
+
+Hosted sandboxes that have `git` but not the runner can call
+`get_git_credentials({repository, access})` with `access` of `read` or `push`.
+It returns a Git-only token for that one repository, valid for 5 minutes to
+read or 2 minutes to push, plus the clone URL. Use it directly:
+`git -c http.extraHeader="Authorization: Bearer <token>" clone -- <url>`
+and `... push -- <url> HEAD:refs/heads/<branch>`. Unlike the runner, **the token
+passes through the model context**, so it lands in transcripts. Mint a fresh one
+per operation, never store or echo it, and prefer the runner where a trusted
+shell exists. Each mint is logged with the repository, account and access
+level, never the token. Tokens are not single-use because one Git operation
+makes several requests. Host branch rules still apply, so force-pushes to
+protected refs fail.
+
 ## Boundaries and lifetime
 
 The signed-in browser session and current Tartan rights authorize each use.

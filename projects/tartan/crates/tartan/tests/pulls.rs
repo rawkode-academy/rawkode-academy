@@ -217,6 +217,41 @@ async fn clone_push_and_draft() {
 
     check_grants(&forge, &origin, &reader).await;
     eprintln!("Verified audience, scope, pairing replay and expiry.");
+    let writing = exchange(&forge, &origin, &writer)
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("writer exchange");
+    let minted = forge
+        .http
+        .post(format!("{}/-/oauth/api/git-credentials", forge.base))
+        .header("X-Tartan-Repository", "acme/api")
+        .bearer_auth(writing["access_token"].as_str().expect("writer API"))
+        .json(&json!({"push":true}))
+        .send()
+        .await
+        .expect("mint push credentials")
+        .json::<serde_json::Value>()
+        .await
+        .expect("push mint");
+    assert_eq!(minted["expires_in"], 120);
+    let key = minted["access_token"].as_str().expect("push token");
+    let receive = |secret: String| {
+        let (http, base) = (forge.http.clone(), forge.base.clone());
+        async move {
+            http.get(format!(
+                "{base}/acme/api.git/info/refs?service=git-receive-pack"
+            ))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .expect("receive-pack")
+            .status()
+        }
+    };
+    assert_ne!(receive(key.to_owned()).await, 403);
+    forge.clock.advance(std::time::Duration::from_secs(121));
+    assert_eq!(receive(key.to_owned()).await, 401);
     forge.clock.advance(std::time::Duration::from_secs(1801));
     assert_eq!(exchange(&forge, &origin, &writer).await.status(), 400);
     let fresh = login(&forge, &origin, &session, "repo:read").await;
@@ -360,6 +395,32 @@ async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
     };
     assert_eq!(repo(key).await, 401);
     assert_eq!(repo(api).await, 200);
+    let mint = async |push: bool, path: &str| {
+        forge
+            .http
+            .post(format!("{url}/api/git-credentials"))
+            .header("X-Tartan-Repository", path)
+            .bearer_auth(api)
+            .json(&json!({"push":push}))
+            .send()
+            .await
+            .expect("mint Git credentials")
+    };
+    // A token minted for another repository is bound to it and refused here.
+    let elsewhere = mint(false, "acme/other").await;
+    assert_eq!(elsewhere.status(), 200);
+    let elsewhere = elsewhere.json::<serde_json::Value>().await.expect("other");
+    let elsewhere = elsewhere["access_token"].as_str().expect("other token");
+    assert_eq!(status(elsewhere, "api").await, 403);
+    let minted = mint(false, "acme/api").await;
+    assert_eq!(minted.status(), 200);
+    let minted = minted.json::<serde_json::Value>().await.expect("minted");
+    assert_eq!(minted["expires_in"], 300);
+    let minted = minted["access_token"].as_str().expect("minted token");
+    assert_eq!(status(minted, "other").await, 403);
+    assert_eq!(repo(minted).await, 401);
+    // A read-only account cannot mint a push token.
+    assert_eq!(mint(true, "acme/api").await.status(), 403);
     forge.clock.advance(std::time::Duration::from_secs(61));
     assert_eq!(repo(api).await, 401);
     forge.clock.advance(std::time::Duration::from_secs(240));

@@ -123,6 +123,42 @@ function tools({ origin, gateway, repo: restriction, token }) {
 		})),
 	);
 	server.registerTool(
+		"get_git_credentials",
+		{
+			description:
+				"Mint a short-lived Git token for one repository, for plain git without the runner. Read lasts 5 minutes, push 2. Use it only in the git commands you run now. Never print, store, commit or send it anywhere else, and mint a new one when it expires.",
+			_meta: { securitySchemes: [{ type: "oauth2", scopes: ["repo:read"] }] },
+			inputSchema: z.strictObject({
+				repository,
+				access: z.enum(["read", "push"]),
+			}),
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: false,
+				idempotentHint: false,
+				openWorldHint: true,
+			},
+		},
+		scoped(async ({ access }, { repo, cloneUrl, request }) => {
+			const grant = z
+				.strictObject({
+					access_token: z.string().regex(/^tartan_oauth_git_[A-Za-z0-9_-]{43}$/),
+					token_type: z.literal("Bearer"),
+					expires_in: z.number().int().positive().max(300),
+					scope: z.string(),
+				})
+				.parse(await request("/git-credentials", { push: access === "push" }));
+			return {
+				repository: repo,
+				access,
+				clone_url: cloneUrl,
+				token: grant.access_token,
+				expires_in: grant.expires_in,
+				usage: `git -c http.extraHeader="Authorization: Bearer <token>" ${access === "push" ? "push -- " + cloneUrl + " HEAD:refs/heads/<branch>" : "clone -- " + cloneUrl}`,
+			};
+		}),
+	);
+	server.registerTool(
 		"authorize_git",
 		{
 			description:

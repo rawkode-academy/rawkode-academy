@@ -25,6 +25,18 @@ async function fixture(t) {
 		if (node.status)
 			return res.writeHead(node.status).end("server details " + token);
 		if (req.method === "GET") return res.end(JSON.stringify(node));
+		if (req.url === "/-/oauth/api/git-credentials") {
+			const input = JSON.parse(await text(req));
+			assert.deepEqual(Object.keys(input), ["push"]);
+			return res.end(
+				JSON.stringify({
+					access_token: "tartan_oauth_git_" + "g".repeat(43),
+					token_type: "Bearer",
+					expires_in: input.push ? 120 : 300,
+					scope: "repo:read",
+				}),
+			);
+		}
 		if (req.url === "/-/oauth/api/runner")
 			return res.end(JSON.stringify({ expires_at: 1, secret: api }));
 		const input = JSON.parse(await text(req));
@@ -62,6 +74,7 @@ test("three tools, correct hints, fixed routes and no secrets in results", async
 		tools.map((x) => [x.name, x.annotations.readOnlyHint]),
 		[
 			["get_clone_info", true],
+			["get_git_credentials", false],
 			["authorize_git", false],
 			["open_draft_pull_request", false],
 		],
@@ -81,6 +94,28 @@ test("three tools, correct hints, fixed routes and no secrets in results", async
 	for (const forbidden of [token, api, "elsewhere.invalid"])
 		assert.ok(!output.includes(forbidden));
 	assert.deepEqual(f.calls.at(-1), ["POST", "/-/oauth/api/pulls"]);
+});
+
+test("get_git_credentials mints a scoped short-lived token and nothing else leaks", async (t) => {
+	const f = await fixture(t);
+	const call = (access, repo = repository) =>
+		f.client.callTool({
+			name: "get_git_credentials",
+			arguments: { repository: repo, access },
+		});
+	const push = await call("push");
+	assert.equal(push.structuredContent.expires_in, 120);
+	assert.equal(push.structuredContent.clone_url, f.origin + "/acme/api.git");
+	assert.match(push.structuredContent.token, /^tartan_oauth_git_g{43}$/);
+	assert.equal((await call("read")).structuredContent.expires_in, 300);
+	assert.ok(!JSON.stringify(push).includes(api));
+	assert.equal((await call("read", "acme/other")).isError, true);
+	assert.rejects(
+		f.client.callTool({
+			name: "get_git_credentials",
+			arguments: { repository, access: "read", extra: 1 },
+		}),
+	);
 });
 
 test("MCP bearer required and browser origins refused", async (t) => {
