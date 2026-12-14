@@ -446,7 +446,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Fetches and verifies `vault`'s signed, hash-chained audit log against
     /// the vault's verified membership log and every actor's pinned account
-    /// and certified active device keys.
+    /// and certified device keys. Entries from anyone who was never a member
+    /// are rejected; entries from former members or revoked devices count
+    /// only when a current member's later entry confirms them.
     ///
     /// The chain is rebuilt with [`AuditChain::verify_unordered`]: entries that
     /// fail verification or fall off the chosen chain are reported in
@@ -485,7 +487,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let did_list: Vec<String> = dids.into_iter().collect();
         let mut warnings = Vec::new();
         let accounts = self.accounts(&did_list, &mut warnings).await?;
-        let mut chain = AuditChain::verify_unordered(vault.as_str(), entries, &accounts)?;
+        let members: BTreeSet<String> = view.log.members().into_keys().collect();
+        let mut chain = AuditChain::verify_unordered(vault.as_str(), entries, &accounts, &members)?;
         chain.add_warnings(rejected.into_iter().chain(warnings));
         Ok(chain)
     }
