@@ -10,6 +10,13 @@ ignore = [
     # not through Dern's own code, and turso offers no build without it yet.
     # Drop this once it moves to jiff or time.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono, transitive via turso; no fix upstream" },
+    # zip's ZipStreamReader can extract entries under local-header names that
+    # differ from the central directory. zip comes in only through
+    # rscue-loader, which reads archives with ZipArchive (central-directory
+    # names) and never uses ZipStreamReader. Dern also rejects CUE module
+    # dependencies before rscue would fetch a module archive. Drop this once
+    # rscue moves to a fixed zip release.
+    { id = "RUSTSEC-2026-0548", reason = "only ZipStreamReader is affected; rscue-loader reads with ZipArchive and Dern fetches no module archives" },
 ]
 
 [licenses]
