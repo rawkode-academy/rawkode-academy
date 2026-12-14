@@ -6,11 +6,15 @@
 //! of the account whose devices may issue bundles to it. A bundle carries the
 //! issuer's root record and device certificate, so it verifies offline.
 //!
-//! Offline verification cannot see revocations, so bundles are short-lived
-//! (an hour by default) and a machine remembers, in a [`ReplayGuard`], the
-//! vault it is bound to and the newest bundle `(epoch, issued_at, digest)` it
-//! applied: an old bundle, a same-second swap, or one from another vault is
-//! refused even while unexpired.
+//! Offline verification cannot see revocations on its own. Only a
+//! [`SignedCrl`] stops a revoked device: a short bundle lifetime (an hour by
+//! default) limits how long an old bundle can be replayed, but a revoked
+//! device can still sign new ones. A machine remembers, in a [`ReplayGuard`],
+//! the vault it is bound to, the newest bundle `(epoch, issued_at, digest)`
+//! it applied and the devices that issued it, and the newest CRL it applied
+//! with every device a CRL has revoked. An old bundle, a same-second swap, one
+//! from another vault, an older CRL, or a CRL signed by a device an earlier
+//! CRL revoked is refused, and revocations stay in force once seen.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -293,6 +297,20 @@ pub struct ReplayGuard {
     /// Digest of the newest bundle applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<[u8; 32]>,
+    /// The devices that issued the newest bundle applied: the issuing device
+    /// and the devices above it. When a CRL revokes one of them, the epoch and
+    /// digest it set are cleared, so a revoked device cannot lock the machine
+    /// out with an inflated epoch.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub issuers: BTreeSet<DeviceId>,
+    /// Issue time of the newest CRL applied. An older CRL is refused.
+    #[serde(default)]
+    pub crl_issued_at: u64,
+    /// Every device revoked by a CRL this machine has applied. A later CRL
+    /// cannot lift these revocations, and a CRL signed by one of these devices
+    /// is refused.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked: BTreeSet<DeviceId>,
 }
 
 fn check_replay_guard(bundle: &Bundle, guard: &ReplayGuard, digest: [u8; 32]) -> Result<()> {
@@ -568,29 +586,72 @@ pub fn verify_crl(crl: &SignedCrl, anchor: &TrustAnchor, now: u64) -> Result<()>
     Ok(())
 }
 
-fn check_crl_and_allowlist(
-    bundle: &Bundle,
-    crl: Option<&SignedCrl>,
-    allowed_issuers: Option<&BTreeSet<DeviceId>>,
-) -> Result<()> {
-    if let Some(crl) = crl {
-        if crl.revoked.contains(&bundle.issuer_device.device_id)
-            || bundle
+/// Verifies `crl` against `anchor` and `now`, checks it against what the
+/// machine already applied, and returns `guard` with the CRL merged in.
+///
+/// An older CRL than the newest applied is refused, as is a CRL signed by a
+/// device (or a device above it) that an earlier CRL revoked. Revocations
+/// accumulate and are never lifted. When the CRL revokes a device that issued
+/// the newest bundle applied, the epoch and digest that bundle set are
+/// cleared; its issue time is kept, so older bundles stay refused.
+///
+/// A machine should persist the result even if the bundle it is about to open
+/// is then refused, so the revocations are not lost.
+pub fn apply_crl(
+    crl: &SignedCrl,
+    anchor: &TrustAnchor,
+    guard: &ReplayGuard,
+    now: u64,
+) -> Result<ReplayGuard> {
+    verify_crl(crl, anchor, now)?;
+    if crl.issued_at < guard.crl_issued_at {
+        return Err(Error::Rollback(
+            "crl is older than one already applied".into(),
+        ));
+    }
+    if let Some(issuer_device) = &crl.issuer_device
+        && (guard.revoked.contains(&issuer_device.device_id)
+            || crl
                 .issuer_chain
                 .iter()
-                .any(|c| crl.revoked.contains(&c.device_id))
-        {
-            return Err(Error::NotAuthorized(format!(
-                "bundle issuer device {} is revoked by crl",
-                bundle.issuer_device.device_id
-            )));
-        }
-        if crl.revoked.contains(&bundle.recipient) {
-            return Err(Error::NotAuthorized(format!(
-                "recipient machine {} is revoked by crl",
-                bundle.recipient
-            )));
-        }
+                .any(|c| guard.revoked.contains(&c.device_id)))
+    {
+        return Err(Error::NotAuthorized(
+            "crl signed by a device that an earlier crl revoked".into(),
+        ));
+    }
+    let mut next = guard.clone();
+    next.crl_issued_at = crl.issued_at;
+    next.revoked.extend(crl.revoked.iter().cloned());
+    if next.issuers.iter().any(|id| next.revoked.contains(id)) {
+        next.epoch = 0;
+        next.digest = None;
+        next.issuers.clear();
+    }
+    Ok(next)
+}
+
+fn check_revocations_and_allowlist(
+    bundle: &Bundle,
+    revoked: &BTreeSet<DeviceId>,
+    allowed_issuers: Option<&BTreeSet<DeviceId>>,
+) -> Result<()> {
+    if revoked.contains(&bundle.issuer_device.device_id)
+        || bundle
+            .issuer_chain
+            .iter()
+            .any(|c| revoked.contains(&c.device_id))
+    {
+        return Err(Error::NotAuthorized(format!(
+            "bundle issuer device {} is revoked by crl",
+            bundle.issuer_device.device_id
+        )));
+    }
+    if revoked.contains(&bundle.recipient) {
+        return Err(Error::NotAuthorized(format!(
+            "recipient machine {} is revoked by crl",
+            bundle.recipient
+        )));
     }
     if let Some(allowed) = allowed_issuers
         && !allowed.contains(&bundle.issuer_device.device_id)
@@ -603,9 +664,11 @@ fn check_crl_and_allowlist(
     Ok(())
 }
 
-/// Verifies a bundle against the machine's trust anchor, optional [`SignedCrl`],
-/// optional `allowed_issuers` device allowlist, and replay guard, and opens it.
-/// Returns the environment and the updated [`ReplayGuard`] to persist.
+/// Verifies a bundle against the machine's trust anchor, optional [`SignedCrl`]
+/// (applied to the guard with [`apply_crl`]), the revocations the guard
+/// remembers, optional `allowed_issuers` device allowlist, and replay guard,
+/// and opens it. Returns the environment and the updated [`ReplayGuard`] to
+/// persist.
 pub fn open_with_crl(
     bundle: &Bundle,
     machine: &DeviceKeys,
@@ -615,9 +678,10 @@ pub fn open_with_crl(
     allowed_issuers: Option<&BTreeSet<DeviceId>>,
     now: u64,
 ) -> Result<(BTreeMap<String, String>, ReplayGuard)> {
-    if let Some(crl) = crl {
-        verify_crl(crl, anchor, now)?;
-    }
+    let guard = match crl {
+        Some(crl) => apply_crl(crl, anchor, guard, now)?,
+        None => guard.clone(),
+    };
     if bundle.ty != nsid::BUNDLE {
         return Err(Error::Malformed {
             what: "bundle",
@@ -652,7 +716,7 @@ pub fn open_with_crl(
     if device.kind != DeviceKind::Full {
         return Err(Error::NotAuthorized("bundle issued by a machine".into()));
     }
-    check_crl_and_allowlist(bundle, crl, allowed_issuers)?;
+    check_revocations_and_allowlist(bundle, &guard.revoked, allowed_issuers)?;
     device
         .public
         .sign
@@ -672,7 +736,7 @@ pub fn open_with_crl(
         return Err(Error::NotAuthorized("bundle has expired".into()));
     }
     let digest = bundle.digest();
-    check_replay_guard(bundle, guard, digest)?;
+    check_replay_guard(bundle, &guard, digest)?;
     let ctx = bundle.context();
     let plain = machine.open(
         "bundle",
@@ -693,6 +757,12 @@ pub fn open_with_crl(
             epoch: bundle.epoch,
             issued_at: bundle.issued_at,
             digest: Some(digest),
+            issuers: std::iter::once(&bundle.issuer_device)
+                .chain(&bundle.issuer_chain)
+                .map(|c| c.device_id.clone())
+                .collect(),
+            crl_issued_at: guard.crl_issued_at,
+            revoked: guard.revoked,
         },
     ))
 }
@@ -1184,5 +1254,207 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    fn crl_revoking_child(f: &VouchedFixture, now: u64) -> SignedCrl {
+        issue_crl(&IssueCrl {
+            issuer_did: "did:plc:alice",
+            issuer_root: &f.root,
+            revoked: &BTreeSet::from([f.child.device.id()]),
+            signer: CrlSigner::Device {
+                keys: &f.issuer,
+                cert: &f.cert,
+                chain: &[],
+            },
+            now,
+            ttl: 60,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn revoked_device_cannot_lift_its_revocation_with_its_own_crl() {
+        let f = vouched_fixture();
+        let revoking = crl_revoking_child(&f, 115);
+        let guard = apply_crl(&revoking, &f.anchor, &ReplayGuard::default(), 120).unwrap();
+        assert!(guard.revoked.contains(&f.child.device.id()));
+        assert_eq!(guard.crl_issued_at, 115);
+
+        // The revoked child signs a fresh, empty CRL. On its own it verifies,
+        // but a machine that already applied the revocation refuses it.
+        let child_cert = f.bundle_from_child.issuer_device.clone();
+        let empty = issue_crl(&IssueCrl {
+            issuer_did: "did:plc:alice",
+            issuer_root: &f.root,
+            revoked: &BTreeSet::new(),
+            signer: CrlSigner::Device {
+                keys: &f.child,
+                cert: &child_cert,
+                chain: std::slice::from_ref(&f.cert),
+            },
+            now: 118,
+            ttl: 60,
+        })
+        .unwrap();
+        assert!(verify_crl(&empty, &f.anchor, 120).is_ok());
+        assert!(matches!(
+            apply_crl(&empty, &f.anchor, &guard, 120),
+            Err(Error::NotAuthorized(_))
+        ));
+        assert!(matches!(
+            open_with_crl(
+                &f.bundle_from_child,
+                &f.machine,
+                &f.anchor,
+                &guard,
+                Some(&empty),
+                None,
+                120,
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
+
+        // Without any CRL, the remembered revocation still refuses the child.
+        assert!(matches!(
+            open_with_crl(
+                &f.bundle_from_child,
+                &f.machine,
+                &f.anchor,
+                &guard,
+                None,
+                None,
+                120,
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
+
+        // A later CRL that leaves the child out does not lift the revocation.
+        let later = issue_crl(&IssueCrl {
+            issuer_did: "did:plc:alice",
+            issuer_root: &f.root,
+            revoked: &BTreeSet::new(),
+            signer: CrlSigner::Root(f.account.root()),
+            now: 119,
+            ttl: 60,
+        })
+        .unwrap();
+        let merged = apply_crl(&later, &f.anchor, &guard, 120).unwrap();
+        assert!(merged.revoked.contains(&f.child.device.id()));
+        assert!(
+            open_with_crl(
+                &f.bundle_from_child,
+                &f.machine,
+                &f.anchor,
+                &merged,
+                Some(&later),
+                None,
+                120,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn older_crl_is_refused_after_a_newer_one_was_applied() {
+        let f = vouched_fixture();
+        let older = issue_crl(&IssueCrl {
+            issuer_did: "did:plc:alice",
+            issuer_root: &f.root,
+            revoked: &BTreeSet::new(),
+            signer: CrlSigner::Root(f.account.root()),
+            now: 105,
+            ttl: 120,
+        })
+        .unwrap();
+        let newer = crl_revoking_child(&f, 115);
+        let guard = apply_crl(&newer, &f.anchor, &ReplayGuard::default(), 120).unwrap();
+        assert!(matches!(
+            apply_crl(&older, &f.anchor, &guard, 120),
+            Err(Error::Rollback(_))
+        ));
+        assert!(
+            open_with_crl(
+                &f.bundle_from_parent,
+                &f.machine,
+                &f.anchor,
+                &guard,
+                Some(&older),
+                None,
+                120,
+            )
+            .is_err()
+        );
+        // Re-applying the same CRL is idempotent.
+        assert_eq!(apply_crl(&newer, &f.anchor, &guard, 120).unwrap(), guard);
+    }
+
+    #[test]
+    fn crl_revoking_an_issuer_clears_the_epoch_it_set() {
+        let f = vouched_fixture();
+        let recipient = MachinePublic::of(&f.machine);
+        let env = BTreeMap::from([("API_KEY".to_owned(), "secret".to_owned())]);
+        let vault = "at:space/did:plc:alice/academy.rawkode.dern.vault/prod";
+        let child_cert = f.bundle_from_child.issuer_device.clone();
+        let inflated = seal(&SealBundle {
+            vault,
+            epoch: u64::MAX,
+            env: &env,
+            issuer: &f.child,
+            issuer_root: &f.root,
+            issuer_device: &child_cert,
+            issuer_chain: std::slice::from_ref(&f.cert),
+            recipient: &recipient,
+            now: 110,
+            ttl: 300,
+        })
+        .unwrap();
+        let (_, locked) = open(
+            &inflated,
+            &f.machine,
+            &f.anchor,
+            &ReplayGuard::default(),
+            112,
+        )
+        .unwrap();
+        assert_eq!(locked.epoch, u64::MAX);
+
+        let legitimate = seal(&SealBundle {
+            vault,
+            epoch: 3,
+            env: &env,
+            issuer: &f.issuer,
+            issuer_root: &f.root,
+            issuer_device: &f.cert,
+            issuer_chain: &[],
+            recipient: &recipient,
+            now: 130,
+            ttl: 300,
+        })
+        .unwrap();
+        assert!(matches!(
+            open(&legitimate, &f.machine, &f.anchor, &locked, 140),
+            Err(Error::Rollback(_))
+        ));
+
+        let revoking = crl_revoking_child(&f, 135);
+        let (opened, next) = open_with_crl(
+            &legitimate,
+            &f.machine,
+            &f.anchor,
+            &locked,
+            Some(&revoking),
+            None,
+            140,
+        )
+        .unwrap();
+        assert_eq!(opened["API_KEY"], "secret");
+        assert_eq!(next.epoch, 3);
+        assert_eq!(next.issuers, BTreeSet::from([f.issuer.device.id()]));
+
+        // Bundles issued before the revoked device's bundle stay refused.
+        let cleared = apply_crl(&revoking, &f.anchor, &locked, 140).unwrap();
+        assert_eq!(cleared.epoch, 0);
+        assert_eq!(cleared.digest, None);
+        assert!(open(&f.bundle_from_parent, &f.machine, &f.anchor, &cleared, 140).is_err());
     }
 }

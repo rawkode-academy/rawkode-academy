@@ -212,13 +212,22 @@ fn open_bundle_locked(
     let _guard = lock
         .write()
         .with_context(|| format!("locking {}", state.display()))?;
-    let guard: ReplayGuard = match std::fs::read(state) {
+    let mut guard: ReplayGuard = match std::fs::read(state) {
         Ok(raw) => {
             serde_json::from_slice(&raw).with_context(|| format!("reading {}", state.display()))?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ReplayGuard::default(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", state.display())),
     };
+    if let Some(crl) = crl {
+        // Remember the list's revocations even if the bundle is then refused,
+        // so a later run cannot be handed an older or self-serving list.
+        let applied = bundle::apply_crl(crl, trust, &guard, now)?;
+        if applied != guard {
+            write_state_atomic(state, &applied)?;
+            guard = applied;
+        }
+    }
     let mut check_guard = guard.clone();
     if let Some(expected) = expected_vault {
         if let Some(existing) = &guard.vault
@@ -624,6 +633,47 @@ mod tests {
                 &bundle,
                 &ti.anchor,
                 Some(&crl),
+                None,
+                Some(&vault),
+                &state,
+                110
+            )
+            .is_err()
+        );
+
+        // The refused run still remembered the revocation, so a later run
+        // without a list, or with an older one, still refuses the issuer.
+        let saved: ReplayGuard = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert!(saved.revoked.contains(&ti.issuer.device.id()));
+        assert_eq!(saved.crl_issued_at, 105);
+        assert!(
+            open_bundle_locked(
+                &machine,
+                &bundle,
+                &ti.anchor,
+                None,
+                None,
+                Some(&vault),
+                &state,
+                110
+            )
+            .is_err()
+        );
+        let older = issue_crl(&IssueCrl {
+            issuer_did: ti.did,
+            issuer_root: &ti.root,
+            revoked: &BTreeSet::new(),
+            signer: CrlSigner::Root(ti.account.root()),
+            now: 100,
+            ttl: 60,
+        })
+        .unwrap();
+        assert!(
+            open_bundle_locked(
+                &machine,
+                &bundle,
+                &ti.anchor,
+                Some(&older),
                 None,
                 Some(&vault),
                 &state,
