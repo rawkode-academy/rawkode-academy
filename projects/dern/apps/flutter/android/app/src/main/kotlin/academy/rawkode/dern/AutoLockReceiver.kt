@@ -10,7 +10,7 @@ class AutoLockReceiver : BroadcastReceiver() {
         val app = context.applicationContext as? DernApplication ?: return
         when (intent?.action) {
             ACTION_AUTO_LOCK -> app.checkAutoLockDeadline()
-            ACTION_CLEAR_CLIPBOARD -> DernClipboard.clearIfExpired(app)
+            ACTION_CLEAR_CLIPBOARD -> intent?.let { DernClipboard.clearFromAlarm(app, it) }
         }
     }
 
