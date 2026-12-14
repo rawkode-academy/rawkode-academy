@@ -35,6 +35,7 @@ import type {
   RevealedGeneratorEntry,
   RootAuthInput,
   SampleCueItemInput,
+  SavedAttachment,
   SignInSession,
   TotpResult,
   UnlockInput,
@@ -80,12 +81,8 @@ export interface DesktopApi {
     mimeType: string,
     dataB64: string,
   ): Promise<AttachmentMeta>;
-  downloadAttachment(
-    vault: string,
-    itemNameOrId: string,
-    blobId: string,
-    outputPath: string,
-  ): Promise<AttachmentMeta>;
+  /** The backend chooses where the file is saved and returns that path. */
+  downloadAttachment(vault: string, itemNameOrId: string, blobId: string): Promise<SavedAttachment>;
   deleteAttachment(vault: string, itemNameOrId: string, blobId: string): Promise<ItemDetail>;
 
   generatePassword(length: number, symbols: boolean): Promise<string>;
@@ -241,13 +238,8 @@ export function createTauriApi(): DesktopApi {
         mimeType,
         dataB64,
       }),
-    downloadAttachment: (vault, itemNameOrId, blobId, outputPath) =>
-      tauriInvoke('download_attachment', {
-        vault,
-        itemNameOrId,
-        blobId,
-        outputPath,
-      }),
+    downloadAttachment: (vault, itemNameOrId, blobId) =>
+      tauriInvoke('download_attachment', { vault, itemNameOrId, blobId }),
     deleteAttachment: (vault, itemNameOrId, blobId) =>
       tauriInvoke('delete_attachment', { vault, itemNameOrId, blobId }),
 

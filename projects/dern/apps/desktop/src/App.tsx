@@ -830,10 +830,9 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
                     await openItemDetail(selectedItem.vault, selectedItem.itemId);
                     showToast(`Encrypted & uploaded ${filename}`);
                   }}
-                  onDownloadAttachment={async (blobId, filename) => {
-                    const outPath = `/tmp/${filename}`;
-                    await api.downloadAttachment(selectedItem.vault, selectedItem.itemId, blobId, outPath);
-                    showToast(`Verified & saved ${filename}`);
+                  onDownloadAttachment={async (blobId) => {
+                    const saved = await api.downloadAttachment(selectedItem.vault, selectedItem.itemId, blobId);
+                    showToast(`Verified & saved to ${saved.savedPath}`);
                   }}
                   onDeleteAttachment={async (blobId) => {
                     const updated = await api.deleteAttachment(selectedItem.vault, selectedItem.itemId, blobId);

@@ -385,6 +385,16 @@ pub struct AttachmentMetaDto {
     pub sha256_prefix: String,
 }
 
+/// An attachment saved to disk by the backend, which chose where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAttachmentDto {
+    /// Metadata of the attachment that was saved.
+    pub attachment: AttachmentMetaDto,
+    /// Path of the new `0600` file inside Dern's private downloads directory.
+    pub saved_path: String,
+}
+
 /// Live RFC 6238 TOTP code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

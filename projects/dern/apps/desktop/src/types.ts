@@ -152,6 +152,12 @@ export interface AttachmentMeta {
   sha256Prefix: string;
 }
 
+/** An attachment the backend saved into Dern's private downloads directory. */
+export interface SavedAttachment {
+  attachment: AttachmentMeta;
+  savedPath: string;
+}
+
 export interface TotpResult {
   code: string;
   period: number;

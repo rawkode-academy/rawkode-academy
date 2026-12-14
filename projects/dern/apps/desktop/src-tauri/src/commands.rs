@@ -16,8 +16,8 @@ use crate::state::{
     ImportPreviewInput, ItemConflictDto, ItemDetailDto, ItemSummaryDto, ItemTypeSpecDto,
     ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput, OnboardingInitResultDto,
     OnboardingPairInput, OnboardingRecoverInput, OnboardingRecoverResultDto, PairingSessionDto,
-    PutItemInput, RevealedFieldDto, RevealedGeneratorEntryDto, SignInSessionDto, TotpDto,
-    UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerReportDto,
+    PutItemInput, RevealedFieldDto, RevealedGeneratorEntryDto, SavedAttachmentDto,
+    SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerReportDto,
 };
 
 /// Shared application state managed by Tauri (or held directly in headless tests).
@@ -327,22 +327,17 @@ pub async fn dispatch_upload_attachment(
     )
 }
 
-/// Downloads, verifies, and decrypts an attachment to disk (`0600`).
+/// Downloads, verifies, and decrypts an attachment into a new `0600` file
+/// in Dern's private downloads directory. The backend chooses the path.
 pub async fn dispatch_download_attachment(
     backend: &DesktopBackend,
     vault: String,
     item_name_or_id: String,
     blob_id: String,
-    output_path: String,
-) -> std::result::Result<AttachmentMetaDto, String> {
+) -> std::result::Result<SavedAttachmentDto, String> {
     map_err(
         backend
-            .download_attachment_to_path(
-                &vault,
-                &item_name_or_id,
-                &blob_id,
-                PathBuf::from(output_path).as_path(),
-            )
+            .download_attachment(&vault, &item_name_or_id, &blob_id)
             .await,
     )
 }
@@ -1064,10 +1059,8 @@ pub mod tauri_commands {
         vault: String,
         item_name_or_id: String,
         blob_id: String,
-        output_path: String,
-    ) -> std::result::Result<AttachmentMetaDto, String> {
-        dispatch_download_attachment(&state.backend, vault, item_name_or_id, blob_id, output_path)
-            .await
+    ) -> std::result::Result<SavedAttachmentDto, String> {
+        dispatch_download_attachment(&state.backend, vault, item_name_or_id, blob_id).await
     }
 
     #[tauri::command]

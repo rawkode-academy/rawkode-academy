@@ -3524,6 +3524,36 @@ async fn a_writer_cannot_plant_an_attachment_name_that_escapes_a_directory() {
 }
 
 #[tokio::test]
+async fn download_rejects_attachment_filename_forged_by_another_writer() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    alice
+        .put_item(&team, login("ssh-bundle", "pw"))
+        .await
+        .unwrap();
+    let att = alice
+        .upload_attachment(&team, "ssh-bundle", "id.pem", "text/plain", b"key bytes")
+        .await
+        .unwrap();
+
+    // A writer who builds the record by hand skips the upload-time check and
+    // names the attachment with a path that climbs out of any directory.
+    let mut forged_attachment = att.clone();
+    "../../.bashrc".clone_into(&mut forged_attachment.filename);
+    let mut forged: crate::engine::RichItemInput = login("ssh-bundle", "pw").into();
+    forged.attachments = vec![forged_attachment];
+    alice.put_rich_item(&team, forged).await.unwrap();
+
+    let refused = bob
+        .download_attachment(&team, "ssh-bundle", &att.blob_id)
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Malformed { .. })),
+        "a forged attachment filename must be refused on download: {refused:?}"
+    );
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn rich_items_search_index_archive_and_trash_lifecycle() {
     use crate::item::{CustomField, CustomFieldKind, CustomSection, UrlBinding, UrlMatchMode};

@@ -108,9 +108,9 @@ use crate::state::{
     OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
     OnboardingRecoverResultDto, PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto,
     ProtectorKind, PutItemInput, Result, RevealedFieldDto, RevealedGeneratorEntryDto,
-    SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto,
-    WatchtowerRelatedItemDto, WatchtowerReportDto, WatchtowerSummaryDto, is_secret_field_key,
-    is_unrevealable_field, mask_secret_preview, redact_evaluated_value,
+    SavedAttachmentDto, SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto,
+    WatchtowerFindingDto, WatchtowerRelatedItemDto, WatchtowerReportDto, WatchtowerSummaryDto,
+    is_secret_field_key, is_unrevealable_field, mask_secret_preview, redact_evaluated_value,
 };
 
 const DEFAULT_PLC: &str = "https://plc.directory";
@@ -3010,29 +3010,38 @@ impl DesktopBackend {
         })
     }
 
-    /// Downloads, verifies, and decrypts an attachment to a private `0600` file
-    /// on disk (or returns base64 if `output_path` is `None` for non-secret user files).
-    pub async fn download_attachment_to_path(
+    /// Downloads, verifies, and decrypts an attachment into a new private
+    /// `0600` file in Dern's own downloads directory.
+    ///
+    /// The backend picks the directory and keeps only a sanitised final
+    /// component of the stored filename. That filename comes from whoever
+    /// last wrote the item, possibly another member of a shared vault, so it
+    /// must never decide where the file lands. Existing files are never
+    /// replaced.
+    pub async fn download_attachment(
         &self,
         vault: &str,
         item_name_or_id: &str,
         blob_id: &str,
-        output_path: &Path,
-    ) -> Result<AttachmentMetaDto> {
+    ) -> Result<SavedAttachmentDto> {
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let (att, plain) = engine
             .download_attachment(&vref, item_name_or_id, blob_id)
             .await?;
-        write_private_file(output_path, &plain)?;
-        Ok(AttachmentMetaDto {
-            blob_id: att.blob_id.clone(),
-            filename: att.filename.clone(),
-            mime_type: att.mime_type.clone(),
-            size_bytes: att.size_bytes,
-            sha256_prefix: hex(
-                &att.sha256_ciphertext.as_slice()[..8.min(att.sha256_ciphertext.as_slice().len())]
-            ),
+        let directory = self.home.join(DOWNLOADS_DIRECTORY);
+        let saved_path =
+            write_new_private_file(&directory, &attachment_file_name(&att.filename), &plain)?;
+        Ok(SavedAttachmentDto {
+            attachment: AttachmentMetaDto {
+                blob_id: att.blob_id.clone(),
+                filename: att.filename.clone(),
+                mime_type: att.mime_type.clone(),
+                size_bytes: att.size_bytes,
+                sha256_prefix: hex(&att.sha256_ciphertext.as_slice()
+                    [..8.min(att.sha256_ciphertext.as_slice().len())]),
+            },
+            saved_path: saved_path.display().to_string(),
         })
     }
 
@@ -4890,6 +4899,76 @@ fn render_qr_svg(text: &str) -> Result<String> {
         .build())
 }
 
+/// Directory under Dern's home that receives downloaded attachments.
+const DOWNLOADS_DIRECTORY: &str = "downloads";
+
+/// Reduces an attachment filename, which another vault member may have
+/// chosen, to one safe path component.
+fn attachment_file_name(stored: &str) -> String {
+    let last_component = stored.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = last_component
+        .chars()
+        .filter(|c| !c.is_control() && *c != ':')
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    if trimmed.is_empty() {
+        "attachment".to_owned()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
+}
+
+/// Creates `directory` (`0700` on Unix) and writes `bytes` to a new `0600`
+/// file named `file_name` inside it, adding ` (n)` before the extension
+/// rather than replacing or following anything already there.
+fn write_new_private_file(directory: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    std::fs::create_dir_all(directory)
+        .map_err(|e| DesktopError::Internal(format!("creating directory: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| DesktopError::Internal(format!("setting permissions: {e}")))?;
+    }
+    let (stem, extension) = match file_name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (file_name, None),
+    };
+    for attempt in 0..1000_u32 {
+        let candidate = match (attempt, extension) {
+            (0, _) => file_name.to_owned(),
+            (n, Some(extension)) => format!("{stem} ({n}).{extension}"),
+            (n, None) => format!("{stem} ({n})"),
+        };
+        let path = directory.join(candidate);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(DesktopError::Internal(format!(
+                    "opening {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        file.write_all(bytes)
+            .and_then(|()| file.flush())
+            .map_err(|e| DesktopError::Internal(format!("writing {}: {e}", path.display())))?;
+        return Ok(path);
+    }
+    Err(DesktopError::Internal(format!(
+        "no free file name for {file_name} in {}",
+        directory.display()
+    )))
+}
+
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -6026,5 +6105,40 @@ fn map_backup_header(header: &BackupHeader) -> BackupHeaderDto {
         t_cost: header.t_cost,
         p_cost: header.p_cost,
         cipher: header.cipher.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{attachment_file_name, write_new_private_file};
+
+    #[test]
+    fn attachment_file_name_keeps_one_safe_component() {
+        assert_eq!(attachment_file_name("cert.pub"), "cert.pub");
+        assert_eq!(
+            attachment_file_name("../home/victim/.ssh/authorized_keys"),
+            "authorized_keys"
+        );
+        assert_eq!(
+            attachment_file_name("..\\..\\AppData\\evil.bat"),
+            "evil.bat"
+        );
+        assert_eq!(attachment_file_name("/etc/passwd"), "passwd");
+        assert_eq!(attachment_file_name(".bashrc"), "bashrc");
+        assert_eq!(attachment_file_name(".."), "attachment");
+        assert_eq!(attachment_file_name("dir/"), "attachment");
+        assert_eq!(attachment_file_name("C:evil\u{0}.txt"), "Cevil.txt");
+    }
+
+    #[test]
+    fn write_new_private_file_never_leaves_its_directory_or_replaces() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let directory = tmp.path().join("downloads");
+        let first = write_new_private_file(&directory, "a.txt", b"one").expect("first");
+        let second = write_new_private_file(&directory, "a.txt", b"two").expect("second");
+        assert_eq!(first, directory.join("a.txt"));
+        assert_eq!(second, directory.join("a (1).txt"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
     }
 }

@@ -703,12 +703,41 @@ async fn item_history_restore_trash_attachments_and_cue_studio() {
         .await
         .expect("upload");
 
-    let dl_path = rig.tmp.path().join("downloaded-cert.pub");
-    rig.backend
-        .download_attachment_to_path(&rig.personal_vault, "GitHub", &att.blob_id, &dl_path)
+    // The backend picks the destination: a new file in Dern's private
+    // downloads directory, never replacing one already there.
+    let downloads = rig.tmp.path().join("downloads");
+    let saved = rig
+        .backend
+        .download_attachment(&rig.personal_vault, "GitHub", &att.blob_id)
         .await
         .expect("download");
-    assert_eq!(std::fs::read(&dl_path).unwrap(), payload);
+    assert_eq!(saved.attachment.filename, "cert.pub");
+    assert_eq!(
+        std::path::PathBuf::from(&saved.saved_path),
+        downloads.join("cert.pub")
+    );
+    assert_eq!(std::fs::read(&saved.saved_path).unwrap(), payload);
+    let again = rig
+        .backend
+        .download_attachment(&rig.personal_vault, "GitHub", &att.blob_id)
+        .await
+        .expect("download again");
+    assert_eq!(
+        std::path::PathBuf::from(&again.saved_path),
+        downloads.join("cert (1).pub")
+    );
+    assert_eq!(std::fs::read(&saved.saved_path).unwrap(), payload);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&downloads).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let mode = std::fs::metadata(&saved.saved_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     // Trash & restore
     rig.backend

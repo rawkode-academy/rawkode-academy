@@ -39,6 +39,7 @@ import type {
   RevealedField,
   RevealedGeneratorEntry,
   SampleCueItemInput,
+  SavedAttachment,
   SignInSession,
   TotpResult,
   UnlockInput,
@@ -1571,12 +1572,12 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       return att;
     },
 
-    async downloadAttachment(vault: string, itemNameOrId: string, blobId: string) {
+    async downloadAttachment(vault: string, itemNameOrId: string, blobId: string): Promise<SavedAttachment> {
       requireUnlocked();
       const it = findItem(vault, itemNameOrId);
       const att = it.attachments.find((a) => a.blobId === blobId);
       if (!att) throw new Error('attachment not found');
-      return att;
+      return { attachment: att, savedPath: `/Users/alice/.dern/downloads/${att.filename}` };
     },
 
     async deleteAttachment(vault: string, itemNameOrId: string, blobId: string) {
