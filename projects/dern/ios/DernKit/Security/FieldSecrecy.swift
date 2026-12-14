@@ -41,6 +41,33 @@ public enum FieldSecrecy {
     /// The open item type whose every value is secret (environment variables).
     public static let environmentKind = "#Env"
 
+    /// The standalone passkey item type.
+    public static let passkeyKind = "#Passkey"
+
+    /// The title of a passkey section attached to another item, such as a
+    /// `#Login`.
+    public static let passkeySectionTitle = "Passkey"
+
+    /// Returns whether a field is passkey private-key material, which the app
+    /// never reveals or copies (core S25). `dern-mobile` already leaves the
+    /// `privateKey` field out of item details and history, so this only
+    /// guards against a value that should never have arrived. It matches the
+    /// key with any ASCII case, which is stricter than Rust's exact match.
+    ///
+    /// - Parameters:
+    ///   - key: the field key, or a custom field's label.
+    ///   - kind: the item kind, such as `#Passkey`.
+    ///   - sectionTitle: the custom section's title, for a section field.
+    public static func isUnrevealable(key: String, kind: String?, sectionTitle: String? = nil) -> Bool {
+        guard asciiLowercased(key) == "privatekey" else {
+            return false
+        }
+        if let sectionTitle {
+            return sectionTitle == passkeySectionTitle || kind == passkeyKind
+        }
+        return kind == passkeyKind
+    }
+
     /// Returns whether a field must be treated as secret.
     ///
     /// Evaluated in this order:

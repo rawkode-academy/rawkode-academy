@@ -49,6 +49,17 @@ final class FieldSecrecyTests: XCTestCase {
         XCTAssertEqual(FieldSecrecy.nonSecretKeys.count, decoded.nonSecretKeys.count)
     }
 
+    func testPasskeyPrivateKeysAreNeverRevealable() {
+        XCTAssertTrue(FieldSecrecy.isUnrevealable(key: "privateKey", kind: "#Passkey"))
+        XCTAssertTrue(FieldSecrecy.isUnrevealable(key: "PRIVATEKEY", kind: "#Passkey"))
+        XCTAssertTrue(FieldSecrecy.isUnrevealable(key: "privateKey", kind: "#Login", sectionTitle: "Passkey"))
+        XCTAssertTrue(FieldSecrecy.isUnrevealable(key: "privateKey", kind: "#Passkey", sectionTitle: "Extra"))
+        XCTAssertFalse(FieldSecrecy.isUnrevealable(key: "privateKey", kind: "#Login"))
+        XCTAssertFalse(FieldSecrecy.isUnrevealable(key: "privateKey", kind: "#Login", sectionTitle: "Other"))
+        XCTAssertFalse(FieldSecrecy.isUnrevealable(key: "credentialId", kind: "#Passkey"))
+        XCTAssertFalse(FieldSecrecy.isUnrevealable(key: "rpId", kind: "#Passkey"))
+    }
+
     func testSpecOverridesTheAllowlist() {
         XCTAssertFalse(FieldSecrecy.isSecret(key: "number", specSecret: false, kind: "#CreditCard"))
         XCTAssertTrue(FieldSecrecy.isSecret(key: "username", specSecret: true, kind: "#Login"))

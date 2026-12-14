@@ -93,12 +93,14 @@ struct ItemDetailView: View {
 
             Section("Fields") {
                 ForEach(detail.fields.filter { $0.key != "totp" }, id: \.key) { field in
-                    let secret = isSecretField(field)
+                    let unrevealable = FieldSecrecy.isUnrevealable(key: field.key, kind: detail.kind)
+                    let secret = unrevealable || isSecretField(field)
                     DetailFieldRow(
                         label: field.key,
                         value: field.value,
                         isSecret: secret,
-                        isRevealed: revealedFields.contains(field.key),
+                        isUnrevealable: unrevealable,
+                        isRevealed: !unrevealable && revealedFields.contains(field.key),
                         badge: field.derived ? "derived" : nil,
                         onToggleReveal: {
                             if revealedFields.contains(field.key) {
@@ -108,6 +110,7 @@ struct ItemDetailView: View {
                             }
                         },
                         onCopy: {
+                            guard !unrevealable else { return }
                             ClipboardManager.shared.copy(field.value, sensitive: secret)
                             model.noticeMessage = secret
                                 ? "Copied \(field.key) (clears in 60s)"
@@ -162,7 +165,12 @@ struct ItemDetailView: View {
                 Section(section.title.isEmpty ? "Extra" : section.title) {
                     ForEach(Array(section.fields.enumerated()), id: \.offset) { idx, cf in
                         let revealKey = "sec:\(secIdx):\(idx):\(cf.label)"
-                        let secret = FieldSecrecy.isSecret(
+                        let unrevealable = FieldSecrecy.isUnrevealable(
+                            key: cf.label,
+                            kind: detail.kind,
+                            sectionTitle: section.title
+                        )
+                        let secret = unrevealable || FieldSecrecy.isSecret(
                             key: cf.label,
                             specSecret: nil,
                             kind: detail.kind,
@@ -172,7 +180,8 @@ struct ItemDetailView: View {
                             label: cf.label,
                             value: cf.value,
                             isSecret: secret,
-                            isRevealed: revealedFields.contains(revealKey),
+                            isUnrevealable: unrevealable,
+                            isRevealed: !unrevealable && revealedFields.contains(revealKey),
                             badge: cf.kind,
                             onToggleReveal: {
                                 if revealedFields.contains(revealKey) {
@@ -182,6 +191,7 @@ struct ItemDetailView: View {
                                 }
                             },
                             onCopy: {
+                                guard !unrevealable else { return }
                                 ClipboardManager.shared.copy(cf.value, sensitive: secret)
                                 model.noticeMessage = secret
                                     ? "Copied \(cf.label) (clears in 60s)"
@@ -400,6 +410,8 @@ private struct DetailFieldRow: View {
     let label: String
     let value: String
     let isSecret: Bool
+    /// Passkey private-key material: never shown, revealed or copied.
+    let isUnrevealable: Bool
     let isRevealed: Bool
     let badge: String?
     let onToggleReveal: () -> Void
@@ -422,20 +434,28 @@ private struct DetailFieldRow: View {
                 }
                 // Never selectable: copying goes through the Copy button and
                 // ClipboardManager only.
-                Text(isSecret && !isRevealed ? "••••••••••••" : value)
-                    .font(.system(.body, design: isSecret ? .monospaced : .default))
+                if isUnrevealable {
+                    Text("Kept on this device, never shown")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(isSecret && !isRevealed ? "••••••••••••" : value)
+                        .font(.system(.body, design: isSecret ? .monospaced : .default))
+                }
             }
             Spacer()
-            if isSecret {
-                Button(action: onToggleReveal) {
-                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+            if !isUnrevealable {
+                if isSecret {
+                    Button(action: onToggleReveal) {
+                        Image(systemName: isRevealed ? "eye.slash" : "eye")
+                    }
+                    .buttonStyle(.borderless)
+                }
+                Button(action: onCopy) {
+                    Image(systemName: "doc.on.doc")
                 }
                 .buttonStyle(.borderless)
             }
-            Button(action: onCopy) {
-                Image(systemName: "doc.on.doc")
-            }
-            .buttonStyle(.borderless)
         }
         .padding(.vertical, 2)
     }
