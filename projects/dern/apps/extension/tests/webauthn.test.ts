@@ -398,4 +398,48 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
     abort.abort();
     await expect(pending).rejects.toThrow(/aborted/i);
   });
+
+  it("shows the passkey sign-in sheet at one fixed size whether or not Dern holds a credential", () => {
+    const dom = new JSDOM(`<!doctype html><html><body></body></html>`, { url: "https://github.com/login" });
+    const doc = dom.window.document;
+    const ui = new ClosedShadowUi(doc, dom.window as unknown as Window, { requireTrustedEvent: false });
+    const option = {
+      credentialIdB64: "AQID",
+      itemId: "gh",
+      vault: "v1",
+      name: "GitHub",
+      userName: "alice",
+      rpId: "github.com"
+    };
+    const states = [
+      { options: [], locked: false },
+      { options: [], locked: true },
+      { options: [option], locked: false },
+      { options: [option, { ...option, credentialIdB64: "BAUG", userName: "bob" }], locked: false }
+    ];
+    const outlines = states.map((state) => {
+      ui.showPasskeyGetSheet({
+        rpId: "github.com",
+        origin: "https://github.com",
+        options: state.options as never,
+        locked: state.locked,
+        onSelectPasskey: vi.fn(),
+        onHardwareFallback: vi.fn(),
+        onCancel: vi.fn()
+      });
+      // What the page can see: the host element, and the card's outline
+      // through hit testing.
+      const host = doc.querySelector("dern-ui-portal[data-dern-passkey]")!;
+      const shadow = ui._getInternalShadowsForTest().passkey!;
+      const card = shadow.querySelector(".dern-card")!;
+      const css = shadow.querySelector("style")!.textContent ?? "";
+      expect(css).toMatch(/\.dern-passkey-get\s*\{[^}]*height:\s*min\(280px/);
+      return { host: host.outerHTML, cardClass: card.className };
+    });
+    for (const outline of outlines) {
+      expect(outline).toEqual(outlines[0]);
+    }
+    expect(outlines[0]!.cardClass).toContain("dern-passkey-get");
+    ui.destroyAll();
+  });
 });

@@ -201,6 +201,21 @@ const SHADOW_STYLES = `
   width: 340px;
   max-width: calc(100vw - 28px);
 }
+/*
+ * The passkey sign-in sheet has one fixed size whatever it shows. Its content
+ * hit-tests as the host, so a page probing it with elementFromPoint would
+ * otherwise read from its height whether Dern holds the page's credential IDs.
+ */
+.dern-passkey-get {
+  display: flex;
+  flex-direction: column;
+  height: min(280px, calc(100vh - 28px));
+}
+.dern-passkey-get .dern-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
 .dern-toast {
   position: fixed;
   bottom: 18px;
@@ -1220,7 +1235,8 @@ export class ClosedShadowUi {
     this.passkeyShadow = shadow;
 
     const card = this.doc.createElement("div");
-    card.className = "dern-card dern-banner";
+    // Fixed size: the outline must not depend on which passkeys Dern holds.
+    card.className = "dern-card dern-banner dern-passkey-get";
 
     const header = this.doc.createElement("div");
     header.className = "dern-header";
