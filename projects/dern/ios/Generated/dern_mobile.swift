@@ -1310,6 +1310,86 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func registerClipboardSink(sink: ClipboardSink) 
     
     /**
+     * The fields of the item `item` in `vault` the user can pick to fill
+     * or return by hand, without their values: a secret shows only a
+     * mask. A passkey's private key is never listed.
+     */
+    func autofillFields(vault: String, item: String) async throws  -> [FillFieldChoice]
+    
+    /**
+     * What may be filled from the item `item` in `vault` into `target`:
+     * a login's user name, password and current one-time code, a card's
+     * details or an identity's. The release is bound to the target: a
+     * login must fit it by the rules the suggestions used, a card needs a
+     * verified target (and `InsecurePage` for an `http` page), an
+     * identity needs a verified target; anything else needs the user's
+     * `confirmation`, which is then recorded. A lock while it runs fails
+     * it with the locked error.
+     */
+    func autofillFill(vault: String, item: String, target: AutofillTarget, confirmation: OverrideConfirmation?) async throws  -> FillCredential
+    
+    /**
+     * The value of the field `field` (an id from
+     * [`DernClient::autofill_fields`]) of the item `item`, to fill into or
+     * return to `target` (`None` when the caller is unknown, as for
+     * process-text from an app Android does not name). A one-time code
+     * field gives its current code. A secret value is released only when
+     * the item's addresses fit the target, or after the user's
+     * `confirmation` (`ManualFill`, or `ProcessText` for process-text),
+     * which is then recorded.
+     */
+    func autofillFillField(vault: String, item: String, field: String, target: AutofillTarget?, confirmation: OverrideConfirmation?) async throws  -> String
+    
+    /**
+     * The releases this process made on the user's confirmation, newest
+     * last. They name items and targets, so they are read only while
+     * unlocked. Kept in memory; at most the last 100.
+     */
+    func autofillOverrides() async throws  -> [AutofillOverride]
+    
+    /**
+     * Pins the login `item` in `vault` to the app `package` signed by
+     * `cert_sha256`, after the user confirmed filling it there: adds an
+     * `androidapp://<package>?sha256=<cert>` binding, so the login then
+     * fits that app and no other that reuses the package name. Only a
+     * login that names the app through an unpinned binding can be pinned;
+     * one already pinned to it is left as it is. The write is queued like
+     * any offline edit.
+     */
+    func pinAppBinding(vault: String, item: String, package: String, certSha256: String) async throws 
+    
+    /**
+     * The current one-time code of the item `item` in `vault`, from its
+     * `totp` field or its first custom field of kind `totp`. The TOTP
+     * secret never leaves Rust. A lock while it runs fails it.
+     */
+    func totpCode(vault: String, item: String) async throws  -> TotpCode
+    
+    /**
+     * Turns website icons on or off and seals the choice in the keyring.
+     * Needs the app unlocked. With icons on, the host of an item's first
+     * public `https` URL binding is sent to the icon service, along with
+     * this device's address; turning them off drops every cached icon.
+     */
+    func setWebsiteIconsEnabled(enabled: Bool) async throws 
+    
+    /**
+     * The website icon of the item `item` in `vault`, as image bytes (PNG,
+     * JPEG, GIF, WebP or ICO, at most 256 KiB), or `None`: when icons are
+     * off (nothing is fetched then), when the item has no public `https`
+     * URL binding, or when the service has no icon. Only the item's URL
+     * bindings are used, never its other fields, and the item's own host
+     * is never contacted.
+     */
+    func websiteIcon(vault: String, item: String) async throws  -> Data?
+    
+    /**
+     * Whether the user opted in to website icons. Off by default, and on
+     * a keyring written before the opt-in existed. Needs the app unlocked.
+     */
+    func websiteIconsEnabled() async throws  -> Bool
+    
+    /**
      * Parses an import payload in memory and applies it into Dern vaults,
      * creating missing vaults and uploading passkeys and encrypted attachments.
      */
@@ -1537,6 +1617,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func assertPasskey(params: PasskeyAssertionParams) async throws  -> PasskeyAssertionResult
     
     /**
+     * [`DernClient::assert_passkey`] for `caller`: the origin is derived
+     * in Rust from the verified caller, and `params.origin` is ignored. A
+     * caller that may not act for `params.rp_id` is refused before
+     * anything is signed.
+     */
+    func assertPasskeyForCaller(params: PasskeyAssertionParams, caller: CallerInfo) async throws  -> PasskeyAssertionResult
+    
+    /**
      * [`Self::assert_passkey`] with the user-verified flag taken from a
      * proof instead of the caller's word: `presence_signature` is the
      * enrolled presence key's signature over
@@ -1554,6 +1642,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * `#Passkey` item or attached to `params.attach_to_login`).
      */
     func createPasskey(params: PasskeyCreateParams) async throws  -> PasskeyCreatedResult
+    
+    /**
+     * [`DernClient::create_passkey`] for `caller`: the origin is derived
+     * in Rust from the verified caller, and `params.origin` is ignored. A
+     * caller that may not act for `params.rp_id` is refused before
+     * anything is created.
+     */
+    func createPasskeyForCaller(params: PasskeyCreateParams, caller: CallerInfo) async throws  -> PasskeyCreatedResult
     
     /**
      * Deletes a standalone `#Passkey` item (or detaches an attached passkey
@@ -2854,6 +2950,212 @@ open func registerClipboardSink(sink: ClipboardSink)  {try! rustCall() {
 }
     
     /**
+     * The fields of the item `item` in `vault` the user can pick to fill
+     * or return by hand, without their values: a secret shows only a
+     * mask. A passkey's private key is never listed.
+     */
+open func autofillFields(vault: String, item: String)async throws  -> [FillFieldChoice]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_fields(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeFillFieldChoice.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * What may be filled from the item `item` in `vault` into `target`:
+     * a login's user name, password and current one-time code, a card's
+     * details or an identity's. The release is bound to the target: a
+     * login must fit it by the rules the suggestions used, a card needs a
+     * verified target (and `InsecurePage` for an `http` page), an
+     * identity needs a verified target; anything else needs the user's
+     * `confirmation`, which is then recorded. A lock while it runs fails
+     * it with the locked error.
+     */
+open func autofillFill(vault: String, item: String, target: AutofillTarget, confirmation: OverrideConfirmation?)async throws  -> FillCredential  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_fill(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterTypeAutofillTarget_lower(target),FfiConverterOptionTypeOverrideConfirmation.lower(confirmation)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFillCredential_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The value of the field `field` (an id from
+     * [`DernClient::autofill_fields`]) of the item `item`, to fill into or
+     * return to `target` (`None` when the caller is unknown, as for
+     * process-text from an app Android does not name). A one-time code
+     * field gives its current code. A secret value is released only when
+     * the item's addresses fit the target, or after the user's
+     * `confirmation` (`ManualFill`, or `ProcessText` for process-text),
+     * which is then recorded.
+     */
+open func autofillFillField(vault: String, item: String, field: String, target: AutofillTarget?, confirmation: OverrideConfirmation?)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_fill_field(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterString.lower(field),FfiConverterOptionTypeAutofillTarget.lower(target),FfiConverterOptionTypeOverrideConfirmation.lower(confirmation)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The releases this process made on the user's confirmation, newest
+     * last. They name items and targets, so they are read only while
+     * unlocked. Kept in memory; at most the last 100.
+     */
+open func autofillOverrides()async throws  -> [AutofillOverride]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_overrides(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeAutofillOverride.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Pins the login `item` in `vault` to the app `package` signed by
+     * `cert_sha256`, after the user confirmed filling it there: adds an
+     * `androidapp://<package>?sha256=<cert>` binding, so the login then
+     * fits that app and no other that reuses the package name. Only a
+     * login that names the app through an unpinned binding can be pinned;
+     * one already pinned to it is left as it is. The write is queued like
+     * any offline edit.
+     */
+open func pinAppBinding(vault: String, item: String, package: String, certSha256: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_pin_app_binding(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterString.lower(package),FfiConverterString.lower(certSha256)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The current one-time code of the item `item` in `vault`, from its
+     * `totp` field or its first custom field of kind `totp`. The TOTP
+     * secret never leaves Rust. A lock while it runs fails it.
+     */
+open func totpCode(vault: String, item: String)async throws  -> TotpCode  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_totp_code(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeTotpCode_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Turns website icons on or off and seals the choice in the keyring.
+     * Needs the app unlocked. With icons on, the host of an item's first
+     * public `https` URL binding is sent to the icon service, along with
+     * this device's address; turning them off drops every cached icon.
+     */
+open func setWebsiteIconsEnabled(enabled: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_set_website_icons_enabled(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(enabled)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The website icon of the item `item` in `vault`, as image bytes (PNG,
+     * JPEG, GIF, WebP or ICO, at most 256 KiB), or `None`: when icons are
+     * off (nothing is fetched then), when the item has no public `https`
+     * URL binding, or when the service has no icon. Only the item's URL
+     * bindings are used, never its other fields, and the item's own host
+     * is never contacted.
+     */
+open func websiteIcon(vault: String, item: String)async throws  -> Data?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_website_icon(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionData.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether the user opted in to website icons. Off by default, and on
+     * a keyring written before the opt-in existed. Needs the app unlocked.
+     */
+open func websiteIconsEnabled()async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_website_icons_enabled(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Parses an import payload in memory and applies it into Dern vaults,
      * creating missing vaults and uploading passkeys and encrypted attachments.
      */
@@ -3608,6 +3910,28 @@ open func assertPasskey(params: PasskeyAssertionParams)async throws  -> PasskeyA
 }
     
     /**
+     * [`DernClient::assert_passkey`] for `caller`: the origin is derived
+     * in Rust from the verified caller, and `params.origin` is ignored. A
+     * caller that may not act for `params.rp_id` is refused before
+     * anything is signed.
+     */
+open func assertPasskeyForCaller(params: PasskeyAssertionParams, caller: CallerInfo)async throws  -> PasskeyAssertionResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_assert_passkey_for_caller(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyAssertionParams_lower(params),FfiConverterTypeCallerInfo_lower(caller)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyAssertionResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * [`Self::assert_passkey`] with the user-verified flag taken from a
      * proof instead of the caller's word: `presence_signature` is the
      * enrolled presence key's signature over
@@ -3644,6 +3968,28 @@ open func createPasskey(params: PasskeyCreateParams)async throws  -> PasskeyCrea
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_create_passkey(
                         self.uniffiCloneHandle(),FfiConverterTypePasskeyCreateParams_lower(params)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyCreatedResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`DernClient::create_passkey`] for `caller`: the origin is derived
+     * in Rust from the verified caller, and `params.origin` is ignored. A
+     * caller that may not act for `params.rp_id` is refused before
+     * anything is created.
+     */
+open func createPasskeyForCaller(params: PasskeyCreateParams, caller: CallerInfo)async throws  -> PasskeyCreatedResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_create_passkey_for_caller(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyCreateParams_lower(params),FfiConverterTypeCallerInfo_lower(caller)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -6347,6 +6693,226 @@ public func FfiConverterTypeAttachmentSummary_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * A release that relied on the user's confirmation.
+ */
+public struct AutofillOverride: Equatable, Hashable {
+    /**
+     * The vault the item was read from.
+     */
+    public var vault: String
+    /**
+     * The item's name.
+     */
+    public var item: String
+    /**
+     * The target as the user saw it: a page's origin, an app's package,
+     * or empty with no verified target.
+     */
+    public var target: String
+    /**
+     * The confirmation.
+     */
+    public var confirmation: OverrideConfirmation
+    /**
+     * When, in Unix seconds.
+     */
+    public var at: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The vault the item was read from.
+         */vault: String, 
+        /**
+         * The item's name.
+         */item: String, 
+        /**
+         * The target as the user saw it: a page's origin, an app's package,
+         * or empty with no verified target.
+         */target: String, 
+        /**
+         * The confirmation.
+         */confirmation: OverrideConfirmation, 
+        /**
+         * When, in Unix seconds.
+         */at: UInt64) {
+        self.vault = vault
+        self.item = item
+        self.target = target
+        self.confirmation = confirmation
+        self.at = at
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AutofillOverride: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAutofillOverride: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AutofillOverride {
+        return
+            try AutofillOverride(
+                vault: FfiConverterString.read(from: &buf), 
+                item: FfiConverterString.read(from: &buf), 
+                target: FfiConverterString.read(from: &buf), 
+                confirmation: FfiConverterTypeOverrideConfirmation.read(from: &buf), 
+                at: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AutofillOverride, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.vault, into: &buf)
+        FfiConverterString.write(value.item, into: &buf)
+        FfiConverterString.write(value.target, into: &buf)
+        FfiConverterTypeOverrideConfirmation.write(value.confirmation, into: &buf)
+        FfiConverterUInt64.write(value.at, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAutofillOverride_lift(_ buf: RustBuffer) throws -> AutofillOverride {
+    return try FfiConverterTypeAutofillOverride.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAutofillOverride_lower(_ value: AutofillOverride) -> RustBuffer {
+    return FfiConverterTypeAutofillOverride.lower(value)
+}
+
+
+/**
+ * Who asked for a secret, as the platform reported and verified it.
+ */
+public struct AutofillTarget: Equatable, Hashable {
+    /**
+     * The web page's domain (Android `ViewNode.webDomain`, or the origin
+     * a credential request named). Used only when the caller is a trusted
+     * browser; any other app that names a page is treated as itself.
+     */
+    public var webDomain: String?
+    /**
+     * The web page's scheme, `https` or `http`.
+     */
+    public var webScheme: String?
+    /**
+     * The calling app's package name.
+     */
+    public var appPackage: String?
+    /**
+     * The SHA-256 digests of the calling app's signing certificates, as
+     * the platform reported them.
+     */
+    public var appCertSha256s: [String]
+    /**
+     * Android's `Build.TYPE` (`user`, `userdebug` or `eng`): test-key
+     * browser signatures count only on `userdebug`.
+     */
+    public var androidBuildType: String?
+    /**
+     * On iOS, the service identifiers of the request. When any is given,
+     * the Android fields are ignored.
+     */
+    public var serviceIdentifiers: [ServiceIdentifier]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The web page's domain (Android `ViewNode.webDomain`, or the origin
+         * a credential request named). Used only when the caller is a trusted
+         * browser; any other app that names a page is treated as itself.
+         */webDomain: String?, 
+        /**
+         * The web page's scheme, `https` or `http`.
+         */webScheme: String?, 
+        /**
+         * The calling app's package name.
+         */appPackage: String?, 
+        /**
+         * The SHA-256 digests of the calling app's signing certificates, as
+         * the platform reported them.
+         */appCertSha256s: [String], 
+        /**
+         * Android's `Build.TYPE` (`user`, `userdebug` or `eng`): test-key
+         * browser signatures count only on `userdebug`.
+         */androidBuildType: String?, 
+        /**
+         * On iOS, the service identifiers of the request. When any is given,
+         * the Android fields are ignored.
+         */serviceIdentifiers: [ServiceIdentifier]) {
+        self.webDomain = webDomain
+        self.webScheme = webScheme
+        self.appPackage = appPackage
+        self.appCertSha256s = appCertSha256s
+        self.androidBuildType = androidBuildType
+        self.serviceIdentifiers = serviceIdentifiers
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AutofillTarget: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAutofillTarget: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AutofillTarget {
+        return
+            try AutofillTarget(
+                webDomain: FfiConverterOptionString.read(from: &buf), 
+                webScheme: FfiConverterOptionString.read(from: &buf), 
+                appPackage: FfiConverterOptionString.read(from: &buf), 
+                appCertSha256s: FfiConverterSequenceString.read(from: &buf), 
+                androidBuildType: FfiConverterOptionString.read(from: &buf), 
+                serviceIdentifiers: FfiConverterSequenceTypeServiceIdentifier.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AutofillTarget, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.webDomain, into: &buf)
+        FfiConverterOptionString.write(value.webScheme, into: &buf)
+        FfiConverterOptionString.write(value.appPackage, into: &buf)
+        FfiConverterSequenceString.write(value.appCertSha256s, into: &buf)
+        FfiConverterOptionString.write(value.androidBuildType, into: &buf)
+        FfiConverterSequenceTypeServiceIdentifier.write(value.serviceIdentifiers, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAutofillTarget_lift(_ buf: RustBuffer) throws -> AutofillTarget {
+    return try FfiConverterTypeAutofillTarget.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAutofillTarget_lower(_ value: AutofillTarget) -> RustBuffer {
+    return FfiConverterTypeAutofillTarget.lower(value)
+}
+
+
+/**
  * A payment card summary for autofill selection, without its number, CVC,
  * or PIN.
  */
@@ -6453,6 +7019,95 @@ public func FfiConverterTypeCardEntry_lift(_ buf: RustBuffer) throws -> CardEntr
 #endif
 @Sendable public func FfiConverterTypeCardEntry_lower(_ value: CardEntry) -> RustBuffer {
     return FfiConverterTypeCardEntry.lower(value)
+}
+
+
+/**
+ * A payment card's details for filling.
+ */
+public struct CardFill: Equatable, Hashable {
+    /**
+     * The cardholder.
+     */
+    public var holder: String?
+    /**
+     * The card number.
+     */
+    public var number: String?
+    /**
+     * The expiry, as stored (such as `MM/YY`).
+     */
+    public var expiry: String?
+    /**
+     * The security code.
+     */
+    public var cvc: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The cardholder.
+         */holder: String?, 
+        /**
+         * The card number.
+         */number: String?, 
+        /**
+         * The expiry, as stored (such as `MM/YY`).
+         */expiry: String?, 
+        /**
+         * The security code.
+         */cvc: String?) {
+        self.holder = holder
+        self.number = number
+        self.expiry = expiry
+        self.cvc = cvc
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CardFill: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCardFill: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CardFill {
+        return
+            try CardFill(
+                holder: FfiConverterOptionString.read(from: &buf), 
+                number: FfiConverterOptionString.read(from: &buf), 
+                expiry: FfiConverterOptionString.read(from: &buf), 
+                cvc: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CardFill, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.holder, into: &buf)
+        FfiConverterOptionString.write(value.number, into: &buf)
+        FfiConverterOptionString.write(value.expiry, into: &buf)
+        FfiConverterOptionString.write(value.cvc, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCardFill_lift(_ buf: RustBuffer) throws -> CardFill {
+    return try FfiConverterTypeCardFill.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCardFill_lower(_ value: CardFill) -> RustBuffer {
+    return FfiConverterTypeCardFill.lower(value)
 }
 
 
@@ -7205,6 +7860,241 @@ public func FfiConverterTypeFieldSpec_lift(_ buf: RustBuffer) throws -> FieldSpe
 
 
 /**
+ * What may be filled from one item into the target that asked.
+ */
+public struct FillCredential: Equatable, Hashable {
+    /**
+     * The vault the item was read from.
+     */
+    public var vault: String
+    /**
+     * The item's name.
+     */
+    public var name: String
+    /**
+     * Its type, such as `#Login`.
+     */
+    public var kind: String
+    /**
+     * A login's user name.
+     */
+    public var username: String?
+    /**
+     * A login's password.
+     */
+    public var password: String?
+    /**
+     * A login's current one-time code, when it has a TOTP secret. The
+     * secret itself never leaves Rust.
+     */
+    public var totp: TotpCode?
+    /**
+     * A payment card's details.
+     */
+    public var card: CardFill?
+    /**
+     * An identity's details.
+     */
+    public var identity: IdentityFill?
+    /**
+     * The confirmation this release relied on, which was recorded; `None`
+     * when the item fits the target.
+     */
+    public var confirmation: OverrideConfirmation?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The vault the item was read from.
+         */vault: String, 
+        /**
+         * The item's name.
+         */name: String, 
+        /**
+         * Its type, such as `#Login`.
+         */kind: String, 
+        /**
+         * A login's user name.
+         */username: String?, 
+        /**
+         * A login's password.
+         */password: String?, 
+        /**
+         * A login's current one-time code, when it has a TOTP secret. The
+         * secret itself never leaves Rust.
+         */totp: TotpCode?, 
+        /**
+         * A payment card's details.
+         */card: CardFill?, 
+        /**
+         * An identity's details.
+         */identity: IdentityFill?, 
+        /**
+         * The confirmation this release relied on, which was recorded; `None`
+         * when the item fits the target.
+         */confirmation: OverrideConfirmation?) {
+        self.vault = vault
+        self.name = name
+        self.kind = kind
+        self.username = username
+        self.password = password
+        self.totp = totp
+        self.card = card
+        self.identity = identity
+        self.confirmation = confirmation
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FillCredential: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFillCredential: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FillCredential {
+        return
+            try FillCredential(
+                vault: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterString.read(from: &buf), 
+                username: FfiConverterOptionString.read(from: &buf), 
+                password: FfiConverterOptionString.read(from: &buf), 
+                totp: FfiConverterOptionTypeTotpCode.read(from: &buf), 
+                card: FfiConverterOptionTypeCardFill.read(from: &buf), 
+                identity: FfiConverterOptionTypeIdentityFill.read(from: &buf), 
+                confirmation: FfiConverterOptionTypeOverrideConfirmation.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FillCredential, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.vault, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterOptionString.write(value.username, into: &buf)
+        FfiConverterOptionString.write(value.password, into: &buf)
+        FfiConverterOptionTypeTotpCode.write(value.totp, into: &buf)
+        FfiConverterOptionTypeCardFill.write(value.card, into: &buf)
+        FfiConverterOptionTypeIdentityFill.write(value.identity, into: &buf)
+        FfiConverterOptionTypeOverrideConfirmation.write(value.confirmation, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFillCredential_lift(_ buf: RustBuffer) throws -> FillCredential {
+    return try FfiConverterTypeFillCredential.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFillCredential_lower(_ value: FillCredential) -> RustBuffer {
+    return FfiConverterTypeFillCredential.lower(value)
+}
+
+
+/**
+ * A field of an item the user can pick to fill or return by hand,
+ * without its value.
+ */
+public struct FillFieldChoice: Equatable, Hashable {
+    /**
+     * Names the field for [`DernClient::autofill_fill_field`].
+     */
+    public var id: String
+    /**
+     * The label to show.
+     */
+    public var label: String
+    /**
+     * The value's first line, or a mask when it is secret.
+     */
+    public var preview: String
+    /**
+     * Whether the value is secret: it is released only to a target the
+     * item fits, or after a confirmation.
+     */
+    public var sensitive: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Names the field for [`DernClient::autofill_fill_field`].
+         */id: String, 
+        /**
+         * The label to show.
+         */label: String, 
+        /**
+         * The value's first line, or a mask when it is secret.
+         */preview: String, 
+        /**
+         * Whether the value is secret: it is released only to a target the
+         * item fits, or after a confirmation.
+         */sensitive: Bool) {
+        self.id = id
+        self.label = label
+        self.preview = preview
+        self.sensitive = sensitive
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FillFieldChoice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFillFieldChoice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FillFieldChoice {
+        return
+            try FillFieldChoice(
+                id: FfiConverterString.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                preview: FfiConverterString.read(from: &buf), 
+                sensitive: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FillFieldChoice, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.preview, into: &buf)
+        FfiConverterBool.write(value.sensitive, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFillFieldChoice_lift(_ buf: RustBuffer) throws -> FillFieldChoice {
+    return try FfiConverterTypeFillFieldChoice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFillFieldChoice_lower(_ value: FillFieldChoice) -> RustBuffer {
+    return FfiConverterTypeFillFieldChoice.lower(value)
+}
+
+
+/**
  * Generated secret output and strength breakdown.
  */
 public struct GeneratedSecretInfo: Equatable, Hashable {
@@ -7608,6 +8498,196 @@ public func FfiConverterTypeIdentityEntry_lift(_ buf: RustBuffer) throws -> Iden
 #endif
 @Sendable public func FfiConverterTypeIdentityEntry_lower(_ value: IdentityEntry) -> RustBuffer {
     return FfiConverterTypeIdentityEntry.lower(value)
+}
+
+
+/**
+ * An identity's details for filling: an address, a passport or a
+ * driving licence.
+ */
+public struct IdentityFill: Equatable, Hashable {
+    /**
+     * First or given names.
+     */
+    public var firstName: String?
+    /**
+     * Last name or surname.
+     */
+    public var lastName: String?
+    /**
+     * The full name: first and last joined, else the item's `name` field.
+     */
+    public var fullName: String?
+    /**
+     * Email address.
+     */
+    public var email: String?
+    /**
+     * Phone number.
+     */
+    public var phone: String?
+    /**
+     * Street address.
+     */
+    public var street: String?
+    /**
+     * City.
+     */
+    public var city: String?
+    /**
+     * Region or state.
+     */
+    public var region: String?
+    /**
+     * Postal code.
+     */
+    public var postalCode: String?
+    /**
+     * Country.
+     */
+    public var country: String?
+    /**
+     * Date of birth.
+     */
+    public var birthDate: String?
+    /**
+     * Company.
+     */
+    public var company: String?
+    /**
+     * A passport's or licence's number.
+     */
+    public var documentNumber: String?
+    /**
+     * A passport's or licence's expiry.
+     */
+    public var documentExpiry: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * First or given names.
+         */firstName: String?, 
+        /**
+         * Last name or surname.
+         */lastName: String?, 
+        /**
+         * The full name: first and last joined, else the item's `name` field.
+         */fullName: String?, 
+        /**
+         * Email address.
+         */email: String?, 
+        /**
+         * Phone number.
+         */phone: String?, 
+        /**
+         * Street address.
+         */street: String?, 
+        /**
+         * City.
+         */city: String?, 
+        /**
+         * Region or state.
+         */region: String?, 
+        /**
+         * Postal code.
+         */postalCode: String?, 
+        /**
+         * Country.
+         */country: String?, 
+        /**
+         * Date of birth.
+         */birthDate: String?, 
+        /**
+         * Company.
+         */company: String?, 
+        /**
+         * A passport's or licence's number.
+         */documentNumber: String?, 
+        /**
+         * A passport's or licence's expiry.
+         */documentExpiry: String?) {
+        self.firstName = firstName
+        self.lastName = lastName
+        self.fullName = fullName
+        self.email = email
+        self.phone = phone
+        self.street = street
+        self.city = city
+        self.region = region
+        self.postalCode = postalCode
+        self.country = country
+        self.birthDate = birthDate
+        self.company = company
+        self.documentNumber = documentNumber
+        self.documentExpiry = documentExpiry
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension IdentityFill: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIdentityFill: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IdentityFill {
+        return
+            try IdentityFill(
+                firstName: FfiConverterOptionString.read(from: &buf), 
+                lastName: FfiConverterOptionString.read(from: &buf), 
+                fullName: FfiConverterOptionString.read(from: &buf), 
+                email: FfiConverterOptionString.read(from: &buf), 
+                phone: FfiConverterOptionString.read(from: &buf), 
+                street: FfiConverterOptionString.read(from: &buf), 
+                city: FfiConverterOptionString.read(from: &buf), 
+                region: FfiConverterOptionString.read(from: &buf), 
+                postalCode: FfiConverterOptionString.read(from: &buf), 
+                country: FfiConverterOptionString.read(from: &buf), 
+                birthDate: FfiConverterOptionString.read(from: &buf), 
+                company: FfiConverterOptionString.read(from: &buf), 
+                documentNumber: FfiConverterOptionString.read(from: &buf), 
+                documentExpiry: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IdentityFill, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.firstName, into: &buf)
+        FfiConverterOptionString.write(value.lastName, into: &buf)
+        FfiConverterOptionString.write(value.fullName, into: &buf)
+        FfiConverterOptionString.write(value.email, into: &buf)
+        FfiConverterOptionString.write(value.phone, into: &buf)
+        FfiConverterOptionString.write(value.street, into: &buf)
+        FfiConverterOptionString.write(value.city, into: &buf)
+        FfiConverterOptionString.write(value.region, into: &buf)
+        FfiConverterOptionString.write(value.postalCode, into: &buf)
+        FfiConverterOptionString.write(value.country, into: &buf)
+        FfiConverterOptionString.write(value.birthDate, into: &buf)
+        FfiConverterOptionString.write(value.company, into: &buf)
+        FfiConverterOptionString.write(value.documentNumber, into: &buf)
+        FfiConverterOptionString.write(value.documentExpiry, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityFill_lift(_ buf: RustBuffer) throws -> IdentityFill {
+    return try FfiConverterTypeIdentityFill.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeIdentityFill_lower(_ value: IdentityFill) -> RustBuffer {
+    return FfiConverterTypeIdentityFill.lower(value)
 }
 
 
@@ -12018,6 +13098,77 @@ public func FfiConverterTypeSearchItemSummary_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * An `ASCredentialServiceIdentifier` the system gave the iOS credential
+ * provider extension, which it verified against the requesting app's
+ * associated domains or the browser's page.
+ */
+public struct ServiceIdentifier: Equatable, Hashable {
+    /**
+     * The identifier.
+     */
+    public var identifier: String
+    /**
+     * Whether it is a domain or a URL.
+     */
+    public var kind: ServiceIdentifierKind
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The identifier.
+         */identifier: String, 
+        /**
+         * Whether it is a domain or a URL.
+         */kind: ServiceIdentifierKind) {
+        self.identifier = identifier
+        self.kind = kind
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ServiceIdentifier: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeServiceIdentifier: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ServiceIdentifier {
+        return
+            try ServiceIdentifier(
+                identifier: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterTypeServiceIdentifierKind.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ServiceIdentifier, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.identifier, into: &buf)
+        FfiConverterTypeServiceIdentifierKind.write(value.kind, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeServiceIdentifier_lift(_ buf: RustBuffer) throws -> ServiceIdentifier {
+    return try FfiConverterTypeServiceIdentifier.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeServiceIdentifier_lower(_ value: ServiceIdentifier) -> RustBuffer {
+    return FfiConverterTypeServiceIdentifier.lower(value)
+}
+
+
+/**
  * How a client made with [`DernClient::with_session`] runs its session.
  */
 public struct SessionConfiguration: Equatable, Hashable {
@@ -13602,6 +14753,146 @@ public func FfiConverterTypeWatchtowerSummaryInfo_lift(_ buf: RustBuffer) throws
 
 
 /**
+ * Who asked for a passkey, as the platform verified it. Rust derives the
+ * `WebAuthn` origin from it; a client never states the origin itself.
+ */
+
+public enum CallerInfo: Equatable, Hashable {
+    
+    /**
+     * A native Android app, by package and the SHA-256 digests of its
+     * signing certificates (current first, then past ones). Its origin is
+     * `android:apk-key-hash:` of the first, once the relying party's
+     * `assetlinks.json` authorizes the app.
+     */
+    case androidApp(
+        /**
+         * The package name.
+         */package: String, 
+        /**
+         * The signing-certificate digests.
+         */certSha256s: [String], 
+        /**
+         * Whether the app has several signers, which must then all be
+         * authorized.
+         */multipleSigners: Bool
+    )
+    /**
+     * An Android browser (or Google Play services on its behalf) that
+     * states the page origin. The origin is used only when the package and
+     * a certificate are on Rust's privileged-browser list and the origin
+     * is an `https` origin of the relying party; otherwise the request is
+     * refused.
+     */
+    case androidBrowser(
+        /**
+         * The package name.
+         */package: String, 
+        /**
+         * The signing-certificate digests, current and past.
+         */certSha256s: [String], 
+        /**
+         * The origin the browser stated.
+         */claimedOrigin: String, 
+        /**
+         * Android's `Build.TYPE`: test-key signatures count only on
+         * `userdebug`.
+         */androidBuildType: String?
+    )
+    /**
+     * The Apple platform, for the iOS credential provider extension: the
+     * system matched the requesting app or page to the relying party.
+     * The origin is `ios:webcredentials:<rpId>`.
+     */
+    case applePlatform
+    /**
+     * Dern itself, creating a passkey the user asked for in the app. The
+     * origin is `https://<rpId>`.
+     */
+    case inApp
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension CallerInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCallerInfo: FfiConverterRustBuffer {
+    typealias SwiftType = CallerInfo
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CallerInfo {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .androidApp(package: try FfiConverterString.read(from: &buf), certSha256s: try FfiConverterSequenceString.read(from: &buf), multipleSigners: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 2: return .androidBrowser(package: try FfiConverterString.read(from: &buf), certSha256s: try FfiConverterSequenceString.read(from: &buf), claimedOrigin: try FfiConverterString.read(from: &buf), androidBuildType: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        case 3: return .applePlatform
+        
+        case 4: return .inApp
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CallerInfo, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .androidApp(package,certSha256s,multipleSigners):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(package, into: &buf)
+            FfiConverterSequenceString.write(certSha256s, into: &buf)
+            FfiConverterBool.write(multipleSigners, into: &buf)
+            
+        
+        case let .androidBrowser(package,certSha256s,claimedOrigin,androidBuildType):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(package, into: &buf)
+            FfiConverterSequenceString.write(certSha256s, into: &buf)
+            FfiConverterString.write(claimedOrigin, into: &buf)
+            FfiConverterOptionString.write(androidBuildType, into: &buf)
+            
+        
+        case .applePlatform:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .inApp:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCallerInfo_lift(_ buf: RustBuffer) throws -> CallerInfo {
+    return try FfiConverterTypeCallerInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCallerInfo_lower(_ value: CallerInfo) -> RustBuffer {
+    return FfiConverterTypeCallerInfo.lower(value)
+}
+
+
+
+/**
  * Who owns the clipboard now, as the sink sees it.
  */
 
@@ -14667,6 +15958,95 @@ public func FfiConverterTypeLockReason_lift(_ buf: RustBuffer) throws -> LockRea
 
 
 /**
+ * A confirmation the user gave before a secret that does not fit the
+ * target is released.
+ */
+
+public enum OverrideConfirmation: Equatable, Hashable {
+    
+    /**
+     * The user picked this item by hand for the app or site in front of
+     * them and confirmed filling it there.
+     */
+    case manualFill
+    /**
+     * The user confirmed returning the value to the app that asked
+     * through process-text, which has no verified target.
+     */
+    case processText
+    /**
+     * The user confirmed filling a payment card into a page served over
+     * plain `http`.
+     */
+    case insecurePage
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension OverrideConfirmation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOverrideConfirmation: FfiConverterRustBuffer {
+    typealias SwiftType = OverrideConfirmation
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OverrideConfirmation {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .manualFill
+        
+        case 2: return .processText
+        
+        case 3: return .insecurePage
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OverrideConfirmation, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .manualFill:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .processText:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .insecurePage:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOverrideConfirmation_lift(_ buf: RustBuffer) throws -> OverrideConfirmation {
+    return try FfiConverterTypeOverrideConfirmation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOverrideConfirmation_lower(_ value: OverrideConfirmation) -> RustBuffer {
+    return FfiConverterTypeOverrideConfirmation.lower(value)
+}
+
+
+
+/**
  * Requested account operation. Recovery never creates a new identity.
  */
 
@@ -15260,6 +16640,81 @@ public func FfiConverterTypeSecretCopyKind_lift(_ buf: RustBuffer) throws -> Sec
 
 
 /**
+ * How an iOS service identifier names the site.
+ */
+
+public enum ServiceIdentifierKind: Equatable, Hashable {
+    
+    /**
+     * A domain name, such as `example.com`.
+     */
+    case domain
+    /**
+     * A URL, such as `https://example.com/login`.
+     */
+    case url
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ServiceIdentifierKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeServiceIdentifierKind: FfiConverterRustBuffer {
+    typealias SwiftType = ServiceIdentifierKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ServiceIdentifierKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .domain
+        
+        case 2: return .url
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ServiceIdentifierKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .domain:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .url:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeServiceIdentifierKind_lift(_ buf: RustBuffer) throws -> ServiceIdentifierKind {
+    return try FfiConverterTypeServiceIdentifierKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeServiceIdentifierKind_lower(_ value: ServiceIdentifierKind) -> RustBuffer {
+    return FfiConverterTypeServiceIdentifierKind.lower(value)
+}
+
+
+
+/**
  * Which process the client runs in.
  */
 
@@ -15589,6 +17044,78 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeAutofillTarget: FfiConverterRustBuffer {
+    typealias SwiftType = AutofillTarget?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAutofillTarget.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAutofillTarget.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeCardFill: FfiConverterRustBuffer {
+    typealias SwiftType = CardFill?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCardFill.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCardFill.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeIdentityFill: FfiConverterRustBuffer {
+    typealias SwiftType = IdentityFill?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeIdentityFill.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeIdentityFill.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeReauthTicket: FfiConverterRustBuffer {
     typealias SwiftType = ReauthTicket?
 
@@ -15677,6 +17204,54 @@ fileprivate struct FfiConverterOptionTypeSessionPolicy: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeSessionPolicy.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeTotpCode: FfiConverterRustBuffer {
+    typealias SwiftType = TotpCode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTotpCode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTotpCode.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeOverrideConfirmation: FfiConverterRustBuffer {
+    typealias SwiftType = OverrideConfirmation?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeOverrideConfirmation.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeOverrideConfirmation.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -15833,6 +17408,31 @@ fileprivate struct FfiConverterSequenceTypeAttachmentSummary: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeAutofillOverride: FfiConverterRustBuffer {
+    typealias SwiftType = [AutofillOverride]
+
+    public static func write(_ value: [AutofillOverride], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAutofillOverride.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AutofillOverride] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AutofillOverride]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAutofillOverride.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeCardEntry: FfiConverterRustBuffer {
     typealias SwiftType = [CardEntry]
 
@@ -15975,6 +17575,31 @@ fileprivate struct FfiConverterSequenceTypeFieldSpec: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFieldSpec.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFillFieldChoice: FfiConverterRustBuffer {
+    typealias SwiftType = [FillFieldChoice]
+
+    public static func write(_ value: [FillFieldChoice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFillFieldChoice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FillFieldChoice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FillFieldChoice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFillFieldChoice.read(from: &buf))
         }
         return seq
     }
@@ -16408,6 +18033,31 @@ fileprivate struct FfiConverterSequenceTypeSearchItemSummary: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeServiceIdentifier: FfiConverterRustBuffer {
+    typealias SwiftType = [ServiceIdentifier]
+
+    public static func write(_ value: [ServiceIdentifier], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeServiceIdentifier.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ServiceIdentifier] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ServiceIdentifier]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeServiceIdentifier.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeTotpEntry: FfiConverterRustBuffer {
     typealias SwiftType = [TotpEntry]
 
@@ -16724,6 +18374,28 @@ public func androidApkKeyHashOrigin(certSha256Hex: String)throws  -> String  {
 })
 }
 /**
+ * Rust's privileged-browser list in the JSON form `AndroidX`
+ * `CallingAppInfo.getOrigin(privilegedAllowlist)` reads, so the app reads
+ * the browser's stated origin with the same list Rust checks it against.
+ */
+public func privilegedBrowserAllowlistJson() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_privileged_browser_allowlist_json(uniffiCallStatus
+    )
+})
+}
+/**
+ * The version of Rust's trusted-browser list.
+ */
+public func trustedBrowsersVersion() -> UInt32  {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_trusted_browsers_version(uniffiCallStatus
+    )
+})
+}
+/**
  * Verifies `https://<rp_id>/.well-known/assetlinks.json` for a native Android
  * app caller (`package_name` + active/historical APK signing certificate
  * SHA-256 digests) before creating or asserting a passkey.
@@ -16823,6 +18495,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_android_apk_key_hash_origin() != 54969) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_privileged_browser_allowlist_json() != 58915) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_trusted_browsers_version() != 6243) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_verify_android_asset_links() != 4443) {
@@ -16972,6 +18650,33 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_register_clipboard_sink() != 39953) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_fields() != 53413) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_fill() != 4215) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_fill_field() != 11902) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_overrides() != 44489) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_pin_app_binding() != 31191) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_totp_code() != 46837) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_set_website_icons_enabled() != 44145) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_website_icon() != 39695) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_website_icons_enabled() != 49060) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_apply_import() != 18468) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -17086,10 +18791,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey() != 10490) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_for_caller() != 24110) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_with_presence() != 36970) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey() != 52382) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey_for_caller() != 57922) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_delete_passkey() != 40814) {
