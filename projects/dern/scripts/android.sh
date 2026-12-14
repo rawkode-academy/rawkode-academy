@@ -4,15 +4,23 @@
 #
 # Usage:
 #   scripts/android.sh [--release] [--abis <abi>[,<abi>...]]
+#   scripts/android.sh --bindings-only
 #
-#   --release   Build the native libraries with the release profile (default: debug)
-#   --abis      Android ABIs to build: arm64-v8a, armeabi-v7a, x86_64.
-#               Defaults to DERN_ANDROID_ABIS, else arm64-v8a.
+#   --release        Build the native libraries with the release profile (default: debug)
+#   --abis           Android ABIs to build: arm64-v8a, armeabi-v7a, x86_64.
+#                    Defaults to DERN_ANDROID_ABIS, else arm64-v8a.
+#   --bindings-only  Build dern-mobile for this machine only and generate the
+#                    bindings from it: no NDK, no jniLibs. Enough for the JVM
+#                    and Robolectric unit tests, not for an APK.
 #
 # Writes apps/android/platform/src/main/jniLibs/<abi>/libdern_mobile.so and the
 # UniFFI bindings to apps/android/platform/build/generated/uniffi. Both are
 # gitignored; without the bindings :platform compiles its stub sources.
-# Needs cargo-ndk and an NDK (ANDROID_NDK_HOME, or the newest under the SDK).
+# Every run also builds the host library into $CARGO_TARGET_DIR/debug,
+# which :core:data's Robolectric tests load through JNA to run against the
+# real core.
+# Needs cargo-ndk and an NDK (ANDROID_NDK_HOME, or the newest under the SDK),
+# except with --bindings-only.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,8 +32,13 @@ api=28
 
 profile=debug
 abis="${DERN_ANDROID_ABIS:-arm64-v8a}"
+bindings_only=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --bindings-only)
+      bindings_only=true
+      shift
+      ;;
     --release)
       profile=release
       shift
@@ -39,7 +52,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      sed -n '2,23p' "$0"
       exit 0
       ;;
     *)
@@ -49,6 +62,44 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 abis="${abis// /,}"
+
+# Generates the Kotlin bindings from a built dern-mobile library.
+generate_bindings() {
+  (
+    cd "$repo_root"
+    cargo run -p dern-mobile --features bindgen --bin uniffi-bindgen -- \
+      generate --library "$1" \
+      --language kotlin --no-format --out-dir "$bindings"
+  )
+}
+
+# Builds dern-mobile for this machine (debug) and prints the library's path.
+# :core:data's real-core tests load it through JNA.
+build_host_library() {
+  (
+    cd "$repo_root"
+    cargo build -p dern-mobile --features bindgen --lib >&2
+  )
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    echo "$target_dir/debug/libdern_mobile.dylib"
+  else
+    echo "$target_dir/debug/libdern_mobile.so"
+  fi
+}
+
+if [[ "$bindings_only" == true ]]; then
+  if [[ "$profile" == "release" ]]; then
+    echo "--bindings-only builds the debug host library; drop --release" >&2
+    exit 2
+  fi
+  # Stale Android libraries would not match the new bindings.
+  rm -rf "$jni_root" "$bindings"
+  mkdir -p "$bindings"
+  host_library="$(build_host_library)"
+  generate_bindings "$host_library"
+  ls -lh "$host_library"
+  exit 0
+fi
 
 if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
   sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
@@ -102,11 +153,7 @@ if [[ -z "$first_target" ]]; then
   exit 2
 fi
 
-(
-  cd "$repo_root"
-  cargo run -p dern-mobile --features bindgen --bin uniffi-bindgen -- \
-    generate --library "$target_dir/$first_target/$profile/libdern_mobile.so" \
-    --language kotlin --no-format --out-dir "$bindings"
-)
+generate_bindings "$target_dir/$first_target/$profile/libdern_mobile.so"
+host_library="$(build_host_library)"
 
-ls -lh "$jni_root"/*/libdern_mobile.so
+ls -lh "$jni_root"/*/libdern_mobile.so "$host_library"
