@@ -7,6 +7,7 @@ import type {
   PasskeyOptionSummary
 } from "../shared/protocol.js";
 import {
+  dernMayHandleWebAuthn,
   WEBAUTHN_REQ_EVENT,
   WEBAUTHN_RES_PREFIX,
   type WebAuthnBridgeRequestPayload,
@@ -74,6 +75,13 @@ export class IsolatedWebAuthnBridge {
   }
 
   async handleBridgeRequest(req: WebAuthnBridgeRequestPayload): Promise<void> {
+    // The page can dispatch bridge requests without going through the hook,
+    // so the frame and activation rules are enforced here as well.
+    if (req.op !== "create" && req.op !== "get") return;
+    if (!dernMayHandleWebAuthn(this.win, req.op)) {
+      this.reply(req.requestId, { action: "fallback" });
+      return;
+    }
     const frameOrigin = this.win.location?.origin ?? "";
     const frameUrl = this.win.location?.href ?? "";
     const rpCheck = validateWebAuthnRpAndOrigin(req.rpId, frameOrigin);

@@ -78,6 +78,52 @@ export type WebAuthnBridgeResponsePayload =
       signatureB64: string;
     };
 
+interface PermissionsPolicyLike {
+  allowsFeature(feature: string): boolean;
+}
+
+function isTopLevelFrame(win: Window): boolean {
+  try {
+    return win.top === win;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether Dern may answer this WebAuthn call itself, in place of the browser.
+ *
+ * The native API refuses calls from nested frames that their embedder has not
+ * delegated `publickey-credentials-get` / `publickey-credentials-create` to,
+ * and refuses `create()` without transient user activation. Dern's hook
+ * replaces the native API, so it must apply the same rules: when they are not
+ * met, the call goes to the browser, which enforces them. Fails closed (to the
+ * browser) when the frame's policy or activation cannot be read.
+ */
+export function dernMayHandleWebAuthn(win: Window, op: "create" | "get"): boolean {
+  if (!isTopLevelFrame(win)) {
+    const doc = win.document as Document & {
+      permissionsPolicy?: PermissionsPolicyLike;
+      featurePolicy?: PermissionsPolicyLike;
+    };
+    const policy = doc?.permissionsPolicy ?? doc?.featurePolicy;
+    const feature = op === "create" ? "publickey-credentials-create" : "publickey-credentials-get";
+    let delegated = false;
+    try {
+      delegated = typeof policy?.allowsFeature === "function" && policy.allowsFeature(feature) === true;
+    } catch {
+      delegated = false;
+    }
+    if (!delegated) return false;
+  }
+  if (op === "create") {
+    const activation = (win.navigator as Navigator & { userActivation?: { isActive?: boolean } })
+      .userActivation;
+    if (activation?.isActive !== true) return false;
+  }
+  return true;
+}
+
 function buildRegistrationCredential(
   res: Extract<WebAuthnBridgeResponsePayload, { action: "created" }>
 ): PublicKeyCredential {
@@ -216,7 +262,7 @@ export function installMainWorldWebAuthnHook(win: Window): { uninstall: () => vo
   };
 
   const hookedCreate = async (options?: CredentialCreationOptions): Promise<Credential | null> => {
-    if (!options?.publicKey) {
+    if (!options?.publicKey || !dernMayHandleWebAuthn(win, "create")) {
       return origCreate(options);
     }
     const pk = options.publicKey;
@@ -248,7 +294,7 @@ export function installMainWorldWebAuthnHook(win: Window): { uninstall: () => vo
   };
 
   const hookedGet = async (options?: CredentialRequestOptions): Promise<Credential | null> => {
-    if (!options?.publicKey) {
+    if (!options?.publicKey || !dernMayHandleWebAuthn(win, "get")) {
       return origGet(options);
     }
     const pk = options.publicKey;

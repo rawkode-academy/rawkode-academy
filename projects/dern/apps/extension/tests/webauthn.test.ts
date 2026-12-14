@@ -17,8 +17,37 @@ function setupWebAuthnDom(url = "https://github.com/settings/passkeys") {
       get: origGet
     }
   });
-  return { dom, win, origCreate, origGet };
+  // The page is handling a click, as a real passkey registration would be.
+  const userActivation = { isActive: true };
+  Object.defineProperty(win.navigator, "userActivation", { configurable: true, value: userActivation });
+  return { dom, win, origCreate, origGet, userActivation };
 }
+
+function stubCredentials(win: Window) {
+  const origCreate = vi.fn().mockResolvedValue({ id: "native-create", type: "public-key" });
+  const origGet = vi.fn().mockResolvedValue({ id: "native-get", type: "public-key" });
+  Object.defineProperty(win.navigator, "credentials", {
+    configurable: true,
+    value: { create: origCreate, get: origGet }
+  });
+  Object.defineProperty(win.navigator, "userActivation", {
+    configurable: true,
+    value: { isActive: true }
+  });
+  return { origCreate, origGet };
+}
+
+const createOptions: CredentialCreationOptions = {
+  publicKey: {
+    rp: { id: "github.com", name: "GitHub" },
+    user: { id: new Uint8Array([1]), name: "alice", displayName: "Alice" },
+    challenge: new Uint8Array([1, 2, 3]),
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }]
+  }
+};
+const getOptions: CredentialRequestOptions = {
+  publicKey: { rpId: "github.com", challenge: new Uint8Array([4, 5, 6]) }
+};
 
 describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fallback", () => {
   it("passes non-publicKey credential requests directly to original navigator.credentials", async () => {
@@ -251,5 +280,75 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
     const notHeld = await cancel(create(new Uint8Array([9, 9, 9, 9])));
     expect(held).toMatch(/^NotAllowedError/);
     expect(held).toBe(notHeld);
+  });
+
+  it("leaves create() without user activation to the browser, in the hook and in the bridge", async () => {
+    const { dom, win, origCreate, userActivation } = setupWebAuthnDom();
+    userActivation.isActive = false;
+    installMainWorldWebAuthnHook(win);
+    const requests: unknown[] = [];
+    win.addEventListener("__dern_webauthn_req_v1__", (ev) => requests.push((ev as CustomEvent).detail));
+
+    const cred = await win.navigator.credentials.create(createOptions);
+    expect(cred).toEqual({ id: "hw-cred-create", type: "public-key" });
+    expect(origCreate).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(0);
+
+    // A page that dispatches the bridge event itself gets the same answer.
+    const ui = new ClosedShadowUi(dom.window.document, win, { requireTrustedEvent: false });
+    const backend: WebAuthnBackendClient = {
+      lookupPasskeysForRp: vi.fn().mockResolvedValue({ locked: false, options: [] }),
+      createPasskey: vi.fn(),
+      getPasskeyAssertion: vi.fn()
+    };
+    const bridge = new IsolatedWebAuthnBridge(win, ui, backend);
+    const replies: unknown[] = [];
+    win.addEventListener("__dern_webauthn_res_v1__:forged", (ev) => replies.push((ev as CustomEvent).detail));
+    await bridge.handleBridgeRequest({
+      requestId: "forged",
+      op: "create",
+      rpId: "github.com",
+      userName: "alice",
+      challengeB64: "AQID",
+      pubKeyCredParams: [-7]
+    });
+    expect(replies).toEqual([{ action: "fallback" }]);
+    expect(backend.lookupPasskeysForRp).not.toHaveBeenCalled();
+    expect(ui._getInternalShadowsForTest().passkey).toBeNull();
+  });
+
+  it("leaves WebAuthn in nested frames to the browser unless the embedder delegated it", async () => {
+    const dom = new JSDOM(`<!doctype html><html><body><iframe id="ad"></iframe></body></html>`, {
+      url: "https://github.com/"
+    });
+    const frameWindow = (dom.window.document.getElementById("ad") as HTMLIFrameElement)
+      .contentWindow as unknown as Window;
+    expect(frameWindow.top).not.toBe(frameWindow);
+    const { origCreate, origGet } = stubCredentials(frameWindow);
+    installMainWorldWebAuthnHook(frameWindow);
+    const requests: unknown[] = [];
+    frameWindow.addEventListener("__dern_webauthn_req_v1__", (ev) => requests.push(ev));
+
+    await frameWindow.navigator.credentials.create(createOptions);
+    await frameWindow.navigator.credentials.get(getOptions);
+    expect(origCreate).toHaveBeenCalledTimes(1);
+    expect(origGet).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(0);
+
+    // With publickey-credentials-get delegated to the frame, get() reaches Dern.
+    Object.defineProperty(frameWindow.document, "featurePolicy", {
+      configurable: true,
+      value: { allowsFeature: (feature: string) => feature === "publickey-credentials-get" }
+    });
+    const abort = new AbortController();
+    const pending = frameWindow.navigator.credentials.get({ ...getOptions, signal: abort.signal });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(requests).toHaveLength(1);
+    // Create is still not delegated.
+    await frameWindow.navigator.credentials.create(createOptions);
+    expect(origCreate).toHaveBeenCalledTimes(2);
+    expect(requests).toHaveLength(1);
+    abort.abort();
+    await expect(pending).rejects.toThrow(/aborted/i);
   });
 });
