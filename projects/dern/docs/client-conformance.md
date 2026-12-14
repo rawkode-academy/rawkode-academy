@@ -151,35 +151,39 @@ measured against Tauri. "New" Rust APIs are groundwork work packages.
 
 ### Mobile (Flutter Android reference)
 
-| Feature | Rust API | Android native | iOS native today | Notes |
+This table keeps every detail of the design's parity map (design-core §3.1):
+a port is checked against each item named in the first column, not just the
+feature's name. "Q3" refers to the open owner question in design-core §8.
+
+| Feature (Flutter Android today) | Rust API | Android native | iOS native today | Notes |
 | --- | --- | --- | --- | --- |
-| Create a passkey account (backup passkey, passphrase or biometric keyring) | `setup_with_passkeys` | port | yes (iOS 18 for PRF) | |
-| Pair a device (ticket, SAS) and recover | `pair`, `setup_with_passkeys(Recover)` | port; add the biometric option | yes | S28; ticket copy is S8 |
-| Reset PDS data when signed out | `preview_purge_pds_with_sign_in`, `purge_pds_with_sign_in` | port | yes | S12 |
-| OAuth pending card, manual callback, keep-alive | `submit_oauth_callback`, `cancel_pending_oauth` | port | yes | S24 |
-| Session expired, "Sign in again" | `reauthorize` | add | yes | |
-| Lock screen and backoff display | `unlock`, new `unlock_from` | port | yes | S1-S6 |
-| Local-first cache, outbox, pending writes, "Sync now", background flush | `cached_vaults`, `queue_offline_write`, `flush_outbox`, `pending_writes` | port | n/a | Dart and dispatcher logic today |
-| Vaults: home, favourites, filters, search, create, join | `vaults`, `items*`, `search_items`, `create_vault`, `join_vault` | port; add join confirmation | partial | |
-| Item detail: fields, reveal, sensitive copy, live TOTP, history, diff, restore, archive, trash | `item`, `item_history`, `item_version_diff`, `restore_item_version`, new `copy_item_field`, `totp_code` | port | yes (fix S9, S16) | S5 |
-| Attachments | `upload_attachment`, `download_attachment`, `delete_attachment` | port as real files | yes | S20 |
-| Item editor, generate in field, URL bindings, custom sections, `#Env`, SSH keypair | `item_types`, `put_rich_item`, `generate_secret` | port | partial | |
-| Contact card from a system contact | `put_rich_item` | port | no | |
-| Watchtower | `run_watchtower`, `dismiss_watchtower_alert` | port | yes | HIBP off by default |
-| Generator, history, defaults, strength checker | `generate_secret`, `generator_history`, `measure_secret_strength` | port | partial | S5, S15 |
-| Settings: appearance, website-icon opt-in | new `set_website_icons_enabled`, `website_icon` | port | no | S17 |
-| Account and security: accounts, switch, trust anchor, idle timeout, clipboard countdown, lock now, screenshots until lock, purge | `list_accounts`, `switch_account`, `trust_anchor`, new `session_state`, `set_session_policy` | port | partial | Idle timeout sealed in the keyring |
-| Change keyring protection | `change_protection` | add | yes | S10 |
-| Autofill and passkey provider status card | none (platform) | port | yes | |
-| Autofill service, inline suggestions, save, manual pick, process-text, credential provider | `logins`, `credit_cards`, `identities`, `totp_entries`, new `autofill_fill`, `pin_app_binding`, `CallerInfo` | reuse Kotlin (WP-C15), then Rust release (WP-C5) | yes | S13, S14 |
-| Passkeys: list, create, delete, CXF export and import | `list_passkeys`, `create_passkey`, `delete_passkey`, `export_passkeys_cxf`, `import_passkeys_cxf` | port | partial | Delete needs S10; CXF to file only |
-| Import and backup: 13 formats, dry run, duplicates, `.dern-backup`, plaintext export | `preview_import`, `apply_import`, `export_dern_backup`, `inspect_dern_backup`, `restore_dern_backup`, `export_plaintext_reauth` | port; add backup save to file | yes | S10, S11, S20 |
-| Devices and sync: recovery passkeys, devices, revoke, add device with QR and SAS, outbox, conflicts | `recovery_passkeys`, `manage_recovery_passkey`, `replace_passkeys`, `devices`, `preview_revoke_device`, `revoke_device_with_passkey`, `add_device`, outbox calls | port; QR via new `qr_matrix` | yes | `add_device` needs S10 |
-| Members: sweep, rotate, remove | `members`, `sweep_vault`, `rotate_vault`, `unshare_vault` | port; add confirmations | yes | |
-| Share a vault or item, check and confirm an account | `share_vault`, `share_item`, `check_account`, `confirm_account` | add | yes | Owner grant and `confirm_account` need S10 |
-| Shamir split and combine | export existing `dern_core::shamir` | owner decision | no | |
+| Welcome: create a passkey account (backup passkey, passphrase or biometric keyring, "re-pair if biometrics change") | `setup_with_passkeys` | port | yes (iOS 18 for PRF) | |
+| Pair a device (ticket, SAS) and recover | `pair`, `setup_with_passkeys(Recover)` | port; add the biometric option (Flutter gap §12.10) | yes | S28; ticket copy is S8 |
+| Reset PDS data when signed out (purge with sign-in) | `preview_purge_pds_with_sign_in`, `purge_pds_with_sign_in` | port | yes | S12 |
+| OAuth pending card: reopen, cancel, manual callback paste; keep-alive service | `submit_oauth_callback`, `cancel_pending_oauth` | port (reuse `OAuthKeepAliveService`) | yes | S24; consider Custom Tabs without `SHARE_STATE_ON` |
+| Session expired, "Sign in again" | `reauthorize` | add (no Flutter UI) | yes | |
+| Lock screen and unlock backoff display | `unlock`, new `unlock_from` | port | yes | S1-S6 |
+| Local-first: `cached_vaults`, outbox writes, pending-writes badge, "Sync now", background flush loop, `onVaultSync` reload | `cached_vaults`, `queue_offline_write`, `flush_outbox`, `pending_writes` | port (reuse the `DernNativeRuntime` loop) | n/a (iOS loads eagerly) | Easy to lose: it is Dart and dispatcher logic today |
+| Vaults: home, favourites, all items, filters, search, create vault (personal), join vault | `vaults`, `items*`, `search_items`, `create_vault`, `join_vault` | port; add confirmation and error handling for join | partial (no cross-vault home) | |
+| Item detail: tiered fields, reveal, sensitive copy, live TOTP, version history, diff and restore, archive, trash, favourite, rotation callout | `item`, `item_history`, `item_version_diff`, `restore_item_version`, new `copy_item_field`, `totp_code` | port | yes (fix S9, S16) | No Dart TOTP; S5 |
+| Attachments | `upload_attachment`, `download_attachment`, `delete_attachment` | port; upgrade to real files (Flutter is text-only, no download) | yes | S20 |
+| Item editor: CUE types, generate in field, IME rules, URL bindings including `androidapp://`, custom sections, tags, notes, `#Env` editor, SSH keypair | `item_types`, `put_rich_item`, `generate_secret` | port | partial | ML-DSA-44+Ed25519 SSH keypair: Q3 |
+| Contact card: link and sync from a system contact | `put_rich_item` | port (the contact picker intent needs no permission) | no | Preferences are not secret |
+| Watchtower: HIBP toggle, include archived, severities, open item, dismiss | `run_watchtower`, `dismiss_watchtower_alert` | port | yes | HIBP off by default (owner decision) |
+| Generator: kinds, regenerate and record, history (masked, sensitive copy, clear), save and reset defaults, strength checker | `generate_secret`, `generator_history`, `measure_secret_strength` | port (strength checker in Rust, IME-protected) | partial (no defaults, no checker) | S5, S15 |
+| Settings: appearance, themes, Material You, website-icon opt-in | new `set_website_icons_enabled`, `website_icon` | port (Compose dynamic colour) | no | S17; icons off by default |
+| Account and security: accounts, switch, trust anchor copy (not sensitive), idle timeout, clipboard expiry display and "wipe now", lock now, allow screenshots until lock, Danger Zone purge | `list_accounts`, `switch_account`, `trust_anchor`, new `session_state`, `set_session_policy` | port | yes (timeout), no (clipboard chip) | The idle timeout becomes persisted, sealed in the keyring |
+| Change keyring protection | `change_protection` (ticket variant later) | add (no Flutter UI) | yes | S10 |
+| Android Autofill and Passkeys card: status, set provider, credential-provider settings, Chrome 135+ third-party autofill status and deep link | none (platform) | port (`ChromeAutofillHelper`) | yes (identity-store status) | |
+| Autofill service, inline suggestions, save, manual pick, process-text, credential provider (Android 14+) | `logins`, `credit_cards`, `identities`, `totp_entries`, new `autofill_fill`, `pin_app_binding`, `CallerInfo` | reuse Kotlin (WP-C15), then switch to the Rust release (WP-C5) | yes (extension, QuickType) | S13, S14 |
+| Passkeys screen: list, create in app, delete, CXF export, CXF import | `list_passkeys`, `create_passkey`, `delete_passkey`, `export_passkeys_cxf`, `import_passkeys_cxf` | port | partial (no list or delete) | Delete needs S10; CXF to a file only (S20) |
+| Import and backup: 13 formats, picker (50 MB cap), paste, dry run, duplicate policy, `.dern-backup` create, inspect and restore, plaintext export | `preview_import`, `apply_import`, `export_dern_backup`, `inspect_dern_backup`, `restore_dern_backup`, `export_plaintext_reauth` | port; add backup save to a file | yes | S10, S11, S20 |
+| Devices and sync: recovery passkeys (add, test, replace, remove, replace all), devices, revoke preview and revoke, add device (sponsor) with QR and SAS, outbox list, flush and discard, conflicts | `recovery_passkeys`, `manage_recovery_passkey`, `replace_passkeys`, `devices`, `preview_revoke_device`, `revoke_device_with_passkey`, `add_device`, outbox and conflict calls | port; QR via new `qr_matrix` | yes | `add_device` needs S10 |
+| Members: sweep, rotate key, remove member | `members`, `sweep_vault`, `rotate_vault`, `unshare_vault` | port; add confirmations (Flutter has none) | yes | |
+| Share a vault or item (role, expiry), check and confirm an account | `share_vault`, `share_item`, `check_account`, `confirm_account` | add (no Flutter UI; iOS has it) | yes | Owner grant and `confirm_account` need S10 |
+| Shamir M-of-N split and combine, share QR | export the existing `dern_core::shamir` | port if Q3 says yes | no | Rust already has it (not Dart-only) |
 | Travel Mode, audit log | not exported | not shipped | no | |
-| Preview Sandbox, web companion | none | not shipped | n/a | deleted |
+| Preview Sandbox, web companion | none | not shipped | n/a | Deleted |
 
 ### Desktop (Tauri reference, GPUI on Linux)
 
