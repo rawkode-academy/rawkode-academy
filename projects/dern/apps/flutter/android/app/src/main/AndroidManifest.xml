@@ -169,5 +169,12 @@
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
         </intent>
+        <!-- Autofill pins an app login to the app's signing certificate and
+             matches only pinned logins, so it must see the certificate of
+             any app the user fills. Apps the user can open are launcher apps. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 </manifest>
