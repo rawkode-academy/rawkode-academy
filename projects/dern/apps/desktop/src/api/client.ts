@@ -31,6 +31,7 @@ import type {
   OnboardingRecoverResult,
   PairingSession,
   PutItemInput,
+  ReauthInput,
   RevealedField,
   RevealedGeneratorEntry,
   RootAuthInput,
@@ -155,7 +156,7 @@ export interface DesktopApi {
   ): Promise<ImportApplyReport>;
   cancelImport(previewId: string): Promise<void>;
   inspectDernBackup(dataB64: string): Promise<BackupHeader>;
-  exportDernBackup(backupPassword: string): Promise<BackupExportSummary>;
+  exportDernBackup(reauth: ReauthInput, backupPassword: string): Promise<BackupExportSummary>;
   restoreDernBackup(
     backupPassword: string,
     defaultPolicy: ImportConflictPolicy,
@@ -361,7 +362,8 @@ export function createTauriApi(): DesktopApi {
       }),
     cancelImport: (previewId) => tauriInvoke('cancel_import', { previewId }),
     inspectDernBackup: (dataB64) => tauriInvoke('inspect_dern_backup', { dataB64 }),
-    exportDernBackup: (backupPassword) => tauriInvoke('export_dern_backup', { backupPassword }),
+    exportDernBackup: (reauth, backupPassword) =>
+      tauriInvoke('export_dern_backup', { reauth, backupPassword }),
     restoreDernBackup: (backupPassword, defaultPolicy, newVaultPersonal, dataB64) =>
       tauriInvoke('restore_dern_backup', {
         dataB64,

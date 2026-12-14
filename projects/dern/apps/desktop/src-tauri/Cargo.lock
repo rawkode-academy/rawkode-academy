@@ -1531,6 +1531,7 @@ name = "dern-session"
 version = "0.1.0"
 dependencies = [
  "dern-core",
+ "p256",
  "psl",
  "rustix 1.1.6",
  "serde",

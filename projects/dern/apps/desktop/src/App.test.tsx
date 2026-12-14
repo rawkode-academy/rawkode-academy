@@ -322,8 +322,20 @@ describe('Dern Desktop UI', () => {
     fireEvent.change(screen.getByLabelText(/Confirm Backup Password/i), {
       target: { value: 'ExportVaultPass!88' },
     });
+    // Without fresh re-authentication nothing is exported.
+    const exportBackup = vi.spyOn(api, 'exportDernBackup');
+    fireEvent.click(screen.getByRole('button', { name: /Export Encrypted Backup/i }));
+    expect(await screen.findByText(/Enter your keyring passphrase/i)).toBeInTheDocument();
+    expect(exportBackup).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText(/Keyring Passphrase/i), {
+      target: { value: 'keyring passphrase' },
+    });
     fireEvent.click(screen.getByRole('button', { name: /Export Encrypted Backup/i }));
     expect(await screen.findByText(/Encrypted Archive Ready/i)).toBeInTheDocument();
+    expect(exportBackup).toHaveBeenCalledWith(
+      { kind: 'passphrase', passphrase: 'keyring passphrase' },
+      'ExportVaultPass!88',
+    );
     // The archive stays with the backend: the UI shows where it was saved and
     // offers no in-WebView download of the archive bytes.
     expect(screen.getByText(/Saved: .*\/backups\/dern-backup-/)).toBeInTheDocument();

@@ -17,7 +17,7 @@ use crate::state::{
     ImportPreviewInput, ItemConflictDto, ItemDetailDto, ItemSummaryDto, ItemTypeSpecDto,
     ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput, OnboardingInitResultDto,
     OnboardingPairInput, OnboardingRecoverInput, OnboardingRecoverResultDto, PairingSessionDto,
-    PutItemInput, RevealedFieldDto, RevealedGeneratorEntryDto, SavedAttachmentDto,
+    PutItemInput, ReauthInput, RevealedFieldDto, RevealedGeneratorEntryDto, SavedAttachmentDto,
     SavedFilesFolderDto, SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto,
     WatchtowerReportDto,
 };
@@ -694,12 +694,14 @@ pub fn dispatch_inspect_dern_backup(
     map_err(backend.inspect_dern_backup(data_b64))
 }
 
-/// Exports all readable vaults into an encrypted `.dern-backup` archive.
+/// Exports all readable vaults into an encrypted `.dern-backup` archive,
+/// after fresh re-authentication.
 pub async fn dispatch_export_dern_backup(
     backend: &DesktopBackend,
+    reauth: ReauthInput,
     backup_password: String,
 ) -> std::result::Result<BackupExportSummaryDto, String> {
-    map_err(backend.export_dern_backup(backup_password).await)
+    map_err(backend.export_dern_backup(reauth, backup_password).await)
 }
 
 /// Decrypts and restores a `.dern-backup` archive into the active account.

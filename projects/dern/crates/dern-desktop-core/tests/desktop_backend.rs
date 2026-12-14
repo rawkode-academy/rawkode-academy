@@ -30,16 +30,17 @@ use dern_core::ports::{Directory as _, Publisher as _, SpacePolicy, SystemClock}
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;
 use dern_desktop_core::backend::{
-    AuthenticatedSignIn, DesktopBackend, DesktopFactory, EnginePort, InMemoryDesktopFactory,
-    PendingSignInHandle, RootAuthInput, SampleCueItemInput, UnlockedSession, open_browser_url,
+    AuthenticatedSignIn, DesktopBackend, DesktopFactory, EnginePort, HardwareKeyVerifier,
+    InMemoryDesktopFactory, PendingSignInHandle, RootAuthInput, SampleCueItemInput,
+    UnlockedSession, open_browser_url,
 };
 use dern_desktop_core::clipboard::DesktopClipboard;
 use dern_desktop_core::commands::validate_launch_url;
 use dern_desktop_core::state::{
     ApprovalKindDto, DesktopError, GeneratorInput, ImportConflictPolicyDto, ImportFormatDto,
     ImportPreviewInput, LockReasonDto, OnboardingInitInput, OnboardingPairInput,
-    OnboardingRecoverInput, ProtectorKind, PutItemInput, SavedFilesFolderDto, SignInSessionDto,
-    UnlockInput,
+    OnboardingRecoverInput, ProtectorKind, PutItemInput, ReauthInput, SavedFilesFolderDto,
+    SignInSessionDto, UnlockInput,
 };
 use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
 use dern_store::{AccountProfile, KeyringContents, SessionConfig};
@@ -79,6 +80,59 @@ fn clip_text(clipboard: &MockClipboardBackend) -> String {
     String::from_utf8_lossy(&clipboard.current().unwrap_or_default()).into_owned()
 }
 
+/// Stands in for `dern-ctap`: a security key that releases an account's
+/// keys after a user-verified assertion, or reports no assertion.
+struct FakeHardwareKey {
+    keys: BTreeMap<String, AccountKeys>,
+    asserts: std::sync::atomic::AtomicBool,
+    prompts: std::sync::atomic::AtomicUsize,
+}
+
+impl FakeHardwareKey {
+    fn new(keys: BTreeMap<String, AccountKeys>) -> Self {
+        Self {
+            keys,
+            asserts: std::sync::atomic::AtomicBool::new(true),
+            prompts: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn report_no_assertion(&self) {
+        self.asserts
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn prompts(&self) -> usize {
+        self.prompts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl HardwareKeyVerifier for FakeHardwareKey {
+    async fn verify(
+        &self,
+        engine: &Arc<dyn EnginePort>,
+    ) -> dern_desktop_core::state::Result<AccountKeys> {
+        self.prompts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self.asserts.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DesktopError::Unauthorized(
+                "Hardware key verification failed".into(),
+            ));
+        }
+        self.keys
+            .get(engine.did())
+            .cloned()
+            .ok_or_else(|| DesktopError::Unauthorized("no key for this account".into()))
+    }
+}
+
+fn passphrase_reauth() -> ReauthInput {
+    ReauthInput::Passphrase {
+        passphrase: "desktop-passphrase".into(),
+    }
+}
+
 struct TestRig {
     tmp: tempfile::TempDir,
     net: MemoryNetwork,
@@ -91,6 +145,7 @@ struct TestRig {
     personal_acct: AccountKeys,
     device_b_id: String,
     device_c_id: String,
+    hardware_key: Arc<FakeHardwareKey>,
 }
 
 async fn setup_account(
@@ -364,6 +419,7 @@ async fn build_rig_with(
     acct_keys.insert(personal_did.clone(), p_acct.clone());
     acct_keys.insert(work_did.clone(), w_acct);
 
+    let hardware_key = Arc::new(FakeHardwareKey::new(acct_keys.clone()));
     let factory = wrap(Arc::new(InMemoryDesktopFactory::new(
         "desktop-passphrase",
         contents,
@@ -386,7 +442,8 @@ async fn build_rig_with(
         clipboard,
         approvals,
         Duration::from_secs(600),
-    );
+    )
+    .with_hardware_key_verifier(Arc::clone(&hardware_key) as Arc<dyn HardwareKeyVerifier>);
 
     TestRig {
         tmp,
@@ -400,6 +457,7 @@ async fn build_rig_with(
         personal_acct: p_acct,
         device_b_id: dev_b.id().0,
         device_c_id: dev_c.id().0,
+        hardware_key,
     }
 }
 
@@ -1761,7 +1819,7 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
     // 5) Encrypted .dern-backup export, header inspect, wrong password rejection, and restore
     let exported = rig
         .backend
-        .export_dern_backup("BackupPassphrase!99".into())
+        .export_dern_backup(passphrase_reauth(), "BackupPassphrase!99".into())
         .await
         .expect("export backup");
     assert_eq!(exported.did, rig.personal_did);
@@ -2810,7 +2868,7 @@ async fn a_reveal_started_before_a_lock_returns_locked() {
     })));
     assert!(matches!(
         rig.backend
-            .export_dern_backup("backup-password".into())
+            .export_dern_backup(passphrase_reauth(), "backup-password".into())
             .await,
         Err(DesktopError::Locked)
     ));
@@ -3226,4 +3284,114 @@ async fn a_derived_field_never_reveals_a_passkey_private_key() {
             .await,
         Err(DesktopError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn a_backup_export_without_reauthentication_fails() {
+    let rig = build_rig().await;
+    unlock_rig_without_hook(&rig.backend).await;
+    let wrong = ReauthInput::Passphrase {
+        passphrase: "wrong".into(),
+    };
+    assert!(matches!(
+        rig.backend
+            .export_dern_backup(wrong, "backup-password".into())
+            .await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    rig.hardware_key.report_no_assertion();
+    assert!(matches!(
+        rig.backend
+            .export_dern_backup(ReauthInput::HardwareKey, "backup-password".into())
+            .await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    assert!(
+        std::fs::read_dir(rig.tmp.path().join("backups"))
+            .map_or(true, |entries| entries.count() == 0),
+        "no backup may be written without re-authentication"
+    );
+    // A wrong re-authentication passphrase counts like a wrong unlock.
+    for _ in 0..4 {
+        let _ = rig
+            .backend
+            .export_dern_backup(
+                ReauthInput::Passphrase {
+                    passphrase: "wrong".into(),
+                },
+                "backup-password".into(),
+            )
+            .await;
+    }
+    assert!(matches!(
+        rig.backend
+            .export_dern_backup(passphrase_reauth(), "backup-password".into())
+            .await,
+        Err(DesktopError::TooManyAttempts(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_secret_service_keyring_cannot_satisfy_export_without_the_passphrase() {
+    let rig = build_rig().await;
+    // Secret Service released the keyring key: no one proved they are here.
+    rig.backend
+        .unlock(
+            UnlockInput::SystemProtector {
+                protector: ProtectorKind::SecretService,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("unlock with Secret Service");
+    rig.hardware_key.report_no_assertion();
+    assert!(
+        rig.backend
+            .export_dern_backup(ReauthInput::HardwareKey, "backup-password".into())
+            .await
+            .is_err()
+    );
+    let ui_json = serde_json::json!({ "kind": "systemProtector", "protector": "secretService" });
+    assert!(
+        serde_json::from_value::<ReauthInput>(ui_json).is_err(),
+        "an OS protector is not a re-authentication"
+    );
+    let exported = rig
+        .backend
+        .export_dern_backup(passphrase_reauth(), "backup-password".into())
+        .await
+        .expect("export with the passphrase");
+    assert_eq!(exported.did, rig.personal_did);
+}
+
+#[tokio::test]
+async fn revoke_device_needs_a_fresh_hardware_key_assertion_every_time() {
+    let rig = build_rig().await;
+    unlock_rig_without_hook(&rig.backend).await;
+    // No root authorisation asked for: refused without prompting.
+    assert!(matches!(
+        rig.backend.revoke_device(&rig.device_b_id, None).await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    assert_eq!(rig.hardware_key.prompts(), 0);
+    // The account keys the session holds do not stand in for the key.
+    rig.hardware_key.report_no_assertion();
+    assert!(matches!(
+        rig.backend
+            .revoke_device(&rig.device_b_id, Some(RootAuthInput::Passkey))
+            .await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    assert_eq!(rig.hardware_key.prompts(), 1);
+    // Root-certified sponsoring prompts the same way.
+    assert!(
+        rig.backend
+            .start_pairing_sponsor(None, Some(RootAuthInput::Passkey))
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.hardware_key.prompts(), 2);
+    let tree = rig.backend.get_device_tree().await.expect("tree");
+    assert!(!tree.revoked_ids.contains(&rig.device_b_id));
 }

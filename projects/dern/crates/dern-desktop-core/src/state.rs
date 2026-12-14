@@ -228,6 +228,50 @@ impl std::fmt::Debug for UnlockInput {
     }
 }
 
+/// Fresh proof that the user is present, for an operation that exports
+/// secrets or acts for the whole account. A Secret Service, DPAPI or
+/// Keychain protector releases the keyring key without proving anyone is
+/// there, so it is never a re-authentication: the user types the
+/// keyring's passphrase, or verifies with the account's hardware security
+/// key.
+#[derive(Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ReauthInput {
+    /// The keyring's passphrase. Counts against the wrong-secret limit.
+    Passphrase {
+        /// The passphrase, wiped on drop.
+        passphrase: String,
+    },
+    /// A fresh FIDO2 user-verified assertion from the account's hardware
+    /// security key.
+    HardwareKey,
+}
+
+impl Zeroize for ReauthInput {
+    fn zeroize(&mut self) {
+        if let Self::Passphrase { passphrase } = self {
+            passphrase.zeroize();
+        }
+    }
+}
+
+impl Drop for ReauthInput {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ReauthInput {}
+
+impl std::fmt::Debug for ReauthInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Passphrase { .. } => f.write_str("ReauthInput::Passphrase([REDACTED])"),
+            Self::HardwareKey => f.write_str("ReauthInput::HardwareKey"),
+        }
+    }
+}
+
 /// Non-secret summary of a vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

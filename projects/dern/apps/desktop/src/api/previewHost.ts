@@ -36,6 +36,7 @@ import type {
   PairingSession,
   ProfileSummary,
   PutItemInput,
+  ReauthInput,
   RevealedField,
   RevealedGeneratorEntry,
   SampleCueItemInput,
@@ -2734,8 +2735,11 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       };
     },
 
-    async exportDernBackup(backupPassword: string): Promise<BackupExportSummary> {
+    async exportDernBackup(reauth: ReauthInput, backupPassword: string): Promise<BackupExportSummary> {
       requireUnlocked();
+      if (reauth.kind === 'passphrase' && !reauth.passphrase) {
+        throw new Error('Enter your keyring passphrase to export a backup');
+      }
       if (!backupPassword) throw new Error('backup password must not be empty');
       const ts = Math.floor(Date.now() / 1000);
       const activeVaults = vaultsByDid[activeDid] ?? [];

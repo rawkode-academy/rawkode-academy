@@ -114,9 +114,9 @@ use crate::state::{
     ItemSummaryDto, ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput,
     OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
     OnboardingRecoverResultDto, PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto,
-    ProtectorKind, PutItemInput, QrMatrixDto, Result, RevealedFieldDto, RevealedGeneratorEntryDto,
-    SavedAttachmentDto, SavedFilesFolderDto, SignInSessionDto, TotpDto, UnlockInput,
-    VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto, WatchtowerRelatedItemDto,
+    ProtectorKind, PutItemInput, QrMatrixDto, ReauthInput, Result, RevealedFieldDto,
+    RevealedGeneratorEntryDto, SavedAttachmentDto, SavedFilesFolderDto, SignInSessionDto, TotpDto,
+    UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto, WatchtowerRelatedItemDto,
     WatchtowerReportDto, WatchtowerSummaryDto, is_secret_field_key, is_unrevealable_field,
     mask_secret_preview, redact_evaluated_value,
 };
@@ -882,6 +882,27 @@ fn launch_system_opener(target: &std::ffi::OsStr) -> Result<()> {
     Ok(())
 }
 
+/// Asks the account's hardware security key for a fresh, user-verified
+/// assertion and returns the account keys it releases. Every call prompts:
+/// nothing is cached, so revoking a device or certifying one with the root
+/// key always needs the key in hand.
+#[async_trait]
+pub trait HardwareKeyVerifier: Send + Sync {
+    /// Verifies with the hardware key for `engine`'s account.
+    async fn verify(&self, engine: &Arc<dyn EnginePort>) -> Result<AccountKeys>;
+}
+
+/// The production [`HardwareKeyVerifier`]: a CTAP2 assertion through
+/// `dern-ctap`, verified by the engine.
+pub struct CtapHardwareKeyVerifier;
+
+#[async_trait]
+impl HardwareKeyVerifier for CtapHardwareKeyVerifier {
+    async fn verify(&self, engine: &Arc<dyn EnginePort>) -> Result<AccountKeys> {
+        engine.authorise_key().await
+    }
+}
+
 /// Factory unlocking an [`UnlockedSession`] from [`UnlockInput`].
 #[async_trait]
 pub trait DesktopFactory: Send + Sync {
@@ -895,6 +916,14 @@ pub trait DesktopFactory: Send + Sync {
         input: &UnlockInput,
         profile_did: Option<&str>,
     ) -> Result<UnlockedSession>;
+    /// Checks that `passphrase` opens the keyring and that it holds the
+    /// account `did`, as fresh re-authentication. A keyring sealed by an
+    /// OS protector has no passphrase, so this fails for it.
+    async fn verify_passphrase(&self, _passphrase: &str, _did: &str) -> Result<()> {
+        Err(DesktopError::Unsupported(
+            "passphrase re-authentication is not supported by this backend factory".into(),
+        ))
+    }
     /// Joins a new device into an account via `JoinerHooks` persistence.
     async fn join_enroll(
         &self,
@@ -1298,6 +1327,29 @@ impl DesktopFactory for LiveDesktopFactory {
     fn keyring_info(&self) -> Result<(bool, Option<String>)> {
         let scheme = sealed_scheme(&self.keyring_path())?;
         Ok((scheme.is_some(), scheme))
+    }
+
+    async fn verify_passphrase(&self, passphrase: &str, did: &str) -> Result<()> {
+        let store = AgentKeyringStore::new(self.keyring_path());
+        let protector =
+            AnyAgentProtector::Passphrase(PassphraseProtector::new(passphrase.to_owned())?);
+        let did = did.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut contents = store.load(&protector)?;
+            contents.sync_active_profile();
+            let holds_account = contents.profile(&did).is_some_and(|p| p.identity.is_some())
+                || contents.identity.as_ref().is_some_and(|id| id.did == did);
+            contents.zeroize();
+            if holds_account {
+                Ok(())
+            } else {
+                Err(DesktopError::Unauthorized(
+                    "re-authentication failed: the account is missing from the keyring".into(),
+                ))
+            }
+        })
+        .await
+        .map_err(|e| DesktopError::Internal(format!("re-authentication task failed: {e}")))?
     }
 
     fn available_protectors(&self) -> Vec<ProtectorKind> {
@@ -1888,6 +1940,8 @@ pub struct DesktopBackend {
     sign_in_sessions: Arc<Mutex<BTreeMap<String, PendingSignInHandle>>>,
     nmh_pairings: Mutex<BTreeMap<String, bool>>,
     breach_checker: Option<Arc<dyn BreachChecker>>,
+    /// Prompts the hardware security key for root-authorised operations.
+    hardware_key: Arc<dyn HardwareKeyVerifier>,
     idle_ttl: Duration,
     on_lock: std::sync::Mutex<Option<LockHook>>,
     #[cfg(feature = "test-support")]
@@ -1946,6 +2000,7 @@ impl DesktopBackend {
             sign_in_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             nmh_pairings: Mutex::new(BTreeMap::new()),
             breach_checker: None,
+            hardware_key: Arc::new(CtapHardwareKeyVerifier),
             idle_ttl,
             on_lock: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -2036,6 +2091,15 @@ impl DesktopBackend {
     #[must_use]
     pub fn with_breach_checker(mut self, checker: Arc<dyn BreachChecker>) -> Self {
         self.breach_checker = Some(checker);
+        self
+    }
+
+    /// Replaces the [`HardwareKeyVerifier`] that root-authorised operations
+    /// and hardware-key re-authentication prompt (for tests that stand in
+    /// for `dern-ctap`).
+    #[must_use]
+    pub fn with_hardware_key_verifier(mut self, verifier: Arc<dyn HardwareKeyVerifier>) -> Self {
+        self.hardware_key = verifier;
         self
     }
 
@@ -4640,8 +4704,13 @@ impl DesktopBackend {
     /// directory and never back to the `WebView`. The `WebView` also supplies
     /// the password, so handing it the archive would hand it every secret,
     /// passkey private keys included.
+    ///
+    /// Whoever asks for the backup also chooses its password, so it needs
+    /// fresh re-authentication (`reauth`), as a plaintext export does:
+    /// being unlocked is not enough.
     pub async fn export_dern_backup(
         &self,
+        reauth: ReauthInput,
         backup_password: String,
     ) -> Result<BackupExportSummaryDto> {
         let pw = Zeroizing::new(backup_password);
@@ -4652,6 +4721,8 @@ impl DesktopBackend {
         }
         let guard = self.generation.start();
         let engine = self.active_engine().await?;
+        self.reauthenticate(&engine, &reauth).await?;
+        drop(reauth);
         let did = engine.did().to_owned();
         let now = engine.now_secs();
         let batch = engine.collect_backup_batch().await?;
@@ -4854,19 +4925,61 @@ impl DesktopBackend {
         })
     }
 
+    /// The account keys for a root-authorised operation, from a fresh
+    /// hardware-key verification every time: no cached key and no earlier
+    /// unlock stands in for it.
     async fn resolve_account_keys(
         &self,
         engine: &Arc<dyn EnginePort>,
         auth: Option<RootAuthInput>,
     ) -> Result<AccountKeys> {
-        let _ = auth;
-        let guard = self.session.lock().await;
-        let rt = guard.as_ref().ok_or(DesktopError::Locked)?;
-        if let Some(keys) = rt.account_keys.get(engine.did()) {
-            return Ok(keys.clone());
+        match auth {
+            Some(RootAuthInput::Passkey) => self.hardware_key.verify(engine).await,
+            None => Err(DesktopError::Unauthorized(
+                "this needs fresh verification with your hardware security key".into(),
+            )),
         }
-        drop(guard);
-        engine.authorise_key().await
+    }
+
+    /// Fresh re-authentication for an operation on `engine`'s account: the
+    /// keyring passphrase, counted by the wrong-secret limiter, or the
+    /// account's hardware security key. Being unlocked, and an OS protector
+    /// such as Secret Service or DPAPI, never count.
+    async fn reauthenticate(
+        &self,
+        engine: &Arc<dyn EnginePort>,
+        input: &ReauthInput,
+    ) -> Result<()> {
+        match input {
+            ReauthInput::HardwareKey => {
+                let keys = self.hardware_key.verify(engine).await?;
+                drop(keys);
+                Ok(())
+            }
+            ReauthInput::Passphrase { passphrase } => {
+                let _gate = self.unlock_gate.lock().await;
+                let wait = self.unlock_attempts.wait_remaining(moment(&*self.clock));
+                if wait > 0 {
+                    return Err(DesktopError::TooManyAttempts(wait));
+                }
+                match self
+                    .factory
+                    .verify_passphrase(passphrase, engine.did())
+                    .await
+                {
+                    Ok(()) => {
+                        self.unlock_attempts.reset();
+                        Ok(())
+                    }
+                    Err(error) => {
+                        if is_wrong_secret(&error) {
+                            self.unlock_attempts.record_failure(moment(&*self.clock));
+                        }
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4942,6 +5055,18 @@ impl InMemoryDesktopFactory {
 impl DesktopFactory for InMemoryDesktopFactory {
     fn keyring_info(&self) -> Result<(bool, Option<String>)> {
         Ok((true, Some("argon2id-xchacha20poly1305".to_owned())))
+    }
+
+    async fn verify_passphrase(&self, passphrase: &str, did: &str) -> Result<()> {
+        if passphrase != self.expected_passphrase.as_str() {
+            return Err(DesktopError::Unauthorized("incorrect passphrase".into()));
+        }
+        if self.contents.lock().await.profile(did).is_none() {
+            return Err(DesktopError::Unauthorized(
+                "re-authentication failed: the account is missing from the keyring".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn available_protectors(&self) -> Vec<ProtectorKind> {
