@@ -21,14 +21,10 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use sha2::{Digest, Sha256};
-use tartan_forge::{NodeInfo, NodePath, git_host_forwarding_token, git_host_url, identity_handle};
-use tartan_identity_api::{
-    CLI_SESSION_PREFIX, CheckGitLease, GIT_PREFIX, IssueGitLease, TOKEN_PREFIX,
-};
+use tartan_forge::{NodePath, git_host_forwarding_token, git_host_url};
+use tartan_identity_api::{CLI_SESSION_PREFIX, TOKEN_PREFIX};
 
-use crate::ApiError;
-use crate::access::{Principal, PrincipalKind};
+use crate::access::PrincipalKind;
 use crate::gateway::GatewayState;
 use crate::tree_routes::repos_cover;
 
@@ -122,104 +118,6 @@ fn challenge(message: &str) -> Response {
     response
 }
 
-const GRANT_HEADER: &str = "x-tartan-grant";
-const RUNNER_PREFIX: &str = "tartan_runner_";
-
-fn hex_key(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
-
-// The adapter knows only the runner key fingerprint. Bind it to a fresh
-// public challenge so earlier approvals cannot be replayed after rotation.
-fn runner_verifier(grant: &str, fingerprint: &str) -> [u8; 32] {
-    Sha256::digest(format!("tartan-runner-v1:{grant}:{fingerprint}")).into()
-}
-
-/// A dedicated PAT can delegate only its own repository and existing Git rights.
-pub(crate) async fn issue_lease(
-    state: &GatewayState,
-    repo: &NodeInfo,
-    principal: &Principal,
-    body: &[u8],
-) -> Result<Response, ApiError> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        push: bool,
-        runner_sha256: Option<String>,
-    }
-    let request: Request = serde_json::from_slice(body)
-        .map_err(|_| ApiError::BadRequest("expected a push flag".into()))?;
-    let denied = || {
-        ApiError::Forbidden(
-            "a live token limited to this repository with the requested rights is required".into(),
-        )
-    };
-    let PrincipalKind::Token {
-        id,
-        repos: Some(repos),
-    } = &principal.kind
-    else {
-        return Err(denied());
-    };
-    let path = repo.path.to_string();
-    if repos.as_slice() != [path.as_str()]
-        || !principal.rights.read
-        || (request.push && !principal.rights.write)
-    {
-        return Err(denied());
-    }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes)
-        .map_err(|_| ApiError::Unavailable(anyhow::anyhow!("random source unavailable")))?;
-    let (verifier, mut reply) = if let Some(fingerprint) = request.runner_sha256 {
-        if !hex_key(&fingerprint) {
-            return Err(ApiError::BadRequest("invalid runner fingerprint".into()));
-        }
-        let grant = hex::encode(bytes);
-        (
-            runner_verifier(&grant, &fingerprint),
-            serde_json::json!({"grant_id":grant}),
-        )
-    } else {
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-        let secret = format!("{GIT_PREFIX}{encoded}");
-        (
-            Sha256::digest(secret.as_bytes()).into(),
-            serde_json::json!({"secret":secret}),
-        )
-    };
-    let expires_at = identity_handle(&state.client)?
-        .send(IssueGitLease {
-            parent: id.clone(),
-            verifier,
-            path,
-            repo_id: repo.id.clone(),
-            push: request.push,
-        })
-        .await?
-        .ok_or_else(denied)?;
-    reply["expires_at"] = expires_at.into();
-    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(reply)).into_response())
-}
-
-async fn delegated(
-    state: &GatewayState,
-    verifier: [u8; 32],
-    repo_id: &str,
-) -> Result<Option<Principal>, ApiError> {
-    let found = identity_handle(&state.client)?
-        .send(CheckGitLease {
-            digest: hex::encode(verifier),
-            repo_id: repo_id.to_owned(),
-        })
-        .await?;
-    Ok(found.map(|auth| state.access.principal(auth)))
-}
-
 /// Who a Git request is from, when it is a Tartan person: their account, once their rights on
 /// `path` admit the request. `Ok(None)` for any other credential, which is forwarded unchanged.
 async fn person(
@@ -229,37 +127,22 @@ async fn person(
     repo_id: &str,
     push: bool,
 ) -> Result<Option<String>, Box<Response>> {
-    let invalid = || Box::new(challenge("invalid runner grant"));
     if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
-        return Err(invalid());
+        return Err(Box::new(challenge("ambiguous Git credentials")));
     }
     let Some(secret) = presented_secret(headers) else {
-        if headers.contains_key(GRANT_HEADER) {
-            return Err(invalid());
-        }
         return Ok(None);
     };
-    let result = if secret.starts_with(RUNNER_PREFIX) || headers.contains_key(GRANT_HEADER) {
-        let grant = headers
-            .get(GRANT_HEADER)
-            .and_then(|h| h.to_str().ok())
-            .filter(|s| hex_key(s))
-            .ok_or_else(invalid)?;
-        if headers.get_all(GRANT_HEADER).iter().count() != 1
-            || !secret.strip_prefix(RUNNER_PREFIX).is_some_and(hex_key)
-        {
-            return Err(invalid());
-        }
-        let fingerprint = hex::encode(Sha256::digest(secret.as_bytes()));
-        delegated(state, runner_verifier(grant, &fingerprint), repo_id).await
-    } else if secret.starts_with(GIT_PREFIX) {
-        delegated(state, Sha256::digest(secret.as_bytes()).into(), repo_id).await
-    } else if secret.starts_with(TOKEN_PREFIX) || secret.starts_with(CLI_SESSION_PREFIX) {
-        state.access.bearer_principal(&state.client, &secret).await
-    } else {
+    if secret.starts_with("tartan_oauth_") {
+        return crate::mcp_oauth::git(state, &secret, path, repo_id, push)
+            .await
+            .map(Some)
+            .map_err(|error| Box::new(error.into_response()));
+    }
+    if !secret.starts_with(TOKEN_PREFIX) && !secret.starts_with(CLI_SESSION_PREFIX) {
         return Ok(None);
-    };
-    let principal = match result {
+    }
+    let principal = match state.access.bearer_principal(&state.client, &secret).await {
         Ok(Some(principal)) => principal,
         Ok(None) => return Err(Box::new(challenge("this Tartan credential is not valid"))),
         Err(error) => return Err(Box::new(error.into_response())),

@@ -30,6 +30,7 @@ mod gateway;
 mod git_proxy;
 pub mod import;
 pub mod jetstream;
+mod mcp_oauth;
 mod move_routes;
 mod notification_routes;
 pub mod oidc;

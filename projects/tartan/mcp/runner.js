@@ -3,13 +3,9 @@
 // comes from trusted job configuration. No remote, credential or URL arguments.
 import { spawnSync } from "node:child_process";
 
-function run() {
-	const [grant, operation, branch, ...extra] = process.argv.slice(2);
-	const {
-		TARTAN_ORIGIN: origin,
-		TARTAN_REPO: repo,
-		TARTAN_RUNNER_KEY: key,
-	} = process.env;
+async function run() {
+	const [operation, branch, ...extra] = process.argv.slice(2);
+	const { TARTAN_ORIGIN: origin, TARTAN_REPO: repo } = process.env;
 	if (
 		!/^https:\/\//.test(origin) ||
 		new URL(origin).origin !== origin ||
@@ -18,9 +14,6 @@ function run() {
 		!repo
 			.split("/")
 			.every((p) => /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(p)) ||
-		!key ||
-		/[\s\x00-\x1f\x7f]/.test(key) ||
-		!/^[a-f0-9]{64}$/.test(grant) ||
 		extra.length ||
 		!["clone", "fetch", "push"].includes(operation) ||
 		(operation === "push"
@@ -30,20 +23,79 @@ function run() {
 			: branch !== undefined)
 	)
 		throw new Error("invalid configuration");
+	// A local rewrite can silently replace an explicit command-line URL.
+	// Refuse it before initiating any OAuth flow. Exit 1 means no matches.
+	if (
+		spawnSync(
+			"git",
+			["config", "--get-regexp", "^url\\..*\\.(insteadof|pushinsteadof)$"],
+			{ stdio: "ignore" },
+		).status !== 1
+	)
+		throw new Error();
 	const url = origin + "/" + repo + ".git";
+	async function oauth(endpoint, fields) {
+		const response = await fetch(origin + "/-/oauth/" + endpoint, {
+			method: "POST",
+			redirect: "error",
+			signal: AbortSignal.timeout(10000),
+			body: new URLSearchParams({
+				client_id: "tartan-git",
+				resource: url,
+				...fields,
+			}),
+		});
+		const value = await response.json();
+		if (!response.ok && value.error !== "authorization_pending")
+			throw new Error();
+		return value;
+	}
+	if (
+		operation === "push" &&
+		spawnSync("git", ["check-ref-format", "refs/heads/" + branch]).status !== 0
+	)
+		throw new Error();
+	const push = operation === "push";
+	const { device_code, user_code } = await oauth("device", {
+		scope: push ? "repo:read repo:write" : "repo:read",
+	});
+	if (
+		!/^[a-zA-Z0-9_-]{43}$/.test(device_code) ||
+		!/^[a-zA-Z0-9_-]{16}$/.test(user_code)
+	)
+		throw new Error();
+	console.log(
+		JSON.stringify({
+			repository: repo,
+			access: push ? "push" : "read",
+			user_code,
+		}),
+	);
+	let key;
+	const deadline = Date.now() + 180000;
+	while (Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 2000));
+		const result = await oauth("token", {
+			grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+			device_code,
+		});
+		if (result.error === "authorization_pending") continue;
+		key = result.access_token;
+		break;
+	}
+	if (!/^tartan_oauth_git_[a-zA-Z0-9_-]{43}$/.test(key)) throw new Error();
 	const header = "http." + url + ".extraHeader";
 	const args =
 		operation === "push"
 			? ["push", "--", url, "HEAD:refs/heads/" + branch]
 			: [operation, "--", url];
-	// A Cloud network secret is a placeholder until the outbound HTTPS proxy.
-	// Keep even the placeholder out of argv, Git config files and the remote.
+	// Keep OAuth credentials out of argv, config files and the remote.
 	const env = {
 		...process.env,
 		GIT_TERMINAL_PROMPT: "0",
 		TARTAN_AUTH_HEADER: "Authorization: Bearer " + key,
 	};
-	delete env.TARTAN_RUNNER_KEY;
+
 	delete env.GIT_SSL_NO_VERIFY;
 	env.GIT_ALLOW_PROTOCOL = "https";
 	for (const name of Object.keys(env)) {
@@ -62,7 +114,7 @@ function run() {
 			"-c",
 			header + "=",
 			"-c",
-			header + "=X-Tartan-Grant: " + grant,
+			"core.hooksPath=/dev/null",
 			"--config-env=" + header + "=TARTAN_AUTH_HEADER",
 			...args,
 		],
@@ -72,10 +124,10 @@ function run() {
 }
 
 try {
-	process.exitCode = run();
+	process.exitCode = await run();
 } catch {
 	console.error(
-		"Check trusted Tartan settings and usage: tartan-runner <grant_id> clone | fetch | push <branch>",
+		"Check trusted Tartan settings and usage: tartan-runner clone | fetch | push <branch>",
 	);
 	process.exitCode = 2;
 }

@@ -65,10 +65,6 @@ pub enum Resource {
     Signatures,
     /// `-/config/status`.
     ConfigStatus,
-    /// Delegate short-lived Git access to this repository.
-    GitLease,
-    /// Open a draft pull request.
-    Pulls,
     /// Read a numbered draft.
     Pull(i64),
     /// `-/activity`: the repository's event log, newest first.
@@ -202,8 +198,6 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["proofs", sha256] => Resource::Proof((*sha256).to_owned()),
         ["signatures"] => Resource::Signatures,
         ["config", "status"] => Resource::ConfigStatus,
-        ["git-lease"] => Resource::GitLease,
-        ["pulls"] => Resource::Pulls,
         ["pulls", number] => Resource::Pull(number.parse().ok().filter(|n| *n > 0)?),
         ["activity"] => Resource::Activity,
         ["issues", number, "move"] => Resource::MoveIssue(number.parse().ok().filter(|n| *n > 0)?),
@@ -526,12 +520,6 @@ async fn handle(
         (Resource::ConfigStatus, true) => crate::signature_routes::config_status(state, &repo)
             .await
             .map(IntoResponse::into_response),
-        (Resource::GitLease, false) if *method == Method::POST => {
-            crate::git_proxy::issue_lease(state, &repo, principal, &body).await
-        }
-        (Resource::Pulls, false) if *method == Method::POST => {
-            crate::pull_routes::open(state, &repo, principal, &body).await
-        }
         (Resource::Pull(number), true) => crate::pull_routes::read(state, &repo, *number).await,
         (Resource::Activity, true) => {
             crate::activity_routes::activity(state, &repo, query.before, query.n)

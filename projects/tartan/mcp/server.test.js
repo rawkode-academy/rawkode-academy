@@ -1,25 +1,31 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
 import test from "node:test";
 import { connect, fields, listen, repository } from "./harness.js";
 
-const token = "tartan_pat_synthetic_only";
+const token = "tartan_oauth_mcp_" + "a".repeat(43);
+const api = "tartan_oauth_api_" + "b".repeat(43);
 
 async function fixture(t) {
 	const calls = [];
 	const node = { kind: "repo", path: repository };
 	const forge = createServer(async (req, res) => {
+		if (req.url === "/-/oauth/token") {
+			const fields = new URLSearchParams(await text(req));
+			assert.ok(fields.get("subject_token") === token);
+			assert.equal(fields.get("resource"), origin + "/-/oauth/api");
+			return res.end(JSON.stringify({ access_token: api }));
+		}
 		calls.push([req.method, req.url]);
-		assert.ok(req.headers.authorization === "Bearer " + token);
+		assert.ok(req.headers.authorization === "Bearer " + api);
 		if (node.redirect)
 			return res.writeHead(302, { Location: origin + "/other" }).end();
 		if (node.status)
 			return res.writeHead(node.status).end("server details " + token);
 		if (req.method === "GET") return res.end(JSON.stringify(node));
+		if (req.url === "/-/oauth/api/runner")
+			return res.end(JSON.stringify({ expires_at: 1, secret: api }));
 		const input = JSON.parse(await text(req));
 		assert.deepEqual(input, {
 			base: "main",
@@ -48,32 +54,31 @@ async function fixture(t) {
 	return { ...mcp, calls, node, origin };
 }
 
-test("two tools, correct hints, fixed routes and no secrets in results", async (t) => {
+test("three tools, correct hints, fixed routes and no secrets in results", async (t) => {
 	const f = await fixture(t);
 	const { tools } = await f.client.listTools();
 	assert.deepEqual(
 		tools.map((x) => [x.name, x.annotations.readOnlyHint]),
 		[
 			["get_clone_info", true],
+			["authorize_git", false],
 			["open_draft_pull_request", false],
 		],
 	);
 	const clone = await f.clone();
 	const pull = await f.open();
 	assert.deepEqual(clone.structuredContent.clone_argv, [
-		"git",
+		"tartan-runner",
 		"clone",
-		"--",
-		f.node.clone_url,
 	]);
 	assert.equal(
 		pull.structuredContent.api_url,
 		f.origin + "/-/api/tree/acme/api/-/pulls/5",
 	);
 	const output = JSON.stringify([tools, clone, pull]);
-	for (const forbidden of [token, f.secret, "elsewhere.invalid"])
+	for (const forbidden of [token, api, "elsewhere.invalid"])
 		assert.ok(!output.includes(forbidden));
-	assert.deepEqual(f.calls.at(-1), ["POST", "/-/api/tree/acme/api/-/pulls"]);
+	assert.deepEqual(f.calls.at(-1), ["POST", "/-/oauth/api/pulls"]);
 });
 
 test("MCP bearer required and browser origins refused", async (t) => {
@@ -85,7 +90,7 @@ test("MCP bearer required and browser origins refused", async (t) => {
 				method: "POST",
 				headers: {
 					Origin: "https://example.org",
-					Authorization: "Bearer " + f.secret,
+					Authorization: "Bearer " + token,
 				},
 			})
 		).status,
@@ -134,51 +139,19 @@ test("never return unsafe metadata, redirected responses or upstream diagnostics
 	assert.ok(!f.calls.some(([, path]) => path === "/other"));
 });
 
-test("Git delegation is opt-in, write annotated and rejects malformed leases without reflection", async (t) => {
-	const directory = mkdtempSync(join(tmpdir(), "tartan-test-"));
-	const forge = createServer(async (req, res) => {
-		if (req.method === "GET")
-			return res.end(
-				JSON.stringify({
-					kind: "repo",
-					path: repository,
-					clone_url: origin + "/" + repository + ".git",
-				}),
-			);
-		assert.equal(req.url, "/-/api/tree/acme/api/-/git-lease");
-		assert.deepEqual(JSON.parse(await text(req)), { push: false });
-		res.end(JSON.stringify({ secret: token, expires_at: Date.now() + 300000 }));
+test("no manual credentials or unexpected runner fields", async (t) => {
+	const f = await fixture(t);
+	const res = await fetch(f.url, {
+		method: "POST",
+		headers: { Authorization: "Bearer tartan_pat_fixture" },
 	});
-	const origin = await listen(forge);
-	const mcp = await connect(origin, token, directory);
-	t.after(async () => {
-		await mcp.close();
-		forge.close();
-		rmSync(directory, { recursive: true, force: true });
-	});
-	const { tools } = await mcp.client.listTools();
-	const tool = tools.find((tool) => tool.name === "authorize_git");
-	assert.equal(tool.annotations.readOnlyHint, false);
-	assert.equal(tool.annotations.idempotentHint, false);
-	const response = await mcp.authorize("read");
-	assert.equal(response.isError, true);
-	assert.ok(!JSON.stringify(response).includes(token));
-});
-
-test("remote grants require HTTPS, one delivery mode and an operator-supplied fingerprint", async () => {
-	const { endpoint } = await import("./server.js");
-	const config = {
-		TARTAN_ORIGIN: "https://forge.example.org",
-		TARTAN_REPO: repository,
-		TARTAN_TOKEN: token,
-		MCP_SECRET: "s".repeat(43),
-		TARTAN_RUNNER_SHA256: "a".repeat(64),
-	};
-	for (const change of [
-		{ TARTAN_ORIGIN: "http://127.0.0.1:8888" },
-		{ TARTAN_GIT_CACHE_DIR: "/tmp" },
-		{ TARTAN_RUNNER_SHA256: "tartan_runner_" + "a".repeat(64) },
-	]) {
-		assert.throws(() => endpoint({ ...config, ...change }), /Invalid Tartan/);
-	}
+	assert.equal(res.status, 401);
+	assert.ok(
+		res.headers
+			.get("www-authenticate")
+			.includes("/.well-known/oauth-protected-resource/mcp"),
+	);
+	const grant = await f.authorize("read", "x".repeat(16));
+	assert.equal(grant.isError, true);
+	assert.ok(!JSON.stringify(grant).includes(api));
 });

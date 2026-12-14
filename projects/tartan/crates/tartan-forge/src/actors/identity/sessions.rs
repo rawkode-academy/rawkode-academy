@@ -211,7 +211,7 @@ async fn authenticate_session(
     }))
 }
 
-pub(super) async fn authenticate_token(
+async fn authenticate_token(
     tx: &SqliteTransaction,
     digest: Vec<u8>,
     now: i64,

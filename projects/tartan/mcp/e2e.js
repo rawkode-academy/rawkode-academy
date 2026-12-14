@@ -1,13 +1,15 @@
 // Launched only by the Rust integration test. Simulate walgit's create and
 // resolve endpoints and use real Git smart HTTP against a disposable bare repo.
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { text, buffer } from "node:stream/consumers";
-import { promisify } from "node:util";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
+import { ingress } from "./https-fixture.js";
 import { connect, fields, listen, repository } from "./harness.js";
 
 const root = mkdtempSync(join(tmpdir(), "tartan-pull-"));
@@ -28,7 +30,7 @@ const host = createServer(async (req, res) => {
 		return res.writeHead(403).end();
 	assert.equal(req.headers["x-tartan-grant"], undefined);
 	const url = new URL(req.url, "http://localhost");
-	if (req.method === "PUT" && url.pathname.endsWith("/api"))
+	if (req.method === "PUT" && url.pathname.match(/\/(api|other)$/))
 		return res.writeHead(201).end();
 	const ref = url.pathname.split("/api/resolve/")[1];
 	if (ref) {
@@ -67,11 +69,6 @@ const host = createServer(async (req, res) => {
 
 const clients = [];
 let remote;
-const cache =
-	process.env.TARTAN_TEST_HTTPS === "1"
-		? undefined
-		: mkdtempSync(join(root, "cache-"));
-const socket = cache && join(cache, "socket");
 try {
 	local("init", "--bare", "-q", "-b", "main", bare);
 	local("init", "-q", "-b", "main", "seed");
@@ -84,114 +81,69 @@ try {
 	local("-C", "seed", ...author, "commit", "--allow-empty", "-qm", "seed");
 	local("-C", "seed", "push", "-q", bare, "main");
 	console.log(new URL(await listen(host)).port);
-	const {
-		origin: upstream,
-		reader,
-		writer,
-		other,
-	} = JSON.parse(await text(process.stdin));
-	if (process.env.TARTAN_TEST_HTTPS === "1") {
-		const { ingress } = await import("./https-fixture.js");
-		remote = await ingress(root, upstream);
-	}
-	const origin = remote?.origin ?? upstream;
-	for (const token of [writer, reader, other])
-		clients.push(await connect(origin, token, cache, remote?.fingerprint));
-	const [write, read, denied] = clients;
-	assert.equal((await denied.clone()).isError, true);
-	const { clone_argv } = (await read.clone()).structuredContent;
-	assert.deepEqual(clone_argv, [
-		"git",
+	remote = await ingress(root);
+	console.log(remote.origin);
+	const { upstream, writer, reader } = JSON.parse(await text(process.stdin));
+	remote.forward(upstream);
+	const origin = remote.origin;
+	for (const token of [writer, reader])
+		clients.push(await connect(origin, token));
+	const [write, read] = clients;
+	const clone = await read.clone();
+	assert.deepEqual(clone.structuredContent.clone_argv, [
+		"tartan-runner",
 		"clone",
-		"--",
-		origin + "/" + repository + ".git",
 	]);
-	// A separate runner process sees only a domain-bound placeholder.
-	const run = (grant, operation, override = {}) =>
-		promisify(execFile)(
+	async function run(operation) {
+		const child = spawn(
 			process.execPath,
 			[
 				join(import.meta.dirname, "runner.js"),
-				grant.structuredContent.grant_id,
 				operation,
 				...(operation === "push" ? [fields.head] : []),
 			],
 			{
 				cwd: operation === "clone" ? root : join(root, "api"),
-				env: { ...env, ...remote.env, ...override },
+				env: { ...env, ...remote.env },
+				stdio: ["ignore", "pipe", "pipe"],
 			},
 		);
-	// Exercise the local Git cache independently without runner credentials.
-	const git = (...args) =>
-		promisify(execFile)(
-			"git",
-			[
-				"-c",
-				"credential.helper=",
-				"-c",
-				"credential.helper=cache --socket=" + socket,
-				"-c",
-				"credential.useHttpPath=true",
-				"-c",
-				"http.followRedirects=false",
-				"-c",
-				"http.proactiveAuth=basic",
-				...args,
-			],
-			{ cwd: root, env },
-		);
-	assert.match(
-		(await denied.authorize("read")).structuredContent.error,
-		/FORBIDDEN/,
-	);
-	assert.match(
-		(await read.authorize("push")).structuredContent.error,
-		/FORBIDDEN/,
-	);
-	const grant = await write.authorize("read");
-	assert.ok(
-		!JSON.stringify(grant).includes("tartan_git_") &&
-			!JSON.stringify(grant).includes(writer),
-	);
-	assert.equal(grant.structuredContent.access, "read");
-	if (remote) {
-		assert.match(grant.structuredContent.grant_id, /^[0-9a-f]{64}$/);
-		assert.ok(!JSON.stringify(grant).includes(remote.fingerprint));
-		await run(grant, "clone");
-		await run(grant, "fetch");
-		await assert.rejects(
-			run(grant, "fetch", {
-				TARTAN_RUNNER_KEY: "tartan_runner_" + remote.fingerprint,
-			}),
-			/Authentication failed|401|terminal prompts disabled/,
-		);
-		await assert.rejects(
-			run(grant, "fetch", {
-				TARTAN_RUNNER_KEY: "tartan_runner_" + "0".repeat(64),
-			}),
-			/Authentication failed|401|terminal prompts disabled/,
-		);
-	} else await git(...clone_argv.slice(1));
+		const status = once(child, "exit");
+		const log = text(child.stderr);
+		try {
+			const output = createInterface({ input: child.stdout });
+			const line = (await output[Symbol.asyncIterator]().next()).value;
+			assert.ok(line, "runner must display pairing code");
+			assert.ok(!line.includes("tartan_oauth_"));
+			const { access, user_code } = JSON.parse(line);
+			const push = operation === "push";
+			assert.equal(access, push ? "push" : "read");
+			if (push)
+				assert.match(
+					(await read.authorize(access, user_code)).structuredContent.error,
+					/FORBIDDEN/,
+				);
+			const approved = await (push ? write : read).authorize(access, user_code);
+			assert.equal(approved.structuredContent.access, access);
+			assert.ok(!JSON.stringify(approved).includes("tartan_oauth_"));
+			assert.equal((await write.authorize(access, user_code)).isError, true);
+			assert.equal((await status)[0], 0);
+			assert.ok(!(await log).includes("tartan_oauth_"));
+		} finally {
+			child.kill();
+		}
+	}
+	await run("clone");
+	await run("fetch");
 	assert.equal(
 		local("-C", "api", "remote", "get-url", "origin"),
-		clone_argv.at(-1),
+		clone.structuredContent.clone_url,
 	);
 	local("-C", "api", "switch", "-qc", fields.head);
 	writeFileSync(join(root, "api", "README.md"), "Fixture change\n");
 	local("-C", "api", "add", "README.md");
 	local("-C", "api", ...author, "commit", "-qm", "change");
-	const push = ["-C", "api", "push", "origin", fields.head];
-	await assert.rejects(remote ? run(grant, "push") : git(...push), /403/);
-	const pushGrant = await write.authorize("push");
-	assert.equal(pushGrant.structuredContent.access, "push");
-	assert.ok(!JSON.stringify(pushGrant).includes("tartan_git_"));
-	if (remote) {
-		await assert.rejects(
-			run(grant, "fetch"),
-			/Authentication failed|401|terminal prompts disabled/,
-		);
-		await run(pushGrant, "push");
-	} else await git(...push);
+	await run("push");
 	assert.match((await read.open()).structuredContent.error, /FORBIDDEN/);
 	assert.match(
 		(await write.open({ ...fields, head: "missing" })).structuredContent.error,
@@ -208,20 +160,15 @@ try {
 		(await write.open({ ...fields, title: "Another" })).structuredContent.error,
 		/CONFLICT/,
 	);
-	const response = await fetch(draft.api_url, {
-		headers: { Authorization: "Bearer " + reader },
-	});
-	const persisted = await response.json();
-	assert.equal(persisted.title, fields.title);
-	assert.deepEqual([...principals], [persisted.author]);
+	assert.equal(principals.size, 1);
+	console.log([...principals][0]);
 	console.error(
-		remote ? "HTTPS runner with simulated substitution" : "Unix cache",
-		"Authenticated clone, denied read-only push, authorized push, draft #1, replay and conflict passed.",
+		"OAuth HTTPS clone, fetch, push, draft, replay and conflict succeeded.",
 	);
 } finally {
 	for (const client of clients) await client.close();
 	host.close();
-	if (remote) remote.close();
-	else local("credential-cache", "--socket=" + socket, "exit");
+	host.closeAllConnections();
+	remote?.close();
 	rmSync(root, { recursive: true, force: true });
 }

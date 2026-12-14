@@ -1157,7 +1157,7 @@ impl Forge {
         readers: Readers,
         identity_limits: tartan_forge::IdentityLimits,
     ) -> Self {
-        Self::start_with_host(name, readers, identity_limits, None).await
+        Self::start_with_host(name, readers, identity_limits, None, None).await
     }
 
     /// Optionally send Git operations through a test HTTP host instead of the in-memory fake.
@@ -1166,6 +1166,7 @@ impl Forge {
         readers: Readers,
         identity_limits: tartan_forge::IdentityLimits,
         host: Option<Arc<dyn GitHost>>,
+        mcp_origin: Option<&str>,
     ) -> Self {
         // Warnings show with a failing test's output.
         let _ = tracing_subscriber::fmt()
@@ -1193,7 +1194,7 @@ impl Forge {
         install_services(Services {
             forge_id: forge_id.clone(),
             git_host: host.unwrap_or_else(|| git.clone()),
-            public_url: base.clone(),
+            public_url: mcp_origin.unwrap_or(&base).to_owned(),
             extensions: extensions.clone(),
             clock: clock.clone(),
             owners: identity.owners(),
@@ -1211,7 +1212,17 @@ impl Forge {
         let client = actors.client().clone();
         let state = GatewayState {
             client: client.clone(),
-            access: identity.access(&base, readers, clock.clone()),
+            access: {
+                let mut access =
+                    identity.access(mcp_origin.unwrap_or(&base), readers, clock.clone());
+                if mcp_origin.is_some() {
+                    Arc::get_mut(&mut access)
+                        .expect("unique")
+                        .enable_mcp("acme/api", "https://client.example/callback")
+                        .expect("config");
+                }
+                access
+            },
             webhook_secret: Arc::from(WEBHOOK_SECRET),
             registry: registry.clone(),
             tree: Arc::default(),

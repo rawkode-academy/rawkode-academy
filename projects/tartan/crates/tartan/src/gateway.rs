@@ -64,6 +64,7 @@ pub fn router(state: GatewayState) -> Router {
         .merge(crate::auth::routes())
         .merge(crate::oidc::routes())
         .merge(crate::cli_auth::routes())
+        .merge(crate::mcp_oauth::routes())
         .route("/-/hooks/git-host", post(git_host_events))
         .route("/-/health", get(|| async { "ok" }))
         .merge(registry)
