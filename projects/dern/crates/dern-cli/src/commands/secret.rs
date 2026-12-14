@@ -560,7 +560,7 @@ fn escape_basic_inner(val: &str, escape_newlines: bool) -> Zeroizing<String> {
             '\t' if escape_newlines => out.push_str("\\t"),
             '\n' | '\t' => out.push(ch),
             '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
                 let _ = write!(out, "\\u{:04X}", c as u32);
             }
             c => out.push(c),
@@ -617,13 +617,14 @@ fn yaml_needs_quoting(val: &str) -> bool {
     {
         return true;
     }
-    val.contains('\n')
-        || val.contains('\r')
-        || val.contains('\t')
+    // Flow indicators would end the scalar, or add elements or keys, inside a
+    // flow collection such as `[...]` or `{...}`.
+    val.contains('\t')
         || val.contains(": ")
         || val.contains(" #")
         || val.ends_with(':')
-        || val.chars().any(char::is_control)
+        || val.contains([',', '[', ']', '{', '}'])
+        || has_line_break_or_control(val)
 }
 
 fn env_needs_quoting(val: &str) -> bool {
@@ -722,9 +723,9 @@ fn format_injected_value(
                     } else {
                         Ok(Zeroizing::new(val.to_owned()))
                     }
-                } else if has_line_break_or_control(val) {
+                } else if !val.is_empty() && yaml_needs_quoting(val) {
                     bail!(
-                        "cannot inject multiline/control secret into unquoted YAML text; make the placeholder the whole value or put it in double quotes"
+                        "cannot inject secret with YAML syntax characters or line breaks into unquoted YAML text; make the placeholder the whole value or put it in double quotes"
                     );
                 } else {
                     Ok(Zeroizing::new(val.to_owned()))
@@ -1854,5 +1855,44 @@ mod tests {
             inject_one("url: postgres://u:{{ x }}@db", "s3cret", InjectFormat::Yaml).unwrap(),
             "s3cret"
         );
+    }
+
+    #[test]
+    fn inject_keeps_yaml_flow_collections_and_unicode_line_separators_intact() {
+        // Inside a flow collection the value cannot add elements or keys.
+        for (template, value) in [
+            ("roles: [{{ x }}]", "reader, admin"),
+            ("roles: [ {{ x }} ]", "reader]\nadmin: [x"),
+            ("db: {password: {{ x }}, host: db}", "x, host: evil.example"),
+            ("db: {password: {{ x }}}", "x}"),
+            ("roles: [{{ x }}]", "*anchor"),
+        ] {
+            assert!(
+                inject_one(template, value, InjectFormat::Yaml).is_err(),
+                "{template:?} {value:?}"
+            );
+        }
+        assert_eq!(
+            inject_one("roles: [{{ x }}]", "reader", InjectFormat::Yaml).unwrap(),
+            "reader"
+        );
+        assert_eq!(
+            inject_one("roles: [\"{{ x }}\"]", "reader, admin", InjectFormat::Yaml).unwrap(),
+            "reader, admin"
+        );
+
+        // A standalone scalar with flow indicators is double-quoted.
+        assert_eq!(
+            inject_one("password: {{ x }}", "a,b]", InjectFormat::Yaml).unwrap(),
+            "\"a,b]\""
+        );
+
+        // Unicode line and paragraph separators are escaped, never emitted raw.
+        let separated = "x\u{2028}db_host:\u{2029} evil.example\u{85}";
+        let quoted = inject_one("password: {{ x }}", separated, InjectFormat::Yaml).unwrap();
+        assert_eq!(quoted, "\"x\\u2028db_host:\\u2029 evil.example\\u0085\"");
+        assert!(inject_one("password: '{{ x }}'", separated, InjectFormat::Yaml).is_err());
+        let double = inject_one("password: \"{{ x }}\"", separated, InjectFormat::Yaml).unwrap();
+        assert!(!double.contains(['\u{2028}', '\u{2029}', '\u{85}']));
     }
 }
