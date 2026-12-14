@@ -152,10 +152,11 @@ let _onPullRequestAndMain = {
 
 ci: pipelines: {
 	// The checks every change runs: formatting, lints, tests, the dependency
-	// audit, the Quint models and the Nix package build.
+	// audit, the Quint models, the Nix package build and the committed iOS
+	// bindings.
 	pullRequest: {
 		when: pullRequest: true
-		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.quint, _t.build]
+		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.quint, _t.build, _t.iosBindings]
 	}
 	default: {
 		when: {
@@ -163,7 +164,7 @@ ci: pipelines: {
 			defaultBranch: true
 			manual:        true
 		}
-		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.quint, _t.build]
+		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.quint, _t.build, _t.iosBindings]
 	}
 
 	// Slower layers get their own jobs so they run alongside the checks.
@@ -243,6 +244,23 @@ tasks: {
 		command:     "cargo"
 		args: ["deny", "check", "advisories", "sources", "licenses"]
 		inputs: list.Concat([_rust, ["deny.toml"]])
+	}
+
+	// The iOS app compiles the committed Swift bindings in ios/Generated.
+	// Regenerate them from dern-mobile and fail when they differ, so a change
+	// to an export cannot leave the iOS app behind. Kotlin bindings are
+	// generated at build time and checked by the Android build.
+	iosBindings: schema.#Task & {
+		description: "Check that ios/Generated matches the dern-mobile exports"
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", """
+			scripts/ios.sh --bindings-only
+			if ! git diff --exit-code -- ios/Generated || [ -n "$(git ls-files --others --exclude-standard -- ios/Generated)" ]; then
+			  echo "ios/Generated is out of date: run scripts/ios.sh --bindings-only and commit the result." >&2
+			  exit 1
+			fi
+			"""]
+		inputs: list.Concat([_rust, ["ios/Generated/**", "scripts/ios.sh"]])
 	}
 
 	quint: schema.#Task & {

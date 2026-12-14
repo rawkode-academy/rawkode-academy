@@ -23,8 +23,11 @@ on:
     - projects/dern/flake.lock/**
     - projects/dern/flake.nix
     - projects/dern/flake.nix/**
+    - projects/dern/ios/Generated/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/ios.sh
+    - projects/dern/scripts/ios.sh/**
     - projects/dern/scripts/quint.sh
     - projects/dern/scripts/quint.sh/**
     - projects/dern/specs/**
