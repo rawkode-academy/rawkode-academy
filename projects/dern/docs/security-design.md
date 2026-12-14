@@ -220,6 +220,8 @@ CUE is evaluated in process by [rscue](https://github.com/rawkode/rscue), a pure
 
 Native Android, iOS, and Flutter native shells bind `crates/dern-mobile` (`DernClient`) via `UniFFI` and evaluate CUE schemas purely in memory through `dern-cue` (rscue, compiled into `dern-mobile`; no separate native library).
 
+Every native client must keep the protections catalogued in [`client-conformance.md`](client-conformance.md) (S1-S28), which names the layer that enforces each one, its tests and each client's evidence. Removing or weakening a row there needs a change to this document in the same pull request.
+
 ### 6.1 Android (`android/`)
 
 - **Hardware-gated keyring:** Random 32-byte wrapping key sealed with an AES-256-GCM key in the Android Keystore (StrongBox when available), configured with `setUserAuthenticationRequired(true)`, `setUnlockedDeviceRequired(true)`, fresh per-use authentication (`setUserAuthenticationParameters(0, ...)`), and staged alias rotation (`StagedDeviceKey`) so old aliases are deleted only after keyring persistence succeeds.
