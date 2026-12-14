@@ -4028,6 +4028,157 @@ mod tests {
         assert!(err.to_string().contains("cancelled"), "{err}");
     }
 
+    /// Approves every new device at once and records nothing.
+    struct SponsorOnTheOtherDevice;
+
+    #[async_trait]
+    impl dern_pairing::SponsorHooks for SponsorOnTheOtherDevice {
+        async fn approve(&self, _device: &dern_core::pairing::PendingDevice) -> bool {
+            true
+        }
+        async fn publish_device(
+            &self,
+            _cert: &dern_core::records::DeviceRecord,
+        ) -> dern_core::Result<()> {
+            Ok(())
+        }
+        async fn wrap_vault_keys(
+            &self,
+            _device: &dern_core::keys::DevicePublic,
+        ) -> dern_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A set-up screen: answers the pairing code with `approve`, after
+    /// running `while_shown` (a screen-off, say) while the code is on
+    /// screen.
+    struct SetupScreen {
+        approve: bool,
+        while_shown: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        asked: AtomicU64,
+    }
+
+    impl SetupListener for SetupScreen {
+        fn open_sign_in(&self, _url: String) {}
+        fn show_ticket(&self, _ticket: String) {}
+        fn approve_pairing_code(&self, _code: String) -> bool {
+            self.asked.fetch_add(1, Ordering::AcqRel);
+            if let Some(while_shown) = self.while_shown.lock().unwrap().take() {
+                while_shown();
+            }
+            self.approve
+        }
+    }
+
+    /// Runs device set-up's joiner, with its real `JoinerUi` hooks, against
+    /// a sponsor over an in-memory channel, on a fresh device. Returns
+    /// whether it enrolled, and whether the keyring then holds the account.
+    async fn set_up_by_pairing(client: &DernClient, screen: Arc<SetupScreen>) -> (bool, bool) {
+        const SETUP_DID: &str = "did:plc:setupaliceaaaaaaaaaaaaaa";
+        let protection = pass("set-up passphrase");
+        let (_, contents) = client.fresh_keyring(&protection).await.unwrap();
+        let store = client.store(&contents).await.unwrap();
+        let session = SessionConfig {
+            pds: "https://pds.invalid".into(),
+            identifier: "alice.test".into(),
+            password: String::new(),
+            plc: "https://plc.invalid".into(),
+            oauth: None,
+        };
+        let hooks = JoinerUi {
+            client,
+            store: &store,
+            keyring_path: client.keyring_path(),
+            protection: &protection,
+            session: &session,
+            expected_did: SETUP_DID,
+            listener: screen,
+            committed: AtomicBool::new(false),
+        };
+        let secret = dern_core::pairing::PairingSecret::generate();
+        let account = dern_core::keys::AccountKeys::generate();
+        let sponsor = dern_core::pairing::Sponsor::new(dern_core::pairing::SponsorContext {
+            secret: secret.clone(),
+            did: SETUP_DID.into(),
+            certifier: dern_core::pairing::Certifier::Root(account.clone()),
+            root: dern_core::cert::sign_root(SETUP_DID, &account, 1),
+            now: 2,
+        });
+        let joiner = Joiner::new(JoinerContext {
+            secret,
+            expected_did: SETUP_DID.into(),
+            keys: DeviceKeys::generate(),
+            name: "phone".into(),
+            kind: DeviceKind::Full,
+        });
+        let (mut sponsor_channel, mut joiner_channel) = dern_pairing::MemoryChannel::pair();
+        let (_, joined) = tokio::join!(
+            dern_pairing::drive_sponsor(sponsor, &mut sponsor_channel, &SponsorOnTheOtherDevice),
+            drive_joiner(joiner, &mut joiner_channel, &hooks)
+        );
+        drop(store);
+        let enrolled_in_keyring =
+            Keyring::new(client.keyring_path(), protection.protector().unwrap())
+                .load()
+                .unwrap()
+                .profile(SETUP_DID)
+                .is_some_and(|profile| profile.identity.is_some());
+        (joined.is_ok(), enrolled_in_keyring)
+    }
+
+    /// The Flutter set-up flow on the legacy client: the real joiner hooks
+    /// still complete a pairing when no lock comes while the code is on
+    /// screen, also after a lock before it (a screen-off during the
+    /// browser sign-in). A lock while the code is on screen refuses it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_set_up_pairs_unless_a_lock_comes_while_the_code_is_shown() {
+        let screen = || {
+            Arc::new(SetupScreen {
+                approve: true,
+                while_shown: std::sync::Mutex::new(None),
+                asked: AtomicU64::new(0),
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let shown = screen();
+        assert_eq!(
+            set_up_by_pairing(&client, shown.clone()).await,
+            (true, true)
+        );
+        assert_eq!(shown.asked.load(Ordering::Acquire), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        client.lock().await;
+        assert_eq!(set_up_by_pairing(&client, screen()).await, (true, true));
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let shown = screen();
+        let runtime = tokio::runtime::Handle::current();
+        let locking = Arc::clone(&client);
+        *shown.while_shown.lock().unwrap() = Some(Box::new(move || {
+            runtime.block_on(locking.lock());
+        }));
+        assert_eq!(
+            set_up_by_pairing(&client, shown.clone()).await,
+            (false, false)
+        );
+        assert_eq!(shown.asked.load(Ordering::Acquire), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let refused = Arc::new(SetupScreen {
+            approve: false,
+            while_shown: std::sync::Mutex::new(None),
+            asked: AtomicU64::new(0),
+        });
+        assert_eq!(set_up_by_pairing(&client, refused).await, (false, false));
+    }
+
     /// The legacy client's lock fan-out leaves a sign-in waiting in the
     /// browser alone, as it always has: Flutter locks on every screen-off,
     /// also during set-up, and must not lose the sign-in to it. A client
