@@ -13,8 +13,10 @@
 //! the vault it is bound to, the newest bundle `(epoch, issued_at, digest)`
 //! it applied and the devices that issued it, and the newest CRL it applied
 //! with every device a CRL has revoked. An old bundle, a same-second swap, one
-//! from another vault, or an older CRL is refused, and revocations stay in
-//! force once seen. Only the account root key signs CRLs, so neither a revoked
+//! from another vault, one whose epoch jumps further ahead than
+//! [`MAX_EPOCH_ADVANCE`] allows, or an older CRL is refused, and revocations
+//! stay in force once seen. The first bundle a machine applies, or the first
+//! after a CRL revoked the issuer of the newest one, sets the epoch freely. Only the account root key signs CRLs, so neither a revoked
 //! device nor a stolen one can vouch that it is not revoked, or revoke others.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +40,19 @@ pub const MAX_TTL: u64 = 7 * 24 * 3600;
 
 /// How far in the future a bundle's issue time may be, for clock skew.
 pub const MAX_SKEW: u64 = 300;
+
+/// How many vault epochs a bundle may move a machine forward past the newest
+/// epoch it applied, before the allowance in [`EPOCH_ADVANCE_PERIOD`].
+///
+/// The bundle epoch is the issuer's word, not a signed vault record, so
+/// without a bound one bundle from a valid issuer could set the replay guard
+/// to an epoch no later legitimate bundle reaches.
+pub const MAX_EPOCH_ADVANCE: u64 = 8;
+
+/// Each period of this many seconds between the newest bundle applied and a
+/// new one allows one more epoch of advance, so a machine that missed many
+/// rotations still catches up.
+pub const EPOCH_ADVANCE_PERIOD: u64 = 24 * 3600;
 
 /// A machine's public keys, shareable as a single string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,6 +341,23 @@ fn check_replay_guard(bundle: &Bundle, guard: &ReplayGuard, digest: [u8; 32]) ->
         return Err(Error::Rollback(
             "bundle epoch is older than one already applied".into(),
         ));
+    }
+    // Once a machine has applied an epoch, a bundle may move it forward only
+    // by a bounded step, plus one epoch per elapsed period. The issue time is
+    // already capped at now plus the allowed skew, so the allowance tracks
+    // real time.
+    if guard.epoch > 0 {
+        let elapsed = bundle.issued_at.saturating_sub(guard.issued_at);
+        let limit = guard
+            .epoch
+            .saturating_add(MAX_EPOCH_ADVANCE)
+            .saturating_add(elapsed / EPOCH_ADVANCE_PERIOD);
+        if bundle.epoch > limit {
+            return Err(Error::Protocol(format!(
+                "bundle epoch {} is too far ahead of epoch {} already applied (at most {limit})",
+                bundle.epoch, guard.epoch
+            )));
+        }
     }
     if guard.epoch == 0 && guard.digest.is_none() && bundle.issued_at < guard.issued_at {
         return Err(Error::Rollback(
@@ -1442,5 +1474,101 @@ mod tests {
         assert_eq!(cleared.epoch, 0);
         assert_eq!(cleared.digest, None);
         assert!(open(&f.bundle_from_parent, &f.machine, &f.anchor, &cleared, 140).is_err());
+    }
+
+    #[test]
+    fn bundle_epoch_cannot_jump_past_the_allowed_advance() {
+        let (_account, root, cert, issuer, anchor) = test_issuer();
+        let machine = DeviceKeys::generate();
+        let recipient = MachinePublic::of(&machine);
+        let env = BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://x".to_owned())]);
+        let vault = "at:space/did:plc:alice/academy.rawkode.dern.vault/prod";
+        let bundle_at = |epoch: u64, now: u64| {
+            seal(&SealBundle {
+                vault,
+                epoch,
+                env: &env,
+                issuer: &issuer,
+                issuer_root: &root,
+                issuer_device: &cert,
+                issuer_chain: &[],
+                recipient: &recipient,
+                now,
+                ttl: 60,
+            })
+            .unwrap()
+        };
+        let (_, applied) = open(
+            &bundle_at(3, 100),
+            &machine,
+            &anchor,
+            &ReplayGuard::default(),
+            110,
+        )
+        .unwrap();
+        assert_eq!(applied.epoch, 3);
+
+        // An inflated epoch from a valid issuer is refused, so the guard stays
+        // where legitimate bundles can still pass it.
+        assert!(matches!(
+            open(&bundle_at(u64::MAX, 120), &machine, &anchor, &applied, 130),
+            Err(Error::Protocol(_))
+        ));
+        assert!(matches!(
+            open(
+                &bundle_at(3 + MAX_EPOCH_ADVANCE + 1, 120),
+                &machine,
+                &anchor,
+                &applied,
+                130
+            ),
+            Err(Error::Protocol(_))
+        ));
+
+        // A legitimate advance within the bound is applied.
+        let (_, advanced) = open(
+            &bundle_at(3 + MAX_EPOCH_ADVANCE, 120),
+            &machine,
+            &anchor,
+            &applied,
+            130,
+        )
+        .unwrap();
+        assert_eq!(advanced.epoch, 3 + MAX_EPOCH_ADVANCE);
+
+        // A machine offline for longer may catch up one more epoch per period.
+        let later = 120 + 2 * EPOCH_ADVANCE_PERIOD;
+        let far = advanced.epoch + MAX_EPOCH_ADVANCE + 2;
+        let (_, caught_up) = open(
+            &bundle_at(far, later),
+            &machine,
+            &anchor,
+            &advanced,
+            later + 10,
+        )
+        .unwrap();
+        assert_eq!(caught_up.epoch, far);
+        assert!(matches!(
+            open(
+                &bundle_at(far + MAX_EPOCH_ADVANCE + 1, later + 20),
+                &machine,
+                &anchor,
+                &caught_up,
+                later + 30
+            ),
+            Err(Error::Protocol(_))
+        ));
+
+        // Older bundles are still refused.
+        assert!(matches!(
+            open(
+                &bundle_at(3, later),
+                &machine,
+                &anchor,
+                &caught_up,
+                later + 10
+            ),
+            Err(Error::Rollback(_))
+        ));
     }
 }
