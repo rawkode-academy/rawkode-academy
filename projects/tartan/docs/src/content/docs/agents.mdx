@@ -39,6 +39,8 @@ The default is anonymous, read-only access. These commands ignore your personal 
 | `tartan_impact` | Which projects own paths changed in a full commit SHA relative to its first parent? |
 | `tartan_events` | What changed since my last successful read? |
 
+Read `projectsAtHead` separately from `configurationAtHead`. The latter can be true while indexing is still pending. Inspect `configuration.projects` for [discovery status](/projects/#reading-discovery-status) and warnings before treating an empty list as authoritative.
+
 For example, ask your agent to check the applied commit, find the Website project and explain the latest change using the paths returned by Tartan. Impact uses the currently applied roots. A nested project wins over its parent. A path outside every project stays unassigned. Dependency analysis and test selection require additional information.
 
 Installed extensions contribute tools in the selected scope. The server lists each tool's schema and includes its full `extension/tool` identity in the description. A short hash keeps names distinct across publishers. The list reflects the caller's rights. A tool call is pinned to the installation and component discovered by the server. If the installation changes, list tools again and review the new description before retrying.

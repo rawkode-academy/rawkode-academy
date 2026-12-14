@@ -26,7 +26,9 @@ import { basePath, type Contribution, pagePath, resolveAlias, tabs as tabsOf } f
 import { iconFor } from "../lib/icons.ts";
 import { repoContextKey } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
-import type { RepoView } from "../lib/types.ts";
+import type { ConfigStatus, RepoView } from "../lib/types.ts";
+import type { Refs } from "../lib/code.ts";
+import { refsRead } from "../lib/page-reads.ts";
 import { settings } from "../lib/settings.ts";
 import { ancestry, joinPath, nodeLocation, projectLocation, repoLocation, repoParams, scopeOf, unscope } from "../lib/paths.ts";
 
@@ -42,13 +44,19 @@ const sources = [() => props.org, () => props.repo, () => settings.sandbox];
 const info = useResource(async (signal) => props.resolved ?? client.getRepo(props.org, props.repo, signal),
 	[...sources, () => props.resolved]);
 
-// A monorepo's cuenv projects (spec monorepo-projects). A gateway that cannot list them leaves
-// the repository as it was: no projects.
+// The landing page shares these reads between project status, branch signatures and code.
+const overviewSources = [...sources, () => props.overview];
+const refs = useResource<Refs>(async (signal) => props.overview
+	? refsRead.take(signal, props.org, props.repo) : { head: null }, overviewSources);
+const config = useResource<ConfigStatus>(async (signal) => props.overview
+	? client.configStatus(props.org, props.repo, signal) : { pending: null, applied: null }, overviewSources);
+
+// Older gateways may have no project endpoint. Surface other failures separately.
 const projects = useResource(async (signal) => {
 	try {
 		return await client.listProjects(props.org, props.repo, signal);
 	} catch (error) {
-		if (signal.aborted) throw error;
+		if (signal.aborted || !isNotFound(error)) throw error;
 		return [];
 	}
 }, sources);
@@ -348,11 +356,13 @@ const styles = {
 				<div :class="styles.commands"><CommandMenu :org="props.org" :repo="scope" /></div>
 			</div>
 		</header>
-		<template v-if="props.overview && focused">
-			<ProjectMap v-if="projectList[0]?.sha" :org="props.org" :repo="props.repo" :sha="projectList[0].sha" />
-			<ProjectIndex :org="props.org" :repo="props.repo" :projects="projectList" />
+		<template v-if="props.overview">
+			<ProblemAlert v-if="projects.error.value" title="Couldn’t load projects" :error="projects.error.value" compact @retry="projects.reload()" />
+			<ProjectMap v-else :org="props.org" :repo="props.repo" :projects="projects.data.value"
+				:refs="refs" :config="config" @refresh="refreshExtensions" />
+			<ProjectIndex v-if="focused" :org="props.org" :repo="props.repo" :projects="projectList" />
+			<RepoOverview v-else :config="config" :refs="refs" />
 		</template>
-		<RepoOverview v-else-if="props.overview" />
 		<RouterView v-else />
 		<PageDialog />
 	</template>

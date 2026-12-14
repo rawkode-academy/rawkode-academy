@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { basePath } from "../../lib/contributions.ts";
 import { projectLocation, repoLocation, scopeOf, unscope } from "../../lib/paths.ts";
 import { sampleOwner, sampleReader, sampleState } from "../../lib/sandbox.ts";
+import { SAMPLE_COMMITS } from "../../lib/sandbox/code.ts";
 import type { ProjectInfo } from "../../lib/types.ts";
 import { treeNav } from "../../lib/tree-nav.ts";
 import { appRouter, as, mountAt, settleUntil } from "../../test-utils.ts";
@@ -72,6 +73,53 @@ describe("pages", () => {
 		]);
 		expect(wrapper.find("[data-testid=project-switcher]").exists()).toBe(true);
 		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects");
+		wrapper.unmount();
+	});
+
+	test("project indexing automatically replaces an empty overview when discovery completes", async () => {
+		const state = withProjects([]);
+		const repo = state.orgs.get("acme")!.groups.get("platform")!.repos.get("web")!;
+		const commit = SAMPLE_COMMITS[0]!.sha;
+		const report = { commit, mapCommit: null, count: 0, problemCount: 0, problems: [] };
+		repo.config = {
+			applied: { commit }, pending: { commit, waiting_on: "evaluation" },
+			projects: { state: "pending", ...report },
+		};
+		const { calls } = as(sampleOwner(), state);
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.text().includes("Indexing cuenv projects"));
+		expect(wrapper.get("[data-testid=project-map]").text()).toContain("Indexing cuenv projects");
+		expect(wrapper.find("[data-testid=project-index]").exists()).toBe(false);
+		repo.projects = [project("api", "apps/api"), project("site", "site")];
+		repo.config = {
+			applied: { commit }, pending: null,
+			projects: { ...report, state: "ready", count: 2, mapCommit: repo.projects[0]!.sha },
+		};
+		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists(), 6500);
+		expect(wrapper.get("[data-testid=project-index]").text()).toContain("site");
+		expect(wrapper.get("[data-testid=project-map]").text()).toContain("Verified for main");
+		expect(calls.filter((c) => c.endsWith("/-/projects"))).toHaveLength(2);
+		expect(calls.filter((c) => c.endsWith("/-/code/refs"))).toHaveLength(1);
+		wrapper.unmount();
+	}, 12000);
+
+	test("a failed discovery is visible even without a single project", async () => {
+		const state = withProjects([]);
+		const repo = state.orgs.get("acme")!.groups.get("platform")!.repos.get("web")!;
+		const commit = SAMPLE_COMMITS[0]!.sha;
+		repo.config = {
+			applied: { commit }, pending: null, projects: {
+				state: "refused", commit, mapCommit: null, count: 0, problemCount: 1,
+				problems: ["The module exceeds the file limit."],
+			},
+		};
+		as(sampleReader(), state);
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.text().includes("Project discovery failed"));
+		const map = wrapper.get("[data-testid=project-map]");
+		expect(map.text()).toContain("The module exceeds the file limit.");
+		expect(map.get("a").attributes("href")).toContain("/-/change/");
+		expect(map.find('a[href="/acme/platform/web/-/activity"]').exists()).toBe(true);
 		wrapper.unmount();
 	});
 

@@ -23,9 +23,12 @@ import { iconFor } from "../lib/icons.ts";
 import { moduleCue, pushCommands, tartanCue } from "../lib/onboarding.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { client } from "../lib/client.ts";
-import { useResource } from "../lib/resource.ts";
+import { useResource, type Resource } from "../lib/resource.ts";
+import type { Refs } from "../lib/code.ts";
+import type { ConfigStatus } from "../lib/types.ts";
 import { cueRegistry, gatewayOrigin, gitHostToken, settings } from "../lib/settings.ts";
 
+const props = defineProps<{ config: Resource<ConfigStatus>; refs: Resource<Refs> }>();
 const { org, repo, info, extensions, contributions, refreshExtensions } = useRepo();
 
 const registry = computed(() => cueRegistry(gatewayOrigin()));
@@ -55,7 +58,7 @@ const signatures: SignatureSources = (() => {
 	const watched = [org, repo, () => settings.sandbox];
 	return {
 		branches: useResource((signal) => client.branchSignatures(org.value, repo.value, signal), watched),
-		config: useResource((signal) => client.configStatus(org.value, repo.value, signal), watched),
+		config: props.config,
 	};
 })();
 
@@ -145,7 +148,7 @@ const styles = {
 	</div>
 	<div :class="styles.grid">
 		<div :class="styles.main">
-			<RepoCodeSummary :org="org" :repo="repo" @code="hasCode = $event" />
+			<RepoCodeSummary :org="org" :repo="repo" :refs="props.refs" @code="hasCode = $event" />
 			<section :class="cardStyles.root" aria-labelledby="setup-title">
 				<div :class="cardStyles.header">
 					<h2 id="setup-title" :class="cardStyles.title">

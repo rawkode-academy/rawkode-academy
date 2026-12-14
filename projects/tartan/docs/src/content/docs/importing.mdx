@@ -18,7 +18,7 @@ The job tracks Git transfer. Inspect repository activity after the push to see w
 1. At the repository root, open **GitHub** and choose **Refresh main**.
 2. Enter the source and choose **Compare main**. Check both full commit IDs and the destination path. This step reads the two branches and leaves Git unchanged.
 3. If the IDs differ, choose **Fast-forward main**. Tartan fetches GitHub’s `main`, checks its tip against the comparison and verifies the Tartan commit is an ancestor. The push requires the exact Tartan tip you reviewed.
-4. Open the repository and check the applied configuration and project list. The job can finish before the forge processes the push event.
+4. Open the repository and check the applied configuration and project list. The job can finish before the forge processes the push event. The overview follows [project discovery](/projects/#reading-discovery-status) while it runs.
 
 A warm Git cache lets the transfer reuse objects already on the forge. With an empty cache, Tartan fetches the history of just the source branch. Other branches, tags, issues and project data stay in place. The configuration on the new commit still controls which projects and extensions are active.
 

@@ -256,6 +256,7 @@ async fn agent_reads_private_repository(base: &str, sha: &str) {
     assert!(!catalogue.contains("issues.tartan.rawkode.academy/create"));
     let answer = |index: usize| &replies[index]["result"]["structuredContent"];
     assert_eq!(answer(2)["configurationAtHead"], true, "{}", answer(2));
+    assert_eq!(answer(2)["projectsAtHead"], true, "{}", answer(2));
     assert_eq!(
         answer(3)["projects"][0]["name"],
         "web",
@@ -1088,7 +1089,9 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let started = Instant::now();
     loop {
         let listed: Value = http
-            .get(format!("{base}/-/api/tree/acme/platform/api/-/projects"))
+            .get(format!(
+                "{base}/-/api/tree/acme/platform/api/-/config/status"
+            ))
             .bearer_auth(token())
             .send()
             .await
@@ -1096,7 +1099,8 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             .json()
             .await
             .expect("projects");
-        if listed[0]["name"] == "web" {
+        if listed["projects"]["commit"] == config_sha && listed["projects"]["state"] == "ready" {
+            assert_eq!(listed["projects"]["count"], 1);
             break;
         }
         assert!(

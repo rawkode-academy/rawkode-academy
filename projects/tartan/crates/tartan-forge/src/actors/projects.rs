@@ -32,6 +32,81 @@ pub(crate) const PROJECTS_SCHEMA: &str = "
     );
 ";
 
+/// A directory-level problem needn't hide other projects. Keep a bounded summary for
+/// clients while the detailed diagnostics remain in the repository's activity log.
+fn report(problems: &[String]) -> Value {
+    let examples: Vec<String> = problems
+        .iter()
+        .take(5)
+        .map(|p| p.chars().take(320).collect())
+        .collect();
+    json!({"problemCount": problems.len(), "problems": examples})
+}
+
+/// Configuration can apply before the repository actor finishes scanning cuenv and
+/// reconciling project installations. Report the head checked, independently of the
+/// commit that produced the current map, including the zero-project case.
+pub(crate) async fn status(ctx: &Ctx<Repo>, applied: Option<&str>) -> Result<Value> {
+    let rows = ctx
+        .sql()
+        .query(
+            "SELECT h.sha, h.applied, d.sha, d.checked_sha, d.report,
+            (SELECT COUNT(*) FROM projects WHERE present = 1)
+         FROM config_head h LEFT JOIN project_discovery d ON h.id = d.id WHERE h.id = 1",
+            None,
+        )
+        .await?;
+    let Some(row) = rows.rows.first() else {
+        return Ok(Value::Null);
+    };
+    let commit = text(row, 0)?;
+    let map = optional_text(row, 2)?;
+    let checked = optional_text(row, 3)?;
+    let mut issues = report(&[]);
+    let state = if integer(row, 1)? == 0 {
+        "pending"
+    } else if checked.as_deref() == Some(&commit) {
+        if let Some(details) = optional_text(row, 4)? {
+            issues = serde_json::from_str(&details)?;
+        }
+        if issues["problemCount"] == 0 {
+            "ready"
+        } else {
+            "partial"
+        }
+    } else {
+        // Only look at the log for a head without a successful check. Older
+        // deployments did not store the checked head on cache hits.
+        let last = ctx.sql().query(
+            "SELECT data FROM _tartan_events WHERE type = 'projects.refused' ORDER BY seq DESC LIMIT 1",
+            None,
+        ).await?;
+        let refusal = last
+            .rows
+            .first()
+            .map(|r| -> Result<Value> { Ok(serde_json::from_str(&text(r, 0)?)?) })
+            .transpose()?;
+        if let Some(failure) = refusal.filter(|d| d["sha"] == commit) {
+            issues = report(&serde_json::from_value::<Vec<String>>(
+                failure["problems"].clone(),
+            )?);
+            "refused"
+        } else if applied != Some(commit.as_str()) {
+            "blocked"
+        } else {
+            "unknown"
+        }
+    };
+    Ok(json!({
+        "state": state,
+        "commit": commit,
+        "mapCommit": map,
+        "count": integer(row, 5)?,
+        "problemCount": issues["problemCount"],
+        "problems": issues["problems"],
+    }))
+}
+
 /// Cuengine timeouts left the head marked applied even though discovery never finished.
 /// Reopen only the current failed head after the evaluator upgrade. A successful discovery
 /// stores its SHA, and any new refusal supersedes the old timeout.
@@ -301,7 +376,10 @@ impl Repo {
         let digest = files.digest();
         let last = ctx
             .sql()
-            .query("SELECT digest FROM project_discovery WHERE id = 1", None)
+            .query(
+                "SELECT digest FROM project_discovery WHERE id = 1 AND report IS NOT NULL",
+                None,
+            )
             .await?;
         if last
             .rows
@@ -311,6 +389,13 @@ impl Repo {
             .as_deref()
             == Some(digest.as_str())
         {
+            // No CUE input changed. Preserve the map's provenance and any warnings.
+            ctx.sql()
+                .execute(
+                    "UPDATE project_discovery SET checked_sha = ? WHERE id = 1",
+                    Some(vec![param_text(sha)]),
+                )
+                .await?;
             return Ok(Reconciled::Done);
         }
         let discovered = match tartan_config::discover(files.clone()).await {
@@ -341,6 +426,7 @@ impl Repo {
         )
         .await?;
 
+        let mut problems = discovered.problems;
         let target = |project: Option<ProjectRef>| InstallTarget {
             parent_id: node.parent_id.clone(),
             repo_id: self.id.clone(),
@@ -360,6 +446,7 @@ impl Repo {
                     return Ok(Reconciled::Later(error.to_string()));
                 }
                 Err(error) => {
+                    problems.push(format!("{}: {error}", project.name));
                     installations::refuse(
                         ctx,
                         &self.outbox,
@@ -383,7 +470,7 @@ impl Repo {
                     (id, wanted)
                 })
                 .collect();
-            installations::reconcile(
+            let installed = installations::reconcile(
                 ctx,
                 &self.outbox,
                 &self.source(),
@@ -395,6 +482,12 @@ impl Repo {
                 false,
             )
             .await?;
+            if !installed {
+                problems.push(format!(
+                    "{}: the forge refused the project's extension configuration",
+                    project.name
+                ));
+            }
         }
         // A project that is gone has its installations disabled, with their data kept.
         let present_names: BTreeSet<&str> = after.iter().map(|p| p.name.as_str()).collect();
@@ -421,13 +514,44 @@ impl Repo {
             )
             .await?;
         }
+        let summary = report(&problems);
+        let source = self.source();
+        let checked = sha.to_owned();
+        // Emit a completion event even if a display name was the only change.
+        // Do not fill the activity log of repositories that have no cuenv packages.
+        let event = (!after.is_empty() || !before.is_empty() || !problems.is_empty()).then(|| {
+            json!({
+                "sha": sha, "count": after.len(), "problemCount": problems.len(),
+            })
+        });
         ctx.sql()
-            .execute(
-                "INSERT INTO project_discovery (id, digest, sha) VALUES (1, ?, ?)
-                 ON CONFLICT (id) DO UPDATE SET digest = excluded.digest, sha = excluded.sha",
-                Some(vec![param_text(digest.as_str()), param_text(sha)]),
+            .transaction(
+                move |tx| async move {
+                    tx.execute(
+                        "INSERT INTO project_discovery (id, digest, sha, checked_sha, report)
+                 VALUES (1, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO UPDATE SET digest = excluded.digest, sha = excluded.sha,
+                    checked_sha = excluded.checked_sha, report = excluded.report",
+                        Some(vec![
+                            param_text(digest.as_str()),
+                            param_text(checked.as_str()),
+                            param_text(checked.as_str()),
+                            param_text(summary.to_string()),
+                        ]),
+                    )
+                    .await?;
+                    if let Some(data) = event {
+                        append(&tx, &source, "projects.indexed", data).await?;
+                    }
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("projects_indexed"),
+                    timeout: None,
+                },
             )
             .await?;
+        self.outbox.flush_later(ctx, SubscriberSource::Forge);
         Ok(Reconciled::Done)
     }
 

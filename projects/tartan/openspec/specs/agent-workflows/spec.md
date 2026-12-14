@@ -83,3 +83,22 @@ the acting account and any agent. Closing an issue SHALL clear the claim.
 - **GIVEN** a repository and one of its projects both have an issue numbered seven
 - **WHEN** a review in the project links to issue seven
 - **THEN** it appears only on the project's work item
+
+### Requirement: Show the state of project discovery
+
+The forge SHALL expose the checked head and the source of its cuenv project map
+separately. A status report MUST distinguish pending, ready, incomplete and
+unsuccessful scans, and shall keep diagnostics bounded. A re-evaluated project
+map emits `projects.indexed` with the commit, count and problem count.
+
+#### Scenario: Project configuration lags the Git push
+
+- **WHEN** the root is configured but project discovery is still pending
+- **THEN** the agent sees that projects are unconfirmed and the overview checks for completion
+- **AND** a completed scan refreshes the visible list without a reimport
+
+#### Scenario: Unchanged CUE
+
+- **WHEN** a code-only push reuses the existing map
+- **THEN** the status records the new checked head and keeps the original map commit
+- **AND** warnings from the checked map are preserved

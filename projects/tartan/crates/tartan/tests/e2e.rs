@@ -546,6 +546,14 @@ async fn sign_in_sign_push_and_protect_main() {
         )
         .await;
     assert_eq!(status["applied"]["commit"], protect.as_str(), "{status}");
+    assert_eq!(status["projects"]["commit"], unsigned, "{status}");
+    assert!(
+        matches!(
+            status["projects"]["state"].as_str(),
+            Some("blocked" | "pending")
+        ),
+        "{status}"
+    );
 
     actors.shutdown().await;
 }

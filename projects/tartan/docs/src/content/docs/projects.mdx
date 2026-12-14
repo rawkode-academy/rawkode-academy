@@ -44,6 +44,21 @@ The Academy image build runs `cuenv sync infrastructure` with the deployment's l
 
 A project removed from the module is gone: its installations are disabled, as a removed entry's are, and its pages answer 404. Its data is kept, and the project comes back with it when the same name does.
 
+### Reading discovery status
+
+Git can finish receiving a push before Tartan finishes indexing. The repository overview shows **Indexing cuenv projects** and checks for updates for up to two minutes. Choose **Refresh status** to check again. A successful check automatically refreshes the project list. The overview shows discovery errors even if Tartan found no projects.
+
+`GET …/-/config/status` includes a `projects` object once the forge has received a main branch event. Its `commit` is the head being checked. Its `mapCommit` is the source of the last completed map. A code-only push can advance the checked commit while keeping the same map. The response also includes the project count, total problem count and up to five example problems.
+
+| State | What happened |
+| --- | --- |
+| `pending` | Signature checks, configuration or project indexing are in progress. |
+| `ready` | Discovery and installation checks finished. Zero projects is a valid result. |
+| `partial` | Some directories or project configurations failed. See the examples and activity log. |
+| `refused` | The scanner could not process the module. The previous projects remain. |
+| `blocked` | The repository configuration prevented indexing this commit. |
+| `unknown` | This head has no recorded project check, as can happen after an upgrade. |
+
 ## Configuring a project
 
 Every project takes the root configuration's `projects` field as its defaults, and adds its own `package tartan` in its directory, if it has one. The two are unified as CUE, so a project can add extensions and fill in a default, but not contradict a concrete value:
@@ -131,5 +146,6 @@ Choose **Import issues** on the project page to bring GitHub issues directly int
 | Event | Source | When |
 | --- | --- | --- |
 | `projects.changed` | repo | the projects found changed: `data.added`, `data.removed`, `data.moved` (name, from, to) and `data.problems` |
+| `projects.indexed` | repo | discovery and installation checks finished after a change to the module, including label changes, with `sha`, `count` and `problemCount` |
 | `projects.refused` | repo | the module's projects could not be read: `data.problems` says why |
 | `config.applied`, `config.refused`, `extension.*` | repo | as for the repository, with `data.project` naming the project (`{name, root}`, or the name on a refusal) |

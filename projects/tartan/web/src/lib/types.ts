@@ -378,8 +378,19 @@ export type RefSignature = CommitSignature & {
 	violations: SigningViolation[];
 };
 
+/** The head checked and the commit that produced the last completed cuenv map. */
+export interface ProjectStatus {
+	state: "pending" | "ready" | "partial" | "refused" | "blocked" | "unknown";
+	commit: string;
+	mapCommit: string | null;
+	count: number;
+	problemCount: number;
+	problems: string[];
+}
+
 /** `GET …/config/status`: the applied configuration commit and any pending one. */
 export interface ConfigStatus {
+	projects?: ProjectStatus | null;
 	applied: { commit: string } | null;
 	pending: { commit: string; waiting_on: "signature_check" | "signing_violation" | "evaluation" } | null;
 }

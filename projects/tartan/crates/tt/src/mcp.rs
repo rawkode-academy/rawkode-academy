@@ -37,7 +37,7 @@ fn builtins(project: bool) -> Vec<Value> {
     vec![
         descriptor(
             "tartan_context",
-            "Read branch HEAD, applied and pending forge configuration and enabled installations. configurationAtHead is null if unknown.",
+            "Read HEAD, configuration and enabled installations. Check projectsAtHead independently of configurationAtHead. Inspect configuration.projects for pending or partial discovery.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
             true,
         ),
@@ -49,7 +49,7 @@ fn builtins(project: bool) -> Vec<Value> {
         ),
         descriptor(
             "tartan_impact",
-            "Map a commit's changed paths to the currently applied cuenv project roots. This is direct path ownership, not a dependency graph.",
+            "Map a commit's changed paths to the currently applied cuenv project roots. This reports direct file ownership. Check dependencies separately.",
             json!({"type":"object","properties":{"sha":{"type":"string","pattern":"^([a-f0-9]{40}|[a-f0-9]{64})$"}},"required":["sha"],"additionalProperties":false}),
             true,
         ),

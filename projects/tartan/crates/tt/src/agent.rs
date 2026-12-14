@@ -201,8 +201,12 @@ impl Scope {
             .as_str()
             .zip(status["applied"]["commit"].as_str())
             .map(|(sha, applied)| sha == applied);
+        let projects_at_head = head["sha"]
+            .as_str()
+            .zip(status["projects"]["commit"].as_str())
+            .map(|(sha, checked)| sha == checked && status["projects"]["state"] == "ready");
         Ok(json!({
-            "repository": self.repo, "project": self.project,
+            "repository": self.repo, "project": self.project, "projectsAtHead": projects_at_head,
             "head": head, "configuration": status, "configurationAtHead": at_head,
             "installations": installations
         }))

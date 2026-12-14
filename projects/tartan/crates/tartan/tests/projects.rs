@@ -131,6 +131,46 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         .collect();
     assert_eq!(roots, vec![("api", "services/api"), ("site", "site")]);
 
+    let completed = async |commit: &str| {
+        forge
+            .until(
+                "project index at checked commit",
+                async || forge.get(&format!("{REPO}/config/status")).await.1,
+                |status| {
+                    status["projects"]["commit"] == commit
+                        && status["projects"]["state"] != "pending"
+                },
+            )
+            .await["projects"]
+            .clone()
+    };
+    let source = projects[0]["sha"].as_str().expect("source commit");
+    let checked = completed(source).await;
+    assert_eq!(checked["state"], "ready", "{checked}");
+    assert_eq!(checked["count"], 2);
+    assert_eq!(checked["mapCommit"], source);
+    let (_, page) = forge.get(&format!("{REPO}/events?latest=true&n=20")).await;
+    assert!(
+        page["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .any(|event| event["type"] == "projects.indexed"
+                && event["data"]["count"] == 2
+                && event["data"]["sha"] == source),
+        "{page}"
+    );
+
+    // A code-only change verifies the map without changing its provenance.
+    let same = files(true);
+    let mut same: Vec<_> = same.iter().map(|(p, c)| (*p, c.as_str())).collect();
+    same.push(("README.md", "A new readme."));
+    let next = forge.push_files("acme/mono", &same).await;
+    let reused = completed(&next).await;
+    assert_eq!(reused["state"], "ready", "{reused}");
+    assert_eq!(reused["mapCommit"], source);
+    assert_ne!(source, next);
+
     // The repository has Issues; every project takes Issues from the defaults, and api adds
     // Kanban in its own package.
     let installed = async |project: &str| {
@@ -379,4 +419,23 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
             |list| list["issues"].as_array().is_some_and(|i| i.len() == 2),
         )
         .await;
+
+    // One malformed project must be visible without hiding the working installations.
+    same.push(("broken/env.cue", "package cuenv\nname: \"NOT-VALID\"\n"));
+    let broken = forge.push_files("acme/mono", &same).await;
+    let partial = completed(&broken).await;
+    assert_eq!(partial["state"], "partial", "{partial}");
+    assert_eq!(partial["count"], 2);
+    assert_eq!(partial["problemCount"], 1);
+    assert!(
+        partial["problems"][0]
+            .as_str()
+            .is_some_and(|s| s.contains("broken"))
+    );
+    same.push(("notes.md", "No CUE changes."));
+    let retry = forge.push_files("acme/mono", &same).await;
+    let rechecked = completed(&retry).await;
+    assert_eq!(rechecked["state"], "partial");
+    assert_eq!(rechecked["problems"], partial["problems"]);
+    assert_eq!(rechecked["mapCommit"], broken);
 }
