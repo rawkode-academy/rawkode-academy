@@ -21,6 +21,7 @@ cargo build --manifest-path apps/desktop-gpui/Cargo.toml
 cargo test --manifest-path apps/desktop-gpui/Cargo.toml   # headless, no display needed
 cargo run --manifest-path apps/desktop-gpui/Cargo.toml
 nix build .#dern-gpui                                     # Linux only; runs the tests
+nix build .#dern-gpui-aarch64-linux                       # from x86_64-linux, see below
 ```
 
 Run the tests in a debug build: release builds do not record the debug
@@ -34,6 +35,13 @@ the dev shell.
 GPUI's renderer (wgpu) tries Vulkan, then GLES through EGL. It has no switch
 of its own, so to force GLES hide every Vulkan driver:
 `VK_DRIVER_FILES=/nonexistent.json dern-gpui`.
+
+### aarch64-linux
+
+`packages.aarch64-linux.dern-gpui` needs an aarch64 builder. Without one,
+`packages.x86_64-linux.dern-gpui-aarch64-linux` cross-builds the same
+package against nixpkgs' aarch64 libraries and runs the tests under
+qemu-user. `nix flake check` on x86_64-linux builds it.
 
 ## System libraries
 
@@ -54,3 +62,7 @@ Checked against the resolved gpui 0.3.0 tree (`flake.nix`,
 The package wraps the binary with these on `LD_LIBRARY_PATH`, and the dev
 shell exports the same `LD_LIBRARY_PATH`. The graphics drivers themselves
 (Mesa or the vendor's) come from the host.
+
+The final `buildInputs` of `dern-gpui` on both `x86_64-linux` and
+`aarch64-linux` (cross) are, in order: `fontconfig`, `freetype`,
+`libxkbcommon`, `libGL` (libglvnd), `vulkan-loader`, `wayland`, `libx11`, `libxcb`.

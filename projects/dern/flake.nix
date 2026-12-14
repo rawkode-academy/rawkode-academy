@@ -79,9 +79,19 @@
           libxcb
         ];
 
-      # The GPUI spike, built for `pkgs`' host platform.
+      # The GPUI spike, built for `pkgs`' host platform. When that differs
+      # from the build platform (a cross build) Nix skips the check phase, so
+      # the tests run after the build under qemu-user instead.
       gpuiPackage =
         { pkgs, rustPlatform }:
+        let
+          inherit (pkgs.stdenv) buildPlatform hostPlatform;
+          cross = !(buildPlatform.canExecute hostPlatform);
+          rustTarget = hostPlatform.rust.rustcTarget;
+          runnerVariable = "CARGO_TARGET_${
+            lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] rustTarget)
+          }_RUNNER";
+        in
         rustPlatform.buildRustPackage {
           pname = gpuiToml.package.name;
           inherit (gpuiToml.package) version;
@@ -95,12 +105,20 @@
           nativeBuildInputs = [
             pkgs.buildPackages.pkg-config
             pkgs.buildPackages.makeWrapper
-          ];
+          ]
+          ++ lib.optionals cross [ pkgs.buildPackages.qemu-user ];
           buildInputs = lib.unique (gpuiBuildLibraries pkgs ++ gpuiRuntimeLibraries pkgs);
           # Headless TestAppContext tests; no display needed. Debug, because
           # release builds do not record the debug selectors the tests read.
           doCheck = true;
           checkType = "debug";
+          postBuild = lib.optionalString cross ''
+            (
+              cd apps/desktop-gpui
+              export ${runnerVariable}=qemu-${hostPlatform.qemuArch}
+              cargo test --locked --offline --target ${rustTarget}
+            )
+          '';
           # The renderer and the Wayland and X11 clients load these with dlopen.
           postFixup = ''
             wrapProgram $out/bin/dern-gpui \
@@ -174,12 +192,34 @@
             inherit pkgs rustPlatform;
           };
 
+          # The same spike cross-built for aarch64-linux on an x86_64-linux
+          # host, with its tests run under qemu-user, for hosts that have no
+          # aarch64 builder. It links aarch64 libraries from nixpkgs' cross
+          # package set, so it also proves the system library list there.
+          dern-gpui-aarch64-linux =
+            let
+              crossPkgs = pkgs.pkgsCross.aarch64-multiplatform;
+              crossToolchain = fenix.packages.${pkgs.stdenv.buildPlatform.system}.combine [
+                fenixToolchain
+                fenix.packages.${pkgs.stdenv.buildPlatform.system}.targets.aarch64-unknown-linux-gnu.stable.rust-std
+              ];
+            in
+            gpuiPackage {
+              pkgs = crossPkgs;
+              rustPlatform = crossPkgs.makeRustPlatform {
+                cargo = crossToolchain;
+                rustc = crossToolchain;
+              };
+            };
         in
         {
           inherit dern;
           default = dern;
         }
-        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit dern-gpui; };
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit dern-gpui; }
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          inherit dern-gpui-aarch64-linux;
+        };
     in
     {
       packages = forAllSystems packagesFor;
@@ -193,6 +233,9 @@
           inherit (packages) dern;
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit (packages) dern-gpui; }
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          inherit (packages) dern-gpui-aarch64-linux;
+        }
       );
 
       devShells = forAllSystemsWithAndroid (
