@@ -1456,19 +1456,49 @@ mod tests {
             validate_kdbx4_kdf_limits(&worst_case, &limits),
             Err(ImportError::Security { .. })
         ));
-        let large_memory_many_passes = argon2_parameters(1024 * MIB, 65);
-        assert!(matches!(
-            validate_kdbx4_kdf_limits(&large_memory_many_passes, &limits),
-            Err(ImportError::Security { .. })
-        ));
+        for (memory, iterations) in [(1024 * MIB, 9), (1024 * MIB, 64), (64 * MIB, 129)] {
+            let parameters = argon2_parameters(memory, iterations);
+            assert!(
+                matches!(
+                    validate_kdbx4_kdf_limits(&parameters, &limits),
+                    Err(ImportError::Security { .. })
+                ),
+                "{memory} bytes x {iterations}"
+            );
+        }
 
         // Settings that KeePass and KeePassXC produce still open.
         for (memory, iterations) in [
             (64 * MIB, 2),
             (64 * MIB, 100),
-            (1024 * MIB, 64),
+            (1024 * MIB, 8),
             (MIB, 1_000),
         ] {
+            let parameters = argon2_parameters(memory, iterations);
+            assert!(
+                validate_kdbx4_kdf_limits(&parameters, &limits).is_ok(),
+                "{memory} bytes x {iterations}"
+            );
+        }
+    }
+
+    #[test]
+    fn mobile_limits_refuse_argon2_memory_a_phone_cannot_spare() {
+        const MIB: u64 = 1024 * 1024;
+        let limits = ImportLimits::mobile();
+
+        // One pass over 1 GiB passes the product cap but not the memory cap.
+        for (memory, iterations) in [(1024 * MIB, 1), (512 * MIB, 1), (64 * MIB, 65)] {
+            let parameters = argon2_parameters(memory, iterations);
+            assert!(
+                matches!(
+                    validate_kdbx4_kdf_limits(&parameters, &limits),
+                    Err(ImportError::Security { .. })
+                ),
+                "{memory} bytes x {iterations}"
+            );
+        }
+        for (memory, iterations) in [(64 * MIB, 2), (64 * MIB, 64), (256 * MIB, 16)] {
             let parameters = argon2_parameters(memory, iterations);
             assert!(
                 validate_kdbx4_kdf_limits(&parameters, &limits).is_ok(),

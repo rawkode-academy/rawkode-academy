@@ -483,7 +483,7 @@ fn parse_import_sync(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Personal");
-    let limits = ImportLimits::default();
+    let limits = ImportLimits::mobile();
     let utf8 = || -> Result<&str> {
         std::str::from_utf8(data)
             .map_err(|_| DernError::new("import file must be valid UTF-8 text"))

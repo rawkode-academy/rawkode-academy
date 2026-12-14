@@ -180,10 +180,28 @@ impl Default for ImportLimits {
             ratio_threshold_bytes: 1024 * 1024,
             max_kdf_memory_bytes: 1024 * 1024 * 1024,
             max_argon2_iterations: 1_000,
-            // 1 GiB for 64 passes, or the usual 64 MiB for 1,024 passes: well
-            // above what KeePass and KeePassXC choose for a slow unlock.
-            max_argon2_memory_iteration_product: 64 * 1024 * 1024 * 1024,
+            // 1 GiB for 8 passes, 256 MiB for 32, or 64 MiB for 128: several
+            // times what KeePassXC tunes for a one-second unlock, while a
+            // hostile header costs seconds of key derivation, not minutes.
+            max_argon2_memory_iteration_product: 8 * 1024 * 1024 * 1024,
             max_aes_kdf_rounds: 10_000_000,
+        }
+    }
+}
+
+impl ImportLimits {
+    /// Limits for a phone, where the import runs in the app's process.
+    ///
+    /// A phone can be killed for allocating the 1 GiB that
+    /// [`ImportLimits::default`] allows an untrusted Argon2 header to ask
+    /// for, so memory is capped at 256 MiB and memory times iterations at
+    /// 4 GiB: 64 MiB for 64 passes still opens.
+    #[must_use]
+    pub fn mobile() -> Self {
+        Self {
+            max_kdf_memory_bytes: 256 * 1024 * 1024,
+            max_argon2_memory_iteration_product: 4 * 1024 * 1024 * 1024,
+            ..Self::default()
         }
     }
 }
