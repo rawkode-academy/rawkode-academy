@@ -54,7 +54,16 @@ export interface AutofillBridge {
   getItemForFill(vault: string, itemId: string, pageUrl: string): Promise<ItemDetail>;
   getTotpForFill(vault: string, itemId: string, pageUrl: string): Promise<TotpResult>;
   getPrefs(): Promise<{ autoCopyTotp: boolean; showInlineIcons: boolean }>;
-  stageCredentialSave(pageUrl: string, username: string, password: string): Promise<void>;
+  /**
+   * `usernameFromUser` is true when the user typed the username or Dern filled
+   * it; a username the page set may not pick which saved login is updated.
+   */
+  stageCredentialSave(
+    pageUrl: string,
+    username: string,
+    password: string,
+    usernameFromUser: boolean
+  ): Promise<void>;
   getPendingSave(pageUrl: string): Promise<PendingSavePreview | null>;
   commitPendingSave(
     pageUrl: string,
@@ -185,6 +194,88 @@ function parseExpiry(expiry: string): { mm: string; yy: string; yyyy: string } |
   return { mm, yy, yyyy };
 }
 
+/** A user edit announced by `beforeinput`, checked when its `input` arrives. */
+interface PendingEdit {
+  before: string;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+  inputType: string;
+  data: string | null;
+}
+
+function selectionOf(el: HTMLInputElement | HTMLTextAreaElement): { start: number | null; end: number | null } {
+  try {
+    return { start: el.selectionStart, end: el.selectionEnd };
+  } catch {
+    // Inputs such as type="email" have no selection API.
+    return { start: null, end: null };
+  }
+}
+
+/** The text an edit inserts, as an `<input>` would store it. */
+function insertedText(event: InputEvent, el: Element): string | null {
+  let text = typeof event.data === "string" ? event.data : null;
+  if (text === null) {
+    try {
+      text = event.dataTransfer?.getData("text/plain") ?? null;
+    } catch {
+      text = null;
+    }
+  }
+  if (text !== null && el.tagName.toUpperCase() === "INPUT") {
+    text = text.replace(/[\r\n]/g, "");
+  }
+  return text;
+}
+
+/** True when `after` is `before` with one contiguous range replaced by `inserted`. */
+function isRangeReplacement(before: string, after: string, inserted: string): boolean {
+  const kept = after.length - inserted.length;
+  if (kept < 0 || kept > before.length) return false;
+  for (let at = 0; at <= kept; at += 1) {
+    if (after.slice(at, at + inserted.length) !== inserted) continue;
+    const head = after.slice(0, at);
+    const tail = after.slice(at + inserted.length);
+    if (before.startsWith(head) && before.endsWith(tail)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when `after` is what the edit announced by `beforeinput` produces, and
+ * so nothing else (such as a page listener that ran in between) changed the
+ * value. Edits whose result cannot be predicted, like undo, are not accepted.
+ */
+function isResultOfUserEdit(edit: PendingEdit, after: string): boolean {
+  const { before, selectionStart: start, selectionEnd: end, inputType } = edit;
+  const hasSelection = start !== null && end !== null && start <= end && end <= before.length;
+  if (inputType.startsWith("delete")) {
+    if (hasSelection && start !== end) {
+      return after === before.slice(0, start) + before.slice(end);
+    }
+    return isRangeReplacement(before, after, "");
+  }
+  if (inputType.startsWith("insert")) {
+    if (edit.data === null) return false;
+    if (inputType === "insertText" && hasSelection) {
+      return after === before.slice(0, start) + edit.data + before.slice(end);
+    }
+    return isRangeReplacement(before, after, edit.data);
+  }
+  return false;
+}
+
+/** The text control an input event is about, looking through open shadow roots. */
+function editedControl(event: Event): HTMLInputElement | HTMLTextAreaElement | null {
+  const target = (typeof event.composedPath === "function" ? event.composedPath()[0] : event.target) as
+    | Element
+    | null
+    | undefined;
+  const tag = target?.tagName?.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA") return target as HTMLInputElement | HTMLTextAreaElement;
+  return null;
+}
+
 export interface AutofillControllerOptions {
   /**
    * Decides whether an input or submit event came from the user. Defaults to
@@ -202,13 +293,17 @@ export class AutofillController {
   private activeAnchor: FillableElement | null = null;
   private boundForms = new WeakSet<HTMLFormElement>();
   private boundInputs = new WeakSet<Element>();
-  private lastEditedCredentials = new Map<Document | Element, { username: string; password: string }>();
+  private lastEditedCredentials = new Map<
+    Document | Element,
+    { username: string; usernameFromUser: boolean; password: string }
+  >();
   /**
    * The value each control last held because the user typed it or Dern filled
    * it. A password is only offered for saving while the control still holds
    * that value, so page script cannot choose what gets saved.
    */
   private userOrDernValues = new WeakMap<Element, string>();
+  private pendingEdits = new WeakMap<Element, PendingEdit>();
 
   constructor(
     doc: Document,
@@ -222,6 +317,60 @@ export class AutofillController {
     this.ui = ui;
     this.bridge = bridge;
     this.isUserEvent = options?.isUserEvent ?? ((event) => event.isTrusted === true);
+    this.listenForUserEdits();
+  }
+
+  /**
+   * Records what the user types, before any page script sees the edit.
+   *
+   * The content script runs at document_start, so these capturing listeners on
+   * the window are the first to run for every input event. A page listener that
+   * runs later on the user's real keystroke can still rewrite the field, so the
+   * value is only recorded when it is exactly what the edit announced by
+   * `beforeinput` produces from the value recorded before it. Values set by
+   * script (`el.value = ...`, `execCommand`, which fires no `beforeinput`) are
+   * never recorded.
+   */
+  private listenForUserEdits(): void {
+    this.win.addEventListener(
+      "beforeinput",
+      (event) => {
+        if (!this.isUserEvent(event)) return;
+        const el = editedControl(event);
+        if (!el) return;
+        const selection = selectionOf(el);
+        const edit: PendingEdit = {
+          before: el.value,
+          selectionStart: selection.start,
+          selectionEnd: selection.end,
+          inputType: (event as InputEvent).inputType ?? "",
+          data: insertedText(event as InputEvent, el)
+        };
+        this.pendingEdits.set(el, edit);
+        // The input event follows in the same task; a cancelled edit has none.
+        setTimeout(() => {
+          if (this.pendingEdits.get(el) === edit) this.pendingEdits.delete(el);
+        }, 0);
+      },
+      true
+    );
+    this.win.addEventListener(
+      "input",
+      (event) => {
+        const el = editedControl(event);
+        if (!el) return;
+        const edit = this.pendingEdits.get(el);
+        this.pendingEdits.delete(el);
+        if (!edit || !this.isUserEvent(event)) return;
+        const recorded = this.userOrDernValues.get(el) ?? "";
+        if (edit.before === recorded && isResultOfUserEdit(edit, el.value)) {
+          this.userOrDernValues.set(el, el.value);
+        } else {
+          this.userOrDernValues.delete(el);
+        }
+      },
+      true
+    );
   }
 
   private fillControl(el: FillableElement, value: string): void {
@@ -279,7 +428,6 @@ export class AutofillController {
     });
     el.addEventListener("input", (event) => {
       if (!this.isUserEvent(event)) return;
-      this.userOrDernValues.set(el, el.value);
       this.trackCredentialInput(el);
     });
   }
@@ -289,11 +437,13 @@ export class AutofillController {
     if (kind !== "password" && kind !== "newPassword" && kind !== "username") return;
     const scope = this.getScopeElements(el);
     let username = "";
+    let usernameFromUser = true;
     let password = "";
     for (const ctrl of scope) {
       const k = classifyField(ctrl);
       if ((k === "username" || k === "idEmail") && !username && ctrl.value.trim()) {
         username = ctrl.value.trim();
+        usernameFromUser = this.holdsUserOrDernValue(ctrl);
       }
       if ((k === "password" || k === "newPassword") && !password && ctrl.value && this.holdsUserOrDernValue(ctrl)) {
         password = ctrl.value;
@@ -301,7 +451,7 @@ export class AutofillController {
     }
     if (password.length > 0) {
       const key = el.form ?? this.doc.body;
-      this.lastEditedCredentials.set(key, { username, password });
+      this.lastEditedCredentials.set(key, { username, usernameFromUser, password });
     }
   }
 
@@ -322,11 +472,13 @@ export class AutofillController {
 
     const controls = Array.from(container.querySelectorAll("input")) as HTMLInputElement[];
     let username = "";
+    let usernameFromUser = true;
     let password = "";
     for (const ctrl of controls) {
       const k = classifyField(ctrl);
       if ((k === "username" || k === "idEmail") && !username && ctrl.value.trim()) {
         username = ctrl.value.trim();
+        usernameFromUser = this.holdsUserOrDernValue(ctrl);
       }
       // Only a password the user typed or Dern filled may be saved; a value the
       // page wrote into the field is ignored.
@@ -337,13 +489,16 @@ export class AutofillController {
     if (!password) {
       const tracked = this.lastEditedCredentials.get(container);
       if (tracked) {
-        username = username || tracked.username;
+        if (!username) {
+          username = tracked.username;
+          usernameFromUser = tracked.usernameFromUser;
+        }
         password = tracked.password;
       }
     }
     if (!password) return;
 
-    await this.bridge.stageCredentialSave(pageUrl, username, password);
+    await this.bridge.stageCredentialSave(pageUrl, username, password, usernameFromUser);
     const preview = await this.bridge.getPendingSave(pageUrl);
     if (preview) {
       this.ui.showSaveBanner({
@@ -472,18 +627,22 @@ export class AutofillController {
     const filledCount = this.fillGeneratedPassword(anchor, password);
     const scope = this.getScopeElements(anchor);
     let username = "";
+    let usernameFromUser = true;
     for (const ctrl of scope) {
       const k = classifyField(ctrl);
       if ((k === "username" || k === "idEmail") && ctrl.value.trim()) {
         username = ctrl.value.trim();
+        usernameFromUser = this.holdsUserOrDernValue(ctrl);
         break;
       }
     }
     if (!username) {
-      username = this.lastEditedCredentials.get(anchor.form ?? this.doc.body)?.username ?? "";
+      const tracked = this.lastEditedCredentials.get(anchor.form ?? this.doc.body);
+      username = tracked?.username ?? "";
+      usernameFromUser = tracked?.usernameFromUser ?? true;
     }
 
-    await this.bridge.stageCredentialSave(pageUrl, username, password);
+    await this.bridge.stageCredentialSave(pageUrl, username, password, usernameFromUser);
     const preview = await this.bridge.getPendingSave(pageUrl).catch(() => null);
     if (!preview) {
       return { filledCount, bannerShown: false };

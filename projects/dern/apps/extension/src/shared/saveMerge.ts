@@ -19,10 +19,17 @@ export function deriveDefaultLoginItemName(origin: string, username: string): st
  * Finds an existing active `#Login` item matching `origin` and (when non-empty)
  * matching `username` so Save/Update banners never overwrite unrelated accounts.
  */
+/**
+ * Finds the saved login a captured credential updates. When the username was
+ * set by the page rather than typed by the user or filled by Dern
+ * (`usernameFromUser` false), it may not choose between several logins for the
+ * site: a page could otherwise send the user's password to another login.
+ */
 export function findMatchingExistingLogin(
   items: ItemDetail[],
   origin: string,
-  username: string
+  username: string,
+  usernameFromUser = true
 ): ItemDetail | null {
   const trimmedUser = username.trim().toLowerCase();
   const siteMatches = items.filter(
@@ -36,6 +43,7 @@ export function findMatchingExistingLogin(
       })
   );
   if (siteMatches.length === 0) return null;
+  if (!usernameFromUser && siteMatches.length > 1) return null;
   if (trimmedUser) {
     const exactUser = siteMatches.find(
       (i) => (i.fields.username ?? i.fields.email ?? "").trim().toLowerCase() === trimmedUser

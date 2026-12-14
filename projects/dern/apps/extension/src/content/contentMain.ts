@@ -39,8 +39,8 @@ const autofillBridge: AutofillBridge = {
   getTotpForFill: (vault, itemId, pageUrl) =>
     sendBg<TotpResult>({ kind: "bg.getTotpForFill", vault, itemId, pageUrl }),
   getPrefs: () => sendBg({ kind: "bg.getPrefs" }),
-  stageCredentialSave: async (pageUrl, username, password) => {
-    await sendBg({ kind: "bg.stageCredentialSave", pageUrl, username, password });
+  stageCredentialSave: async (pageUrl, username, password, usernameFromUser) => {
+    await sendBg({ kind: "bg.stageCredentialSave", pageUrl, username, password, usernameFromUser });
   },
   getPendingSave: (pageUrl) => sendBg<PendingSavePreview | null>({ kind: "bg.getPendingSave", pageUrl }),
   commitPendingSave: async (pageUrl, targetVault, mode, customName) => {

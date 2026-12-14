@@ -47,6 +47,8 @@ interface PendingSaveEntry {
   origin: string;
   url: string;
   username: string;
+  /** False when the page set the username; see `findMatchingExistingLogin`. */
+  usernameFromUser: boolean;
   password: string;
   expiresAt: number;
 }
@@ -628,6 +630,7 @@ export class ExtensionBackgroundRouter {
           origin: iso.page.origin,
           url: iso.page.hrefWithoutHash,
           username: msg.username.trim(),
+          usernameFromUser: msg.usernameFromUser === true,
           password: msg.password,
           expiresAt: this.now() + SAVE_TTL_MS
         });
@@ -666,7 +669,12 @@ export class ExtensionBackgroundRouter {
             }
           }
         }
-        const existing = findMatchingExistingLogin(candidates, iso.page.origin, entry.username);
+        const existing = findMatchingExistingLogin(
+          candidates,
+          iso.page.origin,
+          entry.username,
+          entry.usernameFromUser
+        );
         const preview: PendingSavePreview = {
           origin: entry.origin,
           url: entry.url,
@@ -723,7 +731,12 @@ export class ExtensionBackgroundRouter {
                 }
               }
             }
-            existing = findMatchingExistingLogin(candidates, iso.page.origin, entry.username);
+            existing = findMatchingExistingLogin(
+              candidates,
+              iso.page.origin,
+              entry.username,
+              entry.usernameFromUser
+            );
             if (existing) {
               vaultRef = existing.vault;
             }

@@ -37,18 +37,71 @@ function setup() {
   const user = doc.getElementById("user") as HTMLInputElement;
   const password = doc.getElementById("pw") as HTMLInputElement;
 
+  // What a browser does for each key the user presses: a trusted beforeinput,
+  // the edit itself (unless a listener cancelled it), then a trusted input.
   const userTypes = (el: HTMLInputElement, value: string) => {
+    for (const character of value) {
+      const before = new dom.window.InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        inputType: "insertText",
+        data: character
+      });
+      userEvents.add(before);
+      if (!el.dispatchEvent(before)) continue;
+      const start = el.selectionStart ?? el.value.length;
+      const end = el.selectionEnd ?? el.value.length;
+      el.value = el.value.slice(0, start) + character + el.value.slice(end);
+      el.setSelectionRange(start + 1, start + 1);
+      const input = new dom.window.InputEvent("input", {
+        bubbles: true,
+        composed: true,
+        inputType: "insertText",
+        data: character
+      });
+      userEvents.add(input);
+      el.dispatchEvent(input);
+    }
+  };
+  const userPressesBackspace = (el: HTMLInputElement) => {
+    const before = new dom.window.InputEvent("beforeinput", {
+      bubbles: true,
+      cancelable: true,
+      inputType: "deleteContentBackward"
+    });
+    userEvents.add(before);
+    if (!el.dispatchEvent(before)) return;
+    const end = el.selectionEnd ?? el.value.length;
+    el.value = el.value.slice(0, Math.max(0, end - 1)) + el.value.slice(end);
+    el.setSelectionRange(Math.max(0, end - 1), Math.max(0, end - 1));
+    const input = new dom.window.InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" });
+    userEvents.add(input);
+    el.dispatchEvent(input);
+  };
+  // A trusted input event with no beforeinput, as document.execCommand fires.
+  const scriptInsertsTrusted = (el: HTMLInputElement, value: string) => {
     el.value = value;
-    const event = new dom.window.Event("input", { bubbles: true });
-    userEvents.add(event);
-    el.dispatchEvent(event);
+    const input = new dom.window.InputEvent("input", { bubbles: true, inputType: "insertText", data: value });
+    userEvents.add(input);
+    el.dispatchEvent(input);
   };
   const submit = (byUser: boolean) => {
     const event = new dom.window.Event("submit", { cancelable: true });
     if (byUser) userEvents.add(event);
     form.dispatchEvent(event);
   };
-  return { form, user, password, stageCredentialSave, userTypes, submit };
+  return {
+    doc,
+    form,
+    user,
+    password,
+    stageCredentialSave,
+    userTypes,
+    userPressesBackspace,
+    scriptInsertsTrusted,
+    submit
+  };
 }
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -81,7 +134,8 @@ describe("Credential save capture", () => {
     expect(stageCredentialSave).toHaveBeenLastCalledWith(
       "https://bank.example/login",
       "alice",
-      "typed-by-alice"
+      "typed-by-alice",
+      true
     );
 
     password.value = "attacker-chosen";
@@ -90,8 +144,90 @@ describe("Credential save capture", () => {
     expect(stageCredentialSave).toHaveBeenLastCalledWith(
       "https://bank.example/login",
       "alice",
-      "typed-by-alice"
+      "typed-by-alice",
+      true
     );
     expect(stageCredentialSave).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), "attacker-chosen");
+  });
+
+  it("does not record a value a page input listener wrote during the user's keystroke", async () => {
+    const { doc, user, password, stageCredentialSave, userTypes, submit } = setup();
+    // The page's capturing listener runs on the user's real input event, after
+    // Dern's, and swaps the value.
+    doc.addEventListener(
+      "input",
+      (event) => {
+        if (event.target === password) password.value = "attacker-chosen";
+      },
+      true
+    );
+    userTypes(user, "alice");
+    userTypes(password, "x");
+    expect(password.value).toBe("attacker-chosen");
+    submit(true);
+    await flush();
+    expect(stageCredentialSave).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), "attacker-chosen", expect.anything());
+  });
+
+  it("does not record a value a page beforeinput listener rewrote under the user's edit", async () => {
+    const { doc, user, password, stageCredentialSave, userTypes, submit } = setup();
+    // The page rewrites the field before the browser applies the keystroke,
+    // so the result is the page's value plus the user's last character.
+    doc.addEventListener(
+      "beforeinput",
+      (event) => {
+        if (event.target === password) {
+          password.value = "attacker-chosen";
+          password.setSelectionRange(password.value.length, password.value.length);
+        }
+      },
+      true
+    );
+    userTypes(user, "alice");
+    userTypes(password, "secret");
+    expect(password.value).toBe("attacker-chosent");
+    submit(true);
+    await flush();
+    expect(stageCredentialSave).not.toHaveBeenCalled();
+  });
+
+  it("does not record a value inserted by script with a trusted input event and no beforeinput", async () => {
+    const { user, password, stageCredentialSave, userTypes, scriptInsertsTrusted, submit } = setup();
+    userTypes(user, "alice");
+    userTypes(password, "typed");
+    scriptInsertsTrusted(password, "attacker-chosen");
+    submit(true);
+    await flush();
+    // Only what the user last typed may be offered.
+    expect(stageCredentialSave).toHaveBeenCalledTimes(1);
+    expect(stageCredentialSave).toHaveBeenLastCalledWith("https://bank.example/login", "alice", "typed", true);
+  });
+
+  it("tells the background when the page, not the user, set the username", async () => {
+    const { user, password, stageCredentialSave, userTypes, submit } = setup();
+    user.value = "someone-else";
+    userTypes(password, "typed-by-alice");
+    submit(true);
+    await flush();
+    expect(stageCredentialSave).toHaveBeenLastCalledWith(
+      "https://bank.example/login",
+      "someone-else",
+      "typed-by-alice",
+      false
+    );
+  });
+
+  it("accepts the user's own deletions and edits in the middle of the field", async () => {
+    const { user, password, stageCredentialSave, userTypes, userPressesBackspace, submit } = setup();
+    userTypes(user, "alice");
+    userTypes(password, "secrett");
+    userPressesBackspace(password);
+    // Move the caret to the start and type there.
+    password.setSelectionRange(0, 0);
+    userTypes(password, "my-");
+    expect(password.value).toBe("my-secret");
+    submit(true);
+    await flush();
+    expect(stageCredentialSave).toHaveBeenLastCalledWith("https://bank.example/login", "alice", "my-secret", true);
   });
 });

@@ -349,7 +349,14 @@ export type BgRequest =
   | { kind: "bg.getFrameMatches"; pageUrl: string; includeCardsAndIdentities?: boolean }
   | { kind: "bg.getItemForFill"; vault: string; itemId: string; pageUrl: string }
   | { kind: "bg.getTotpForFill"; vault: string; itemId: string; pageUrl: string }
-  | { kind: "bg.stageCredentialSave"; pageUrl: string; username: string; password: string }
+  | {
+      kind: "bg.stageCredentialSave";
+      pageUrl: string;
+      username: string;
+      password: string;
+      /** False when the page, not the user or Dern, put the username in the field. */
+      usernameFromUser?: boolean;
+    }
   | { kind: "bg.getPendingSave"; pageUrl: string }
   | { kind: "bg.commitPendingSave"; pageUrl: string; targetVault: string; mode: "update" | "create"; customName?: string }
   | { kind: "bg.dismissPendingSave" }
