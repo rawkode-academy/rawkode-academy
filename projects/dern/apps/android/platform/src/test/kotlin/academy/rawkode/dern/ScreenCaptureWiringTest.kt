@@ -7,6 +7,7 @@ import android.app.Activity
 import android.os.Looper
 import android.view.WindowManager
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -66,8 +67,10 @@ class ScreenCaptureWiringTest {
     }
 
     @Test fun onlyTheMainWindowFollowsTheOptInAndLockRestoresIt() {
-        // Attached but not created: FlutterFragmentActivity.onCreate needs the
-        // Flutter engine, so resume it through the application's callbacks.
+        assertEquals(MAIN_ACTIVITY_CLASS, MainActivity::class.java.name)
+        // The stand-in below carries MainActivity's class name, which is all
+        // the rule reads. Attached but not created, as the real one is, and
+        // resumed through the application's callbacks.
         val main = Robolectric.buildActivity(MainActivity::class.java).get()
         main.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val sheet = Robolectric.buildActivity(SheetStandInActivity::class.java).setup().get()
@@ -99,3 +102,10 @@ class ScreenCaptureWiringTest {
 
 /** Stands in for any window other than MainActivity. */
 class SheetStandInActivity : Activity()
+
+/**
+ * Stands in for the app's main window. The apps that depend on this module
+ * define the real `academy.rawkode.dern.MainActivity`; this module does not,
+ * so its tests name one with the same class name, [MAIN_ACTIVITY_CLASS].
+ */
+class MainActivity : Activity()

@@ -24,6 +24,14 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    testOptions {
+        unitTests {
+            // Robolectric reads the merged manifest (the sheet activities)
+            // and the module's themes.
+            isIncludeAndroidResources = true
+        }
+    }
+
     sourceSets {
         getByName("main") {
             // scripts/android.sh generates the UniFFI bindings here. Without
@@ -49,6 +57,7 @@ kotlin {
 dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
+    testImplementation(libs.robolectric)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.autofill)

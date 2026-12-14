@@ -93,14 +93,6 @@ android {
         }
     }
 
-    testOptions {
-        unitTests {
-            // Robolectric reads the merged manifest (DernApplication and the
-            // sheet activities) and the app's themes.
-            isIncludeAndroidResources = true
-        }
-    }
-
     buildTypes {
         release {
             // Debug-signed unless a release keystore is given, so local release
