@@ -116,6 +116,18 @@ describe("pages", () => {
 		wrapper.unmount();
 	});
 
+	test("owners can compare main at the repository root", async () => {
+		as(sampleOwner());
+		const { wrapper } = await mountAt("/acme/api", App);
+		await settleUntil(() => wrapper.find("[data-testid=github-imports]").exists());
+		await wrapper.get("[data-testid=github-imports]").trigger("click");
+		const link = () => document.querySelector("[data-testid=refresh-main]");
+		await settleUntil(() => Boolean(link()));
+		expect(appRouter().resolve(link()!.getAttribute("href")!).query).toEqual({ refresh: "acme/api" });
+		expect(document.querySelector("[data-testid=import-issues]")).not.toBeNull();
+		wrapper.unmount();
+	});
+
 	test("a project's page reaches the project's installations", async () => {
 		const { calls } = as(sampleOwner(), withProjects([project("api", "services/api"), project("site", "site")]));
 		const { wrapper } = await mountAt("/acme/platform/web/-/p/api", App);
@@ -123,7 +135,9 @@ describe("pages", () => {
 		expect(wrapper.find("[data-testid=project-overview]").text()).toContain("services/api");
 		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects/api/contributions");
 		expect(wrapper.get("[data-testid=project-overview]").text()).toContain("0.10.0");
-		expect(wrapper.find("[data-testid=import-issues]").exists()).toBe(true);
+		const href = wrapper.get("[data-testid=import-issues]").attributes("href")!;
+		expect(appRouter().resolve(href).query).toEqual({ issues: "acme/platform/web", project: "api" });
+		expect(wrapper.find("[data-testid=github-imports]").exists()).toBe(false);
 		expect(calls).not.toContain("GET /-/api/tree/acme/platform/web/-/projects/api/extensions");
 		expect(calls).not.toContain("GET /-/api/tree/acme/platform/web/-/contributions");
 		wrapper.unmount();

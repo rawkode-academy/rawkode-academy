@@ -6,6 +6,8 @@
 //! and `git` on `PATH`; `scripts/e2e.sh` provides them.
 
 mod common;
+#[path = "git/imports.rs"]
+mod imports;
 
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
@@ -254,7 +256,14 @@ async fn agent_reads_private_repository(base: &str, sha: &str) {
     assert!(!catalogue.contains("issues.tartan.rawkode.academy/create"));
     let answer = |index: usize| &replies[index]["result"]["structuredContent"];
     assert_eq!(answer(2)["configurationAtHead"], true, "{}", answer(2));
-    assert_eq!(answer(3)["projects"][0]["name"], "web");
+    assert_eq!(
+        answer(3)["projects"][0]["name"],
+        "web",
+        "projects: {}, impact: {}, events: {}",
+        answer(3),
+        answer(4),
+        answer(5)
+    );
     assert_eq!(answer(4)["projectMapCommit"], sha);
     assert_eq!(
         answer(4)["projects"][0]["files"]["paths"],
@@ -287,6 +296,8 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         Command::new("rustfs")
             .args(["server", "--address", &format!("127.0.0.1:{s3_port}")])
             .arg(dir.join("rustfs"))
+            .env("RUSTFS_CONSOLE_ENABLE", "false")
+            .env("RUSTFS_CONSOLE_ADDRESS", "127.0.0.1:0")
             .env("RUSTFS_ACCESS_KEY", S3_ACCESS_KEY)
             .env("RUSTFS_SECRET_KEY", S3_SECRET_KEY),
         &logs.join("rustfs.log"),
@@ -368,9 +379,9 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         registry: registry.clone(),
         tree: Arc::default(),
         web_dir: None,
-        imports: Default::default(),
+        imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
     };
-    common::serve(listener, router(state));
+    common::serve(listener, imports::github(router(state), &base));
     let minted = common::admin_token(&client, &identity.owner, common::all_scopes()).await;
     TOKEN.set(minted).expect("minted once");
 
@@ -1073,6 +1084,27 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     assert_eq!(applied["type"], "config.applied", "{inbox}");
     assert_eq!(applied["repo_path"], "acme/platform/api", "{inbox}");
     assert_eq!(applied["read"], false, "{inbox}");
+    // Repository configuration can apply before cuenv discovery finishes.
+    let started = Instant::now();
+    loop {
+        let listed: Value = http
+            .get(format!("{base}/-/api/tree/acme/platform/api/-/projects"))
+            .bearer_auth(token())
+            .send()
+            .await
+            .expect("projects answer")
+            .json()
+            .await
+            .expect("projects");
+        if listed[0]["name"] == "web" {
+            break;
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "web was not discovered: {listed}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     agent_reads_private_repository(&base, &config_sha).await;
     assert!(inbox["unread"].as_u64().unwrap_or_default() >= 1, "{inbox}");
     let marked: Value = http
@@ -1180,5 +1212,6 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         "the new repository has none of the old history"
     );
 
+    imports::refresh(&http, &base, dir).await;
     actors.shutdown().await;
 }

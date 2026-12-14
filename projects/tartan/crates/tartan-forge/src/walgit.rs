@@ -117,6 +117,10 @@ impl GitHost for WalgitClient {
         self.token.clone()
     }
 
+    fn local_objects(&self, owner: &str, name: &str) -> Option<std::path::PathBuf> {
+        self.cache.as_ref()?.object_dir(&format!("{owner}/{name}"))
+    }
+
     async fn list_dir(
         &self,
         owner: &str,

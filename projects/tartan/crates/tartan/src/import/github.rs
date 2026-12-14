@@ -119,6 +119,34 @@ impl GitHub {
         })
     }
 
+    /// Only use the trusted GitHub host for code transfers. GitHub.com has a different API
+    /// hostname. Enterprise installations supply their own API origin.
+    pub(crate) fn remote(&self, meta: &RepoMeta) -> Result<super::git::Remote, GitHubError> {
+        let invalid = || GitHubError::Other("Unexpected GitHub clone URL".into());
+        let base = if self.api == DEFAULT_API {
+            "https://github.com"
+        } else {
+            &self.api
+        };
+        let origin = reqwest::Url::parse(base).map_err(|_| invalid())?;
+        let url = reqwest::Url::parse(&meta.clone_url).map_err(|_| invalid())?;
+        if !valid_repository(&meta.full_name)
+            || !matches!(origin.scheme(), "http" | "https")
+            || url.origin() != origin.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path() != format!("/{}.git", meta.full_name)
+        {
+            return Err(invalid());
+        }
+        Ok(super::git::Remote {
+            url: url.to_string(),
+            headers: self.git_header().into_iter().collect(),
+        })
+    }
+
     async fn get(&self, path: &str, what: &str) -> Result<Value, GitHubError> {
         Ok(self.fetch(&format!("{}{path}", self.api), what).await?.0)
     }
@@ -489,6 +517,40 @@ mod tests {
             Some(1_709_251_199_000)
         );
         assert_eq!(timestamp_ms("not a time"), None);
+    }
+
+    #[test]
+    fn refresh_credentials_only_go_to_the_configured_repository() {
+        let client = GitHub::new(DEFAULT_API, Some("sample".into()));
+        let mut meta = RepoMeta {
+            full_name: "acme/mono".into(),
+            clone_url: "https://github.com/acme/mono.git".into(),
+            default_branch: "main".into(),
+            html_url: String::new(),
+            has_issues: true,
+        };
+        assert_eq!(
+            client
+                .remote(&meta)
+                .expect("canonical GitHub URL")
+                .headers
+                .len(),
+            1
+        );
+        for url in [
+            "file:///acme/mono.git",
+            "https://github.com:1234/acme/mono.git",
+            "https://github.com/acme/other.git",
+            "https://github.com.example/acme/mono.git",
+            "https://user@github.com/acme/mono.git",
+            "https://github.com/acme/mono.git?token=bad",
+        ] {
+            meta.clone_url = url.into();
+            assert!(client.remote(&meta).is_err(), "{url}");
+        }
+        let enterprise = GitHub::new("https://git.example/api/v3", None);
+        meta.clone_url = "https://git.example/acme/mono.git".into();
+        assert!(enterprise.remote(&meta).is_ok());
     }
 
     #[test]

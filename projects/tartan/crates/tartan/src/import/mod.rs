@@ -7,13 +7,15 @@
 //!   applies configuration from `main`, so a default branch with another name is pushed as
 //!   `main` when the source has no `main`. Nothing is added: the repository installs
 //!   extensions from its own `tartan.cue`, as any other does.
-//! - **Issues** (`issues: true`): into an existing repository that has Issues installed, imports
+//! - **Refresh** (`code: true`, `refresh` from a preview): advances only an existing
+//!   `main` to the selected GitHub commit, after verifying ancestry and the expected old tip.
+//! - **Issues** (`issues: true`): into a repository or project with Issues installed, imports
 //!   the issues (pull requests are left out) with their comments, numbers, states, times and
 //!   authors through Issues' `import` tool, as the owner. Labels become the `labels` property
 //!   where the repository's Issues configuration offers them. Numbers already taken are
 //!   skipped, so importing again adds only the issues that are new.
 //!
-//! The two are separate on purpose: issues are offered only once a repository runs Issues.
+//! Issue import is offered only once a repository runs Issues.
 //!
 //! Jobs live in the gateway's memory: they are lost on restart, and the repository and what was
 //! imported so far stay. A GitHub token, when given, is used for this import only and never
@@ -29,13 +31,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tartan_forge::{
-    InstallationQuery, NodeInfo, NodeKind, NodePath, Slug, git_host_forwarding_token, git_host_url,
-    repo_handle,
+    InstallationQuery, NodeInfo, NodeKind, NodePath, Slug, git_host_forwarding_token,
+    git_host_local_objects, git_host_url, repo_handle,
 };
 
 use crate::access::{Principal, RequestPrincipal};
@@ -54,9 +56,32 @@ const BATCH: usize = 25;
 const JOBS_KEPT: usize = 100;
 
 /// The gateway's import jobs.
-#[derive(Default)]
 pub struct Imports {
     jobs: Mutex<HashMap<String, Arc<Mutex<Job>>>>,
+    github_api: String,
+}
+
+impl Imports {
+    /// Use a GitHub API root supplied by the operator, never by an import request.
+    pub fn with_github_api(github_api: String) -> Self {
+        Self {
+            jobs: Mutex::default(),
+            github_api,
+        }
+    }
+
+    fn github(&self, token: Option<String>) -> GitHub {
+        GitHub::new(&self.github_api, token)
+    }
+}
+
+impl Default for Imports {
+    fn default() -> Self {
+        Self::with_github_api(
+            std::env::var("TARTAN_GITHUB_API_URL")
+                .unwrap_or_else(|_| github::DEFAULT_API.to_owned()),
+        )
+    }
 }
 
 /// A job's state.
@@ -97,6 +122,8 @@ struct Job {
     source: &'static str,
     repository: String,
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
     code: bool,
     issues: bool,
     state: JobState,
@@ -115,7 +142,7 @@ impl Job {
 }
 
 /// `POST /-/api/imports`.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImportBody {
     /// Only `github`.
@@ -129,6 +156,9 @@ struct ImportBody {
     /// The new repository's slug; the source's name, lowercased, when absent.
     #[serde(default)]
     slug: Option<String>,
+    /// Stable cuenv project to receive the issues. Git is always repository-wide.
+    #[serde(default)]
+    project: Option<String>,
     /// Whether to import the code; without it, issues go into the existing repository at
     /// `into/slug`.
     #[serde(default = "yes")]
@@ -136,6 +166,9 @@ struct ImportBody {
     /// Whether to import the issues.
     #[serde(default = "yes")]
     issues: bool,
+    /// The exact previously compared tips for an in-place update.
+    #[serde(default)]
+    refresh: Option<git::Preview>,
     /// A GitHub token, for private repositories and GitHub's higher rate limit.
     #[serde(default)]
     token: Option<String>,
@@ -152,6 +185,7 @@ fn yes() -> bool {
 pub(crate) fn routes() -> Router<GatewayState> {
     Router::new()
         .route("/imports", get(list).post(start))
+        .route("/imports/preview", post(preview))
         .route("/imports/{id}", get(read))
 }
 
@@ -214,22 +248,30 @@ fn slug_of(name: &str) -> Option<Slug> {
     slug.trim_matches('-').parse().ok()
 }
 
-/// `POST /-/api/imports`: checks the request and the source, creates the repository, and starts
-/// the job (202, with the job). An owner only: the route is administration.
-async fn start(
-    State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
-    Json(body): Json<ImportBody>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let principal = principal(&caller)?.clone();
+/// Resolve the names for a preview and for a job identically. No repository creation here.
+struct Selection {
+    slug: Slug,
+    parent_path: NodePath,
+    path: NodePath,
+    github: GitHub,
+    meta: RepoMeta,
+}
+
+async fn select(state: &GatewayState, body: &mut ImportBody) -> Result<Selection, ApiError> {
     if body.source != "github" {
         return Err(ApiError::BadRequest(
-            "only GitHub (source github) can be imported from".to_owned(),
+            "only GitHub can be imported from".to_owned(),
         ));
     }
-    if body.code == body.issues {
+    if body.code == body.issues || (body.refresh.is_some() && !body.code) {
         return Err(ApiError::BadRequest(
-            "import either the code, into a new repository, or the issues, into a repository that has Issues installed".to_owned(),
+            "Choose code or issues. A refresh can update code only.".to_owned(),
+        ));
+    }
+    if body.code && body.project.is_some() {
+        return Err(ApiError::BadRequest(
+            "Git history belongs to the repository. Only issues can be imported to a project."
+                .into(),
         ));
     }
     let repository = github::repository_of(&body.repository).ok_or_else(|| {
@@ -261,10 +303,12 @@ async fn start(
         .child(&slug)
         .map_err(|error| ApiError::BadRequest(format!("{error}")))?;
 
-    let api =
-        std::env::var("TARTAN_GITHUB_API_URL").unwrap_or_else(|_| github::DEFAULT_API.to_owned());
-    let github = GitHub::new(&api, body.token.clone());
+    let github = state.imports.github(body.token.take());
     let meta = github.repo(&repository).await.map_err(upstream)?;
+    if body.code {
+        // Check the clone origin before creating any repository on the forge.
+        github.remote(&meta).map_err(upstream)?;
+    }
     if body.issues && !meta.has_issues {
         return Err(ApiError::BadRequest(format!(
             "{} has issues switched off on GitHub",
@@ -272,10 +316,83 @@ async fn start(
         )));
     }
 
-    let repo = if body.code {
+    Ok(Selection {
+        slug,
+        parent_path,
+        path,
+        github,
+        meta,
+    })
+}
+
+fn location(repo: &NodeInfo) -> anyhow::Result<(&str, &str)> {
+    repo.git_location
+        .as_deref()
+        .and_then(|location| location.split_once('/'))
+        .ok_or_else(|| anyhow::anyhow!("the repository has no Git host location"))
+}
+
+fn destination(repo: &NodeInfo, principal: &Principal) -> anyhow::Result<git::Remote> {
+    let (owner, name) = location(repo)?;
+    let url = git_host_url(owner, name)?;
+    let mut headers = Vec::new();
+    if let Some(token) = git_host_forwarding_token()? {
+        headers.push(format!("Authorization: Bearer {token}"));
+        headers.push(format!("X-Walgit-Principal: {}", principal.account));
+    }
+    Ok(git::Remote { url, headers })
+}
+
+/// `POST /-/api/imports/preview` reads both tips. It neither creates a job nor changes Git.
+async fn preview(
+    State(state): State<GatewayState>,
+    Extension(caller): Extension<RequestPrincipal>,
+    Json(mut body): Json<ImportBody>,
+) -> Result<Json<git::Preview>, ApiError> {
+    let principal = principal(&caller)?;
+    if !body.code || body.issues || body.refresh.is_some() {
+        return Err(ApiError::BadRequest(
+            "Compare main before submitting a code refresh.".into(),
+        ));
+    }
+    let Selection {
+        path, github, meta, ..
+    } = select(&state, &mut body).await?;
+    let repo = state.tree.repo(&state.client, &path).await?;
+    let target = destination(&repo, principal)?;
+    let source = github.remote(&meta).map_err(upstream)?;
+    git::Preview::read(meta.full_name, path.to_string(), repo.id, &source, &target)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::Upstream(format!("{e:#}")))
+}
+
+/// `POST /-/api/imports`: start an owner-authorized job.
+async fn start(
+    State(state): State<GatewayState>,
+    Extension(caller): Extension<RequestPrincipal>,
+    Json(mut body): Json<ImportBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let principal = principal(&caller)?.clone();
+    let Selection {
+        slug,
+        parent_path,
+        path,
+        github,
+        meta,
+    } = select(&state, &mut body).await?;
+    let repo = if let Some(preview) = &body.refresh {
+        let repo = state.tree.repo(&state.client, &path).await?;
+        if !preview.matches(&meta.full_name, &path.to_string(), &repo.id) {
+            return Err(ApiError::Conflict(
+                "The repositories or tips no longer match. Compare main again.".into(),
+            ));
+        }
+        repo
+    } else if body.code {
         if state.tree.resolve(&state.client, &path).await?.is_some() {
             return Err(ApiError::Conflict(format!(
-                "{path} already exists: import into a new name, or import only the issues into it"
+                "{path} already exists. Open that repository to refresh main or import issues."
             )));
         }
         let parent = if parent_path.segments().is_empty() {
@@ -298,15 +415,21 @@ async fn start(
         node
     } else {
         let repo = state.tree.repo(&state.client, &path).await?;
+        let place = if let Some(name) = &body.project {
+            crate::project_routes::project(&state, &repo, name).await?;
+            format!("{path} project {name}")
+        } else {
+            path.to_string()
+        };
         let installed = repo_handle(&state.client, &repo.id, repo.pool.clone())?
             .send(InstallationQuery {
-                project: String::new(),
+                project: body.project.clone().unwrap_or_default(),
                 extension_id: ISSUES.to_owned(),
             })
             .await?;
         if installed.is_none() {
             return Err(ApiError::BadRequest(format!(
-                "{path} does not have Issues installed: install it in the repository's tartan.cue, then import the issues"
+                "Install Issues in {place} before importing issues."
             )));
         }
         repo
@@ -323,14 +446,20 @@ async fn start(
     };
     let mut steps = vec![Step {
         state: StepState::Done,
-        detail: Some(if body.code {
+        detail: Some(if body.refresh.is_some() {
+            format!("Updating {path}")
+        } else if body.code {
             format!("Created {path}")
+        } else if let Some(project) = &body.project {
+            format!("Importing into {path} project {project}")
         } else {
             format!("Importing into {path}")
         }),
         ..step("repository", "Repository")
     }];
-    if body.code {
+    if body.refresh.is_some() {
+        steps.push(step("code", "Fast-forward main"));
+    } else if body.code {
         steps.push(step("code", "Branches and tags"));
     }
     if issues {
@@ -342,6 +471,7 @@ async fn start(
         source: "github",
         repository: meta.full_name.clone(),
         path: path.to_string(),
+        project: body.project.clone(),
         code: body.code,
         issues,
         state: JobState::Running,
@@ -360,6 +490,8 @@ async fn start(
         meta,
         repo,
         job: shared,
+        project: body.project.unwrap_or_default(),
+        refresh: body.refresh,
         code: body.code,
         issues,
     };
@@ -406,6 +538,8 @@ struct Run {
     meta: RepoMeta,
     repo: NodeInfo,
     job: Arc<Mutex<Job>>,
+    project: String,
+    refresh: Option<git::Preview>,
     code: bool,
     issues: bool,
 }
@@ -468,12 +602,45 @@ impl Run {
         } else {
             Vec::new()
         };
-        if self.code {
+        if let Some(preview) = &self.refresh {
+            let result = self.refresh(preview).await;
+            if let Err(error) = result {
+                let message = format!("{error:#}");
+                self.update("code", StepState::Failed, Some(message.clone()));
+                return Err(message);
+            }
+        } else if self.code {
             self.code().await?;
         }
         if self.issues {
             self.import_issues(&labels).await?;
         }
+        Ok(())
+    }
+
+    async fn refresh(&self, preview: &git::Preview) -> anyhow::Result<()> {
+        self.update(
+            "code",
+            StepState::Running,
+            Some("Checking Tartan main".into()),
+        );
+        let source = self.github.remote(&self.meta)?;
+        let target = destination(&self.repo, &self.principal)?;
+        let (owner, name) = location(&self.repo)?;
+        let objects = git_host_local_objects(owner, name);
+        git::refresh_main(preview, &source, &target, objects.as_deref(), |detail| {
+            self.update("code", StepState::Running, Some(detail));
+        })
+        .await?;
+        self.update(
+            "code",
+            StepState::Done,
+            Some(format!(
+                "Updated main from {} to {}. Follow configuration in repository activity.",
+                &preview.from[..10],
+                &preview.to[..10]
+            )),
+        );
         Ok(())
     }
 
@@ -490,8 +657,10 @@ impl Run {
             message
         };
         let clone = git::Clone::bare(
-            &self.meta.clone_url,
-            self.github.git_header(),
+            &self
+                .github
+                .remote(&self.meta)
+                .map_err(|e| fail("code", e.into()))?,
             &std::env::temp_dir(),
             |detail| {
                 self.update(
@@ -539,26 +708,21 @@ impl Run {
             StepState::Running,
             Some("Pushing to Tartan".to_owned()),
         );
-        let (owner, name) = self
-            .repo
-            .git_location
-            .as_deref()
-            .and_then(|location| location.split_once('/'))
-            .ok_or_else(|| fail("the repository has no Git host location".to_owned()))?;
-        let url = git_host_url(owner, name).map_err(|e| fail(format!("{e:#}")))?;
-        let mut headers = Vec::new();
-        if let Some(token) = git_host_forwarding_token().map_err(|e| fail(format!("{e:#}")))? {
-            headers.push(format!("Authorization: Bearer {token}"));
-            headers.push(format!("X-Walgit-Principal: {}", self.principal.account));
-        }
+        let target =
+            destination(&self.repo, &self.principal).map_err(|e| fail(format!("{e:#}")))?;
         clone
-            .push(&url, &headers, &git::refspecs(refs, renamed), |detail| {
-                self.update(
-                    "code",
-                    StepState::Running,
-                    Some(format!("Pushing to Tartan · {detail}")),
-                )
-            })
+            .push(
+                &target.url,
+                &target.headers,
+                &git::refspecs(refs, renamed),
+                |detail| {
+                    self.update(
+                        "code",
+                        StepState::Running,
+                        Some(format!("Pushing to Tartan · {detail}")),
+                    )
+                },
+            )
             .await
             .map_err(|e| fail(format!("{e:#}")))?;
         let branches = refs.iter().filter(|r| r.starts_with("refs/heads/")).count();
@@ -588,7 +752,7 @@ impl Run {
             let Ok(reply) = crate::extension_routes::call_extension(
                 &self.state,
                 &self.repo,
-                "",
+                &self.project,
                 ISSUES,
                 crate::extension_routes::Operation::tool("list"),
                 args,
@@ -662,7 +826,7 @@ impl Run {
                 let reply = crate::extension_routes::call_extension(
                     &self.state,
                     &self.repo,
-                    "",
+                    &self.project,
                     ISSUES,
                     crate::extension_routes::Operation::tool("import"),
                     json!({ "source": "github", "issues": batch }),

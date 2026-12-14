@@ -1,0 +1,62 @@
+---
+title: Importing from GitHub
+description: Bring a repository to Tartan, refresh main without replacing its history, and direct issues to the right cuenv project.
+sidebar:
+  order: 6.3
+---
+
+Forge owners can import code and issues separately. Give the GitHub repository as `owner/name` or paste its URL. For a private source, use a fine-grained GitHub token with read access to the content you need. The form sends it in the request body. Keep it out of URLs.
+
+## First import
+
+Open `/-/import`, choose the parent group and check the new repository name. Leave the group blank for a top-level repository. A single push copies branches and tags. If the source has no `main`, Tartan renames its default branch to `main` in the destination so [configuration](/configuration/) can apply.
+
+The job tracks Git transfer. Inspect repository activity after the push to see whether configuration applied. A rejected configuration can leave a successful Git import with no [projects](/projects/).
+
+## Refresh an existing repository
+
+1. At the repository root, open **GitHub** and choose **Refresh main**.
+2. Enter the source and choose **Compare main**. Check both full commit IDs and the destination path. This step reads the two branches and leaves Git unchanged.
+3. If the IDs differ, choose **Fast-forward main**. Tartan fetches GitHub’s `main`, checks its tip against the comparison and verifies the Tartan commit is an ancestor. The push requires the exact Tartan tip you reviewed.
+4. Open the repository and check the applied configuration and project list. The job can finish before the forge processes the push event.
+
+A warm Git cache lets the transfer reuse objects already on the forge. With an empty cache, Tartan fetches the history of just the source branch. Other branches, tags, issues and project data stay in place. The configuration on the new commit still controls which projects and extensions are active.
+
+Both repositories must have a `main` branch. If a tip changed, compare again. If the histories diverged, review and reconcile the two branches in a Git client. Refresh cannot overwrite Tartan-only commits. A removed and recreated destination also requires a fresh comparison.
+
+## Import issues
+
+Open **GitHub** and choose **Import issues** for repository-wide work. For work owned by one project, open that project first and choose **Import issues** in its header. Check the destination on the form. The selected scope must have Issues installed.
+
+Open and closed issues keep their GitHub numbers, authors, comments and supported labels. Pull requests are skipped. Running the import again skips numbers already in that installation, including locally created issues. Choose a fresh installation if the numbering overlaps. The same number can exist independently in another project.
+
+## API
+
+An owner can compare the Academy’s repository with `POST /-/api/imports/preview` using this JSON body.
+
+```json
+{
+  "repository": "rawkode-academy/rawkode-academy",
+  "into": "",
+  "slug": "rawkode-academy",
+  "code": true,
+  "issues": false
+}
+```
+
+The response gives the canonical GitHub name, Tartan path, repository ID, and the `from` and `to` commits. When the tips differ, send the original request to `POST /-/api/imports` with the entire preview object in `refresh`. Omitting `refresh` requests creation and fails if the path already exists. Include the GitHub token in both requests when needed.
+
+To import issues into the Tartan project instead, use `POST /-/api/imports` with the stable project name.
+
+```json
+{
+  "repository": "rawkode-academy/rawkode-academy",
+  "into": "",
+  "slug": "rawkode-academy",
+  "project": "tartan",
+  "code": false,
+  "issues": true
+}
+```
+
+Each accepted job returns an ID. Read `GET /-/api/imports/<id>` to follow it or reload the progress page. The gateway keeps job progress in memory. After a restart, compare the branches or check the destination issues before retrying.

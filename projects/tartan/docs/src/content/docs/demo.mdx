@@ -36,7 +36,7 @@ Press Ctrl-C to stop every process it started. The credentials are for developme
 | tartan-devnet | `127.0.0.1:9400` | the development identity network: five people, their PDS and its authorization server |
 | Web interface | `127.0.0.1:4321`, or the port the script chose | the Astro dev server, forwarding the gateway's paths (`/-/api/`, `/-/auth/`, `/v2`, `<path>.git/…`) to the gateway |
 
-The script builds Issues, Kanban and Fixture as modules with `scripts/build-extension.sh` and publishes them, with `tartan.rawkode.academy/types`, to the source registry. The forge's [deployment configuration](/deploying/#the-deployment-configuration) lists the four modules, so at startup the forge copies them into its own registry and registers the extension packages inside them. The forge runs with `CUE_REGISTRY=127.0.0.1:8080+insecure`: every configuration's imports resolve through the forge itself.
+The script builds Issues, Kanban, Reviews, Delivery and Fixture as modules with `scripts/build-extension.sh` and publishes them, with `tartan.rawkode.academy/types`, to the source registry. The forge's [deployment configuration](/deploying/#the-deployment-configuration) lists the six modules, so at startup the forge copies them into its own registry and registers the extension packages inside them. The forge runs with `CUE_REGISTRY=127.0.0.1:8080+insecure`: every configuration's imports resolve through the forge itself.
 
 ## What it seeds
 

@@ -28,6 +28,7 @@ import type {
 	ConfigStatus,
 	ImportJob,
 	ImportRequest,
+	ImportPreview,
 	Installation,
 	IssueMove,
 	ProjectInfo,
@@ -422,7 +423,8 @@ export const createClient = (options: ClientOptions) => {
 		 * empty group there (owners only). It cannot be undone.
 		 */
 		deleteNode: (path: string) => request<void>("DELETE", treePath(path), undefined, undefined, "admin"),
-		/** Starts importing a repository from GitHub: code, issues or both (owners only). */
+		/** Read the existing Tartan and GitHub main commits, without changing either. */
+		previewImport: (body: ImportRequest) => request<ImportPreview>("POST", "/-/api/imports/preview", body, undefined, "admin"),
 		startImport: (body: ImportRequest) => request<ImportJob>("POST", "/-/api/imports", body, undefined, "admin"),
 		/** One of the caller's imports, as it runs. */
 		getImport: (id: string, signal?: AbortSignal) =>

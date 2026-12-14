@@ -20,6 +20,8 @@ Open `http://127.0.0.1:4321`. The dev server forwards the gateway's paths (`/-/a
 
 `npm --prefix web run build` writes a static site to `web/dist`. Routes are clean URLs, so whatever hosts it must answer every app route with `index.html` and forward the gateway's paths to the gateway; the gateway can do both itself with `TARTAN_WEB_DIR=web/dist` (see [Deploying](/deploying/)), and `npm --prefix web run preview` does both for a local build. Every group and repository is at its path in the tree (`/acme/platform` is a group, `/acme/platform/api` a repository's overview, and a top-level repository is `/tools`), and a repository's other pages follow `/-/`: `/acme/platform/api/-/tree`, `-/changes`, `-/activity`, `-/issues/7`, or `-/x/<extension>/<route>` for any extension's page. Slugs never start with `-`, so `/-/` always ends a node's path, and the interface's own pages (`/-/settings`, `/-/inbox`, `/-/design`) never meet one. Links from before clean URLs (`/#/acme/api/-/issues`) still work: the app rewrites them to the clean URL when it loads.
 
+Owners can [import from GitHub](/importing/), compare the two main branches before a refresh, and import issues directly into a project. Use **Connect agent** on a repository or project to copy its [MCP configuration](/agents/).
+
 ## Signing in
 
 The interface knows you by the forge's session cookie, set when you [sign in](/identity/) with one of the forge's OpenID providers; it never sends an `Authorization` header and keeps no forge credential in the browser. Visitors can browse public repositories without a session. Settings, inbox, import and CLI approval send anonymous visitors to sign in and then return them to their original page. A 401 from any request, such as a session that ended, does the same.

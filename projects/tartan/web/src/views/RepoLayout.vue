@@ -136,6 +136,7 @@ watch(
 
 const tabStyles = tabsRecipe();
 const cloneOpen = ref(false);
+const githubOpen = ref(false);
 const deleting = ref(false);
 /** Issues can be imported only into a repository that runs Issues. */
 const runsIssues = computed(() => {
@@ -277,12 +278,21 @@ const styles = {
 							<p :class="styles.cloneHint">Clone with <code>jj git clone</code> or <code>git clone</code>.</p>
 						</div>
 					</Popover>
+					<Popover v-if="!project && hasRight('admin') && !settings.sandbox" v-model:open="githubOpen" title="Import from GitHub" align="end" width="20rem">
+						<template #trigger>
+							<Button size="sm" icon="download" icon-end="chevron-down" data-testid="github-imports">GitHub</Button>
+						</template>
+						<div :class="styles.cloneBody">
+							<Button size="sm" :to="{ name: 'import', query: { refresh: joinPath(props.org, props.repo) } }" data-testid="refresh-main">Refresh main</Button>
+							<p :class="styles.cloneHint">Compare branch tips before updating this repository.</p>
+							<Button v-if="runsIssues" size="sm" :to="{ name: 'import', query: { issues: joinPath(props.org, props.repo) } }" data-testid="import-issues">Import issues</Button>
+						</div>
+					</Popover>
 					<Button
-						v-if="runsIssues && hasRight('admin')"
+						v-if="project && runsIssues && hasRight('admin') && !settings.sandbox"
 						size="sm"
-						variant="outline"
 						icon="download"
-						:to="{ name: 'import', query: { issues: joinPath(props.org, props.repo) } }"
+						:to="{ name: 'import', query: { issues: joinPath(props.org, props.repo), project } }"
 						data-testid="import-issues"
 					>Import issues</Button>
 					<DeleteNodeDialog v-if="info.data.value && hasRight('admin')" v-model:open="deleting" :path="joinPath(props.org, props.repo)" kind="repo">

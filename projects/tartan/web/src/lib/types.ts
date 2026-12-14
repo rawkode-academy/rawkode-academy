@@ -400,6 +400,7 @@ export interface ImportJob {
 	repository: string;
 	/** The repository's path in the tree. */
 	path: string;
+	project?: string;
 	code: boolean;
 	issues: boolean;
 	state: "running" | "done" | "failed";
@@ -407,6 +408,15 @@ export interface ImportJob {
 	error?: string;
 	started_at: number;
 	finished_at?: number;
+}
+
+/** `POST /-/api/imports/preview`. Echo this object unchanged to confirm a refresh. */
+export interface ImportPreview {
+	repository: string;
+	path: string;
+	repo_id: string;
+	from: string;
+	to: string;
 }
 
 /** `POST /-/api/imports`. */
@@ -417,6 +427,10 @@ export interface ImportRequest {
 	into: string;
 	/** The new repository's name; the GitHub name, lowercased, when left out. */
 	slug?: string;
+	/** Only for issue imports. */
+	project?: string;
+	/** Only for an in-place, fast-forward-only update of main. */
+	refresh?: ImportPreview;
 	code: boolean;
 	issues: boolean;
 	/** A GitHub token, for a private repository or GitHub's higher rate limit. Used once, never stored. */
