@@ -31,6 +31,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
+/**
+ * Hardens a sheet window: no screenshots or recents thumbnail, no overlays
+ * drawn over it, no touches taken while obscured, no autofill of its own
+ * inputs and, on API 34 and later, no reading of its views by accessibility
+ * services that are not accessibility tools.
+ */
 internal fun FragmentActivity.hardenSheetWindow() {
     window.setFlags(
         WindowManager.LayoutParams.FLAG_SECURE,
@@ -41,7 +47,19 @@ internal fun FragmentActivity.hardenSheetWindow() {
     }
     window.decorView.filterTouchesWhenObscured = true
     window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+    window.decorView.markAccessibilityDataSensitive()
     WindowCompat.setDecorFitsSystemWindows(window, false)
+}
+
+/**
+ * Restricts this view and its descendants to accessibility services that
+ * declare themselves accessibility tools (API 34 and later; earlier releases
+ * have no such restriction).
+ */
+internal fun View.markAccessibilityDataSensitive() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
+    }
 }
 
 internal class SheetColors(context: Context) {
@@ -134,6 +152,9 @@ internal class SheetScaffold(
             ViewGroup.LayoutParams.MATCH_PARENT,
         )
         root.setOnClickListener { onCancel() }
+        // A sheet root is sensitive even when it is shown in a window that
+        // hardenSheetWindow did not reach.
+        root.markAccessibilityDataSensitive()
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(
@@ -494,6 +515,9 @@ internal fun labeledInput(
         setBackgroundColor(Color.TRANSPARENT)
         isSingleLine = true
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        // A secret never goes into the saved instance state, where it would
+        // outlive the sheet in the activity's saved bundle.
+        if (isPassword) isSaveEnabled = false
         applySheetInputConfiguration(isPassword, passwordVisible = false, submitsOnDone = onDone != null)
         setPadding(0, dp(context, 10), dp(context, 6), dp(context, 10))
         addTextChangedListener(
