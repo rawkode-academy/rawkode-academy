@@ -486,6 +486,23 @@ void main() {
       );
     });
 
+    test('item header icons use only URL bindings, never host or adminUrl fields', () {
+      const item = ItemDetail(
+        itemId: 'item_database',
+        name: 'Production database',
+        kind: '#Database',
+        vault: 'vault',
+        version: 1,
+        fields: <ItemField>[
+          ItemField(key: 'host', value: 'prod-db.corp.example.com'),
+          ItemField(key: 'adminUrl', value: 'https://admin.corp.example.com'),
+          ItemField(key: 'url', value: 'https://internal.example.com'),
+        ],
+        urls: <UrlBindingEntry>[UrlBindingEntry(url: 'https://example.org/login')],
+      );
+      expect(itemIconUrls(item), <String>['https://example.org/login']);
+    });
+
     testWidgets('website icons never fetch from the item host directly', (tester) async {
       List<String> requestedUrls() => tester
           .widgetList<Image>(find.byType(Image))

@@ -36,6 +36,14 @@ IconData iconForItemKind(String kind) => switch (kind) {
 
 enum _ItemMoreAction { history, toggleArchive, attach, trash }
 
+/// The URLs an item's header may look up a website icon for. Only the item's
+/// URL bindings are websites, as in the vault lists; fields such as `host` and
+/// `adminUrl` name infrastructure and never go to a favicon lookup.
+List<String> itemIconUrls(ItemDetail item) => <String>[
+      for (final u in item.urls)
+        if (u.url.trim().isNotEmpty) u.url.trim(),
+    ];
+
 /// Displays one decrypted item inside a pushed route with masked secret reveal,
 /// 60s clipboard copy, live RFC 6238 TOTP countdown, CUE tiered progressive
 /// disclosure, URL bindings, custom sections, attachments, and version history.
@@ -473,17 +481,7 @@ class _ItemDetailContentState extends State<ItemDetailContent> {
     ColorScheme scheme,
     bool apple,
   ) {
-    final iconUrls = <String>[
-      for (final u in item.urls)
-        if (u.url.trim().isNotEmpty) u.url.trim(),
-      for (final f in item.fields)
-        if ((f.key == 'url' ||
-                f.key == 'website' ||
-                f.key == 'host' ||
-                f.key == 'adminUrl') &&
-            f.value.trim().isNotEmpty)
-          f.value.trim(),
-    ];
+    final iconUrls = itemIconUrls(item);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
