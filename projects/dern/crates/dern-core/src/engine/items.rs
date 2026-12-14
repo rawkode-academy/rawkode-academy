@@ -2156,9 +2156,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .map(|(id, _)| id.as_str())
             .collect();
 
+        // A blob stays while any version that history keeps refers to it, so
+        // restoring a version within retention still finds its attachments.
+        // A blob's upload time says nothing about when it stopped being used.
         let live_blobs: BTreeSet<&str> = view
-            .latest
-            .values()
+            .history
+            .iter()
+            .filter(|(id, _)| !expired_tombstones.contains(id.as_str()))
+            .flat_map(|(_, versions)| versions)
             .filter(|i| !i.plaintext.deleted)
             .flat_map(|i| i.plaintext.attachments.iter().map(|a| a.blob_id.as_str()))
             .collect();

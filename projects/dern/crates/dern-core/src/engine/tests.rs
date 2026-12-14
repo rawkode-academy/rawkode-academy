@@ -3689,6 +3689,41 @@ async fn compaction_ignores_a_writer_tombstone_backdated_past_retention() {
 }
 
 #[tokio::test]
+async fn compaction_keeps_a_blob_that_a_kept_version_still_refers_to() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let att = alice
+        .upload_attachment(&team, "aws", "key.pem", "application/x-pem-file", b"owner")
+        .await
+        .unwrap();
+    let with_file = alice
+        .open_vault(&team)
+        .await
+        .unwrap()
+        .item("aws")
+        .unwrap()
+        .record
+        .version;
+    // Bob removes the attachment; he cannot delete Alice's blob record.
+    bob.delete_attachment(&team, "aws", &att.blob_id)
+        .await
+        .unwrap();
+
+    let report = alice.compact_vault(&team, 0).await.unwrap();
+    assert_eq!(report.deleted_blobs, 0);
+
+    alice
+        .restore_version(&team, "aws", with_file)
+        .await
+        .unwrap();
+    let (_, bytes) = alice
+        .download_attachment(&team, "aws", &att.blob_id)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_slice(), b"owner");
+}
+
+#[tokio::test]
 async fn encrypted_account_index_and_invite_links_and_discovery() {
     let net = MemoryNetwork::new();
     let (laptop, _) = account(&net, "did:plc:alice").await;
