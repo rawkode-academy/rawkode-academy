@@ -807,6 +807,34 @@ pub struct PendingSignInHandle {
     pub expected_oauth_state: Option<Zeroizing<String>>,
 }
 
+impl PendingSignInHandle {
+    /// A handle left in place of a sign-in a lock cancelled: the UI still
+    /// reads its state, and nothing of the sign-in is reachable through it.
+    fn cancelled_from(&self) -> Self {
+        if let Some(tx) = self.cancel_tx.lock().expect("lock").take() {
+            let _ = tx.send(());
+        }
+        self.manual_tx.lock().expect("lock").take();
+        let mut state = self.state.lock().expect("lock").clone();
+        "cancelled".clone_into(&mut state.state);
+        state.auth_url = None;
+        state.error = Some("cancelled because the desktop locked".to_owned());
+        {
+            let mut live = self.state.lock().expect("lock");
+            "cancelled".clone_into(&mut live.state);
+            live.auth_url = None;
+        }
+        Self {
+            state: Arc::new(std::sync::Mutex::new(state)),
+            authenticated: Arc::new(Mutex::new(None)),
+            manual_tx: Arc::new(std::sync::Mutex::new(None)),
+            cancel_tx: Arc::new(std::sync::Mutex::new(None)),
+            loopback_port: None,
+            expected_oauth_state: None,
+        }
+    }
+}
+
 /// Opens `url` in the system browser after validating it and scrubbing `DERN_*`
 /// environment variables from the child process.
 pub fn open_browser_url(url: &str) -> Result<()> {
@@ -1669,6 +1697,62 @@ impl DesktopFactory for LiveDesktopFactory {
 struct ActivePairingHandle {
     state: Arc<std::sync::Mutex<PairingSessionDto>>,
     approval_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
+    /// Set by a lock: the driver stops at its next step.
+    cancelled: watch::Sender<bool>,
+}
+
+impl ActivePairingHandle {
+    fn new(
+        state: &Arc<std::sync::Mutex<PairingSessionDto>>,
+        approval_tx: &Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
+    ) -> (Self, watch::Receiver<bool>) {
+        let (cancelled, cancelled_rx) = watch::channel(false);
+        (
+            Self {
+                state: Arc::clone(state),
+                approval_tx: Arc::clone(approval_tx),
+                cancelled,
+            },
+            cancelled_rx,
+        )
+    }
+
+    /// Cancels the pairing: denies a pending approval, stops the driver and
+    /// drops the ticket, so nothing pairs on a locked desktop.
+    fn cancel(&self) {
+        let _ = self.cancelled.send(true);
+        if let Some(tx) = self.approval_tx.lock().expect("lock").take() {
+            let _ = tx.send(false);
+        }
+        let mut st = self.state.lock().expect("lock");
+        if st.state != "Done" && st.state != "Failed" {
+            PAIRING_CANCELLED_STATE.clone_into(&mut st.state);
+            st.error = Some("cancelled because the desktop locked".to_owned());
+        }
+        st.ticket = None;
+        st.qr = None;
+    }
+}
+
+/// The state a pairing session is left in when a lock cancels it.
+const PAIRING_CANCELLED_STATE: &str = "Cancelled";
+
+/// Runs `drive` until it finishes or the pairing is cancelled. `None`
+/// means cancelled, and the caller leaves the cancelled state alone.
+async fn unless_cancelled<T>(
+    drive: impl std::future::Future<Output = T>,
+    mut cancelled: watch::Receiver<bool>,
+) -> Option<T> {
+    if *cancelled.borrow() {
+        return None;
+    }
+    let observer = cancelled.clone();
+    tokio::select! {
+        result = drive => {
+            if *observer.borrow() { None } else { Some(result) }
+        }
+        _ = cancelled.wait_for(|cancelled| *cancelled) => None,
+    }
 }
 
 struct DesktopSponsorHooks {
@@ -2128,6 +2212,26 @@ impl DesktopBackend {
         *self.last_lock_reason.lock().await = Some(reason);
         let _ = self.clipboard.wipe_now();
         self.pulled_configs.lock().await.clear();
+        self.cancel_pending_flows().await;
+    }
+
+    /// Cancels every sign-in and pairing in progress, so none finishes on a
+    /// locked desktop: a sign-in's grant is dropped, a pairing prompt is
+    /// denied and its ticket forgotten.
+    async fn cancel_pending_flows(&self) {
+        {
+            let mut sign_ins = self.sign_in_sessions.lock().await;
+            for handle in sign_ins.values_mut() {
+                let cancelled = handle.cancelled_from();
+                // The sign-in's grant goes, even where a task still holds
+                // the old slot.
+                drop(handle.authenticated.lock().await.take());
+                *handle = cancelled;
+            }
+        }
+        for handle in self.pairing_sessions.lock().await.values() {
+            handle.cancel();
+        }
     }
 
     async fn touch_activity(&self) {
@@ -2426,13 +2530,11 @@ impl DesktopBackend {
         };
         let state = Arc::new(std::sync::Mutex::new(dto.clone()));
         let approval_tx = Arc::new(std::sync::Mutex::new(None));
-        self.pairing_sessions.lock().await.insert(
-            session_id,
-            ActivePairingHandle {
-                state: Arc::clone(&state),
-                approval_tx: Arc::clone(&approval_tx),
-            },
-        );
+        let (pairing_handle, cancelled) = ActivePairingHandle::new(&state, &approval_tx);
+        self.pairing_sessions
+            .lock()
+            .await
+            .insert(session_id, pairing_handle);
 
         let machine = Joiner::new(JoinerContext {
             secret: ticket.secret.clone(),
@@ -2452,6 +2554,7 @@ impl DesktopBackend {
             channel,
             state,
             approval_tx,
+            cancelled,
             factory: Arc::clone(&self.factory),
             session_arc: Arc::clone(&self.session),
             policy_arc: Arc::clone(&self.policy),
@@ -3753,13 +3856,11 @@ impl DesktopBackend {
         };
         let state = Arc::new(std::sync::Mutex::new(dto.clone()));
         let approval_tx = Arc::new(std::sync::Mutex::new(None));
-        self.pairing_sessions.lock().await.insert(
-            session_id.clone(),
-            ActivePairingHandle {
-                state: Arc::clone(&state),
-                approval_tx: Arc::clone(&approval_tx),
-            },
-        );
+        let (pairing_handle, cancelled) = ActivePairingHandle::new(&state, &approval_tx);
+        self.pairing_sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), pairing_handle);
 
         let machine = Sponsor::new(SponsorContext {
             secret: ticket.secret.clone(),
@@ -3783,7 +3884,11 @@ impl DesktopBackend {
                 approval_tx: tx_clone,
                 session: session_clone,
             };
-            let res = drive_sponsor(machine, &mut channel, &hooks).await;
+            let Some(res) =
+                unless_cancelled(drive_sponsor(machine, &mut channel, &hooks), cancelled).await
+            else {
+                return;
+            };
             let mut st = st_clone.lock().expect("lock");
             match res {
                 Ok(dev) => {
@@ -3843,13 +3948,11 @@ impl DesktopBackend {
         };
         let state = Arc::new(std::sync::Mutex::new(dto.clone()));
         let approval_tx = Arc::new(std::sync::Mutex::new(None));
-        self.pairing_sessions.lock().await.insert(
-            session_id.clone(),
-            ActivePairingHandle {
-                state: Arc::clone(&state),
-                approval_tx: Arc::clone(&approval_tx),
-            },
-        );
+        let (pairing_handle, cancelled) = ActivePairingHandle::new(&state, &approval_tx);
+        self.pairing_sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), pairing_handle);
 
         let machine = Joiner::new(JoinerContext {
             secret: ticket.secret.clone(),
@@ -3873,7 +3976,11 @@ impl DesktopBackend {
                 approval_tx: tx_clone,
                 enrolled_out: enrolled_clone,
             };
-            let res = drive_joiner(machine, &mut channel, &hooks).await;
+            let Some(res) =
+                unless_cancelled(drive_joiner(machine, &mut channel, &hooks), cancelled).await
+            else {
+                return;
+            };
             let enrolled = enrolled_out.lock().expect("lock").take();
             if let Ok(ref id) = res
                 && let Some((local_id, root)) = enrolled
@@ -3922,6 +4029,13 @@ impl DesktopBackend {
         let handle = guard
             .get(session_id)
             .ok_or_else(|| DesktopError::NotFound(format!("pairing session {session_id}")))?;
+        if *handle.cancelled.borrow() {
+            // A lock already denied it; only a denial is accepted.
+            if approved {
+                return Err(DesktopError::Locked);
+            }
+            return Ok(handle.state.lock().expect("lock").clone());
+        }
         let tx = handle
             .approval_tx
             .lock()
@@ -5595,6 +5709,8 @@ struct OnboardingJoinerTaskParams {
     channel: MailboxChannel<'static>,
     state: Arc<std::sync::Mutex<PairingSessionDto>>,
     approval_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
+    /// Set when a lock cancels the pairing.
+    cancelled: watch::Receiver<bool>,
     factory: Arc<dyn DesktopFactory>,
     session_arc: Arc<Mutex<Option<UnlockedSession>>>,
     policy_arc: Arc<std::sync::Mutex<SessionState>>,
@@ -5617,7 +5733,11 @@ fn spawn_onboarding_joiner_task(mut p: OnboardingJoinerTaskParams) {
             approval_tx: p.approval_tx,
             enrolled_out: Arc::clone(&enrolled_out),
         };
-        let res = drive_joiner(p.machine, &mut p.channel, &hooks).await;
+        let Some(res) =
+            unless_cancelled(drive_joiner(p.machine, &mut p.channel, &hooks), p.cancelled).await
+        else {
+            return;
+        };
         let enrolled = enrolled_out.lock().expect("lock").take();
         match res {
             Ok(id) => {

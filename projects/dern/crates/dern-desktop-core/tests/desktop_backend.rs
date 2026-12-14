@@ -2966,3 +2966,138 @@ async fn the_wait_survives_a_new_backend() {
         Err(DesktopError::TooManyAttempts(_))
     ));
 }
+
+fn onboarding_backend(home: &std::path::Path, did: &str, handle: &str) -> DesktopBackend {
+    DesktopBackend::with_components(
+        home,
+        Arc::new(MockOnboardingFactory::new(
+            MemoryNetwork::new(),
+            did,
+            handle,
+            false,
+        )),
+        Arc::new(ManualClock::new()),
+        Arc::new(DesktopClipboard::new(
+            Arc::new(MockClipboardBackend::new()),
+            Arc::new(ManualClock::new()),
+        )),
+        Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
+        Duration::from_mins(15),
+    )
+}
+
+#[tokio::test]
+async fn a_pending_sign_in_is_cancelled_by_a_lock() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let handle = "pending.test";
+    let backend = onboarding_backend(tmp.path(), "did:plc:pending001", handle);
+
+    // A sign-in still waiting for its callback.
+    let waiting = backend
+        .start_oauth_sign_in(handle.into(), None, None)
+        .await
+        .expect("start sign-in");
+    assert_eq!(waiting.state, "awaitingCallback");
+    backend
+        .lock_now(LockReasonDto::OsScreenLock)
+        .await
+        .expect("lock");
+    let cancelled = backend
+        .sign_in_status(&waiting.session_id)
+        .await
+        .expect("status");
+    assert_eq!(cancelled.state, "cancelled");
+    assert_eq!(cancelled.auth_url, None);
+    assert!(
+        backend
+            .submit_oauth_callback(
+                &waiting.session_id,
+                "http://127.0.0.1:43123/callback?code=ok&state=mock-state".into(),
+            )
+            .await
+            .is_err(),
+        "a cancelled sign-in takes no callback"
+    );
+
+    // A sign-in that completed but was not yet used: its grant is dropped.
+    let completed = backend
+        .start_oauth_sign_in(handle.into(), None, None)
+        .await
+        .expect("start sign-in");
+    backend
+        .submit_oauth_callback(
+            &completed.session_id,
+            "http://127.0.0.1:43123/callback?code=ok&state=mock-state".into(),
+        )
+        .await
+        .expect("callback");
+    let mut authenticated = false;
+    for _ in 0..100 {
+        let status = backend
+            .sign_in_status(&completed.session_id)
+            .await
+            .expect("status");
+        if status.state == "authenticated" {
+            authenticated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(authenticated, "the sign-in never completed");
+    backend.lock_now(LockReasonDto::Manual).await.expect("lock");
+    assert_eq!(
+        backend
+            .sign_in_status(&completed.session_id)
+            .await
+            .expect("status")
+            .state,
+        "cancelled"
+    );
+    assert!(matches!(
+        backend
+            .onboarding_init_passkey(OnboardingInitInput {
+                sign_in_session_id: completed.session_id.clone(),
+                device_name: "Linux Desktop".into(),
+                keyring_passphrase: "local-passphrase-99".into(),
+            })
+            .await,
+        Err(DesktopError::InvalidInput(_))
+    ));
+    assert!(!backend.status().await.expect("status").unlocked);
+}
+
+#[tokio::test]
+async fn a_pairing_in_progress_is_cancelled_by_a_lock() {
+    let rig = build_rig().await;
+    unlock_rig(&rig.backend).await;
+    let sponsor = rig
+        .backend
+        .start_pairing_sponsor(None, None)
+        .await
+        .expect("sponsor");
+    assert!(sponsor.ticket.is_some());
+    rig.backend
+        .lock_now(LockReasonDto::Manual)
+        .await
+        .expect("lock");
+
+    let cancelled = rig
+        .backend
+        .pairing_status(&sponsor.session_id)
+        .await
+        .expect("status");
+    assert_eq!(cancelled.state, "Cancelled");
+    assert_eq!(cancelled.ticket, None);
+    assert!(cancelled.qr.is_none());
+    // Denying it again is harmless; approving it is refused.
+    rig.backend
+        .respond_pairing(&sponsor.session_id, false)
+        .await
+        .expect("deny a cancelled pairing");
+    assert!(
+        rig.backend
+            .respond_pairing(&sponsor.session_id, true)
+            .await
+            .is_err()
+    );
+}
