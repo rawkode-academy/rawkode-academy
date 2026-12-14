@@ -79,6 +79,13 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(v4);
     }
     let s = ip.segments();
+    // ::ffff:0:0/96 is the SIIT IPv4-translated form (::ffff:0:a.b.c.d). Neither
+    // `to_ipv4_mapped` nor `to_ipv4` recognises it, yet a stateless translator
+    // routes it to the embedded IPv4 address, so judge that address instead.
+    if s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
+        let [high, low] = [s[6].to_be_bytes(), s[7].to_be_bytes()];
+        return is_forbidden_ipv4(Ipv4Addr::new(high[0], high[1], low[0], low[1]));
+    }
     ip.is_unspecified()
         || ip.is_loopback() // ::1
         || ip.is_multicast() // ff00::/8
@@ -539,6 +546,11 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:7f00:1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:10.0.0.1",
+            "::ffff:0:0.0.0.0",
             "fe80::1",
             "fc00::1",
             "fd00:ec2::254",
@@ -554,6 +566,7 @@ mod tests {
             "8.8.8.8",
             "93.184.216.34",
             "2606:4700:4700::1111",
+            "::ffff:0:1.1.1.1",
         ] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(!is_forbidden_ip(ip), "{allowed} should be allowed");
@@ -579,6 +592,7 @@ mod tests {
             "https://192.168.1.1/x",
             "https://[::1]/x",
             "https://[::ffff:169.254.169.254]/x",
+            "https://[::ffff:0:7f00:1]/x",
             "https://user:pass@pds.example/x",
             "https://pds.example/x#frag",
             "https://metadata.google.internal/x",
