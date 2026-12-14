@@ -7,13 +7,17 @@
 //! is read from, or written to, disk or the network.
 //!
 //! rscue has no hooks for cancellation or output limits, so this module adds
-//! them around it: evaluation runs on its own thread with a deadline, export
-//! goes through a writer that refuses to grow past the output budget, and the
-//! exported JSON is checked for depth and node count.
+//! them around it: the sources are capped in size, evaluation runs on its own
+//! thread with a deadline, export goes through a writer that refuses to grow
+//! past the output budget, and the exported JSON is checked for depth and
+//! node count. A thread cannot be stopped, so one that outlives its deadline
+//! keeps running; while too many of those are still running, new evaluations
+//! are refused rather than piling up more of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use rscue_core::vfs::FileMetadata;
@@ -43,6 +47,15 @@ const MAX_JSON_DEPTH: usize = 64;
 
 /// Most JSON nodes (values and struct fields) accepted in the evaluated value.
 const MAX_VALUE_NODES: usize = 250_000;
+
+/// Largest total size of the module and generated sources (32 MiB). Bigger
+/// input is refused before an evaluation thread is started.
+const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most evaluation threads that may still be running after their caller gave
+/// up at the deadline. While this many are left over, new evaluations are
+/// refused, so timed-out work cannot pile up in the process.
+const MAX_ABANDONED_EVALUATIONS: usize = 2;
 
 /// Most errors reported from one evaluation.
 const MAX_REPORTED_ERRORS: usize = 32;
@@ -576,6 +589,16 @@ fn build_overlay(
             )));
         }
     }
+    let source_bytes = module
+        .values()
+        .map(String::len)
+        .chain(generated.iter().map(|(_, content)| content.len()))
+        .fold(0usize, usize::saturating_add);
+    if source_bytes > MAX_SOURCE_BYTES {
+        return Err(BackendError::Limit(format!(
+            "CUE sources exceed {MAX_SOURCE_BYTES} bytes"
+        )));
+    }
     for (rel, src) in module {
         if source_nesting_depth(src) > MAX_SOURCE_NESTING {
             return Err(BackendError::Limit(format!(
@@ -687,6 +710,55 @@ fn evaluate_in(
     Ok(integral_floats_as_ints(value))
 }
 
+/// Counts evaluation threads still running after their caller timed out.
+struct AbandonedEvaluations {
+    running: AtomicUsize,
+    limit: usize,
+}
+
+/// The process-wide count used by [`evaluate_overlay`].
+static ABANDONED_EVALUATIONS: AbandonedEvaluations =
+    AbandonedEvaluations::new(MAX_ABANDONED_EVALUATIONS);
+
+impl AbandonedEvaluations {
+    const fn new(limit: usize) -> Self {
+        Self {
+            running: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    fn running(&self) -> usize {
+        self.running.load(Ordering::Acquire)
+    }
+}
+
+/// Where one evaluation stands, shared by its caller and its thread so that
+/// exactly one of them settles the abandoned count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvaluationState {
+    Running,
+    Abandoned,
+    Finished,
+}
+
+/// Held by the evaluation thread. Dropping it, when the thread returns or
+/// unwinds, marks the evaluation finished and releases its abandoned slot.
+struct EvaluationGuard<'a> {
+    state: Arc<Mutex<EvaluationState>>,
+    abandoned: &'a AbandonedEvaluations,
+}
+
+impl Drop for EvaluationGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state == EvaluationState::Abandoned {
+            self.abandoned.running.fetch_sub(1, Ordering::AcqRel);
+        }
+        *state = EvaluationState::Finished;
+    }
+}
+
 /// Evaluates `module` plus `generated` files in memory and returns the root
 /// value as JSON.
 pub fn evaluate_overlay(
@@ -705,17 +777,41 @@ pub(crate) fn evaluate_overlay_at(
     generated: &[(&str, &Zeroizing<String>)],
     options: &OverlayOptions,
 ) -> Result<serde_json::Value, BackendError> {
+    evaluate_overlay_limited(root, module, generated, options, &ABANDONED_EVALUATIONS)
+}
+
+/// [`evaluate_overlay_at`] counting timed-out threads in `abandoned`.
+fn evaluate_overlay_limited(
+    root: &Path,
+    module: &BTreeMap<String, String>,
+    generated: &[(&str, &Zeroizing<String>)],
+    options: &OverlayOptions,
+    abandoned: &'static AbandonedEvaluations,
+) -> Result<serde_json::Value, BackendError> {
     let timeout = options.timeout.clamp(Duration::from_millis(1), MAX_TIMEOUT);
     let max_output_bytes = options.max_output_bytes.clamp(1, MAX_ALLOWED_OUTPUT_BYTES);
+    if abandoned.running() >= abandoned.limit {
+        // An internal error, not a limit: callers that retry subsets of the
+        // items on evaluation failures must stop rather than start more work.
+        return Err(BackendError::Internal(
+            "earlier CUE evaluations that timed out are still running; try again later".into(),
+        ));
+    }
     let fs = build_overlay(root, module, generated)?;
 
     let (tx, rx) = mpsc::sync_channel(1);
     let root_owned = root.to_path_buf();
     let package = options.package_name.clone();
+    let state = Arc::new(Mutex::new(EvaluationState::Running));
+    let guard = EvaluationGuard {
+        state: Arc::clone(&state),
+        abandoned,
+    };
     std::thread::Builder::new()
         .name("dern-cue-eval".into())
         .stack_size(EVAL_THREAD_STACK)
         .spawn(move || {
+            let _guard = guard;
             let res = evaluate_in(&root_owned, fs, &package, max_output_bytes);
             let _ = tx.send(res);
         })
@@ -723,10 +819,17 @@ pub(crate) fn evaluate_overlay_at(
 
     match rx.recv_timeout(timeout) {
         Ok(res) => res,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(BackendError::Limit(format!(
-            "CUE evaluation timed out after {}ms",
-            timeout.as_millis()
-        ))),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if *state == EvaluationState::Running {
+                *state = EvaluationState::Abandoned;
+                abandoned.running.fetch_add(1, Ordering::AcqRel);
+            }
+            Err(BackendError::Limit(format!(
+                "CUE evaluation timed out after {}ms",
+                timeout.as_millis()
+            )))
+        }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Internal(
             "CUE evaluation worker panicked".into(),
         )),
@@ -872,6 +975,59 @@ mod tests {
             evaluate_overlay(&m, &[], &quick),
             Err(BackendError::Limit(_))
         ));
+    }
+
+    #[test]
+    fn refuses_oversized_sources_before_evaluating() {
+        let m = module(&[("vault.cue", "package vault\n")]);
+        let items = Zeroizing::new(format!(
+            "package vault\nx: \"{}\"\n",
+            "x".repeat(MAX_SOURCE_BYTES)
+        ));
+        assert!(matches!(
+            evaluate_overlay(&m, &[("items.cue", &items)], &opts()),
+            Err(BackendError::Limit(_))
+        ));
+    }
+
+    #[test]
+    fn refuses_new_evaluations_while_timed_out_ones_still_run() {
+        static ABANDONED: AbandonedEvaluations = AbandonedEvaluations::new(1);
+        let root = Path::new(OVERLAY_ROOT);
+        let slow = module(&[(
+            "vault.cue",
+            "package vault\nimport \"list\"\nx: list.Sum([for i in list.Range(0, 2000000, 1) {i}])\n",
+        )]);
+        let quick = OverlayOptions {
+            timeout: Duration::from_millis(1),
+            ..opts()
+        };
+        assert!(matches!(
+            evaluate_overlay_limited(root, &slow, &[], &quick, &ABANDONED),
+            Err(BackendError::Limit(_))
+        ));
+        assert_eq!(ABANDONED.running(), 1);
+
+        // The timed-out thread still runs, so nothing new is started.
+        let small = module(&[("vault.cue", "package vault\na: 1\n")]);
+        assert!(matches!(
+            evaluate_overlay_limited(root, &small, &[], &opts(), &ABANDONED),
+            Err(BackendError::Internal(_))
+        ));
+
+        // Once it finishes, its slot is released.
+        let started = std::time::Instant::now();
+        while ABANDONED.running() > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "never finished"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            evaluate_overlay_limited(root, &small, &[], &opts(), &ABANDONED).unwrap(),
+            serde_json::json!({"a": 1})
+        );
     }
 
     #[test]
