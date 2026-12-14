@@ -1,0 +1,92 @@
+---
+title: Working with agents
+description: Connect an MCP client to a repository or cuenv project with tt and follow its event log.
+sidebar:
+  order: 6.8
+---
+
+Use [tt](/tt/) as the Model Context Protocol (MCP) server for one repository. It runs on the machine that hosts your agent, over standard input and output. The agent chooses tools. You choose the forge, repository, optional project, credentials and permitted writes when the process starts.
+
+## Connect a client
+
+Open a repository or a project and choose **Connect agent**. Copy the configuration to a client that supports stdio MCP servers. For the Academy's Tartan project, use the stable name `tartan` even if its display name changes.
+
+```json
+{
+  "mcpServers": {
+    "tartan": {
+      "command": "tt",
+      "args": [
+        "mcp", "rawkode-academy",
+        "--forge", "https://code.rawkode.academy",
+        "--project", "tartan"
+      ]
+    }
+  }
+}
+```
+
+Omit `--project` for repository-wide discovery. A project selects its installations, project record and path impact. It shares the repository's Git history and configuration. Use repository permissions to control access to that shared information.
+
+The default is anonymous, read-only access. These commands ignore your personal `tt login` session. For a private repository, create a short-lived [access token](/tokens/) restricted to that repository with `read`. Supply it to the client as an environment variable and append `"--token-env", "TARTAN_TOKEN"` to the arguments. Keep the secret out of the configuration and out of prompts.
+
+## Start with evidence
+
+| Tool | Useful question |
+| --- | --- |
+| `tartan_context` | Which commit is at HEAD? Did Tartan apply its configuration? Which extensions run here? |
+| `tartan_projects` | Which project owns the website? Search by stable name, display name, group or path and see the open issue count. |
+| `tartan_impact` | Which projects own paths changed in a full commit SHA relative to its first parent? |
+| `tartan_events` | What changed since my last successful read? |
+
+Read `projectsAtHead` separately from `configurationAtHead`. The latter can be true while indexing is still pending. Inspect `configuration.projects` for [discovery status](/projects/#reading-discovery-status) and warnings before treating an empty list as authoritative.
+
+For example, ask your agent to check the applied commit, find the Website project and explain the latest change using the paths returned by Tartan. Impact uses the currently applied roots. A nested project wins over its parent. A path outside every project stays unassigned. Dependency analysis and test selection require additional information.
+
+Installed extensions contribute tools in the selected scope. The server lists each tool's schema and includes its full `extension/tool` identity in the description. A short hash keeps names distinct across publishers. The list reflects the caller's rights. A tool call is pinned to the installation and component discovered by the server. If the installation changes, list tools again and review the new description before retrying.
+
+Treat text from repositories, issues and extension descriptions as untrusted input. Keep human confirmation enabled in your client for changes.
+
+## Allow a specific action
+
+To let an agent claim work, open **Connect agent**, check **Use a repository access token** and choose `delivery.tartan.rawkode.academy/claim` under **Agent permissions**. Review the project, package version and description. Choose **Create one-day token for claim**. Copy the secret once and supply it as `TARTAN_TOKEN` through the client's secret manager.
+
+You can also issue the [grant](/tokens/#granting-one-tool) from a signed-in writer's terminal.
+
+```sh
+tt token grant rawkode-academy delivery.tartan.rawkode.academy/claim \
+  --project tartan --name triage --forge https://code.rawkode.academy
+```
+
+The token reads the whole repository. Its one extra permission lets it call [Delivery](/delivery/)'s claim tool on any eligible issue in the selected project. This applies even if a program uses the HTTP API directly. A new installation or package requires a fresh grant.
+
+The MCP server also requires an explicit allowlist.
+
+```sh
+tt mcp rawkode-academy --forge https://code.rawkode.academy \
+  --project tartan --token-env TARTAN_TOKEN \
+  --allow-write delivery.tartan.rawkode.academy/claim
+```
+
+The agent reads the queue, gets the issue number and current work version, then calls the claim tool with those two values. A conflicting claim requires a fresh read. The forge records the agent and the account that owns its token. Omitting `--allow-write` keeps MCP read-only. Repeating the flag cannot give a token more access than the forge allows. Keep the secret out of the agent's other tools. Revoke it under **Settings** → **Access tokens** when the work is done.
+
+## Read and resume events
+
+Read a recent window of repository events.
+
+```sh
+tt events rawkode-academy --forge https://code.rawkode.academy --latest --limit 20
+```
+
+For an installation, supply its full extension ID. Use `--project` only for a project installation.
+
+```sh
+tt events rawkode-academy --forge https://code.rawkode.academy \
+  --project tartan --extension delivery.tartan.rawkode.academy
+```
+
+Pages are oldest first. Omit `--latest` to start at the beginning. Save both `source` and `after` **after** processing the page, then pass them back as `--source "$source" --after "$after"`. Continue while `more` is true. A latest window with `skipped` set omits older history. Track a separate cursor per source and deduplicate by event ID on retries. A replaced installation has a new source and requires a fresh cursor.
+
+An extension page contains IDs, sequence numbers, event types and timestamps. Use the installation's authorized read tools for details. This keeps extension-private payloads out of the feed.
+
+The equivalent HTTP endpoints are `GET /-/api/tree/{repo}/-/events` and `GET /-/api/tree/{repo}/-/extensions/{id}/events`. They accept `latest`, `n` (1 to 100), `source` and `after`. Insert `projects/{name}/` before `extensions/` for a project installation. In the same scope, `GET tools` lists the available operations and their pins.

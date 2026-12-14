@@ -22,8 +22,13 @@ test("signing out from the private-forge page ends the session", async () => {
 	state.me = { ...sampleReader(), rights: [] };
 	const { calls } = gateway(state);
 	const { wrapper, router } = await mountAt("/-/inbox", App);
+	// A cold sign-in route may take longer to load than vi.waitFor's default timeout.
+	const navigated = new Promise<void>((resolve) => {
+		const stop = router.afterEach(() => { stop(); resolve(); });
+	});
 	await wrapper.find("[data-private-forge] button").trigger("click");
-	await vi.waitFor(() => expect(router.currentRoute.value.name).toBe("sign-in"));
+	await navigated;
+	expect(router.currentRoute.value.name).toBe("sign-in");
 	expect(calls).toContain("POST /-/auth/logout");
 });
 

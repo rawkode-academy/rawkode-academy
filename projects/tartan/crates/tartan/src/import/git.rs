@@ -1,11 +1,10 @@
 //! The Git side of an import, with the `git` command (`TARTAN_GIT_BIN`, else `git` on
-//! `PATH`): a bare clone of the source, and one atomic push of
-//! every branch and tag to the Git host.
+//! `PATH`). Initial imports push all branches and tags together. Refreshes update only main.
 //!
 //! Credentials reach Git as `http.extraHeader` through `GIT_CONFIG_*` environment variables,
 //! never on the command line or in the clone's configuration, and Git never prompts.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
@@ -15,13 +14,9 @@ use tokio::process::Command;
 /// A bare clone in a directory of its own, removed when dropped.
 pub(crate) struct Clone {
     bin: String,
-    dir: PathBuf,
-}
-
-impl Drop for Clone {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    dir: tempfile::TempDir,
+    // Never written to the repository. Only a refresh can use a read-only alternate.
+    alternate: Option<std::ffi::OsString>,
 }
 
 fn git_bin() -> String {
@@ -33,6 +28,17 @@ fn git_bin() -> String {
 fn command(bin: &str, headers: &[String]) -> Command {
     let mut command = Command::new(bin);
     command
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "http.followRedirects=false",
+        ])
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -122,33 +128,42 @@ async fn transfer(mut command: Command, what: &str, mut report: impl FnMut(Strin
 }
 
 impl Clone {
-    /// Clones `url` bare into a new directory under `parent`: its branches and tags, without
+    fn empty(parent: &Path) -> Result<Self> {
+        Ok(Self {
+            bin: git_bin(),
+            dir: tempfile::Builder::new()
+                .prefix("tartan-import-")
+                .tempdir_in(parent)?,
+            alternate: None,
+        })
+    }
+
+    /// Clones `source` bare into a new directory under `parent`: its branches and tags, without
     /// GitHub's pull request refs.
     pub(crate) async fn bare(
-        url: &str,
-        header: Option<String>,
+        source: &Remote,
         parent: &Path,
         report: impl FnMut(String),
     ) -> Result<Self> {
-        let bin = git_bin();
-        let dir = parent.join(format!("tartan-import-{}", random_suffix()));
-        let headers: Vec<String> = header.into_iter().collect();
-        let mut clone = command(&bin, &headers);
+        let made = Self::empty(parent)?;
+        let mut clone = command(&made.bin, &source.headers);
         clone
             .arg("clone")
             .arg("--bare")
             .arg("--progress")
             .arg("--")
-            .arg(url)
-            .arg(&dir);
-        let made = Self { bin, dir };
+            .arg(&source.url)
+            .arg(made.dir.path());
         transfer(clone, "clone the repository", report).await?;
         Ok(made)
     }
 
     fn git(&self, headers: &[String]) -> Command {
         let mut command = command(&self.bin, headers);
-        command.env("GIT_DIR", &self.dir);
+        command.env("GIT_DIR", self.dir.path());
+        if let Some(objects) = &self.alternate {
+            command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
+        }
         command
     }
 
@@ -206,11 +221,8 @@ fn reason(stderr: &[u8]) -> String {
         .join("; ")
 }
 
-fn random_suffix() -> String {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).unwrap_or_default();
-    hex::encode(bytes)
-}
+mod refresh;
+pub(crate) use refresh::{Preview, Remote, refresh_main};
 
 /// The refspecs that push every branch and tag of `refs` under the same name, except the
 /// branch `renamed.0`, which is pushed as `renamed.1`.
@@ -297,7 +309,11 @@ mod tests {
         sh(&["commit", "-q", "-m", "first"], &source);
         sh(&["tag", "v1"], &source);
 
-        let clone = Clone::bare(source.to_str().expect("succeeds"), None, dir.path(), |_| {})
+        let origin = Remote {
+            url: source.to_str().expect("succeeds").into(),
+            headers: vec![],
+        };
+        let clone = Clone::bare(&origin, dir.path(), |_| {})
             .await
             .expect("succeeds");
         let refs = clone.refs().await.expect("succeeds");
@@ -335,7 +351,7 @@ mod tests {
             String::from_utf8_lossy(&pushed.stdout),
             "refs/heads/main\nrefs/tags/v1\n"
         );
-        let kept = clone.dir.clone();
+        let kept = clone.dir.path().to_owned();
         drop(clone);
         assert!(!kept.exists(), "the clone is removed");
     }

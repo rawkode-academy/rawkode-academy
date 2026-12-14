@@ -7,19 +7,26 @@
 import { computed, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
-import { Avatar, Badge } from "../ds/index.ts";
+import { Avatar, Badge, Button } from "../ds/index.ts";
 import Icon from "../ui/Icon.vue";
-import { projectLocation } from "../../lib/paths.ts";
+import { projectLocation, repoParams } from "../../lib/paths.ts";
 import { compareProjects, projectTitle } from "../../lib/projects.ts";
 import type { ProjectInfo } from "../../lib/types.ts";
 
 const props = defineProps<{ org: string; repo: string; projects: ProjectInfo[] }>();
 
 const filter = ref("");
+const onlyOpen = ref(false);
+const open = computed(() => props.projects.reduce((n, p) => n + (p.open_issues ?? 0), 0));
+const issueLink = (project: ProjectInfo) => ({
+	name: "project-extension",
+	params: { ...repoParams(props.org, props.repo), project: project.name, ext: "issues.tartan.rawkode.academy", rest: [] },
+});
 const groups = computed(() => {
 	const text = filter.value.trim().toLowerCase();
 	const matches = props.projects.filter((p) =>
-		!text || [p.name, p.root, projectTitle(p), p.group].some((field) => field?.toLowerCase().includes(text)),
+		(!onlyOpen.value || (p.open_issues ?? 0) > 0)
+		&& (!text || [p.name, p.root, projectTitle(p), p.group].some((field) => field?.toLowerCase().includes(text))),
 	);
 	const grouped = new Map<string, ProjectInfo[]>();
 	for (const project of matches.sort(compareProjects)) {
@@ -47,6 +54,7 @@ const styles = {
 		display: "flex",
 		alignItems: "center",
 		justifyContent: "space-between",
+		flexWrap: "wrap",
 		gap: "3",
 		px: { base: "4", md: "5" },
 		minH: "12",
@@ -58,6 +66,8 @@ const styles = {
 		color: "fg.muted",
 		fontWeight: "medium",
 	}),
+	metrics: css({ display: "flex", alignItems: "center", gap: "2", flexWrap: "wrap" }),
+	issues: css({ position: "relative", borderRadius: "md", focusRing: "outside", _hover: { textDecoration: "underline" } }),
 	filter: css({
 		h: "8",
 		px: "2.5",
@@ -103,7 +113,13 @@ const styles = {
 <template>
 	<section :class="styles.list" aria-label="Projects" data-testid="project-index">
 		<div :class="styles.head">
-			<span>{{ props.projects.length }} projects</span>
+			<div :class="styles.metrics">
+				<span data-numeric>{{ props.projects.length }} projects</span>
+				<Button v-if="open || onlyOpen" icon="issue-open" size="xs" :aria-pressed="onlyOpen"
+					:variant="onlyOpen ? 'solid' : 'outline'" @click="onlyOpen = !onlyOpen">
+					{{ open }} open {{ open === 1 ? "issue" : "issues" }}
+				</Button>
+			</div>
 			<input v-model="filter" type="search" :class="styles.filter" placeholder="Filter projects" aria-label="Filter projects" />
 		</div>
 		<section v-for="group in groups" :key="group.name">
@@ -116,14 +132,19 @@ const styles = {
 						<span :class="styles.root">{{ project.root || "/" }}</span>
 					</div>
 					<div :class="styles.end">
-						<Badge v-for="installation in project.installations" :key="installation.extension_id" tone="neutral">
-							{{ shortName(installation.extension_id) }}
-						</Badge>
+						<template v-for="installation in project.installations" :key="installation.extension_id">
+							<RouterLink v-if="installation.extension_id === 'issues.tartan.rawkode.academy' && project.open_issues"
+								:class="styles.issues" :to="issueLink(project)"
+								:aria-label="`Open issues in ${projectTitle(project)} (${project.open_issues})`">
+								<Badge tone="success" icon="issue-open">{{ project.open_issues }} open</Badge>
+							</RouterLink>
+							<Badge v-else tone="neutral">{{ shortName(installation.extension_id) }}</Badge>
+						</template>
 						<Icon name="chevron-right" :class="styles.chevron" />
 					</div>
 				</li>
 			</ul>
 		</section>
-		<p v-if="!groups.length" :class="styles.none">No project matches “{{ filter }}”.</p>
+		<p v-if="!groups.length" :class="styles.none">{{ filter ? `No project matches “${filter}”.` : "No projects have open issues." }}</p>
 	</section>
 </template>

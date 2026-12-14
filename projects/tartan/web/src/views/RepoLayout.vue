@@ -7,6 +7,8 @@ import { css } from "styled-system/css";
 import { tabs as tabsRecipe } from "styled-system/recipes";
 import { Badge, Button, Picker, Popover } from "../components/ds/index.ts";
 import type { Option } from "../components/ds/types.ts";
+import AgentSetup from "../components/AgentSetup.vue";
+import ProjectMap from "../components/projects/ProjectMap.vue";
 import ProjectIndex from "../components/projects/ProjectIndex.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
 import Avatar from "../components/ds/Avatar.vue";
@@ -24,7 +26,9 @@ import { basePath, type Contribution, pagePath, resolveAlias, tabs as tabsOf } f
 import { iconFor } from "../lib/icons.ts";
 import { repoContextKey } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
-import type { RepoView } from "../lib/types.ts";
+import type { ConfigStatus, RepoView } from "../lib/types.ts";
+import type { Refs } from "../lib/code.ts";
+import { refsRead } from "../lib/page-reads.ts";
 import { settings } from "../lib/settings.ts";
 import { ancestry, joinPath, nodeLocation, projectLocation, repoLocation, repoParams, scopeOf, unscope } from "../lib/paths.ts";
 
@@ -40,13 +44,19 @@ const sources = [() => props.org, () => props.repo, () => settings.sandbox];
 const info = useResource(async (signal) => props.resolved ?? client.getRepo(props.org, props.repo, signal),
 	[...sources, () => props.resolved]);
 
-// A monorepo's cuenv projects (spec monorepo-projects). A gateway that cannot list them leaves
-// the repository as it was: no projects.
+// The landing page shares these reads between project status, branch signatures and code.
+const overviewSources = [...sources, () => props.overview];
+const refs = useResource<Refs>(async (signal) => props.overview
+	? refsRead.take(signal, props.org, props.repo) : { head: null }, overviewSources);
+const config = useResource<ConfigStatus>(async (signal) => props.overview
+	? client.configStatus(props.org, props.repo, signal) : { pending: null, applied: null }, overviewSources);
+
+// Older gateways may have no project endpoint. Surface other failures separately.
 const projects = useResource(async (signal) => {
 	try {
 		return await client.listProjects(props.org, props.repo, signal);
 	} catch (error) {
-		if (signal.aborted) throw error;
+		if (signal.aborted || !isNotFound(error)) throw error;
 		return [];
 	}
 }, sources);
@@ -134,6 +144,7 @@ watch(
 
 const tabStyles = tabsRecipe();
 const cloneOpen = ref(false);
+const githubOpen = ref(false);
 const deleting = ref(false);
 /** Issues can be imported only into a repository that runs Issues. */
 const runsIssues = computed(() => {
@@ -261,6 +272,7 @@ const styles = {
 					<span v-if="focused" :class="styles.switcher" data-testid="project-switcher">
 						<Picker v-model="switched" :options="switcherOptions" label="Project" width="22rem" />
 					</span>
+					<AgentSetup v-if="!settings.sandbox" :org="props.org" :repo="props.repo" :project="project" />
 					<Popover v-if="info.data.value" v-model:open="cloneOpen" title="Clone" align="end" width="26rem">
 						<template #trigger>
 							<Button size="sm" variant="outline" icon="download" icon-end="chevron-down">Clone</Button>
@@ -274,12 +286,21 @@ const styles = {
 							<p :class="styles.cloneHint">Clone with <code>jj git clone</code> or <code>git clone</code>.</p>
 						</div>
 					</Popover>
+					<Popover v-if="!project && hasRight('admin') && !settings.sandbox" v-model:open="githubOpen" title="Import from GitHub" align="end" width="20rem">
+						<template #trigger>
+							<Button size="sm" icon="download" icon-end="chevron-down" data-testid="github-imports">GitHub</Button>
+						</template>
+						<div :class="styles.cloneBody">
+							<Button size="sm" :to="{ name: 'import', query: { refresh: joinPath(props.org, props.repo) } }" data-testid="refresh-main">Refresh main</Button>
+							<p :class="styles.cloneHint">Compare branch tips before updating this repository.</p>
+							<Button v-if="runsIssues" size="sm" :to="{ name: 'import', query: { issues: joinPath(props.org, props.repo) } }" data-testid="import-issues">Import issues</Button>
+						</div>
+					</Popover>
 					<Button
-						v-if="runsIssues && hasRight('admin')"
+						v-if="project && runsIssues && hasRight('admin') && !settings.sandbox"
 						size="sm"
-						variant="outline"
 						icon="download"
-						:to="{ name: 'import', query: { issues: joinPath(props.org, props.repo) } }"
+						:to="{ name: 'import', query: { issues: joinPath(props.org, props.repo), project } }"
 						data-testid="import-issues"
 					>Import issues</Button>
 					<DeleteNodeDialog v-if="info.data.value && hasRight('admin')" v-model:open="deleting" :path="joinPath(props.org, props.repo)" kind="repo">
@@ -335,8 +356,13 @@ const styles = {
 				<div :class="styles.commands"><CommandMenu :org="props.org" :repo="scope" /></div>
 			</div>
 		</header>
-		<ProjectIndex v-if="props.overview && focused" :org="props.org" :repo="props.repo" :projects="projectList" />
-		<RepoOverview v-else-if="props.overview" />
+		<template v-if="props.overview">
+			<ProblemAlert v-if="projects.error.value" title="Couldn’t load projects" :error="projects.error.value" compact @retry="projects.reload()" />
+			<ProjectMap v-else :org="props.org" :repo="props.repo" :projects="projects.data.value"
+				:refs="refs" :config="config" @refresh="refreshExtensions" />
+			<ProjectIndex v-if="focused" :org="props.org" :repo="props.repo" :projects="projectList" />
+			<RepoOverview v-else :config="config" :refs="refs" />
+		</template>
 		<RouterView v-else />
 		<PageDialog />
 	</template>

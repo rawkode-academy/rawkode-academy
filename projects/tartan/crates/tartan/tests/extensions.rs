@@ -543,6 +543,34 @@ async fn contributions_need_no_web_change(forge: &Forge) {
     assert_eq!(status, 404, "an undeclared action");
 }
 
+/// Mint a grant against version one using a real session. This fixture declares
+/// `seen` as a write even though it only reports received events.
+async fn grant_for_first_version(forge: &Forge) -> String {
+    let session = common::cli_session(forge, &forge.identity.owner).await;
+    let (_, tools) = forge.get("/-/api/tree/acme/api/-/tools").await;
+    let tool = tools
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|t| t["extension"] == FIXTURE && t["name"] == "seen")
+        .expect("fixture");
+    assert_eq!(tool["access"], "write");
+    let reply = forge
+        .http
+        .post(format!("{}/-/api/tokens", forge.base))
+        .bearer_auth(session)
+        .json(&json!({
+            "name":"fixture","scopes":["read"],"repos":["acme/api"],"expires_in_days":1,
+            "tool_grant":{"extension":FIXTURE,"tool":"seen","pin":tool["pin"]}
+        }))
+        .send()
+        .await
+        .expect("grant");
+    assert_eq!(reply.status().as_u16(), 201);
+    let created: Value = reply.json().await.expect("created");
+    created["secret"].as_str().expect("secret").to_owned()
+}
+
 async fn configuration_installs_and_configures(forge: &Forge) {
     // A push to main installs the fixture from plain CUE.
     forge
@@ -636,6 +664,20 @@ async fn configuration_installs_and_configures(forge: &Forge) {
         vec!["tartan.fixture@0.1.0"]
     );
 
+    let granted = grant_for_first_version(forge).await;
+    let call_with_grant = async || {
+        forge
+            .http
+            .post(format!("{}{tools}/seen", forge.base))
+            .bearer_auth(&granted)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("call")
+            .status()
+            .as_u16()
+    };
+    assert_eq!(call_with_grant().await, 200);
     // Through the module: its #Extension fixes the version (an upgrade to 0.2.0) and the
     // settings are the repository's.
     push(
@@ -648,6 +690,19 @@ async fn configuration_installs_and_configures(forge: &Forge) {
         .until_installed("acme/api", &["tartan.fixture@0.2.0"])
         .await;
     wait_for_count(forge, "extension.upgraded", 1).await;
+    // The client supplies no pin on the call. The forge still enforces the grant's
+    // original pin and stops advertising the new package to the old token.
+    assert_eq!(call_with_grant().await, 409);
+    let catalogue = forge
+        .http
+        .get(format!("{}/-/api/tree/acme/api/-/tools", forge.base))
+        .bearer_auth(&granted)
+        .send()
+        .await
+        .expect("catalogue");
+    assert_eq!(catalogue.status().as_u16(), 200);
+    let tools_after: Vec<Value> = catalogue.json().await.expect("tools");
+    assert!(!tools_after.iter().any(|t| t["name"] == "seen"));
     let (status, upgraded) = forge.get(contributions).await;
     assert_eq!(status, 200, "{upgraded}");
     assert_eq!(upgraded["contributions"][0]["extensionName"], "Fixture v2");

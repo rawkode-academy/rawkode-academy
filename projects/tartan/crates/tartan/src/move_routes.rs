@@ -71,8 +71,7 @@ async fn tool(
         repo,
         scope,
         ISSUES,
-        "tools",
-        name.to_owned(),
+        crate::extension_routes::Operation::tool(name),
         args,
         principal,
     )

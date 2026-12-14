@@ -185,6 +185,13 @@ test("the overview leads with recent changes and the README, and folds the setup
 	expect(wrapper.find("#setup-steps").isVisible()).toBe(false);
 	await wrapper.find("[aria-controls=setup-steps]").trigger("click");
 	expect(wrapper.find("#setup-steps").isVisible()).toBe(true);
+	const setup = wrapper.get("#setup-steps");
+	expect(setup.text()).not.toContain("reviews.tartan.rawkode.academy");
+	await setup.get('input[type="checkbox"]').setValue(true);
+	expect(setup.text()).toContain("reviews.tartan.rawkode.academy");
+	expect(setup.text()).toContain("delivery.tartan.rawkode.academy");
+	await setup.get('input[type="checkbox"]').setValue(false);
+	expect(setup.text()).not.toContain("delivery.tartan.rawkode.academy");
 });
 
 test.each([
@@ -212,6 +219,24 @@ test.each([
 	}
 	await settleUntil(() => wrapper.text().includes(second));
 	expect(wrapper.text()).toContain(second);
+});
+
+test("a change links to affected projects and shows files outside their roots", async () => {
+	const state = sampleState();
+	state.orgs.get("acme")!.repos.get("api")!.projects = ["docs", "src"].map((root) => ({
+		name: root, displayName: root.toUpperCase(), group: "Academy", root, sha: tip!.sha, installations: [],
+	}));
+	const { calls } = gateway(state);
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${tip!.sha}`);
+	await settleUntil(() => wrapper.find("[data-testid=project-impact]").exists());
+	const impact = wrapper.get("[data-testid=project-impact]");
+	expect(impact.text()).toContain("DOCS");
+	expect(impact.text()).not.toContain("SRC");
+	expect(impact.text()).toContain("1 outside projects");
+	expect(impact.get("a").attributes("href")).toBe("/acme/api/-/p/docs");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/commits/${tip!.sha}/impact`);
+	wrapper.unmount();
 });
 
 test("a project overview scopes the files and history to its current directory", async () => {

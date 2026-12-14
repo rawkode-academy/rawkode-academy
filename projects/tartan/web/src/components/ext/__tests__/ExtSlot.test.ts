@@ -20,7 +20,7 @@ const mountSlot = async (props: { slot: string; view?: ViewContext }) => {
 test("an issue's panels: the fixture's, rendered for that issue", async () => {
 	const w = await mountSlot({ slot: "entity.panel:issue", view: { entity: { kind: "issue", id: "1" } } });
 	await settleUntil(() => w.text().includes("Fixture panel"));
-	expect(w.findAll("section[aria-label]").map((s) => s.attributes("aria-label"))).toEqual(["Fixture"]);
+	expect(w.findAll("section[aria-label]").map((s) => s.attributes("aria-label"))).toEqual(["Fixture", "Linked reviews", "Delivery"]);
 	expect(w.text()).toContain("entity.panel:issue");
 	expect(w.text()).toContain("issue:1");
 });

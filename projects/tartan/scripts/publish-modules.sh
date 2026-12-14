@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Publishes the first-party CUE modules a forge's deployment lists (`modules`, see Deploying):
-# tartan.rawkode.academy/types, then Issues, Kanban and OpenSpec with their packages inside, built by
+# tartan.rawkode.academy/types, then Issues, Kanban, OpenSpec, Reviews and Delivery with their packages inside, built by
 # scripts/build-extension.sh. Each goes to <registry>/<module path>, tagged with its version
 # (types: TYPES_VERSION; an extension: its tartan.json's), and a version the registry already
 # holds is left as it is, so a module version, once published, never changes.
@@ -16,7 +16,7 @@ set -euo pipefail
 registry="${1:?usage: scripts/publish-modules.sh <registry>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cue="${CUE_BIN:-cue}"
-types_version="${TYPES_VERSION:-v0.2.0}"
+types_version="${TYPES_VERSION:-v0.2.1}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 scheme=https
@@ -55,7 +55,7 @@ publish() {
 }
 
 publish "$root/cue/types" "$types_version"
-for extension in issues kanban openspec; do
+for extension in issues kanban openspec reviews delivery; do
 	"$root/scripts/build-extension.sh" "$root/extensions/$extension" "$work/$extension" >/dev/null
 	publish "$work/$extension" "v$(jq -r .version "$work/$extension/tartan.json")"
 done

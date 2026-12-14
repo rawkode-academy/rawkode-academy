@@ -11,7 +11,7 @@ sidebar:
 // cue.mod/module.cue
 module: "example.com/acme-api"
 language: version: "v0.14.1"
-deps: "tartan.rawkode.academy/types@v0": v: "v0.2.0"
+deps: "tartan.rawkode.academy/types@v0": v: "v0.2.1"
 ```
 
 ```cue
@@ -24,6 +24,8 @@ let status = types.#Select & {options: ["todo", "doing", "done"], labels: todo: 
 ```
 
 ## Versions
+
+`v0.2.1` checks short and long text defaults against their configured `maxLength` on CUE 0.18 and 0.17.1. For example, a two-character field accepts `"é🐙"` and rejects `"abc"`. Without a local limit the type-wide limit still applies. Issues `v0.11.1` and Kanban `v0.4.3` depend on this version. Existing repositories keep their pinned versions until they update their module.
 
 `v0.2.0` identifies people by forge account id or [ATProto](https://atproto.com) DID: it adds `#AccountID`, `#DID` and `#Signing`, and `#Person` values are account ids or DIDs. A configuration written for `v0.1.0`, whose person values were free-form principal ids such as `usr_dev`, does not evaluate against `v0.2.0` until its person defaults are account ids or DIDs. `v0.1.0` stays published unchanged, so a repository that pins it keeps evaluating as before.
 
@@ -110,7 +112,7 @@ types.#Signing & {require: [{refs: ["refs/heads/main"], signers: []}]} // signer
 
 ## Checking the module
 
-`cue/types/test.sh` evaluates every case in `cue/types/testdata/valid` and expects every case in `cue/types/testdata/invalid` to fail. It also checks the value vectors Issues shares (`extensions/issues/testdata/property-values.json`): each value Issues accepts must be a valid `default` in CUE and each value it refuses must not, so a default the module accepts is always a value Issues stores. The vectors are checked against the version of the module Issues depends on: while Issues pins `v0.1.0`, that is the copy of `v0.1.0` kept in `cue/types/testdata/v0.1.0`, a nested module that is not published with the current one.
+`cue/types/test.sh` evaluates every case in `cue/types/testdata/valid` and expects every case in `cue/types/testdata/invalid` to fail. It also checks the value vectors Issues shares (`extensions/issues/testdata/property-values.json`): each value Issues accepts must be a valid `default` in CUE and each value it refuses must not, so a default the module accepts is always a value Issues stores. The vectors use the version of the types module pinned by Issues. The nested module in `cue/types/testdata/v0.1.0` keeps the older schema available for compatibility checks.
 
 ```sh
 CUE_BIN=cue cue/types/test.sh

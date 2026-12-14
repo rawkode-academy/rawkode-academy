@@ -23,9 +23,12 @@ import { iconFor } from "../lib/icons.ts";
 import { moduleCue, pushCommands, tartanCue } from "../lib/onboarding.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { client } from "../lib/client.ts";
-import { useResource } from "../lib/resource.ts";
+import { useResource, type Resource } from "../lib/resource.ts";
+import type { Refs } from "../lib/code.ts";
+import type { ConfigStatus } from "../lib/types.ts";
 import { cueRegistry, gatewayOrigin, gitHostToken, settings } from "../lib/settings.ts";
 
+const props = defineProps<{ config: Resource<ConfigStatus>; refs: Resource<Refs> }>();
 const { org, repo, info, extensions, contributions, refreshExtensions } = useRepo();
 
 const registry = computed(() => cueRegistry(gatewayOrigin()));
@@ -42,6 +45,8 @@ const configured = computed(() => (extensions.data.value?.length ?? 0) > 0);
 /** Whether the repository has code to show; the setup steps fold away once it is configured. */
 const hasCode = ref(false);
 const setupOpen = ref(true);
+const includeDelivery = ref(false);
+watch([org, repo], () => { includeDelivery.value = false; });
 watch([configured, hasCode], ([isConfigured, withCode]) => {
 	setupOpen.value = !(isConfigured && withCode);
 }, { immediate: true });
@@ -55,7 +60,7 @@ const signatures: SignatureSources = (() => {
 	const watched = [org, repo, () => settings.sandbox];
 	return {
 		branches: useResource((signal) => client.branchSignatures(org.value, repo.value, signal), watched),
-		config: useResource((signal) => client.configStatus(org.value, repo.value, signal), watched),
+		config: props.config,
 	};
 })();
 
@@ -145,7 +150,7 @@ const styles = {
 	</div>
 	<div :class="styles.grid">
 		<div :class="styles.main">
-			<RepoCodeSummary :org="org" :repo="repo" @code="hasCode = $event" />
+			<RepoCodeSummary :org="org" :repo="repo" :refs="props.refs" @code="hasCode = $event" />
 			<section :class="cardStyles.root" aria-labelledby="setup-title">
 				<div :class="cardStyles.header">
 					<h2 id="setup-title" :class="cardStyles.title">
@@ -184,7 +189,14 @@ const styles = {
 					</div>
 					<div :class="styles.step">
 						<div :class="styles.stepHead"><span :class="stepNumber()">2</span> Install Issues and a Kanban board</div>
-						<CodeBlock filename="tartan.cue" :code="tartanCue()" />
+						<label :class="styles.stepHead">
+							<input v-model="includeDelivery" type="checkbox" />
+							Include Reviews and Delivery
+						</label>
+						<p v-if="includeDelivery" :class="styles.note">
+							Claim issues, review pushed commits and track release results. Your forge must offer both extensions.
+						</p>
+						<CodeBlock filename="tartan.cue" :code="tartanCue(includeDelivery)" />
 						<p :class="styles.note">
 							A board's <code>columns</code> must be one of Issues' select properties, so a typo fails
 							<code>cue export</code> before it reaches the forge.

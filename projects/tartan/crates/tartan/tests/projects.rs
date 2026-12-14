@@ -131,6 +131,46 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         .collect();
     assert_eq!(roots, vec![("api", "services/api"), ("site", "site")]);
 
+    let completed = async |commit: &str| {
+        forge
+            .until(
+                "project index at checked commit",
+                async || forge.get(&format!("{REPO}/config/status")).await.1,
+                |status| {
+                    status["projects"]["commit"] == commit
+                        && status["projects"]["state"] != "pending"
+                },
+            )
+            .await["projects"]
+            .clone()
+    };
+    let source = projects[0]["sha"].as_str().expect("source commit");
+    let checked = completed(source).await;
+    assert_eq!(checked["state"], "ready", "{checked}");
+    assert_eq!(checked["count"], 2);
+    assert_eq!(checked["mapCommit"], source);
+    let (_, page) = forge.get(&format!("{REPO}/events?latest=true&n=20")).await;
+    assert!(
+        page["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .any(|event| event["type"] == "projects.indexed"
+                && event["data"]["count"] == 2
+                && event["data"]["sha"] == source),
+        "{page}"
+    );
+
+    // A code-only change verifies the map without changing its provenance.
+    let same = files(true);
+    let mut same: Vec<_> = same.iter().map(|(p, c)| (*p, c.as_str())).collect();
+    same.push(("README.md", "A new readme."));
+    let next = forge.push_files("acme/mono", &same).await;
+    let reused = completed(&next).await;
+    assert_eq!(reused["state"], "ready", "{reused}");
+    assert_eq!(reused["mapCommit"], source);
+    assert_ne!(source, next);
+
     // The repository has Issues; every project takes Issues from the defaults, and api adds
     // Kanban in its own package.
     let installed = async |project: &str| {
@@ -168,6 +208,38 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         .await;
     assert_eq!(status, 404, "site has no Kanban");
 
+    // Discovery is installation scoped. A read-only call cannot be tricked into writing
+    // by a stale or malicious client, even with this test's owner token.
+    let (status, site_tools) = forge.get(&scoped("site", "tools")).await;
+    assert_eq!(status, 200, "{site_tools}");
+    let tools = site_tools.as_array().expect("tools");
+    assert!(tools.iter().all(|t| t["extension"] == ISSUES_ID));
+    let list = tools.iter().find(|t| t["name"] == "list").expect("list");
+    assert_eq!(list["access"], "read");
+    let pin = list["pin"].as_str().expect("pin");
+    let path = tool("site", ISSUES_ID, "list");
+    let (status, response) = forge
+        .post(&format!("{path}?tool_pin={pin}&read_only=true"), json!({}))
+        .await;
+    assert_eq!(status, 200, "{response}");
+    let (status, _) = forge
+        .post(&format!("{path}?tool_pin=wrong"), json!({}))
+        .await;
+    assert_eq!(status, 409);
+    let (status, _) = forge
+        .post(
+            &format!("{}?read_only=true", tool("site", ISSUES_ID, "create")),
+            json!({"title":"Must not create"}),
+        )
+        .await;
+    assert_eq!(status, 403);
+    let (status, _) = forge
+        .get(&scoped("site", &format!("extensions/{KANBAN_ID}/events")))
+        .await;
+    assert_eq!(status, 404);
+    let (status, _) = forge.get(&scoped("nope", "tools")).await;
+    assert_eq!(status, 404);
+
     // Each project's Issues is its own: numbers start again, and the defaults' property applies.
     let api_issue = forge
         .ok(
@@ -187,6 +259,43 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         )
         .await;
     assert_eq!(site_issue["issue"]["number"], 1, "{site_issue}");
+
+    forge
+        .until(
+            "both projects report one open issue without counting repository issues",
+            async || forge.get(&format!("{REPO}/projects")).await.1,
+            |rows| rows[0]["open_issues"] == 1 && rows[1]["open_issues"] == 1,
+        )
+        .await;
+    let events = |project: &str| scoped(project, &format!("extensions/{ISSUES_ID}/events"));
+    let (status, page) = forge.get(&format!("{}?n=1", events("site"))).await;
+    assert_eq!(status, 200, "{page}");
+    assert!(
+        page["events"][0]["type"]
+            .as_str()
+            .is_some_and(|t| t.ends_with("issue.created")),
+        "{page}"
+    );
+    assert!(page["events"][0].get("data").is_none());
+    let resume = format!(
+        "?after={}&source={}",
+        page["after"],
+        page["source"].as_str().expect("source")
+    );
+    let (status, next) = forge.get(&format!("{}{resume}", events("site"))).await;
+    assert_eq!(status, 200);
+    assert_eq!(next["events"], json!([]));
+    let (status, _) = forge.get(&format!("{}{resume}", events("api"))).await;
+    assert_eq!(
+        status, 409,
+        "a different installation cannot reuse a cursor"
+    );
+    let (status, repo_events) = forge.get(&format!("{REPO}/events?n=1&latest=true")).await;
+    assert_eq!(status, 200);
+    assert!(
+        repo_events["events"][0].get("data").is_some(),
+        "{repo_events}"
+    );
 
     // api's Kanban hears api's Issues only.
     let board = forge
@@ -310,4 +419,23 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
             |list| list["issues"].as_array().is_some_and(|i| i.len() == 2),
         )
         .await;
+
+    // One malformed project must be visible without hiding the working installations.
+    same.push(("broken/env.cue", "package cuenv\nname: \"NOT-VALID\"\n"));
+    let broken = forge.push_files("acme/mono", &same).await;
+    let partial = completed(&broken).await;
+    assert_eq!(partial["state"], "partial", "{partial}");
+    assert_eq!(partial["count"], 2);
+    assert_eq!(partial["problemCount"], 1);
+    assert!(
+        partial["problems"][0]
+            .as_str()
+            .is_some_and(|s| s.contains("broken"))
+    );
+    same.push(("notes.md", "No CUE changes."));
+    let retry = forge.push_files("acme/mono", &same).await;
+    let rechecked = completed(&retry).await;
+    assert_eq!(rechecked["state"], "partial");
+    assert_eq!(rechecked["problems"], partial["problems"]);
+    assert_eq!(rechecked["mapCommit"], broken);
 }

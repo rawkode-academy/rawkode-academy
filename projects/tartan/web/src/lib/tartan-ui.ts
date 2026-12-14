@@ -81,7 +81,7 @@ export interface InputNode extends FieldBase {
 	t: "input";
 	value?: string;
 	placeholder?: string;
-	inputType?: "text" | "number" | "date" | "url";
+	inputType?: "text" | "number" | "date" | "url" | "account";
 }
 export interface TextareaNode extends FieldBase { t: "textarea"; value?: string; placeholder?: string }
 export interface SelectNode extends FieldBase {

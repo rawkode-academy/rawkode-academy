@@ -231,6 +231,7 @@ fn read_token(name: &str) -> TokenRequest {
     TokenRequest {
         name: name.to_owned(),
         scopes: vec![TokenScope::Read],
+        tool_grant: None,
         repos: None,
         expires_in_days: 30,
     }
@@ -790,6 +791,7 @@ async fn tokens(world: &World) -> Vec<String> {
     assert_eq!(
         authenticated.credential,
         Credential::Token {
+            tool_grant: None,
             id: created.token.id.clone(),
             scopes: vec![TokenScope::Read],
             repos: Some(vec!["acme/web".into(), "tools/*".into()]),

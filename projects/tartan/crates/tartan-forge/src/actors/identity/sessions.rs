@@ -218,7 +218,7 @@ async fn authenticate_token(
 ) -> Result<Option<Authenticated>> {
     let result = tx
         .execute(
-            "SELECT id, account, scopes, repos, expires_at, last_used_at, revoked_at FROM tokens
+            "SELECT id, account, scopes, repos, expires_at, last_used_at, revoked_at, tool_grant FROM tokens
              WHERE secret_sha256 = ?",
             Some(vec![param_blob(digest)]),
         )
@@ -251,7 +251,14 @@ async fn authenticate_token(
         name: facts.name,
         did: facts.did,
         references: facts.references,
-        credential: Credential::Token { id, scopes, repos },
+        credential: Credential::Token {
+            id,
+            scopes,
+            repos,
+            tool_grant: optional_text(row, 7)?
+                .map(|grant| serde_json::from_str(&grant))
+                .transpose()?,
+        },
     }))
 }
 

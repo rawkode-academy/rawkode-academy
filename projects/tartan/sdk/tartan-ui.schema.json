@@ -827,6 +827,7 @@
 				},
 				"inputType": {
 					"enum": [
+						"account",
 						"text",
 						"number",
 						"date",

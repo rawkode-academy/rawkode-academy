@@ -125,6 +125,17 @@ impl Forge {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ForgeError> {
+        self.send_bounded(method, path, body, usize::MAX).await
+    }
+
+    /// As `send`, with a byte limit for untrusted responses sent over stdio.
+    pub async fn send_bounded(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        limit: usize,
+    ) -> Result<Value, ForgeError> {
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.origin))
@@ -135,7 +146,7 @@ impl Forge {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request.send().await.map_err(|error| ForgeError {
+        let mut response = request.send().await.map_err(|error| ForgeError {
             status: None,
             message: format!(
                 "the forge {} could not be reached: {}",
@@ -150,7 +161,21 @@ impl Forge {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse().ok());
-        let bytes = response.bytes().await.unwrap_or_default();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| ForgeError {
+            status: Some(status),
+            message: "incomplete forge response".to_owned(),
+            retry_after,
+        })? {
+            if chunk.len() > limit - bytes.len() {
+                return Err(ForgeError {
+                    status: Some(status),
+                    message: "forge response too large; narrow the request".to_owned(),
+                    retry_after,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if status.is_success() {
             return Ok(value);

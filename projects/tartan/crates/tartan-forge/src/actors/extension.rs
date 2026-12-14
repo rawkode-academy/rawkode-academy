@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 
 use crate::Envelope;
 use crate::actors::{Destroy, apply_schema, key_id};
-use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
+use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
 use crate::extensions::Loaded;
 use crate::outbox::{Flush, Outbox, SubscriberSource};
 use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA};
@@ -193,6 +193,14 @@ impl Caller {
 /// Calls one of the extension's tools.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallTool {
+    /// Optional `<installation_id>.<digest>` from discovery. Checked while holding the call
+    /// lock so an upgrade or replacement cannot silently change a tool's contract.
+    #[serde(default)]
+    pub pin: Option<String>,
+    /// One additional operation approved by the gateway for a read token.
+    /// Never pass that extra right on to another installation.
+    #[serde(default)]
+    pub granted: bool,
     /// The tool.
     pub tool: String,
     /// Its JSON arguments.
@@ -351,6 +359,7 @@ impl Actor for Extension {
         DeliverEvents,
         Timer,
         ReadEvents,
+        ReadRecentEvents,
         Flush,
         PushOpenIssues,
         Destroy,
@@ -502,9 +511,11 @@ impl Extension {
         &self,
         ctx: &Ctx<Self>,
         spec: &InstallationSpec,
+        viewer: &Caller,
         outcome: CallOutcome<String>,
     ) -> Result<CallReply> {
-        self.apply_effects(ctx, spec, outcome.effects).await?;
+        self.apply_effects(ctx, spec, Some(viewer), outcome.effects)
+            .await?;
         Ok(match outcome.result {
             Ok(json) => match serde_json::from_str(&json) {
                 Ok(value) => CallReply::Ok(value),
@@ -521,6 +532,7 @@ impl Extension {
         &self,
         ctx: &Ctx<Self>,
         spec: &InstallationSpec,
+        viewer: Option<&Caller>,
         effects: Vec<Effect>,
     ) -> Result<()> {
         let mut emitted = Vec::new();
@@ -537,17 +549,22 @@ impl Extension {
                         continue;
                     }
                     let subject = subject.map(|s| json!({ "kind": s.kind, "id": s.id }));
-                    emitted.push((
-                        format!("x.{}.{kind}", spec.extension_id),
-                        json!({
-                            "installation_id": self.id,
-                            "parent_id": spec.parent_id,
-                            "repo_id": spec.repo_id,
-                            "path": spec.path,
-                            "subject": subject,
-                            "data": serde_json::from_str::<Value>(&data)?,
-                        }),
-                    ));
+                    let mut envelope = json!({
+                        "installation_id": self.id,
+                        "parent_id": spec.parent_id,
+                        "repo_id": spec.repo_id,
+                        "path": spec.path,
+                        "subject": subject,
+                        "data": serde_json::from_str::<Value>(&data)?,
+                    });
+                    // Inbox metadata is derived from the host's authenticated caller
+                    // and installed scope, never an extension-supplied actor or URL.
+                    if let Some(viewer) = viewer
+                        && let Some(notice) = inbox_notice(&envelope, viewer, spec)
+                    {
+                        envelope["notice"] = notice;
+                    }
+                    emitted.push((format!("x.{}.{kind}", spec.extension_id), envelope));
                 }
                 Effect::SetTimer { key, at_ms } => {
                     let args = rivetkit::action::encode_positional(&Timer { key })?;
@@ -641,7 +658,8 @@ impl Handler<Init> for Extension {
                 };
                 bail!("{} init failed ({kind}): {message}", spec.extension_id);
             }
-            self.apply_effects(&ctx, &spec, outcome.effects).await?;
+            self.apply_effects(&ctx, &spec, None, outcome.effects)
+                .await?;
         }
         ctx.sql()
             .execute(
@@ -706,6 +724,42 @@ impl Handler<PushOpenIssues> for Extension {
         push_open_issues_later(&ctx, &self.id);
         Ok(())
     }
+}
+
+/// Project only the explicit notification text and the entity reference.
+/// System events and timers have no viewer and cannot address an inbox.
+fn inbox_notice(envelope: &Value, viewer: &Caller, spec: &InstallationSpec) -> Option<Value> {
+    let payload = envelope.get("data")?;
+    let notify = payload.get("notify")?.as_array()?;
+    let summary = payload.get("summary")?.as_str()?.trim();
+    if summary.is_empty() || notify.is_empty() {
+        return None;
+    }
+    let actor = match viewer.kind {
+        CallerKind::User => viewer.id.as_str(),
+        CallerKind::Agent => viewer.on_behalf_of.as_deref()?,
+        CallerKind::Ext => return None,
+    };
+    if !tartan_identity_api::is_account_id(actor) {
+        return None;
+    }
+    let recipients: Vec<_> = notify
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|id| tartan_identity_api::is_account_id(id) && *id != actor)
+        .take(crate::actors::inbox::NOTIFY_MAX)
+        .collect();
+    if recipients.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "notify": recipients,
+        "actor": actor,
+        "extension": spec.extension_id,
+        "project": spec.project.as_ref().map(|p| &p.name),
+        "id": envelope["subject"]["id"].as_str().filter(|s| s.len() <= 128),
+        "summary": summary.chars().take(320).collect::<String>(),
+    }))
 }
 
 /// The open-issue row an extension event carries, if it is an issue snapshot: `issue.created`
@@ -866,10 +920,31 @@ impl Handler<CallTool> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallTool) -> Result<CallReply> {
         let _call = self.calls.lock().await;
         let (spec, loaded) = self.installed(&ctx).await?;
+        if let Some(pin) = &action.pin
+            && *pin != format!("{}.{}", spec.installation_id, spec.digest)
+        {
+            return Ok(CallReply::Failed {
+                kind: "conflict".to_owned(),
+                message: "installation changed; list tools again".to_owned(),
+            });
+        }
         let mut context = slot_context(&spec, &action.viewer);
-        grant(&mut context, &action.rights);
-        let level = Right::level(&action.rights);
         let declared = declared_tool_access(&loaded.package.manifest.raw, &action.tool);
+        // Keep the token's actual rights intact for nested calls. Augment only the
+        // pinned outer tool after checking the immutable manifest under this lock.
+        let mut local = action.rights.clone();
+        if action.granted {
+            if action.pin.is_none()
+                || action.viewer.kind != CallerKind::Agent
+                || action.rights != ["read"]
+                || declared == Right::Read
+            {
+                return Ok(refusal("denied", "invalid tool grant".into()));
+            }
+            local.push(declared.as_str().into());
+        }
+        grant(&mut context, &local);
+        let level = Right::level(&local);
         if declared > level {
             let message = match level {
                 Right::Participate => format!(
@@ -903,7 +978,7 @@ impl Handler<CallTool> for Extension {
                 .call_tool(env, &action.tool, &action.args.to_string(), &context)
                 .await?
         };
-        self.reply(&ctx, &spec, outcome).await
+        self.reply(&ctx, &spec, &action.viewer, outcome).await
     }
 }
 
@@ -940,7 +1015,7 @@ impl Handler<Render> for Extension {
             .component
             .render(env, &target.renderer, &context, &action.props.to_string())
             .await?;
-        let reply = self.reply(&ctx, &spec, outcome).await?;
+        let reply = self.reply(&ctx, &spec, &action.viewer, outcome).await?;
         Ok(checked_document(reply, contributes))
     }
 }
@@ -999,7 +1074,7 @@ impl Handler<Act> for Extension {
             .component
             .on_action(env, &action.action, &action.payload.to_string(), &context)
             .await?;
-        let reply = self.reply(&ctx, &spec, outcome).await?;
+        let reply = self.reply(&ctx, &spec, &action.viewer, outcome).await?;
         Ok(checked_action_result(reply, contributes))
     }
 }
@@ -1025,27 +1100,29 @@ impl Handler<Badges> for Extension {
         let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
         env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, read_rights());
         let outcome = loaded.component.badges(env, &context).await?;
-        Ok(match self.reply(&ctx, &spec, outcome).await? {
-            CallReply::Ok(Value::Object(values)) => {
-                let declared: Vec<&str> = contributes
-                    .slots
-                    .iter()
-                    .filter_map(|s| s.badge.as_deref())
-                    .collect();
-                let kept = values
-                    .into_iter()
-                    .filter(|(key, value)| {
-                        declared.contains(&key.as_str())
-                            && (value.is_number()
-                                || value.is_null()
-                                || value.as_str().is_some_and(|s| s.chars().count() <= 16))
-                    })
-                    .collect();
-                CallReply::Ok(Value::Object(kept))
-            }
-            CallReply::Ok(_) => refusal("internal", "badges returns an object".to_owned()),
-            failed => failed,
-        })
+        Ok(
+            match self.reply(&ctx, &spec, &action.viewer, outcome).await? {
+                CallReply::Ok(Value::Object(values)) => {
+                    let declared: Vec<&str> = contributes
+                        .slots
+                        .iter()
+                        .filter_map(|s| s.badge.as_deref())
+                        .collect();
+                    let kept = values
+                        .into_iter()
+                        .filter(|(key, value)| {
+                            declared.contains(&key.as_str())
+                                && (value.is_number()
+                                    || value.is_null()
+                                    || value.as_str().is_some_and(|s| s.chars().count() <= 16))
+                        })
+                        .collect();
+                    CallReply::Ok(Value::Object(kept))
+                }
+                CallReply::Ok(_) => refusal("internal", "badges returns an object".to_owned()),
+                failed => failed,
+            },
+        )
     }
 }
 
@@ -1074,7 +1151,8 @@ impl Handler<DeliverEvents> for Extension {
             {
                 Ok(outcome) => match outcome.result {
                     Ok(()) => {
-                        self.apply_effects(&ctx, &spec, outcome.effects).await?;
+                        self.apply_effects(&ctx, &spec, None, outcome.effects)
+                            .await?;
                         None
                     }
                     Err(error) => match failed(error) {
@@ -1132,13 +1210,29 @@ impl Handler<Timer> for Extension {
         if let Err(error) = &outcome.result {
             tracing::warn!(installation = %self.id, key = %action.key, ?error, "on-timer failed");
         }
-        self.apply_effects(&ctx, &spec, outcome.effects).await
+        self.apply_effects(&ctx, &spec, None, outcome.effects).await
     }
 }
 
 impl Handler<ReadEvents> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
         read(ctx.sql(), &self.outbox_source(), action.after, action.limit).await
+    }
+}
+
+impl Handler<ReadRecentEvents> for Extension {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ReadRecentEvents,
+    ) -> Result<Vec<Envelope>> {
+        read_recent(
+            ctx.sql(),
+            &self.outbox_source(),
+            action.before,
+            action.limit,
+        )
+        .await
     }
 }
 
@@ -1209,11 +1303,14 @@ fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
         rights: Vec::new(),
         route: Vec::new(),
         mode: InstallMode::Enforce,
-        // The project the installation is on, for an installation on one.
-        extra: spec
-            .project
-            .as_ref()
-            .map(|project| serde_json::json!({ "project": project }).to_string()),
+        // Extension links must come from the installed path, never a caller's view props.
+        extra: Some(
+            serde_json::json!({
+                "repositoryPath": spec.path,
+                "project": spec.project,
+            })
+            .to_string(),
+        ),
     }
 }
 
@@ -1450,6 +1547,8 @@ impl ToolCaller for InstallationCaller {
                 GetOptions::default(),
             )?
             .send(CallTool {
+                pin: None,
+                granted: false,
                 tool: tool.to_owned(),
                 args,
                 viewer: self.viewer.clone(),
@@ -1574,6 +1673,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn notices_use_the_real_caller_and_scope_and_exclude_private_fields() {
+        let account = "acct_01jdzx3v6q8k9m2n4p5r7s8t9w";
+        let other = "acct_01jdzx3v6q8k9m2n4p5r7s8t9x";
+        let agent = Caller::agent("reviewer", account);
+        let mut event = json!({"subject":{"kind":"review","id":"assignment"},
+            "data":{"actor":other,"project":"wrong","summary":"Please review",
+            "notify":[account,other,"unknown"],"body":"private feedback","url":"https://example.org"}});
+        let notice = inbox_notice(&event, &agent, &spec()).expect("notification");
+        assert_eq!(
+            notice,
+            json!({"notify":[other],"actor":account,"extension":"x.example",
+            "project":null,"id":"assignment","summary":"Please review"})
+        );
+        assert!(inbox_notice(&event, &Caller::user("guest"), &spec()).is_none());
+        event["data"]["notify"] = json!([account]);
+        assert!(inbox_notice(&event, &agent, &spec()).is_none());
+    }
+
     fn contributes() -> Contributes {
         Contributes::parse(Some(&json!({
             "pages": [{"id": "board", "route": "boards/:board?", "title": "Boards"}],
@@ -1621,7 +1739,10 @@ mod tests {
             vec![("board".to_owned(), "triage".to_owned())]
         );
         assert_eq!(context.rights, vec!["read".to_owned(), "write".to_owned()]);
-        assert_eq!(context.extra.as_deref(), Some(r#"{"role":"owner"}"#));
+        let extra: Value =
+            serde_json::from_str(context.extra.as_deref().expect("extra")).expect("JSON");
+        assert_eq!(extra["role"], "owner");
+        assert_eq!(extra["repositoryPath"], "acme/web");
         assert_eq!(context.repo.as_deref(), Some("repo"));
         assert_eq!(context.git_ref, None, "repo.tab provides no ref");
         let missing = ViewContext {

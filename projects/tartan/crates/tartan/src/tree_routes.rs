@@ -44,6 +44,10 @@ pub enum Resource {
     Node,
     /// `-/extensions`: a repository's installations.
     Extensions,
+    /// `-/tools`: the installed tools this caller may use.
+    Tools,
+    /// `-/events`: the repository log, or `-/extensions/<extension>/events` for one installation.
+    Events(Option<String>),
     /// `-/contributions`: the UI its installations contribute.
     Contributions,
     /// `-/extensions/<extension>/<call>/<name>`: a tool, render or action call.
@@ -55,6 +59,8 @@ pub enum Resource {
         /// The tool, slot or action.
         name: String,
     },
+    /// `-/commits/<sha>/impact`: direct cuenv project ownership of changed paths.
+    Impact(String),
     /// `-/commits/<sha>/signature`.
     Signature(String),
     /// `-/commits/<sha>/signature/recheck`.
@@ -135,8 +141,7 @@ pub fn parse(uri_path: &str, query: Option<&str>) -> Option<TreeTarget> {
     })
 }
 
-/// A repository resource, perhaps below `projects/<name>/`: a project scopes the installation
-/// resources (installations, contributions and calls) and nothing else.
+/// A project scopes installations, tools, their events, and direct path ownership.
 fn parse_scoped(raw: &[&str]) -> Option<(Option<String>, Resource)> {
     match raw {
         ["projects"] => Some((None, Resource::Projects)),
@@ -145,6 +150,9 @@ fn parse_scoped(raw: &[&str]) -> Option<(Option<String>, Resource)> {
             let name = project_name(name)?;
             match parse_resource(rest)? {
                 resource @ (Resource::Extensions
+                | Resource::Impact(_)
+                | Resource::Tools
+                | Resource::Events(Some(_))
                 | Resource::Contributions
                 | Resource::ExtensionCall { .. }
                 | Resource::MoveIssue(_)) => Some((Some(name), resource)),
@@ -180,6 +188,9 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
     let parts: Vec<&str> = decoded.iter().map(String::as_str).collect();
     Some(match parts.as_slice() {
         ["extensions"] => Resource::Extensions,
+        ["tools"] => Resource::Tools,
+        ["events"] => Resource::Events(None),
+        ["extensions", id, "events"] => Resource::Events(Some((*id).to_owned())),
         ["contributions"] => Resource::Contributions,
         [
             "extensions",
@@ -191,6 +202,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
             call: (*call).to_owned(),
             name: (*name).to_owned(),
         },
+        ["commits", sha, "impact"] => Resource::Impact((*sha).to_owned()),
         ["commits", sha, "signature"] => Resource::Signature((*sha).to_owned()),
         ["commits", sha, "signature", "recheck"] => Resource::Recheck((*sha).to_owned()),
         ["proofs", sha256] => Resource::Proof((*sha256).to_owned()),
@@ -273,7 +285,10 @@ struct TreeQuery {
     ref_name: Option<String>,
     /// The activity page's cursor: events before this sequence number.
     before: Option<u64>,
-    /// The activity page's size.
+    /// An agent can bind a call to a specific installation and package and reduce its rights.
+    tool_pin: Option<String>,
+    read_only: Option<bool>,
+    /// The event page's size.
     n: Option<u32>,
 }
 
@@ -449,6 +464,14 @@ async fn handle(
                 .await
                 .map(IntoResponse::into_response)
         }
+        (Resource::Tools, true) => crate::extension_routes::tools(state, principal, &repo, project)
+            .await
+            .map(IntoResponse::into_response),
+        (Resource::Events(extension), true) => {
+            crate::activity_routes::events(state, &repo, scope, extension.as_deref(), raw_query)
+                .await
+                .map(IntoResponse::into_response)
+        }
         (Resource::Contributions, true) => timing
             .stage(
                 "contributions",
@@ -486,6 +509,18 @@ async fn handle(
                 serde_json::from_slice(&body)
                     .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?
             };
+            let mut caller = principal.clone();
+            if query.read_only == Some(true) {
+                if call != "tools" || !caller.rights.read {
+                    return Err(ApiError::Forbidden(
+                        "read-only tool access required".to_owned(),
+                    ));
+                }
+                caller.rights = crate::Rights {
+                    read: true,
+                    ..crate::Rights::NONE
+                };
+            }
             timing
                 .stage(
                     "extension_render",
@@ -494,12 +529,21 @@ async fn handle(
                         &repo,
                         scope,
                         extension,
-                        call,
-                        name.clone(),
+                        crate::extension_routes::Operation {
+                            kind: call,
+                            name: name.clone(),
+                            pin: query.tool_pin,
+                            allow_grant: query.read_only != Some(true),
+                        },
                         input,
-                        principal,
+                        &caller,
                     ),
                 )
+                .await
+                .map(IntoResponse::into_response)
+        }
+        (Resource::Impact(sha), true) => {
+            crate::project_routes::impact(state, &repo, sha, target.project.as_deref())
                 .await
                 .map(IntoResponse::into_response)
         }
@@ -879,6 +923,23 @@ mod tests {
             }
         );
         let scoped = |text: &str| at(text).map(|t| (t.project, t.resource));
+        assert_eq!(
+            scoped("/-/api/tree/a/-/projects/web/tools"),
+            Some((Some("web".into()), Resource::Tools))
+        );
+        assert_eq!(
+            scoped("/-/api/tree/a/-/events"),
+            Some((None, Resource::Events(None)))
+        );
+        assert_eq!(
+            scoped("/-/api/tree/a/-/projects/web/extensions/issues/events"),
+            Some((Some("web".into()), Resource::Events(Some("issues".into()))))
+        );
+        assert_eq!(scoped("/-/api/tree/a/-/projects/web/events"), None);
+        assert_eq!(
+            scoped("/-/api/tree/a/-/projects/web/commits/abc/impact"),
+            Some((Some("web".into()), Resource::Impact("abc".into())))
+        );
         assert_eq!(
             scoped("/-/api/tree/a/-/projects/web/extensions"),
             Some((Some("web".to_owned()), Resource::Extensions))

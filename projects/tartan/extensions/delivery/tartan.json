@@ -1,0 +1,583 @@
+{
+	"schema": 1,
+	"id": "delivery.tartan.rawkode.academy",
+	"name": "Delivery",
+	"description": "An event-driven queue for milestones, claims, blockers, commit reviews and reported CI and deployment outcomes.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"requires": [
+		"issues.tartan.rawkode.academy"
+	],
+	"storage": {
+		"scope": "repo",
+		"migrations": [
+			"migrations/0001_delivery.sql"
+		]
+	},
+	"subscribe": [
+		{
+			"event": "x.issues.tartan.rawkode.academy.issue.*"
+		},
+		{
+			"event": "x.reviews.tartan.rawkode.academy.review.*"
+		}
+	],
+	"permissions": {},
+	"contributes": {
+		"pages": [
+			{
+				"id": "delivery",
+				"route": "",
+				"title": "Delivery",
+				"render": "queue"
+			},
+			{
+				"id": "queue",
+				"route": "queue/:filter/:before?",
+				"title": "Work queue",
+				"render": "queue"
+			},
+			{
+				"id": "detail",
+				"route": "issue/:number/:before?",
+				"title": "Issue delivery",
+				"render": "detail"
+			}
+		],
+		"slots": [
+			{
+				"slot": "repo.tab",
+				"id": "delivery-tab",
+				"page": "delivery",
+				"icon": "project",
+				"badge": "blocked",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "queue-page",
+				"page": "queue",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "detail-page",
+				"page": "detail",
+				"right": "read"
+			},
+			{
+				"slot": "entity.panel:issue",
+				"id": "issue-delivery",
+				"title": "Delivery",
+				"icon": "project",
+				"render": "issue",
+				"right": "read"
+			}
+		],
+		"actions": [
+			{
+				"id": "plan",
+				"right": "write",
+				"description": "Set the priority, milestone and blocker. Empty strings clear the milestone or blocker.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"priority": {
+							"type": "string",
+							"enum": [
+								"urgent",
+								"normal",
+								"later"
+							]
+						},
+						"milestone": {
+							"type": "string",
+							"maxLength": 80
+						},
+						"blocker": {
+							"type": "string",
+							"maxLength": 240
+						}
+					},
+					"required": [
+						"number",
+						"version",
+						"priority",
+						"milestone",
+						"blocker"
+					]
+				},
+				"invalidates": [
+					"delivery",
+					"queue",
+					"detail",
+					"issue-delivery"
+				]
+			},
+			{
+				"id": "claim",
+				"right": "write",
+				"description": "Claim an available open issue as the authenticated caller. Fetch the latest version on conflict.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number",
+						"version"
+					]
+				},
+				"invalidates": [
+					"delivery",
+					"queue",
+					"detail",
+					"issue-delivery"
+				]
+			},
+			{
+				"id": "release",
+				"right": "write",
+				"description": "Release your own claim. A signed-in user may also release their agent’s claim.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number",
+						"version"
+					]
+				},
+				"invalidates": [
+					"delivery",
+					"queue",
+					"detail",
+					"issue-delivery"
+				]
+			},
+			{
+				"id": "report",
+				"right": "write",
+				"description": "Record a reported check or deployment against a commit using a unique HTTPS run link. This does not start a build or deploy code.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"stage": {
+							"type": "string",
+							"enum": [
+								"check",
+								"staging",
+								"production"
+							]
+						},
+						"outcome": {
+							"type": "string",
+							"enum": [
+								"success",
+								"failure",
+								"rolled_back"
+							]
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+						},
+						"url": {
+							"type": "string",
+							"maxLength": 512
+						}
+					},
+					"required": [
+						"number",
+						"version",
+						"stage",
+						"outcome",
+						"sha",
+						"url"
+					]
+				},
+				"invalidates": [
+					"delivery",
+					"queue",
+					"detail",
+					"issue-delivery"
+				]
+			}
+		],
+		"tools": [
+			{
+				"name": "summary",
+				"access": "read",
+				"description": "Count open, available and blocked issues and issues with a successful latest production report.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"open": {
+							"type": "integer"
+						},
+						"unclaimed": {
+							"type": "integer"
+						},
+						"blocked": {
+							"type": "integer"
+						},
+						"shipped": {
+							"type": "integer"
+						}
+					},
+					"required": [
+						"open",
+						"unclaimed",
+						"blocked",
+						"shipped"
+					]
+				}
+			},
+			{
+				"name": "list",
+				"access": "read",
+				"description": "List twelve issues by priority then newest first. Use unclaimed to find available work, or filter by milestone. Pass before for the next page.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"filter": {
+							"type": "string",
+							"enum": [
+								"open",
+								"unclaimed",
+								"mine",
+								"blocked",
+								"closed",
+								"shipped"
+							]
+						},
+						"milestone": {
+							"type": "string",
+							"maxLength": 80
+						},
+						"before": {
+							"type": "integer",
+							"minimum": 1
+						}
+					}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"work": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"before": {
+							"type": [
+								"integer",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"work",
+						"before"
+					]
+				}
+			},
+			{
+				"name": "get",
+				"access": "read",
+				"description": "Read one work item, its latest linked reviews and a page of its audit log. The version is required for changes.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"before": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"work": {
+							"type": "object"
+						},
+						"history": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"reviews": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"before": {
+							"type": [
+								"integer",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"work",
+						"history",
+						"reviews",
+						"before"
+					]
+				}
+			},
+			{
+				"name": "plan",
+				"access": "write",
+				"description": "Set the priority, milestone and blocker. Empty strings clear the milestone or blocker.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"priority": {
+							"type": "string",
+							"enum": [
+								"urgent",
+								"normal",
+								"later"
+							]
+						},
+						"milestone": {
+							"type": "string",
+							"maxLength": 80
+						},
+						"blocker": {
+							"type": "string",
+							"maxLength": 240
+						}
+					},
+					"required": [
+						"number",
+						"version",
+						"priority",
+						"milestone",
+						"blocker"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"work": {
+							"type": "object"
+						},
+						"changed": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"work",
+						"changed"
+					]
+				}
+			},
+			{
+				"name": "claim",
+				"access": "write",
+				"description": "Claim an available open issue as the authenticated caller. Fetch the latest version on conflict.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number",
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"work": {
+							"type": "object"
+						},
+						"changed": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"work",
+						"changed"
+					]
+				}
+			},
+			{
+				"name": "release",
+				"access": "write",
+				"description": "Release your own claim. A signed-in user may also release their agent’s claim.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number",
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"work": {
+							"type": "object"
+						},
+						"changed": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"work",
+						"changed"
+					]
+				}
+			},
+			{
+				"name": "report",
+				"access": "write",
+				"description": "Record a reported check or deployment against a commit using a unique HTTPS run link. This does not start a build or deploy code.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"stage": {
+							"type": "string",
+							"enum": [
+								"check",
+								"staging",
+								"production"
+							]
+						},
+						"outcome": {
+							"type": "string",
+							"enum": [
+								"success",
+								"failure",
+								"rolled_back"
+							]
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+						},
+						"url": {
+							"type": "string",
+							"maxLength": 512
+						}
+					},
+					"required": [
+						"number",
+						"version",
+						"stage",
+						"outcome",
+						"sha",
+						"url"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"work": {
+							"type": "object"
+						},
+						"changed": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"work",
+						"changed"
+					]
+				}
+			}
+		]
+	}
+}

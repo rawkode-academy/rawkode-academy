@@ -245,6 +245,9 @@ impl Actor for Repo {
         for column in ["display_name", "group_name"] {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
         }
+        for column in ["checked_sha", "report"] {
+            crate::actors::add_column(ctx.sql(), "project_discovery", column, "TEXT").await?;
+        }
         apply_schema(ctx.sql(), SIGNING_SCHEMA).await?;
         apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;

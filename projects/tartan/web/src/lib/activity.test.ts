@@ -16,6 +16,18 @@ group("activity lines", () => {
 		expect(deleted.sha).toBeUndefined();
 	});
 
+	it("explains a completed, partial or refused project index", () => {
+		expect(describe(event("projects.indexed", { sha, count: 75 }))).toMatchObject({
+			sha, tone: "success", text: "Indexed 75 cuenv projects",
+		});
+		expect(describe(event("projects.indexed", { sha, count: 1, problemCount: 2 }))).toMatchObject({
+			sha, tone: "warning", detail: "2 problems during discovery or configuration",
+		});
+		expect(describe(event("projects.refused", { sha, problems: ["Bad module"] }))).toMatchObject({
+			tone: "warning", detail: "Bad module",
+		});
+	});
+
 	it("tones signature checks and configuration by outcome", () => {
 		expect(describe(event("ref.signatures.checked", { ref_name: "refs/heads/main", compliant: true, objects_count: 2 }))).toMatchObject({
 			tone: "success",

@@ -106,7 +106,7 @@ const styles = {
 				:id="id"
 				v-model="text"
 				:name="props.node.name"
-				:type="props.node.inputType ?? 'text'"
+				:type="props.node.inputType === 'account' ? 'text' : props.node.inputType ?? 'text'"
 				:class="field()"
 				:required="props.node.required"
 				:placeholder="props.node.placeholder"

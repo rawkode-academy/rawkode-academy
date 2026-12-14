@@ -99,6 +99,26 @@ export const describe = (event: ActivityEvent): ActivityLine => {
 				detail: str(d.problem) || undefined,
 			};
 		}
+		case "projects.indexed": {
+			const count = num(d.count);
+			const problems = num(d.problemCount);
+			return {
+				icon: "repo", tone: problems ? "warning" : "success",
+				text: `Indexed ${count} cuenv ${count === 1 ? "project" : "projects"}`,
+				detail: problems ? `${problems} ${problems === 1 ? "problem" : "problems"} during discovery or configuration` : undefined,
+				sha: str(d.sha) || undefined,
+			};
+		}
+		case "projects.changed":
+		case "projects.refused": {
+			const rejected = event.type === "projects.refused";
+			const problems = Array.isArray(d.problems) ? d.problems.map(String) : [];
+			return {
+				icon: rejected ? "alert" : "repo", tone: rejected || problems.length ? "warning" : "neutral",
+				text: rejected ? "Project discovery failed" : "Project map updated",
+				detail: problems.join(" · ") || undefined, sha: str(d.sha) || undefined,
+			};
+		}
 		case "config.applied": {
 			const changes = Array.isArray(d.changes) ? d.changes.length : 0;
 			return {

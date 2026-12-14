@@ -29,7 +29,9 @@ on:
     - projects/tartan/rust-toolchain.toml
     - projects/tartan/rust-toolchain.toml/**
     - projects/tartan/scripts/**
+    - projects/tartan/sdk/**
     - projects/tartan/web/**
+    - projects/tartan/wit/**
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}

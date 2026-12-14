@@ -40,6 +40,7 @@
 
 pub mod account;
 pub mod calls;
+pub mod context;
 pub mod did;
 pub mod effects;
 pub mod gate;

@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { basePath } from "../../lib/contributions.ts";
 import { projectLocation, repoLocation, scopeOf, unscope } from "../../lib/paths.ts";
 import { sampleOwner, sampleReader, sampleState } from "../../lib/sandbox.ts";
+import { SAMPLE_COMMITS } from "../../lib/sandbox/code.ts";
 import type { ProjectInfo } from "../../lib/types.ts";
 import { treeNav } from "../../lib/tree-nav.ts";
 import { appRouter, as, mountAt, settleUntil } from "../../test-utils.ts";
@@ -75,6 +76,72 @@ describe("pages", () => {
 		wrapper.unmount();
 	});
 
+	test("project indexing automatically replaces an empty overview when discovery completes", async () => {
+		const state = withProjects([]);
+		const repo = state.orgs.get("acme")!.groups.get("platform")!.repos.get("web")!;
+		const commit = SAMPLE_COMMITS[0]!.sha;
+		const report = { commit, mapCommit: null, count: 0, problemCount: 0, problems: [] };
+		repo.config = {
+			applied: { commit }, pending: { commit, waiting_on: "evaluation" },
+			projects: { state: "pending", ...report },
+		};
+		const { calls } = as(sampleOwner(), state);
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.text().includes("Indexing cuenv projects"));
+		expect(wrapper.get("[data-testid=project-map]").text()).toContain("Indexing cuenv projects");
+		expect(wrapper.find("[data-testid=project-index]").exists()).toBe(false);
+		repo.projects = [project("api", "apps/api"), project("site", "site")];
+		repo.config = {
+			applied: { commit }, pending: null,
+			projects: { ...report, state: "ready", count: 2, mapCommit: repo.projects[0]!.sha },
+		};
+		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists(), 6500);
+		expect(wrapper.get("[data-testid=project-index]").text()).toContain("site");
+		expect(wrapper.get("[data-testid=project-map]").text()).toContain("Verified for main");
+		expect(calls.filter((c) => c.endsWith("/-/projects"))).toHaveLength(2);
+		expect(calls.filter((c) => c.endsWith("/-/code/refs"))).toHaveLength(1);
+		wrapper.unmount();
+	}, 12000);
+
+	test("a failed discovery is visible even without a single project", async () => {
+		const state = withProjects([]);
+		const repo = state.orgs.get("acme")!.groups.get("platform")!.repos.get("web")!;
+		const commit = SAMPLE_COMMITS[0]!.sha;
+		repo.config = {
+			applied: { commit }, pending: null, projects: {
+				state: "refused", commit, mapCommit: null, count: 0, problemCount: 1,
+				problems: ["The module exceeds the file limit."],
+			},
+		};
+		as(sampleReader(), state);
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.text().includes("Project discovery failed"));
+		const map = wrapper.get("[data-testid=project-map]");
+		expect(map.text()).toContain("The module exceeds the file limit.");
+		expect(map.get("a").attributes("href")).toContain("/-/change/");
+		expect(map.find('a[href="/acme/platform/web/-/activity"]').exists()).toBe(true);
+		wrapper.unmount();
+	});
+
+	test("filtering by open work preserves a direct link to the project installation", async () => {
+		as(sampleOwner(), withProjects([
+			{ ...project("site", "apps/web"), open_issues: 3, displayName: "Website" },
+			{ ...project("docs", "apps/docs"), open_issues: 0 },
+		]));
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
+		const index = wrapper.get("[data-testid=project-index]");
+		const work = index.get("button[aria-pressed]");
+		expect(work.text()).toContain("3 open issues");
+		await work.trigger("click");
+		expect(index.find("[data-testid=project-docs]").exists()).toBe(false);
+		expect(index.get("a[aria-label='Open issues in Website (3)']").attributes("href"))
+			.toContain("/acme/platform/web/-/p/site/x/issues.tartan.rawkode.academy");
+		await work.trigger("click");
+		expect(index.find("[data-testid=project-docs]").exists()).toBe(true);
+		wrapper.unmount();
+	});
+
 	test("groups display names and filters by group, title or stable name", async () => {
 		as(sampleOwner(), withProjects([
 			{ ...project("site", "apps/web"), group: "Academy", displayName: "Website" },
@@ -97,6 +164,18 @@ describe("pages", () => {
 		wrapper.unmount();
 	});
 
+	test("owners can compare main at the repository root", async () => {
+		as(sampleOwner());
+		const { wrapper } = await mountAt("/acme/api", App);
+		await settleUntil(() => wrapper.find("[data-testid=github-imports]").exists());
+		await wrapper.get("[data-testid=github-imports]").trigger("click");
+		const link = () => document.querySelector("[data-testid=refresh-main]");
+		await settleUntil(() => Boolean(link()));
+		expect(appRouter().resolve(link()!.getAttribute("href")!).query).toEqual({ refresh: "acme/api" });
+		expect(document.querySelector("[data-testid=import-issues]")).not.toBeNull();
+		wrapper.unmount();
+	});
+
 	test("a project's page reaches the project's installations", async () => {
 		const { calls } = as(sampleOwner(), withProjects([project("api", "services/api"), project("site", "site")]));
 		const { wrapper } = await mountAt("/acme/platform/web/-/p/api", App);
@@ -104,7 +183,9 @@ describe("pages", () => {
 		expect(wrapper.find("[data-testid=project-overview]").text()).toContain("services/api");
 		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects/api/contributions");
 		expect(wrapper.get("[data-testid=project-overview]").text()).toContain("0.10.0");
-		expect(wrapper.find("[data-testid=import-issues]").exists()).toBe(true);
+		const href = wrapper.get("[data-testid=import-issues]").attributes("href")!;
+		expect(appRouter().resolve(href).query).toEqual({ issues: "acme/platform/web", project: "api" });
+		expect(wrapper.find("[data-testid=github-imports]").exists()).toBe(false);
 		expect(calls).not.toContain("GET /-/api/tree/acme/platform/web/-/projects/api/extensions");
 		expect(calls).not.toContain("GET /-/api/tree/acme/platform/web/-/contributions");
 		wrapper.unmount();

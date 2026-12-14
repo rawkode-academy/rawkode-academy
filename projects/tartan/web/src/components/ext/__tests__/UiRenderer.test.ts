@@ -9,6 +9,7 @@ import { flushPromises } from "@vue/test-utils";
 import { describe, expect, test, vi } from "vitest";
 import { NODE_TYPES, type NodeType, TONES, type UiNode } from "../../../lib/tartan-ui.ts";
 import { renderers } from "../nodes.ts";
+import { client } from "../../../lib/client.ts";
 import { fakeContext, renderDoc } from "./context.ts";
 
 const schema = JSON.parse(
@@ -187,6 +188,33 @@ describe("interaction", () => {
 		const w = renderDoc({ t: "button", text: "Ping", action }, ctx);
 		await w.find("button").trigger("click");
 		expect(ctx.run).toHaveBeenCalledWith(action, { number: 1 });
+	});
+
+	test("an account field resolves a linked person and never submits a failed lookup as an unassigned request", async () => {
+		const id = "acct_01jdzx3v6q8k9m2n4p5r7s8t9w";
+		const found = { did: "did:web:example.com", handle: "example.com" };
+		const lookup = vi.spyOn(client, "resolveHandle")
+			.mockResolvedValueOnce({ ...found, account: null })
+			.mockResolvedValueOnce({ ...found, account: id });
+		const ctx = fakeContext();
+		const w = renderDoc({
+			t: "form", fields: [{ t: "input", inputType: "account", name: "reviewer" }],
+			submit: { text: "Ask", action: { id: "request" } },
+		}, ctx);
+		try {
+			await w.get("input[name=reviewer]").setValue("@Example.com");
+			await w.get("form").trigger("submit");
+			await flushPromises();
+			expect(lookup).toHaveBeenCalledWith("example.com");
+			expect(ctx.run).not.toHaveBeenCalled();
+			expect(w.get("[role=alert]").text()).toContain("linked forge account");
+			await w.get("form").trigger("submit");
+			await flushPromises();
+			expect(ctx.run).toHaveBeenCalledWith({ id: "request" }, { reviewer: id });
+		} finally {
+			lookup.mockRestore();
+			w.unmount();
+		}
 	});
 
 	test("a form submits its fields' values with the action's payload", async () => {
