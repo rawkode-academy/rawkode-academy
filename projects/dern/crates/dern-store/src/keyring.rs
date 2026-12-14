@@ -636,6 +636,11 @@ pub struct KeyringContents {
     /// keyring drops it, which fails closed: re-authentication then needs
     /// the passphrase until the key is enrolled again.
     pub presence_public_key: Option<Vec<u8>>,
+    /// Whether the user opted in to website icons, which send the hosts of
+    /// item URL bindings to the icon service. Off by default, and sealed
+    /// here so nobody can turn it on while the keyring is locked; a keyring
+    /// written before the field existed opens with it off.
+    pub website_icons: bool,
     /// Last synchronized digests so direct field mutations and profile mutations
     /// stay consistent without breaking existing single-account callers.
     sync_state: SyncShadow,
@@ -679,6 +684,7 @@ impl Zeroize for KeyringContents {
         self.active_did = None;
         self.session_policy = None;
         self.presence_public_key = None;
+        self.website_icons = false;
         self.sync_state.zeroize();
     }
 }
@@ -698,6 +704,7 @@ impl KeyringContents {
             active_did: None,
             session_policy: None,
             presence_public_key: None,
+            website_icons: false,
             sync_state,
         }
     }
@@ -1048,6 +1055,13 @@ struct ContentsWireV3 {
     session_policy: Option<StoredSessionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     presence_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    website_icons: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Drop for ContentsWireV3 {
@@ -1250,6 +1264,7 @@ fn decode_v1_v2_contents(plain: &[u8]) -> Result<KeyringContents> {
         active_did,
         session_policy: None,
         presence_public_key: None,
+        website_icons: false,
         sync_state,
     })
 }
@@ -1314,6 +1329,7 @@ fn decode_v3_contents(plain: &[u8]) -> Result<KeyringContents> {
         active_did: wire.active_did.clone(),
         session_policy: wire.session_policy,
         presence_public_key: wire.presence_public_key.clone(),
+        website_icons: wire.website_icons,
         sync_state,
     })
 }
@@ -1409,6 +1425,7 @@ fn save_unlocked<P: KeyProtector>(
         unassigned_session,
         session_policy: normalized.session_policy,
         presence_public_key: normalized.presence_public_key.clone(),
+        website_icons: normalized.website_icons,
     };
     normalized.zeroize();
     drop(normalized);
@@ -1996,6 +2013,42 @@ mod tests {
                 .refresh_token,
             "rt-rekeyed"
         );
+    }
+
+    #[test]
+    fn the_website_icon_opt_in_is_sealed_and_off_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let ring = Keyring::new(&path, PassphraseProtector::new("correct horse").unwrap());
+        // A keyring written before the opt-in existed opens with it off.
+        let contents = ring.load().unwrap();
+        assert!(!contents.website_icons);
+        ring.save(&contents).unwrap();
+        assert!(!ring.load().unwrap().website_icons);
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("website_icons")
+        );
+
+        ring.update(|contents| {
+            contents.website_icons = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(ring.load().unwrap().website_icons);
+        // Sealed: the plain file does not show it.
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("website_icons")
+        );
+        ring.update(|contents| {
+            contents.website_icons = false;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!ring.load().unwrap().website_icons);
     }
 
     #[test]
