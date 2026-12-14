@@ -134,7 +134,9 @@ class ThemeController extends ChangeNotifier {
           _darkFlavors[_preset] = loadedFlavor;
         }
       }
-      final iconsRaw = prefs['showWebsiteIcons'];
+      // Only the opt-in key counts. Older builds persisted `showWebsiteIcons`
+      // as 'true' with every appearance change, so it does not show consent.
+      final iconsRaw = prefs['showWebsiteIconsOptIn'];
       if (iconsRaw != null) {
         _showWebsiteIcons = iconsRaw == 'true';
       }
@@ -204,7 +206,7 @@ class ThemeController extends ChangeNotifier {
         themePreset: _preset.wireName,
         darkFlavor: flavor,
         themeMode: modeWire,
-        showWebsiteIcons: _showWebsiteIcons,
+        showWebsiteIconsOptIn: _showWebsiteIcons,
       );
       return;
     }
@@ -212,7 +214,7 @@ class ThemeController extends ChangeNotifier {
       themePreset: _preset.wireName,
       darkFlavor: flavor,
       themeMode: modeWire,
-      showWebsiteIcons: _showWebsiteIcons,
+      showWebsiteIconsOptIn: _showWebsiteIcons,
     );
   }
 

@@ -6,7 +6,7 @@ void saveWebAppearancePrefs({
   required String themePreset,
   required String? darkFlavor,
   required String themeMode,
-  bool? showWebsiteIcons,
+  bool? showWebsiteIconsOptIn,
 }) {}
 
 /// Loads a non-secret UI preference JSON string from browser storage, if available.

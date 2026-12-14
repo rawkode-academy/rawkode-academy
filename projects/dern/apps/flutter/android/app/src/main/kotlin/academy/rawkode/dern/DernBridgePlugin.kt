@@ -229,7 +229,7 @@ class DernBridgePlugin(
                     themePreset = call.argument<String>("themePreset"),
                     darkFlavor = call.argument<String>("darkFlavor"),
                     themeMode = call.argument<String>("themeMode"),
-                    showWebsiteIcons = call.argument<Boolean>("showWebsiteIcons"),
+                    showWebsiteIconsOptIn = call.argument<Boolean>("showWebsiteIconsOptIn"),
                 )
                 replySuccess(null)
             }
@@ -409,8 +409,11 @@ class DernBridgePlugin(
         prefs.getString("themePreset", null)?.let { out["themePreset"] = it }
         prefs.getString("darkFlavor", null)?.let { out["darkFlavor"] = it }
         prefs.getString("themeMode", null)?.let { out["themeMode"] = it }
-        if (prefs.contains("showWebsiteIcons")) {
-            out["showWebsiteIcons"] = prefs.getBoolean("showWebsiteIcons", true).toString()
+        // Only the explicit opt-in key counts. Older builds stored
+        // "showWebsiteIcons" = true alongside every appearance change, so that
+        // legacy value is not evidence the user ever chose to send domains out.
+        if (prefs.contains(SHOW_WEBSITE_ICONS_OPT_IN_KEY)) {
+            out["showWebsiteIconsOptIn"] = prefs.getBoolean(SHOW_WEBSITE_ICONS_OPT_IN_KEY, false).toString()
         }
         return if (out.isEmpty()) null else out
     }
@@ -419,14 +422,15 @@ class DernBridgePlugin(
         themePreset: String?,
         darkFlavor: String?,
         themeMode: String?,
-        showWebsiteIcons: Boolean?,
+        showWebsiteIconsOptIn: Boolean?,
     ) {
         val editor = activity.getSharedPreferences(APPEARANCE_PREFS_NAME, Context.MODE_PRIVATE).edit()
         if (themePreset != null) editor.putString("themePreset", themePreset) else editor.remove("themePreset")
         if (darkFlavor != null) editor.putString("darkFlavor", darkFlavor) else editor.remove("darkFlavor")
         if (themeMode != null) editor.putString("themeMode", themeMode) else editor.remove("themeMode")
-        if (showWebsiteIcons != null) {
-            editor.putBoolean("showWebsiteIcons", showWebsiteIcons)
+        editor.remove(LEGACY_SHOW_WEBSITE_ICONS_KEY)
+        if (showWebsiteIconsOptIn != null) {
+            editor.putBoolean(SHOW_WEBSITE_ICONS_OPT_IN_KEY, showWebsiteIconsOptIn)
         }
         editor.apply()
     }
@@ -770,5 +774,7 @@ class DernBridgePlugin(
     companion object {
         const val CHANNEL_NAME = "academy.rawkode.dern/bridge"
         private const val APPEARANCE_PREFS_NAME = "dern_appearance_prefs"
+        private const val SHOW_WEBSITE_ICONS_OPT_IN_KEY = "showWebsiteIconsOptIn"
+        private const val LEGACY_SHOW_WEBSITE_ICONS_KEY = "showWebsiteIcons"
     }
 }

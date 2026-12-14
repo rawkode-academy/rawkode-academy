@@ -656,7 +656,7 @@ void main() {
         themePreset: 'catppuccin',
         darkFlavor: 'macchiato',
         themeMode: 'dark',
-        showWebsiteIcons: false,
+        showWebsiteIconsOptIn: false,
       );
       final loaded = await bridge.loadAppearancePrefs();
       expect(loaded, <String, String>{
@@ -674,7 +674,7 @@ void main() {
         themePreset: 'dern',
         darkFlavor: 'default',
         themeMode: 'system',
-        showWebsiteIcons: true,
+        showWebsiteIconsOptIn: true,
       );
     });
 

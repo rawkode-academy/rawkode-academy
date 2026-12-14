@@ -1322,7 +1322,7 @@ class MethodChannelBridge implements DernBridge {
     }
   }
 
-  /// Loads persisted native appearance preferences (`themePreset`, `darkFlavor`, `themeMode`, `showWebsiteIcons`).
+  /// Loads persisted native appearance preferences (`themePreset`, `darkFlavor`, `themeMode`, `showWebsiteIconsOptIn`).
   Future<Map<String, String>?> loadAppearancePrefs() async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('loadAppearancePrefs');
@@ -1349,14 +1349,14 @@ class MethodChannelBridge implements DernBridge {
     required String themePreset,
     required String? darkFlavor,
     required String themeMode,
-    bool? showWebsiteIcons,
+    bool? showWebsiteIconsOptIn,
   }) async {
     try {
       await _channel.invokeMethod<void>('saveAppearancePrefs', <String, dynamic>{
         'themePreset': themePreset,
         'darkFlavor': ?darkFlavor,
         'themeMode': themeMode,
-        'showWebsiteIcons': ?showWebsiteIcons,
+        'showWebsiteIconsOptIn': ?showWebsiteIconsOptIn,
       });
     } on MissingPluginException {
       // Host without native plugin (tests / web).

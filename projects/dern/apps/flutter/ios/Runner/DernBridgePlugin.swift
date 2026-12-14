@@ -22,7 +22,10 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
     private static let appearancePresetKey = "dern.appearance.themePreset"
     private static let appearanceFlavorKey = "dern.appearance.darkFlavor"
     private static let appearanceModeKey = "dern.appearance.themeMode"
-    private static let appearanceShowWebsiteIconsKey = "dern.appearance.showWebsiteIcons"
+    // Older builds wrote the legacy key as true with every appearance change,
+    // so only the opt-in key reflects a real choice to fetch website icons.
+    private static let appearanceShowWebsiteIconsOptInKey = "dern.appearance.showWebsiteIconsOptIn"
+    private static let legacyAppearanceShowWebsiteIconsKey = "dern.appearance.showWebsiteIcons"
     private static let generatorPrefsKey = "dern.generator.defaultPrefsJson"
     private static let contactCardPrefsKey = "dern.contactCard.linkJson"
 
@@ -81,7 +84,7 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             let preset = defaults.string(forKey: Self.appearancePresetKey)
             let flavor = defaults.string(forKey: Self.appearanceFlavorKey)
             let mode = defaults.string(forKey: Self.appearanceModeKey)
-            let showIcons = defaults.object(forKey: Self.appearanceShowWebsiteIconsKey) as? Bool
+            let showIcons = defaults.object(forKey: Self.appearanceShowWebsiteIconsOptInKey) as? Bool
             if preset == nil && flavor == nil && mode == nil && showIcons == nil {
                 result(nil)
             } else {
@@ -89,7 +92,7 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 if let preset { payload["themePreset"] = preset }
                 if let flavor { payload["darkFlavor"] = flavor }
                 if let mode { payload["themeMode"] = mode }
-                if let showIcons { payload["showWebsiteIcons"] = showIcons ? "true" : "false" }
+                if let showIcons { payload["showWebsiteIconsOptIn"] = showIcons ? "true" : "false" }
                 result(payload)
             }
 
@@ -110,8 +113,9 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             } else {
                 defaults.removeObject(forKey: Self.appearanceModeKey)
             }
-            if let showIcons = args["showWebsiteIcons"] as? Bool {
-                defaults.set(showIcons, forKey: Self.appearanceShowWebsiteIconsKey)
+            defaults.removeObject(forKey: Self.legacyAppearanceShowWebsiteIconsKey)
+            if let showIcons = args["showWebsiteIconsOptIn"] as? Bool {
+                defaults.set(showIcons, forKey: Self.appearanceShowWebsiteIconsOptInKey)
             }
             result(nil)
 
