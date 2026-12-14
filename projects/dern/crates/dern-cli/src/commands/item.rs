@@ -30,7 +30,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::context::{
     Ctx, confirm_account_with_dns, parse_duration, print_join, print_json, print_warnings,
     resolve_account, resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines,
-    write_private_new,
+    skip_unopened_vault, write_private_new,
 };
 pub use crate::masking::spawn_env;
 use crate::secret_ref::{ResolveError, SecretRef, extract_item_totp_secret};
@@ -1622,8 +1622,15 @@ async fn resolve_target_in_engine<N: Network, T: TrustStore, C: Clock>(
 
     let mut matches = Vec::new();
     for vref in engine.list_vaults().await? {
-        let Ok(view) = engine.open_vault(&vref).await else {
-            continue;
+        let view = match engine.open_vault(&vref).await {
+            Ok(view) => view,
+            Err(e) => {
+                skip_unopened_vault(engine, &vref, e, |view| {
+                    find_editable_item(view, target).is_ok()
+                })
+                .await?;
+                continue;
+            }
         };
         if let Ok(found) = find_editable_item(&view, target) {
             matches.push(found);
@@ -2654,7 +2661,8 @@ mod tests {
     use super::{
         EditArgs, GenerateArgs, GenerateKindArg, PassphraseCaseArg, TokenFormatArg, WipedTempFile,
         apply_edited_json, apply_partial_edit, build_generator_request, edit_via_editor_with,
-        parse_fields_with, resolve_edit_target, run_generate, serialize_editable_json,
+        parse_fields_with, resolve_edit_target, resolve_target_in_engine, run_generate,
+        serialize_editable_json,
     };
     use crate::context::Ctx;
     use crate::masking::prepare_command;
@@ -3337,5 +3345,45 @@ mod tests {
         assert_eq!(vault, share);
         assert_eq!(name, "netflix");
         assert_eq!(plaintext.fields["password"], "pw");
+    }
+
+    /// An item search across vaults must not pass over a vault that fails to
+    /// open, or a same-named item in another vault would be edited instead.
+    #[tokio::test]
+    async fn item_search_does_not_pass_over_a_vault_that_fails_to_open() {
+        let net = MemoryNetwork::new();
+        let (alice, _) = Engine::test_account(
+            net.client("did:plc:alice", "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "laptop",
+        )
+        .await
+        .unwrap();
+        let prod = alice
+            .create_vault("Prod", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        let other = alice
+            .create_vault("Other", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        alice
+            .put_rich_item(&prod, login_input("db", "prod"))
+            .await
+            .unwrap();
+        alice
+            .put_rich_item(&other, login_input("db", "other"))
+            .await
+            .unwrap();
+        net.tamper(&prod, "did:plc:alice", |records| {
+            records.retain(|(collection, _), _| collection != nsid::META);
+        });
+
+        assert!(
+            resolve_target_in_engine(&alice, "db", None, None)
+                .await
+                .is_err()
+        );
     }
 }

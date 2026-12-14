@@ -23,7 +23,7 @@ use dern_core::view::{VaultView, ViewItem};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::context::{Ctx, json_value_to_string_opt, sanitize_terminal};
+use crate::context::{Ctx, json_value_to_string_opt, sanitize_terminal, skip_unopened_vault};
 
 /// Supported `?attribute=...` query selectors on a `dern://` secret reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -842,23 +842,31 @@ impl<'a, N: Network, T: TrustStore, C: Clock> EngineSecretResolver<'a, N, T, C> 
         let mut exact_matches = Vec::new();
         let mut ci_matches = Vec::new();
         for vref in all {
-            match self.load_view(&vref).await {
-                Ok(view) => {
-                    if view.name == vault_arg {
-                        exact_matches.push(vref.clone());
+            if !self.views.contains_key(&vref) {
+                match self.engine.open_vault(&vref).await {
+                    Ok(view) => {
+                        self.views.insert(vref.clone(), view);
                     }
-                    if view.name.eq_ignore_ascii_case(vault_arg) {
-                        ci_matches.push(vref);
+                    Err(e) => {
+                        // A vault that fails verification is an error, not
+                        // an absent vault: passing over it could hand its
+                        // name to another vault, or let `--allow-empty`
+                        // blank a tampered secret.
+                        skip_unopened_vault(self.engine, &vref, e, |view| {
+                            view.name.eq_ignore_ascii_case(vault_arg)
+                        })
+                        .await
+                        .map_err(ResolveError::Other)?;
+                        continue;
                     }
                 }
-                Err(ResolveError::Other(e)) => {
-                    // Propagate rollback/root-key-change/travel-mode errors cleanly if single/fatal.
-                    let msg = e.to_string();
-                    if msg.contains("rollback") || msg.contains("root key") {
-                        return Err(ResolveError::Other(e));
-                    }
-                }
-                Err(_) => {}
+            }
+            let name = &self.views[&vref].name;
+            if name == vault_arg {
+                exact_matches.push(vref.clone());
+            }
+            if name.eq_ignore_ascii_case(vault_arg) {
+                ci_matches.push(vref);
             }
         }
         let matches = if exact_matches.is_empty() {
@@ -1482,5 +1490,61 @@ mod tests {
 
         pt.fields.insert("totp".into(), "not-valid-base32!".into());
         assert!(super::extract_item_totp_secret(&pt, None, None).is_err());
+    }
+
+    /// A vault whose host makes it fail to open is reported, not passed over
+    /// for another vault of the same name or blanked as not found.
+    #[tokio::test]
+    async fn a_vault_that_fails_to_open_is_not_passed_over() {
+        let net = MemoryNetwork::new();
+        let (engine, _) = Engine::test_account(
+            net.client("did:plc:alice", "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let now = 1_700_000_000u64;
+        let mut vaults = Vec::new();
+        for name in ["Prod", "Prod", "Staging"] {
+            let vault = engine
+                .create_vault(name, SpacePolicy::Personal, None)
+                .await
+                .unwrap();
+            engine
+                .put_item(
+                    &vault,
+                    ItemInput {
+                        name: "Key".into(),
+                        kind: ItemType::parse("#Secret").unwrap(),
+                        fields: BTreeMap::from([("value".into(), name.into())]),
+                        notes: None,
+                    },
+                )
+                .await
+                .unwrap();
+            engine.open_vault(&vault).await.unwrap();
+            vaults.push(vault);
+        }
+        // Prod's host drops its membership log, so it no longer opens.
+        net.tamper(&vaults[0], "did:plc:alice", |records| {
+            records.retain(|(collection, _), _| collection != nsid::META);
+        });
+
+        let mut resolver = EngineSecretResolver::new(&engine);
+        let error = resolver
+            .resolve_ref(&SecretRef::parse("dern://Prod/Key/value").unwrap(), now)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ResolveError::Other(_)), "{error}");
+        assert!(!error.is_unresolved(), "--allow-empty must not blank it");
+
+        // A vault whose last known name differs is still passed over.
+        let staging = resolver
+            .resolve_ref(&SecretRef::parse("dern://Staging/Key/value").unwrap(), now)
+            .await
+            .unwrap();
+        assert_eq!(staging.as_str(), "Staging");
     }
 }

@@ -650,8 +650,48 @@ pub fn print_warnings(warnings: &[String]) {
     }
 }
 
+/// Decides whether a vault that failed to open may be left out of a search
+/// by name. Leaving out a vault that could have matched would let whoever
+/// breaks it (its host, or a writer's own repository) hand the search to
+/// another vault, so this returns `error` unless the vault cannot match:
+/// its authority was never confirmed, so it was never usable here, or the
+/// copy this device holds shows that `could_match` is false for it.
+pub async fn skip_unopened_vault<N, T, C>(
+    engine: &Engine<N, T, C>,
+    vault: &VaultRef,
+    error: dern_core::Error,
+    could_match: impl Fn(&dern_core::view::VaultView) -> bool,
+) -> Result<()>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
+    if matches!(
+        error,
+        dern_core::Error::Rollback(_) | dern_core::Error::RootKeyChanged { .. }
+    ) {
+        return Err(error.into());
+    }
+    let authority = vault.authority();
+    if authority != engine.identity().did && !engine.is_confirmed(authority).await? {
+        return Ok(());
+    }
+    if let Ok(Some(cached)) = engine.open_cached(vault).await
+        && !could_match(&cached)
+    {
+        return Ok(());
+    }
+    Err(anyhow::Error::from(error).context(format!(
+        "vault {} could not be opened, so a search by name cannot rule it out; \
+         pass its `at:space/...` reference instead",
+        sanitize_terminal(vault.as_str())
+    )))
+}
+
 /// Resolves a vault argument: a full `at:space/...` reference, or the name of
-/// a vault this device can open.
+/// a vault this device can open. A vault that fails to open and may carry
+/// that name is an error, not a vault to pass over.
 pub async fn resolve_vault<N, T, C>(engine: &Engine<N, T, C>, arg: &str) -> Result<VaultRef>
 where
     N: dern_core::ports::Network,
@@ -669,10 +709,12 @@ where
                     found.push(vault);
                 }
             }
-            Err(e @ (dern_core::Error::Rollback(_) | dern_core::Error::RootKeyChanged { .. })) => {
-                return Err(e.into());
+            Err(e) => {
+                skip_unopened_vault(engine, &vault, e, |view| {
+                    view.name.eq_ignore_ascii_case(arg)
+                })
+                .await?;
             }
-            Err(_) => {}
         }
     }
     match found.len() {
@@ -866,10 +908,14 @@ pub fn parse_duration(s: &str) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    use dern_core::engine::Engine;
+    use dern_core::nsid;
+    use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
+    use dern_core::ports::{SpacePolicy, SystemClock};
     use proptest::prelude::*;
 
     use super::{
-        allow_insecure_local, dns_anchor_handle, format_fingerprint, parse_duration,
+        allow_insecure_local, dns_anchor_handle, format_fingerprint, parse_duration, resolve_vault,
         sanitize_terminal, sanitize_terminal_keep_newlines,
     };
 
@@ -967,5 +1013,43 @@ mod tests {
             "https://plc.directory"
         ));
         assert!(allow_insecure_local(None, "http://127.0.0.1:2582"));
+    }
+
+    /// A vault whose host makes it fail to open must not drop out of a
+    /// search by name, or a same-named vault would be picked in its place.
+    #[tokio::test]
+    async fn resolve_vault_does_not_pass_over_a_vault_that_fails_to_open() {
+        let net = MemoryNetwork::new();
+        let (engine, _) = Engine::test_account(
+            net.client("did:plc:alice", "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let prod = engine
+            .create_vault("Prod", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        engine
+            .create_vault("Prod", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        let staging = engine
+            .create_vault("Staging", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        engine.open_vault(&prod).await.unwrap();
+        net.tamper(&prod, "did:plc:alice", |records| {
+            records.retain(|(collection, _), _| collection != nsid::META);
+        });
+
+        let error = resolve_vault(&engine, "Prod").await.unwrap_err();
+        assert!(
+            error.to_string().contains(prod.as_str()),
+            "the broken vault is named: {error:#}"
+        );
+        assert_eq!(resolve_vault(&engine, "Staging").await.unwrap(), staging);
     }
 }
