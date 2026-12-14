@@ -411,6 +411,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// once can both write the same `seq`. After publishing, the log is read
     /// again; if another entry won that `seq`, the event is appended again on
     /// the new head, up to [`AUDIT_APPEND_ATTEMPTS`] times.
+    ///
+    /// If entries verified before have since been deleted, the event is still
+    /// recorded on what remains, but the verified head does not move, so
+    /// [`Self::audit_log`] keeps reporting the deletion.
     pub async fn append_audit_event(
         &self,
         vault: &VaultRef,
@@ -419,7 +423,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         metadata: BTreeMap<String, String>,
     ) -> Result<AuditEntry> {
         self.require_travel_accessible(vault).await?;
-        let mut chain = self.audit_log(vault).await?;
+        let (mut chain, _) = self.audit_log_for_append(vault).await?;
         for _ in 0..AUDIT_APPEND_ATTEMPTS {
             chain.append(
                 action,
@@ -434,14 +438,31 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 .cloned()
                 .ok_or_else(|| Error::Protocol("missing newly appended audit entry".into()))?;
             self.net.put_audit_entry(vault, &entry).await?;
-            chain = self.audit_log(vault).await?;
+            let (reread, intact) = self.audit_log_for_append(vault).await?;
+            chain = reread;
             if chain.entries().contains(&entry) {
+                if intact {
+                    self.trust
+                        .set_audit_high_water(vault, (entry.seq, entry.entry_hash()))
+                        .await?;
+                }
                 return Ok(entry);
             }
         }
         Err(Error::Protocol(format!(
             "audit entry for {vault} lost {AUDIT_APPEND_ATTEMPTS} concurrent appends; try again"
         )))
+    }
+
+    /// The audit log to append to, and whether it still holds the head this
+    /// device verified before.
+    async fn audit_log_for_append(&self, vault: &VaultRef) -> Result<(AuditChain, bool)> {
+        let pinned = self.trust.audit_high_water(vault).await?;
+        match self.load_audit_log(vault, pinned).await {
+            Ok(chain) => Ok((chain, true)),
+            Err(Error::Rollback(_)) => Ok((self.load_audit_log(vault, None).await?, false)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Fetches and verifies `vault`'s signed, hash-chained audit log against
@@ -452,8 +473,25 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ///
     /// The chain is rebuilt with [`AuditChain::verify_unordered`]: entries that
     /// fail verification or fall off the chosen chain are reported in
-    /// [`AuditChain::warnings`] rather than failing the whole log.
+    /// [`AuditChain::warnings`] rather than failing the whole log. The head is
+    /// remembered in the [`TrustStore`], and a later read that no longer holds
+    /// it, because entries were deleted, fails with [`Error::Rollback`].
     pub async fn audit_log(&self, vault: &VaultRef) -> Result<AuditChain> {
+        let pinned = self.trust.audit_high_water(vault).await?;
+        let chain = self.load_audit_log(vault, pinned).await?;
+        if let Some(head) = chain.head() {
+            self.trust
+                .set_audit_high_water(vault, (head.seq, head.entry_hash()))
+                .await?;
+        }
+        Ok(chain)
+    }
+
+    async fn load_audit_log(
+        &self,
+        vault: &VaultRef,
+        pinned: Option<(u64, [u8; 32])>,
+    ) -> Result<AuditChain> {
         self.require_travel_accessible(vault).await?;
         let view = self.open_vault(vault).await?;
         let allowed_actors: BTreeSet<&str> = view
@@ -488,7 +526,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut warnings = Vec::new();
         let accounts = self.accounts(&did_list, &mut warnings).await?;
         let members: BTreeSet<String> = view.log.members().into_keys().collect();
-        let mut chain = AuditChain::verify_unordered(vault.as_str(), entries, &accounts, &members)?;
+        let mut chain =
+            AuditChain::verify_unordered(vault.as_str(), entries, &accounts, &members, pinned)?;
         chain.add_warnings(rejected.into_iter().chain(warnings));
         Ok(chain)
     }

@@ -610,6 +610,12 @@ pub trait RollbackStore: Send + Sync {
     async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>>;
     /// Records the accepted membership log head.
     async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()>;
+    /// Head of the audit log last verified for a vault: `seq` and entry hash.
+    async fn audit_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>>;
+    /// Records a verified audit log head. A lower `seq` than the one stored
+    /// is ignored; an equal one replaces it, since a fork at the head may
+    /// resolve the other way once both branches are seen.
+    async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()>;
     /// Device revocations seen for an account, kept even if the PDS later
     /// hides them.
     async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>>;

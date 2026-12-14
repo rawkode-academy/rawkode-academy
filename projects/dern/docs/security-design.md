@@ -172,7 +172,7 @@ Do not treat replacement as complete after a partial failure.
 `TursoTrustStore` combines two independent cryptographic layers across `0700` state directories and `0600` DB/WAL/SHM/journal files:
 
 1. **Storage engine layer:** Turso native **AEGIS-256** database encryption under `db_key`.
-2. **Application-layer column AEAD (schema v4):** A dedicated column subkey `col_key = HKDF-SHA256(db_key, "dern/v2/turso-col")` seals sensitive blobs with `XChaCha20-Poly1305` across all 13 tables (`pins`, `item_marks`, `meta_heads`, `revocations`, `snapshots`, `known_vaults`, `accounts`, `rotation_plans`, `item_index`, `write_outbox`, `sync_cursors`, `generator_history`, and `travel_state`).
+2. **Application-layer column AEAD (schema v4):** A dedicated column subkey `col_key = HKDF-SHA256(db_key, "dern/v2/turso-col")` seals sensitive blobs with `XChaCha20-Poly1305` across all 14 tables (`pins`, `item_marks`, `meta_heads`, `revocations`, `snapshots`, `known_vaults`, `accounts`, `rotation_plans`, `item_index`, `write_outbox`, `sync_cursors`, `generator_history`, `travel_state`, and `audit_heads`).
    - Every cell binds `(table, row_key, schema_version)` via `Transcript("dern/v2/turso-col-aad")`, detecting cross-table moves, row swaps, bitflips, and version downgrades.
    - `item_marks` and `meta_heads` cross-check SQL integer columns against authenticated packed blobs.
    - `known_vaults` keys rows by a secret keyed tag (`Transcript("dern/v2/known-vault-tag")`), hiding vault URIs even at SQL-column granularity.
@@ -293,6 +293,7 @@ Native Android, iOS, and Flutter native shells bind `crates/dern-mobile` (`DernC
 - `AuditChain::verify` enforces strict `0..N` continuity, vault scope, and actor device validity; `to_siem_record` exports verified SIEM JSONL (`academy.rawkode.dern.audit/v1`).
 - Entries live in each author's own repo, so `seq` is unique only per repo. `AuditChain::verify_unordered` rebuilds the chain from genesis along `prev_hash` links, taking the longest branch and the lowest entry hash on a tie, so a duplicate `seq` (two members appending at once) or a deleted entry costs only the entries off the chosen chain, which are reported as warnings. `append_audit_event` reads the log again after publishing and appends again on the new head if its entry lost.
 - An entry is checked against its signer's standing now, not the time it claims. An entry from a device revoked since, or from a former member, counts only when a later entry from a current member's active device chains over it; otherwise it is reported as unconfirmed. So a revocation does not break the log, and a revoked device or removed member cannot add entries.
+- Each reader remembers the audit head it last verified (`RollbackStore::set_audit_high_water`, the `audit_heads` table). A later read whose listing no longer holds that entry linked back to genesis, or whose chain is shorter, fails with `Error::Rollback`, so deleting the newest entries is detected. Appending still works after such a deletion, without moving the remembered head, so the deletion keeps being reported.
 
 ### 8.4 M-of-N Shamir Recovery Shares (`dern-core::shamir`)
 

@@ -907,6 +907,7 @@ struct TrustState {
     pins: BTreeMap<String, VerifyingKey>,
     items: BTreeMap<VaultRef, BTreeMap<String, ItemMark>>,
     metas: BTreeMap<VaultRef, (u64, [u8; 32])>,
+    audits: BTreeMap<VaultRef, (u64, [u8; 32])>,
     revoked: BTreeMap<String, BTreeSet<crate::keys::DeviceId>>,
     cache: BTreeMap<VaultRef, VaultSnapshot>,
     accounts: BTreeMap<String, AccountRecords>,
@@ -1710,6 +1711,18 @@ impl RollbackStore for MemoryTrust {
 
     async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
         self.set_meta_high_water_inner(vault, head);
+        Ok(())
+    }
+
+    async fn audit_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        Ok(self.state.lock().expect("lock").audits.get(vault).copied())
+    }
+
+    async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
+        let mut state = self.state.lock().expect("lock");
+        if state.audits.get(vault).is_none_or(|old| head.0 >= old.0) {
+            state.audits.insert(vault.clone(), head);
+        }
         Ok(())
     }
 

@@ -4519,7 +4519,7 @@ async fn enabling_travel_purges_a_vault_marked_unsafe_here_but_not_in_the_index(
 
 #[tokio::test]
 async fn team_audit_log_multi_member_verify_and_siem_export() {
-    use crate::audit_log::{AuditAction, SiemAuditRecord};
+    use crate::audit_log::{AuditAction, AuditEntry, SiemAuditRecord};
 
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:plc:alice").await;
@@ -4565,18 +4565,14 @@ async fn team_audit_log_multi_member_verify_and_siem_export() {
     assert_eq!(second.actor_did, "did:plc:bob");
     assert_eq!(second.target.as_deref(), Some("prod-db"));
 
-    // A record tampered with on the untrusted PDS is rejected and reported.
+    // Tampering with a record Alice verified before is reported as rollback.
     let orig_bob_entry = chain.entries()[1].clone();
+    let bob_key = (nsid::AUDIT_LOG.to_owned(), AuditEntry::rkey_for(1));
     net.tamper(&team, "did:plc:bob", |recs| {
-        let key = (
-            nsid::AUDIT_LOG.to_owned(),
-            crate::audit_log::AuditEntry::rkey_for(1),
-        );
-        recs.get_mut(&key).unwrap()["target"] = serde_json::json!("forged");
+        recs.get_mut(&bob_key).unwrap()["target"] = serde_json::json!("forged");
     });
-    let tampered = alice.audit_log(&team).await.unwrap();
-    assert_eq!(tampered.len(), 1);
-    assert!(tampered.warnings().iter().any(|w| w.contains("rejected")));
+    let tampered = alice.audit_log(&team).await;
+    assert!(matches!(tampered, Err(Error::Rollback(_))));
 
     // Moving a valid record to a mismatched rkey fails!
     net.tamper(&team, "did:plc:bob", |recs| {
@@ -4705,14 +4701,35 @@ async fn audit_log_survives_duplicate_seq_and_deleted_entries() {
         3
     );
 
-    // Deleting a middle entry only drops what follows it.
+    // Deleting a middle entry: a reader that verified the log before reports
+    // the deletion, yet can still record events.
     let winner = &forked.entries()[1];
     let winner_repo = winner.actor.did.clone();
     net.tamper(&team, &winner_repo, |recs| {
         recs.remove(&(nsid::AUDIT_LOG.to_owned(), AuditEntry::rkey_for(1)));
     });
-    let gapped = alice.audit_log(&team).await.unwrap();
-    assert_eq!(gapped.len(), 2);
+    assert!(matches!(
+        alice.audit_log(&team).await,
+        Err(Error::Rollback(_))
+    ));
+    alice
+        .append_audit_event(&team, AuditAction::ItemExported, None, BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice.audit_log(&team).await,
+        Err(Error::Rollback(_))
+    ));
+
+    // A reader that never saw the deleted entry gets what remains, with the
+    // orphaned entries reported.
+    let (carol, _) = account(&net, "did:plc:carol").await;
+    introduce(&alice, &carol).await;
+    alice
+        .share(&team, "did:plc:carol", Role::Reader, None)
+        .await
+        .unwrap();
+    let gapped = carol.audit_log(&team).await.unwrap();
     assert_ne!(&gapped.entries()[1], winner);
     assert!(
         gapped
@@ -4720,10 +4737,6 @@ async fn audit_log_survives_duplicate_seq_and_deleted_entries() {
             .iter()
             .any(|w| w.contains("seq 2") && w.contains("not on the verified chain"))
     );
-    alice
-        .append_audit_event(&team, AuditAction::ItemExported, None, BTreeMap::new())
-        .await
-        .unwrap();
 }
 
 #[tokio::test]

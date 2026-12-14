@@ -44,6 +44,10 @@ const NONCE_LEN: usize = 24;
 const RECOVERY_TABLE_SQL: &str =
     "CREATE TABLE IF NOT EXISTS recovery_heads (root TEXT PRIMARY KEY, head BLOB NOT NULL)";
 
+const AUDIT_HEADS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS audit_heads (
+  vault TEXT PRIMARY KEY, seq INTEGER NOT NULL, digest BLOB NOT NULL
+)";
+
 const TRAVEL_STATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS travel_state (
   id TEXT PRIMARY KEY,
   blob BLOB NOT NULL
@@ -60,6 +64,7 @@ const SCHEMA_V4_ONLY_TABLES: &[&str] = &[
       ON generator_history (created_at DESC, seq DESC)",
     TRAVEL_STATE_TABLE_SQL,
     RECOVERY_TABLE_SQL,
+    AUDIT_HEADS_TABLE_SQL,
 ];
 
 const SCHEMA_V3_ONLY_TABLES: &[&str] = &[
@@ -392,6 +397,7 @@ fn open_travel_state_row(col_key: &SymmetricKey, sealed: &[u8]) -> Result<Travel
 
 async fn ensure_v4_additive_tables(conn: &turso::Connection) -> Result<()> {
     exec_with(conn, RECOVERY_TABLE_SQL, vec![]).await?;
+    exec_with(conn, AUDIT_HEADS_TABLE_SQL, vec![]).await?;
     exec_with(conn, TRAVEL_STATE_TABLE_SQL, vec![]).await
 }
 
@@ -1483,6 +1489,53 @@ impl TursoTrustStore {
                 Err(e)
             }
         }
+    }
+
+    async fn audit_high_water_inner(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        let rows = self
+            .rows(
+                "SELECT seq, digest FROM audit_heads WHERE vault = ?1",
+                vec![text(vault.as_str())],
+            )
+            .await?;
+        rows.first()
+            .map(|r| {
+                let seq = as_int(&r[0])?;
+                let plain = open_column_blob(
+                    &self.col_key,
+                    "audit_heads",
+                    vault.as_str(),
+                    SCHEMA_VERSION,
+                    &as_blob(&r[1])?,
+                )?;
+                Ok((seq, unpack_meta_head(&plain, seq)?))
+            })
+            .transpose()
+    }
+
+    async fn set_audit_high_water_inner(
+        &self,
+        vault: &VaultRef,
+        head: (u64, [u8; 32]),
+    ) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        let sql_seq = int(head.0)?;
+        let sealed = seal_column_blob(
+            &self.col_key,
+            "audit_heads",
+            vault.as_str(),
+            SCHEMA_VERSION,
+            &pack_meta_head(head.0, &head.1),
+        );
+        exec_with(
+            &self.conn,
+            "INSERT INTO audit_heads (vault, seq, digest) VALUES (?1, ?2, ?3)
+             ON CONFLICT (vault) DO UPDATE SET seq = excluded.seq, digest = excluded.digest
+             WHERE excluded.seq >= audit_heads.seq",
+            vec![text(vault.as_str()), sql_seq, Value::Blob(sealed)],
+        )
+        .await?;
+        harden_db_files(&self.path)
     }
 
     async fn revocations_inner(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
@@ -2641,6 +2694,14 @@ impl RollbackStore for TursoTrustStore {
         self.set_meta_high_water_inner(vault, head).await
     }
 
+    async fn audit_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        self.audit_high_water_inner(vault).await
+    }
+
+    async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
+        self.set_audit_high_water_inner(vault, head).await
+    }
+
     async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
         self.revocations_inner(did).await
     }
@@ -3482,6 +3543,43 @@ mod tests {
         );
         store.observe_recovery("b", &pins[..1]).await.unwrap();
         store.observe_recovery("a", &pins).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_head_survives_reopen_and_never_moves_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dern.db");
+        let key = SymmetricKey::generate();
+        let vault =
+            VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/team").unwrap();
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert_eq!(store.audit_high_water(&vault).await.unwrap(), None);
+        store
+            .set_audit_high_water(&vault, (2, [2; 32]))
+            .await
+            .unwrap();
+        drop(store);
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert_eq!(
+            store.audit_high_water(&vault).await.unwrap(),
+            Some((2, [2; 32]))
+        );
+        store
+            .set_audit_high_water(&vault, (1, [1; 32]))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.audit_high_water(&vault).await.unwrap(),
+            Some((2, [2; 32]))
+        );
+        store
+            .set_audit_high_water(&vault, (2, [3; 32]))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.audit_high_water(&vault).await.unwrap(),
+            Some((2, [3; 32]))
+        );
     }
 
     #[tokio::test]
