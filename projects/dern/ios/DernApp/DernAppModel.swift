@@ -251,7 +251,7 @@ public final class DernAppModel {
         oauthController.dismissActiveSession()
 
         #if canImport(UIKit)
-        ClipboardManager.shared.clearIfSensitive()
+        AppClipboard.manager.clearIfSensitive()
         #endif
         sessionStore.clearBackgrounded()
         wipeInMemoryState()
@@ -1659,7 +1659,7 @@ public final class DernAppModel {
 
     private func completeLocalResetAfterPurge(summary: PdsPurgeSummary) async {
         #if canImport(UIKit)
-        ClipboardManager.shared.clearIfSensitive()
+        AppClipboard.manager.clearIfSensitive()
         #endif
         let nextStatus = await client.status()
         if nextStatus == .notSetUp {

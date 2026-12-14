@@ -38,6 +38,16 @@
                ReferencedContainer = "container:Dern.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "1234FA5BAADB448992117F57"
+               BuildableName = "DernUITests.xctest"
+               BlueprintName = "DernUITests"
+               ReferencedContainer = "container:Dern.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

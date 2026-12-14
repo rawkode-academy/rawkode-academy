@@ -9,11 +9,21 @@ struct DernIOSApp: App {
     #if canImport(UIKit)
     @UIApplicationDelegateAdaptor(DernAppDelegate.self) private var appDelegate
     #endif
-    @State private var model = DernAppModel()
+    @State private var model: DernAppModel
+
+    init() {
+        let model = DernAppModel()
+        #if DEBUG && canImport(UIKit)
+        if UITestFixture.isEnabled {
+            UITestFixture.install(on: model)
+        }
+        #endif
+        _model = State(initialValue: model)
+    }
 
     var body: some Scene {
         WindowGroup {
-            RootView(model: model)
+            sceneRoot
                 // Touches anywhere in the window, sheets included, and typing
                 // count as activity for the idle auto-lock.
                 .dernUserActivity { model.recordUserActivity() }
@@ -23,13 +33,30 @@ struct DernIOSApp: App {
                     onCheckAutoLock: { model.checkAutoLockDeadline() },
                     onImmediateLock: { model.lockNow() }
                 )
-                .task {
-                    await model.bootstrap()
-                }
-                .task {
-                    await model.runForegroundIdleLock()
-                }
         }
+    }
+
+    @ViewBuilder
+    private var sceneRoot: some View {
+        #if DEBUG && canImport(UIKit)
+        if UITestFixture.isEnabled {
+            UITestFixtureRoot(model: model)
+        } else {
+            appRoot
+        }
+        #else
+        appRoot
+        #endif
+    }
+
+    private var appRoot: some View {
+        RootView(model: model)
+            .task {
+                await model.bootstrap()
+            }
+            .task {
+                await model.runForegroundIdleLock()
+            }
     }
 }
 

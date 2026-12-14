@@ -282,7 +282,7 @@ private struct GeneratorCoreView: View {
                             }
                             Spacer()
                             Button {
-                                ClipboardManager.shared.copy(pub, sensitive: false)
+                                AppClipboard.manager.copy(pub, sensitive: false)
                                 model.noticeMessage = "Copied public key"
                             } label: {
                                 Image(systemName: "doc.on.doc")
@@ -306,7 +306,7 @@ private struct GeneratorCoreView: View {
 
                     HStack {
                         Button {
-                            ClipboardManager.shared.copy(generated.value, sensitive: true)
+                            AppClipboard.manager.copy(generated.value, sensitive: true)
                             model.noticeMessage = "Copied (clears in 60s)"
                         } label: {
                             Label("Copy", systemImage: "doc.on.doc")
@@ -406,7 +406,7 @@ private struct GeneratorCoreView: View {
                                 }
                                 Spacer()
                                 Button {
-                                    ClipboardManager.shared.copy(entry.value, sensitive: true)
+                                    AppClipboard.manager.copy(entry.value, sensitive: true)
                                     model.noticeMessage = "Copied from history (clears in 60s)"
                                 } label: {
                                     Image(systemName: "doc.on.doc")

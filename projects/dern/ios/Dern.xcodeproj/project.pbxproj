@@ -50,6 +50,10 @@
 		B4B418800BFAF6CD2C501388 /* DernCredentialProvider.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = CFD9DE858F13851DD7963FA8 /* DernCredentialProvider.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		ECEEDEE146C7EDEBF32069BB /* DernKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BA794F8715B52AEE9344B8CD /* DernKit.framework */; };
 		85DDE2C58B362B81318D262A /* DernKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BA794F8715B52AEE9344B8CD /* DernKit.framework */; };
+		5B878100523940B49C547BAC /* AppClipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59884A94D06D4EE893E2DC4A /* AppClipboard.swift */; };
+		2C475DE8769447C898F63269 /* UITestFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9E9C2000DF14A3499074E4F /* UITestFixture.swift */; };
+		7E9B3BE8DB874362938CF699 /* DernAppSecurityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43E72A2EB179493FACAC7A6C /* DernAppSecurityTests.swift */; };
+		1CFD826FBEC74068B63A3FBC /* DernUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC275A9D21DA4D42A09DD1DE /* DernUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -82,6 +86,13 @@
 			remoteInfo = DernKit;
 		};
 		4F44D5AECF5A34C88F040C19 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 86FEC0816F68D79F291E5DD7 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 6F47F48C2AEE90500E0988ED;
+			remoteInfo = Dern;
+		};
+		C03FB1B298B14465B324B706 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 86FEC0816F68D79F291E5DD7 /* Project object */;
 			proxyType = 1;
@@ -168,6 +179,11 @@
 		BA794F8715B52AEE9344B8CD /* DernKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = DernKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		CFD9DE858F13851DD7963FA8 /* DernCredentialProvider.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = DernCredentialProvider.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		24578563A7BA419F9D78F646 /* DernKitTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DernKitTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		59884A94D06D4EE893E2DC4A /* AppClipboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernApp/AppClipboard.swift"; sourceTree = "<group>"; };
+		A9E9C2000DF14A3499074E4F /* UITestFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernApp/UITestFixture.swift"; sourceTree = "<group>"; };
+		43E72A2EB179493FACAC7A6C /* DernAppSecurityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/DernKitTests/DernAppSecurityTests.swift"; sourceTree = "<group>"; };
+		CC275A9D21DA4D42A09DD1DE /* DernUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/DernUITests/DernUITests.swift"; sourceTree = "<group>"; };
+		CB0FCD4ECA4E4C6388DA3CF2 /* DernUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DernUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -200,6 +216,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				85DDE2C58B362B81318D262A /* DernKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F80B1E3F403146B0A93ED603 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -256,6 +279,8 @@
 				AFC4D9B0631682CC6D759B9B /* DernApp.swift */,
 				854554A8B357B6E7ABB3EB4C /* OAuthCoordinator.swift */,
 				7134016A877BA94B83DB5743 /* PrivacyShieldModifier.swift */,
+				59884A94D06D4EE893E2DC4A /* AppClipboard.swift */,
+				A9E9C2000DF14A3499074E4F /* UITestFixture.swift */,
 				2196399A2C66307BE239A0AF /* DernAppModel.swift */,
 				DA0088DC4CD87EDDEF000001,
 				C6A82C58F7AA2DF54A896C1E /* RootView.swift */,
@@ -297,6 +322,8 @@
 				C37F99BE0641E927D9E7B938 /* OAuthURLPolicyTests.swift */,
 				E53A5312E054A73C2F11FD93 /* ScreenAndKeyboardPolicyTests.swift */,
 				977D0C53B942AC2B3D28CF87 /* FieldSecrecyTests.swift */,
+				43E72A2EB179493FACAC7A6C /* DernAppSecurityTests.swift */,
+				CC275A9D21DA4D42A09DD1DE /* DernUITests.swift */,
 			);
 			name = "Tests";
 			sourceTree = "<group>";
@@ -308,6 +335,7 @@
 				BA794F8715B52AEE9344B8CD /* DernKit.framework */,
 				CFD9DE858F13851DD7963FA8 /* DernCredentialProvider.appex */,
 				24578563A7BA419F9D78F646 /* DernKitTests.xctest */,
+				CB0FCD4ECA4E4C6388DA3CF2 /* DernUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -383,6 +411,22 @@
 			productReference = 24578563A7BA419F9D78F646;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		1234FA5BAADB448992117F57 /* DernUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 77880C2E64EC489BAC2057B7 /* Build configuration list for PBXNativeTarget "DernUITests" */;
+			buildPhases = (
+				344D9B9093A745C0AD6C8523,
+				F80B1E3F403146B0A93ED603,
+			);
+			buildRules = ();
+			dependencies = (
+				287876A1E89849D88344BB3D,
+			);
+			name = DernUITests;
+			productName = DernUITests;
+			productReference = CB0FCD4ECA4E4C6388DA3CF2;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -407,6 +451,7 @@
 				6F47F48C2AEE90500E0988ED /* Dern */,
 				AE5058BC53DAC1876A411FFE /* DernCredentialProvider */,
 				A45DCC8D8136D3E304E8EE02 /* DernKitTests */,
+				1234FA5BAADB448992117F57 /* DernUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -465,6 +510,8 @@
 				1EC101D1CCD543FAB8423959,
 				696B21C49E2FB02A1D98C712,
 				963734532E3BF33D66B8A398,
+				5B878100523940B49C547BAC,
+				2C475DE8769447C898F63269,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -485,6 +532,15 @@
 				E28491CC9EDA54BE7E89D3B9,
 				8E19669B829ED0DA44E8F3CD,
 				9D481137CF4112AFC87C99D9,
+				7E9B3BE8DB874362938CF699,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		344D9B9093A745C0AD6C8523 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1CFD826FBEC74068B63A3FBC,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -515,6 +571,11 @@
 			isa = PBXTargetDependency;
 			target = 6F47F48C2AEE90500E0988ED /* Dern */;
 			targetProxy = 4F44D5AECF5A34C88F040C19 /* PBXContainerItemProxy */;
+		};
+		287876A1E89849D88344BB3D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 6F47F48C2AEE90500E0988ED /* Dern */;
+			targetProxy = C03FB1B298B14465B324B706 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -661,6 +722,26 @@
 			};
 			name = Release;
 		};
+		74CBF17B64714C89B5B32B90 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = "academy.rawkode.dern.uitests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = Dern;
+			};
+			name = Debug;
+		};
+		643A0D01875E440AB8C79ECE /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = "academy.rawkode.dern.uitests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = Dern;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -705,6 +786,15 @@
 			buildConfigurations = (
 				93781245A97F4E2FFDD7E600 /* Debug */,
 				7380FFF4BA71F6BBBA02812F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		77880C2E64EC489BAC2057B7 /* Build configuration list for PBXNativeTarget "DernUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				74CBF17B64714C89B5B32B90 /* Debug */,
+				643A0D01875E440AB8C79ECE /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

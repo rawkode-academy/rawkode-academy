@@ -396,7 +396,7 @@ private struct SetupProgressSheet: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         Button {
-                            ClipboardManager.shared.copy(ticket, sensitive: true)
+                            AppClipboard.manager.copy(ticket, sensitive: true)
                         } label: {
                             Label("Copy Pairing Ticket", systemImage: "doc.on.doc")
                         }

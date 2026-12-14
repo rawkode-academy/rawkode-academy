@@ -88,7 +88,7 @@ struct ItemDetailView: View {
             if let totpSecret {
                 Section("One-Time Code") {
                     LiveTotpRow(secret: totpSecret) { code in
-                        ClipboardManager.shared.copy(code, sensitive: true)
+                        AppClipboard.manager.copy(code, sensitive: true)
                         model.noticeMessage = "Copied code (clears in 60s)"
                     }
                 }
@@ -114,7 +114,7 @@ struct ItemDetailView: View {
                         },
                         onCopy: {
                             guard !unrevealable else { return }
-                            ClipboardManager.shared.copy(field.value, sensitive: secret)
+                            AppClipboard.manager.copy(field.value, sensitive: secret)
                             model.noticeMessage = secret
                                 ? "Copied \(field.key) (clears in 60s)"
                                 : "Copied \(field.key)"
@@ -137,7 +137,7 @@ struct ItemDetailView: View {
                             }
                             Spacer()
                             Button {
-                                ClipboardManager.shared.copy(binding.url, sensitive: false)
+                                AppClipboard.manager.copy(binding.url, sensitive: false)
                                 model.noticeMessage = "Copied URL"
                             } label: {
                                 Image(systemName: "doc.on.doc")
@@ -195,7 +195,7 @@ struct ItemDetailView: View {
                             },
                             onCopy: {
                                 guard !unrevealable else { return }
-                                ClipboardManager.shared.copy(cf.value, sensitive: secret)
+                                AppClipboard.manager.copy(cf.value, sensitive: secret)
                                 model.noticeMessage = secret
                                     ? "Copied \(cf.label) (clears in 60s)"
                                     : "Copied \(cf.label)"
@@ -214,7 +214,7 @@ struct ItemDetailView: View {
                             .font(.body)
                         Spacer()
                         Button {
-                            ClipboardManager.shared.copy(notes, sensitive: true)
+                            AppClipboard.manager.copy(notes, sensitive: true)
                             model.noticeMessage = "Copied notes (clears in 60s)"
                         } label: {
                             Image(systemName: "doc.on.doc")
@@ -416,7 +416,10 @@ struct ItemDetailView: View {
     }
 }
 
-private struct DetailFieldRow: View {
+struct DetailFieldRow: View {
+    /// What a masked secret shows instead of its value.
+    static let mask = "••••••••••••"
+
     let label: String
     let value: String
     let isSecret: Bool
@@ -448,9 +451,11 @@ private struct DetailFieldRow: View {
                     Text("Kept on this device, never shown")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("dern.field.\(label)")
                 } else {
-                    Text(isSecret && !isRevealed ? "••••••••••••" : value)
+                    Text(isSecret && !isRevealed ? Self.mask : value)
                         .font(.system(.body, design: isSecret ? .monospaced : .default))
+                        .accessibilityIdentifier("dern.field.\(label)")
                 }
             }
             Spacer()
@@ -460,11 +465,13 @@ private struct DetailFieldRow: View {
                         Image(systemName: isRevealed ? "eye.slash" : "eye")
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel(isRevealed ? "Hide \(label)" : "Reveal \(label)")
                 }
                 Button(action: onCopy) {
                     Image(systemName: "doc.on.doc")
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("Copy \(label)")
             }
         }
         .padding(.vertical, 2)
