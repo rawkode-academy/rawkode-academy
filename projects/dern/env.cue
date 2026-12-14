@@ -53,26 +53,51 @@ let _rust = [
 	"env.cue",
 ]
 
-// The shared Android Kotlin (apps/android) and the Flutter Android shell that
-// builds it, with the scripts that bundle dern-mobile and check them.
-let _androidInputs = [
-	"apps/android/**",
-	"apps/flutter/android/**",
-	"scripts/android.sh",
-	"scripts/android-signer.test.mjs",
-	"scripts/android-single-copy.test.mjs",
+// The sources of the shared Android Kotlin (apps/android). Listed path by path
+// rather than as apps/android/** so that what scripts/android.sh and Gradle
+// write there (platform/src/main/jniLibs, with a debug libdern_mobile.so of
+// hundreds of megabytes, and every build directory, with the generated UniFFI
+// bindings) never feeds the input hash. A new module or source set adds its
+// sources here.
+let _androidSources = [
+	"apps/android/build.gradle.kts",
+	"apps/android/settings.gradle.kts",
+	"apps/android/gradle.properties",
+	"apps/android/gradlew",
+	"apps/android/gradlew.bat",
+	"apps/android/gradle/**",
+	"apps/android/platform/build.gradle.kts",
+	"apps/android/platform/proguard-rules.pro",
+	"apps/android/platform/src/main/AndroidManifest.xml",
+	"apps/android/platform/src/main/kotlin/**",
+	"apps/android/platform/src/main/res/**",
+	"apps/android/platform/src/stub/**",
+	"apps/android/platform/src/test/**",
+	"apps/android/platform/src/uniffi/**",
 ]
+
+// The shared Android Kotlin and the Flutter Android shell that builds it, with
+// the scripts that bundle dern-mobile and check them.
+let _androidInputs = list.Concat([
+	_androidSources,
+	[
+		"apps/flutter/android/**",
+		"scripts/android.sh",
+		"scripts/android-signer.test.mjs",
+		"scripts/android-single-copy.test.mjs",
+	],
+])
 
 // The Play release builds the Android App Bundle from the Flutter app with
 // dern-mobile bundled.
 let _playInputs = list.Concat([
 	_rust,
+	_androidSources,
 	[
 		"apps/flutter/pubspec.yaml",
 		"apps/flutter/pubspec.lock",
 		"apps/flutter/lib/**",
 		"apps/flutter/android/**",
-		"apps/android/**",
 		"scripts/android.sh",
 		"scripts/flutter.sh",
 		"scripts/publish-play.mjs",

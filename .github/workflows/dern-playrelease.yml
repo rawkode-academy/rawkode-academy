@@ -16,7 +16,28 @@ on:
     - projects/dern/Cargo.lock/**
     - projects/dern/Cargo.toml
     - projects/dern/Cargo.toml/**
-    - projects/dern/apps/android/**
+    - projects/dern/apps/android/build.gradle.kts
+    - projects/dern/apps/android/build.gradle.kts/**
+    - projects/dern/apps/android/gradle.properties
+    - projects/dern/apps/android/gradle.properties/**
+    - projects/dern/apps/android/gradle/**
+    - projects/dern/apps/android/gradlew
+    - projects/dern/apps/android/gradlew.bat
+    - projects/dern/apps/android/gradlew.bat/**
+    - projects/dern/apps/android/gradlew/**
+    - projects/dern/apps/android/platform/build.gradle.kts
+    - projects/dern/apps/android/platform/build.gradle.kts/**
+    - projects/dern/apps/android/platform/proguard-rules.pro
+    - projects/dern/apps/android/platform/proguard-rules.pro/**
+    - projects/dern/apps/android/platform/src/main/AndroidManifest.xml
+    - projects/dern/apps/android/platform/src/main/AndroidManifest.xml/**
+    - projects/dern/apps/android/platform/src/main/kotlin/**
+    - projects/dern/apps/android/platform/src/main/res/**
+    - projects/dern/apps/android/platform/src/stub/**
+    - projects/dern/apps/android/platform/src/test/**
+    - projects/dern/apps/android/platform/src/uniffi/**
+    - projects/dern/apps/android/settings.gradle.kts
+    - projects/dern/apps/android/settings.gradle.kts/**
     - projects/dern/apps/flutter/android/**
     - projects/dern/apps/flutter/lib/**
     - projects/dern/apps/flutter/pubspec.lock
