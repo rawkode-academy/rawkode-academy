@@ -350,6 +350,7 @@ impl DernClient {
         listener: Arc<dyn SetupListener>,
         provider: Arc<dyn RecoveryProvider>,
     ) -> Result<PasskeySetupResult> {
+        let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
         let (_, mut contents) = self.fresh_keyring(&protection)?;
         let fresh = contents.profiles().is_empty() && contents.identity.is_none();
@@ -438,7 +439,7 @@ impl DernClient {
                 .put_config(&personal, module, None)
                 .await?;
         }
-        let account = self.activate(contents, protection).await?;
+        let account = self.activate(contents, protection, generation).await?;
         Ok(PasskeySetupResult {
             account,
             unavailable: failed.into_iter().map(|(v, _)| v.to_string()).collect(),

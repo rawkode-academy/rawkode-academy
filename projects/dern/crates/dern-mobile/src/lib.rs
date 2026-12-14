@@ -544,6 +544,10 @@ pub struct DernClient {
     protection: Arc<std::sync::Mutex<Option<Zeroizing<Protection>>>>,
     pending_oauth: Arc<PendingOAuthSlot>,
     pending_purge: Mutex<Option<PendingPurgeSession>>,
+    /// Bumped by every [`DernClient::lock`], under the `unlocked` mutex. A
+    /// flow that unlocks reads it when it starts, and refuses to publish its
+    /// unlocked state when a lock ran in between.
+    lock_generation: AtomicU64,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -562,6 +566,7 @@ impl DernClient {
             protection: Arc::new(std::sync::Mutex::new(None)),
             pending_oauth: Arc::new(PendingOAuthSlot::default()),
             pending_purge: Mutex::new(None),
+            lock_generation: AtomicU64::new(0),
         })
     }
 
@@ -636,6 +641,7 @@ impl DernClient {
     /// Opens the keyring with `protection` and resumes the PDS session
     /// locally without requiring network access.
     pub async fn unlock(&self, protection: Protection) -> Result<AccountInfo> {
+        let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
         let path = self.keyring_path();
         let protector = protection.protector()?;
@@ -647,13 +653,14 @@ impl DernClient {
                 "this device is not set up yet; pair it or recover it first",
             ));
         }
-        self.activate(contents, protection).await
+        self.activate(contents, protection, generation).await
     }
 
     /// Re-authenticates the unlocked device's PDS OAuth session in the
     /// browser when its refresh token expired or was revoked, keeping the
     /// device's keys, identity, and trust store intact.
     pub async fn reauthorize(&self, listener: Arc<dyn SignInListener>) -> Result<()> {
+        let generation = self.lock_generation();
         let (did, plc, identifier, identity) = {
             let guard = self.unlocked.lock().await;
             let unlocked = guard.as_ref().ok_or_else(locked)?;
@@ -748,7 +755,7 @@ impl DernClient {
             Engine::new(net, store, SystemClock, identity).with_evaluator(Arc::new(CueEvaluator)),
         );
         let mut guard = self.unlocked.lock().await;
-        if guard.is_none() {
+        if guard.is_none() || self.lock_generation() != generation {
             return Err(locked());
         }
         *guard = Some(Unlocked { engine, contents });
@@ -784,9 +791,15 @@ impl DernClient {
 
     /// Forgets the unlocked keys. The keyring stays on disk.
     pub async fn lock(&self) {
-        *self.unlocked.lock().await = None;
-        if let Ok(mut guard) = self.protection.lock() {
-            *guard = None;
+        {
+            let mut unlocked = self.unlocked.lock().await;
+            // Bump the generation under the `unlocked` mutex, so a flow
+            // that started before this lock cannot publish its state after.
+            self.lock_generation.fetch_add(1, Ordering::AcqRel);
+            *unlocked = None;
+            if let Ok(mut guard) = self.protection.lock() {
+                *guard = None;
+            }
         }
         let pending_purge = self.pending_purge.lock().await.take();
         if let Some(pending) = pending_purge {
@@ -807,6 +820,7 @@ impl DernClient {
         ticket: Option<String>,
         listener: Arc<dyn SetupListener>,
     ) -> Result<AccountInfo> {
+        let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
         let ticket = ticket.as_deref().map(PairingTicket::decode).transpose()?;
         let (_, mut contents) = self.fresh_keyring(&protection)?;
@@ -878,7 +892,7 @@ impl DernClient {
                     tokio::task::spawn_blocking(move || Keyring::new(&path, protector).load())
                         .await
                         .map_err(|e| DernError::new(format!("keyring load task failed: {e}")))??;
-                self.activate(loaded, protection).await
+                self.activate(loaded, protection, generation).await
             }
             Err(e) => {
                 if fresh_device && !hooks.committed.load(Ordering::Acquire) {
@@ -933,6 +947,7 @@ impl DernClient {
     /// Switches the active account profile to `did`, persisting the change in
     /// the keyring and rebuilding the active engine.
     pub async fn switch_account(&self, did: String) -> Result<AccountInfo> {
+        let generation = self.lock_generation();
         {
             let guard = self.unlocked.lock().await;
             if guard.is_none() {
@@ -967,7 +982,7 @@ impl DernClient {
         })
         .await
         .map_err(|e| DernError::new(format!("keyring update task failed: {e}")))??;
-        self.activate(updated, current_protection).await
+        self.activate(updated, current_protection, generation).await
     }
 
     /// Searches the encrypted local Turso item index across all synced vaults
@@ -1319,11 +1334,19 @@ impl DernClient {
         Ok(TursoTrustStore::open(&self.home.join("dern.db"), &contents.db_key).await?)
     }
 
-    /// Builds the engine for an enrolled keyring and keeps it.
+    /// The current lock generation, read by a flow before it starts work
+    /// that ends in [`Self::activate`].
+    fn lock_generation(&self) -> u64 {
+        self.lock_generation.load(Ordering::Acquire)
+    }
+
+    /// Builds the engine for an enrolled keyring and keeps it, unless
+    /// [`Self::lock`] ran since the caller read `generation`.
     async fn activate(
         &self,
         mut contents: KeyringContents,
         protection: Zeroizing<Protection>,
+        generation: u64,
     ) -> Result<AccountInfo> {
         contents.sync_active_profile();
         contents.state.require_active()?;
@@ -1347,12 +1370,19 @@ impl DernClient {
             Engine::new(net, store, SystemClock, identity).with_evaluator(Arc::new(CueEvaluator)),
         );
         // Publish protection only once every check and store open succeeds so a
-        // failed activation never retains protection material in memory.
+        // failed activation never retains protection material in memory. Hold
+        // the `unlocked` mutex from the generation check through the publish,
+        // so a lock that ran while this flow worked is never undone.
+        let mut unlocked = self.unlocked.lock().await;
+        if self.lock_generation() != generation {
+            contents.zeroize();
+            return Err(locked());
+        }
         *self
             .protection
             .lock()
             .map_err(|_| DernError::new("protection lock poisoned"))? = Some(protection);
-        *self.unlocked.lock().await = Some(Unlocked { engine, contents });
+        *unlocked = Some(Unlocked { engine, contents });
         Ok(info)
     }
 
@@ -2112,6 +2142,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one keyring through unlock, rekey, lock and stale activation
     async fn offline_unlock_succeeds_without_network_and_failed_activate_does_not_leak_protection()
     {
         use dern_core::cert;
@@ -2217,11 +2248,43 @@ mod tests {
         assert_eq!(client.status().await, DeviceStatus::Locked);
         assert!(client.protection.lock().unwrap().is_none());
 
+        // An unlock or account switch that started before a lock must not
+        // publish its unlocked state once that lock has run.
+        let started_before_lock = client.lock_generation();
+        client.lock().await;
+        assert!(
+            client
+                .activate(
+                    reloaded.clone(),
+                    Zeroizing::new(new_key.clone()),
+                    started_before_lock,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(client.status().await, DeviceStatus::Locked);
+        assert!(client.protection.lock().unwrap().is_none());
+        client
+            .activate(
+                reloaded.clone(),
+                Zeroizing::new(new_key.clone()),
+                client.lock_generation(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.status().await, DeviceStatus::Unlocked);
+        client.lock().await;
+
         // Failed activation (e.g. mismatched DID) must not retain protection.
         let mut bad = reloaded;
         bad.session.as_mut().unwrap().oauth.as_mut().unwrap().did =
             "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".into();
-        assert!(client.activate(bad, Zeroizing::new(new_key)).await.is_err());
+        assert!(
+            client
+                .activate(bad, Zeroizing::new(new_key), client.lock_generation())
+                .await
+                .is_err()
+        );
         assert!(client.protection.lock().unwrap().is_none());
     }
 
