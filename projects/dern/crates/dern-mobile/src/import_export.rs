@@ -10,12 +10,12 @@ use dern_core::view::VaultView;
 use dern_import::{
     ApplyOptions, BackupOptions, DotEnvMode, DuplicatePolicy, ExistingItemSummary, ImportBatch,
     ImportLimits, ImportSource, ImportedAttachment, ImportedItem, ImportedVault, KdbxCredentials,
-    apply_import as apply_batch, build_preview, export_backup, export_plaintext_csv_authorized,
-    export_plaintext_json_authorized, import_1password_csv, import_1pux_with_limits,
-    import_apple_passwords_csv, import_backup_with_limits, import_bitwarden_csv,
-    import_bitwarden_json, import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv,
-    import_edge_csv, import_firefox_csv, import_json_secrets, import_kdbx_with_limits,
-    inspect_backup_header,
+    PlaintextCsvMode, apply_import as apply_batch, build_preview, export_backup,
+    export_plaintext_csv_authorized, export_plaintext_json_authorized, import_1password_csv,
+    import_1pux_with_limits, import_apple_passwords_csv, import_backup_with_limits,
+    import_bitwarden_csv, import_bitwarden_json, import_browser_csv, import_chrome_csv,
+    import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv, import_json_secrets,
+    import_kdbx_with_limits, inspect_backup_header,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -395,7 +395,11 @@ impl DernClient {
         let engine = self.engine().await?;
         let mut batch = collect_mobile_engine_batch(&engine).await?;
         let exported = match export_format {
-            ExportFormat::PlaintextCsv => export_plaintext_csv_authorized(&batch, &auth, now),
+            // Exact values so the file re-imports elsewhere; the warning says
+            // when a cell would run as a spreadsheet formula.
+            ExportFormat::PlaintextCsv => {
+                export_plaintext_csv_authorized(&batch, &auth, now, PlaintextCsvMode::Exact)
+            }
             ExportFormat::PlaintextJson => export_plaintext_json_authorized(&batch, &auth, now),
             _ => unreachable!(),
         }

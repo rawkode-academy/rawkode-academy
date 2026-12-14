@@ -35,14 +35,14 @@ use dern_cue::core_types;
 use dern_import::{
     ApplyOptions, BackupOptions, ConflictReason, DotEnvMode, DuplicatePolicy, ExistingItemSummary,
     ImportError, ImportLimits, ImportSource, KdbxCredentials, PLAINTEXT_CLEANUP_REMINDER,
-    PLAINTEXT_EXPORT_WARNING, PlaintextExportFormat, ReauthConfirmation, WarningCode, apply_import,
-    build_preview, export_backup, export_engine_backup, export_plaintext_csv,
-    export_plaintext_csv_authorized, export_plaintext_json, export_plaintext_json_authorized,
-    import_1password_csv, import_1pux, import_1pux_with_limits, import_apple_passwords_csv,
-    import_backup, import_bitwarden_csv, import_bitwarden_json, import_browser_csv,
-    import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv,
-    import_json_secrets, import_kdbx, import_kdbx_with_limits, inspect_backup_header,
-    restore_engine_backup,
+    PLAINTEXT_EXPORT_WARNING, PlaintextCsvMode, PlaintextExportFormat, ReauthConfirmation,
+    WarningCode, apply_import, build_preview, export_backup, export_engine_backup,
+    export_plaintext_csv, export_plaintext_csv_authorized, export_plaintext_json,
+    export_plaintext_json_authorized, import_1password_csv, import_1pux, import_1pux_with_limits,
+    import_apple_passwords_csv, import_backup, import_bitwarden_csv, import_bitwarden_json,
+    import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv,
+    import_firefox_csv, import_json_secrets, import_kdbx, import_kdbx_with_limits,
+    inspect_backup_header, restore_engine_backup,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -1715,7 +1715,7 @@ async fn dern_backup_round_trip_tamper_and_reauth_export() {
         Err(ImportError::ReauthRequired(_))
     ));
     let confirm = ReauthConfirmation::confirm(true, true, 1_700_000_000).unwrap();
-    let csv_out = export_plaintext_csv(&batch, &confirm).unwrap();
+    let csv_out = export_plaintext_csv(&batch, &confirm, PlaintextCsvMode::Exact).unwrap();
     assert_eq!(csv_out.format, PlaintextExportFormat::Csv);
     assert_eq!(csv_out.security_warning, PLAINTEXT_EXPORT_WARNING);
     assert!(csv_out.contents.contains("incoming-pw"));
@@ -1733,15 +1733,19 @@ async fn dern_authorized_plaintext_export_policy() {
         ExportAuthorization::new(ExportFormat::PlaintextCsv, true, issued_at, issued_at).unwrap();
     let json_auth =
         ExportAuthorization::new(ExportFormat::PlaintextJson, true, issued_at, issued_at).unwrap();
-    let auth_csv =
-        export_plaintext_csv_authorized(&batch, &csv_auth, issued_at + MAX_EXPORT_REAUTH_AGE_SECS)
-            .unwrap();
+    let auth_csv = export_plaintext_csv_authorized(
+        &batch,
+        &csv_auth,
+        issued_at + MAX_EXPORT_REAUTH_AGE_SECS,
+        PlaintextCsvMode::Exact,
+    )
+    .unwrap();
     assert!(auth_csv.contents.contains("incoming-pw"));
     let auth_json = export_plaintext_json_authorized(&batch, &json_auth, issued_at + 10).unwrap();
     assert!(auth_json.contents.contains("new-pw"));
 
     assert!(matches!(
-        export_plaintext_csv_authorized(&batch, &json_auth, issued_at),
+        export_plaintext_csv_authorized(&batch, &json_auth, issued_at, PlaintextCsvMode::Exact),
         Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
     ));
     assert!(matches!(
@@ -1753,6 +1757,7 @@ async fn dern_authorized_plaintext_export_policy() {
             &batch,
             &csv_auth,
             issued_at + MAX_EXPORT_REAUTH_AGE_SECS + 1,
+            PlaintextCsvMode::Exact,
         ),
         Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
     ));

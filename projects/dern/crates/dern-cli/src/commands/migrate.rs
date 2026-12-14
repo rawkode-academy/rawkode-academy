@@ -15,12 +15,12 @@ use dern_core::vault::VaultRef;
 use dern_import::{
     ApplyOptions, BackupOptions, ConflictReason, DotEnvMode, DuplicatePolicy, ExistingItemSummary,
     ImportBatch, ImportLimits, ImportPreview, ImportSource, ImportWarning, ImportedVault,
-    KdbxCredentials, PLAINTEXT_EXPORT_WARNING, apply_import, build_preview, collect_engine_batch,
-    export_backup, export_plaintext_csv_authorized, export_plaintext_json_authorized,
-    import_1password_csv, import_1pux_with_limits, import_apple_passwords_csv,
-    import_backup_with_limits, import_bitwarden_csv, import_bitwarden_json, import_browser_csv,
-    import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv,
-    import_json_secrets, import_kdbx_with_limits, plan_import,
+    KdbxCredentials, PLAINTEXT_EXPORT_WARNING, PlaintextCsvMode, apply_import, build_preview,
+    collect_engine_batch, export_backup, export_plaintext_csv_authorized,
+    export_plaintext_json_authorized, import_1password_csv, import_1pux_with_limits,
+    import_apple_passwords_csv, import_backup_with_limits, import_bitwarden_csv,
+    import_bitwarden_json, import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv,
+    import_edge_csv, import_firefox_csv, import_json_secrets, import_kdbx_with_limits, plan_import,
 };
 use dern_store::sealed_scheme;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -180,6 +180,11 @@ pub struct ExportArgs {
     /// Explicitly acknowledge the risk of unencrypted export (`plaintext-csv`, `plaintext-json`, or `cxf`).
     #[arg(long = "acknowledge-plaintext-risk", alias = "acknowledge-risk")]
     pub acknowledge_plaintext_risk: bool,
+    /// For `plaintext-csv`, put a single quote before every cell (passwords
+    /// included) that a spreadsheet would run as a formula. The file is then
+    /// safe to open in a spreadsheet but no longer re-imports exactly.
+    #[arg(long = "spreadsheet-safe")]
+    pub spreadsheet_safe: bool,
 }
 
 fn read_file_bytes_bounded(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -692,6 +697,9 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
 
 /// Runs `dern export`.
 pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
+    if args.spreadsheet_safe && !matches!(args.format, ExportFormatArg::PlaintextCsv) {
+        bail!("--spreadsheet-safe applies only to --format plaintext-csv");
+    }
     let (engine, _) = ctx.engine().await?;
     let now = SystemClock.now();
     let vref: Option<VaultRef> = match args.vault.as_deref() {
@@ -789,7 +797,12 @@ async fn export_plaintext_to_file<N: Network, T: TrustStore, C: Clock>(
     let verify_now = SystemClock.now();
     let exported = match args.format {
         ExportFormatArg::PlaintextCsv => {
-            export_plaintext_csv_authorized(&batch, &auth, verify_now)?
+            let mode = if args.spreadsheet_safe {
+                PlaintextCsvMode::SpreadsheetSafe
+            } else {
+                PlaintextCsvMode::Exact
+            };
+            export_plaintext_csv_authorized(&batch, &auth, verify_now, mode)?
         }
         ExportFormatArg::PlaintextJson => {
             export_plaintext_json_authorized(&batch, &auth, verify_now)?
@@ -817,6 +830,7 @@ async fn export_plaintext_to_file<N: Network, T: TrustStore, C: Clock>(
             "Exported {item_count} item(s) across {vault_count} vault(s) ({fmt_name}) to {} (0600).",
             args.out_file.display()
         );
+        eprintln!("{}", exported.security_warning);
     }
     Ok(())
 }
@@ -1087,8 +1101,8 @@ mod tests {
     use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
     use dern_core::vault::VaultRef;
     use dern_import::{
-        ApplyOptions, BackupOptions, DuplicatePolicy, apply_import, build_preview,
-        collect_engine_batch, export_backup, export_plaintext_csv_authorized,
+        ApplyOptions, BackupOptions, DuplicatePolicy, PlaintextCsvMode, apply_import,
+        build_preview, collect_engine_batch, export_backup, export_plaintext_csv_authorized,
         export_plaintext_json_authorized, import_backup,
     };
     use dern_store::{AccountProfile, Keyring, PassphraseProtector};
@@ -1373,13 +1387,14 @@ mod tests {
             None,
         )
         .unwrap();
-        let exp_csv = export_plaintext_csv_authorized(&batch, &csv_auth, 100).unwrap();
+        let exact = PlaintextCsvMode::Exact;
+        let exp_csv = export_plaintext_csv_authorized(&batch, &csv_auth, 100, exact).unwrap();
         assert!(exp_csv.security_warning.contains("WARNING"));
         assert!(exp_csv.contents.contains("API_KEY") || exp_csv.contents.contains("app"));
         assert!(export_plaintext_json_authorized(&batch, &json_auth, 100).is_ok());
 
         // Cross-format misuse is refused cleanly.
-        assert!(export_plaintext_csv_authorized(&batch, &cxf_auth, 100).is_err());
+        assert!(export_plaintext_csv_authorized(&batch, &cxf_auth, 100, exact).is_err());
         assert!(export_plaintext_json_authorized(&batch, &csv_auth, 100).is_err());
     }
 }
