@@ -5144,3 +5144,92 @@ async fn rotation_keeps_a_writers_content_from_counting_as_the_owners() {
     );
     assert!(view.is_owner_authored(view.item("api").unwrap()));
 }
+
+/// Writes an invite for `recipient` into `who`'s repo with whatever name,
+/// role and expiry it likes, signed by `who`'s device.
+async fn forge_invite(
+    who: &TestEngine,
+    vault: &VaultRef,
+    recipient: &str,
+    name: &str,
+    role: Role,
+    expires_at: Option<u64>,
+) {
+    let view = who.open_vault(vault).await.unwrap();
+    let aad = crate::records::InviteRecord::name_aad(
+        vault.as_str(),
+        &who.me.did,
+        recipient,
+        role,
+        expires_at,
+    );
+    let (name_nonce, name_ct) = view.current_key().unwrap().0.seal(&aad, name.as_bytes());
+    let mut rec = crate::records::InviteRecord {
+        ty: crate::records::types::INVITE.into(),
+        vault: vault.as_str().into(),
+        inviter_did: who.me.did.clone(),
+        recipient_did: recipient.to_owned(),
+        role,
+        name_nonce,
+        name_ct,
+        expires_at,
+        created_at: who.clock.now(),
+        author: who.author(),
+        sig: Bytes::default(),
+    };
+    rec.sig = who.me.device.signer().sign(rec.transcript().as_bytes());
+    who.network()
+        .put_record(
+            vault,
+            &TestEngine::record(
+                nsid::INVITE,
+                crate::records::InviteRecord::rkey_for(recipient),
+                &rec,
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn discovered_invites_take_role_and_expiry_from_the_membership_log() {
+    let net = MemoryNetwork::new();
+    let (laptop, account_keys) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    introduce(&laptop, &bob).await;
+    let team = laptop
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    laptop
+        .create_invite(&team, "did:plc:bob", Role::Reader, None)
+        .await
+        .unwrap();
+
+    // Even a genuine invite record cannot raise the role or set an expiry.
+    forge_invite(&laptop, &team, "did:plc:bob", "Team", Role::Owner, Some(1)).await;
+    let found = bob.discover_invites().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].vault_name.as_deref(), Some("Team"));
+    assert_eq!(found[0].role, Some(Role::Reader));
+    assert_eq!(found[0].expires_at, None);
+
+    // A revoked device of the authority cannot rename the vault.
+    let (root, certifier) = laptop.vouching_certifier().await.unwrap();
+    let phone = engine_for(&net, pair(&laptop, certifier, root, "phone").await.unwrap()).await;
+    forge_invite(&phone, &team, "did:plc:bob", "Pay here", Role::Reader, None).await;
+    let revocation = cert::revoke_device(
+        "did:plc:alice",
+        account_keys.root(),
+        &phone.me.device.id(),
+        SystemClock.now(),
+    );
+    laptop
+        .network()
+        .publish_revocation(&revocation)
+        .await
+        .unwrap();
+    let found = bob.discover_invites().await.unwrap();
+    assert_eq!(found[0].vault_name.as_deref(), Some("Team"));
+    assert_eq!(found[0].role, Some(Role::Reader));
+}

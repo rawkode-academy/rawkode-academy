@@ -953,7 +953,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     invite.vault_name = Some(view.name.clone());
                     invite.role = view.log.members().get(&self.me.did).copied();
                     invite.expires_at = view.log.expiries().get(&self.me.did).copied();
-                    if let Some(key) = view.current_key().ok()
+                    // The invite may only supply a display name, and only
+                    // from an unrevoked device of the authority. The role
+                    // and expiry stay as the signed membership log has them.
+                    if view.revocation_alerts.is_empty()
+                        && let Some(key) = view.current_key().ok()
                         && let Some(raw_inv) = snapshot
                             .repos
                             .iter()
@@ -968,7 +972,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         && inv_rec.vault == space.as_str()
                         && inv_rec.recipient_did == self.me.did
                         && let Some(acct) = accounts.get(&authority)
-                        && let Some(dev) = acct.any_device(&inv_rec.author.device)
+                        && let Ok(dev) = acct.device(&inv_rec.author.device)
                         && inv_rec.verify(&dev.public.sign).is_ok()
                     {
                         let aad = InviteRecord::name_aad(
@@ -986,8 +990,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         ) && let Ok(name_str) = std::str::from_utf8(&pt_name)
                         {
                             invite.vault_name = Some(name_str.to_owned());
-                            invite.role = Some(inv_rec.role);
-                            invite.expires_at = inv_rec.expires_at;
                         }
                     }
                 }
