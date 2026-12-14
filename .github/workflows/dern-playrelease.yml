@@ -18,6 +18,9 @@ on:
     - projects/dern/Cargo.toml/**
     - projects/dern/apps/android/build.gradle.kts
     - projects/dern/apps/android/build.gradle.kts/**
+    - projects/dern/apps/android/core/security/build.gradle.kts
+    - projects/dern/apps/android/core/security/build.gradle.kts/**
+    - projects/dern/apps/android/core/security/src/**
     - projects/dern/apps/android/gradle.properties
     - projects/dern/apps/android/gradle.properties/**
     - projects/dern/apps/android/gradle/**

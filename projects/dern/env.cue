@@ -66,6 +66,8 @@ let _androidSources = [
 	"apps/android/gradlew",
 	"apps/android/gradlew.bat",
 	"apps/android/gradle/**",
+	"apps/android/core/security/build.gradle.kts",
+	"apps/android/core/security/src/**",
 	"apps/android/lint-rules/build.gradle.kts",
 	"apps/android/lint-rules/src/**",
 	"apps/android/lint.xml",
@@ -446,7 +448,7 @@ tasks: {
 	android: schema.#Task & {
 		description: "Check the Android signing pin, single copy and client-side cryptography, then test and lint the Android modules"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :lint-rules:test lintDebug"]
+		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :core:security:test :lint-rules:test lintDebug"]
 		inputs: list.Concat([_rust, _androidInputs])
 		ci: github: steps: before: [_gradleWrapperValidationStep]
 	}

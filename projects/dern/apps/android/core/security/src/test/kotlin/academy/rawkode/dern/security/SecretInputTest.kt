@@ -1,0 +1,60 @@
+package academy.rawkode.dern.security
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class SecretInputTest {
+    @Test
+    fun useHandsOverTheCharactersAndWipesThemAfterwards() {
+        val characters = "hunter22".toCharArray()
+        val secret = SecretInput.adopt(characters)
+
+        val seen = secret.use { String(it) }
+
+        assertEquals("hunter22", seen)
+        assertTrue(secret.isWiped)
+        assertArrayEquals(CharArray(8), characters)
+    }
+
+    @Test
+    fun useWipesTheCharactersWhenTheBlockThrows() {
+        val characters = "hunter22".toCharArray()
+        val secret = SecretInput.adopt(characters)
+
+        try {
+            secret.use { throw IllegalStateException("refused") }
+            fail("expected the block's exception")
+        } catch (_: IllegalStateException) {
+        }
+
+        assertTrue(secret.isWiped)
+        assertArrayEquals(CharArray(8), characters)
+    }
+
+    @Test
+    fun aSecretCannotBeUsedTwice() {
+        val secret = SecretInput.adopt("once".toCharArray())
+        secret.use { }
+
+        try {
+            secret.use { }
+            fail("a wiped secret must not be readable")
+        } catch (_: IllegalStateException) {
+        }
+    }
+
+    @Test
+    fun toStringNeverPrintsTheSecret() {
+        val secret = SecretInput.adopt("correct horse".toCharArray())
+
+        assertFalse(secret.toString().contains("correct"))
+        assertEquals("SecretInput(13 characters)", secret.toString())
+        secret.wipe()
+        assertEquals("SecretInput(wiped)", secret.toString())
+        assertEquals(0, secret.length)
+    }
+}

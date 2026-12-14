@@ -10,7 +10,9 @@
 // :platform through small adapters. Both need the UniFFI bindings
 // (scripts/android.sh), so the Flutter build includes neither.
 //
-// :lint-rules holds the custom Lint checks every Android module runs.
+// :core:security is plain Kotlin with no Android dependency (secret input
+// buffers). :lint-rules holds the custom Lint checks every Android module
+// runs.
 pluginManagement {
     repositories {
         google()
@@ -30,6 +32,7 @@ dependencyResolutionManagement {
 rootProject.name = "dern-android"
 
 include(":platform")
+include(":core:security")
 include(":core:data")
 include(":app")
 include(":lint-rules")
