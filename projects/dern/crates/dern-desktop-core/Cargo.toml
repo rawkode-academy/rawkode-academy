@@ -29,8 +29,15 @@ tokio.workspace = true
 url.workspace = true
 zeroize.workspace = true
 
+[features]
+# Test seams for this crate's own integration tests: a hook that runs just
+# before a secret or an unlock is released, so a test can lock mid-flight.
+test-support = []
+
 [dev-dependencies]
 dern-core = { workspace = true, features = ["test-support"] }
+# Turns on this crate's test seams for its integration tests only.
+dern-desktop-core = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

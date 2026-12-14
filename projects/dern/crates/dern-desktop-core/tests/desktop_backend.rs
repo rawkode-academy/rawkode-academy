@@ -147,6 +147,13 @@ async fn setup_account(
 }
 
 async fn build_rig() -> TestRig {
+    build_rig_with(|factory| factory).await
+}
+
+/// The rig, with its factory wrapped by `wrap`.
+async fn build_rig_with(
+    wrap: impl FnOnce(Arc<dyn DesktopFactory>) -> Arc<dyn DesktopFactory>,
+) -> TestRig {
     let tmp = tempfile::tempdir().expect("tempdir");
     let net = MemoryNetwork::new();
 
@@ -357,12 +364,12 @@ async fn build_rig() -> TestRig {
     acct_keys.insert(personal_did.clone(), p_acct.clone());
     acct_keys.insert(work_did.clone(), w_acct);
 
-    let factory = Arc::new(InMemoryDesktopFactory::new(
+    let factory = wrap(Arc::new(InMemoryDesktopFactory::new(
         "desktop-passphrase",
         contents,
         engines,
         acct_keys,
-    ));
+    )));
 
     let clock = Arc::new(ManualClock::new());
     let clip_backend = Arc::new(MockClipboardBackend::new());
@@ -2655,4 +2662,181 @@ async fn quit_wipes_the_clipboard() {
     assert_eq!(status.last_lock_reason, Some(LockReasonDto::Shutdown));
     assert_eq!(rig.clip_backend.current(), None);
     assert_eq!(rig.clip_backend.clear_count(), 1);
+}
+
+/// A factory whose unlock waits for the test, so the test can lock while
+/// the keyring is opening.
+struct GatedFactory {
+    inner: Arc<dyn DesktopFactory>,
+    entered: Arc<tokio::sync::Notify>,
+    proceed: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl DesktopFactory for GatedFactory {
+    fn keyring_info(&self) -> dern_desktop_core::state::Result<(bool, Option<String>)> {
+        self.inner.keyring_info()
+    }
+
+    fn available_protectors(&self) -> Vec<ProtectorKind> {
+        self.inner.available_protectors()
+    }
+
+    async fn unlock(
+        &self,
+        input: &UnlockInput,
+        profile_did: Option<&str>,
+    ) -> dern_desktop_core::state::Result<UnlockedSession> {
+        self.entered.notify_one();
+        self.proceed.notified().await;
+        self.inner.unlock(input, profile_did).await
+    }
+}
+
+#[tokio::test]
+async fn a_lock_during_unlock_wins() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    let TestRig {
+        tmp: _tmp, backend, ..
+    } = build_rig_with({
+        let entered = Arc::clone(&entered);
+        let proceed = Arc::clone(&proceed);
+        move |inner| {
+            Arc::new(GatedFactory {
+                inner,
+                entered,
+                proceed,
+            })
+        }
+    })
+    .await;
+    let backend = Arc::new(backend);
+
+    let unlocking = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { unlock_rig_result(&backend).await }
+    });
+    entered.notified().await;
+    backend
+        .lock_now(LockReasonDto::Manual)
+        .await
+        .expect("lock while unlocking");
+    proceed.notify_one();
+    assert!(matches!(
+        unlocking.await.expect("unlock task"),
+        Err(DesktopError::Locked)
+    ));
+    assert!(!backend.status().await.expect("status").unlocked);
+    assert!(matches!(
+        backend.list_vaults().await,
+        Err(DesktopError::Locked)
+    ));
+}
+
+#[tokio::test]
+async fn a_sleep_during_unlock_wins() {
+    let rig = build_rig().await;
+    let trigger = rig.backend.lock_trigger();
+    // The machine goes to sleep while the keyring is opening.
+    rig.backend.set_release_hook(Some(Arc::new(move || {
+        trigger.trigger_lock(LockReason::OsSleep);
+    })));
+    assert!(matches!(
+        unlock_rig_result(&rig.backend).await,
+        Err(DesktopError::Locked)
+    ));
+    let status = rig.backend.status().await.expect("status");
+    assert!(!status.unlocked);
+    assert_eq!(status.last_lock_reason, Some(LockReasonDto::OsSleep));
+
+    // With the machine awake, unlocking works again.
+    rig.backend.set_release_hook(None);
+    unlock_rig(&rig.backend).await;
+}
+
+#[tokio::test]
+async fn a_reveal_started_before_a_lock_returns_locked() {
+    let rig = build_rig().await;
+    unlock_rig(&rig.backend).await;
+    let github = rig
+        .backend
+        .get_item(&rig.personal_vault, "GitHub")
+        .await
+        .expect("get GitHub");
+
+    // The screen locks while the field is being read.
+    let trigger = rig.backend.lock_trigger();
+    rig.backend.set_release_hook(Some(Arc::new(move || {
+        trigger.trigger_lock(LockReason::OsScreenLock);
+    })));
+    assert!(matches!(
+        rig.backend
+            .reveal_item_field(&rig.personal_vault, &github.item_id, "field", "password")
+            .await,
+        Err(DesktopError::Locked)
+    ));
+
+    // The same holds for a copy: nothing reaches the clipboard.
+    unlock_rig_without_hook(&rig.backend).await;
+    let trigger = rig.backend.lock_trigger();
+    rig.backend.set_release_hook(Some(Arc::new(move || {
+        trigger.trigger_lock(LockReason::OsScreenLock);
+    })));
+    assert!(matches!(
+        rig.backend
+            .copy_item_field(&rig.personal_vault, &github.item_id, "field", "password")
+            .await,
+        Err(DesktopError::Locked)
+    ));
+    assert_eq!(rig.clip_backend.writes(), Vec::new());
+
+    // And for generator history and a backup export.
+    unlock_rig_without_hook(&rig.backend).await;
+    let trigger = rig.backend.lock_trigger();
+    rig.backend.set_release_hook(Some(Arc::new(move || {
+        trigger.trigger_lock(LockReason::OsScreenLock);
+    })));
+    assert!(matches!(
+        rig.backend
+            .item_history(&rig.personal_vault, "GitHub")
+            .await,
+        Err(DesktopError::Locked)
+    ));
+    unlock_rig_without_hook(&rig.backend).await;
+    let trigger = rig.backend.lock_trigger();
+    rig.backend.set_release_hook(Some(Arc::new(move || {
+        trigger.trigger_lock(LockReason::OsScreenLock);
+    })));
+    assert!(matches!(
+        rig.backend
+            .export_dern_backup("backup-password".into())
+            .await,
+        Err(DesktopError::Locked)
+    ));
+    assert!(
+        std::fs::read_dir(rig.tmp.path().join("backups"))
+            .map_or(true, |entries| entries.count() == 0),
+        "no backup may be written after a lock"
+    );
+}
+
+async fn unlock_rig_result(
+    backend: &DesktopBackend,
+) -> dern_desktop_core::state::Result<dern_desktop_core::state::DesktopStatusDto> {
+    backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            None,
+        )
+        .await
+}
+
+/// Clears the hook and unlocks again.
+async fn unlock_rig_without_hook(backend: &DesktopBackend) {
+    backend.set_release_hook(None);
+    unlock_rig(backend).await;
 }

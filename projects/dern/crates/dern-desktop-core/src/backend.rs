@@ -81,7 +81,7 @@ use dern_session::clipboard::{ClipboardKind, SENSITIVE_CLIPBOARD_TTL_SECS};
 use dern_session::fields::{self, FieldSpecification};
 use dern_session::files::attachment_file_name;
 use dern_session::policy::{DEFAULT_BACKGROUND_GRACE_SECS, DEFAULT_IDLE_TTL_SECS};
-use dern_session::{Decision, SessionPolicy, SessionState, UnlockOrigin};
+use dern_session::{Decision, Generation, Guard, SessionPolicy, SessionState, UnlockOrigin};
 use dern_store::{
     AccountProfile, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig,
     TursoTrustStore, sealed_scheme,
@@ -1742,6 +1742,11 @@ impl JoinerHooks for DesktopJoinerHooks {
 
 type LockHook = Arc<dyn Fn(LockReasonDto) + Send + Sync>;
 
+/// A hook run just before a secret or an unlock is released, so a test can
+/// lock in the middle of the work.
+#[cfg(feature = "test-support")]
+pub type ReleaseHook = Arc<dyn Fn() + Send + Sync>;
+
 /// The background work that keeps a desktop session's deadlines while no
 /// command arrives: the session timer and the OS lock watcher. Dropping it,
 /// or calling [`SessionTasks::stop`], stops both.
@@ -1777,6 +1782,9 @@ pub struct DesktopBackend {
     /// The session deadlines, decided by `dern-session`. Taken after
     /// `session`, never before it.
     policy: Arc<std::sync::Mutex<SessionState>>,
+    /// Bumped by every lock, under the session mutex: work that started
+    /// before a lock cannot release a secret or install an unlock after it.
+    generation: Arc<Generation>,
     last_lock_reason: Arc<Mutex<Option<LockReasonDto>>>,
     lock_trigger: LockTrigger,
     last_trigger_seq: Mutex<u64>,
@@ -1788,6 +1796,8 @@ pub struct DesktopBackend {
     breach_checker: Option<Arc<dyn BreachChecker>>,
     idle_ttl: Duration,
     on_lock: std::sync::Mutex<Option<LockHook>>,
+    #[cfg(feature = "test-support")]
+    release_hook: std::sync::Mutex<Option<ReleaseHook>>,
 }
 
 impl DesktopBackend {
@@ -1829,6 +1839,7 @@ impl DesktopBackend {
             policy: Arc::new(std::sync::Mutex::new(SessionState::new(
                 SessionPolicy::new(idle_ttl.as_secs(), DEFAULT_BACKGROUND_GRACE_SECS),
             ))),
+            generation: Arc::new(Generation::new()),
             last_lock_reason: Arc::new(Mutex::new(None)),
             lock_trigger: LockTrigger::new(),
             last_trigger_seq: Mutex::new(0),
@@ -1840,7 +1851,87 @@ impl DesktopBackend {
             breach_checker: None,
             idle_ttl,
             on_lock: std::sync::Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            release_hook: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Sets the hook run just before a secret or an unlock is released.
+    #[cfg(feature = "test-support")]
+    pub fn set_release_hook(&self, hook: Option<ReleaseHook>) {
+        *self
+            .release_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Runs the test hook, then applies any lock trigger raised while the
+    /// work ran, so it counts before anything is released.
+    async fn before_release(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            let hook = self
+                .release_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let _ = self.check_auto_lock().await;
+    }
+
+    /// Releases `value`, a secret read under `guard`, only if no lock ran
+    /// since. A refused value is dropped here, so a zeroizing one is wiped.
+    async fn release<T>(&self, guard: Guard, value: T) -> Result<T> {
+        self.before_release().await;
+        let session = self.session.lock().await;
+        if session.is_none() {
+            drop(value);
+            return Err(DesktopError::Locked);
+        }
+        self.generation
+            .check(guard, value)
+            .map_err(|_| DesktopError::Locked)
+    }
+
+    /// Copies `value`, read under `guard`, only if no lock ran since. The
+    /// session mutex is held across the check and the write, so a lock
+    /// either comes first and refuses it, or comes after and wipes it.
+    async fn copy_guarded(
+        &self,
+        guard: Guard,
+        kind: ClipboardKind,
+        value: &[u8],
+    ) -> Result<ClipboardStatusDto> {
+        self.before_release().await;
+        let session = self.session.lock().await;
+        if session.is_none() || !self.generation.still_valid(guard) {
+            return Err(DesktopError::Locked);
+        }
+        let status = self.clipboard.copy(kind, value);
+        drop(session);
+        status
+    }
+
+    /// Writes `bytes`, read under `guard`, to a new private file only if no
+    /// lock ran since, holding the session mutex across both.
+    async fn write_guarded(
+        &self,
+        guard: Guard,
+        directory: &Path,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf> {
+        self.before_release().await;
+        let session = self.session.lock().await;
+        if session.is_none() || !self.generation.still_valid(guard) {
+            return Err(DesktopError::Locked);
+        }
+        let written = write_new_private_file(directory, file_name, bytes);
+        drop(session);
+        written
     }
 
     /// Attaches a custom [`BreachChecker`] used when `check_breaches == true`
@@ -2019,6 +2110,7 @@ impl DesktopBackend {
         session_guard: &mut Option<UnlockedSession>,
         reason: LockReasonDto,
     ) {
+        self.generation.bump();
         self.policy_state().locked();
         if let Some(mut old) = session_guard.take() {
             old.zeroize_all();
@@ -2100,21 +2192,29 @@ impl DesktopBackend {
         })
     }
 
+    /// Installs `session`, unlocked under `guard`, unless a lock ran since:
+    /// a lock that arrives during an unlock wins. A lock trigger raised
+    /// while the keyring was opening (such as the machine going to sleep)
+    /// is applied first.
     async fn activate_session(
         &self,
+        guard: Guard,
         session: UnlockedSession,
         idle_ttl_secs: Option<u64>,
     ) -> Result<DesktopStatusDto> {
+        self.before_release().await;
         activate_unlocked_session(
             &self.session,
             &self.policy,
+            &self.generation,
+            guard,
             &self.last_lock_reason,
             &self.clock,
             self.idle_ttl,
             session,
             idle_ttl_secs,
         )
-        .await;
+        .await?;
         self.status().await
     }
 
@@ -2125,8 +2225,10 @@ impl DesktopBackend {
         profile_did: Option<String>,
         idle_ttl_secs: Option<u64>,
     ) -> Result<DesktopStatusDto> {
+        let _ = self.check_auto_lock().await;
+        let guard = self.generation.start();
         let session = self.factory.unlock(&input, profile_did.as_deref()).await?;
-        self.activate_session(session, idle_ttl_secs).await
+        self.activate_session(guard, session, idle_ttl_secs).await
     }
 
     /// Starts an interactive `ATProto` OAuth loopback sign-in flow.
@@ -2229,11 +2331,12 @@ impl DesktopBackend {
         &self,
         input: OnboardingInitInput,
     ) -> Result<OnboardingInitResultDto> {
+        let guard = self.generation.start();
         let auth = self
             .authenticated_sign_in(&input.sign_in_session_id)
             .await?;
         let (session, trust_anchor) = self.factory.complete_onboarding_init(&auth, &input).await?;
-        let status = self.activate_session(session, None).await?;
+        let status = self.activate_session(guard, session, None).await?;
         self.sign_in_sessions
             .lock()
             .await
@@ -2249,6 +2352,7 @@ impl DesktopBackend {
         &self,
         input: OnboardingRecoverInput,
     ) -> Result<OnboardingRecoverResultDto> {
+        let guard = self.generation.start();
         let auth = self
             .authenticated_sign_in(&input.sign_in_session_id)
             .await?;
@@ -2256,7 +2360,7 @@ impl DesktopBackend {
             .factory
             .complete_onboarding_recover(&auth, &input)
             .await?;
-        let status = self.activate_session(session, None).await?;
+        let status = self.activate_session(guard, session, None).await?;
         self.sign_in_sessions
             .lock()
             .await
@@ -2325,6 +2429,8 @@ impl DesktopBackend {
             factory: Arc::clone(&self.factory),
             session_arc: Arc::clone(&self.session),
             policy_arc: Arc::clone(&self.policy),
+            generation_arc: Arc::clone(&self.generation),
+            guard: self.generation.start(),
             last_lock_arc: Arc::clone(&self.last_lock_reason),
             clock_arc: Arc::clone(&self.clock),
             idle_ttl: self.idle_ttl,
@@ -2582,6 +2688,7 @@ impl DesktopBackend {
     /// passkey/attachment metadata + live TOTP code.
     #[allow(clippy::too_many_lines)]
     pub async fn get_item(&self, vault: &str, name_or_id: &str) -> Result<ItemDetailDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let view = engine.read_vault(&vref).await?;
@@ -2754,7 +2861,7 @@ impl DesktopBackend {
             })
         });
 
-        Ok(ItemDetailDto {
+        let detail = ItemDetailDto {
             vault: view.vault.as_str().to_owned(),
             vault_name: view.name.clone(),
             item_id: cur.record.item_id.clone(),
@@ -2778,7 +2885,8 @@ impl DesktopBackend {
             created_at: cur.plaintext.created_at,
             updated_at: cur.plaintext.updated_at,
             deleted_at: cur.plaintext.deleted_at,
-        })
+        };
+        self.release(guard, detail).await
     }
 
     /// Reveals ONE actively viewed field for display in the inspector.
@@ -2790,6 +2898,7 @@ impl DesktopBackend {
         scope: &str,
         key: &str,
     ) -> Result<RevealedFieldDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let view = engine.read_vault(&vref).await?;
@@ -2837,13 +2946,14 @@ impl DesktopBackend {
             )));
         };
 
-        Ok(RevealedFieldDto {
+        let revealed = RevealedFieldDto {
             vault: vref.as_str().to_owned(),
             item_id: cur.record.item_id.clone(),
             scope: scope.to_owned(),
             key: key.to_owned(),
             value,
-        })
+        };
+        self.release(guard, revealed).await
     }
 
     /// Copies a field or live TOTP code directly via [`ConcealedClipboard`] in
@@ -2855,6 +2965,7 @@ impl DesktopBackend {
         scope: &str,
         key: &str,
     ) -> Result<ClipboardStatusDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let view = engine.read_vault(&vref).await?;
@@ -2872,8 +2983,8 @@ impl DesktopBackend {
             let totp = totp_at(&secret, engine.now_secs())?;
             let code = Zeroizing::new(totp.code.clone());
             return self
-                .clipboard
-                .copy(ClipboardKind::TotpCode, code.as_bytes());
+                .copy_guarded(guard, ClipboardKind::TotpCode, code.as_bytes())
+                .await;
         }
 
         let (val, is_secret) = if scope == "field" {
@@ -2921,11 +3032,12 @@ impl DesktopBackend {
         } else {
             ClipboardKind::PublicField
         };
-        self.clipboard.copy(kind, val.as_bytes())
+        self.copy_guarded(guard, kind, val.as_bytes()).await
     }
 
     /// Computes live TOTP code for an actively viewed item.
     pub async fn get_totp(&self, vault: &str, name_or_id: &str) -> Result<TotpDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let view = engine.read_vault(&vref).await?;
@@ -2933,11 +3045,12 @@ impl DesktopBackend {
         let secret = extract_totp_secret(&cur.plaintext)
             .ok_or_else(|| DesktopError::NotFound(format!("TOTP secret on {name_or_id}")))?;
         let res = totp_at(&secret, engine.now_secs())?;
-        Ok(TotpDto {
+        let code = TotpDto {
             code: res.code.clone(),
             period: res.period,
             remaining: res.remaining,
-        })
+        };
+        self.release(guard, code).await
     }
 
     /// Creates or updates a rich item, preserving masked secret fields when
@@ -3097,6 +3210,7 @@ impl DesktopBackend {
 
     /// Verified item version history with masked field diffs.
     pub async fn item_history(&self, vault: &str, name_or_id: &str) -> Result<Vec<ItemVersionDto>> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let versions = engine.item_history(&vref, name_or_id).await?;
@@ -3121,7 +3235,7 @@ impl DesktopBackend {
             prev = Some(v);
         }
         out.reverse();
-        Ok(out)
+        self.release(guard, out).await
     }
 
     /// 1-click restore of a historical version (appends a new verified version).
@@ -3217,14 +3331,21 @@ impl DesktopBackend {
         item_name_or_id: &str,
         blob_id: &str,
     ) -> Result<SavedAttachmentDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let (att, plain) = engine
             .download_attachment(&vref, item_name_or_id, blob_id)
             .await?;
         let directory = self.home.join(DOWNLOADS_DIRECTORY);
-        let saved_path =
-            write_new_private_file(&directory, &attachment_file_name(&att.filename), &plain)?;
+        let saved_path = self
+            .write_guarded(
+                guard,
+                &directory,
+                &attachment_file_name(&att.filename),
+                &plain,
+            )
+            .await?;
         Ok(SavedAttachmentDto {
             attachment: AttachmentMetaDto {
                 blob_id: att.blob_id.clone(),
@@ -4128,6 +4249,7 @@ impl DesktopBackend {
         &self,
         id: &str,
     ) -> Result<RevealedGeneratorEntryDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let entries = engine.generated_history(engine.now_secs(), None).await?;
         let found = entries
@@ -4135,18 +4257,20 @@ impl DesktopBackend {
             .find(|e| e.id == id)
             .ok_or_else(|| DesktopError::NotFound(format!("generator history entry {id}")))?;
         self.touch_activity().await;
-        Ok(RevealedGeneratorEntryDto {
+        let revealed = RevealedGeneratorEntryDto {
             id: found.id.clone(),
             kind: found.kind.as_str().to_owned(),
             value: found.value.as_str().to_owned(),
             domain: found.domain.clone(),
             created_at: found.created_at,
-        })
+        };
+        self.release(guard, revealed).await
     }
 
     /// Copies a single generator history entry directly to the concealed OS
     /// clipboard inside Rust without transmitting the secret to JS.
     pub async fn copy_generator_history_entry(&self, id: &str) -> Result<ClipboardStatusDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let entries = engine.generated_history(engine.now_secs(), None).await?;
         let found = entries
@@ -4154,8 +4278,12 @@ impl DesktopBackend {
             .find(|e| e.id == id)
             .ok_or_else(|| DesktopError::NotFound(format!("generator history entry {id}")))?;
         let status = self
-            .clipboard
-            .copy(ClipboardKind::GeneratedSecret, found.value.as_bytes())?;
+            .copy_guarded(
+                guard,
+                ClipboardKind::GeneratedSecret,
+                found.value.as_bytes(),
+            )
+            .await?;
         self.touch_activity().await;
         Ok(status)
     }
@@ -4293,6 +4421,7 @@ impl DesktopBackend {
                 "backup password must not be empty".into(),
             ));
         }
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let did = engine.did().to_owned();
         let now = engine.now_secs();
@@ -4309,11 +4438,14 @@ impl DesktopBackend {
                 argon2: Argon2Params::DEFAULT,
             },
         )?;
-        let target = write_new_private_file(
-            &self.home.join(BACKUPS_DIRECTORY),
-            &format!("dern-backup-{now}.dern-backup"),
-            &bytes,
-        )?;
+        let target = self
+            .write_guarded(
+                guard,
+                &self.home.join(BACKUPS_DIRECTORY),
+                &format!("dern-backup-{now}.dern-backup"),
+                &bytes,
+            )
+            .await?;
         self.touch_activity().await;
         Ok(BackupExportSummaryDto {
             did,
@@ -5173,15 +5305,18 @@ fn write_new_private_file(directory: &Path, file_name: &str, bytes: &[u8]) -> Re
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn activate_unlocked_session(
     session_arc: &Mutex<Option<UnlockedSession>>,
     policy: &std::sync::Mutex<SessionState>,
+    generation: &Generation,
+    guard: Guard,
     last_lock_reason: &Mutex<Option<LockReasonDto>>,
     clock: &Arc<dyn ClockSource>,
     default_idle_ttl: Duration,
     mut session: UnlockedSession,
     idle_ttl_secs: Option<u64>,
-) {
+) -> Result<()> {
     // The shared policy clamps the timeout to the range every client
     // allows, whatever the UI asked for.
     let session_policy = SessionPolicy::new(
@@ -5199,8 +5334,14 @@ async fn activate_unlocked_session(
     session.last_tick_wall = now_wall;
 
     {
-        let mut guard = session_arc.lock().await;
-        if let Some(mut old) = guard.take() {
+        let mut slot = session_arc.lock().await;
+        // Every lock bumps the generation under this mutex: one since the
+        // unlock started wins, and the new session is wiped unused.
+        if !generation.still_valid(guard) {
+            session.zeroize_all();
+            return Err(DesktopError::Locked);
+        }
+        if let Some(mut old) = slot.take() {
             old.zeroize_all();
         }
         {
@@ -5210,11 +5351,17 @@ async fn activate_unlocked_session(
             state.locked();
             let now = moment(&**clock);
             let _ = state.set_policy(session_policy, now);
-            let _ = state.unlocked(UnlockOrigin::App, now);
+            if let Decision::LockNow(_) = state.unlocked(UnlockOrigin::App, now) {
+                // No usable clock: the policy fails closed.
+                state.locked();
+                session.zeroize_all();
+                return Err(DesktopError::Locked);
+            }
         }
-        *guard = Some(session);
+        *slot = Some(session);
     }
     *last_lock_reason.lock().await = None;
+    Ok(())
 }
 
 fn bridge_manual_callback(
@@ -5425,6 +5572,9 @@ struct OnboardingJoinerTaskParams {
     factory: Arc<dyn DesktopFactory>,
     session_arc: Arc<Mutex<Option<UnlockedSession>>>,
     policy_arc: Arc<std::sync::Mutex<SessionState>>,
+    generation_arc: Arc<Generation>,
+    /// The generation when pairing started: a lock since refuses the unlock.
+    guard: Guard,
     last_lock_arc: Arc<Mutex<Option<LockReasonDto>>>,
     clock_arc: Arc<dyn ClockSource>,
     idle_ttl: Duration,
@@ -5457,9 +5607,11 @@ fn spawn_onboarding_joiner_task(mut p: OnboardingJoinerTaskParams) {
                     .await
                 {
                     Ok(unlocked) => {
-                        activate_unlocked_session(
+                        let activated = activate_unlocked_session(
                             &p.session_arc,
                             &p.policy_arc,
+                            &p.generation_arc,
+                            p.guard,
                             &p.last_lock_arc,
                             &p.clock_arc,
                             p.idle_ttl,
@@ -5469,8 +5621,13 @@ fn spawn_onboarding_joiner_task(mut p: OnboardingJoinerTaskParams) {
                         .await;
                         p.sign_in_sessions_arc.lock().await.remove(&p.sign_in_id);
                         let mut st = p.state.lock().expect("lock");
-                        "Done".clone_into(&mut st.state);
-                        st.peer_device_id = Some(id.device.id().0);
+                        if let Err(e) = activated {
+                            "Failed".clone_into(&mut st.state);
+                            st.error = Some(e.to_string());
+                        } else {
+                            "Done".clone_into(&mut st.state);
+                            st.peer_device_id = Some(id.device.id().0);
+                        }
                     }
                     Err(e) => {
                         let mut st = p.state.lock().expect("lock");

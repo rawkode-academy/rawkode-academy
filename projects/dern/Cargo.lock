@@ -1344,6 +1344,7 @@ dependencies = [
  "dern-core",
  "dern-ctap",
  "dern-cue",
+ "dern-desktop-core",
  "dern-import",
  "dern-pairing",
  "dern-session",
