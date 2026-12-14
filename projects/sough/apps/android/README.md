@@ -21,7 +21,7 @@ The default preview uses `academy.rawkode.sough.compose`, with separate
 storage and Keystore. For x86_64 add the corresponding Rust target below and
 use `-Psough.abi=x86_64`. Open Sough Preview, add a feed, open Library, then
 select an article or choose Episodes → Queue → Up Next → Play. Tap the
-player title for controls. Scroll the top tabs to Settings. To enable the
+player title for controls. Open Settings from the bottom bar. To enable the
 optional NotebookLM integration supply `-Psough.notebookProject=PROJECT`
 with an authorised project and matching OAuth configuration.
 

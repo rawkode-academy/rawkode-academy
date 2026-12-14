@@ -1,5 +1,6 @@
 package academy.rawkode.sough
 
+import androidx.activity.compose.setContent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import kotlinx.coroutines.runBlocking
@@ -51,7 +52,7 @@ class InstallOverTest {
         ui.onNodeWithText("Up Next (2)").performClick()
         waitFor("Test tone")
         waitFor("Second tone")
-        ui.onNodeWithText("Library").performScrollTo().performClick()
+        ui.onNodeWithText("Library").performClick()
         waitFor("Sound check")
         ui.onNodeWithText("Sound check").performClick()
         waitFor("Archive tone")
@@ -61,6 +62,32 @@ class InstallOverTest {
         ui.onNodeWithText("Played").performClick()
         waitFor("Archive tone")
         ui.onNodeWithText("Test tone").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Back").performClick()
+        ui.onNodeWithText("Settings").performClick()
+        waitFor("Account and sync")
+        ui.onNodeWithText("Add feed").assertDoesNotExist()
+        ui.onNodeWithText("Catch up").performScrollTo().performClick()
+        ui.onNodeWithText("1 day").assertExists()
+
+        // Exercise the real form against a recording callback, never a live PDS.
+        var submitted: String? = null
+        ui.activityRule.scenario.onActivity { activity ->
+            activity.setContent {
+                androidx.compose.material3.MaterialTheme {
+                    androidx.compose.foundation.layout.Column {
+                        SignInForm(true, false, null, {}) { submitted = it }
+                    }
+                }
+            }
+        }
+        val field = ui.onNode(hasSetTextAction())
+        field.performTextInput("bad handle")
+        ui.onNodeWithText("Sign in").performClick()
+        ui.onNodeWithText("Enter a handle like name.example or a DID.").assertExists()
+        ui.runOnIdle { assertNull(submitted) }
+        field.performTextReplacement("@name. example")
+        field.performImeAction()
+        ui.runOnIdle { assertEquals("name.example", submitted) }
     }
 
     private fun waitFor(text: String) {
@@ -75,7 +102,7 @@ class InstallOverTest {
         waitFor("Read without a connection")
         ui.activityRule.scenario.recreate()
         waitFor("Read without a connection")
-        ui.onNodeWithText("Back").performClick()
+        ui.onNodeWithContentDescription("Back").performClick()
         ui.onNodeWithText("Up Next (2)").performClick()
         ui.waitUntil(180_000) {
             ui.onAllNodes(hasText("Play") and isEnabled()).fetchSemanticsNodes().isNotEmpty()

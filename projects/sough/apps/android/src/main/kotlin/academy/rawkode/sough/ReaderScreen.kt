@@ -8,23 +8,28 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Playback, w: WorkspaceModel) {
     val filter = state.filter
     val library = state.library
     val show = filter.source?.podcast == true
+    val secondary = filter.shelf in listOf(Shelf.Articles, Shelf.Videos, Shelf.Downloads, Shelf.Saved)
     val nested = state.story != null || filter.source != null
     var adding by rememberSaveable { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Source?>(null) }
     var folder by remember { mutableStateOf("") }
-    BackHandler(nested) { model.back() }
+    BackHandler(nested || secondary) { model.back() }
     if (adding || editing != null) SourceEditor(editing, w) { adding = false; editing = null }
     AccountPrompts(w)
     w.pending?.let { (ids, episodes) ->
@@ -48,43 +53,50 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
             TopAppBar(
                 title = {
                     Text(
-                        state.story?.feed ?: filter.source?.title ?: "Sough",
+                        state.story?.feed ?: filter.source?.title ?: filter.shelf.title,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 },
                 navigationIcon = {
-                    if (nested) TextButton(onClick = model::back) { Text("Back") }
+                    if (nested || secondary) IconButton(onClick = model::back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                 },
                 actions = {
                     if (show && state.story == null) {
                         TextButton({ editing = filter.source }) { Text("Show settings") }
                     }
-                    if (!nested) TextButton(onClick = { adding = true }, enabled = !state.saving) {
+                    if (!nested && filter.shelf in listOf(Shelf.Unread, Shelf.Episodes, Shelf.Library)) TextButton(onClick = { adding = true }, enabled = !state.saving) {
                         Text("Add feed")
                     }
                 },
             )
         },
         bottomBar = {
-            PlayerBar(playback, library.queue, w)
-        },
-    ) { padding ->
-        Column(Modifier.padding(padding)) {
-            if (!nested) {
-                PrimaryScrollableTabRow(selectedTabIndex = filter.shelf.ordinal, edgePadding = 8.dp) {
-                    Shelf.entries.forEach { shelf ->
-                        Tab(
-                            selected = filter.shelf == shelf,
-                            onClick = { model.refresh(Filter(shelf)) },
-                            text = {
-                                val count = if (shelf == Shelf.Queue) " (${library.queue.size})" else ""
-                                Text(shelf.title + count)
-                            },
-                        )
+            Column {
+                PlayerBar(playback, library.queue, w)
+                if (!nested && !WindowInsets.isImeVisible) {
+                    NavigationBar {
+                        listOf(
+                            Shelf.Unread to Icons.Default.Home,
+                            Shelf.Episodes to Icons.Default.PlayArrow,
+                            Shelf.Queue to Icons.AutoMirrored.Filled.List,
+                            Shelf.Library to Icons.Default.FavoriteBorder,
+                            Shelf.Settings to Icons.Default.Settings,
+                        ).forEach { (shelf, image) ->
+                            val selected = filter.shelf == shelf || (secondary && shelf == Shelf.Library)
+                            NavigationBarItem(selected, { model.refresh(Filter(shelf)) },
+                                icon = { Icon(image, null) },
+                                label = {
+                                    val count = if (shelf == Shelf.Queue) " (${library.queue.size})" else ""
+                                    Text(shelf.title + count, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                })
+                        }
                     }
                 }
             }
+        },
+    ) { padding ->
+        Column(Modifier.padding(padding)) {
             w.message?.let { message ->
                 TextButton({ w.message = null }) { Text("$message  ×") }
             }
@@ -138,6 +150,14 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                 w.edit { clearQueue() }
                             }
                         } else {
+                            if (!nested && filter.shelf == Shelf.Library) {
+                                FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(Shelf.Articles, Shelf.Videos, Shelf.Saved, Shelf.Downloads).forEach { shelf ->
+                                        FilledTonalButton({ model.refresh(Filter(shelf)) }) { Text(shelf.title) }
+                                    }
+                                }
+                            }
                             if (filter.shelf == Shelf.Unread) w.totals?.let {
                                 Text("${it.articles} articles · ${it.episodes} episodes · ${it.videos} videos",
                                     Modifier.padding(horizontal = 16.dp))

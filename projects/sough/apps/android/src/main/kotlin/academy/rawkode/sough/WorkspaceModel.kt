@@ -29,6 +29,8 @@ internal class WorkspaceModel(
     var lookback by mutableStateOf(false)
     var busy by mutableStateOf(false)
     var message by mutableStateOf<String?>(null)
+    var signingIn by mutableStateOf(false)
+    var accountError by mutableStateOf<String?>(null)
     var authUrl by mutableStateOf<String?>(null)
     var importPreview by mutableStateOf<Pair<ByteArray, OpmlPreviewInfo>?>(null)
     var ranks by mutableStateOf(emptyMap<String, String>())
@@ -105,6 +107,7 @@ internal class WorkspaceModel(
 
     fun runAction(
         syncAfter: Boolean = false,
+        onError: ((Exception) -> Unit)? = null,
         block: suspend SoughClientInterface.() -> Unit,
     ) {
         if (busy) return
@@ -115,8 +118,8 @@ internal class WorkspaceModel(
                 withContext(Dispatchers.IO) { client.block() }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                message = "Action failed. Check your connection or settings."
+            } catch (error: Exception) {
+                if (onError != null) onError(error) else message = "Action failed. Check your connection or settings."
             } finally {
                 busy = false
                 refresh()
@@ -125,7 +128,7 @@ internal class WorkspaceModel(
         }
     }
 
-    fun edit(block: suspend SoughClientInterface.() -> Unit) = runAction(true, block)
+    fun edit(block: suspend SoughClientInterface.() -> Unit) = runAction(true, block = block)
 
     fun refreshFeeds(id: String? = null) = runAction {
         val summary = app.feedRefresh.serially {
@@ -141,14 +144,23 @@ internal class WorkspaceModel(
     fun sync(handle: String? = null) {
         if (busy || (handle == null && !canSync())) return
         deferredSync?.cancel()
-        runAction {
+        signingIn = handle != null
+        accountError = null
+        val browserRequested = java.util.concurrent.atomic.AtomicBoolean()
+        var sessionSaved = false
+        runAction(onError = { error ->
+            val explanation = accountFailure(error, handle != null, browserRequested.get(), sessionSaved)
+            if (handle != null && !sessionSaved) accountError = explanation else message = explanation
+        }) {
             accountLock.withLock {
                 try {
                     if (handle != null) {
                         try {
                             signIn(handle, object : SignInListener {
                                 override fun openSignIn(url: String) {
+                                    browserRequested.set(true)
                                     viewModelScope.launch {
+                                        if (!signingIn) return@launch
                                         authUrl = url
                                         OAuthKeepAliveService.start(app)
                                         browser.send(url)
@@ -157,6 +169,7 @@ internal class WorkspaceModel(
                             })
                         } finally {
                             withContext(NonCancellable + Dispatchers.Main) {
+                                signingIn = false
                                 authUrl = null
                                 OAuthKeepAliveService.forceStop(app)
                             }
@@ -182,6 +195,7 @@ internal class WorkspaceModel(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (handle != null) sessionSaved = runCatching { accountStatus().signedIn }.getOrDefault(false)
                     withContext(Dispatchers.Main) { schedule(60_000) }
                     throw e
                 }
