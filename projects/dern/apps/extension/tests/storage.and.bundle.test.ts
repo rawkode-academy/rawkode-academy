@@ -184,7 +184,7 @@ describe("Zero-Secrets Browser Storage, Background Router Isolation & Bundle Int
         },
         { isExtensionPage: false, senderUrl: "https://ads.evil.com/frame.html", tabId: 1, frameId: 4 }
       )
-    ).rejects.toThrow(/mismatched origin/i);
+    ).rejects.toThrow(/not available to this origin/i);
 
     // Staged save in tab 1 frame 0 is invisible to tab 1 frame 2 AND wiped on lock
     await router.handleMessage(

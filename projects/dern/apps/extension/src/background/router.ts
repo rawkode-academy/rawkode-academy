@@ -52,6 +52,7 @@ interface PendingSaveEntry {
 }
 
 const SAVE_TTL_MS = 60_000;
+const ITEM_UNAVAILABLE_FOR_ORIGIN = "item is not available to this origin";
 
 export class ExtensionBackgroundRouter {
   private readonly client: AgentRpcClient;
@@ -487,13 +488,16 @@ export class ExtensionBackgroundRouter {
           throw new AgentProtocolError("unauthorized", iso.reason);
         }
         await this.ensureUnlockedAndPaired();
-        const detail = await this.getItemDetail(msg.vault, msg.itemId);
+        // A missing item and an item bound to another origin fail with the same
+        // message, which names neither the item nor its vault, so a frame cannot
+        // use the error to test which items exist.
+        const detail = await this.getItemDetail(msg.vault, msg.itemId).catch(() => null);
+        if (!detail) {
+          throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
+        }
         if (detail.kind !== "#CreditCard" && detail.kind !== "#Identity") {
           if (!matchesItemForOrigin(iso.page.hrefWithoutHash, detail)) {
-            throw new AgentProtocolError(
-              "unauthorized",
-              `refused to release item ${detail.name} to mismatched origin ${iso.page.origin}`
-            );
+            throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
           }
         }
         return detail;
@@ -504,9 +508,9 @@ export class ExtensionBackgroundRouter {
           throw new AgentProtocolError("unauthorized", iso.reason);
         }
         await this.ensureUnlockedAndPaired();
-        const detail = await this.getItemDetail(msg.vault, msg.itemId);
-        if (!matchesItemForOrigin(iso.page.hrefWithoutHash, detail)) {
-          throw new AgentProtocolError("unauthorized", "TOTP origin mismatch");
+        const detail = await this.getItemDetail(msg.vault, msg.itemId).catch(() => null);
+        if (!detail || !matchesItemForOrigin(iso.page.hrefWithoutHash, detail)) {
+          throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
         }
         const resp = await this.client.call({
           op: "getTotp",
