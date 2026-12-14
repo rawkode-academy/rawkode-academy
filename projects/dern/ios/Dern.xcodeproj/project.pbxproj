@@ -11,6 +11,7 @@
 		5FBB3C5900A9FBE6D04CAD23 /* SecureEnclaveVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95836622E30294EE345521E6 /* SecureEnclaveVault.swift */; };
 		74C965FE946304FD36D135DB /* AppGroupSessionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90E04EAD1B6ECF92018ABD3E /* AppGroupSessionStore.swift */; };
 		6880D896FF037219C22A8B3B /* ClipboardManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCD100D913F075A8CB492384 /* ClipboardManager.swift */; };
+		40AF1D435772EB0E851CB9DF /* FieldSecrecy.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC8E69DF47F8D5641F21982A /* FieldSecrecy.swift */; };
 		5F7A167BEB715E543AD52622 /* QRScannerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87688EAEF8385054B54A253B /* QRScannerSheet.swift */; };
 		3C967B5EDB2569BA30F615D7 /* CredentialIdentitySync.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8A55562022035B9CC9103CD /* CredentialIdentitySync.swift */; };
 		41417E96504C188A0F2D6A1E /* DernBindingsBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7998E7AD60C61F968C1E9FD3 /* DernBindingsBridge.swift */; };
@@ -37,6 +38,7 @@
 		437FB1DD93996DC0CDC34EAC /* CredentialProviderViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FFA1A82CC8E2E846C38B844 /* CredentialProviderViewController.swift */; };
 		2A9A606E7F5B623D4DE8DE52 /* ExtensionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E625D915D8AA100B63323ED2 /* ExtensionViews.swift */; };
 		A6D92DCF09608068D6E909C3 /* DernKitTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBF9E158ABA14BF785DE01FC /* DernKitTests.swift */; };
+		9D481137CF4112AFC87C99D9 /* FieldSecrecyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 977D0C53B942AC2B3D28CF87 /* FieldSecrecyTests.swift */; };
 		B7FFAFEFDE3E8D33CC7B911B /* DernMobileFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4B5CE46541B57C38B7CB5CD4 /* DernMobileFFI.xcframework */; };
 		09EF07CF4905660A2E0512A2 /* DernKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BA794F8715B52AEE9344B8CD /* DernKit.framework */; };
 		39EAD389918B1B899C8541B3 /* DernKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = BA794F8715B52AEE9344B8CD /* DernKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -140,6 +142,7 @@
 		B1D9A18B2EE1C9C1301A97AC /* AppGroupConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernKit/Security/AppGroupConfig.swift"; sourceTree = "<group>"; };
 		90E04EAD1B6ECF92018ABD3E /* AppGroupSessionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernKit/Security/AppGroupSessionStore.swift"; sourceTree = "<group>"; };
 		DCD100D913F075A8CB492384 /* ClipboardManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernKit/Security/ClipboardManager.swift"; sourceTree = "<group>"; };
+		FC8E69DF47F8D5641F21982A /* FieldSecrecy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernKit/Security/FieldSecrecy.swift"; sourceTree = "<group>"; };
 		95836622E30294EE345521E6 /* SecureEnclaveVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernKit/Security/SecureEnclaveVault.swift"; sourceTree = "<group>"; };
 		7998E7AD60C61F968C1E9FD3 /* DernBindingsBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernKit/Shims/DernBindingsBridge.swift"; sourceTree = "<group>"; };
 		4B5CE46541B57C38B7CB5CD4 /* DernMobileFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = "DernMobileFFI.xcframework"; sourceTree = "<group>"; };
@@ -149,6 +152,7 @@
 		C981CE1A3A1F7AD1A2A7A7E9 /* Package.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Package.swift"; sourceTree = "<group>"; };
 		8B2C6658608246472A771E27 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "README.md"; sourceTree = "<group>"; };
 		BBF9E158ABA14BF785DE01FC /* DernKitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/DernKitTests/DernKitTests.swift"; sourceTree = "<group>"; };
+		977D0C53B942AC2B3D28CF87 /* FieldSecrecyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/DernKitTests/FieldSecrecyTests.swift"; sourceTree = "<group>"; };
 		5E23738506FE4348BAE3A9D6 /* project.yml */ = {isa = PBXFileReference; lastKnownFileType = text; path = "project.yml"; sourceTree = "<group>"; };
 		A4FF91015E9F5CD95974267D /* Dern.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Dern.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BA794F8715B52AEE9344B8CD /* DernKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = DernKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -225,6 +229,7 @@
 				95836622E30294EE345521E6 /* SecureEnclaveVault.swift */,
 				90E04EAD1B6ECF92018ABD3E /* AppGroupSessionStore.swift */,
 				DCD100D913F075A8CB492384 /* ClipboardManager.swift */,
+				FC8E69DF47F8D5641F21982A /* FieldSecrecy.swift */,
 				87688EAEF8385054B54A253B /* QRScannerSheet.swift */,
 				C8A55562022035B9CC9103CD /* CredentialIdentitySync.swift */,
 				7998E7AD60C61F968C1E9FD3 /* DernBindingsBridge.swift */,
@@ -276,6 +281,7 @@
 			isa = PBXGroup;
 			children = (
 				BBF9E158ABA14BF785DE01FC /* DernKitTests.swift */,
+				977D0C53B942AC2B3D28CF87 /* FieldSecrecyTests.swift */,
 			);
 			name = "Tests";
 			sourceTree = "<group>";
@@ -411,6 +417,7 @@
 				5FBB3C5900A9FBE6D04CAD23,
 				74C965FE946304FD36D135DB,
 				6880D896FF037219C22A8B3B,
+				40AF1D435772EB0E851CB9DF,
 				5F7A167BEB715E543AD52622,
 				3C967B5EDB2569BA30F615D7,
 				41417E96504C188A0F2D6A1E,
@@ -457,6 +464,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A6D92DCF09608068D6E909C3,
+				9D481137CF4112AFC87C99D9,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

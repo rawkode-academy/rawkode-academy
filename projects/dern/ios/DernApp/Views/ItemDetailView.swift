@@ -93,10 +93,11 @@ struct ItemDetailView: View {
 
             Section("Fields") {
                 ForEach(detail.fields.filter { $0.key != "totp" }, id: \.key) { field in
+                    let secret = isSecretField(field)
                     DetailFieldRow(
                         label: field.key,
                         value: field.value,
-                        isSecret: isSecretField(field.key),
+                        isSecret: secret,
                         isRevealed: revealedFields.contains(field.key),
                         badge: field.derived ? "derived" : nil,
                         onToggleReveal: {
@@ -107,8 +108,8 @@ struct ItemDetailView: View {
                             }
                         },
                         onCopy: {
-                            ClipboardManager.shared.copy(field.value, sensitive: isSecretField(field.key))
-                            model.noticeMessage = isSecretField(field.key)
+                            ClipboardManager.shared.copy(field.value, sensitive: secret)
+                            model.noticeMessage = secret
                                 ? "Copied \(field.key) (clears in 60s)"
                                 : "Copied \(field.key)"
                         }
@@ -161,7 +162,12 @@ struct ItemDetailView: View {
                 Section(section.title.isEmpty ? "Extra" : section.title) {
                     ForEach(Array(section.fields.enumerated()), id: \.offset) { idx, cf in
                         let revealKey = "sec:\(secIdx):\(idx):\(cf.label)"
-                        let secret = cf.kind == "concealed" || cf.kind == "totp"
+                        let secret = FieldSecrecy.isSecret(
+                            key: cf.label,
+                            specSecret: nil,
+                            kind: detail.kind,
+                            customKind: cf.kind
+                        )
                         DetailFieldRow(
                             label: cf.label,
                             value: cf.value,
@@ -177,7 +183,9 @@ struct ItemDetailView: View {
                             },
                             onCopy: {
                                 ClipboardManager.shared.copy(cf.value, sensitive: secret)
-                                model.noticeMessage = "Copied \(cf.label)"
+                                model.noticeMessage = secret
+                                    ? "Copied \(cf.label) (clears in 60s)"
+                                    : "Copied \(cf.label)"
                             }
                         )
                     }
@@ -359,10 +367,20 @@ struct ItemDetailView: View {
         }
     }
 
-    private func isSecretField(_ key: String) -> Bool {
-        let lower = key.lowercased()
-        let hints = ["pass", "secret", "token", "key", "pin", "cvc", "totp", "otp", "seed", "private"]
-        return hints.contains { lower.contains($0) }
+    /// Default-deny: the item type's spec decides when it has one; derived
+    /// fields and every field without a spec are secret unless their key is on
+    /// the `dern-mobile` allowlist (`FieldSecrecy`).
+    private func isSecretField(_ field: ItemField) -> Bool {
+        let spec = model.itemTypes
+            .first { $0.kind == detail.kind }?
+            .fields
+            .first { $0.key == field.key }
+        return FieldSecrecy.isSecret(
+            key: field.key,
+            specSecret: spec?.secret,
+            derived: field.derived,
+            kind: detail.kind
+        )
     }
 }
 
