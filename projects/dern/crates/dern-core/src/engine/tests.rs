@@ -795,6 +795,136 @@ async fn ttl_grants_are_swept_with_rotation() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn an_expired_writers_genuine_versions_stay_links_but_forged_ones_stay_out() {
+    let net = MemoryNetwork::new();
+    let time = FixedClock(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+        1_000,
+    )));
+    let mut engines = Vec::new();
+    for did in [
+        "did:plc:alice",
+        "did:plc:bob",
+        "did:plc:carol",
+        "did:plc:dave",
+    ] {
+        let (engine, _) = Engine::test_account(
+            net.client(did, &format!("{did}.test")),
+            MemoryTrust::default(),
+            time.clone(),
+            "laptop",
+        )
+        .await
+        .unwrap();
+        engines.push(engine);
+    }
+    let [alice, bob, carol, dave] = <[_; 4]>::try_from(engines).ok().unwrap();
+    for other in [&bob, &carol, &dave] {
+        introduce(&alice, other).await;
+    }
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:plc:bob", Role::Writer, Some(2_000))
+        .await
+        .unwrap();
+    for did in ["did:plc:carol", "did:plc:dave"] {
+        alice.share(&team, did, Role::Writer, None).await.unwrap();
+    }
+
+    // Bob writes v1 before his grant expires and Carol edits it.
+    time.0.store(1_500, std::sync::atomic::Ordering::SeqCst);
+    bob.put_item(&team, login("shared", "bob-v1"))
+        .await
+        .unwrap();
+    time.0.store(1_600, std::sync::atomic::Ordering::SeqCst);
+    carol
+        .put_item(&team, login("shared", "carol-v2"))
+        .await
+        .unwrap();
+    let v2 = carol
+        .open_vault(&team)
+        .await
+        .unwrap()
+        .item("shared")
+        .unwrap()
+        .record
+        .clone();
+    // A rotation re-encrypts it as v3 in epoch 2. Bob keeps epoch 1's key.
+    alice.rotate(&team).await.unwrap();
+    let bob_view = bob.open_vault(&team).await.unwrap();
+    let v3 = bob_view.item("shared").unwrap().record.clone();
+    assert_eq!(v3.epoch, 2);
+    // In the current epoch, Bob writes another item that Carol then edits.
+    time.0.store(1_800, std::sync::atomic::Ordering::SeqCst);
+    bob.put_item(&team, login("current", "bob-v1"))
+        .await
+        .unwrap();
+    time.0.store(1_900, std::sync::atomic::Ordering::SeqCst);
+    carol
+        .put_item(&team, login("current", "carol-v2"))
+        .await
+        .unwrap();
+
+    // After expiry Bob signs versions backdated to before it: one on top of
+    // the current version, and a fork in epoch 1, where only history (from
+    // which a restore makes it live) would show it.
+    time.0.store(2_100, std::sync::atomic::Ordering::SeqCst);
+    for (epoch, version, prev) in [(2, 4, v3.digest()), (1, 3, v2.digest())] {
+        let forged = item::seal(
+            &SealItem {
+                vault: &team,
+                item_id: &v2.item_id,
+                epoch,
+                key: &bob_view.keys[&epoch],
+                version,
+                prev: Some(prev),
+                created_at: Some(1_650),
+                author: &bob.author(),
+            },
+            bob.identity().device.signer(),
+            &{
+                let mut pt = ItemPlaintext::new("shared", ItemType::parse("#Login").unwrap());
+                pt.fields = BTreeMap::from([("password".into(), "forged".into())]);
+                pt
+            },
+        )
+        .unwrap();
+        bob.network()
+            .put_record(
+                &team,
+                &RawRecord {
+                    collection: nsid::ITEM.into(),
+                    rkey: ItemRecord::rkey_for(&v2.item_id, version),
+                    value: crate::records::to_value(&forged),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // Dave opens the vault for the first time, with no high-water mark for
+    // the item: Carol's edit stays live on top of Bob's genuine v1, and the
+    // forgeries are ignored.
+    let view = dave.open_vault(&team).await.unwrap();
+    assert_eq!(
+        view.item("shared").unwrap().plaintext.fields["password"],
+        "carol-v2"
+    );
+    let passwords: Vec<&str> = view
+        .item_versions(&v2.item_id)
+        .iter()
+        .map(|v| v.plaintext.fields["password"].as_str())
+        .collect();
+    assert_eq!(passwords, ["bob-v1", "carol-v2", "carol-v2"]);
+    let current = view.item("current").unwrap();
+    assert_eq!(current.plaintext.fields["password"], "carol-v2");
+    assert_eq!(view.item_versions(&current.record.item_id).len(), 2);
+}
+
+#[tokio::test]
 async fn sharing_one_item_leaves_a_link() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:plc:alice").await;

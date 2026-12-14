@@ -69,7 +69,9 @@ pub struct VaultView {
     /// Latest version of every item, deleted, trashed and archived ones included, by item id.
     pub latest: BTreeMap<String, ViewItem>,
     /// All verified, decryptable historical versions per item id, sorted ascending by `(version, epoch, digest)`.
-    /// Versions by since-revoked devices appear only if this device accepted them before.
+    /// Versions whose author can no longer write (a since-revoked device, or a
+    /// removed or expired member) appear only if this device accepted them
+    /// before or a later trusted version builds on them.
     pub history: BTreeMap<String, Vec<ViewItem>>,
     /// Competing concurrent versions at the winning height per item id (excluding the winner in `latest`).
     pub conflicts: BTreeMap<String, Vec<ViewItem>>,
@@ -544,7 +546,14 @@ struct Authentic<'a> {
     repo: &'a str,
     rec: &'a ItemRecord,
     digest: [u8; 32],
-    active: bool,
+    /// Whether its author can no longer write here: a since-revoked device,
+    /// or an account that is no longer a writer in the current epoch or whose
+    /// grant has expired by this device's clock. Such an author still holds
+    /// the keys of the epochs it saw and signs its own createdAt, so it can
+    /// add versions that look as old as its genuine ones. Its versions stay
+    /// links in the chain, but enter history only when this device accepted
+    /// them before or a later trusted version builds on them.
+    needs_endorsement: bool,
     /// Whether a full device, not a machine, signed it.
     full_device: bool,
 }
@@ -585,15 +594,6 @@ fn authenticate<'a>(
     let digest = rec.digest();
     if let Some(exp) = log.expiry_during(&rec.author.did, rec.epoch) {
         let already_accepted = mark.is_some_and(|m| m.version == rec.version && m.digest == digest);
-        // The author signs createdAt, so an expired member can backdate it.
-        // Until a sweep rotates the key, refuse every current-epoch version
-        // of theirs that this device has not accepted before.
-        if !already_accepted && rec.epoch == log.epoch() && exp <= now {
-            return Err(Error::NotAuthorized(format!(
-                "{} wrote item {} under a grant that expired at {exp}",
-                rec.author.did, rec.item_id
-            )));
-        }
         if !already_accepted {
             match rec.created_at {
                 Some(ts) if ts >= exp => {
@@ -612,11 +612,18 @@ fn authenticate<'a>(
             }
         }
     }
+    let current_epoch = log.epoch();
+    let writes_now = log
+        .role_during(&rec.author.did, current_epoch)
+        .is_some_and(Role::can_write)
+        && log
+            .expiry_during(&rec.author.did, current_epoch)
+            .is_none_or(|exp| exp > now);
     Ok(Authentic {
         repo,
         rec,
         digest,
-        active: account.devices.contains_key(&rec.author.device),
+        needs_endorsement: !writes_now || !account.devices.contains_key(&rec.author.device),
         full_device: device.kind == DeviceKind::Full,
     })
 }
@@ -735,6 +742,36 @@ struct ItemResolution {
     conflicts: Vec<ViewItem>,
 }
 
+/// The digests of the chained versions that may enter history.
+///
+/// A version whose author can no longer write (see
+/// `Authentic::needs_endorsement`) may have been signed after it lost
+/// access, with a createdAt from before. Nothing in the record tells it
+/// apart from a genuine one, but honest writers build only on versions they
+/// trusted, so a genuine one has a trusted successor (an edit, a deletion or
+/// a rotation's re-encryption), and one added afterwards does not. Trust
+/// flows from each trusted version to its predecessor, from the highest
+/// version down.
+fn trusted_versions(chained: &[&Authentic<'_>], mark: Option<&ItemMark>) -> BTreeSet<[u8; 32]> {
+    let mut endorsed: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut trusted: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut descending = chained.to_vec();
+    descending.sort_by_key(|a| Reverse(a.rec.version));
+    for a in descending {
+        let seen = mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest);
+        if a.needs_endorsement && !seen && !endorsed.contains(&a.digest) {
+            continue;
+        }
+        trusted.insert(a.digest);
+        if let Some(prev) = a.rec.prev.as_ref()
+            && let Ok(prev) = <[u8; 32]>::try_from(prev.as_slice())
+        {
+            endorsed.insert(prev);
+        }
+    }
+    trusted
+}
+
 /// Resolves the live version, verified history, and any active concurrent write
 /// conflicts for one item.
 fn resolve_item(
@@ -795,16 +832,16 @@ fn resolve_item(
         }
     }
 
+    let trusted = trusted_versions(&chained, mark);
+
     let current_epoch = log.epoch();
     let mut history: Vec<ViewItem> = Vec::new();
     for a in chained {
-        let seen = mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest);
-        // A revoked device still holds the keys of the epochs it saw, so it
-        // can sign new versions there after the rotation. Nothing tells those
-        // apart from its earlier ones, so none enter history (from which a
-        // restore makes them live) unless this device accepted them before.
-        // They still count as links in the chain above.
-        if !a.active && !seen {
+        if !trusted.contains(&a.digest) {
+            warnings.push(format!(
+                "item {} v{} from {}: its author can no longer write and no trusted version builds on it",
+                a.rec.item_id, a.rec.version, a.repo
+            ));
             continue;
         }
         let Some(key) = keys.get(&a.rec.epoch) else {
@@ -1656,6 +1693,94 @@ mod tests {
         assert!(view.contacts_item().is_none());
         // Ordinary items from the machine are still accepted.
         assert!(view.items().contains_key("deploy"));
+    }
+
+    #[test]
+    fn a_revoked_devices_version_that_others_built_on_stays_in_history() {
+        let tv = setup_test_vault();
+        let revoked_author = AuthorRef {
+            did: tv.bob.did.clone(),
+            device: tv.bob_revoked_dev.id(),
+        };
+        let mut pt_v1 = ItemPlaintext::new("github", ItemType::parse("#Login").unwrap());
+        pt_v1.fields.insert("password".into(), "pw1".into());
+        // Before it was revoked, Bob's old device wrote v1 and Alice built on it.
+        let r1 = item::seal(
+            &SealItem {
+                vault: &tv.vault_ref,
+                item_id: "item-1",
+                epoch: 1,
+                key: &tv.key1,
+                version: 1,
+                prev: None,
+                created_at: Some(1_001),
+                author: &revoked_author,
+            },
+            tv.bob_revoked_dev.signer(),
+            &pt_v1,
+        )
+        .unwrap();
+        let mut pt_v2 = pt_v1.clone();
+        pt_v2.fields.insert("password".into(), "pw2".into());
+        let r2 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (1, &tv.key1),
+            (2, Some(r1.digest())),
+            &pt_v2,
+        );
+        let r3 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (2, &tv.key2),
+            (3, Some(r2.digest())),
+            &pt_v2,
+        );
+        let mut alice_records = tv.base_alice_records.clone();
+        for (version, rec) in [(2, &r2), (3, &r3)] {
+            alice_records.push(raw(
+                nsid::ITEM,
+                ItemRecord::rkey_for("item-1", version),
+                to_value(rec),
+            ));
+        }
+        let snap = VaultSnapshot {
+            vault: tv.vault_ref.clone(),
+            repos: vec![
+                RepoSnapshot {
+                    did: tv.alice.did.clone(),
+                    rev: None,
+                    records: alice_records,
+                },
+                RepoSnapshot {
+                    did: tv.bob.did.clone(),
+                    rev: None,
+                    records: vec![raw(
+                        nsid::ITEM,
+                        ItemRecord::rkey_for("item-1", 1),
+                        to_value(&r1),
+                    )],
+                },
+            ],
+        };
+        let me = tv.alice.identity();
+        let view = build(
+            &snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+        let versions = view.item_versions("item-1");
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[0].plaintext.fields["password"], "pw1");
+        assert_eq!(versions[0].record.author.device, tv.bob_revoked_dev.id());
     }
 
     #[test]
