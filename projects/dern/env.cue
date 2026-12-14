@@ -151,6 +151,16 @@ let _javaSetupStep = {
 // The release job restores no Rust cache: the Actions cache is shared with
 // every other workflow on main, so a cache entry one of them wrote could feed
 // compiled code into the signed bundle. The release builds from source.
+
+// The committed apps/android/gradle/wrapper/gradle-wrapper.jar runs as code in
+// every job that calls ./gradlew, so each such job first checks every wrapper
+// jar in the checkout against Gradle's published checksums and fails on an
+// unknown one. Pinned to a full commit SHA; bump it and the comment together.
+let _gradleWrapperValidationStep = {
+	name: "Validate Gradle wrapper"
+	uses: "gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c" // v6.4.1
+	}
+
 let _cargoNdkStep = {
 	name: "Install cargo-ndk"
 	run:  "PATH=\"${CARGO_HOME:-$HOME/.cargo}/bin:$PATH\" cargo install cargo-ndk --locked --version 4.1.2"
@@ -200,7 +210,10 @@ ci: pipelines: {
 	fuzz: _readOnly & _onPullRequestAndMain & {
 		tasks: [_t.fuzz]
 	}
+	// Expanded so the job runs the android task's own steps (the Gradle wrapper
+	// validation) before the task; a thin job runs only `cuenv ci`.
 	android: _readOnly & _onPullRequestAndMain & {
+		mode: "expanded"
 		tasks: [_t.android]
 	}
 
@@ -371,6 +384,7 @@ tasks: {
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest lintDebug"]
 		inputs: list.Concat([_rust, _androidInputs])
+		ci: github: steps: before: [_gradleWrapperValidationStep]
 	}
 
 	playRelease: schema.#Task & {
@@ -390,6 +404,7 @@ tasks: {
 			environment: "production"
 			steps: {
 				before: [
+					_gradleWrapperValidationStep,
 					{
 						name: "Setup Rust Android targets"
 						uses: "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1" // stable branch

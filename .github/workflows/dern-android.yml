@@ -68,12 +68,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 jobs:
-  dern-android:
+  android:
     permissions:
-      checks: write
       contents: read
-      pull-requests: write
-    name: dern-android
+    name: android
     runs-on: namespace-profile-linux-x86
     steps:
     - name: Checkout
@@ -131,8 +129,11 @@ jobs:
       run: cuenv exec -- bun install --frozen-lockfile
     - name: cuenv:contributor:bun.workspace.setup
       run: 'true'
-    - name: 'Run pipeline: android'
-      run: cuenv ci --pipeline android --path projects/dern
+    - name: Validate Gradle wrapper
+      uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c
+    - name: android
+      run: cuenv task android --skip-dependencies
+      working-directory: projects/dern
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GITHUB_ACTOR: ${{ github.actor }}
