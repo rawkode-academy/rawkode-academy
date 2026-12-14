@@ -919,6 +919,7 @@ struct TrustState {
     generator_history: Vec<(u64, GeneratorHistoryEntry)>,
     gen_seq: u64,
     travel_state: TravelModeState,
+    fail_travel_purge_after_commit: bool,
 }
 
 /// An in-memory [`super::TrustStore`].
@@ -936,6 +937,15 @@ fn url_matches_host_fragment(url: &str, filter: &str) -> bool {
 }
 
 impl MemoryTrust {
+    /// Makes Travel Mode purges commit and then fail, as the on-disk store
+    /// does when scrubbing the deleted rows from its files fails.
+    pub fn set_travel_purge_fails_after_commit(&self, fails: bool) {
+        self.state
+            .lock()
+            .expect("lock")
+            .fail_travel_purge_after_commit = fails;
+    }
+
     fn pinned_root_inner(&self, did: &str) -> Option<VerifyingKey> {
         self.state.lock().expect("lock").pins.get(did).cloned()
     }
@@ -1892,7 +1902,19 @@ impl TravelStore for MemoryTrust {
     }
 
     async fn enable_travel_mode_and_purge(&self, state: &TravelModeState) -> Result<Vec<VaultRef>> {
-        Ok(self.enable_travel_mode_and_purge_inner(state))
+        let purged = self.enable_travel_mode_and_purge_inner(state);
+        if self
+            .state
+            .lock()
+            .expect("lock")
+            .fail_travel_purge_after_commit
+        {
+            return Err(Error::port(
+                "memory",
+                "travel purge committed, then scrubbing the store failed",
+            ));
+        }
+        Ok(purged)
     }
 }
 

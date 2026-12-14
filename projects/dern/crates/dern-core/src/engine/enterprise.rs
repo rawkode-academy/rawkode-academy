@@ -371,13 +371,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             state.enabled_at = Some(now);
         }
 
-        let mut purged_set: BTreeSet<VaultRef> = self
-            .trust
-            .enable_travel_mode_and_purge(&state)
-            .await?
-            .into_iter()
-            .collect();
+        let purge = self.trust.enable_travel_mode_and_purge(&state).await;
+        // The store can commit Travel Mode and its purge, then fail while it
+        // scrubs the deleted rows from its files. Drop the excluded vaults'
+        // in-memory views before reporting any error, so they never outlive a
+        // purge that already happened.
         self.forget_all_excluded(&state.policy);
+        let mut purged_set: BTreeSet<VaultRef> = purge?.into_iter().collect();
 
         let mut retained = Vec::new();
         for v in all_vaults {

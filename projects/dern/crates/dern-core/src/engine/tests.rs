@@ -4353,6 +4353,29 @@ async fn assert_excluded_vault_blocked(alice: &TestEngine, work_v: &VaultRef) {
 }
 
 #[tokio::test]
+async fn travel_mode_forgets_excluded_views_when_the_store_fails_after_purging() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let work_v = alice
+        .create_vault("Work", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .put_item(&work_v, login("corp-ssh", "corp-pw"))
+        .await
+        .unwrap();
+    alice.open_vault(&work_v).await.unwrap();
+    assert!(alice.views.lock().unwrap().views.contains_key(&work_v));
+
+    alice.trust().set_travel_purge_fails_after_commit(true);
+    assert!(alice.enable_travel_mode().await.is_err());
+
+    assert!(alice.trust().travel_state().await.unwrap().enabled);
+    assert!(!alice.views.lock().unwrap().views.contains_key(&work_v));
+    assert_excluded_vault_blocked(&alice, &work_v).await;
+}
+
+#[tokio::test]
 async fn travel_mode_purges_excluded_vaults_blocks_access_and_resyncs_on_disable() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:plc:alice").await;
