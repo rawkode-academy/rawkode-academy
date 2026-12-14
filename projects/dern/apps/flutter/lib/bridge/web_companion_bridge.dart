@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart' as aead;
 import 'package:http/http.dart' as http;
 
 import '../security/csprng.dart';
@@ -21,13 +22,18 @@ import 'models.dart';
 /// - In-memory-only bearer token (`Authorization: Bearer <token>`), NEVER written
 ///   to `localStorage`, `sessionStorage`, `IndexedDB`, or cookies.
 /// - `Cache-Control: no-store` on requests.
-/// - Server proof before secrets: before every request that carries the bearer
-///   token (and so before `unlock` sends a passphrase), the companion must
-///   answer a fresh nonce with
+/// - Server proof before the token: before `connect` sends the bearer token,
+///   the companion must answer a fresh nonce with
 ///   `HMAC-SHA256(token, context || listener || "\n" || nonce)`, where
 ///   `listener` is the socket address it bound. The client checks it against
 ///   the exact `ip:port` it targets, so a process that took over the port, or
-///   one relaying from the other loopback family, never sees them.
+///   one relaying from the other loopback family, never sees the token.
+/// - Sealed RPC bodies: every `POST /v1/rpc` body (and so every passphrase or
+///   secret) is XChaCha20-Poly1305 sealed under a key derived from the token
+///   and bound to the listener, and the reply must be sealed by the companion
+///   and bound to that request. A process that takes the port after the
+///   agent exits gets only ciphertext under a dead token and cannot forge a
+///   reply, so no extra proof round trip is needed per call.
 class WebCompanionBridge implements DernBridge {
   WebCompanionBridge({
     http.Client? httpClient,
@@ -55,6 +61,94 @@ class WebCompanionBridge implements DernBridge {
       ...nonce,
     ]);
     return _unpaddedBase64Url(mac.bytes);
+  }
+
+  /// HKDF-SHA256 `info` of the RPC body sealing key; matches
+  /// `COMPANION_SEAL_KEY_INFO` in `dern-agent`.
+  static const String sealKeyInfo = 'dern-companion-seal-v1';
+  static const String _requestAadContext = 'dern-companion-request-v1';
+  static const String _responseAadContext = 'dern-companion-response-v1';
+
+  /// XChaCha20-Poly1305 nonce length of a sealed body.
+  static const int sealNonceBytes = 24;
+  static const int _sealTagBytes = 16;
+
+  static final aead.Cipher _sealCipher = aead.Xchacha20.poly1305Aead();
+
+  /// The RPC body sealing key for [bearerToken]:
+  /// `HKDF-SHA256(salt = none, ikm = token, info = sealKeyInfo)`, 32 bytes.
+  static Uint8List sealKey(String bearerToken) {
+    final pseudorandomKey =
+        Hmac(sha256, Uint8List(32)).convert(utf8.encode(bearerToken)).bytes;
+    final outputKey = Hmac(sha256, pseudorandomKey)
+        .convert(<int>[...utf8.encode(sealKeyInfo), 1]).bytes;
+    return Uint8List.fromList(outputKey);
+  }
+
+  /// Associated data of a request sealed for the companion on [listener].
+  static List<int> requestAad(String listener) => <int>[
+        ...utf8.encode(_requestAadContext),
+        0x0a,
+        ...utf8.encode(listener),
+      ];
+
+  /// Associated data of the reply from [listener] to the request sealed
+  /// with [requestNonce].
+  static List<int> responseAad(String listener, List<int> requestNonce) => <int>[
+        ...utf8.encode(_responseAadContext),
+        0x0a,
+        ...utf8.encode(listener),
+        0x0a,
+        ...requestNonce,
+      ];
+
+  /// Seals [plaintext] under [bearerToken]'s key as the JSON body
+  /// `{"sealed": base64url(nonce || ciphertext || tag)}`.
+  static Future<String> sealBody({
+    required String bearerToken,
+    required List<int> aad,
+    required List<int> plaintext,
+    required List<int> nonce,
+  }) async {
+    final box = await _sealCipher.encrypt(
+      plaintext,
+      secretKey: aead.SecretKey(sealKey(bearerToken)),
+      nonce: nonce,
+      aad: aad,
+    );
+    return jsonEncode(<String, String>{
+      'sealed': _unpaddedBase64Url(<int>[...nonce, ...box.cipherText, ...box.mac.bytes]),
+    });
+  }
+
+  /// Opens a body from [sealBody], or returns null when it is malformed or
+  /// was not sealed under [bearerToken]'s key with [aad].
+  static Future<({List<int> nonce, List<int> plaintext})?> openBody({
+    required String bearerToken,
+    required String body,
+    required List<int> aad,
+  }) async {
+    try {
+      final envelope = jsonDecode(body);
+      if (envelope is! Map<String, dynamic> || envelope.length != 1) return null;
+      final sealed = envelope['sealed'];
+      if (sealed is! String) return null;
+      final framed = base64Url.decode(base64Url.normalize(sealed));
+      if (framed.length < sealNonceBytes + _sealTagBytes) return null;
+      final nonce = framed.sublist(0, sealNonceBytes);
+      final cipherText = framed.sublist(sealNonceBytes, framed.length - _sealTagBytes);
+      final tag = framed.sublist(framed.length - _sealTagBytes);
+      final plaintext = await _sealCipher.decrypt(
+        aead.SecretBox(cipherText, nonce: nonce, mac: aead.Mac(tag)),
+        secretKey: aead.SecretKey(sealKey(bearerToken)),
+        aad: aad,
+      );
+      return (nonce: nonce, plaintext: plaintext);
+    } on FormatException {
+      return null;
+    } on aead.SecretBoxAuthenticationError {
+      return null;
+    }
   }
 
   /// The `ip:port` a canonical base URL from [validateLoopbackBaseUrl]
@@ -248,9 +342,16 @@ class WebCompanionBridge implements DernBridge {
       );
     }
 
-    // The port may have changed hands since connect(): re-check the proof
-    // before the token (and any passphrase in [request]) leaves this page.
-    await _verifyServer(base, token);
+    // The port may change hands after connect(): seal the request so only the
+    // companion holding the token can read it, and accept only its reply.
+    final listener = listenerOf(base);
+    final requestNonce = Csprng.bytes(sealNonceBytes);
+    final sealedRequest = await sealBody(
+      bearerToken: token,
+      aad: requestAad(listener),
+      plaintext: utf8.encode(jsonEncode(request)),
+      nonce: requestNonce,
+    );
 
     final resp = await _http.post(
       Uri.parse('$base/v1/rpc'),
@@ -260,7 +361,7 @@ class WebCompanionBridge implements DernBridge {
         'Accept': 'application/json',
         'Cache-Control': 'no-store',
       },
-      body: jsonEncode(request),
+      body: sealedRequest,
     );
 
     if (resp.statusCode == 401) {
@@ -282,7 +383,18 @@ class WebCompanionBridge implements DernBridge {
       );
     }
 
-    final json = jsonDecode(resp.body) as Map<String, dynamic>;
+    final reply = await openBody(
+      bearerToken: token,
+      body: resp.body,
+      aad: responseAad(listener, requestNonce),
+    );
+    if (reply == null) {
+      throw const DernBridgeException(
+        'The local companion reply did not come from the agent holding the bearer token, so it was ignored. Restart dern-agent and reconnect.',
+        code: 'unauthorized',
+      );
+    }
+    final json = jsonDecode(utf8.decode(reply.plaintext)) as Map<String, dynamic>;
     final statusTag = json['status'] as String?;
     if (statusTag == 'error') {
       final code = json['code'] as String? ?? 'internal';

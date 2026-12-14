@@ -35,10 +35,11 @@ use dern_agent::{
     MAX_COMPANION_BODY_BYTES, MAX_SSH_AGENT_FRAME_BYTES, NmhWireMessage, PairingCodeAction,
     PasskeyAssertionPayload, PasskeyCreatePayload, PutItemPayload, SSH_AGENT_FAILURE,
     SSH_AGENTC_EXTENSION, SshAgentServer, SshKeyAlgorithm, SshPrivateKey, SshSigHashAlgorithm,
-    SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod, companion_server_proof,
-    compute_totp_now, git_ssh_sign_config, git_ssh_sign_config_snippet, read_ssh_agent_frame,
-    sign_git_commit_payload, ssh_agent_request_identities, ssh_agent_sign_request,
-    ssh_socket_path_for_home, write_ssh_agent_frame,
+    SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod, companion_open_response,
+    companion_seal_request, companion_server_proof, compute_totp_now, git_ssh_sign_config,
+    git_ssh_sign_config_snippet, read_ssh_agent_frame, sign_git_commit_payload,
+    ssh_agent_request_identities, ssh_agent_sign_request, ssh_socket_path_for_home,
+    write_ssh_agent_frame,
 };
 use dern_core::crypto::{MlDsaKey, Signer as _};
 use dern_core::device::DeviceState;
@@ -3842,6 +3843,55 @@ async fn companion_bridge_enforces_cors_dns_rebinding_bearer_and_body_limit() {
     srv.task.await.unwrap().unwrap();
 }
 
+/// Unlocks through `POST /v1/rpc`, checking that only a body sealed to this
+/// companion is accepted and that its reply is sealed to the request.
+async fn unlock_over_sealed_companion_rpc(
+    addr: std::net::SocketAddr,
+    token: &str,
+    unlock_json: &[u8],
+) {
+    let rpc_http = |body: &str| {
+        format!(
+            "POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len(),
+        )
+    };
+
+    // An unsealed body is refused even with the right bearer token, so a
+    // passphrase never has to cross the port in the clear.
+    let (plain_code, _, _) = raw_http_request(
+        addr,
+        rpc_http(std::str::from_utf8(unlock_json).unwrap()).as_bytes(),
+    )
+    .await;
+    assert_eq!(plain_code, 400);
+
+    // A body sealed for another listener does not open here.
+    let (_, wrong_listener_body) =
+        companion_seal_request(token, "[::1]:4100".parse().unwrap(), unlock_json);
+    let (wrong_listener_code, _, _) =
+        raw_http_request(addr, rpc_http(&wrong_listener_body).as_bytes()).await;
+    assert_eq!(wrong_listener_code, 400);
+
+    let (unlock_nonce, unlock_body) = companion_seal_request(token, addr, unlock_json);
+    assert!(!unlock_body.contains("correct-horse-battery"));
+    let (ok_code, ok_hdrs, ok_body) =
+        raw_http_request(addr, rpc_http(&unlock_body).as_bytes()).await;
+    assert_eq!(ok_code, 200);
+    assert_eq!(
+        ok_hdrs.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    // The reply is sealed to this request and opens only with the token.
+    assert!(serde_json::from_slice::<AgentResponse>(&ok_body).is_err());
+    assert!(companion_open_response("other-token", addr, &unlock_nonce, &ok_body).is_err());
+    assert!(companion_open_response(token, addr, &[0u8; 24], &ok_body).is_err());
+    let unlock_plain = companion_open_response(token, addr, &unlock_nonce, &ok_body).unwrap();
+    let unlock_resp: AgentResponse = serde_json::from_slice(&unlock_plain).unwrap();
+    assert!(matches!(unlock_resp, AgentResponse::Status(s) if s.unlocked));
+}
+
 #[tokio::test]
 async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
     let srv = spawn_test_server().await;
@@ -3907,20 +3957,7 @@ async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
         idle_ttl_secs: None,
     })
     .unwrap();
-    let unlock_http = format!(
-        "POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
-        addr.port(),
-        unlock_json.len(),
-        std::str::from_utf8(&unlock_json).unwrap()
-    );
-    let (ok_code, ok_hdrs, ok_body) = raw_http_request(addr, unlock_http.as_bytes()).await;
-    assert_eq!(ok_code, 200);
-    assert_eq!(
-        ok_hdrs.get("cache-control").map(String::as_str),
-        Some("no-store")
-    );
-    let unlock_resp: AgentResponse = serde_json::from_slice(&ok_body).unwrap();
-    assert!(matches!(unlock_resp, AgentResponse::Status(s) if s.unlocked));
+    unlock_over_sealed_companion_rpc(addr, &token, &unlock_json).await;
 
     let (_, _, h_body2) = raw_http_request(addr, health_req.as_bytes()).await;
     let health2: CompanionHealth = serde_json::from_slice(&h_body2).unwrap();

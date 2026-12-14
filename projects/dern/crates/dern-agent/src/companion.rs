@@ -19,6 +19,13 @@
 //!   address and port it targets before it sends the bearer token, so neither
 //!   a process that took the port first nor one relaying from the other
 //!   loopback family (`[::1]:<port>` to `127.0.0.1:<port>`) can collect it.
+//! * **Sealed RPC bodies:** every `POST /v1/rpc` body is
+//!   `{"sealed": base64url(nonce || XChaCha20-Poly1305(...))}` under a key
+//!   derived from the bearer token ([`companion_seal_key`]), bound to the
+//!   listener address, and the reply is sealed the same way and bound to the
+//!   request nonce. If the agent exits and another process takes the port
+//!   between requests, it receives only ciphertext under a dead token and
+//!   cannot forge a reply, so the client needs no extra round trip per call.
 //! * **Strict CORS allowlist:** Wildcard `*`, `"null"`, and non-allowlisted
 //!   origins are rejected with `403 Forbidden` (without emitting
 //!   `Access-Control-Allow-Origin`). When `allowed_origins` is empty, only
@@ -44,7 +51,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
-use dern_core::crypto::random;
+use dern_core::crypto::{SymmetricKey, random};
+use hkdf::Hkdf;
 use hmac::{Hmac, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -64,6 +72,19 @@ pub const COMPANION_PROTOCOL_VERSION: &str = "dern-companion-v1";
 
 /// Domain-separation context for [`companion_server_proof`].
 pub const COMPANION_PROOF_CONTEXT: &[u8] = b"dern-companion-proof-v2";
+
+/// HKDF-SHA256 `info` for the key that seals `POST /v1/rpc` bodies
+/// ([`companion_seal_key`]).
+pub const COMPANION_SEAL_KEY_INFO: &[u8] = b"dern-companion-seal-v1";
+
+/// Associated-data context of a sealed `POST /v1/rpc` request body.
+const COMPANION_REQUEST_AAD_CONTEXT: &[u8] = b"dern-companion-request-v1";
+
+/// Associated-data context of a sealed `POST /v1/rpc` response body.
+const COMPANION_RESPONSE_AAD_CONTEXT: &[u8] = b"dern-companion-response-v1";
+
+/// XChaCha20-Poly1305 nonce length of a sealed body.
+pub const COMPANION_SEAL_NONCE_BYTES: usize = 24;
 
 /// Smallest client nonce accepted on `GET /v1/health?nonce=` (16 bytes).
 const MIN_COMPANION_NONCE_BYTES: usize = 16;
@@ -243,6 +264,128 @@ pub fn companion_server_proof(bearer_token: &str, listener: SocketAddr, nonce: &
     BASE64_URL.encode(mac.finalize().into_bytes())
 }
 
+/// A sealed `POST /v1/rpc` request or response body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionSealedBody {
+    /// Unpadded base64url of `nonce (24 bytes) || ciphertext || tag (16 bytes)`
+    /// from XChaCha20-Poly1305 under [`companion_seal_key`].
+    pub sealed: String,
+}
+
+/// Derives the key that seals `POST /v1/rpc` bodies from `bearer_token`:
+/// `HKDF-SHA256(salt = none, ikm = bearer_token, info = COMPANION_SEAL_KEY_INFO)`.
+///
+/// # Panics
+///
+/// Never: 32 bytes is a valid HKDF-SHA256 output length.
+#[must_use]
+pub fn companion_seal_key(bearer_token: &str) -> SymmetricKey {
+    let hkdf = Hkdf::<Sha256>::new(None, bearer_token.as_bytes());
+    let mut key = Zeroizing::new([0u8; 32]);
+    hkdf.expand(COMPANION_SEAL_KEY_INFO, key.as_mut())
+        .expect("32 bytes is a valid HKDF-SHA256 length");
+    SymmetricKey::from_bytes(*key)
+}
+
+fn companion_request_aad(listener: SocketAddr) -> Vec<u8> {
+    let mut aad = COMPANION_REQUEST_AAD_CONTEXT.to_vec();
+    aad.push(b'\n');
+    aad.extend_from_slice(listener.to_string().as_bytes());
+    aad
+}
+
+fn companion_response_aad(listener: SocketAddr, request_nonce: &[u8]) -> Vec<u8> {
+    let mut aad = COMPANION_RESPONSE_AAD_CONTEXT.to_vec();
+    aad.push(b'\n');
+    aad.extend_from_slice(listener.to_string().as_bytes());
+    aad.push(b'\n');
+    aad.extend_from_slice(request_nonce);
+    aad
+}
+
+fn seal_companion_body(
+    key: &SymmetricKey,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> ([u8; COMPANION_SEAL_NONCE_BYTES], String) {
+    let (nonce, ciphertext) = key.seal(aad, plaintext);
+    let mut nonce_bytes = [0u8; COMPANION_SEAL_NONCE_BYTES];
+    nonce_bytes.copy_from_slice(nonce.as_slice());
+    let mut framed = nonce.0;
+    framed.extend_from_slice(ciphertext.as_slice());
+    (nonce_bytes, BASE64_URL.encode(framed))
+}
+
+fn open_companion_body(
+    key: &SymmetricKey,
+    body: &[u8],
+    aad: &[u8],
+) -> Option<([u8; COMPANION_SEAL_NONCE_BYTES], Zeroizing<Vec<u8>>)> {
+    let envelope: CompanionSealedBody = serde_json::from_slice(body).ok()?;
+    let framed = BASE64_URL.decode(envelope.sealed).ok()?;
+    if framed.len() < COMPANION_SEAL_NONCE_BYTES {
+        return None;
+    }
+    let (nonce, ciphertext) = framed.split_at(COMPANION_SEAL_NONCE_BYTES);
+    let mut nonce_bytes = [0u8; COMPANION_SEAL_NONCE_BYTES];
+    nonce_bytes.copy_from_slice(nonce);
+    let plaintext = key
+        .open(
+            "companion body",
+            &dern_core::encoding::Bytes::from(nonce),
+            aad,
+            ciphertext,
+        )
+        .ok()?;
+    Some((nonce_bytes, plaintext))
+}
+
+/// Seals `request_json` as a `POST /v1/rpc` body for the companion holding
+/// `bearer_token` on `listener`. Returns the request nonce, which the reply
+/// is bound to, and the JSON body to send.
+///
+/// # Panics
+///
+/// Never: serializing a one-field struct of a string cannot fail.
+#[must_use]
+pub fn companion_seal_request(
+    bearer_token: &str,
+    listener: SocketAddr,
+    request_json: &[u8],
+) -> ([u8; COMPANION_SEAL_NONCE_BYTES], String) {
+    let (nonce, sealed) = seal_companion_body(
+        &companion_seal_key(bearer_token),
+        &companion_request_aad(listener),
+        request_json,
+    );
+    let body = serde_json::to_string(&CompanionSealedBody { sealed })
+        .expect("a sealed body always serializes");
+    (nonce, body)
+}
+
+/// Opens a sealed `POST /v1/rpc` reply from the companion holding
+/// `bearer_token` on `listener` to the request sent with `request_nonce`.
+///
+/// # Errors
+///
+/// Returns [`AgentError::Unauthorized`] when the body is not a reply sealed
+/// by that companion to that request.
+pub fn companion_open_response(
+    bearer_token: &str,
+    listener: SocketAddr,
+    request_nonce: &[u8; COMPANION_SEAL_NONCE_BYTES],
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    open_companion_body(
+        &companion_seal_key(bearer_token),
+        body,
+        &companion_response_aad(listener, request_nonce),
+    )
+    .map(|(_, plaintext)| plaintext)
+    .ok_or_else(|| AgentError::Unauthorized("companion reply did not authenticate".into()))
+}
+
 /// Reads the client nonce from the `GET /v1/health` query. No query means no
 /// proof was asked for; anything but a single well-formed `nonce` is refused.
 fn parse_proof_nonce(query: Option<&str>) -> std::result::Result<Option<Vec<u8>>, ()> {
@@ -412,6 +555,7 @@ impl CompanionBridgeServer {
     ) -> Result<()> {
         let state = Arc::new(CompanionSharedState {
             listener: self.addr,
+            seal_key: companion_seal_key(&self.bearer_token),
             bearer_token: self.bearer_token,
             auth_hmac_key: Zeroizing::new(random::<32>()),
             cors: self.cors,
@@ -526,6 +670,8 @@ impl ZeroizeOnDrop for CompanionBridgeHandle {}
 struct CompanionSharedState {
     /// The socket address actually bound, which the server proof commits to.
     listener: SocketAddr,
+    /// Seals `POST /v1/rpc` bodies ([`companion_seal_key`] of the token).
+    seal_key: SymmetricKey,
     bearer_token: Zeroizing<String>,
     auth_hmac_key: Zeroizing<[u8; 32]>,
     cors: CompanionCorsPolicy,
@@ -1159,10 +1305,29 @@ async fn handle_connection(mut stream: TcpStream, state: &CompanionSharedState) 
                 }
             }
 
-            let mut req: AgentRequest = match serde_json::from_slice(&body_buf) {
+            let opened = open_companion_body(
+                &state.seal_key,
+                &body_buf,
+                &companion_request_aad(state.listener),
+            );
+            body_buf.zeroize();
+            let Some((request_nonce, plaintext)) = opened else {
+                send_error_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    cors_origin.as_deref(),
+                    "bad_request",
+                    "RPC body must be sealed to this companion's bearer token",
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            };
+            let mut req: AgentRequest = match serde_json::from_slice(&plaintext) {
                 Ok(req) => req,
                 Err(err) => {
-                    body_buf.zeroize();
+                    drop(plaintext);
                     send_error_response(
                         &mut stream,
                         400,
@@ -1176,7 +1341,7 @@ async fn handle_connection(mut stream: TcpStream, state: &CompanionSharedState) 
                     return Ok(());
                 }
             };
-            body_buf.zeroize();
+            drop(plaintext);
 
             let mut resp = match state.backend.dispatch(req.clone()).await {
                 Ok(resp) => resp,
@@ -1189,13 +1354,19 @@ async fn handle_connection(mut stream: TcpStream, state: &CompanionSharedState) 
 
             let resp_bytes = Zeroizing::new(serde_json::to_vec(&resp)?);
             resp.zeroize();
+            let (_, sealed) = seal_companion_body(
+                &state.seal_key,
+                &companion_response_aad(state.listener, &request_nonce),
+                &resp_bytes,
+            );
+            let sealed_body = serde_json::to_vec(&CompanionSealedBody { sealed })?;
             send_http_response(
                 &mut stream,
                 200,
                 "OK",
                 cors_origin.as_deref(),
                 &[],
-                Some(&resp_bytes),
+                Some(&sealed_body),
             )
             .await?;
         }
@@ -1521,6 +1692,73 @@ mod tests {
             companion_server_proof("token-a", v6, &nonce),
             "wa6FSON81rbtPgVaYgeULi88EgtNjJxyg9E8H3IVqrg"
         );
+    }
+
+    #[test]
+    fn sealed_bodies_bind_token_listener_and_request() {
+        let listener: SocketAddr = "127.0.0.1:4100".parse().unwrap();
+        let request = br#"{"op":"unlock","method":{"passphrase":"keyring-passphrase"}}"#;
+        let (request_nonce, body) = companion_seal_request("token-a", listener, request);
+        assert!(!body.contains("keyring-passphrase"));
+
+        // Only the companion holding the token on that listener opens it.
+        let key = companion_seal_key("token-a");
+        let (opened_nonce, opened) =
+            open_companion_body(&key, body.as_bytes(), &companion_request_aad(listener)).unwrap();
+        assert_eq!(opened_nonce, request_nonce);
+        assert_eq!(opened.as_slice(), request);
+        assert!(
+            open_companion_body(
+                &companion_seal_key("token-b"),
+                body.as_bytes(),
+                &companion_request_aad(listener)
+            )
+            .is_none()
+        );
+        assert!(
+            open_companion_body(
+                &key,
+                body.as_bytes(),
+                &companion_request_aad("[::1]:4100".parse().unwrap())
+            )
+            .is_none()
+        );
+        assert!(open_companion_body(&key, br#"{"op":"status"}"#, &[]).is_none());
+
+        // The reply is bound to the request it answers.
+        let (_, sealed) = seal_companion_body(
+            &key,
+            &companion_response_aad(listener, &request_nonce),
+            br#"{"status":"ok"}"#,
+        );
+        let reply = serde_json::to_vec(&CompanionSealedBody { sealed }).unwrap();
+        assert_eq!(
+            companion_open_response("token-a", listener, &request_nonce, &reply)
+                .unwrap()
+                .as_slice(),
+            br#"{"status":"ok"}"#
+        );
+        assert!(companion_open_response("token-a", listener, &[0u8; 24], &reply).is_err());
+        assert!(companion_open_response("token-b", listener, &request_nonce, &reply).is_err());
+    }
+
+    #[test]
+    fn sealed_body_format_matches_the_flutter_client() {
+        // Shared with the Flutter web client's test, so both sides agree.
+        assert_eq!(
+            dern_core::encoding::hex(companion_seal_key("token-a").expose()),
+            "72b932a1ef08e56263fc8facc2a1f7453b74abfa308b459db9630bfd9724380e"
+        );
+        let listener: SocketAddr = "127.0.0.1:4100".parse().unwrap();
+        let sealed_by_client = br#"{"sealed":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJwuIaojXm2B_mKahYmfhpXJEgvLs2qzQQpECSw5qKJQ"}"#;
+        let (nonce, plaintext) = open_companion_body(
+            &companion_seal_key("token-a"),
+            sealed_by_client,
+            &companion_request_aad(listener),
+        )
+        .unwrap();
+        assert_eq!(nonce, [9u8; COMPANION_SEAL_NONCE_BYTES]);
+        assert_eq!(plaintext.as_slice(), br#"{"op":"status"}"#);
     }
 
     #[test]
