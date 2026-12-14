@@ -1,0 +1,52 @@
+# KVM is required. The standard generated jobs use a Namespace-only Nix cache.
+name: sough-upgrade
+on:
+  pull_request:
+    paths:
+      - .github/workflows/sough-upgrade.yml
+      - projects/sough/apps/android/**
+      - projects/sough/apps/flutter/android/**
+      - projects/sough/crates/**
+      - projects/sough/Cargo.*
+      - projects/sough/scripts/android-engine.sh
+      - projects/sough/scripts/build-migration-pair.sh
+      - projects/sough/scripts/check-android-upgrade.sh
+      - projects/sough/scripts/test-compose-device.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sough-upgrade-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  composeUpgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.5.0
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.0
+          channel: stable
+      - name: Install SDK and build tools
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'platform-tools'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked --version 4.1.2
+      - name: Install Flutter then upgrade to Compose on a fresh offline emulator
+        working-directory: projects/sough
+        run: bash scripts/check-android-upgrade.sh

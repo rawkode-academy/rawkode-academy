@@ -28,7 +28,7 @@ with wave.open(sys.argv[1], "wb") as wav:
     wav.setparams((1, 2, 8000, 0, "NONE", ""))
     wav.writeframes(b"".join(struct.pack("<h", int(256 * math.sin(i * math.pi / 10))) for i in range(240000)))
 PY
-adb install -t "$pair/flutter.apk"
+adb install --no-streaming -t "$pair/flutter.apk"
 adb shell run-as "$pkg" mkdir -p files
 tar -cf - -C "$fixture" sough | adb shell -T run-as "$pkg" tar -xf - -C files
 session() {
@@ -44,8 +44,8 @@ adb shell run-as "$pkg" test -f shared_prefs/sough_briefings.xml
 adb shell run-as "$pkg" test -f shared_prefs/feed_refresh.xml
 adb shell am force-stop "$pkg"
 session
-adb install -t -r "$pair/compose.apk"
-adb install -t "$pair/test.apk"
+adb install --no-streaming -t -r "$pair/compose.apk"
+adb install --no-streaming -t "$pair/test.apk"
 session
 run_test() {
   adb shell am instrument -w -e class "academy.rawkode.sough.InstallOverTest#$1" \
