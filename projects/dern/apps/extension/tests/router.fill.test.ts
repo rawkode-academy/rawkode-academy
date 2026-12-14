@@ -158,4 +158,48 @@ describe("Background fill releases", () => {
     );
     expect(totpMismatched).toBe(totpUnknown);
   });
+
+  it("releases a card or identity only to the frame and origin it was just offered to, once", async () => {
+    let clock = 1_000;
+    const router = createRouter(() => clock);
+    const shopFrame = { isExtensionPage: false, senderUrl: "https://shop.example/checkout", tabId: 3, frameId: 0 };
+    const request = (itemId: string, sender = shopFrame, pageUrl = "https://shop.example/checkout") =>
+      router.handleMessage({ kind: "bg.getItemForFill", vault: "v1", itemId, pageUrl }, sender);
+
+    // Without a suggestion list, a frame cannot pull a card by id.
+    await expect(request("visa")).rejects.toThrow(/not available to this origin/i);
+
+    const offer = (await router.handleMessage(
+      { kind: "bg.getFrameMatches", pageUrl: "https://shop.example/checkout", includeCardsAndIdentities: true },
+      shopFrame
+    )) as { matches: Array<{ itemId: string }> };
+    expect(offer.matches.map((m) => m.itemId)).toEqual(expect.arrayContaining(["visa", "home"]));
+
+    // Another frame in the same tab cannot redeem that offer.
+    await expect(
+      request("visa", { ...shopFrame, senderUrl: "https://ads.example/frame", frameId: 9 }, "https://ads.example/frame")
+    ).rejects.toThrow(/not available to this origin/i);
+
+    const released = (await request("visa")) as ItemDetail;
+    expect(released.fields.number).toBe("4111111111111111");
+
+    // The offer is spent after one release.
+    await expect(request("home")).rejects.toThrow(/not available to this origin/i);
+
+    // An offer expires.
+    await router.handleMessage(
+      { kind: "bg.getFrameMatches", pageUrl: "https://shop.example/checkout", includeCardsAndIdentities: true },
+      shopFrame
+    );
+    clock += 10 * 60_000;
+    await expect(request("home")).rejects.toThrow(/not available to this origin/i);
+
+    // Navigating the tab drops its offers.
+    await router.handleMessage(
+      { kind: "bg.getFrameMatches", pageUrl: "https://shop.example/checkout", includeCardsAndIdentities: true },
+      shopFrame
+    );
+    router.clearTabSaves(3);
+    await expect(request("home")).rejects.toThrow(/not available to this origin/i);
+  });
 });

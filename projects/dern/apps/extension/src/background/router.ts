@@ -52,6 +52,19 @@ interface PendingSaveEntry {
 }
 
 const SAVE_TTL_MS = 60_000;
+/** How long a frame may redeem the cards and identities it was last shown. */
+const CARD_AND_IDENTITY_OFFER_TTL_MS = 120_000;
+
+/**
+ * The cards and identities one frame was shown in its last suggestion list.
+ * Cards and identities have no origin binding, so a frame may only redeem an
+ * item it was offered, once, from the origin it was offered on.
+ */
+interface CardAndIdentityOffer {
+  origin: string;
+  itemKeys: Set<string>;
+  expiresAt: number;
+}
 const ITEM_UNAVAILABLE_FOR_ORIGIN = "item is not available to this origin";
 
 export class ExtensionBackgroundRouter {
@@ -61,6 +74,7 @@ export class ExtensionBackgroundRouter {
   private readonly activeTabQuery?: () => Promise<chrome.tabs.Tab | null>;
   private readonly now: () => number;
   private readonly pendingSaves = new Map<string, PendingSaveEntry>();
+  private readonly cardAndIdentityOffers = new Map<string, CardAndIdentityOffer>();
 
   constructor(opts: {
     client: AgentRpcClient;
@@ -98,9 +112,15 @@ export class ExtensionBackgroundRouter {
       entry.username = "";
     }
     this.pendingSaves.clear();
+    this.cardAndIdentityOffers.clear();
   }
 
   clearTabSaves(tabId: number): void {
+    for (const key of this.cardAndIdentityOffers.keys()) {
+      if (key.startsWith(`${tabId}:`)) {
+        this.cardAndIdentityOffers.delete(key);
+      }
+    }
     for (const [key, entry] of this.pendingSaves.entries()) {
       if (entry.tabId === tabId) {
         entry.password = "";
@@ -123,6 +143,35 @@ export class ExtensionBackgroundRouter {
 
   private saveKey(tabId: number, frameId: number): string {
     return `${tabId}:${frameId}`;
+  }
+
+  private offerItemKey(vault: string, itemId: string): string {
+    return `${vault}\u0000${itemId}`;
+  }
+
+  /**
+   * Redeems (and so consumes) the frame's current offer for one card or
+   * identity. Returns false when that frame was not offered the item on this
+   * origin, or the offer has expired.
+   */
+  private redeemCardAndIdentityOffer(
+    sender: TrustedSenderContext,
+    origin: string,
+    vault: string,
+    itemId: string
+  ): boolean {
+    if (typeof sender.tabId !== "number" || typeof sender.frameId !== "number") {
+      return false;
+    }
+    const key = this.saveKey(sender.tabId, sender.frameId);
+    const offer = this.cardAndIdentityOffers.get(key);
+    this.cardAndIdentityOffers.delete(key);
+    return Boolean(
+      offer &&
+        offer.origin === origin &&
+        offer.expiresAt > this.now() &&
+        offer.itemKeys.has(this.offerItemKey(vault, itemId))
+    );
   }
 
   private requireExtensionPage(sender: TrustedSenderContext): void {
@@ -470,10 +519,29 @@ export class ExtensionBackgroundRouter {
             matches: []
           };
         }
+        const canOfferCardsAndIdentities =
+          Boolean(msg.includeCardsAndIdentities) &&
+          typeof sender.tabId === "number" &&
+          typeof sender.frameId === "number";
         const matches = await this.findMatchingItemsForUrl(
           iso.page.hrefWithoutHash,
-          Boolean(msg.includeCardsAndIdentities)
+          canOfferCardsAndIdentities
         );
+        if (typeof sender.tabId === "number" && typeof sender.frameId === "number") {
+          const offerKey = this.saveKey(sender.tabId, sender.frameId);
+          const offered = matches.filter(
+            (match) => match.kind === "#CreditCard" || match.kind === "#Identity"
+          );
+          if (offered.length > 0) {
+            this.cardAndIdentityOffers.set(offerKey, {
+              origin: iso.page.origin,
+              itemKeys: new Set(offered.map((match) => this.offerItemKey(match.vault, match.itemId))),
+              expiresAt: this.now() + CARD_AND_IDENTITY_OFFER_TTL_MS
+            });
+          } else {
+            this.cardAndIdentityOffers.delete(offerKey);
+          }
+        }
         return {
           locked: false,
           pairingRequired: false,
@@ -495,10 +563,14 @@ export class ExtensionBackgroundRouter {
         if (!detail) {
           throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
         }
-        if (detail.kind !== "#CreditCard" && detail.kind !== "#Identity") {
-          if (!matchesItemForOrigin(iso.page.hrefWithoutHash, detail)) {
+        if (detail.kind === "#CreditCard" || detail.kind === "#Identity") {
+          // Cards and identities are not bound to an origin, so the frame must
+          // redeem the suggestion list it was just shown on this origin.
+          if (!this.redeemCardAndIdentityOffer(sender, iso.page.origin, detail.vault, detail.itemId)) {
             throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
           }
+        } else if (!matchesItemForOrigin(iso.page.hrefWithoutHash, detail)) {
+          throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
         }
         return detail;
       }
