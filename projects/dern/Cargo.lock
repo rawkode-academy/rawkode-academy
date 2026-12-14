@@ -1237,7 +1237,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "url",
  "zeroize",
 ]
 
