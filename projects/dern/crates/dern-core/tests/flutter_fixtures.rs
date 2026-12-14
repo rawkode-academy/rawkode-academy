@@ -2,7 +2,9 @@
 //! is deleted, so the Rust that replaces it keeps reading what users hold:
 //!
 //! - `fixtures/flutter-shamir.json`: shares split by `ShamirSharing` in
-//!   `apps/flutter/lib/security/shamir.dart`.
+//!   `apps/flutter/lib/security/shamir.dart`;
+//! - `fixtures/flutter-ssh-mldsa44-ed25519.json`: keys from the Dart
+//!   `ssh-mldsa44-ed25519` generator in `apps/flutter/lib/security/generator.dart`.
 //!
 //! `fixtures/rust-shamir.json` goes the other way: shares split by
 //! `dern_core::shamir::split_secret`, which `apps/flutter/test/rust_shamir_fixture_test.dart`
@@ -10,6 +12,7 @@
 
 use dern_core::shamir::{ShamirShare, combine_shares};
 use serde::Deserialize;
+use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
 
 #[derive(Deserialize)]
 struct SplitFixture {
@@ -17,6 +20,15 @@ struct SplitFixture {
     threshold: u8,
     total: u8,
     shares: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SshFixture {
+    comment: String,
+    private_key_pem: String,
+    public_key: String,
+    fingerprint: String,
 }
 
 fn splits(json: &str) -> Vec<SplitFixture> {
@@ -116,4 +128,43 @@ fn dart_and_rust_shares_never_combine_together() {
         ShamirShare::decode(&rust.shares[1]).unwrap(),
     ];
     assert!(combine_shares(&mixed).is_err());
+}
+
+/// The public key line Flutter wrote into `#SshKey` items has the format the
+/// agent reads and Rust now generates: `ssh-mldsa44-ed25519`, a 1344-byte key
+/// (`ML-DSA-44` then `Ed25519`), the `SHA256:` fingerprint of the blob. It
+/// parses and re-encodes byte for byte.
+#[test]
+fn dart_ssh_mldsa44_ed25519_public_keys_round_trip() {
+    let fixtures: Vec<SshFixture> =
+        serde_json::from_str(include_str!("fixtures/flutter-ssh-mldsa44-ed25519.json")).unwrap();
+    assert_eq!(fixtures.len(), 2);
+    for key in &fixtures {
+        let public = PublicKey::from_openssh(&key.public_key).unwrap();
+        assert_eq!(public.algorithm(), Algorithm::MlDsa44Ed25519);
+        assert_eq!(public.comment().as_str_lossy(), key.comment);
+        assert_eq!(public.to_openssh().unwrap(), key.public_key);
+        assert_eq!(
+            public.fingerprint(HashAlg::Sha256).to_string(),
+            key.fingerprint
+        );
+    }
+}
+
+/// The Dart generator never made a keypair: it wrote random bytes as the
+/// public key and as the seeds, and a 96-byte private string where the
+/// format has the two 32-byte seeds. Such a private key does not parse, so
+/// no client can sign with it; the Rust generator replaces it, and the
+/// user has to generate a new key.
+#[test]
+fn dart_ssh_mldsa44_ed25519_private_keys_were_never_keypairs() {
+    let fixtures: Vec<SshFixture> =
+        serde_json::from_str(include_str!("fixtures/flutter-ssh-mldsa44-ed25519.json")).unwrap();
+    for key in &fixtures {
+        assert!(
+            key.private_key_pem
+                .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+        );
+        assert!(PrivateKey::from_openssh(key.private_key_pem.as_bytes()).is_err());
+    }
 }
