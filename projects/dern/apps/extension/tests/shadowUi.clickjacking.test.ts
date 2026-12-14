@@ -235,6 +235,77 @@ describe("Clickjacking defences for in-page Dern UI", () => {
     expect(activated).not.toHaveBeenCalled();
     ui.destroyAll();
   });
+
+  it("notices a page popover that was below Dern being shown again above it", () => {
+    const { doc, anchor, ui, paint, topLayer } = setupWithTopLayer();
+    // The page opens a pointer-events: none popover before Dern shows its UI.
+    const early = doc.createElement("div");
+    early.setAttribute("popover", "manual");
+    doc.body.appendChild(early);
+    topLayer.show(early);
+
+    const activated = vi.fn();
+    ui.showFieldIcon(anchor, activated);
+    const host = doc.querySelector("dern-ui-portal[data-dern-icon]") as HTMLElement;
+    const button = ui._getInternalShadowsForTest().icon!.querySelector(".dern-icon-btn") as HTMLButtonElement;
+    paint(() => host);
+    vi.advanceTimersByTime(1_000);
+    expect(topLayer.elements.at(-1)).toBe(host);
+
+    // Hide and show it again in one task: the set of open elements is the
+    // same, but it now paints over Dern.
+    (early as HTMLElement & { hidePopover: () => void }).hidePopover();
+    (early as HTMLElement & { showPopover: () => void }).showPopover();
+    expect(topLayer.elements.at(-1)).toBe(early);
+    button.click();
+    expect(activated).not.toHaveBeenCalled();
+
+    // Dern raises itself above it again and, after a fresh wait, accepts.
+    vi.advanceTimersByTime(150);
+    expect(topLayer.elements.at(-1)).toBe(host);
+    button.click();
+    expect(activated).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(600);
+    button.click();
+    expect(activated).toHaveBeenCalledTimes(1);
+    ui.destroyAll();
+  });
+
+  it("finds page popovers opened inside open and closed shadow roots", () => {
+    const { doc, anchor, ui, paint, topLayer } = setupWithTopLayer();
+    const openHost = doc.createElement("div");
+    doc.body.appendChild(openHost);
+    const openRoot = openHost.attachShadow({ mode: "open" });
+    const inOpenRoot = doc.createElement("div");
+    openRoot.appendChild(inOpenRoot);
+
+    const closedHost = doc.createElement("div");
+    doc.body.appendChild(closedHost);
+    const closedRoot = closedHost.attachShadow({ mode: "closed" });
+    // Firefox lets content scripts read closed roots through this property.
+    Object.defineProperty(closedHost, "openOrClosedShadowRoot", { value: closedRoot });
+    const inClosedRoot = doc.createElement("div");
+    closedRoot.appendChild(inClosedRoot);
+
+    const activated = vi.fn();
+    ui.showFieldIcon(anchor, activated);
+    const host = doc.querySelector("dern-ui-portal[data-dern-icon]") as HTMLElement;
+    const button = ui._getInternalShadowsForTest().icon!.querySelector(".dern-icon-btn") as HTMLButtonElement;
+    paint(() => host);
+    vi.advanceTimersByTime(1_000);
+
+    for (const popover of [inOpenRoot, inClosedRoot]) {
+      // Shown without an event the document can see.
+      topLayer.elements.push(popover);
+      button.click();
+      expect(activated).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1_000);
+      expect(topLayer.elements.at(-1)).toBe(host);
+    }
+    button.click();
+    expect(activated).toHaveBeenCalledTimes(1);
+    ui.destroyAll();
+  });
 });
 
 /**

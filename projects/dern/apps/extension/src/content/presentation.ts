@@ -56,18 +56,70 @@ export function isDernHost(el: Element | null | undefined): boolean {
   return el !== null && el !== undefined && dernHosts.has(el);
 }
 
-/** Page elements currently in the top layer (they can paint over Dern's). */
-function foreignTopLayerElements(doc: Document): Set<Element> {
-  const found = new Set<Element>();
-  for (const selector of TOP_LAYER_SELECTORS) {
-    let matches: Element[] = [];
-    try {
-      matches = Array.from(doc.querySelectorAll(selector));
-    } catch {
-      continue;
+/**
+ * Events fired when an element enters or leaves the top layer, or moves to its
+ * top: popovers fire `beforetoggle` and `toggle`, dialogs `close` (and, in
+ * current browsers, the toggle events), fullscreen `fullscreenchange`.
+ */
+const TOP_LAYER_EVENTS = ["beforetoggle", "toggle", "close", "fullscreenchange", "webkitfullscreenchange"];
+
+/**
+ * The shadow root of `el`, open or closed. Extensions may read closed roots:
+ * Firefox exposes `openOrClosedShadowRoot` to content scripts and Chromium has
+ * `chrome.dom.openOrClosedShadowRoot`.
+ */
+function shadowRootOf(el: Element): ShadowRoot | null {
+  if (el.shadowRoot) return el.shadowRoot;
+  try {
+    const firefoxRoot = (el as Element & { openOrClosedShadowRoot?: ShadowRoot | null }).openOrClosedShadowRoot;
+    if (firefoxRoot) return firefoxRoot;
+    const chromiumDom = (
+      globalThis as unknown as { chrome?: { dom?: { openOrClosedShadowRoot?: (element: Element) => ShadowRoot | null } } }
+    ).chrome?.dom;
+    if (typeof chromiumDom?.openOrClosedShadowRoot === "function") {
+      return chromiumDom.openOrClosedShadowRoot(el) ?? null;
     }
-    for (const el of matches) {
-      if (!isDernHost(el)) found.add(el);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * The document and every shadow root in it, Dern's own excepted. A popover or
+ * modal dialog inside a page's shadow root is in the top layer too, and
+ * `querySelectorAll` on the document does not reach it.
+ */
+function documentAndShadowRoots(doc: Document): Array<Document | ShadowRoot> {
+  const roots: Array<Document | ShadowRoot> = [doc];
+  const showElements = doc.defaultView?.NodeFilter?.SHOW_ELEMENT ?? 1;
+  for (let index = 0; index < roots.length; index += 1) {
+    const root = roots[index]!;
+    const walker = doc.createTreeWalker(root, showElements);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const el = node as Element;
+      if (isDernHost(el)) continue;
+      const shadow = shadowRootOf(el);
+      if (shadow) roots.push(shadow);
+    }
+  }
+  return roots;
+}
+
+/** Page elements currently in the top layer (they can paint over Dern's). */
+function foreignTopLayerElements(roots: Array<Document | ShadowRoot>): Set<Element> {
+  const found = new Set<Element>();
+  for (const root of roots) {
+    for (const selector of TOP_LAYER_SELECTORS) {
+      let matches: Element[] = [];
+      try {
+        matches = Array.from(root.querySelectorAll(selector));
+      } catch {
+        continue;
+      }
+      for (const el of matches) {
+        if (!isDernHost(el)) found.add(el);
+      }
     }
   }
   return found;
@@ -142,6 +194,15 @@ export class PresentationGuard {
   private foreignTopLayerBelow = new Set<Element>();
   private visibleSince: number | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** Set when a page element entered, left or moved within the top layer. */
+  private topLayerChanged = false;
+  private readonly listenedRoots = new WeakSet<Document | ShadowRoot | Window>();
+  private readonly listened: Array<{ target: EventTarget; type: string }> = [];
+  private readonly onTopLayerEvent = (event: Event): void => {
+    if (isDernHost(event.target as Element | null)) return;
+    this.topLayerChanged = true;
+    this.visibleSince = null;
+  };
 
   /**
    * @param host A connected host that `lockHost` has locked.
@@ -165,6 +226,7 @@ export class PresentationGuard {
   }
 
   start(): void {
+    this.listenForTopLayerChanges(this.win);
     this.raise();
     this.sample();
     this.timer = setInterval(() => this.sample(), this.sampleIntervalMs);
@@ -175,19 +237,55 @@ export class PresentationGuard {
       clearInterval(this.timer);
       this.timer = null;
     }
+    for (const { target, type } of this.listened.splice(0)) {
+      target.removeEventListener(type, this.onTopLayerEvent, true);
+    }
     this.visibleSince = null;
   }
 
+  /**
+   * Notices a page element moving to the top of the top layer. Hiding and
+   * showing an element that was already open when Dern raised its host leaves
+   * the set of open elements unchanged but puts that element above Dern, so
+   * the set alone cannot tell; the events can. Listening in capture on the
+   * window sees events from the document; a shadow root's events stay inside
+   * it, so each shadow root found is listened to as well.
+   */
+  private listenForTopLayerChanges(target: Document | ShadowRoot | Window): void {
+    if (this.listenedRoots.has(target)) return;
+    this.listenedRoots.add(target);
+    for (const type of TOP_LAYER_EVENTS) {
+      target.addEventListener(type, this.onTopLayerEvent, true);
+      this.listened.push({ target, type });
+    }
+  }
+
+  private currentForeignTopLayer(): Set<Element> {
+    const roots = documentAndShadowRoots(this.doc);
+    for (const root of roots) {
+      if (root !== this.doc) this.listenForTopLayerChanges(root);
+    }
+    return foreignTopLayerElements(roots);
+  }
+
   private raise(): void {
+    this.topLayerChanged = false;
     this.inTopLayer = raiseHost(this.host);
-    this.foreignTopLayerBelow = foreignTopLayerElements(this.doc);
+    this.foreignTopLayerBelow = this.currentForeignTopLayer();
   }
 
   /** Records whether the host is presented now; any lapse restarts the clock. */
   sample(): void {
+    // A page element moved within the top layer: raise Dern above it again
+    // and start the clock afresh.
+    if (this.topLayerChanged) {
+      this.visibleSince = null;
+      this.raise();
+      return;
+    }
     // Forget page top-layer elements that have closed: if one reopens, it is
     // above Dern again.
-    const current = foreignTopLayerElements(this.doc);
+    const current = this.currentForeignTopLayer();
     for (const el of this.foreignTopLayerBelow) {
       if (!current.has(el)) this.foreignTopLayerBelow.delete(el);
     }
@@ -230,13 +328,14 @@ export class PresentationGuard {
     if (!host.isConnected || host.parentNode !== this.expectedParent) return false;
     if (host.getAttribute("style") !== LOCKED_HOST_STYLE) return false;
     if (host.hasAttribute("inert")) return false;
+    if (this.topLayerChanged) return false;
     if (this.inTopLayer) {
       try {
         if (!host.matches(":popover-open")) return false;
       } catch {
         return false;
       }
-      const current = foreignTopLayerElements(this.doc);
+      const current = this.currentForeignTopLayer();
       if ([...current].some((el) => !this.foreignTopLayerBelow.has(el))) return false;
     }
 
