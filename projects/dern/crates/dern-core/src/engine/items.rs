@@ -1513,13 +1513,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             None => self.net.snapshot(&view.vault, None).await?,
         };
         // Any member can publish a blob record under this rkey in their own
-        // repo, so skip every candidate that does not match the reference
-        // instead of failing on the first one.
-        let mut rec = None;
+        // repo, and a forged one can match every field of the reference while
+        // pointing at a blob that does not decrypt. Try each candidate through
+        // to a decrypted plaintext, moving on to the next one when any step
+        // fails, so a decoy cannot block the genuine record.
         let mut last_error = Error::NotFound(format!("blob record {blob_id}"));
         // Collected first: the iterator's closures are not `Send` across the
         // awaits below in every caller.
-        let candidates: Vec<(&str, &RawRecord)> = snapshot
+        let mut candidates: Vec<(&str, &RawRecord)> = snapshot
             .repos
             .iter()
             .flat_map(|repo| {
@@ -1529,36 +1530,47 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     .map(|raw| (repo.did.as_str(), raw))
             })
             .collect();
-        for (repo_did, raw) in candidates {
-            match self
-                .verified_blob_record(view, cur, blob_id, &expected_sha, repo_did, raw)
-                .await
-            {
-                Ok(candidate) => {
-                    rec = Some(candidate);
-                    break;
-                }
-                Err(e) => last_error = e,
-            }
-        }
-        let rec = rec.ok_or(last_error)?;
-
-        let ciphertext = self
-            .net
-            .get_blob(&view.vault, &rec.author.did, &rec.cid, Some(expected_sha))
-            .await?;
+        // The item's own author most likely uploaded the attachment: try that
+        // repo first.
+        candidates.sort_by_key(|(repo_did, _)| *repo_did != cur.record.author.did);
         let ctx = BlobContext {
             vault: view.vault.as_str(),
             item_id: &cur.record.item_id,
             blob_id,
         };
-        let plain = blob::decrypt_blob_chunks(
-            &ctx,
-            &SymmetricKey::from_bytes(*key_bytes),
-            &expected_sha,
-            &ciphertext,
-        )?;
-        Ok((att, plain))
+        for (repo_did, raw) in candidates {
+            let rec = match self
+                .verified_blob_record(view, cur, blob_id, &expected_sha, repo_did, raw)
+                .await
+            {
+                Ok(rec) => rec,
+                Err(e) => {
+                    last_error = e;
+                    continue;
+                }
+            };
+            let ciphertext = match self
+                .net
+                .get_blob(&view.vault, &rec.author.did, &rec.cid, Some(expected_sha))
+                .await
+            {
+                Ok(ciphertext) => ciphertext,
+                Err(e) => {
+                    last_error = e;
+                    continue;
+                }
+            };
+            match blob::decrypt_blob_chunks(
+                &ctx,
+                &SymmetricKey::from_bytes(*key_bytes),
+                &expected_sha,
+                &ciphertext,
+            ) {
+                Ok(plain) => return Ok((att, plain)),
+                Err(e) => last_error = e,
+            }
+        }
+        Err(last_error)
     }
 
     /// Parses and verifies one candidate blob record for an attachment of
