@@ -1,0 +1,522 @@
+//! Regression tests for importing a real 1Password export without data loss:
+//! unmapped fields, missing files, unusual value shapes, non-web URLs,
+//! multi-passkey items, duplicate policies and CUE checks before writing.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use dern_core::encoding::Bytes;
+use dern_core::engine::{Engine, PERSONAL_SKEY, RichItemInput};
+use dern_core::item::{CustomFieldKind, ItemPlaintext, ItemType, UrlMatchMode};
+use dern_core::nsid;
+use dern_core::passkey::{PasskeyCreateRequest, create_credential};
+use dern_core::ports::SystemClock;
+use dern_core::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
+use dern_core::vault::VaultRef;
+use dern_cue::CueEvaluator;
+use dern_cue::core_types;
+use dern_import::{
+    ApplyOptions, DuplicatePolicy, ImportBatch, ImportError, ImportedItem, WarningCode,
+    apply_import, import_1password_csv, import_1pux,
+};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+type TestEngine = Engine<MemoryClient, MemoryTrust, SystemClock>;
+
+async fn make_engine(net: &MemoryNetwork, did: &str) -> TestEngine {
+    let (engine, _) = Engine::test_account(
+        net.client(did, &format!("{did}.test")),
+        MemoryTrust::default(),
+        SystemClock,
+        "workstation",
+    )
+    .await
+    .unwrap();
+    engine.with_evaluator(Arc::new(CueEvaluator))
+}
+
+fn personal_vault_ref(did: &str) -> VaultRef {
+    VaultRef::parse(&format!(
+        "at:space/{did}/{}/{PERSONAL_SKEY}",
+        nsid::VAULT_SPACE
+    ))
+    .unwrap()
+}
+
+fn onepux(items: &[serde_json::Value]) -> Vec<u8> {
+    let export = serde_json::json!({
+        "accounts": [{
+            "attrs": { "uuid": "ACCOUNT1", "name": "Alice" },
+            "vaults": [{ "attrs": { "uuid": "VAULT1", "name": "Personal" }, "items": items }]
+        }]
+    });
+    let mut buf = Vec::new();
+    {
+        let mut w = ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let opts = SimpleFileOptions::default();
+        w.start_file("export.data", opts).unwrap();
+        w.write_all(serde_json::to_string(&export).unwrap().as_bytes())
+            .unwrap();
+        w.finish().unwrap();
+    }
+    buf
+}
+
+fn passkey_json(seed: u8, user: &str) -> serde_json::Value {
+    let created = create_credential(
+        &PasskeyCreateRequest::new(
+            "example.com",
+            "https://example.com",
+            Bytes(vec![seed; 32]),
+            user,
+            Bytes(vec![seed; 16]),
+        ),
+        1_700_000_000,
+    )
+    .unwrap();
+    serde_json::json!({
+        "passkey": {
+            "credentialId": URL_SAFE_NO_PAD.encode([seed; 32]),
+            "key": URL_SAFE_NO_PAD.encode(created.credential.private_key.as_slice()),
+            "relyingParty": "example.com",
+            "userHandle": URL_SAFE_NO_PAD.encode([seed; 16]),
+            "username": user,
+        }
+    })
+}
+
+fn item<'a>(batch: &'a ImportBatch, name: &str) -> &'a ImportedItem {
+    batch
+        .vaults
+        .iter()
+        .flat_map(|v| v.items.iter())
+        .find(|i| i.plaintext.name == name)
+        .unwrap_or_else(|| panic!("no item {name:?}"))
+}
+
+fn custom<'a>(pt: &'a ItemPlaintext, label: &str) -> (&'a str, CustomFieldKind) {
+    pt.sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .find(|f| f.label == label)
+        .map_or_else(
+            || panic!("no custom field {label:?} on {:?}", pt.name),
+            |f| (f.value.as_str(), f.kind),
+        )
+}
+
+#[allow(clippy::too_many_lines)] // One fixture covering every dropped-field case.
+#[test]
+fn onepux_keeps_every_field_it_cannot_map() {
+    let archive = onepux(&[
+        serde_json::json!({
+            "uuid": "bank",
+            "categoryUuid": "001",
+            "overview": {
+                "title": "Bank",
+                "url": "https://bank.example",
+                "urls": [
+                    { "url": "ssh://git@bank.example:22", "label": "Git" },
+                    { "url": "smb://nas/share" },
+                    { "url": "localhost:8080" },
+                    { "url": "https://bank.example" }
+                ]
+            },
+            "details": {
+                "loginFields": [
+                    { "value": "alice", "designation": "username", "name": "username", "fieldType": "T" },
+                    { "value": "pw-1", "designation": "password", "name": "password", "fieldType": "P" },
+                    { "value": "pebble", "name": "memorable word", "fieldType": "P" },
+                    { "value": "12345678", "name": "customer number", "fieldType": "T" }
+                ],
+                "sections": [{
+                    "title": "More",
+                    "fields": [
+                        { "title": "Scan", "id": "scan", "value": { "file": { "documentId": "gone", "fileName": "statement.pdf" } } },
+                        { "title": "Deploy Key", "id": "deploy", "value": { "sshKey": { "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic\n-----END OPENSSH PRIVATE KEY-----", "metadata": { "publicKey": "ssh-ed25519 AAAA synthetic" } } } },
+                        { "title": "Contact", "id": "contact", "value": { "email": { "email_address": "alice@bank.example", "provider": null } } },
+                        { "title": "Gender", "id": "gender", "value": { "gender": "female" } },
+                        { "title": "Opened", "id": "opened", "value": { "date": "2001-02-03" } },
+                        { "title": "", "id": "", "value": { "string": "orphan value" } }
+                    ]
+                }]
+            }
+        }),
+        serde_json::json!({
+            "uuid": "document",
+            "categoryUuid": "006",
+            "overview": { "title": "Lease" },
+            "details": { "documentAttributes": { "documentId": "missing", "fileName": "lease.pdf" } }
+        }),
+    ]);
+    let batch = import_1pux(&archive).unwrap();
+
+    let bank = &item(&batch, "Bank").plaintext;
+    assert_eq!(bank.fields["username"], "alice");
+    assert_eq!(bank.fields["password"], "pw-1");
+    assert_eq!(
+        custom(bank, "memorable word"),
+        ("pebble", CustomFieldKind::Concealed)
+    );
+    assert_eq!(
+        custom(bank, "customer number"),
+        ("12345678", CustomFieldKind::Text)
+    );
+    assert_eq!(
+        custom(bank, "Scan"),
+        ("statement.pdf (missing from export)", CustomFieldKind::Text)
+    );
+    assert!(custom(bank, "privateKey").0.contains("BEGIN OPENSSH"));
+    assert_eq!(custom(bank, "privateKey").1, CustomFieldKind::Concealed);
+    assert_eq!(custom(bank, "publicKey").0, "ssh-ed25519 AAAA synthetic");
+    assert_eq!(
+        custom(bank, "Contact"),
+        ("alice@bank.example", CustomFieldKind::Email)
+    );
+    assert_eq!(custom(bank, "Gender"), ("female", CustomFieldKind::Text));
+    assert_eq!(
+        custom(bank, "Opened"),
+        ("2001-02-03", CustomFieldKind::Date)
+    );
+    assert_eq!(
+        custom(bank, "String"),
+        ("orphan value", CustomFieldKind::Text)
+    );
+
+    // Non-web addresses are kept for reference but never autofilled.
+    let by_url = |u: &str| bank.urls.iter().find(|b| b.url == u).unwrap();
+    assert_eq!(
+        by_url("ssh://git@bank.example:22").mode,
+        UrlMatchMode::Never
+    );
+    assert_eq!(
+        by_url("ssh://git@bank.example:22").label.as_deref(),
+        Some("Git")
+    );
+    assert_eq!(by_url("smb://nas/share").mode, UrlMatchMode::Never);
+    assert_eq!(by_url("localhost:8080").mode, UrlMatchMode::Never);
+    assert_eq!(by_url("https://bank.example").mode, UrlMatchMode::Domain);
+    assert_eq!(bank.fields["url"], "https://bank.example");
+
+    let lease = &item(&batch, "Lease").plaintext;
+    assert_eq!(
+        custom(lease, "Document"),
+        ("lease.pdf (missing from export)", CustomFieldKind::Text)
+    );
+    for (who, file) in [("Bank", "statement.pdf"), ("Lease", "lease.pdf")] {
+        assert!(
+            batch
+                .warnings
+                .iter()
+                .any(|w| w.vault_name.as_deref() == Some("Personal")
+                    && w.item_name.as_deref() == Some(who)
+                    && w.message.contains(file)),
+            "missing-file warning for {who}"
+        );
+    }
+
+    // Every item records a stable source identity.
+    assert_eq!(
+        item(&batch, "Bank").source_id(),
+        Some("1pux:ACCOUNT1:VAULT1:bank")
+    );
+    // Secrets never appear in Debug output.
+    assert!(!format!("{batch:?}").contains("pebble"));
+}
+
+#[tokio::test]
+async fn onepux_imports_every_passkey_and_keeps_the_username() {
+    let archive = onepux(&[
+        serde_json::json!({
+            "uuid": "multi",
+            "categoryUuid": "001",
+            "overview": { "title": "Example", "url": "https://example.com" },
+            "details": {
+                "loginFields": [
+                    { "value": "alice@login", "designation": "username", "name": "username" }
+                ],
+                "sections": [{
+                    "title": "Passkeys",
+                    "fields": [
+                        { "title": "Passkey", "id": "pk1", "value": passkey_json(0x31, "alice") },
+                        { "title": "Passkey", "id": "pk2", "value": passkey_json(0x32, "alice-2") },
+                        { "title": "Passkey", "id": "pk3", "value": passkey_json(0x33, "alice-3") }
+                    ]
+                }]
+            }
+        }),
+        serde_json::json!({
+            "uuid": "with-password",
+            "categoryUuid": "001",
+            "overview": { "title": "Both", "url": "https://example.com" },
+            "details": {
+                "loginFields": [
+                    { "value": "bob", "designation": "username", "name": "username" },
+                    { "value": "pw", "designation": "password", "name": "password" }
+                ],
+                "sections": [{
+                    "title": "Passkeys",
+                    "fields": [
+                        { "title": "Passkey", "id": "pk4", "value": passkey_json(0x34, "bob") },
+                        { "title": "Passkey", "id": "pk5", "value": passkey_json(0x35, "bob-2") }
+                    ]
+                }]
+            }
+        }),
+        serde_json::json!({
+            "uuid": "broken",
+            "categoryUuid": "116",
+            "overview": { "title": "Unreadable" },
+            "details": { "notesPlain": "keep me" }
+        }),
+    ]);
+    let batch = import_1pux(&archive).unwrap();
+    assert_eq!(batch.total_passkeys(), 5);
+
+    let first = &item(&batch, "Example").plaintext;
+    assert_eq!(first.kind.as_str(), "#Passkey");
+    assert_eq!(first.fields["userName"], "alice");
+    assert_eq!(custom(first, "username").0, "alice@login");
+    for (n, user) in [(2, "alice-2"), (3, "alice-3")] {
+        let extra = item(&batch, &format!("Example (passkey {n})"));
+        assert_eq!(extra.plaintext.kind.as_str(), "#Passkey");
+        assert_eq!(extra.plaintext.fields["userName"], user);
+        assert_eq!(
+            extra.source_id(),
+            Some(format!("1pux:ACCOUNT1:VAULT1:multi#passkey-{n}").as_str())
+        );
+    }
+    assert_eq!(item(&batch, "Both").passkey_count(), 2);
+    assert_eq!(item(&batch, "Unreadable").passkey_count(), 0);
+    assert_eq!(item(&batch, "Unreadable").plaintext.kind.as_str(), "#Note");
+
+    let net = MemoryNetwork::new();
+    let engine = make_engine(&net, "did:plc:alice").await;
+    let report = apply_import(&engine, &batch, &ApplyOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.imported_passkeys, 5);
+    let personal = personal_vault_ref("did:plc:alice");
+    let entries = engine.list_passkeys(Some(&personal), false).await.unwrap();
+    assert_eq!(entries.len(), 5);
+
+    // Re-importing writes nothing and counts no passkeys.
+    let again = apply_import(&engine, &batch, &ApplyOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(again.imported_passkeys, 0);
+    assert_eq!(again.written_items, 0);
+}
+
+#[test]
+fn onepassword_csv_keeps_columns_its_type_has_no_field_for() {
+    let batch = import_1password_csv(
+        "Title,Url,Username,Password,OTPAuth,Notes,Vault,Type\n\
+         Recovery,https://note.example,note-user,,JBSWY3DPEHPK3PXP,Codes,Personal,Secure Note\n\
+         Token,ssh://deploy.example,svc,tok-1,otpauth://totp/x?secret=ABC,,Personal,Password\n\
+         Odd TOTP,https://odd.example,odd,pw,---,,Personal,Login\n",
+    )
+    .unwrap();
+
+    let note = &item(&batch, "Recovery").plaintext;
+    assert_eq!(note.kind.as_str(), "#Note");
+    assert_eq!(custom(note, "username").0, "note-user");
+    assert_eq!(
+        custom(note, "one-time password"),
+        ("JBSWY3DPEHPK3PXP", CustomFieldKind::Totp)
+    );
+    assert_eq!(note.urls[0].url, "https://note.example");
+
+    let secret = &item(&batch, "Token").plaintext;
+    assert_eq!(secret.fields["value"], "tok-1");
+    assert_eq!(custom(secret, "username").0, "svc");
+    assert_eq!(custom(secret, "one-time password").1, CustomFieldKind::Totp);
+    assert_eq!(secret.urls[0].url, "ssh://deploy.example");
+    assert_eq!(secret.urls[0].mode, UrlMatchMode::Never);
+
+    let odd = &item(&batch, "Odd TOTP").plaintext;
+    assert!(!odd.fields.contains_key("totp"));
+    assert_eq!(
+        custom(odd, "one-time password"),
+        ("---", CustomFieldKind::Totp)
+    );
+
+    let ids: Vec<_> = batch
+        .vaults
+        .iter()
+        .flat_map(|v| v.items.iter())
+        .map(|i| i.source_id().unwrap().to_owned())
+        .collect();
+    assert!(ids.iter().all(|id| id.starts_with("1password-csv:")));
+    assert!(ids.iter().all(|id| !id.contains("note-user")));
+    assert_eq!(
+        ids.len(),
+        ids.iter().collect::<std::collections::BTreeSet<_>>().len()
+    );
+}
+
+fn login(name: &str, user: &str, password: &str, url: &str) -> RichItemInput {
+    RichItemInput {
+        name: name.into(),
+        kind: ItemType::parse("#Login").unwrap(),
+        fields: BTreeMap::from([
+            ("username".into(), user.into()),
+            ("password".into(), password.into()),
+            ("url".into(), url.into()),
+        ]),
+        notes: None,
+        tags: Vec::new(),
+        favorite: false,
+        archived: false,
+        urls: Vec::new(),
+        sections: Vec::new(),
+        attachments: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn merge_is_cumulative_and_overwrite_never_replaces_an_unrelated_item() {
+    let net = MemoryNetwork::new();
+    let engine = make_engine(&net, "did:plc:alice").await;
+    let personal = personal_vault_ref("did:plc:alice");
+    engine
+        .put_rich_item(
+            &personal,
+            login("Work SSO", "alice", "old-pw", "https://sso.example"),
+        )
+        .await
+        .unwrap();
+
+    // Two export rows match the same existing item: one by name, one by URL + username.
+    let csv = "Title,Url,Username,Password,Notes,Tags,Vault,Type\n\
+               Work SSO,https://sso.example,alice,new-pw,first,a,Personal,Login\n\
+               SSO (old),https://sso.example,alice,newer-pw,second,b,Personal,Login\n";
+    let batch = import_1password_csv(csv).unwrap();
+    let report = apply_import(
+        &engine,
+        &batch,
+        &ApplyOptions {
+            duplicate_policy: DuplicatePolicy::Merge,
+            ..ApplyOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.merged_items, 2);
+    assert_eq!(report.written_items, 1);
+    let merged = engine.get_item(&personal, "Work SSO").await.unwrap();
+    assert_eq!(merged.plaintext.fields["password"], "newer-pw");
+    let history: Vec<&str> = merged
+        .plaintext
+        .past_passwords
+        .iter()
+        .map(|p| p.value.as_str())
+        .collect();
+    assert!(history.contains(&"old-pw") && history.contains(&"new-pw"));
+    assert_eq!(merged.plaintext.tags, vec!["a", "b"]);
+    let notes = merged.plaintext.notes.clone().unwrap();
+    assert!(notes.contains("first") && notes.contains("second"));
+    assert!(engine.get_item(&personal, "SSO (old)").await.is_err());
+
+    // Overwrite replaces only an exact name match; a URL + username match
+    // becomes a conflict copy and leaves the unrelated item alone.
+    engine
+        .put_rich_item(
+            &personal,
+            login("Mail", "bob", "mail-pw", "https://mail.example"),
+        )
+        .await
+        .unwrap();
+    let batch = import_1password_csv(
+        "Title,Url,Username,Password,Vault,Type\n\
+         Webmail,https://mail.example,bob,web-pw,Personal,Login\n\
+         Mail,https://mail.example,bob,replaced-pw,Personal,Login\n\
+         Mail,https://other.example,bob,second-pw,Personal,Login\n",
+    )
+    .unwrap();
+    apply_import(
+        &engine,
+        &batch,
+        &ApplyOptions {
+            duplicate_policy: DuplicatePolicy::Overwrite,
+            ..ApplyOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mail = engine.get_item(&personal, "Mail").await.unwrap();
+    assert_eq!(mail.plaintext.fields["password"], "replaced-pw");
+    let webmail = engine
+        .get_item(&personal, "Webmail (imported)")
+        .await
+        .unwrap();
+    assert_eq!(webmail.plaintext.fields["password"], "web-pw");
+    let second = engine.get_item(&personal, "Mail (imported)").await.unwrap();
+    assert_eq!(second.plaintext.fields["password"], "second-pw");
+}
+
+#[tokio::test]
+async fn cue_rejections_are_reported_before_anything_is_written() {
+    let net = MemoryNetwork::new();
+    let engine = make_engine(&net, "did:plc:alice").await;
+    let personal = personal_vault_ref("did:plc:alice");
+    let cfg = core_types::module_with(&core_types::names()).unwrap();
+    engine.put_config(&personal, cfg, None).await.unwrap();
+
+    // `#Login` requires a password; the second and fourth rows lack one.
+    let batch = import_1password_csv(
+        "Title,Url,Username,Password,Vault,Type\n\
+         Good One,https://one.example,a,pw-1,Personal,Login\n\
+         No Password,https://two.example,b,,Personal,Login\n\
+         Good Two,https://three.example,c,pw-3,Personal,Login\n\
+         Also Empty,https://four.example,d,,Personal,Login\n",
+    )
+    .unwrap();
+    let err = apply_import(&engine, &batch, &ApplyOptions::default())
+        .await
+        .unwrap_err();
+    let ImportError::SchemaRejected(rejected) = &err else {
+        panic!("expected SchemaRejected, got {err}");
+    };
+    let names: Vec<_> = rejected
+        .iter()
+        .map(|w| w.item_name.as_deref().unwrap())
+        .collect();
+    assert_eq!(names, vec!["No Password", "Also Empty"]);
+    assert!(err.to_string().contains("Personal/No Password"));
+    assert!(!err.to_string().contains("pw-1"));
+    assert!(
+        engine
+            .open_vault(&personal)
+            .await
+            .unwrap()
+            .items()
+            .is_empty()
+    );
+
+    let report = apply_import(
+        &engine,
+        &batch,
+        &ApplyOptions {
+            continue_on_item_error: true,
+            ..ApplyOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.written_items, 2);
+    assert_eq!(
+        report
+            .warnings
+            .iter()
+            .filter(|w| w.code == WarningCode::MalformedField)
+            .count(),
+        2
+    );
+}

@@ -57,46 +57,18 @@
       workspaceToml = lib.importTOML ./Cargo.toml;
       cliToml = lib.importTOML ./crates/dern-cli/Cargo.toml;
 
-      # dern-cue-bridge's build script compiles CUE's Go evaluator with `go build`,
-      # which needs the network. Nix builds are sandboxed, so the Go bridge is
-      # built here as its own derivation and handed to the build script
-      # through CUE_BRIDGE_PATH. go.mod/go.sum stay pinned to cuelang.org/go;
-      # any Go dependency bump only needs `cueBridgeVendorHash` updating: set it
-      # to lib.fakeHash, run `nix build .#cue-bridge` and copy the hash Nix
-      # reports.
-      cueBridgeVendorHash = "sha256-b/4EOmN24w2w8OZd/xk/VcscvbF//Y0nBniR2JHBrH4=";
-
       packagesFor =
         pkgs:
         let
-          cueBridge = pkgs.buildGoModule {
-            pname = "cue-bridge";
-            inherit (workspaceToml.workspace.package) version;
-            src = lib.fileset.toSource {
-              root = ./crates/dern-cue-bridge;
-              fileset = lib.fileset.unions [
-                ./crates/dern-cue-bridge/go.mod
-                ./crates/dern-cue-bridge/go.sum
-                ./crates/dern-cue-bridge/bridge.go
-                ./crates/dern-cue-bridge/bridge_test.go
-              ];
-            };
-            vendorHash = cueBridgeVendorHash;
-            env.CGO_ENABLED = "1";
-            buildPhase = ''
-              runHook preBuild
-              go build -buildmode=c-archive -o libcue_bridge.a bridge.go
-              runHook postBuild
-            '';
-            doCheck = false;
-            installPhase = ''
-              runHook preInstall
-              install -Dm644 -t $out/release libcue_bridge.a libcue_bridge.h
-              runHook postInstall
-            '';
+          # rscue needs Rust 1.100, newer than nixpkgs' rustc, so the
+          # package builds with the same fenix stable toolchain as the shell.
+          fenixToolchain = fenix.packages.${pkgs.stdenv.hostPlatform.system}.stable.minimalToolchain;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = fenixToolchain;
+            rustc = fenixToolchain;
           };
 
-          dern = pkgs.rustPlatform.buildRustPackage {
+          dern = rustPlatform.buildRustPackage {
             pname = cliToml.package.name;
             inherit (workspaceToml.workspace.package) version;
             src = lib.fileset.toSource {
@@ -107,21 +79,23 @@
                 ./crates
               ];
             };
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              # rscue is a git dependency pinned by rev in Cargo.toml. When
+              # that rev changes, set this to lib.fakeHash, run
+              # `nix build .#dern` and copy the hash Nix reports.
+              outputHashes."rscue-core-0.18.0" = "sha256-vuNfFcEg+HW86OqET8ipkOrJndfbLWi8KmcsggrYlNM=";
+            };
+            # rscue's loader links ureq with rustls' aws-lc-rs provider (never
+            # used: dern-cue keeps rscue offline). nixpkgs' cargo hook makes
+            # aws-lc-sys link a system AWS-LC, found through pkg-config.
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.aws-lc ];
             DERN_FIDO_PYTHON = "${pkgs.python3.withPackages (ps: [ ps.fido2 ])}/bin/python3";
             cargoBuildFlags = [
               "--package"
               cliToml.package.name
             ];
-
-            # The build script skips a prebuilt bridge that looks older than
-            # its Go sources, and store paths all carry the epoch as their
-            # mtime, so hand it a freshly touched copy.
-            preBuild = ''
-              export CUE_BRIDGE_PATH=$TMPDIR/cue-bridge
-              install -Dm644 -t $CUE_BRIDGE_PATH/release ${cueBridge}/release/*
-              touch $CUE_BRIDGE_PATH/release/*
-            '';
 
             # CI runs the full suite with `cargo test --workspace`; the package
             # build only proves the binary compiles and links.
@@ -137,7 +111,6 @@
         in
         {
           inherit dern;
-          cue-bridge = cueBridge;
           default = dern;
         };
     in
@@ -189,8 +162,6 @@
                 [
                   rustToolchain
                   pkgs.pkg-config
-                  # dern-cue-bridge compiles CUE's Go evaluator.
-                  pkgs.go
                   pkgs.cargo-deny
                   # Fuzzing runs on the stable toolchain; see scripts/fuzz.sh.
                   pkgs.cargo-fuzz

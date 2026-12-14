@@ -234,6 +234,48 @@ async fn has_pending_rotation<S: RotationStore>(trust: &S, vault: &VaultRef) -> 
     Ok(trust.pending_rotation(vault).await?.is_some())
 }
 
+/// One item for [`Engine::import_items`].
+#[derive(Debug, Clone)]
+pub struct BatchItem {
+    /// The item to create or replace by name.
+    pub input: RichItemInput,
+    /// The source item it came from, whose past passwords and timestamps
+    /// carry over, as in [`Engine::import_item`].
+    pub source: Option<ItemPlaintext>,
+    /// Files to encrypt, upload and attach to the item.
+    pub attachments: Vec<BatchAttachment>,
+}
+
+/// A file to attach in [`Engine::import_items`].
+#[derive(Clone)]
+pub struct BatchAttachment {
+    /// File name shown to the user.
+    pub filename: String,
+    /// MIME type.
+    pub mime_type: String,
+    /// Plaintext file contents, wiped on drop.
+    pub data: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for BatchAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchAttachment")
+            .field("filename", &self.filename)
+            .field("mime_type", &self.mime_type)
+            .field("size", &self.data.len())
+            .finish()
+    }
+}
+
+/// What [`Engine::import_items`] wrote for one item.
+#[derive(Debug, Clone)]
+pub struct BatchWrite {
+    /// The item version written, already holding `attachments`.
+    pub record: ItemRecord,
+    /// The attachments uploaded for it, in the order given.
+    pub attachments: Vec<AttachmentRef>,
+}
+
 impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     // ─── Items ──────────────────────────────────────────────────────────────
 
@@ -257,40 +299,104 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(())
     }
 
+    /// Writes `plaintext` as the next version of `item_id`. See
+    /// [`Self::write_version_synced`].
     pub(super) async fn write_version(
         &self,
         view: &VaultView,
         item_id: &str,
         plaintext: &ItemPlaintext,
     ) -> Result<ItemRecord> {
-        self.require_item_writer(view)?;
-        let now = self.clock.now();
-        let (version, prev) = match view.latest.get(item_id) {
-            Some(cur) => (next_version(cur.record.version)?, Some(cur.record.digest())),
-            None => (1, None),
-        };
-        let rec = item::seal(
-            &SealItem {
-                vault: &view.vault,
-                item_id,
-                epoch: view.epoch(),
-                key: view.current_key()?,
-                version,
-                prev,
-                created_at: Some(now),
-                author: &self.author(),
-            },
-            self.me.device.signer(),
-            plaintext,
-        )?;
-        self.put_record(
-            &view.vault,
-            &Self::record(nsid::ITEM, ItemRecord::rkey_for(item_id, version), &rec),
-        )
-        .await?;
-        self.update_item_index_after_write(view, &rec, plaintext)
-            .await?;
-        Ok(rec)
+        Ok(self
+            .write_version_synced(view, item_id, plaintext, true)
+            .await?
+            .0)
+    }
+
+    /// Writes `plaintext` as the next version of `item_id` on top of the
+    /// newest version in `view`.
+    ///
+    /// The write is create-only: another device of this account that wrote
+    /// the same version first is never replaced (which would leave that
+    /// device refusing the vault as a rollback). Instead the vault is synced
+    /// again and `plaintext` is written as the version after the one that
+    /// won, so the other write stays in the item's history and this one is
+    /// the latest (last writer wins). This repeats at most
+    /// [`MAX_WRITE_CONFLICT_RETRIES`] times. Returns the written record and,
+    /// if the vault had to be synced again, the fresh view it was written
+    /// on. With `index` false the local item index is left for the caller
+    /// to refresh.
+    pub(super) async fn write_version_synced(
+        &self,
+        view: &VaultView,
+        item_id: &str,
+        plaintext: &ItemPlaintext,
+        index: bool,
+    ) -> Result<(ItemRecord, Option<VaultView>)> {
+        let mut fresh: Option<VaultView> = None;
+        let mut conflicts = 0usize;
+        loop {
+            let current = fresh.as_ref().unwrap_or(view);
+            self.require_item_writer(current)?;
+            let now = self.clock.now();
+            let (version, prev) = match current.latest.get(item_id) {
+                Some(cur) => (next_version(cur.record.version)?, Some(cur.record.digest())),
+                None => (1, None),
+            };
+            let rec = item::seal(
+                &SealItem {
+                    vault: &current.vault,
+                    item_id,
+                    epoch: current.epoch(),
+                    key: current.current_key()?,
+                    version,
+                    prev,
+                    created_at: Some(now),
+                    author: &self.author(),
+                },
+                self.me.device.signer(),
+                plaintext,
+            )?;
+            let raw = Self::record(nsid::ITEM, ItemRecord::rkey_for(item_id, version), &rec);
+            match self
+                .put_record_if_match(&current.vault, &raw, RecordPrecondition::MustNotExist)
+                .await
+            {
+                Ok(_) => {
+                    if index {
+                        self.update_item_index_after_write(current, &rec, plaintext)
+                            .await?;
+                    }
+                    return Ok((rec, fresh));
+                }
+                Err(
+                    e @ Error::Port {
+                        port: "conflict", ..
+                    },
+                ) => {
+                    conflicts += 1;
+                    if conflicts > MAX_WRITE_CONFLICT_RETRIES {
+                        return Err(e);
+                    }
+                    let synced = self.open_for_write(&current.vault).await?;
+                    // A retried request can land and then report a conflict
+                    // on its own record: that write is done.
+                    if synced
+                        .latest
+                        .get(item_id)
+                        .is_some_and(|i| i.record.digest() == rec.digest())
+                    {
+                        if index {
+                            self.update_item_index_after_write(&synced, &rec, plaintext)
+                                .await?;
+                        }
+                        return Ok((rec, Some(synced)));
+                    }
+                    fresh = Some(synced);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub(super) async fn update_item_index_after_write(
@@ -641,6 +747,142 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         self.put_item_with_metadata(&view, input, false, source)
             .await
+    }
+
+    /// Writes many items into one vault with a single sync, for imports.
+    ///
+    /// Like [`Self::import_item`] for each entry, in order: names starting
+    /// with `.` and internal types are refused, links are never followed,
+    /// and each item is validated against the vault's config together with
+    /// the items written before it. Instead of syncing the whole vault
+    /// before every item, the vault is synced once (and again every
+    /// 100 items or 60 seconds, so a membership change or key rotation made
+    /// meanwhile is noticed) and each version is written create-only on top
+    /// of the last; if another device wrote the
+    /// same version first, the vault is synced again and the write retried
+    /// on top of it. An entry's attachments are encrypted and uploaded
+    /// (blob record first, as [`Self::attach_imported_file`] does) and land
+    /// in the item's single new version.
+    ///
+    /// When `head` is given, the batch stops with [`Error::NotAuthorized`]
+    /// if the vault's membership log is not at `head`, checked on the first
+    /// sync and on every sync after a conflict.
+    ///
+    /// Returns one result per entry attempted, in order. An entry the vault
+    /// refuses ([`Error::Protocol`] or [`Error::Malformed`], such as a
+    /// schema violation) gets its error and the batch goes on. Any other
+    /// error (network, authorization, rollback) is recorded for that entry
+    /// and ends the batch, so the result can be shorter than `items`:
+    /// entries past its end were not attempted, and a caller can resume
+    /// from `items[results.len()..]` after fixing the cause (the failed
+    /// entry itself may or may not have been written; check by name).
+    pub async fn import_items(
+        &self,
+        vault: &VaultRef,
+        head: Option<[u8; 32]>,
+        items: &[BatchItem],
+    ) -> Result<Vec<Result<BatchWrite>>> {
+        let mut view = self.open_for_write(vault).await?;
+        Self::require_head(&view, head)?;
+        self.require_item_writer(&view)?;
+        let mut synced_at = self.clock.now();
+        let mut since_sync = 0usize;
+        let mut results = Vec::with_capacity(items.len());
+        for entry in items {
+            // A long batch syncs now and then, so a membership change or key
+            // rotation made meanwhile is noticed before more is written
+            // under the old state.
+            if since_sync >= BATCH_SYNC_EVERY_ITEMS
+                || self.clock.now().saturating_sub(synced_at) >= BATCH_SYNC_EVERY_SECS
+            {
+                match self.open_for_write(vault).await.and_then(|fresh| {
+                    Self::require_head(&fresh, head)?;
+                    Ok(fresh)
+                }) {
+                    Ok(fresh) => view = fresh,
+                    Err(e) => {
+                        results.push(Err(e));
+                        break;
+                    }
+                }
+                synced_at = self.clock.now();
+                since_sync = 0;
+            }
+            since_sync += 1;
+            let outcome = self.import_batch_entry(&mut view, head, entry).await;
+            let halt = outcome
+                .as_ref()
+                .is_err_and(|e| !matches!(e, Error::Protocol(_) | Error::Malformed { .. }));
+            results.push(outcome);
+            if halt {
+                break;
+            }
+        }
+        if results.iter().any(Result::is_ok) {
+            self.sync_item_index_from_view(&view).await?;
+        }
+        Ok(results)
+    }
+
+    fn require_head(view: &VaultView, head: Option<[u8; 32]>) -> Result<()> {
+        if head.is_some_and(|digest| digest != view.log.head().digest()) {
+            return Err(Error::NotAuthorized(
+                "membership changed during import".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn import_batch_entry(
+        &self,
+        view: &mut VaultView,
+        head: Option<[u8; 32]>,
+        entry: &BatchItem,
+    ) -> Result<BatchWrite> {
+        let input = entry.input.clone();
+        if input.name.starts_with('.') || input.kind.is_internal() {
+            return Err(Error::Protocol("reserved import name or type".into()));
+        }
+        if find_active_or_archived_by_name(view, &input.name)
+            .is_some_and(|i| i.plaintext.kind.as_str() == ItemType::LINK)
+        {
+            return Err(Error::Protocol("links do not chain".into()));
+        }
+        for att in &entry.attachments {
+            validate_attachment_meta(&att.filename, &att.mime_type)?;
+        }
+        let (item_id, mut plaintext) =
+            self.prepare_item(view, input, false, entry.source.as_ref())?;
+        let mut attachments = Vec::with_capacity(entry.attachments.len());
+        for att in &entry.attachments {
+            attachments.push(
+                self.upload_blob_record(view, &item_id, &att.filename, &att.mime_type, &att.data)
+                    .await?,
+            );
+        }
+        plaintext.attachments.extend(attachments.iter().cloned());
+        let (record, fresh) = self
+            .write_version_synced(view, &item_id, &plaintext, false)
+            .await?;
+        if let Some(fresh) = fresh {
+            Self::require_head(&fresh, head)?;
+            *view = fresh;
+        }
+        // Later entries build on this write without syncing again.
+        let written = ViewItem {
+            record: record.clone(),
+            plaintext,
+        };
+        view.history
+            .entry(item_id.clone())
+            .or_default()
+            .push(written.clone());
+        view.conflicts.remove(&item_id);
+        view.latest.insert(item_id, written);
+        Ok(BatchWrite {
+            record,
+            attachments,
+        })
     }
 
     pub(super) async fn put_item_in(
@@ -1156,23 +1398,33 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         mime_type: &str,
         data: &[u8],
     ) -> Result<AttachmentRef> {
-        let now = self.clock.now();
-        let my_role = view.log.members().get(&self.me.did).copied();
-        if !my_role.is_some_and(Role::can_write) {
-            return Err(Error::NotAuthorized(format!(
-                "{} may not write to this vault",
-                self.me.did
-            )));
-        }
-        if let Some(exp) = view.log.expiries().get(&self.me.did)
-            && *exp <= now
-        {
-            return Err(Error::NotAuthorized(format!(
-                "{}'s grant expired at {exp}",
-                self.me.did
-            )));
-        }
         let item_id = &cur.record.item_id;
+        let att = self
+            .upload_blob_record(view, item_id, filename, mime_type, data)
+            .await?;
+        let now = self.clock.now();
+        let mut next = cur.plaintext.clone();
+        next.attachments.push(att.clone());
+        next.updated_at = now;
+        if next.created_at == 0 {
+            next.created_at = now;
+        }
+        self.write_version(view, item_id, &next).await?;
+        Ok(att)
+    }
+
+    /// Encrypts `data`, uploads it, and writes its signed blob record for
+    /// `item_id`, returning the reference to add to the item's plaintext.
+    async fn upload_blob_record(
+        &self,
+        view: &VaultView,
+        item_id: &str,
+        filename: &str,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<AttachmentRef> {
+        self.require_item_writer(view)?;
+        let now = self.clock.now();
         let blob_id = item::new_item_id();
         let ctx = BlobContext {
             vault: view.vault.as_str(),
@@ -1190,7 +1442,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut blob_rec = BlobRecord {
             ty: crate::records::types::BLOB.into(),
             vault: view.vault.as_str().into(),
-            item_id: item_id.clone(),
+            item_id: item_id.to_owned(),
             blob_id: blob_id.clone(),
             cid: uploaded.cid,
             blob: uploaded.blob_ref,
@@ -1212,23 +1464,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             &Self::record(nsid::BLOB, blob_id.clone(), &blob_rec),
         )
         .await?;
-
-        let att = AttachmentRef {
+        Ok(AttachmentRef {
             blob_id,
             filename: filename.to_owned(),
             mime_type: mime_type.to_owned(),
             size_bytes: encrypted.size_bytes,
             sha256_ciphertext: Bytes::from(encrypted.sha256_ciphertext),
             blob_key: Bytes::from(*encrypted.blob_key.expose()),
-        };
-        let mut next = cur.plaintext.clone();
-        next.attachments.push(att.clone());
-        next.updated_at = now;
-        if next.created_at == 0 {
-            next.created_at = now;
-        }
-        self.write_version(view, item_id, &next).await?;
-        Ok(att)
+        })
     }
 
     /// Downloads, verifies (record signature + SHA-256 + chunk Poly1305 AEAD
@@ -2078,6 +2321,15 @@ pub(super) fn trusted_link(
 }
 
 /// The version after `v`, refusing to grow past [`view::MAX_VERSION`].
+/// How many times a create-only item write syncs again and retries after
+/// finding its version already written by another device.
+pub(super) const MAX_WRITE_CONFLICT_RETRIES: usize = 4;
+
+/// [`Engine::import_items`] syncs again after this many items...
+const BATCH_SYNC_EVERY_ITEMS: usize = 100;
+/// ...or after this many seconds, whichever comes first.
+const BATCH_SYNC_EVERY_SECS: u64 = 60;
+
 pub(super) fn next_version(v: u64) -> Result<u64> {
     v.checked_add(1)
         .filter(|n| *n <= view::MAX_VERSION)

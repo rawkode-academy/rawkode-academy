@@ -1496,7 +1496,15 @@ async fn preview_and_duplicate_policies() {
     .await
     .unwrap();
     let merged = engine.get_item(&personal, "GitHub").await.unwrap();
-    assert_eq!(merged.plaintext.fields["password"], "existing-pw");
+    // The newer export's password wins; the replaced one moves to the history.
+    assert_eq!(merged.plaintext.fields["password"], "incoming-pw");
+    assert!(
+        merged
+            .plaintext
+            .past_passwords
+            .iter()
+            .any(|p| p.value == "existing-pw")
+    );
     assert!(merged.plaintext.has_totp());
     assert!(merged.plaintext.favorite);
     assert_eq!(merged.plaintext.attachments.len(), 1);
@@ -1559,7 +1567,7 @@ async fn preview_and_duplicate_policies() {
             .unwrap()
             .plaintext
             .fields["password"],
-        "existing-pw"
+        "incoming-pw"
     );
     assert_eq!(
         engine
@@ -1642,7 +1650,7 @@ async fn dern_backup_round_trip_tamper_and_reauth_export() {
 
     let p2 = personal_vault_ref("did:plc:alice2");
     let restored_gh = target_engine.get_item(&p2, "GitHub").await.unwrap();
-    assert_eq!(restored_gh.plaintext.fields["password"], "existing-pw");
+    assert_eq!(restored_gh.plaintext.fields["password"], "incoming-pw");
     let (_, att_bytes) = target_engine
         .download_attachment(&p2, "GitHub", &restored_gh.plaintext.attachments[0].blob_id)
         .await

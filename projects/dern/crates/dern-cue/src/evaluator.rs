@@ -1,4 +1,4 @@
-//! [`Evaluator`] backed by `dern-cue-bridge` (pure in-memory `Config.Overlay`).
+//! [`Evaluator`] backed by rscue, evaluating purely in memory (see `backend`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -7,10 +7,10 @@ use std::time::Duration;
 use dern_core::item::ItemPlaintext;
 use dern_core::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData};
 use dern_core::{Error, Result};
-use dern_cue_bridge::{BridgeError, OverlayOptions};
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::PACKAGE;
+use crate::backend::{self, BackendError, OverlayOptions};
 
 /// Name of the generated file that carries item values into the evaluation.
 const ITEMS_FILE: &str = "zz_dern_items.cue";
@@ -21,12 +21,14 @@ const SUM_FILE: &str = "cue.mod/sum.cue";
 /// Options for CUE evaluation.
 #[derive(Debug, Clone)]
 pub struct EvaluateOptions {
-    /// Allow external CUE registry fetches. Disabled by default; when enabled,
-    /// `cue.mod/sum.cue` pinning is required.
+    /// Allow external CUE registry fetches. Disabled by default. The
+    /// in-process evaluator never contacts a registry, so enabling this only
+    /// changes validation (`cue.mod/sum.cue` must then be present); a module
+    /// that declares dependencies is still refused.
     pub allow_registry: bool,
     /// Maximum wall-clock duration allowed for one evaluation.
     pub timeout: Duration,
-    /// Maximum JSON output bytes accepted from the Go bridge.
+    /// Maximum JSON output bytes accepted from the evaluator.
     pub max_output_bytes: usize,
 }
 
@@ -34,17 +36,17 @@ impl Default for EvaluateOptions {
     fn default() -> Self {
         Self {
             allow_registry: false,
-            timeout: dern_cue_bridge::DEFAULT_TIMEOUT,
-            max_output_bytes: dern_cue_bridge::DEFAULT_MAX_OUTPUT_BYTES,
+            timeout: backend::DEFAULT_TIMEOUT,
+            max_output_bytes: backend::DEFAULT_MAX_OUTPUT_BYTES,
         }
     }
 }
 
 /// Evaluates vault config modules with CUE purely in memory.
 ///
-/// Modules and generated item values are passed to Go `cue/load`'s
-/// `Config.Overlay`; zero plaintext vault secrets ever touch disk, `/tmp`,
-/// `/dev/shm`, or any cache directory.
+/// Modules and generated item values are handed to rscue through an
+/// in-memory file system; zero plaintext vault secrets ever touch disk,
+/// `/tmp`, `/dev/shm`, or any cache directory.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CueEvaluator;
 
@@ -231,46 +233,30 @@ fn evaluate_overlay_sync(
 ) -> Result<Evaluated> {
     validate_module_files(module, options.allow_registry)?;
 
-    let mut files = module.clone();
     let items_cue = items_source(items)?;
-    files.insert(ITEMS_FILE.to_owned(), (*items_cue).clone());
-
-    let bridge_opts = OverlayOptions {
+    let overlay_opts = OverlayOptions {
         package_name: PACKAGE.to_owned(),
-        allow_registry: options.allow_registry,
         timeout: options.timeout,
         max_output_bytes: options.max_output_bytes,
     };
-
-    let result = dern_cue_bridge::evaluate_overlay(&files, &bridge_opts);
-
-    if let Some(mut s) = files.remove(ITEMS_FILE) {
-        s.zeroize();
-    }
+    let result = backend::evaluate_overlay(module, &[(ITEMS_FILE, &items_cue)], &overlay_opts);
     drop(items_cue);
-    drop(files);
 
-    let result = result.map_err(|e| {
+    let root = result.map_err(|e| {
         let detail = redact_secrets(&e.to_string(), items);
         match e {
-            BridgeError::InvalidInput(_) => Error::malformed("config", detail),
-            BridgeError::Registry(_) | BridgeError::Limit(_) | BridgeError::Evaluation(_) => {
+            BackendError::InvalidInput(_) => Error::malformed("config", detail),
+            BackendError::Registry(_) | BackendError::Limit(_) | BackendError::Evaluation(_) => {
                 Error::Protocol(format!("CUE: {detail}"))
             }
-            BridgeError::Ffi(_) => Error::port("cue bridge", detail),
+            BackendError::Internal(_) => Error::port("cue evaluator", detail),
         }
     })?;
 
-    let root = result
-        .instances
-        .get(".")
-        .or_else(|| result.instances.values().next())
-        .ok_or_else(|| Error::Protocol("CUE produced no instance".into()))?;
     let items_out: BTreeMap<String, serde_json::Value> = root
         .get("items")
         .and_then(|v| v.as_object())
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
+        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     for name in items.keys().filter(|n| !items[*n].kind.is_internal()) {
         let value = items_out
             .get(name)
@@ -338,7 +324,7 @@ impl CueEvaluator {
 
     /// Evaluates `module` and `items` purely in memory with explicit options.
     ///
-    /// Offloads the blocking Go bridge call off Tokio multi-thread worker
+    /// Offloads the blocking evaluation off Tokio multi-thread worker
     /// threads automatically when invoked inside a multi-thread Tokio runtime.
     pub fn evaluate_with_options(
         &self,

@@ -772,19 +772,15 @@ impl VaultTransport for MemoryClient {
                 });
             }
 
-            let records: Vec<RawRecord> = space
-                .repos
-                .get(repo_did)
-                .map(|recs| {
-                    recs.iter()
-                        .map(|((collection, rkey), value)| RawRecord {
-                            collection: collection.clone(),
-                            rkey: rkey.clone(),
-                            value: value.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let records: Vec<RawRecord> = space.repos.get(repo_did).map_or_default(|recs| {
+                recs.iter()
+                    .map(|((collection, rkey), value)| RawRecord {
+                        collection: collection.clone(),
+                        rkey: rkey.clone(),
+                        value: value.clone(),
+                    })
+                    .collect()
+            });
             let next_cursor = build_cursor(vault, repo_did, rev_str.clone(), &records);
             w.listings += 1;
             w.full_listings += 1;

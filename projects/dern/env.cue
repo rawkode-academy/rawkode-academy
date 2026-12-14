@@ -12,7 +12,7 @@ name:        "dern"
 displayName: "Dern"
 group:       "Applications"
 
-// Tools (Rust, Go, Node 24, jq, cargo-deny, cargo-fuzz, Flutter and the
+// Tools (Rust, Node 24, jq, cargo-deny, cargo-fuzz, Flutter and the
 // Android SDK) come from flake.nix, locally and in CI.
 
 // playRelease reads the Android upload key and the Play publisher service
@@ -35,7 +35,7 @@ let _rust = [
 ]
 
 // The Play release builds the Android App Bundle from the Flutter app with
-// dern-mobile and the Go bridge bundled.
+// dern-mobile bundled.
 let _playInputs = list.Concat([
 	_rust,
 	[
@@ -246,8 +246,7 @@ tasks: {
 		inputs: ["specs/**", "scripts/quint.sh", "env.cue"]
 	}
 
-	// Builds the dern binary as a Nix package, with dern-cue-bridge's Go bridge built
-	// in the sandbox.
+	// Builds the dern binary as a Nix package in the sandbox.
 	build: schema.#Task & {
 		description: "Build the dern package with Nix"
 		command:     "nix"

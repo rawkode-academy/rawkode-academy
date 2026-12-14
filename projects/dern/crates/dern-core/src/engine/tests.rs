@@ -4604,3 +4604,301 @@ async fn offline_new_item_does_not_replace_concurrent_same_name() {
         "bob"
     );
 }
+
+/// Two devices of one account, each holding `bank` at v1 from its own sync.
+async fn two_devices_with_bank(net: &MemoryNetwork) -> (TestEngine, TestEngine, VaultRef, String) {
+    let (laptop, kit) = account(net, "did:plc:alice").await;
+    let v = personal("did:plc:alice");
+    let first = laptop.put_item(&v, login("bank", "one")).await.unwrap();
+    let (root, _) = laptop.my_records().await.unwrap();
+    let paired = pair(&laptop, Certifier::Root(kit), root, "phone")
+        .await
+        .unwrap();
+    let phone = engine_for(net, paired).await;
+    phone.open_vault(&v).await.unwrap();
+    (laptop, phone, v, first.item_id)
+}
+
+fn with_password(view: &VaultView, item_id: &str, password: &str) -> ItemPlaintext {
+    let mut pt = view.latest[item_id].plaintext.clone();
+    pt.fields.insert("password".into(), password.into());
+    pt
+}
+
+#[tokio::test]
+async fn devices_racing_on_one_version_keep_both_edits() {
+    let net = MemoryNetwork::new();
+    let (laptop, phone, v, id) = two_devices_with_bank(&net).await;
+
+    // Both devices sync, see v1, and edit it before seeing the other's edit.
+    let laptop_view = laptop.open_for_write(&v).await.unwrap();
+    let phone_view = phone.open_for_write(&v).await.unwrap();
+    let from_laptop = laptop
+        .write_version(
+            &laptop_view,
+            &id,
+            &with_password(&laptop_view, &id, "laptop"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(from_laptop.version, 2);
+    // The laptop has accepted its own v2 as this item's high-water mark.
+    laptop.open_vault(&v).await.unwrap();
+
+    // The phone's v2 is refused by the host, so it lands on top as v3
+    // instead of replacing the laptop's v2.
+    let from_phone = phone
+        .write_version(&phone_view, &id, &with_password(&phone_view, &id, "phone"))
+        .await
+        .unwrap();
+    assert_eq!(from_phone.version, 3);
+    assert_eq!(
+        from_phone.prev.as_ref().map(Bytes::as_slice),
+        Some(&from_laptop.digest()[..])
+    );
+
+    // Neither device sees a rollback, both agree on the latest version, and
+    // both edits stay in the history.
+    for device in [&laptop, &phone] {
+        let view = device.open_vault(&v).await.unwrap();
+        let latest = view.item("bank").unwrap();
+        assert_eq!(latest.record.digest(), from_phone.digest());
+        assert_eq!(latest.plaintext.fields["password"], "phone");
+        let history: Vec<_> = view
+            .item_versions(&id)
+            .iter()
+            .map(|i| (i.record.version, i.plaintext.fields["password"].clone()))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                (1, "one".to_owned()),
+                (2, "laptop".to_owned()),
+                (3, "phone".to_owned())
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn racing_writes_through_the_public_api_never_replace_each_other() {
+    let net = MemoryNetwork::new();
+    let (laptop, phone, v, id) = two_devices_with_bank(&net).await;
+    let (a, b) = tokio::join!(
+        laptop.put_item(&v, login("bank", "laptop")),
+        phone.put_item(&v, login("bank", "phone")),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a.version, b.version);
+    for device in [&laptop, &phone] {
+        let view = device.open_vault(&v).await.unwrap();
+        let mut passwords: Vec<_> = view
+            .item_versions(&id)
+            .iter()
+            .map(|i| i.plaintext.fields["password"].clone())
+            .collect();
+        passwords.sort();
+        assert_eq!(passwords, ["laptop", "one", "phone"]);
+    }
+}
+
+#[tokio::test]
+async fn a_write_gives_up_after_bounded_conflicts() {
+    let net = MemoryNetwork::new();
+    let (laptop, _phone, v, id) = two_devices_with_bank(&net).await;
+    let stale = laptop.open_for_write(&v).await.unwrap();
+    // A record at v2 the vault never accepts (it does not chain to v1), so
+    // syncing again cannot get past it.
+    let bogus = laptop
+        .write_version(&stale, &id, &with_password(&stale, &id, "x"))
+        .await
+        .unwrap();
+    net.tamper(&v, "did:plc:alice", |recs| {
+        let key = (nsid::ITEM.to_owned(), ItemRecord::rkey_for(&id, 2));
+        let mut value = recs[&key].clone();
+        value["prev"] = serde_json::json!(Bytes::from(vec![0u8; 32]));
+        recs.insert(key, value);
+    });
+    assert_eq!(bogus.version, 2);
+    let err = laptop
+        .write_version(&stale, &id, &with_password(&stale, &id, "y"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Port {
+                port: "conflict",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn rotation_reencrypts_on_top_of_a_racing_edit_and_resumes_cleanly() {
+    let net = MemoryNetwork::new();
+    let (laptop, phone, v, id) = two_devices_with_bank(&net).await;
+    let rotating = laptop.open_vault(&v).await.unwrap();
+    let epoch = rotating.epoch() + 1;
+    let key = VaultKey::generate();
+    let mut latest = rotating.latest.clone();
+
+    // The phone edits under the old epoch after the laptop read the vault.
+    phone.put_item(&v, login("bank", "phone")).await.unwrap();
+
+    let mut sealed = BTreeMap::new();
+    let written = laptop
+        .reencrypt_delta_items(&v, &mut latest, epoch, &key, false, &mut sealed)
+        .await
+        .unwrap();
+    assert!(written >= 1);
+    // The re-encryption went on top of the phone's v2 rather than over it.
+    assert_eq!(latest[&id].record.version, 2);
+    assert_eq!(latest[&id].plaintext.fields["password"], "phone");
+    let records = match laptop
+        .network()
+        .list_space_records_since(&v, "did:plc:alice", None, None)
+        .await
+        .unwrap()
+    {
+        crate::ports::RepoDelta::Full { records, .. } => records,
+        other => panic!("unexpected {other:?}"),
+    };
+    let item_versions = |records: &[crate::records::RawRecord]| {
+        records
+            .iter()
+            .filter(|r| r.collection == nsid::ITEM)
+            .filter_map(|r| r.parse::<ItemRecord>().ok())
+            .filter(|r| r.item_id == id)
+            .map(|r| (r.version, r.epoch))
+            .collect::<BTreeSet<_>>()
+    };
+    let before = item_versions(&records);
+    assert!(before.contains(&(2, epoch - 1)));
+    assert!(before.contains(&(3, epoch)));
+    let v3 = records
+        .iter()
+        .find(|r| r.rkey == ItemRecord::rkey_for(&id, 3))
+        .unwrap()
+        .clone();
+
+    // Resuming after a crash (nothing remembered as sealed) finds its own
+    // re-encryptions already written and leaves them be.
+    let mut resumed = BTreeMap::new();
+    laptop
+        .reencrypt_delta_items(&v, &mut latest, epoch, &key, false, &mut resumed)
+        .await
+        .unwrap();
+    assert_eq!(resumed, sealed);
+    let after = match laptop
+        .network()
+        .list_space_records_since(&v, "did:plc:alice", None, None)
+        .await
+        .unwrap()
+    {
+        crate::ports::RepoDelta::Full { records, .. } => records,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(item_versions(&after), before);
+    assert!(after.contains(&v3));
+}
+
+#[tokio::test]
+async fn rotation_still_completes_after_items_were_edited() {
+    let net = MemoryNetwork::new();
+    let (laptop, phone, v, _) = two_devices_with_bank(&net).await;
+    phone.put_item(&v, login("bank", "phone")).await.unwrap();
+    laptop.put_item(&v, login("mail", "pw")).await.unwrap();
+    let epoch = laptop.rotate(&v).await.unwrap();
+    for device in [&laptop, &phone] {
+        let view = device.open_vault(&v).await.unwrap();
+        assert_eq!(view.epoch(), epoch);
+        assert_eq!(
+            view.item("bank").unwrap().plaintext.fields["password"],
+            "phone"
+        );
+        assert_eq!(view.item("mail").unwrap().record.epoch, epoch);
+    }
+}
+
+#[tokio::test]
+async fn importing_a_batch_syncs_once_and_reports_each_item() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let v = personal("did:plc:alice");
+    alice.put_item(&v, login("existing", "old")).await.unwrap();
+    let head = alice.open_for_write(&v).await.unwrap().log.head().digest();
+
+    let entry = |name: &str, pw: &str| BatchItem {
+        input: login(name, pw).into(),
+        source: None,
+        attachments: vec![],
+    };
+    let mut with_file = entry("with-file", "pw");
+    with_file.attachments.push(BatchAttachment {
+        filename: "key.txt".into(),
+        mime_type: "text/plain".into(),
+        data: zeroize::Zeroizing::new(b"attachment bytes".to_vec()),
+    });
+    let mut items = vec![entry("one", "1"), entry(".reserved", "x"), with_file];
+    items.extend((0..5).map(|i| entry(&format!("bulk-{i}"), "pw")));
+    items.push(entry("existing", "new"));
+    items.push(entry("one", "1b"));
+
+    let listed = net.listings();
+    let results = alice.import_items(&v, Some(head), &items).await.unwrap();
+    assert!(net.listings() - listed <= 1, "one sync for the whole batch");
+    assert_eq!(results.len(), items.len());
+    assert!(matches!(results[1], Err(Error::Protocol(_))));
+    assert!(results.iter().enumerate().all(|(i, r)| i == 1 || r.is_ok()));
+    let written = results[2].as_ref().unwrap();
+    assert_eq!(written.attachments.len(), 1);
+    assert_eq!(
+        written.record.version, 1,
+        "attachment lands in the one version"
+    );
+    // A name repeated in the batch builds on its earlier write.
+    assert_eq!(results.last().unwrap().as_ref().unwrap().record.version, 2);
+
+    let view = alice.open_vault(&v).await.unwrap();
+    assert_eq!(view.item("one").unwrap().plaintext.fields["password"], "1b");
+    assert_eq!(view.item("existing").unwrap().record.version, 2);
+    assert_eq!(
+        view.item("existing").unwrap().plaintext.fields["password"],
+        "new"
+    );
+    assert!(view.item(".reserved").is_err());
+    let (_, data) = alice
+        .download_attachment(&v, "with-file", &written.attachments[0].blob_id)
+        .await
+        .unwrap();
+    assert_eq!(data.as_slice(), b"attachment bytes");
+    // The local index has every imported item.
+    let found = alice.local_search("bulk-").await.unwrap();
+    assert_eq!(found.len(), 5);
+
+    // Writing items one at a time syncs before every write.
+    let listed = net.listings();
+    for i in 0..3 {
+        let name = format!("single-{i}");
+        alice
+            .import_item(
+                &v,
+                login(&name, "pw").into(),
+                head,
+                &ItemPlaintext::new(name.as_str(), ItemType::parse("#Login").unwrap()),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(net.listings() - listed >= 2);
+
+    // A membership change stops the batch before anything is written.
+    let stale = [0u8; 32];
+    assert!(matches!(
+        alice.import_items(&v, Some(stale), &items[..1]).await,
+        Err(Error::NotAuthorized(_))
+    ));
+}

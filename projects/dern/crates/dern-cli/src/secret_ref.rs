@@ -124,10 +124,7 @@ impl SecretRef {
 
         let (section, attribute) = extract_section_and_attribute(&parsed)?;
 
-        let segments: Vec<&str> = parsed
-            .path_segments()
-            .map(Iterator::collect)
-            .unwrap_or_default();
+        let segments: Vec<&str> = parsed.path_segments().map_or_default(Iterator::collect);
         if segments.is_empty() {
             bail!("secret reference is missing `/<item>/<field>`");
         }

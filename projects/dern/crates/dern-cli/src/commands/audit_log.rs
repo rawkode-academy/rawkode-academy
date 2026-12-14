@@ -115,8 +115,7 @@ async fn list_events(
         let target_str = e
             .target
             .as_deref()
-            .map(|t| format!("  target={}", sanitize_terminal(t)))
-            .unwrap_or_default();
+            .map_or_default(|t| format!("  target={}", sanitize_terminal(t)));
         let hash_hex = hex(&e.entry_hash());
         let short_hash = &hash_hex[..16.min(hash_hex.len())];
         println!(

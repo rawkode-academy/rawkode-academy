@@ -178,8 +178,7 @@ impl DernClient {
                 let digits: String = pt
                     .fields
                     .get("number")
-                    .map(|n| n.chars().filter(char::is_ascii_digit).collect())
-                    .unwrap_or_default();
+                    .map_or_default(|n| n.chars().filter(char::is_ascii_digit).collect());
                 let last4 = (digits.len() >= 4).then(|| digits[digits.len() - 4..].to_owned());
                 out.push(CardEntry {
                     vault: vault.to_string(),
@@ -424,11 +423,7 @@ pub fn autofill_save_target(
             url: origin.format_origin(),
         };
     }
-    let package = app_package
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
+    let package = app_package.as_deref().map_or_default(str::trim).to_owned();
     if package.is_empty() {
         return SaveTarget {
             name: String::new(),

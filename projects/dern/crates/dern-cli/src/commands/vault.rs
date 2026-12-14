@@ -174,8 +174,7 @@ pub async fn run_outbox(ctx: &Ctx, cmd: OutboxCommand) -> Result<i32> {
                     let conflict = w
                         .conflict
                         .as_deref()
-                        .map(|c| format!("  [CONFLICT: {}]", sanitize_terminal(c)))
-                        .unwrap_or_default();
+                        .map_or_default(|c| format!("  [CONFLICT: {}]", sanitize_terminal(c)));
                     println!(
                         "{}  {}  item={}  created={}{conflict}",
                         sanitize_terminal(&w.id),

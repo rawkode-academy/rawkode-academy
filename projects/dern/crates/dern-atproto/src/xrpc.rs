@@ -11,8 +11,8 @@ use tokio::sync::{Mutex, RwLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::endpoint::{
-    MAX_XRPC_BODY_BYTES, build_http_client, checked_base_url, checked_url, is_transient_status,
-    read_bounded, read_bounded_bytes, transient_backoff,
+    MAX_XRPC_BODY_BYTES, RateLimitPolicy, build_http_client, checked_base_url, checked_url,
+    is_transient_status, read_bounded, read_bounded_bytes, transient_backoff,
 };
 use crate::identity::validate_did;
 use crate::oauth::{GrantSink, OAuthAuth, OAuthGrant};
@@ -24,6 +24,7 @@ const MAX_TRANSIENT_RETRIES: u32 = 3;
 pub struct Xrpc {
     http: std::result::Result<reqwest::Client, String>,
     allow_insecure_local: bool,
+    rate_limit: RateLimitPolicy,
 }
 
 impl Default for Xrpc {
@@ -79,6 +80,7 @@ impl Xrpc {
         Self {
             http: build_http_client(false),
             allow_insecure_local: false,
+            rate_limit: RateLimitPolicy::default(),
         }
     }
 
@@ -88,6 +90,12 @@ impl Xrpc {
     pub fn with_insecure_local(mut self, allow: bool) -> Self {
         self.allow_insecure_local = allow;
         self.http = build_http_client(allow);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rate_limit(mut self, policy: RateLimitPolicy) -> Self {
+        self.rate_limit = policy;
         self
     }
 
@@ -188,17 +196,33 @@ impl Xrpc {
         retry_on_500: bool,
     ) -> Result<BytesResponse> {
         let mut attempts = 0u32;
+        let mut limited = 0u32;
+        let mut limited_wait = std::time::Duration::ZERO;
         let mut current = Some(req);
         while let Some(r) = current.take() {
             let backup = r.try_clone();
             let res = self.execute_bounded_bytes(what, r, max_bytes).await?;
-            let retriable = res.status == StatusCode::TOO_MANY_REQUESTS
-                || matches!(res.status.as_u16(), 502..=504)
+            let Some(cloned) = backup else {
+                return Ok(res);
+            };
+            // Rate limits get a long, bounded budget of their own: a bulk
+            // write can stay limited for a minute or more.
+            if res.status == StatusCode::TOO_MANY_REQUESTS {
+                let Some(wait) = self
+                    .rate_limit
+                    .next_delay(limited, limited_wait, &res.headers)
+                else {
+                    return Ok(res);
+                };
+                tokio::time::sleep(wait).await;
+                limited += 1;
+                limited_wait += wait;
+                current = Some(cloned);
+                continue;
+            }
+            let retriable = matches!(res.status.as_u16(), 502..=504)
                 || (retry_on_500 && is_transient_status(res.status));
-            if retriable
-                && attempts < MAX_TRANSIENT_RETRIES
-                && let Some(cloned) = backup
-            {
+            if retriable && attempts < MAX_TRANSIENT_RETRIES {
                 tokio::time::sleep(transient_backoff(attempts, &res.headers)).await;
                 attempts += 1;
                 current = Some(cloned);
@@ -1038,5 +1062,106 @@ mod tests {
             assert_eq!(task.await.unwrap()["ok"], true);
         }
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Serves `limited` rate-limited replies before answering, counting calls.
+    async fn rate_limited_server(
+        limited: usize,
+        headers: &'static str,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = Arc::clone(&calls);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = if calls.fetch_add(1, Ordering::SeqCst) < limited {
+                        let body = r#"{"error":"RateLimitExceeded","message":"slow down"}"#;
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = r#"{"ok":true}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, calls)
+    }
+
+    #[tokio::test]
+    async fn xrpc_rides_out_a_long_rate_limit_on_writes() {
+        use std::sync::atomic::Ordering;
+
+        // More 429s in a row than the old three retries allowed.
+        let (port, calls) = rate_limited_server(6, "retry-after: 0\r\n").await;
+        let base = format!("http://localhost:{port}");
+        let xrpc = Xrpc::new().with_insecure_local(true);
+        let res = xrpc
+            .procedure(
+                &base,
+                "com.atproto.space.createRecord",
+                &serde_json::json!({}),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn xrpc_backs_off_without_hints_and_gives_up_when_the_budget_runs_out() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        // No hint: exponential backoff from `base`.
+        let policy = RateLimitPolicy {
+            max_retries: 3,
+            max_total_wait: Duration::from_secs(5),
+            base: Duration::from_millis(20),
+            max_wait: Duration::from_secs(1),
+        };
+        let (port, calls) = rate_limited_server(usize::MAX, "").await;
+        let base = format!("http://localhost:{port}");
+        let xrpc = Xrpc::new()
+            .with_insecure_local(true)
+            .with_rate_limit(policy);
+        let started = Instant::now();
+        let err = xrpc
+            .query(&base, "app.bsky.limited", &[], HeaderMap::new())
+            .await
+            .unwrap_err();
+        // At least half of 20 + 40 + 80 ms.
+        assert!(started.elapsed() >= Duration::from_millis(70));
+        assert!(matches!(err, Error::Port { port: "pds", .. }), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // A reset beyond the budget is not waited for at all.
+        let (port, calls) = rate_limited_server(usize::MAX, "ratelimit-reset: 3600\r\n").await;
+        let base = format!("http://localhost:{port}");
+        let xrpc = Xrpc::new().with_insecure_local(true);
+        assert!(
+            xrpc.query(&base, "app.bsky.limited", &[], HeaderMap::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

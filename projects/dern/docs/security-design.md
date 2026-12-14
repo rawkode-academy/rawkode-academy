@@ -31,10 +31,10 @@ Dern (Scots for *secret* or *hidden*) is a post-quantum, end-to-end encrypted pa
                                                 │
            ┌────────────────────┬───────────────┼───────────────────┬────────────────────┐
            ▼                    ▼               ▼                   ▼                    ▼
-     dern-cue +           dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
-  dern-cue-bridge         HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
-  Go cue/load Overlay     reuse HMAC,      keepass KDBX,      (Android, iOS &      6 Quint models
-  (pure in-memory FFI)    2FA/passkeys     CSV/CXF/`.dern-backup` Flutter via FFI) (run + verify)
+     dern-cue             dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
+  rscue (pure Rust)       HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
+  in-memory overlay       reuse HMAC,      keepass KDBX,      (Android, iOS &      6 Quint models
+  (no disk, no network)   2FA/passkeys     CSV/CXF/`.dern-backup` Flutter via FFI) (run + verify)
 ```
 
 `dern-core` performs zero network, disk, or clock I/O. Every external dependency sits behind explicit traits in `dern_core::ports` (`Directory`, `Publisher`, `VaultTransport`, `PairingMailbox`, narrow `TrustStore` sub-traits `PinStore` / `RollbackStore` / `VaultCacheStore` / `OutboxStore` / `RotationStore` / `GeneratorHistoryStore` / `TravelStore` composed by `TrustStore`, `Evaluator`, `Clock`, `Signer`, `Opener`), while `crates/dern-core/src/engine/` is factored into focused sub-modules (`mod.rs`, `account.rs`, `sync.rs`, `items.rs`, `passkeys.rs`, `enterprise.rs`, `tests.rs`), allowing deterministic unit, property, and adversarial scenario testing without network dependencies.
@@ -51,7 +51,7 @@ Dern operates under a **zero-trust storage & transport model**:
 | **Vault non-owner writers** | **Constrained** | Hold valid device keys and current vault epoch keys; may write malformed item types, attempt CUE/env injection, collide on owner item names, write after grant expiry, or race concurrent rotations. |
 | **Vault co-owners** | **Constrained** | May wrap keys for members during valid epochs, but only the vault **authority** (the DID in `VaultRef`) may sign `MembershipLog` mutations. |
 | **Local disk / storage engine / backups** | **Untrusted at rest** | Subject to offline filesystem inspection, SQLite/Turso page and column inspection, device seizures while locked or in Travel Mode, and backup leaks. |
-| **Client endpoint (while unlocked)** | **Trusted TCB** | The local OS process, memory, and local clock (`SystemClock`) while the user has unlocked the keyring are trusted. Hardened via `unsafe_code = "forbid"` (except audited FFI in `dern-cue-bridge` and UniFFI scaffolding in `dern-mobile`), `Zeroize` / `ZeroizeOnDrop`, `PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`, strict file permissions (`0700`/`0600`), and hardware key wrapping on mobile and desktop. |
+| **Client endpoint (while unlocked)** | **Trusted TCB** | The local OS process, memory, and local clock (`SystemClock`) while the user has unlocked the keyring are trusted. Hardened via `unsafe_code = "forbid"` (except UniFFI scaffolding in `dern-mobile`), `Zeroize` / `ZeroizeOnDrop`, `PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`, strict file permissions (`0700`/`0600`), and hardware key wrapping on mobile and desktop. |
 
 ---
 
@@ -139,7 +139,7 @@ Do not treat replacement as complete after a partial failure.
 
 ---
 
-## 4. Cryptography, Storage Hardening & In-Memory CUE Bridge
+## 4. Cryptography, Storage Hardening & In-Memory CUE Evaluation
 
 ### 4.1 Trust Anchors, Certificates & Revocation
 
@@ -178,11 +178,16 @@ Do not treat replacement as complete after a partial failure.
    - `known_vaults` keys rows by a secret keyed tag (`Transcript("dern/v2/known-vault-tag")`), hiding vault URIs even at SQL-column granularity.
    - Legacy v1/v2/v3 databases upgrade atomically inside a single `Immediate` transaction before updating `PRAGMA user_version = 4`.
 
-### 4.5 In-Memory Offline Go CUE Bridge (`dern-cue-bridge` & `dern-cue`)
+### 4.5 In-Memory Offline CUE Evaluation (`dern-cue` on rscue)
 
-- **Pure in-memory `Config.Overlay`:** `bridge.go` maps vault modules and `zz_dern_items.cue` into a synthetic virtual root (`/__dern_inmem_overlay__`) via `cue/load`'s `Config.Overlay` with `Env: []string{}`. Zero plaintext secrets or module files touch disk, `/tmp`, `/dev/shm`, or CUE caches.
-- **Offline by default (`allow_registry: false`):** Uses `denyRegistry` to refuse external network/registry fetches unless explicitly opted in, in which case `pinnedRegistry` requires every direct and transitive dependency in `cue.mod/module.cue` to match SHA-256 checksums in `cue.mod/sum.cue`.
-- **Audited FFI & resource budgets:** `unsafe_code = "deny"` is confined to the small C-ABI wrapper in `dern-cue-bridge/src/lib.rs`. C strings allocated by Go are scrubbed (`clear(buf)`) in `cue_free_string` before `free`, Go request/response buffers are cleared on return, and evaluation enforces bounded wall-clock timeouts (`10s` default, `60s` max), JSON nesting depth (`64`), AST/value node count (`250,000`), and serialised output size (`16 MiB` default, `64 MiB` max).
+CUE is evaluated in process by [rscue](https://github.com/rawkode/rscue), a pure-Rust CUE evaluator, pinned in `Cargo.toml` to an exact git commit (`deny.toml` allows only that repository as a git source). rscue contains no `unsafe` code at the pinned commit. `crates/dern-cue/src/backend.rs` is the only code that talks to it. rscue's loader always links its OCI registry client (`ureq` with rustls' `aws-lc-rs` provider), so `aws-lc-sys` is compiled into every build even though dern never constructs that client; dern's own TLS keeps selecting the `ring` provider explicitly.
+
+- **Pure in-memory overlay:** vault modules and the generated `zz_dern_items.cue` are mounted at a virtual root (`/__dern_inmem_overlay__`) in `OverlayFs`, a read-only `rscue_core::FileSystem` implemented in `dern-cue` whose file contents are `Zeroizing` buffers, wiped when evaluation ends. rscue's loader is opened with `CuePackageLoader::with_offline_fs`, so every read goes to `OverlayFs`: paths outside it do not exist, whatever is on disk (`never_reads_the_disk_under_the_overlay_root` mounts the overlay over a real directory and proves its files are never seen). The module cache root is pointed inside the overlay, so `$CUE_CACHE_DIR`/`$XDG_CACHE_HOME`/`$HOME` are never consulted, and `@tag(var=...)` injection (the only path that reads the process environment or working directory) stays off. Zero plaintext secrets or module files touch disk, `/tmp`, `/dev/shm`, or CUE caches.
+- **Offline, always:** the offline loader uses rscue's `OfflineRegistryClient`, which refuses every registry request, so rscue's OCI client, `CUE_REGISTRY` parsing and Docker credential lookup (the only code in rscue that reads the OS file system or opens sockets) are never reached. `cue.mod/module.cue` is parsed before evaluation and any `deps` entry is refused (`Registry` error), whatever `allow_registry` says. The Go bridge's opt-in, `cue.mod/sum.cue`-pinned registry fetching is not offered: rscue's loader has no hook to verify fetched modules against pins (see the gaps below). `allow_registry: true` still requires `cue.mod/sum.cue` to be present, as before, but cannot enable fetches.
+- **Overlay validation:** every path must be relative, made of named components (no empty, `.` or `..` components, no `\`, `:` or NUL), and unique case-insensitively; `cue.mod/module.cue` must exist and declare a language version. These mirror the Go bridge's `validateOverlayRelPath` and `modfile.Parse`.
+- **Resource budgets:** rscue has no cancellation or output limits, so `backend.rs` adds them: module sources nesting brackets or string interpolations more than `256` levels deep are refused before parsing (rscue's recursive parser otherwise overflows its stack on a few thousand nested lists, which aborts the process); evaluation runs on its own thread (32 MiB stack) and the caller stops waiting after the timeout (`10s` default, `60s` max); export streams into `BudgetWriter`, which refuses to grow past the output budget (`16 MiB` default, `64 MiB` max); the exported JSON is then checked for nesting depth (`64`) and node count (`250,000`).
+- **Semantics kept from the Go bridge:** only the `vault` package is loaded (`.:vault`); hard errors (conflicts, failed constraints) anywhere outside optional fields, and required (`!`) data fields never given, fail evaluation; incomplete values export as `null` (rscue's lenient JSON export), which `dern-cue` then reports per item as "required but missing or incomplete"; integral floats export as integers, as Go's `float64` decoding did. `src/golden_tests.rs` replays 157 inputs (every built-in type, valid and invalid, module shapes and awkward values) against outputs captured from the Go bridge before it was removed; the four inputs where rscue knowingly differs are annotated in `tests/fixtures/bridge_golden.json`.
+- **Copies of secrets dern cannot wipe:** item values reach rscue as CUE source text, and rscue copies them into structures it owns and frees without zeroizing: the `Vec<u8>` returned by each `FileSystem::read_bytes` and the `String` decoded from it, the loader's source map (`InMemorySourceMap`), parser tokens and AST string literals, interned labels, evaluated string values (`EvalNode`), and strings computed by builtins. `dern-cue` wipes what it owns: the generated items source, the overlay's file buffers, and every buffer the exported JSON passes through. The parsed `serde_json::Value` result is returned to the caller unwrapped, as before. rscue also keeps a process-wide regular-expression cache keyed by pattern text: patterns written in a schema are not secret, but a pattern computed from an item value (`=~ items.x.value`) would stay in memory for the life of the process. On timeout the evaluation thread cannot be stopped: it runs to completion, holding its copies, and then frees them. A panic inside rscue is reported as an internal error without its message, but Rust's default panic hook still prints that message to stderr.
 - **Injection & error isolation:** `items_source` passes item names and values exclusively through `cue_string` (ASCII-escaped literals; `\(` is escaped as data), `redact_secrets` scrubs concrete field values (quoted, unquoted, trimmed, and multiline segments) from CUE error messages, and `Evaluator::evaluate_isolated` quarantines malformed non-owner writer items with warnings rather than breaking vault reads.
 
 ---
@@ -213,7 +218,7 @@ Do not treat replacement as complete after a partial failure.
 
 ## 6. Mobile & Cross-Platform Clients (`android/`, `ios/`, & `apps/flutter/`)
 
-Native Android, iOS, and Flutter native shells bind `crates/dern-mobile` (`DernClient`) via `UniFFI` and evaluate CUE schemas purely in memory through `dern-cue-bridge`.
+Native Android, iOS, and Flutter native shells bind `crates/dern-mobile` (`DernClient`) via `UniFFI` and evaluate CUE schemas purely in memory through `dern-cue` (rscue, compiled into `dern-mobile`; no separate native library).
 
 ### 6.1 Android (`android/`)
 
@@ -317,7 +322,7 @@ Native Android, iOS, and Flutter native shells bind `crates/dern-mobile` (`DernC
 | Rollback marks, name shadowing, machine guard | `view.rs`, `bundle.rs` | `engine/tests.rs`, `properties.rs` | `rollback.qnt` (multi-item shadowing, offline cache, `ReplayGuard`) | `view`, `bundle` |
 | Pairing AEAD, SAS, `expected_did`, chains | `pairing.rs`, `dern-pairing` | `pairing.rs`, `dern-pairing` tests | `pairing.qnt` (`Certifier::Device`, dual `AwaitingApproval`, `expected_did`, auth `Reject`) | `pairing`, `parsers` |
 | Travel Mode purge, policy lock, mark retention | `travel.rs`, `engine/sync.rs`, `trust.rs` | `engine/tests.rs`, `travel.rs` CLI tests | `travel.qnt` (`PURGE_ON_ENABLE`, `LOCK_POLICY_WHILE_TRAVELING`, preserved `item_marks`) | `store` (`travel_state`) |
-| CUE in-memory overlay, isolation, redaction | `dern-cue`, `dern-cue-bridge` (`bridge_test.go`) | `evaluator.rs` proptests (`cue_string`) | — | `items` |
+| CUE in-memory overlay, isolation, redaction | `dern-cue` (`backend.rs` overlay/budget/disk tests, `golden_tests.rs` Go-parity fixture) | `evaluator.rs` proptests (`cue_string`) | — | `items` |
 | Turso column AEAD, v1->v4 migration, Keyring | `dern-store` (`trust.rs`, `keyring.rs`) | Migration, corruption, concurrency tests | — | `store`, `parsers` |
 | `dern-agent`, SSH (`ssh-mldsa44-ed25519`), `dern-nmh`, Companion Bridge | `dern-agent` (`agent_tests`, `nmh_bin`, `ssh`, `companion`, `protectors`) | Daemon lock/sleep-jump, `ssh-keygen`/`git`, CORS/bearer/NMH tests | — | — |
 | Watchtower, generator, `.dern-backup`, `keepass` KDBX, `export_auth`, `totp-rs` | `dern-watchtower`, `dern-import`, `totp.rs`, `export_auth.rs`, `generate.rs` | `dern-import/tests/integration.rs`, HIBP/reuse tests | — | `parsers` (`totp`, `export_auth`, `inspect_dern_backup`) |
@@ -328,7 +333,7 @@ Native Android, iOS, and Flutter native shells bind `crates/dern-mobile` (`DernC
 ### 9.2 Known Limitations & Residual Risks
 
 - **Metadata leakage:** PDS operators still observe account DIDs, space membership lists, record counts, padded ciphertext sizes (up to 256 KiB), and write timestamps.
-- **No external audit:** The protocol, FFI bridge, and client apps have undergone internal review, formal modelling, property testing, and fuzzing, not an external third-party cryptographic audit.
+- **No external audit:** The protocol, CUE evaluation (including rscue), and client apps have undergone internal review, formal modelling, property testing, and fuzzing, not an external third-party cryptographic audit.
 - **Multi-process OAuth refresh:** Concurrent CLI invocations refreshing the same single-use refresh token simultaneously can invalidate the grant, requiring `dern login`.
 - **Out-of-band anchor hygiene:** Trust ultimately hinges on users verifying `TrustAnchor` fingerprints (or `_dern.<handle>` DNS anchors under DNSSEC/trusted DoH) before confirming contacts or joining shared vaults.
 - **Endpoint compromise:** While unlocked in memory, local OS compromises can inspect process memory or hijack inputs; keyring sealing relies on OS/hardware protectors (Android Keystore/StrongBox, Apple Secure Enclave, OS keychains, FIDO2 `hmac-secret`), while post-quantum `Signer`/`Opener` traits remain modular for future hardware PQ bindings.

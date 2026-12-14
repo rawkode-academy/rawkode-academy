@@ -522,8 +522,7 @@ async fn list(ctx: &Ctx) -> Result<i32> {
         let added = d
             .issuer
             .as_ref()
-            .map(|i| format!("  (added by {})", sanitize_terminal(&i.0)))
-            .unwrap_or_default();
+            .map_or_default(|i| format!("  (added by {})", sanitize_terminal(&i.0)));
         println!(
             "{}  {:<8} {}{marker}{added}",
             sanitize_terminal(&id.0),

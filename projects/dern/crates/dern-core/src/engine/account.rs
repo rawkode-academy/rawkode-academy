@@ -602,8 +602,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         };
         let mut fields = view
             .contacts_item()
-            .map(|c| c.plaintext.fields.clone())
-            .unwrap_or_default();
+            .map_or_default(|c| c.plaintext.fields.clone());
         if fields.get(did).map(String::as_str) == Some(fingerprint) {
             return Ok(());
         }
@@ -736,8 +735,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let view = self.open_vault(&personal).await?;
         Ok(view
             .contacts_item()
-            .map(|c| c.plaintext.fields.clone())
-            .unwrap_or_default())
+            .map_or_default(|c| c.plaintext.fields.clone()))
     }
 
     /// Verifies an account that keys will be wrapped to: it must be this

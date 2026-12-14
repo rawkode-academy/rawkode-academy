@@ -21,8 +21,9 @@ It covers both individual and team workflows:
   Secrets helpers.
 
 Item types and environments are defined in [CUE](https://cuelang.org) and
-evaluated purely in memory by `dern-cue-bridge` (an audited Go `cue/load`
-`Config.Overlay` bridge over FFI, so plaintext vault secrets never touch disk).
+evaluated purely in memory by [rscue](https://github.com/rawkode/rscue), a
+pure-Rust CUE evaluator, over a read-only in-memory file system, so plaintext
+vault secrets never touch disk.
 Each vault's config is a CUE module kept encrypted in the vault and edited in a
 local working copy with `dern pull` and `dern push`.
 
@@ -84,10 +85,10 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
                                                 │
            ┌────────────────────┬───────────────┼───────────────────┬────────────────────┐
            ▼                    ▼               ▼                   ▼                    ▼
-     dern-cue +           dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
-  dern-cue-bridge         HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
-  Go cue/load Overlay     reuse HMAC,      keepass KDBX,      (Android, iOS &      6 Quint models
-  (pure in-memory FFI)    2FA/passkeys     CSV/CXF/`.dern-backup` Flutter via FFI) (run + verify)
+     dern-cue             dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
+  rscue (pure Rust)       HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
+  in-memory overlay       reuse HMAC,      keepass KDBX,      (Android, iOS &      6 Quint models
+  (no disk, no network)   2FA/passkeys     CSV/CXF/`.dern-backup` Flutter via FFI) (run + verify)
 ```
 
 ### Workspace Crates (11)
@@ -98,12 +99,11 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 | `dern-store` | `crates/dern-store` | `Keyring` (v3 multi-account, `fd-lock`, `O_NOFOLLOW`, `0600` atomic write) with `PassphraseProtector` / `DeviceKeyProtector`; `TursoTrustStore` (Turso AEGIS-256 + schema v4 XChaCha20-Poly1305 column AEAD) |
 | `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), `_dern.<handle>` DNS anchors, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
-| `dern-cue` | `crates/dern-cue` | `CueEvaluator`, 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
-| `dern-cue-bridge` | `crates/dern-cue-bridge` | Audited C-ABI FFI bridge (`unsafe_code = "deny"`) to Go `cue/load` `Config.Overlay`; evaluates strictly in memory, blocks external registries unless `cue.mod/sum.cue` pinned, enforces depth/node/output/timeout budgets |
+| `dern-cue` | `crates/dern-cue` | `CueEvaluator` on [rscue](https://github.com/rawkode/rscue) (pure Rust, pinned git rev) over a wiped-on-drop in-memory file system; refuses registry dependencies, enforces timeout/output/depth/node budgets; 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
 | `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral), `CompanionBridgeServer` loopback HTTP/CORS bridge (`--web-bridge`), and `dern-nmh` |
 | `dern-watchtower` | `crates/dern-watchtower` | `WatchtowerEngine`: k-Anonymity HIBP `/range` (`Add-Padding: true`), local password strength scorer, ephemeral `HKDF`/`HMAC-SHA256` reuse detector, `http://` checks, offline `2fa.directory` / `passkeys.directory`, lifecycle alerts, and `WatchtowerDismissal`s |
 | `dern-import` | `crates/dern-import` | Importers (`.1pux`, 1P CSV, Bitwarden JSON/CSV, `keepass` `.kdbx` v3/v4 with pre-decryption `ImportLimits`, Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF), dry-run `ImportPreview` & conflict policies, `.dern-backup` archives, and `ExportAuthorization`-gated plaintext CSV/JSON export |
-| `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by Android, iOS, and Flutter native shells, linking `dern-cue-bridge`, supporting PDS purge (`preview_purge_pds*`/`purge_pds*`), shared `dern-core::totp`, and `Protection`-verified `ExportAuthorization` |
+| `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by Android, iOS, and Flutter native shells, evaluating CUE with rscue (pure Rust, no extra native library), supporting PDS purge (`preview_purge_pds*`/`purge_pds*`), shared `dern-core::totp`, and `Protection`-verified `ExportAuthorization` |
 | `dern` | `crates/dern-cli` | The `dern` CLI binary (`--home`, `--json`, core-dump suppression, terminal control-char sanitisation, `dern-agent` session reuse, `dern account purge-pds`, `dern agent start --web-bridge`) |
 
 ### Client Applications (5)
@@ -178,7 +178,7 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 
 ## Workflows & CLI Quick-Reference
 
-Build the CLI with Cargo (requires Rust and Go for `dern-cue-bridge`) or Nix:
+Build the CLI with Cargo (Rust 1.100 or newer) or Nix:
 
 ```sh
 cargo build --release          # or: nix build .#dern (./result/bin/dern)
@@ -394,9 +394,9 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 
 `projects/dern` contains:
 
-- `crates/*` — the 11 Rust workspace crates (MSRV 1.91, edition 2024,
-  `unsafe_code = "forbid"`, except `dern-cue-bridge` and `dern-mobile` where
-  `unsafe_code = "deny"` confines FFI/UniFFI scaffolding).
+- `crates/*` — the 11 Rust workspace crates (MSRV 1.100, edition 2024,
+  `unsafe_code = "forbid"`, except `dern-mobile` where `unsafe_code = "deny"`
+  confines UniFFI scaffolding).
 - `apps/desktop` — Tauri v2 desktop app (`src-tauri/` + Vite/React UI;
   see [apps/desktop/README.md](apps/desktop/README.md)).
 - `apps/extension` — Manifest V3 Chromium/Firefox browser extension.
@@ -492,7 +492,7 @@ cuenv task devnet                               # starts local PLC + 2 PDSes, ru
 
 ## Known Gaps
 
-- **External cryptographic audit:** the protocol, FFI bridge and client apps
+- **External cryptographic audit:** the protocol, CUE evaluation and client apps
   have undergone internal review, property testing, fuzzing and Quint formal
   modelling, not an external third-party cryptographic audit.
 - **OAuth loopback sessions:** loopback OAuth grants expire after two weeks,

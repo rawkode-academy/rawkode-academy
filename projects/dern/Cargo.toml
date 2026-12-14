@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-rust-version = "1.91"
+rust-version = "1.100"
 repository = "https://github.com/rawkode-academy/rawkode-academy"
 
 [workspace.dependencies]
@@ -16,11 +16,17 @@ dern-atproto = { path = "crates/dern-atproto" }
 dern-store = { path = "crates/dern-store" }
 dern-pairing = { path = "crates/dern-pairing" }
 dern-cue = { path = "crates/dern-cue" }
-dern-cue-bridge = { path = "crates/dern-cue-bridge" }
 dern-mobile = { path = "crates/dern-mobile" }
 dern-agent = { path = "crates/dern-agent" }
 dern-watchtower = { path = "crates/dern-watchtower" }
 dern-import = { path = "crates/dern-import" }
+
+# rscue: pure-Rust CUE evaluator. Not on crates.io; pinned to an exact
+# commit so the evaluator dern-cue trusts with plaintext cannot change under it.
+rscue-core = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
+rscue-evaluator = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
+rscue-export = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
+rscue-loader = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
 
 aes = "0.8"
 anyhow = "1"

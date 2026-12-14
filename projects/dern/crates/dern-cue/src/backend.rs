@@ -1,0 +1,929 @@
+//! In-process CUE evaluation with rscue, entirely in memory.
+//!
+//! A vault module and its generated items file are held in [`OverlayFs`], a
+//! read-only [`FileSystem`] that lives only in memory and wipes every file on
+//! drop. rscue's loader is opened with `with_offline_fs`, so it reads only
+//! from that file system and resolves no module through a registry: nothing
+//! is read from, or written to, disk or the network.
+//!
+//! rscue has no hooks for cancellation or output limits, so this module adds
+//! them around it: evaluation runs on its own thread with a deadline, export
+//! goes through a writer that refuses to grow past the output budget, and the
+//! exported JSON is checked for depth and node count.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use rscue_core::vfs::FileMetadata;
+use rscue_core::{
+    BottomInfo, DirEntry, FileSystem, Severity, SourceFile, SourceMap, ValueKind, ValueView,
+    VfsError, VfsErrorKind,
+};
+use rscue_evaluator::{EvalOptions, EvalOutput};
+use rscue_export::{ExportError, Exporter, FormatWriter, JsonExporter, JsonOptions};
+use rscue_loader::{CueCacheLayout, CueModFileParser, LoadOptions, ModFileParser};
+use zeroize::Zeroizing;
+
+/// Default evaluation timeout.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest evaluation timeout accepted.
+const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default maximum JSON output size (16 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest JSON output size accepted (64 MiB).
+const MAX_ALLOWED_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Deepest JSON nesting accepted in the evaluated value.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Most JSON nodes (values and struct fields) accepted in the evaluated value.
+const MAX_VALUE_NODES: usize = 250_000;
+
+/// Most errors reported from one evaluation.
+const MAX_REPORTED_ERRORS: usize = 32;
+
+/// Stack for the evaluation thread: rscue's loader and parser recurse. The
+/// same size rscue gives its own evaluation threads.
+const EVAL_THREAD_STACK: usize = 32 * 1024 * 1024;
+
+/// Deepest bracket/interpolation nesting accepted in module source. rscue's
+/// parser recurses per level and overflows the stack (aborting the process)
+/// on deeply nested lists before its own 4096 limit applies.
+const MAX_SOURCE_NESTING: usize = 256;
+
+/// Where the overlay is mounted. It exists only inside [`OverlayFs`]; error
+/// messages show it as `<vault>`.
+const OVERLAY_ROOT: &str = "/__dern_inmem_overlay__";
+
+/// The module file every overlay must carry.
+const MODULE_FILE: &str = "cue.mod/module.cue";
+
+/// Errors from evaluating an overlay, mirroring the old Go bridge's codes.
+#[derive(Debug, thiserror::Error)]
+pub enum BackendError {
+    /// The overlay itself is malformed (paths, module file).
+    #[error("invalid CUE request: {0}")]
+    InvalidInput(String),
+    /// The module needs a CUE registry, which is never contacted.
+    #[error("CUE registry error: {0}")]
+    Registry(String),
+    /// CUE failed to load, parse or validate the module and items.
+    #[error("CUE evaluation failed: {0}")]
+    Evaluation(String),
+    /// Evaluation exceeded the time or output limit.
+    #[error("CUE resource limit exceeded: {0}")]
+    Limit(String),
+    /// The evaluator failed internally (a panic, or a lost worker).
+    #[error("CUE evaluator error: {0}")]
+    Internal(String),
+}
+
+/// Options for [`evaluate_overlay`].
+#[derive(Debug, Clone)]
+pub struct OverlayOptions {
+    /// CUE package to evaluate.
+    pub package_name: String,
+    /// Wall-clock limit for one evaluation (clamped to 1ms..=60s).
+    pub timeout: Duration,
+    /// Maximum serialized JSON output (clamped to 1..=64 MiB).
+    pub max_output_bytes: usize,
+}
+
+/// Rejects anything but a plain relative path of named components.
+fn validate_overlay_rel_path(rel: &str) -> Result<(), BackendError> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains(['\\', ':', '\0']) {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid overlay path {rel:?}"
+        )));
+    }
+    if rel
+        .split('/')
+        .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid overlay path component in {rel:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Read-only in-memory file system holding the overlay. Contents are wiped
+/// when it is dropped. Paths outside it do not exist, whatever is on disk.
+struct OverlayFs {
+    files: BTreeMap<PathBuf, Zeroizing<Vec<u8>>>,
+    dirs: BTreeSet<PathBuf>,
+}
+
+impl OverlayFs {
+    fn new(root: &Path) -> Self {
+        let mut fs = Self {
+            files: BTreeMap::new(),
+            dirs: BTreeSet::new(),
+        };
+        fs.add_dir(root);
+        fs
+    }
+
+    fn add_dir(&mut self, path: &Path) {
+        let mut cur = Some(path);
+        while let Some(p) = cur {
+            if !self.dirs.insert(p.to_path_buf()) {
+                break;
+            }
+            cur = p.parent();
+        }
+    }
+
+    fn add_file(&mut self, path: PathBuf, content: Zeroizing<Vec<u8>>) {
+        if let Some(parent) = path.parent() {
+            self.add_dir(parent);
+        }
+        self.files.insert(path, content);
+    }
+
+    fn not_found(path: &Path) -> VfsError {
+        VfsError::new(VfsErrorKind::NotFound, path, "file not found")
+    }
+}
+
+/// Lexically normalizes `path` (no symlinks exist in the overlay).
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    out
+}
+
+impl FileSystem for OverlayFs {
+    fn read_to_string(&self, path: &Path) -> Result<String, VfsError> {
+        let bytes = self.read_bytes(path)?;
+        String::from_utf8(bytes).map_err(|e| {
+            // Wipe the rejected copy too.
+            let _wipe = Zeroizing::new(e.into_bytes());
+            VfsError::new(VfsErrorKind::InvalidUtf8, path, "invalid UTF-8")
+        })
+    }
+
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, VfsError> {
+        self.read_bytes_limited(path, usize::MAX)
+    }
+
+    fn read_bytes_limited(&self, path: &Path, limit: usize) -> Result<Vec<u8>, VfsError> {
+        let norm = normalize(path);
+        if let Some(data) = self.files.get(&norm) {
+            return Ok(data[..data.len().min(limit)].to_vec());
+        }
+        if self.dirs.contains(&norm) {
+            return Err(VfsError::new(
+                VfsErrorKind::IsADirectory,
+                path,
+                "path is a directory",
+            ));
+        }
+        Err(Self::not_found(path))
+    }
+
+    fn symlink_metadata(&self, path: &Path) -> Result<FileMetadata, VfsError> {
+        let norm = normalize(path);
+        if let Some(data) = self.files.get(&norm) {
+            return Ok(FileMetadata::File {
+                len: data.len() as u64,
+            });
+        }
+        if self.dirs.contains(&norm) {
+            return Ok(FileMetadata::Directory);
+        }
+        Err(Self::not_found(path))
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        let norm = normalize(path);
+        self.files.contains_key(&norm) || self.dirs.contains(&norm)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.dirs.contains(&normalize(path))
+    }
+
+    fn read_dir(&self, path: &Path) -> Result<Vec<DirEntry>, VfsError> {
+        let norm = normalize(path);
+        if self.files.contains_key(&norm) {
+            return Err(VfsError::new(
+                VfsErrorKind::NotADirectory,
+                path,
+                "path is a file, not a directory",
+            ));
+        }
+        if !self.dirs.contains(&norm) {
+            return Err(Self::not_found(path));
+        }
+        let entry = |p: &PathBuf, is_dir: bool| DirEntry {
+            path: p.clone(),
+            file_name: p
+                .file_name()
+                .map_or_default(|n| n.to_string_lossy().into_owned()),
+            is_dir,
+            is_file: !is_dir,
+        };
+        let mut entries: Vec<DirEntry> = self
+            .dirs
+            .iter()
+            .filter(|d| *d != &norm && d.parent() == Some(norm.as_path()))
+            .map(|d| entry(d, true))
+            .chain(
+                self.files
+                    .keys()
+                    .filter(|f| f.parent() == Some(norm.as_path()))
+                    .map(|f| entry(f, false)),
+            )
+            .collect();
+        entries.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        Ok(entries)
+    }
+
+    fn canonicalize(&self, path: &Path) -> Result<PathBuf, VfsError> {
+        let norm = normalize(path);
+        if self.exists(&norm) {
+            Ok(norm)
+        } else {
+            Err(VfsError::new(
+                VfsErrorKind::NotFound,
+                path,
+                "path does not exist",
+            ))
+        }
+    }
+}
+
+/// JSON sink that wipes every buffer it outgrows and refuses to pass `max`.
+struct BudgetWriter {
+    buf: Zeroizing<Vec<u8>>,
+    max: usize,
+}
+
+impl BudgetWriter {
+    fn new(max: usize) -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::with_capacity(max.min(64 * 1024))),
+            max,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), ExportError> {
+        let needed = self.buf.len().saturating_add(bytes.len());
+        if needed > self.max {
+            return Err(ExportError::Io(format!(
+                "CUE value exceeds output limit ({} bytes)",
+                self.max
+            )));
+        }
+        if needed > self.buf.capacity() {
+            // Grow by hand so the outgrown buffer is wiped, not just freed.
+            let cap = needed
+                .max(self.buf.capacity().saturating_mul(2))
+                .min(self.max);
+            let mut grown = Zeroizing::new(Vec::with_capacity(cap));
+            grown.extend_from_slice(&self.buf);
+            self.buf = grown;
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+impl FormatWriter for BudgetWriter {
+    fn write_str(&mut self, s: &str) -> Result<(), ExportError> {
+        self.push(s.as_bytes())
+    }
+
+    fn write_bytes_raw(&mut self, bytes: &[u8]) -> Result<(), ExportError> {
+        self.push(bytes)
+    }
+}
+
+/// Replaces the virtual overlay root in rscue messages, as the Go bridge did.
+fn scrub_root(message: &str) -> String {
+    message.replace(OVERLAY_ROOT, "<vault>")
+}
+
+/// Where `span` points, as `<vault>/file.cue:line:col`, when it is known.
+fn location(output: &EvalOutput, span: rscue_core::Span) -> Option<String> {
+    if span.start == 0 && span.end == 0 {
+        return None;
+    }
+    let file = output.source_map.get_file(span.file)?;
+    let lc = file.line_col(span.start);
+    Some(format!("{}:{}:{}", file.path(), lc.line, lc.col))
+}
+
+fn push_error(out: &mut Vec<String>, output: &EvalOutput, path: &str, info: &BottomInfo<'_>) {
+    let mut line = if path.is_empty() {
+        info.message.to_string()
+    } else {
+        format!("{path}: {}", info.message)
+    };
+    if let Some(loc) = location(output, info.span) {
+        let _ = std::fmt::Write::write_fmt(&mut line, format_args!(" ({loc})"));
+    }
+    out.push(line);
+}
+
+/// Collects hard errors (conflicts, failed constraints) anywhere a final
+/// value is required: regular, hidden and definition fields, but not
+/// optional ones; and required (`!`) data fields that were never given.
+/// Incomplete values are not errors here; they export as `null`, as Go's
+/// `Validate(cue.Final())` + `Decode` did. `in_data` is false inside
+/// definitions and hidden fields.
+fn collect_hard_errors(
+    value: &dyn ValueView,
+    output: &EvalOutput,
+    path: &mut Vec<String>,
+    depth: usize,
+    in_data: bool,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= MAX_REPORTED_ERRORS || depth > MAX_JSON_DEPTH * 4 {
+        return;
+    }
+    match value.kind() {
+        ValueKind::Bottom => {
+            let joined = path.join(".");
+            match value.bottom_info() {
+                // Reference cycles stay errors: Go calls `a: b, b: a`
+                // incomplete, but rscue cannot tell it from a cycle Go
+                // refuses (`len: len(x)`), so it errs on the strict side.
+                Some(info) if info.kind.is_incomplete() => {}
+                Some(info) => push_error(out, output, &joined, &info),
+                None => out.push(format!("{joined}: _|_")),
+            }
+        }
+        ValueKind::Struct => {
+            for i in 0..value.struct_len() {
+                let Some((info, child)) = value.struct_field(i) else {
+                    continue;
+                };
+                if info.is_optional {
+                    continue;
+                }
+                path.push(info.label.clone());
+                if info.is_required && in_data && info.is_exported_data() {
+                    // `a!: T` never given: Go's `Validate(cue.Final())`
+                    // refuses it, where rscue's lenient export would emit null.
+                    out.push(format!(
+                        "{}: field is required but not present",
+                        path.join(".")
+                    ));
+                } else {
+                    let child_in_data = in_data && info.is_exported_data();
+                    collect_hard_errors(child, output, path, depth + 1, child_in_data, out);
+                }
+                path.pop();
+            }
+        }
+        ValueKind::List => {
+            for i in 0..value.list_len() {
+                if let Some(child) = value.list_elem(i) {
+                    path.push(i.to_string());
+                    collect_hard_errors(child, output, path, depth + 1, in_data, out);
+                    path.pop();
+                }
+            }
+        }
+        ValueKind::Disjunction => {
+            if let Some(default) = value.default_view() {
+                collect_hard_errors(default, output, path, depth + 1, in_data, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Checks nesting depth and node count, matching the Go bridge's budgets.
+fn check_shape(value: &serde_json::Value) -> Result<(), BackendError> {
+    fn walk(v: &serde_json::Value, depth: usize, nodes: &mut usize) -> Result<(), BackendError> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(BackendError::Limit(format!(
+                "CUE structure exceeds max depth ({MAX_JSON_DEPTH})"
+            )));
+        }
+        *nodes += 1;
+        if *nodes > MAX_VALUE_NODES {
+            return Err(BackendError::Limit(format!(
+                "CUE value exceeds node limit ({MAX_VALUE_NODES})"
+            )));
+        }
+        match v {
+            serde_json::Value::Object(m) => m.values().try_for_each(|c| walk(c, depth + 1, nodes)),
+            serde_json::Value::Array(a) => a.iter().try_for_each(|c| walk(c, depth + 1, nodes)),
+            _ => Ok(()),
+        }
+    }
+    walk(value, 0, &mut 0)
+}
+
+/// Writes integral floats (`1.0`, `1e3`) as integers, as the Go bridge did
+/// (it decoded numbers into `float64` before marshalling them).
+fn integral_floats_as_ints(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    /// Integers up to 2^53 convert exactly between `f64` and `i64`.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    match value {
+        Value::Number(n) if n.is_f64() => match n.as_f64() {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(f) if f.fract() == 0.0 && f.abs() <= EXACT => Value::from(f as i64),
+            _ => Value::Number(n),
+        },
+        Value::Array(a) => Value::Array(a.into_iter().map(integral_floats_as_ints).collect()),
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, v)| (k, integral_floats_as_ints(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Deepest nesting of brackets and string interpolations in CUE `src`.
+///
+/// A small lexer: it skips comments and string contents (including raw
+/// `#"..."#` and multi-line strings) but follows `\(...)` interpolations
+/// back into code, so nesting hidden inside strings still counts.
+fn source_nesting_depth(src: &str) -> usize {
+    enum Ctx {
+        /// Code; for an interpolation, the bracket depth that closes it.
+        Code(Option<usize>),
+        /// String: quote byte, triple-quoted, number of `#`s.
+        Str(u8, bool, usize),
+    }
+    let b = src.as_bytes();
+    let mut stack = vec![Ctx::Code(None)];
+    let mut depth = 0usize;
+    let mut max = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        match stack.last() {
+            Some(Ctx::Code(close_at)) => {
+                let close_at = *close_at;
+                match b[i] {
+                    b'/' if b.get(i + 1) == Some(&b'/') => {
+                        while i < b.len() && b[i] != b'\n' {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    b'(' | b'[' | b'{' => {
+                        depth += 1;
+                        max = max.max(depth);
+                    }
+                    b')' | b']' | b'}' => {
+                        if b[i] == b')' && close_at == Some(depth) {
+                            // End of an interpolation: back into the string.
+                            stack.pop();
+                        }
+                        depth = depth.saturating_sub(1);
+                    }
+                    b'#' | b'"' | b'\'' => {
+                        let mut j = i;
+                        while j < b.len() && b[j] == b'#' {
+                            j += 1;
+                        }
+                        let hashes = j - i;
+                        if let Some(&q @ (b'"' | b'\'')) = b.get(j) {
+                            let triple = b.get(j + 1) == Some(&q) && b.get(j + 2) == Some(&q);
+                            stack.push(Ctx::Str(q, triple, hashes));
+                            i = j + if triple { 3 } else { 1 };
+                        } else {
+                            i = j.max(i + 1);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            Some(Ctx::Str(q, triple, hashes)) => {
+                let (q, triple, hashes) = (*q, *triple, *hashes);
+                let hashes_at = |k: usize| (0..hashes).all(|h| b.get(k + h) == Some(&b'#'));
+                if b[i] == b'\\' && hashes_at(i + 1) {
+                    let k = i + 1 + hashes;
+                    if b.get(k) == Some(&b'(') {
+                        // Interpolation: code until the matching `)`.
+                        depth += 1;
+                        max = max.max(depth);
+                        stack.push(Ctx::Code(Some(depth)));
+                    }
+                    i = k + 1;
+                    continue;
+                }
+                let n = if triple { 3 } else { 1 };
+                if (0..n).all(|k| b.get(i + k) == Some(&q)) && hashes_at(i + n) {
+                    stack.pop();
+                    i += n + hashes;
+                    continue;
+                }
+                i += 1;
+            }
+            None => break,
+        }
+    }
+    max
+}
+
+/// Builds the overlay, refusing bad paths and any registry dependency.
+fn build_overlay(
+    root: &Path,
+    module: &BTreeMap<String, String>,
+    generated: &[(&str, &Zeroizing<String>)],
+) -> Result<OverlayFs, BackendError> {
+    let names: Vec<&str> = module
+        .keys()
+        .map(String::as_str)
+        .chain(generated.iter().map(|(n, _)| *n))
+        .collect();
+    if names.is_empty() {
+        return Err(BackendError::InvalidInput(
+            "overlay files map cannot be empty".into(),
+        ));
+    }
+    let mut seen_lower = BTreeMap::new();
+    for rel in &names {
+        validate_overlay_rel_path(rel)?;
+        if let Some(prev) = seen_lower.insert(rel.to_ascii_lowercase(), *rel) {
+            return Err(BackendError::InvalidInput(format!(
+                "case-insensitive file collision: {prev:?} and {rel:?}"
+            )));
+        }
+    }
+    for (rel, src) in module {
+        if source_nesting_depth(src) > MAX_SOURCE_NESTING {
+            return Err(BackendError::Limit(format!(
+                "{rel} nests deeper than {MAX_SOURCE_NESTING} levels"
+            )));
+        }
+    }
+    let Some(module_src) = module.get(MODULE_FILE) else {
+        return Err(BackendError::InvalidInput(format!("missing {MODULE_FILE}")));
+    };
+    let mod_file = CueModFileParser
+        .parse_mod_file(&root.join(MODULE_FILE), module_src)
+        .map_err(|e| {
+            BackendError::InvalidInput(scrub_root(&format!("invalid {MODULE_FILE}: {e}")))
+        })?;
+    if mod_file.language.is_none() {
+        // Go's `modfile.Parse` requires it; rscue's parser does not.
+        return Err(BackendError::InvalidInput(format!(
+            "invalid {MODULE_FILE}: no language version declared in module.cue"
+        )));
+    }
+    if !mod_file.deps.is_empty() {
+        return Err(BackendError::Registry(
+            "external CUE registry dependencies are disabled".into(),
+        ));
+    }
+
+    let mut fs = OverlayFs::new(root);
+    for (rel, content) in module {
+        fs.add_file(root.join(rel), Zeroizing::new(content.as_bytes().to_vec()));
+    }
+    for (rel, content) in generated {
+        fs.add_file(root.join(rel), Zeroizing::new(content.as_bytes().to_vec()));
+    }
+    Ok(fs)
+}
+
+/// Loads, evaluates and exports the overlay on the current thread.
+fn evaluate_in(
+    root: &Path,
+    fs: OverlayFs,
+    package: &str,
+    max_output_bytes: usize,
+) -> Result<serde_json::Value, BackendError> {
+    let mut options = EvalOptions::new().with_package(package);
+    options.export_data_only = true;
+    // Never consult `$CUE_CACHE_DIR`/`$HOME`: point the module cache at a
+    // directory that does not exist inside the overlay.
+    options.load_options = LoadOptions {
+        cache_roots: vec![CueCacheLayout::from_mod_dir(
+            root.join("cue.mod/__no_cache__"),
+        )],
+        writable_cache: None,
+        ..LoadOptions::default()
+    };
+
+    // `.:vault` selects the package and ignores files of any other, as Go's
+    // `load.Config.Package` did (rscue does not act on `package_name`).
+    let target = format!(".:{package}");
+    let output = rscue_evaluator::CueEvaluator::new()
+        .eval_fs(fs, root, &[target.as_str()], &options)
+        .map_err(|e| BackendError::Evaluation(scrub_root(&e.to_string())))?;
+
+    let mut errors: Vec<String> = output
+        .diagnostics
+        .iter()
+        .chain(output.value.diagnostics())
+        .filter(|d| d.severity == Severity::Error)
+        .take(MAX_REPORTED_ERRORS)
+        .map(|d| match location(&output, d.span) {
+            Some(loc) => format!("{} ({loc})", d.message),
+            None => d.message.clone(),
+        })
+        .collect();
+    if errors.is_empty() {
+        collect_hard_errors(
+            &output.value,
+            &output,
+            &mut Vec::new(),
+            0,
+            true,
+            &mut errors,
+        );
+    }
+    if !errors.is_empty() {
+        errors.dedup();
+        return Err(BackendError::Evaluation(scrub_root(&errors.join("\n"))));
+    }
+
+    let mut writer = BudgetWriter::new(max_output_bytes);
+    JsonExporter::new(JsonOptions::compact().with_lenient(true))
+        .export_to(&output.value, &mut writer)
+        .map_err(|e| match e {
+            ExportError::Io(msg) => BackendError::Limit(msg),
+            other => BackendError::Evaluation(scrub_root(&other.to_string())),
+        })?;
+    drop(output);
+
+    let value: serde_json::Value = serde_json::from_slice(&writer.buf).map_err(|e| {
+        if e.to_string().starts_with("recursion limit exceeded") {
+            BackendError::Limit(format!(
+                "CUE structure exceeds max depth ({MAX_JSON_DEPTH})"
+            ))
+        } else {
+            BackendError::Internal(format!("rscue exported invalid JSON: {e}"))
+        }
+    })?;
+    check_shape(&value)?;
+    Ok(integral_floats_as_ints(value))
+}
+
+/// Evaluates `module` plus `generated` files in memory and returns the root
+/// value as JSON.
+pub fn evaluate_overlay(
+    module: &BTreeMap<String, String>,
+    generated: &[(&str, &Zeroizing<String>)],
+    options: &OverlayOptions,
+) -> Result<serde_json::Value, BackendError> {
+    evaluate_overlay_at(Path::new(OVERLAY_ROOT), module, generated, options)
+}
+
+/// [`evaluate_overlay`] with the overlay mounted at `root` (tests mount it
+/// over a real directory to prove the disk is never read).
+pub(crate) fn evaluate_overlay_at(
+    root: &Path,
+    module: &BTreeMap<String, String>,
+    generated: &[(&str, &Zeroizing<String>)],
+    options: &OverlayOptions,
+) -> Result<serde_json::Value, BackendError> {
+    let timeout = options.timeout.clamp(Duration::from_millis(1), MAX_TIMEOUT);
+    let max_output_bytes = options.max_output_bytes.clamp(1, MAX_ALLOWED_OUTPUT_BYTES);
+    let fs = build_overlay(root, module, generated)?;
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let root_owned = root.to_path_buf();
+    let package = options.package_name.clone();
+    std::thread::Builder::new()
+        .name("dern-cue-eval".into())
+        .stack_size(EVAL_THREAD_STACK)
+        .spawn(move || {
+            let res = evaluate_in(&root_owned, fs, &package, max_output_bytes);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| BackendError::Internal(format!("spawning evaluation thread: {e}")))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(BackendError::Limit(format!(
+            "CUE evaluation timed out after {}ms",
+            timeout.as_millis()
+        ))),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Internal(
+            "CUE evaluation worker panicked".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> OverlayOptions {
+        OverlayOptions {
+            package_name: "vault".into(),
+            timeout: DEFAULT_TIMEOUT,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+
+    fn module(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::from([(
+            MODULE_FILE.to_owned(),
+            "module: \"dern.local/vault@v0\"\nlanguage: version: \"v0.13.0\"\n".to_owned(),
+        )]);
+        for (k, v) in extra {
+            m.insert((*k).to_owned(), (*v).to_owned());
+        }
+        m
+    }
+
+    #[test]
+    fn rejects_unsafe_overlay_paths() {
+        for bad in [
+            "",
+            "/abs.cue",
+            "../up.cue",
+            "a/../b.cue",
+            "./a.cue",
+            "a//b.cue",
+            "c:\\x.cue",
+            "a\\b.cue",
+            "nul\0.cue",
+        ] {
+            let m = module(&[(bad, "package vault\n")]);
+            assert!(
+                matches!(
+                    evaluate_overlay(&m, &[], &opts()),
+                    Err(BackendError::InvalidInput(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        let m = module(&[("A.cue", "package vault\n"), ("a.cue", "package vault\n")]);
+        assert!(matches!(
+            evaluate_overlay(&m, &[], &opts()),
+            Err(BackendError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn never_reads_the_disk_under_the_overlay_root() {
+        // Mount the overlay over a real directory holding CUE files of the
+        // same package, and a module cache; none of it may be seen.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("leak.cue"),
+            "package vault\nleak: \"disk\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/x.cue"), "package sub\nx: 1\n").unwrap();
+        let m = module(&[("vault.cue", "package vault\na: \"memory\"\n")]);
+        let out = evaluate_overlay_at(dir.path(), &m, &[], &opts()).unwrap();
+        assert_eq!(out, serde_json::json!({"a": "memory"}));
+
+        let m = module(&[(
+            "vault.cue",
+            "package vault\nimport \"dern.local/vault@v0/sub\"\na: sub.x\n",
+        )]);
+        assert!(evaluate_overlay_at(dir.path(), &m, &[], &opts()).is_err());
+    }
+
+    #[test]
+    fn refuses_registry_dependencies_and_imports() {
+        let m = module(&[
+            (
+                MODULE_FILE,
+                "module: \"dern.local/vault@v0\"\nlanguage: version: \"v0.13.0\"\ndeps: \"example.com/x@v0\": v: \"v0.1.0\"\n",
+            ),
+            ("vault.cue", "package vault\n"),
+        ]);
+        assert!(matches!(
+            evaluate_overlay(&m, &[], &opts()),
+            Err(BackendError::Registry(_))
+        ));
+        // Importing an undeclared module is an evaluation error; no fetch.
+        let m = module(&[(
+            "vault.cue",
+            "package vault\nimport \"example.com/x\"\na: x.Y\n",
+        )]);
+        assert!(evaluate_overlay(&m, &[], &opts()).is_err());
+    }
+
+    #[test]
+    fn enforces_output_depth_and_time_budgets() {
+        let m = module(&[(
+            "vault.cue",
+            "package vault\nimport \"strings\"\nbig: strings.Repeat(\"x\", 4096)\n",
+        )]);
+        let small = OverlayOptions {
+            max_output_bytes: 1024,
+            ..opts()
+        };
+        assert!(matches!(
+            evaluate_overlay(&m, &[], &small),
+            Err(BackendError::Limit(_))
+        ));
+
+        let mut deep = String::from("package vault\nd: ");
+        for _ in 0..80 {
+            deep.push_str("{a: ");
+        }
+        deep.push('1');
+        for _ in 0..80 {
+            deep.push('}');
+        }
+        deep.push('\n');
+        let m = module(&[("vault.cue", deep.as_str())]);
+        assert!(matches!(
+            evaluate_overlay(&m, &[], &opts()),
+            Err(BackendError::Limit(_))
+        ));
+
+        // A list comprehension large enough to outlast a 1ms deadline.
+        let m = module(&[(
+            "vault.cue",
+            "package vault\nimport \"list\"\nx: list.Sum([for i in list.Range(0, 2000000, 1) {i}])\n",
+        )]);
+        let quick = OverlayOptions {
+            timeout: Duration::from_millis(1),
+            ..opts()
+        };
+        assert!(matches!(
+            evaluate_overlay(&m, &[], &quick),
+            Err(BackendError::Limit(_))
+        ));
+    }
+
+    #[test]
+    fn measures_source_nesting_through_strings_and_interpolations() {
+        assert_eq!(source_nesting_depth("a: {b: [1, (2)]}"), 3);
+        assert_eq!(source_nesting_depth("a: \"{{{[[[\" // ((((\n"), 0);
+        assert_eq!(source_nesting_depth(r##"a: #"\(x)"#"##), 0);
+        assert_eq!(source_nesting_depth(r##"a: #"\#(x)"#"##), 1);
+        assert_eq!(source_nesting_depth(r#"a: "\("\([x])")""#), 3);
+        assert_eq!(source_nesting_depth("a: '''\n\\({b: 1})\n'''"), 2);
+        assert_eq!(source_nesting_depth(r"#D: {x: '\''}"), 1);
+    }
+
+    #[test]
+    fn refuses_nesting_that_would_overflow_the_parser() {
+        // Without the pre-scan, 100k nested lists overflow rscue's parser
+        // stack and abort the process.
+        for src in [
+            format!(
+                "package vault\nd: {}{}\n",
+                "[".repeat(100_000),
+                "]".repeat(100_000)
+            ),
+            format!(
+                "package vault\nd: {}1{}\n",
+                "{a: ".repeat(300),
+                "}".repeat(300)
+            ),
+            format!(
+                "package vault\nd: \"{}x{}\"\n",
+                "\\(\"".repeat(300),
+                "\")".repeat(300)
+            ),
+        ] {
+            let m = module(&[("vault.cue", src.as_str())]);
+            assert!(
+                matches!(
+                    evaluate_overlay(&m, &[], &opts()),
+                    Err(BackendError::Limit(_))
+                ),
+                "{}",
+                &src[..40]
+            );
+        }
+        // Deep values built by reference, not syntax, stop at the JSON depth.
+        let mut src = String::from("package vault\n_x0: 1\n");
+        for i in 1..2000 {
+            let _ =
+                std::fmt::Write::write_fmt(&mut src, format_args!("_x{i}: {{a: _x{}}}\n", i - 1));
+        }
+        src.push_str("out: _x1999\n");
+        let m = module(&[("vault.cue", src.as_str())]);
+        assert!(matches!(
+            evaluate_overlay(&m, &[], &opts()),
+            Err(BackendError::Limit(_))
+        ));
+    }
+
+    #[test]
+    fn incomplete_values_export_as_null() {
+        let m = module(&[("vault.cue", "package vault\na: string\nb: \"x\"\n")]);
+        let out = evaluate_overlay(&m, &[], &opts()).unwrap();
+        assert_eq!(out, serde_json::json!({"a": null, "b": "x"}));
+    }
+}

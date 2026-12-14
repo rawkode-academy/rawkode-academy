@@ -1137,7 +1137,7 @@ fn is_json_content_type(ct: Option<&str>) -> bool {
     let Some(raw) = ct else {
         return false;
     };
-    let media_type = raw.split(';').next().map(str::trim).unwrap_or_default();
+    let media_type = raw.split(';').next().map_or_default(str::trim);
     media_type.eq_ignore_ascii_case("application/json")
 }
 

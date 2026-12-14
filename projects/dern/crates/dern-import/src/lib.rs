@@ -25,8 +25,8 @@ pub mod onepux;
 pub mod preview;
 
 pub use apply::{
-    ApplyOptions, ApplyReport, apply_import, collect_engine_batch, collect_vault_batch,
-    export_engine_backup, restore_engine_backup,
+    ApplyOptions, ApplyReport, ImportPlan, apply_import, collect_engine_batch, collect_vault_batch,
+    export_engine_backup, plan_import, restore_engine_backup,
 };
 pub use backup::{
     BackupHeader, BackupOptions, PLAINTEXT_EXPORT_WARNING, PlaintextExport, PlaintextExportFormat,
@@ -44,8 +44,9 @@ pub use dotenv::{DotEnvMode, import_dotenv, import_json_secrets};
 pub use error::{ImportError, Result};
 pub use kdbx::{KdbxCredentials, import_kdbx, import_kdbx_with_limits};
 pub use model::{
-    ImportBatch, ImportLimits, ImportSource, ImportWarning, ImportedAttachment, ImportedItem,
-    ImportedVault, WarningCode,
+    IMPORT_SOURCE_FIELD_LABEL, IMPORT_SOURCE_SECTION_TITLE, ImportBatch, ImportLimits,
+    ImportSource, ImportWarning, ImportedAttachment, ImportedItem, ImportedVault, WarningCode,
+    import_source_ids,
 };
 pub use onepux::{import_1password_csv, import_1pux, import_1pux_with_limits};
 pub use preview::{

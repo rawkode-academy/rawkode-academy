@@ -403,6 +403,114 @@ pub(crate) fn transient_backoff(attempt: u32, headers: &HeaderMap) -> Duration {
     Duration::from_millis(exp.min(2_000) + jitter)
 }
 
+/// How long and how often to keep retrying a request the host rate limits
+/// (HTTP 429). Bulk writes, such as an import, can run into the host's
+/// write limits for a minute or more, so this is far more patient than the
+/// retries for other transient failures, but still bounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RateLimitPolicy {
+    /// Most retries after a 429.
+    pub max_retries: u32,
+    /// Most time to spend waiting across all of one request's retries.
+    pub max_total_wait: Duration,
+    /// First backoff when the host gives no hint.
+    pub base: Duration,
+    /// Longest single wait, hinted or not.
+    pub max_wait: Duration,
+}
+
+impl Default for RateLimitPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 12,
+            max_total_wait: Duration::from_secs(120),
+            base: Duration::from_millis(500),
+            max_wait: Duration::from_secs(60),
+        }
+    }
+}
+
+impl RateLimitPolicy {
+    /// The wait before retry number `attempt` (0-based), or `None` when the
+    /// request should give up: out of retries, or the wait would not fit in
+    /// what is left of the budget after `waited` so far.
+    ///
+    /// A `Retry-After` (delta seconds) or `RateLimit-Reset` (Unix seconds, as
+    /// atproto hosts send it, or delta seconds) hint is honoured as the
+    /// minimum wait. Otherwise the wait grows exponentially from `base`.
+    /// Either way `jitter_permille` (0..1000) adds up to half again, so many
+    /// clients limited at once do not retry in lockstep.
+    #[must_use]
+    pub(crate) fn delay(
+        &self,
+        attempt: u32,
+        waited: Duration,
+        headers: &HeaderMap,
+        now_unix: u64,
+        jitter_permille: u32,
+    ) -> Option<Duration> {
+        if attempt >= self.max_retries {
+            return None;
+        }
+        let jitter = jitter_permille.min(999);
+        let wait = if let Some(hint) = rate_limit_hint(headers, now_unix) {
+            if hint > self.max_wait {
+                return None;
+            }
+            // Up to 10% extra past the reset, so retries spread out.
+            hint + hint * jitter / 10_000
+        } else {
+            let exp = self
+                .base
+                .saturating_mul(1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX))
+                .min(self.max_wait);
+            // Equal jitter: between half and the full exponential wait.
+            exp / 2 + exp / 2 * jitter / 1_000
+        }
+        .min(self.max_wait);
+        (waited + wait <= self.max_total_wait).then_some(wait)
+    }
+
+    /// [`Self::delay`] with OS randomness and the system clock.
+    #[must_use]
+    pub(crate) fn next_delay(
+        &self,
+        attempt: u32,
+        waited: Duration,
+        headers: &HeaderMap,
+    ) -> Option<Duration> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.delay(attempt, waited, headers, now, OsRng.next_u32() % 1_000)
+    }
+}
+
+/// Values at or above this are Unix timestamps, below it delta seconds
+/// (about 1973; no host asks for a wait that long).
+const UNIX_SECONDS_FLOOR: u64 = 100_000_000;
+
+/// The wait a 429 response asks for, from `Retry-After` (delta seconds) or
+/// `RateLimit-Reset` (Unix or delta seconds).
+fn rate_limit_hint(headers: &HeaderMap, now_unix: u64) -> Option<Duration> {
+    let number = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    if let Some(secs) = number(reqwest::header::RETRY_AFTER.as_str()) {
+        return Some(Duration::from_secs(secs));
+    }
+    let reset = number("ratelimit-reset")?;
+    let secs = if reset >= UNIX_SECONDS_FLOOR {
+        reset.saturating_sub(now_unix)
+    } else {
+        reset
+    };
+    Some(Duration::from_secs(secs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +618,104 @@ mod tests {
             .collect();
         assert_ne!(addrs, [] as [SocketAddr; 0]);
         assert!(addrs.iter().all(|a| a.ip().is_loopback()));
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn rate_limit_backoff_grows_exponentially_with_bounded_jitter() {
+        let policy = RateLimitPolicy::default();
+        let none = HeaderMap::new();
+        let mut previous_max = Duration::ZERO;
+        for attempt in 0..6 {
+            let low = policy.delay(attempt, Duration::ZERO, &none, 0, 0).unwrap();
+            let high = policy
+                .delay(attempt, Duration::ZERO, &none, 0, 999)
+                .unwrap();
+            let full = (policy.base * 2u32.pow(attempt)).min(policy.max_wait);
+            assert_eq!(low, full / 2);
+            assert!(high > low && high <= full);
+            assert!(high > previous_max || full == policy.max_wait);
+            previous_max = high;
+        }
+        // Never longer than the per-wait cap, however many attempts.
+        let late = policy.delay(11, Duration::ZERO, &none, 0, 999).unwrap();
+        assert!(late <= policy.max_wait);
+        // Out of retries.
+        assert_eq!(policy.delay(12, Duration::ZERO, &none, 0, 0), None);
+    }
+
+    #[test]
+    fn rate_limit_backoff_honours_retry_after_and_ratelimit_reset() {
+        let policy = RateLimitPolicy::default();
+        let now = 1_800_000_000;
+        let retry_after = headers(&[("retry-after", "7")]);
+        assert_eq!(
+            policy.delay(0, Duration::ZERO, &retry_after, now, 0),
+            Some(Duration::from_secs(7))
+        );
+        let jittered = policy
+            .delay(0, Duration::ZERO, &retry_after, now, 999)
+            .unwrap();
+        assert!(jittered >= Duration::from_secs(7) && jittered < Duration::from_secs(8));
+
+        // atproto hosts send the reset as a Unix timestamp.
+        let reset_at = headers(&[("ratelimit-reset", &(now + 20).to_string())]);
+        assert_eq!(
+            policy.delay(3, Duration::ZERO, &reset_at, now, 0),
+            Some(Duration::from_secs(20))
+        );
+        // A reset already passed retries straight away.
+        let passed = headers(&[("ratelimit-reset", &(now - 5).to_string())]);
+        assert_eq!(
+            policy.delay(0, Duration::ZERO, &passed, now, 0),
+            Some(Duration::ZERO)
+        );
+        // Delta seconds are accepted too.
+        let delta = headers(&[("ratelimit-reset", "3")]);
+        assert_eq!(
+            policy.delay(0, Duration::ZERO, &delta, now, 0),
+            Some(Duration::from_secs(3))
+        );
+        // Retry-After wins when both are sent.
+        let both = headers(&[("retry-after", "2"), ("ratelimit-reset", "30")]);
+        assert_eq!(
+            policy.delay(0, Duration::ZERO, &both, now, 0),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn rate_limit_backoff_stops_at_the_total_budget() {
+        let policy = RateLimitPolicy::default();
+        // A reset further away than any single wait is not waited for.
+        let far = headers(&[("retry-after", "600")]);
+        assert_eq!(policy.delay(0, Duration::ZERO, &far, 0, 0), None);
+        // Nor is one that would overrun what is left of the budget.
+        let soon = headers(&[("retry-after", "30")]);
+        assert_eq!(policy.delay(1, Duration::from_secs(100), &soon, 0, 0), None);
+        assert_eq!(
+            policy.delay(1, Duration::from_secs(90), &soon, 0, 0),
+            Some(Duration::from_secs(30))
+        );
+        // Summing the worst-case schedule never passes the budget.
+        let none = HeaderMap::new();
+        let mut waited = Duration::ZERO;
+        let mut attempt = 0;
+        while let Some(wait) = policy.delay(attempt, waited, &none, 0, 999) {
+            waited += wait;
+            attempt += 1;
+        }
+        assert!(waited <= policy.max_total_wait);
+        assert!(
+            waited >= Duration::from_secs(60),
+            "waits long enough to ride out a limit"
+        );
     }
 }

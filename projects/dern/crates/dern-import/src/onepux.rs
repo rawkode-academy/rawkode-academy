@@ -1,28 +1,29 @@
 //! 1Password `.1pux` ZIP archive and CSV importers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Cursor, Read};
 
 use base64::Engine as _;
 use dern_core::encoding::Bytes;
 use dern_core::item::{
     CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType, PASSKEY_ITEM_TYPE,
-    UrlBinding, UrlMatchMode,
+    PASSKEY_SECTION_TITLE, UrlBinding, UrlMatchMode,
 };
 use dern_core::passkey::{PasskeyCredential, PasskeyImport};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use zip::ZipArchive;
 
 use crate::error::{ImportError, Result};
 use crate::model::{
-    ImportBatch, ImportLimits, ImportSource, ImportWarning, ImportedAttachment, ImportedItem,
-    WarningCode,
+    IMPORT_SOURCE_SECTION_TITLE, ImportBatch, ImportLimits, ImportSource, ImportWarning,
+    ImportedAttachment, ImportedItem, WarningCode, set_import_source_id,
 };
 use crate::normalize::{
     normalize_card_number, normalize_db_scheme, normalize_expiry_mm_yy, normalize_http_url,
-    normalize_iso_date, normalize_login_url, normalize_totp, normalize_url_binding,
-    parse_bool_flag, parse_tag_list, passes_luhn, sanitize_item_name, sanitize_vault_name,
+    normalize_iso_date, normalize_login_url, normalize_totp, parse_bool_flag, parse_tag_list,
+    passes_luhn, preserve_url_binding, sanitize_item_name, sanitize_vault_name,
     unix_secs_to_iso_date,
 };
 
@@ -46,6 +47,8 @@ struct PuxAccount {
 #[serde(rename_all = "camelCase")]
 struct PuxAccountAttrs {
     #[serde(default)]
+    uuid: String,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     account_name: String,
@@ -64,12 +67,16 @@ struct PuxVault {
 #[serde(rename_all = "camelCase")]
 struct PuxVaultAttrs {
     #[serde(default)]
+    uuid: String,
+    #[serde(default)]
     name: String,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PuxItem {
+    #[serde(default)]
+    uuid: String,
     #[serde(default)]
     fav_index: i64,
     #[serde(default)]
@@ -394,7 +401,13 @@ pub fn import_1pux_with_limits(bytes: &[u8], limits: &ImportLimits) -> Result<Im
     let mut batch = ImportBatch::new(ImportSource::OnePassword1Pux);
     let multi_account = parsed.accounts.len() > 1;
 
-    for account in parsed.accounts {
+    for (account_index, account) in parsed.accounts.into_iter().enumerate() {
+        let account_id = first_nonempty(&[
+            &account.attrs.uuid,
+            &account.attrs.account_name,
+            &account.attrs.name,
+        ])
+        .map_or_else(|| format!("account-{account_index}"), ToOwned::to_owned);
         let acct_prefix = if multi_account {
             let label = if account.attrs.name.trim().is_empty() {
                 account.attrs.account_name.trim()
@@ -412,19 +425,79 @@ pub fn import_1pux_with_limits(bytes: &[u8], limits: &ImportLimits) -> Result<Im
                 Some(prefix) => format!("{prefix} / {base_vault}"),
                 None => base_vault,
             };
-            for (idx, item) in vault.items.iter().enumerate() {
-                let imported = convert_pux_item(
-                    &vault_name,
-                    idx,
-                    item,
-                    &mut attachments,
-                    &mut batch.warnings,
-                );
-                batch.push_item(imported);
-            }
+            let vault_id = first_nonempty(&[&vault.attrs.uuid, &vault.attrs.name])
+                .map_or_else(|| vault_name.clone(), ToOwned::to_owned);
+            let source_prefix = format!("1pux:{account_id}:{vault_id}");
+            convert_pux_vault(
+                &mut batch,
+                &vault_name,
+                &source_prefix,
+                &vault.items,
+                &mut attachments,
+            );
         }
     }
     Ok(batch)
+}
+
+/// Converts one vault's items, recording each one's stable source identity
+/// (`<source_prefix>:<item uuid>`).
+fn convert_pux_vault(
+    batch: &mut ImportBatch,
+    vault_name: &str,
+    source_prefix: &str,
+    items: &[PuxItem],
+    attachments: &mut AttachmentStore,
+) {
+    let mut seen_ids = BTreeSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        let mut imported =
+            convert_pux_item(vault_name, idx, item, attachments, &mut batch.warnings);
+        let item_id = if item.uuid.trim().is_empty() {
+            format!(
+                "sha256-{}",
+                short_digest(&[
+                    &item.overview.title,
+                    &item.category_uuid,
+                    &item.created_at.to_string(),
+                ])
+            )
+        } else {
+            item.uuid.trim().to_owned()
+        };
+        let source_id = unique_source_id(&mut seen_ids, format!("{source_prefix}:{item_id}"));
+        set_import_source_id(&mut imported.plaintext, &source_id);
+        batch.push_item(imported);
+    }
+}
+
+fn first_nonempty<'a>(candidates: &[&'a String]) -> Option<&'a str> {
+    candidates.iter().map(|s| s.trim()).find(|s| !s.is_empty())
+}
+
+/// Hex SHA-256 prefix of NUL-separated `parts`, used as a stable, non-secret
+/// identity when the source has no item identifier of its own.
+fn short_digest(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update([0u8]);
+    }
+    dern_core::encoding::hex(&hasher.finalize()[..16])
+}
+
+/// Makes `base` unique within one source vault by numbering repeats.
+fn unique_source_id(seen: &mut BTreeSet<String>, base: String) -> String {
+    if seen.insert(base.clone()) {
+        return base;
+    }
+    for n in 2u32.. {
+        let candidate = format!("{base}#{n}");
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!("infinite range")
 }
 
 fn validate_zip_entry_safety<R: Read>(name: &str, entry: &zip::read::ZipFile<'_, R>) -> Result<()> {
@@ -521,8 +594,10 @@ struct ExtractedPuxFields {
     address: Option<PuxAddress>,
     ssh_private: Option<String>,
     ssh_public: Option<String>,
+    login_extra: Vec<CustomField>,
 }
 
+#[allow(clippy::too_many_lines)] // Linear walk over every part of a 1Password item.
 fn convert_pux_item(
     vault_name: &str,
     index: usize,
@@ -534,35 +609,68 @@ fn convert_pux_item(
     let name = sanitize_item_name(&item.overview.title, &fallback_name);
     let mut extracted = ExtractedPuxFields::default();
 
-    for lf in &item.details.login_fields {
+    for (field_index, lf) in item.details.login_fields.iter().enumerate() {
         let desig = lf.designation.trim().to_ascii_lowercase();
         let id = lf.id.trim().to_ascii_lowercase();
         let lname = lf.name.trim().to_ascii_lowercase();
         if lf.value.is_empty() {
             continue;
         }
-        if desig == "username" || id == "username" || lname == "username" {
+        let is_username = desig == "username" || id == "username" || lname == "username";
+        let is_password = desig == "password" || id == "password" || lname == "password";
+        if is_username && extracted.login_username.is_none() {
             extracted.login_username = Some(lf.value.clone());
-        } else if desig == "password" || id == "password" || lname == "password" {
+            continue;
+        }
+        if is_password && extracted.login_password.is_none() {
             extracted.login_password = Some(lf.value.clone());
-        } else if !lf.name.is_empty() {
+            continue;
+        }
+        // Every other login form field ("memorable word", "customer number", a
+        // second password, ...) is kept as a custom field.
+        let label = first_nonempty(&[&lf.name, &lf.id, &lf.designation])
+            .map_or_else(|| format!("Field {}", field_index + 1), ToOwned::to_owned);
+        let kind = if is_password {
+            CustomFieldKind::Concealed
+        } else {
+            match lf.field_type.trim() {
+                "P" => CustomFieldKind::Concealed,
+                "E" => CustomFieldKind::Email,
+                "U" => CustomFieldKind::Url,
+                _ => CustomFieldKind::Text,
+            }
+        };
+        let key = normalize_lookup_key(&lf.name, &lf.id);
+        if !key.is_empty() {
             extracted
                 .all_fields
-                .insert(lf.name.to_ascii_lowercase(), lf.value.clone());
+                .entry(key)
+                .or_insert_with(|| lf.value.clone());
         }
+        extracted.login_extra.push(CustomField {
+            label,
+            value: lf.value.clone(),
+            kind,
+        });
     }
 
-    if let Some(doc_ref) = &item.details.document_attributes
-        && let Some((fname, data)) = store.take_file(&doc_ref.document_id, &doc_ref.file_name)
-    {
-        match ImportedAttachment::new(&fname, None, data) {
-            Ok(att) => extracted.attachments.push(att),
-            Err(e) => warnings.push(ImportWarning::new(
-                Some(vault_name),
-                Some(&name),
-                WarningCode::OversizedEntrySkipped,
-                format!("skipped attachment {fname:?}: {e}"),
-            )),
+    if let Some(doc_ref) = &item.details.document_attributes {
+        let mut doc_fields = Vec::new();
+        attach_pux_file(
+            vault_name,
+            &name,
+            "Document",
+            doc_ref,
+            store,
+            &mut extracted,
+            &mut doc_fields,
+            warnings,
+        );
+        if !doc_fields.is_empty() {
+            extracted.sections.push(CustomSection {
+                title: "Document".into(),
+                fields: doc_fields,
+            });
         }
     }
 
@@ -603,6 +711,7 @@ fn convert_pux_item(
     pt.urls = collect_pux_urls(&item.overview);
 
     populate_cue_fields(vault_name, &name, item, &mut extracted, &mut pt, warnings);
+    preserve_unmapped_pux_values(&mut extracted, &pt);
     pt.sections = extracted.sections;
 
     let mut imported = ImportedItem::new(vault_name, pt);
@@ -635,13 +744,18 @@ fn extract_pux_section(
     out: &mut ExtractedPuxFields,
     warnings: &mut Vec<ImportWarning>,
 ) {
-    let title = if !sec.title.trim().is_empty() {
+    let mut title = if !sec.title.trim().is_empty() {
         sec.title.trim().to_owned()
     } else if !sec.name.trim().is_empty() {
         sec.name.trim().to_owned()
     } else {
         "Details".to_owned()
     };
+    // These titles carry meaning in Dern; a 1Password section of the same name
+    // must not be mistaken for an attached passkey or an import marker.
+    if title == PASSKEY_SECTION_TITLE || title == IMPORT_SOURCE_SECTION_TITLE {
+        title = format!("{title} (1Password)");
+    }
     let mut custom_fields = Vec::new();
 
     for field in &sec.fields {
@@ -673,11 +787,8 @@ fn extract_pux_field(
     custom_fields: &mut Vec<CustomField>,
     warnings: &mut Vec<ImportWarning>,
 ) {
-    let label = if field.title.trim().is_empty() {
-        field.id.trim().to_owned()
-    } else {
-        field.title.trim().to_owned()
-    };
+    let label = first_nonempty(&[&field.title, &field.id])
+        .map_or_else(|| synthesized_label(&field.value), ToOwned::to_owned);
     let key_norm = normalize_lookup_key(&field.id, &field.title);
 
     if let Some(obj) = field.value.as_object()
@@ -695,7 +806,9 @@ fn extract_pux_field(
         return;
     }
 
-    if let Some((val, kind)) = extract_scalar_pux_value(&field.value, field.guarded) {
+    let extracted = extract_scalar_pux_value(&field.value, field.guarded)
+        .or_else(|| fallback_pux_value(&field.value, field.guarded));
+    if let Some((val, kind)) = extracted {
         if kind == CustomFieldKind::Totp && out.totp.is_none() {
             out.totp = normalize_totp(&val);
         }
@@ -704,14 +817,228 @@ fn extract_pux_field(
                 .entry(key_norm)
                 .or_insert_with(|| val.clone());
         }
-        if !label.is_empty() {
-            custom_fields.push(CustomField {
-                label,
-                value: val,
-                kind,
-            });
-        }
+        custom_fields.push(CustomField {
+            label,
+            value: val,
+            kind,
+        });
     }
+}
+
+/// A label for a field with neither title nor id, from its value's type key.
+fn synthesized_label(value: &serde_json::Value) -> String {
+    let key = value
+        .as_object()
+        .and_then(|obj| obj.keys().next())
+        .map_or("field", String::as_str);
+    let mut chars = key.chars();
+    chars.next().map_or_else(
+        || "Field".to_owned(),
+        |first| first.to_uppercase().chain(chars).collect(),
+    )
+}
+
+/// Keeps a value whose shape [`extract_scalar_pux_value`] does not recognise
+/// (object-form email, gender, string or fractional dates, future types) as
+/// text, so nothing in the export is silently dropped.
+fn fallback_pux_value(val: &serde_json::Value, guarded: bool) -> Option<(String, CustomFieldKind)> {
+    let (key, inner) = match val {
+        serde_json::Value::Object(obj) => {
+            let (k, v) = obj.iter().find(|(_, v)| !json_is_empty(v))?;
+            (k.as_str(), v)
+        }
+        other => ("", other),
+    };
+    if json_is_empty(inner) {
+        return None;
+    }
+    let text = stringify_json(inner)?;
+    let kind = if guarded {
+        CustomFieldKind::Concealed
+    } else {
+        match key {
+            "email" => CustomFieldKind::Email,
+            "url" => CustomFieldKind::Url,
+            "phone" => CustomFieldKind::Phone,
+            "totp" => CustomFieldKind::Totp,
+            "concealed" | "pwd" | "creditCardNumber" => CustomFieldKind::Concealed,
+            "date" => {
+                return Some(
+                    normalize_iso_date(&text).map_or((text, CustomFieldKind::Text), |iso| {
+                        (iso, CustomFieldKind::Date)
+                    }),
+                );
+            }
+            "address" => CustomFieldKind::Address,
+            _ => CustomFieldKind::Text,
+        }
+    };
+    Some((text, kind))
+}
+
+fn json_is_empty(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.trim().is_empty(),
+        serde_json::Value::Array(a) => a.iter().all(json_is_empty),
+        serde_json::Value::Object(o) => o.values().all(json_is_empty),
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) => false,
+    }
+}
+
+/// Renders a JSON value as readable text: strings verbatim, an object's
+/// address-like string member (`email_address`, `value`, ...) when it has one,
+/// otherwise compact JSON.
+fn stringify_json(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Object(obj) => {
+            for key in [
+                "email_address",
+                "emailAddress",
+                "address",
+                "value",
+                "string",
+            ] {
+                if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str)
+                    && !s.trim().is_empty()
+                {
+                    return Some(s.to_owned());
+                }
+            }
+            let strings: Vec<&str> = obj
+                .values()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if strings.len() == 1 && obj.len() == 1 {
+                return Some(strings[0].to_owned());
+            }
+            serde_json::to_string(v).ok()
+        }
+        serde_json::Value::Array(_) => serde_json::to_string(v).ok(),
+    }
+}
+
+/// Keeps every extracted value the typed CUE mapping did not consume as a
+/// custom field: extra login form fields, a username or password the item's
+/// type has no slot for, and SSH keys on types other than `#SshKey`.
+fn preserve_unmapped_pux_values(ext: &mut ExtractedPuxFields, pt: &ItemPlaintext) {
+    let stored = |v: &str| pt.fields.values().any(|f| f == v);
+    let mut kept = std::mem::take(&mut ext.login_extra);
+    if let Some(u) = &ext.login_username
+        && !stored(u)
+    {
+        kept.insert(
+            0,
+            CustomField {
+                label: "username".into(),
+                value: u.clone(),
+                kind: CustomFieldKind::Text,
+            },
+        );
+    }
+    if let Some(p) = &ext.login_password
+        && !stored(p)
+    {
+        kept.push(CustomField {
+            label: "password".into(),
+            value: p.clone(),
+            kind: CustomFieldKind::Concealed,
+        });
+    }
+    if !kept.is_empty() {
+        ext.sections.insert(
+            0,
+            CustomSection {
+                title: "Login Fields".into(),
+                fields: kept,
+            },
+        );
+    }
+
+    let mut ssh = Vec::new();
+    if let Some(private) = &ext.ssh_private
+        && !stored(private)
+    {
+        ssh.push(CustomField {
+            label: "privateKey".into(),
+            value: private.clone(),
+            kind: CustomFieldKind::Concealed,
+        });
+    }
+    if let Some(public) = &ext.ssh_public
+        && !stored(public)
+    {
+        ssh.push(CustomField {
+            label: "publicKey".into(),
+            value: public.clone(),
+            kind: CustomFieldKind::Text,
+        });
+    }
+    if !ssh.is_empty() {
+        ext.sections.push(CustomSection {
+            title: "SSH Key".into(),
+            fields: ssh,
+        });
+    }
+}
+
+/// Attaches a referenced 1Password file, or, when its bytes are missing from
+/// the archive or too large, warns and keeps a field naming the attachment.
+#[allow(clippy::too_many_arguments)] // Mirrors `handle_pux_object_field`'s context.
+fn attach_pux_file(
+    vault_name: &str,
+    item_name: &str,
+    label: &str,
+    fref: &PuxFileRef,
+    store: &mut AttachmentStore,
+    out: &mut ExtractedPuxFields,
+    custom_fields: &mut Vec<CustomField>,
+    warnings: &mut Vec<ImportWarning>,
+) {
+    let display_name = if fref.file_name.trim().is_empty() {
+        "attachment".to_owned()
+    } else {
+        fref.file_name.trim().to_owned()
+    };
+    let note = if let Some((fname, data)) = store.take_file(&fref.document_id, &fref.file_name) {
+        match ImportedAttachment::new(&fname, None, data) {
+            Ok(att) => {
+                out.attachments.push(att);
+                return;
+            }
+            Err(e) => {
+                warnings.push(ImportWarning::new(
+                    Some(vault_name),
+                    Some(item_name),
+                    WarningCode::OversizedEntrySkipped,
+                    format!("skipped attachment {fname:?}: {e}"),
+                ));
+                format!("{display_name} (not imported: too large)")
+            }
+        }
+    } else {
+        warnings.push(ImportWarning::new(
+            Some(vault_name),
+            Some(item_name),
+            WarningCode::MalformedField,
+            format!("attachment {display_name:?} is missing from the export archive"),
+        ));
+        format!("{display_name} (missing from export)")
+    };
+    custom_fields.push(CustomField {
+        label: if label.trim().is_empty() {
+            "Attachment".to_owned()
+        } else {
+            label.to_owned()
+        },
+        value: note,
+        kind: CustomFieldKind::Text,
+    });
 }
 
 #[allow(clippy::too_many_arguments)] // Handles distinct structured 1Password field object variants.
@@ -731,28 +1058,37 @@ fn handle_pux_object_field(
             .and_then(|pk| convert_pux_passkey(&pk))
         {
             Ok(cred) => out.passkeys.push(cred),
-            Err(e) => warnings.push(ImportWarning::new(
-                Some(vault_name),
-                Some(item_name),
-                WarningCode::MalformedField,
-                format!("skipped passkey in {label:?}: {e}"),
-            )),
+            Err(e) => {
+                warnings.push(ImportWarning::new(
+                    Some(vault_name),
+                    Some(item_name),
+                    WarningCode::MalformedField,
+                    format!("kept unreadable passkey in {label:?} as a concealed field: {e}"),
+                ));
+                if let Ok(raw) = serde_json::to_string(pk_val) {
+                    custom_fields.push(CustomField {
+                        label: format!("{label} (unreadable passkey)"),
+                        value: raw,
+                        kind: CustomFieldKind::Concealed,
+                    });
+                }
+            }
         }
         return true;
     }
     if let Some(file_val) = obj.get("file")
         && let Ok(fref) = serde_json::from_value::<PuxFileRef>(file_val.clone())
-        && let Some((fname, data)) = store.take_file(&fref.document_id, &fref.file_name)
     {
-        match ImportedAttachment::new(&fname, None, data) {
-            Ok(att) => out.attachments.push(att),
-            Err(e) => warnings.push(ImportWarning::new(
-                Some(vault_name),
-                Some(item_name),
-                WarningCode::OversizedEntrySkipped,
-                format!("skipped attachment {fname:?}: {e}"),
-            )),
-        }
+        attach_pux_file(
+            vault_name,
+            item_name,
+            label,
+            &fref,
+            store,
+            out,
+            custom_fields,
+            warnings,
+        );
         return true;
     }
     if let Some(ssh_val) = obj.get("sshKey") {
@@ -919,14 +1255,14 @@ fn collect_pux_urls(overview: &PuxOverview) -> Vec<UrlBinding> {
             "never" => UrlMatchMode::Never,
             _ => UrlMatchMode::Domain,
         };
-        if let Some(binding) = normalize_url_binding(&u.url, mode, Some(u.label.clone()))
+        if let Some(binding) = preserve_url_binding(&u.url, mode, Some(u.label.clone()))
             && !out.iter().any(|b: &UrlBinding| b.url == binding.url)
         {
             out.push(binding);
         }
     }
     if !overview.url.trim().is_empty()
-        && let Some(binding) = normalize_url_binding(&overview.url, UrlMatchMode::Domain, None)
+        && let Some(binding) = preserve_url_binding(&overview.url, UrlMatchMode::Domain, None)
         && !out.iter().any(|b| b.url == binding.url)
     {
         out.push(binding);
@@ -944,7 +1280,7 @@ fn map_pux_category(
 ) -> ItemType {
     let type_name = match cat.trim() {
         "001" => {
-            if extracted.login_password.is_none() && extracted.passkeys.len() == 1 {
+            if extracted.login_password.is_none() && !extracted.passkeys.is_empty() {
                 PASSKEY_ITEM_TYPE
             } else {
                 "#Login"
@@ -974,7 +1310,20 @@ fn map_pux_category(
         "113" => "#MedicalRecord",
         "114" => "#SshKey",
         "115" => "#CryptoWallet",
-        "116" => PASSKEY_ITEM_TYPE,
+        "116" if !extracted.passkeys.is_empty() => PASSKEY_ITEM_TYPE,
+        "116" => {
+            warnings.push(ImportWarning::new(
+                Some(vault_name),
+                Some(item_name),
+                WarningCode::FallbackType,
+                "passkey item has no readable passkey; kept its other fields",
+            ));
+            if extracted.login_password.is_some() {
+                "#Login"
+            } else {
+                "#Note"
+            }
+        }
         other => {
             warnings.push(ImportWarning::new(
                 Some(vault_name),
@@ -1033,8 +1382,8 @@ fn populate_cue_fields(
             }
             if let Some(u) = pt
                 .urls
-                .first()
-                .map(|b| b.url.clone())
+                .iter()
+                .find_map(|b| normalize_login_url(&b.url))
                 .or_else(|| normalize_login_url(&item.overview.url))
             {
                 pt.fields.insert("url".into(), u);
@@ -1562,14 +1911,44 @@ pub fn import_1password_csv(csv_data: &str) -> Result<ImportBatch> {
         .collect();
 
     let mut batch = ImportBatch::new(ImportSource::OnePasswordCsv);
+    let mut seen_ids = BTreeSet::new();
     for (idx, record) in reader.records().enumerate() {
         let row = record.map_err(|e| ImportError::malformed("1Password CSV row", e))?;
-        let item = parse_1password_csv_row(idx, &headers, &row)?;
+        let mut item = parse_1password_csv_row(idx, &headers, &row)?;
+        let base_id = format!(
+            "1password-csv:{}",
+            csv_row_identity(&headers, &row, &item.vault_name)
+        );
+        let source_id = unique_source_id(&mut seen_ids, base_id);
+        set_import_source_id(&mut item.plaintext, &source_id);
         batch.push_item(item);
     }
     Ok(batch)
 }
 
+/// Stable identity of a CSV row from its identifying, non-secret columns
+/// (vault, title, type, username, URL), hashed so it carries no plaintext.
+fn csv_row_identity(headers: &[String], row: &csv::StringRecord, vault_name: &str) -> String {
+    let col = |names: &[&str]| -> String {
+        names
+            .iter()
+            .find_map(|target| {
+                let pos = headers.iter().position(|h| h == target)?;
+                row.get(pos).map(str::trim).filter(|v| !v.is_empty())
+            })
+            .unwrap_or_default()
+            .to_owned()
+    };
+    short_digest(&[
+        vault_name,
+        &col(&["title", "name"]),
+        &col(&["type", "category"]),
+        &col(&["username", "user"]),
+        &col(&["url", "website", "login_uri"]),
+    ])
+}
+
+#[allow(clippy::too_many_lines)] // Column mapping plus preservation of unmapped columns.
 fn parse_1password_csv_row(
     idx: usize,
     headers: &[String],
@@ -1620,19 +1999,43 @@ fn parse_1password_csv_row(
     }
 
     if let Some(u) = &url_raw
-        && let Some(binding) = normalize_url_binding(u, UrlMatchMode::Domain, None)
+        && let Some(binding) = preserve_url_binding(u, UrlMatchMode::Domain, None)
     {
         pt.urls.push(binding);
     }
 
+    // Columns the item's type has no field for are kept as custom fields.
+    let mut kept = Vec::new();
+    let keep = |kept: &mut Vec<CustomField>, label: &str, value: String, kind| {
+        kept.push(CustomField {
+            label: label.to_owned(),
+            value,
+            kind,
+        });
+    };
     match kind.as_str() {
         "#Note" => {
             pt.fields
                 .insert("text".into(), notes.unwrap_or_else(|| name.clone()));
+            if let Some(u) = username {
+                keep(&mut kept, "username", u, CustomFieldKind::Text);
+            }
+            if let Some(p) = password {
+                keep(&mut kept, "password", p, CustomFieldKind::Concealed);
+            }
+            if let Some(t) = totp_raw {
+                keep(&mut kept, "one-time password", t, CustomFieldKind::Totp);
+            }
         }
         "#Secret" => {
             if let Some(p) = password {
                 pt.fields.insert("value".into(), p);
+            }
+            if let Some(u) = username {
+                keep(&mut kept, "username", u, CustomFieldKind::Text);
+            }
+            if let Some(t) = totp_raw {
+                keep(&mut kept, "one-time password", t, CustomFieldKind::Totp);
             }
         }
         _ => {
@@ -1642,16 +2045,22 @@ fn parse_1password_csv_row(
             if let Some(p) = password {
                 pt.fields.insert("password".into(), p);
             }
-            if let Some(u) = pt.urls.first().map(|b| b.url.clone()) {
+            if let Some(u) = pt.urls.iter().find_map(|b| normalize_login_url(&b.url)) {
                 pt.fields.insert("url".into(), u);
             }
-            if let Some(t) = totp_raw.as_deref().and_then(normalize_totp) {
-                pt.fields.insert("totp".into(), t);
+            if let Some(raw) = totp_raw {
+                match normalize_totp(&raw) {
+                    Some(t) => {
+                        pt.fields.insert("totp".into(), t);
+                    }
+                    None => keep(&mut kept, "one-time password", raw, CustomFieldKind::Totp),
+                }
             }
         }
     }
 
-    let extra = extract_csv_extra_fields(headers, row);
+    let mut extra = kept;
+    extra.extend(extract_csv_extra_fields(headers, row));
     if !extra.is_empty() {
         pt.sections.push(CustomSection {
             title: "Imported Fields".into(),

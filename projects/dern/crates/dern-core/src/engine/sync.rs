@@ -254,15 +254,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     mut cursor,
                 } => {
                     let mut map: BTreeMap<(String, String), RawRecord> = cached_repo
-                        .map(|r| {
+                        .map_or_default(|r| {
                             r.records
                                 .iter()
                                 .map(|rec| {
                                     ((rec.collection.clone(), rec.rkey.clone()), rec.clone())
                                 })
                                 .collect()
-                        })
-                        .unwrap_or_default();
+                        });
                     for (col, rkey) in deleted {
                         map.remove(&(col, rkey));
                     }
@@ -297,7 +296,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         ))
     }
 
-    async fn sync_item_index_from_view(&self, view: &VaultView) -> Result<()> {
+    pub(super) async fn sync_item_index_from_view(&self, view: &VaultView) -> Result<()> {
         let entries: Vec<IndexedItemMeta> = view
             .latest
             .values()
@@ -1301,10 +1300,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(view.epoch() >= plan.new_epoch)
     }
 
-    async fn reencrypt_delta_items(
+    /// Re-encrypts every item in `items` not yet sealed from its current
+    /// source into `epoch`. Each write is create-only, so a version another
+    /// device of this account wrote meanwhile is never replaced: the vault is
+    /// synced again and the item re-encrypted on top of it. A record that
+    /// already holds exactly this re-encryption (a resumed rotation) counts
+    /// as written. Returns how many items were written, or stops early once
+    /// the vault is already in `epoch`.
+    pub(super) async fn reencrypt_delta_items(
         &self,
         vault: &VaultRef,
-        items: &BTreeMap<String, ViewItem>,
+        items: &mut BTreeMap<String, ViewItem>,
         epoch: u64,
         key: &VaultKey,
         flag_items: bool,
@@ -1312,38 +1318,115 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<usize> {
         let now = self.clock.now();
         let mut count = 0usize;
-        for (id, cur) in items {
-            let source = (cur.record.version, cur.record.digest());
-            if sealed_sources.get(id) == Some(&source) {
-                continue;
+        let ids: Vec<String> = items.keys().cloned().collect();
+        for id in ids {
+            let mut conflicts = 0usize;
+            loop {
+                let Some(cur) = items.get(&id).cloned() else {
+                    break;
+                };
+                let source = (cur.record.version, cur.record.digest());
+                if sealed_sources.get(&id) == Some(&source) {
+                    break;
+                }
+                let mut plaintext = cur.plaintext.clone();
+                plaintext.needs_rotation |=
+                    flag_items && !plaintext.deleted && !plaintext.kind.is_internal();
+                if flag_items {
+                    let _ = passkey::mark_passkey_needs_rotation(&mut plaintext);
+                }
+                let rec = item::seal(
+                    &SealItem {
+                        vault,
+                        item_id: &cur.record.item_id,
+                        epoch,
+                        key,
+                        version: next_version(cur.record.version)?,
+                        prev: Some(cur.record.digest()),
+                        created_at: Some(now),
+                        author: &self.author(),
+                    },
+                    self.me.device.signer(),
+                    &plaintext,
+                )?;
+                let rkey = crate::records::ItemRecord::rkey_for(&rec.item_id, rec.version);
+                let raw = Self::record(nsid::ITEM, rkey, &rec);
+                match self
+                    .put_record_if_match(vault, &raw, RecordPrecondition::MustNotExist)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(
+                        e @ Error::Port {
+                            port: "conflict", ..
+                        },
+                    ) => {
+                        if !self
+                            .holds_reencryption(vault, &raw.rkey, &rec, &cur, key, &plaintext)
+                            .await?
+                        {
+                            conflicts += 1;
+                            if conflicts > super::items::MAX_WRITE_CONFLICT_RETRIES {
+                                return Err(e);
+                            }
+                            let view = self.open_vault(vault).await?;
+                            if view.epoch() >= epoch {
+                                return Ok(count);
+                            }
+                            *items = merge_latest_items(Some(items), &view.latest);
+                            continue;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+                sealed_sources.insert(id.clone(), source);
+                count += 1;
+                break;
             }
-            let mut plaintext = cur.plaintext.clone();
-            plaintext.needs_rotation |=
-                flag_items && !plaintext.deleted && !plaintext.kind.is_internal();
-            if flag_items {
-                let _ = passkey::mark_passkey_needs_rotation(&mut plaintext);
-            }
-            let rec = item::seal(
-                &SealItem {
-                    vault,
-                    item_id: &cur.record.item_id,
-                    epoch,
-                    key,
-                    version: next_version(cur.record.version)?,
-                    prev: Some(cur.record.digest()),
-                    created_at: Some(now),
-                    author: &self.author(),
-                },
-                self.me.device.signer(),
-                &plaintext,
-            )?;
-            let rkey = crate::records::ItemRecord::rkey_for(&rec.item_id, rec.version);
-            self.put_record(vault, &Self::record(nsid::ITEM, rkey, &rec))
-                .await?;
-            sealed_sources.insert(id.clone(), source);
-            count += 1;
         }
         Ok(count)
+    }
+
+    /// Whether this account's repo already holds, at `rkey`, the
+    /// re-encryption `rec` stands for: the same item, epoch, version and
+    /// predecessor, decrypting under the new `key` to the same plaintext.
+    /// The record is still verified in full when the next view is built.
+    async fn holds_reencryption(
+        &self,
+        vault: &VaultRef,
+        rkey: &str,
+        rec: &crate::records::ItemRecord,
+        source: &ViewItem,
+        key: &VaultKey,
+        plaintext: &item::ItemPlaintext,
+    ) -> Result<bool> {
+        let records = match self
+            .net
+            .list_space_records_since(vault, &self.me.did, None, None)
+            .await?
+        {
+            RepoDelta::Full { records, .. } => records,
+            RepoDelta::Incremental { upserted, .. } => upserted,
+            RepoDelta::Unchanged { .. } => return Ok(false),
+        };
+        let Some(existing) = records
+            .iter()
+            .find(|r| r.collection == nsid::ITEM && r.rkey == rkey)
+            .and_then(|r| r.parse::<crate::records::ItemRecord>().ok())
+        else {
+            return Ok(false);
+        };
+        let source_digest = source.record.digest();
+        Ok(existing.vault == rec.vault
+            && existing.item_id == rec.item_id
+            && existing.epoch == rec.epoch
+            && existing.version == rec.version
+            && existing.author.did == self.me.did
+            && existing
+                .prev
+                .as_ref()
+                .is_some_and(|p| p.as_slice() == source_digest.as_slice())
+            && item::open(&existing, key).is_ok_and(|opened| opened == *plaintext))
     }
 
     pub(super) async fn execute_rotation_step(

@@ -25,6 +25,7 @@ use crate::view::VaultView;
 
 mod account;
 mod enterprise;
+mod import_check;
 mod items;
 mod passkeys;
 mod recovery;
@@ -37,8 +38,8 @@ mod tests;
 pub use account::RevokeOutcome;
 pub use enterprise::{AccountIndex, VaultMetaEntry};
 pub use items::{
-    CompactionReport, ItemConflict, ItemInput, OutboxConflict, OutboxFlushReport, ResolvedItem,
-    RichItemInput, VaultConfig,
+    BatchAttachment, BatchItem, BatchWrite, CompactionReport, ItemConflict, ItemInput,
+    OutboxConflict, OutboxFlushReport, ResolvedItem, RichItemInput, VaultConfig,
 };
 pub use passkeys::PasskeyEntry;
 pub use sync::{

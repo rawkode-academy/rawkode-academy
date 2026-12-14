@@ -314,6 +314,7 @@ impl DernClient {
             parse_import_async(data, source, password, keyfile_bytes, default_vault_name).await?;
         let options = ApplyOptions {
             destination: None,
+            destinations: BTreeMap::new(),
             allow_shared: false,
             duplicate_policy: duplicate_policy.into(),
             per_item_overrides: BTreeMap::new(),
