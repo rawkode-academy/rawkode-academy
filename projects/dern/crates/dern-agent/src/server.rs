@@ -14,7 +14,7 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as
 use dern_atproto::oauth::{GrantSink, OAuthGrant};
 use dern_atproto::{AtprotoNetwork, PlcResolver, Session, Xrpc, is_loopback_http};
 use dern_core::encoding::Bytes;
-use dern_core::engine::{Engine, RichItemInput};
+use dern_core::engine::{Engine, RichItemInput, UnopenedVaults};
 use dern_core::env_policy::{is_dern_var, validate_env};
 use dern_core::item::{CustomFieldKind, ItemType};
 use dern_core::passkey::{
@@ -520,6 +520,13 @@ pub trait AgentBackend: Send + Sync {
     async fn switch_profile(&mut self, did: &str) -> Result<()>;
     /// Lists vaults visible to the active account.
     async fn list_vaults(&self) -> Result<Vec<VaultSummary>>;
+    /// Resolves a vault name or `at:space/...` reference to one vault. A
+    /// vault that fails to open and may carry the name is an error, not a
+    /// vault to pass over.
+    async fn resolve_vault(&self, vault: &str) -> Result<VaultSummary> {
+        let _ = vault;
+        Err(AgentError::Unsupported("resolving a vault by name".into()))
+    }
     /// Searches the encrypted local item index.
     async fn search_items(
         &self,
@@ -669,13 +676,39 @@ impl<N: Network, T: TrustStore, C: Clock> EngineBackend<N, T, C> {
             return Ok(VaultRef::parse(arg)?);
         }
         let engine = self.engine()?;
-        let mut found = Vec::new();
+        let mut exact = Vec::new();
+        let mut folded = Vec::new();
+        let mut unopened = UnopenedVaults::default();
         for vault in engine.list_vaults().await? {
-            if let Ok(view) = engine.read_vault(&vault).await
-                && view.name.eq_ignore_ascii_case(arg)
-            {
-                found.push(vault);
+            match engine.read_vault(&vault).await {
+                Ok(view) => {
+                    if view.name == arg {
+                        exact.push(vault.clone());
+                    }
+                    if view.name.eq_ignore_ascii_case(arg) {
+                        folded.push(vault);
+                    }
+                }
+                // A vault that fails to open is not absent: passing over it
+                // would let whoever broke it hand its name to another vault.
+                Err(e) => {
+                    engine
+                        .note_unopened_vault(&mut unopened, &vault, e, |view| {
+                            view.name.eq_ignore_ascii_case(arg)
+                        })
+                        .await?;
+                }
             }
+        }
+        let mut found = if exact.is_empty() { folded } else { exact };
+        if let Some((vault, error)) =
+            unopened.blocking(&engine.identity().did, &found.iter().collect::<Vec<_>>())
+        {
+            // Not `NotFound`: callers may treat that as an absent secret.
+            return Err(AgentError::Protocol(format!(
+                "vault {vault} could not be opened ({error}), so a search by name \
+                 cannot rule it out; pass its at:space/... reference instead"
+            )));
         }
         match found.len() {
             0 => Err(AgentError::NotFound(format!("vault {arg:?}"))),
@@ -745,21 +778,17 @@ where
         let mut out = Vec::new();
         for v in vaults {
             if let Ok(view) = engine.read_vault(&v).await {
-                let role = view
-                    .log
-                    .members()
-                    .get(my_did)
-                    .map(|r| r.as_str().to_owned());
-                out.push(VaultSummary {
-                    vault: v.as_str().to_owned(),
-                    name: view.name.clone(),
-                    epoch: view.epoch(),
-                    role,
-                    item_count: view.items().len(),
-                });
+                out.push(vault_summary(&v, &view, my_did));
             }
         }
         Ok(out)
+    }
+
+    async fn resolve_vault(&self, vault: &str) -> Result<VaultSummary> {
+        let engine = self.engine()?;
+        let vault = self.resolve_vault_ref(vault).await?;
+        let view = engine.read_vault(&vault).await?;
+        Ok(vault_summary(&vault, &view, &engine.identity().did))
     }
 
     async fn search_items(
@@ -1103,6 +1132,20 @@ where
         if let Some(hook) = &self.on_zeroize {
             hook();
         }
+    }
+}
+
+fn vault_summary(vault: &VaultRef, view: &VaultView, my_did: &str) -> VaultSummary {
+    VaultSummary {
+        vault: vault.as_str().to_owned(),
+        name: view.name.clone(),
+        epoch: view.epoch(),
+        role: view
+            .log
+            .members()
+            .get(my_did)
+            .map(|r| r.as_str().to_owned()),
+        item_count: view.items().len(),
     }
 }
 
@@ -2297,6 +2340,15 @@ impl ServerConnHandles {
                 let vaults = rt.backend.list_vaults().await?;
                 AgentServer::touch_activity_state(&mut guard, self.clock.as_ref());
                 Ok(AgentResponse::Vaults { vaults })
+            }
+            AgentRequest::ResolveVault { vault } => {
+                let mut guard = self.state.lock().await;
+                let rt = guard.unlocked.as_mut().ok_or(AgentError::Locked)?;
+                let summary = rt.backend.resolve_vault(&vault).await?;
+                AgentServer::touch_activity_state(&mut guard, self.clock.as_ref());
+                Ok(AgentResponse::Vaults {
+                    vaults: vec![summary],
+                })
             }
             AgentRequest::SearchItems {
                 vault,

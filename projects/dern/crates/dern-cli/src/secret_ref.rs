@@ -1056,41 +1056,14 @@ async fn resolve_agent_vault(
         VaultRef::parse(vault_arg).map_err(|e| ResolveError::Other(e.into()))?;
         return Ok(vault_arg.to_owned());
     }
-    let vaults = client
-        .list_vaults()
-        .await
-        .map_err(|e| ResolveError::Other(e.into()))?;
-    let exact: Vec<&str> = vaults
-        .iter()
-        .filter(|v| v.name == vault_arg)
-        .map(|v| v.vault.as_str())
-        .collect();
-    if exact.len() == 1 {
-        return Ok(exact[0].to_owned());
-    }
-    if exact.len() > 1 {
-        return Err(ResolveError::Ambiguous(format!(
-            "several vaults named {:?}: {}",
-            sanitize_terminal(vault_arg),
-            exact.join(", ")
-        )));
-    }
-    let ci: Vec<&str> = vaults
-        .iter()
-        .filter(|v| v.name.eq_ignore_ascii_case(vault_arg))
-        .map(|v| v.vault.as_str())
-        .collect();
-    match ci.len() {
-        0 => Err(ResolveError::NotFound(format!(
-            "no vault named {:?}",
-            sanitize_terminal(vault_arg)
-        ))),
-        1 => Ok(ci[0].to_owned()),
-        _ => Err(ResolveError::Ambiguous(format!(
-            "several vaults match {:?}: {}",
-            sanitize_terminal(vault_arg),
-            ci.join(", ")
-        ))),
+    // The agent resolves the name itself, so that a vault it cannot open is
+    // an error rather than a vault left out of a listing.
+    match client.resolve_vault(vault_arg).await {
+        Ok(summary) => Ok(summary.vault),
+        Err(e) if matches!(e.code(), dern_agent::AgentErrorCode::NotFound) => Err(
+            ResolveError::NotFound(format!("no vault named {:?}", sanitize_terminal(vault_arg))),
+        ),
+        Err(e) => Err(ResolveError::Other(e.into())),
     }
 }
 

@@ -188,6 +188,24 @@ impl AgentClient {
         }
     }
 
+    /// Resolves a vault name or `at:space/...` reference to one vault. Fails,
+    /// rather than passing over it, when a vault that may carry the name
+    /// cannot be opened.
+    pub async fn resolve_vault(&mut self, vault: impl Into<String>) -> Result<VaultSummary> {
+        match self
+            .request(AgentRequest::ResolveVault {
+                vault: vault.into(),
+            })
+            .await?
+        {
+            AgentResponse::Vaults { mut vaults } if vaults.len() == 1 => Ok(vaults.remove(0)),
+            AgentResponse::Error { code, message } => Err(AgentError::from_wire(code, message)),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected response to ResolveVault: {other:?}"
+            ))),
+        }
+    }
+
     /// Searches the encrypted local item index.
     pub async fn search_items(
         &mut self,

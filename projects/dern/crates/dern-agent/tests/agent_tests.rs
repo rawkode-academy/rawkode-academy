@@ -3927,3 +3927,96 @@ async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
     srv.server.shutdown();
     srv.task.await.unwrap().unwrap();
 }
+
+/// A writer, or the host, makes Alice's own "Prod" fail to open on a device
+/// with no copy of it. Resolving "Prod" by name through the agent must fail
+/// rather than settle on Bob's vault of the same name and export its env.
+#[tokio::test]
+async fn agent_name_lookup_does_not_pass_over_a_vault_that_fails_to_open() {
+    let net = MemoryNetwork::new();
+    let alice_trust = MemoryTrust::default();
+    let (alice, _) = Engine::test_account(
+        net.client("did:plc:alice", "alice.test"),
+        alice_trust.clone(),
+        FixedClock(1_700_000_000),
+        "laptop",
+    )
+    .await
+    .unwrap();
+    let (bob, _) = Engine::test_account(
+        net.client("did:plc:bob", "bob.test"),
+        MemoryTrust::default(),
+        FixedClock(1_700_000_000),
+        "laptop",
+    )
+    .await
+    .unwrap();
+    alice
+        .confirm_account(&bob.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    bob.confirm_account(&alice.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    let prod = alice
+        .create_vault("Prod", SpacePolicy::Personal, None)
+        .await
+        .unwrap();
+    let bobs = bob
+        .create_vault("Prod", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    bob.share(
+        &bobs,
+        "did:plc:alice",
+        dern_core::membership::Role::Writer,
+        None,
+    )
+    .await
+    .unwrap();
+    alice.join_vault(&bobs, None).await.unwrap();
+    net.tamper(&prod, "did:plc:alice", |records| {
+        records.retain(|(collection, _), _| collection != dern_core::nsid::META);
+    });
+    alice_trust.purge_vault_data(&prod).await.unwrap();
+    let alice = Engine::new(
+        net.client("did:plc:alice", "alice.test"),
+        alice_trust,
+        FixedClock(1_700_000_000),
+        alice.identity().clone(),
+    );
+
+    let me = alice.identity().clone();
+    let mut contents = KeyringContents::fresh();
+    contents
+        .add_profile(AccountProfile::new(
+            "Personal",
+            "did:plc:alice",
+            Some(me.clone()),
+            DeviceState::Active {
+                did: "did:plc:alice".into(),
+                device: me.device.id(),
+            },
+            None,
+        ))
+        .unwrap();
+    let backend = EngineBackend::new(contents, alice);
+
+    let error = backend.resolve_vault("Prod").await.unwrap_err();
+    assert!(error.to_string().contains(prod.as_str()), "{error}");
+    assert_ne!(error.code(), dern_agent::AgentErrorCode::NotFound);
+    assert!(backend.env_for_vault("Prod").await.is_err());
+    assert!(
+        backend
+            .list_vaults()
+            .await
+            .unwrap()
+            .iter()
+            .all(|v| v.vault != prod.as_str()),
+        "the listing still leaves out what it cannot open"
+    );
+    assert_eq!(
+        backend.resolve_vault(bobs.as_str()).await.unwrap().vault,
+        bobs.as_str()
+    );
+}

@@ -1208,6 +1208,11 @@ pub enum AgentRequest {
     },
     /// List vaults accessible to the active profile.
     ListVaults,
+    /// Resolve a vault name or `at:space/...` reference to one vault.
+    ResolveVault {
+        /// Vault name or `at:space/...` reference.
+        vault: String,
+    },
     /// Search the encrypted local item index.
     SearchItems {
         /// Optional vault filter (`at:space/...` or vault name).
@@ -1338,6 +1343,10 @@ impl std::fmt::Debug for AgentRequest {
                 .field("did", did)
                 .finish(),
             Self::ListVaults => f.write_str("AgentRequest::ListVaults"),
+            Self::ResolveVault { vault } => f
+                .debug_struct("AgentRequest::ResolveVault")
+                .field("vault", vault)
+                .finish(),
             Self::SearchItems {
                 vault,
                 query,
@@ -1451,7 +1460,7 @@ impl Zeroize for AgentRequest {
                 vault.zeroize();
                 item.zeroize();
             }
-            Self::EnvForVault { vault } => vault.zeroize(),
+            Self::EnvForVault { vault } | Self::ResolveVault { vault } => vault.zeroize(),
             Self::CreatePasskey { vault, request } => {
                 vault.zeroize();
                 request.zeroize();

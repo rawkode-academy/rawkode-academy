@@ -427,11 +427,7 @@ async fn infer_bindings_via_ctx(
     item_arg: &str,
 ) -> Result<BTreeMap<String, String>> {
     if let Some(mut client) = ctx.agent_session().await? {
-        let vaults = client.list_vaults().await?;
-        let matched = vaults
-            .iter()
-            .find(|v| v.vault == vault_arg || v.name.eq_ignore_ascii_case(vault_arg))
-            .with_context(|| format!("vault {:?} not found", sanitize_terminal(vault_arg)))?;
+        let matched = client.resolve_vault(vault_arg).await?;
         let detail = client.get_item(&matched.vault, item_arg).await?;
         return infer_plugin_bindings(
             plugin,

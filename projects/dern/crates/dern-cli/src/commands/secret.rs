@@ -2170,6 +2170,16 @@ mod tests {
                     },
                 ])
             }
+            async fn resolve_vault(
+                &self,
+                vault: &str,
+            ) -> dern_agent::Result<dern_agent::VaultSummary> {
+                self.list_vaults()
+                    .await?
+                    .into_iter()
+                    .find(|v| v.name == vault)
+                    .ok_or_else(|| dern_agent::AgentError::NotFound(format!("vault {vault:?}")))
+            }
             async fn search_items(
                 &self,
                 vault: Option<&str>,
