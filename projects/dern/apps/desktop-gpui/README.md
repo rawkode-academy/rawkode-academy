@@ -28,9 +28,11 @@ Run the tests in a debug build: release builds do not record the debug
 selectors `window_paints_the_greeting` reads, so it is ignored there.
 
 `dern-gpui --smoke` prints `window opened` after the first frame and quits.
-`scripts/desktop-window-smoke.sh [binary]` runs it on headless Weston and on
+`scripts/desktop-window-smoke.sh [binary]` runs it on GNOME Shell
+(`--headless`, Wayland), KWin (`--virtual`, Wayland), headless Weston and
 Xvfb, each with Vulkan (lavapipe) and with GLES (llvmpipe), using Mesa from
-the dev shell.
+the dev shell. GNOME Shell and KWin come from the flake's locked nixpkgs and
+are built on first use. Set `GPUI_SMOKE_KEEP=1` to keep the logs.
 
 GPUI's renderer (wgpu) tries Vulkan, then GLES through EGL. It has no switch
 of its own, so to force GLES hide every Vulkan driver:
