@@ -138,7 +138,8 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
   before relying on a newly added passkey.
 - **No silent third-party TOFU.** External accounts require explicit
   out-of-band fingerprint confirmation (`dern anchor` or `_dern.<handle>` DNS
-  TXT) before keys are wrapped or shared vaults opened; confirmed contacts sync
+  TXT, for a handle you typed, never one from the DID document) before keys
+  are wrapped or shared vaults opened; confirmed contacts sync
   encrypted inside `.dern/contacts` / `.dern/index`.
 - **Cascading revocation & PDS withholding resistance.** Revoking a device
   transitively revokes every device it vouched for, and observed revocations
@@ -259,6 +260,7 @@ dern item detach Personal github <blob-id>
 # Sharing & key rotation
 dern vault share api-prod alice.example.com --role writer --ttl 30d --dns-trust
 dern vault join at:space/did:plc:.../academy.rawkode.dern.vault/... --trust did:plc:...#<fp>
+dern vault join at:space/did:plc:.../academy.rawkode.dern.vault/... --dns-trust --handle bob.example.com
 dern vault invite api-prod bob.example.com --role reader
 dern vault invite-link api-prod
 dern vault join-link "dern://join/..."

@@ -699,45 +699,48 @@ pub async fn resolve_account(engine: &DernEngine, arg: &str) -> Result<String> {
     Ok(dern_core::ports::Directory::resolve_handle(engine.network(), arg).await?)
 }
 
-/// Checks `_dern.<handle>` TXT records for an out-of-band root anchor
-/// matching `did` and its published anchor.
+/// The handle whose `_dern` TXT record may vouch for an account's root: only
+/// one the user typed. Handles listed in the DID document come from the same
+/// party that publishes the root, so their DNS is not an independent check.
+fn dns_anchor_handle(handle_hint: Option<&str>) -> Option<String> {
+    let handle = handle_hint?.trim().trim_start_matches('@');
+    (!handle.is_empty() && !handle.starts_with("did:")).then(|| handle.to_owned())
+}
+
+/// Checks the `_dern.<handle>` TXT record of the handle the user gave for an
+/// out-of-band root anchor matching `did` and its published anchor. Without
+/// such a handle there is nothing independent to check, so it returns `None`
+/// and the caller falls back to the fingerprint prompt.
 pub async fn check_dns_anchor(
     engine: &DernEngine,
     did: &str,
     handle_hint: Option<&str>,
 ) -> Result<Option<(String, TrustAnchor)>> {
-    let mut handles = Vec::new();
-    if let Some(h) = handle_hint
-        && !h.starts_with("did:")
-    {
-        handles.push(h.trim_start_matches('@').to_owned());
-    } else if let Ok(resolved) = engine.network().resolver().handles(did).await {
-        handles.extend(resolved);
-    }
+    let Some(handle) = dns_anchor_handle(handle_hint) else {
+        return Ok(None);
+    };
     let xrpc = Xrpc::new();
-    for handle in handles {
-        if let Some(dns_anchor) = resolve_dns_anchor(&xrpc, &handle).await? {
-            if dns_anchor.did != did {
-                bail!(
-                    "_dern.{} DNS TXT anchor names {}, expected {}",
-                    sanitize_terminal(&handle),
-                    sanitize_terminal(&dns_anchor.did),
-                    sanitize_terminal(did)
-                );
-            }
-            let published = engine.published_anchor(did).await?;
-            if dns_anchor != published {
-                bail!(
-                    "_dern.{} DNS TXT anchor ({}) does not match published root ({})",
-                    sanitize_terminal(&handle),
-                    dns_anchor,
-                    published
-                );
-            }
-            return Ok(Some((handle, dns_anchor)));
-        }
+    let Some(dns_anchor) = resolve_dns_anchor(&xrpc, &handle).await? else {
+        return Ok(None);
+    };
+    if dns_anchor.did != did {
+        bail!(
+            "_dern.{} DNS TXT anchor names {}, expected {}",
+            sanitize_terminal(&handle),
+            sanitize_terminal(&dns_anchor.did),
+            sanitize_terminal(did)
+        );
     }
-    Ok(None)
+    let published = engine.published_anchor(did).await?;
+    if dns_anchor != published {
+        bail!(
+            "_dern.{} DNS TXT anchor ({}) does not match published root ({})",
+            sanitize_terminal(&handle),
+            dns_anchor,
+            published
+        );
+    }
+    Ok(Some((handle, dns_anchor)))
 }
 
 /// Shows who an account is and, the first time, asks the user to confirm
@@ -777,12 +780,14 @@ pub async fn confirm_account_with_dns(
 }
 
 /// Confirms a vault's authority before joining: by `--trust`, by `--dns-trust`
-/// (`_dern.<handle>` TXT lookup), or else by showing its fingerprint and asking.
+/// (the `_dern.<handle>` TXT record of the owner's `handle`, as the user gave
+/// it), or else by showing its fingerprint and asking.
 pub async fn authority_anchor_with_dns(
     engine: &DernEngine,
     vault: &VaultRef,
     trust: Option<&str>,
     dns_trust: bool,
+    handle: Option<&str>,
 ) -> Result<Option<TrustAnchor>> {
     let authority = vault.authority();
     if let Some(trust) = trust {
@@ -800,7 +805,7 @@ pub async fn authority_anchor_with_dns(
         return Ok(None);
     }
     if dns_trust
-        && let Some((handle, dns_anchor)) = check_dns_anchor(engine, authority, None).await?
+        && let Some((handle, dns_anchor)) = check_dns_anchor(engine, authority, handle).await?
     {
         eprintln!(
             "Verified {} via _dern.{} DNS TXT anchor.",
@@ -864,9 +869,23 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        allow_insecure_local, format_fingerprint, parse_duration, sanitize_terminal,
-        sanitize_terminal_keep_newlines,
+        allow_insecure_local, dns_anchor_handle, format_fingerprint, parse_duration,
+        sanitize_terminal, sanitize_terminal_keep_newlines,
     };
+
+    /// Only a handle the user typed is checked for a `_dern` TXT anchor.
+    /// With a DID alone there is no independent domain to ask, so the
+    /// caller falls back to the fingerprint prompt.
+    #[test]
+    fn dns_anchors_come_only_from_handles_the_user_gave() {
+        assert_eq!(dns_anchor_handle(None), None);
+        assert_eq!(dns_anchor_handle(Some("did:plc:alice")), None);
+        assert_eq!(dns_anchor_handle(Some(" @ ")), None);
+        assert_eq!(
+            dns_anchor_handle(Some("@alice.example.com")).as_deref(),
+            Some("alice.example.com")
+        );
+    }
 
     proptest! {
         #[test]

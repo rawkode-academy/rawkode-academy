@@ -34,10 +34,15 @@ pub enum VaultCommand {
         /// of band. Without it, the fingerprint is shown and you are asked.
         #[arg(long)]
         trust: Option<String>,
-        /// Verify the owner's root anchor against `_dern.<handle>` DNS TXT
-        /// records before prompting.
+        /// Verify the owner's root anchor against the `_dern.<handle>` DNS
+        /// TXT record of `--handle` before prompting.
         #[arg(long)]
         dns_trust: bool,
+        /// The owner's handle, as you know it, for `--dns-trust`. Handles
+        /// from their DID document are not used: whoever could swap the
+        /// root could also list a domain of theirs there.
+        #[arg(long, requires = "dns_trust")]
+        handle: Option<String>,
     },
     /// Show a vault's members.
     Members {
@@ -344,10 +349,17 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             vault,
             trust,
             dns_trust,
+            handle,
         } => {
             let vault = VaultRef::parse(&vault)?;
-            let anchor =
-                authority_anchor_with_dns(&engine, &vault, trust.as_deref(), dns_trust).await?;
+            let anchor = authority_anchor_with_dns(
+                &engine,
+                &vault,
+                trust.as_deref(),
+                dns_trust,
+                handle.as_deref(),
+            )
+            .await?;
             let view = engine.join_vault(&vault, anchor.as_ref()).await?;
             println!(
                 "Joined \"{}\" ({} item(s)).",
