@@ -343,6 +343,16 @@ pub(crate) fn build_http_client(
         .map_err(|e| e.to_string())
 }
 
+/// The hardened client for requests to public hosts outside atproto, such
+/// as the website-icon service: it follows no redirect (the caller checks
+/// each one itself), ignores proxy variables, has timeouts, and its
+/// resolver refuses loopback, private, link-local and IPv4-mapped or
+/// translated addresses, so a name that resolves into the local network is
+/// never contacted.
+pub fn public_http_client() -> std::result::Result<reqwest::Client, String> {
+    build_http_client(false)
+}
+
 /// Reads an HTTP response body up to `max_bytes` as raw bytes to prevent OOM `DoS`.
 pub(crate) async fn read_bounded_bytes(
     what: &str,
