@@ -1516,11 +1516,17 @@ impl DernClient {
     /// 1. bump the generation, so no flow that started before publishes
     ///    an unlock or returns a secret;
     /// 2. drop the engine and the in-memory protection;
-    /// 3. cancel a pending OAuth sign-in, revoke a pending PDS purge
-    ///    session, and resolve every blocked set-up or sponsor approval as
-    ///    refused;
+    /// 3. cancel a pending OAuth sign-in (only on a client made with
+    ///    [`DernClient::with_session`]), revoke a pending PDS purge session,
+    ///    and resolve every blocked set-up or sponsor approval as refused;
     /// 4. (the clipboard wipe arrives with the clipboard sink);
     /// 5. release every mutex, then call the lock listener.
+    ///
+    /// A legacy client keeps a pending sign-in across a lock: the Flutter
+    /// app locks on every screen-off, also while set-up, re-authorization or
+    /// the purge sign-in waits in the browser, and cancels a sign-in itself
+    /// only from its cancel buttons. Cancelling it here would end those
+    /// flows on a screen-off, which they have always survived.
     pub(crate) async fn lock_holding(
         &self,
         mut unlocked: tokio::sync::MutexGuard<'_, Option<Unlocked>>,
@@ -1535,7 +1541,9 @@ impl DernClient {
             session.locked();
         }
         drop(unlocked);
-        self.cancel_pending_oauth();
+        if self.session.is_some() {
+            self.cancel_pending_oauth();
+        }
         self.lock_signal.notify_waiters();
         let pending_purge = self.pending_purge.lock().await.take();
         if let Some(pending) = pending_purge {
@@ -4018,6 +4026,50 @@ mod tests {
             .unwrap();
         let err = res.unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    /// The legacy client's lock fan-out leaves a sign-in waiting in the
+    /// browser alone, as it always has: Flutter locks on every screen-off,
+    /// also during set-up, and must not lose the sign-in to it. A client
+    /// made with `with_session` cancels it.
+    #[tokio::test]
+    async fn only_a_session_client_cancels_a_pending_sign_in_on_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().into_owned();
+        let legacy = DernClient::new(home.clone());
+        let lb = Loopback::bind().unwrap();
+        let port = lb.port();
+        let (rx, _guard) = legacy.register_pending_oauth(&lb, "s-legacy").unwrap();
+        let wait_task =
+            tokio::spawn(lb.wait_with_manual("s-legacy", Duration::from_secs(5), Some(rx)));
+        legacy.lock().await;
+        legacy.os_locked().await;
+        legacy
+            .submit_oauth_callback(format!(
+                "http://127.0.0.1:{port}/callback?code=c1&state=s-legacy"
+            ))
+            .expect("a legacy lock left the sign-in waiting");
+        assert_eq!(wait_task.await.unwrap().unwrap(), "code=c1&state=s-legacy");
+
+        let session = DernClient::with_session_clock(
+            home,
+            SessionConfiguration {
+                policy_default: None,
+                process: SessionProcess::App,
+            },
+            Arc::new(dern_session::ManualClock::new()),
+        );
+        let lb = Loopback::bind().unwrap();
+        let (rx, _guard) = session.register_pending_oauth(&lb, "s-session").unwrap();
+        let wait_task =
+            tokio::spawn(lb.wait_with_manual("s-session", Duration::from_secs(60), Some(rx)));
+        session.os_locked().await;
+        let error = tokio::time::timeout(Duration::from_secs(1), wait_task)
+            .await
+            .expect("a session lock ends the sign-in at once")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
     }
 
     #[tokio::test]

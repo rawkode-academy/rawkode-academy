@@ -413,10 +413,12 @@ impl DernClient {
     /// Locks, telling the lock listener `reason`. [`DernClient::lock`] is
     /// the same with [`LockReason::Explicit`]. Every lock runs, in order:
     /// the lock generation is bumped; the engine and the in-memory
-    /// protection are dropped; a pending OAuth sign-in is cancelled, a
-    /// pending PDS purge session revoked and every blocked set-up or
-    /// sponsor approval resolved as refused; then, with no Rust lock held,
-    /// the listener is called.
+    /// protection are dropped; a pending OAuth sign-in is cancelled (on a
+    /// client made with [`DernClient::with_session`] only: a legacy client
+    /// keeps it, so a screen-off during set-up does not end the browser
+    /// sign-in), a pending PDS purge session revoked and every blocked
+    /// set-up or sponsor approval resolved as refused; then, with no Rust
+    /// lock held, the listener is called.
     pub async fn lock_with_reason(&self, reason: LockReason) {
         self.lock_for(reason.into()).await;
     }
