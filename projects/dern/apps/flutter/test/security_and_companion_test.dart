@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:dern/bridge/dern_bridge.dart';
 import 'package:dern/bridge/models.dart';
+import 'package:dern/bridge/preview_bridge.dart';
 import 'package:dern/bridge/web_companion_bridge.dart';
 import 'package:dern/security/security_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -237,6 +239,28 @@ void main() {
       );
       expect(auth.isValidFor(ExportFormatKind.plaintextCsv, now: now), isTrue);
       expect(auth.isValidFor(ExportFormatKind.plaintextJson, now: now), isFalse);
+    });
+  });
+
+  group('PreviewBridge encrypted backups', () {
+    test('refuses to write or read a .dern-backup without real argon2id and AEAD', () async {
+      final bridge = PreviewBridge();
+      await bridge.unlock(const KeyringProtection.passphrase('preview-passphrase'));
+
+      await expectLater(
+        bridge.exportDernBackup('correct horse battery staple'),
+        throwsA(
+          isA<DernBridgeException>()
+              .having((e) => e.isUnsupportedInMode, 'isUnsupportedInMode', isTrue),
+        ),
+      );
+      await expectLater(
+        bridge.restoreDernBackup(
+          backupBytes: Uint8List.fromList(utf8.encode('{"format":"dern-backup"}')),
+          backupPassword: 'correct horse battery staple',
+        ),
+        throwsA(isA<DernBridgeException>()),
+      );
     });
   });
 }

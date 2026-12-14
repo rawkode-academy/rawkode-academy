@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../bridge/dern_bridge.dart';
 import '../bridge/item_templates.dart';
 import '../bridge/models.dart';
 import '../design_system/design_system.dart';
@@ -487,17 +488,21 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
                         : () async {
                             final reauth = backupNeedsPassphrase ? _backupReauthCtrl.text : null;
                             _backupReauthCtrl.clear();
-                            final bytes = await ctrl.bridge.exportDernBackup(
-                              _backupPassCtrl.text,
-                              reauthPassphrase: reauth,
-                            );
-                            final hdr = await ctrl.bridge.inspectDernBackup(
-                              bytes,
-                            );
-                            setState(() {
-                              _lastBackupBytes = bytes;
-                              _backupHeader = hdr;
-                            });
+                            try {
+                              final bytes = await ctrl.bridge.exportDernBackup(
+                                _backupPassCtrl.text,
+                                reauthPassphrase: reauth,
+                              );
+                              final hdr = await ctrl.bridge.inspectDernBackup(
+                                bytes,
+                              );
+                              setState(() {
+                                _lastBackupBytes = bytes;
+                                _backupHeader = hdr;
+                              });
+                            } on DernBridgeException catch (e) {
+                              ctrl.setError(e.message);
+                            }
                           },
                     icon: const Icon(Icons.archive_outlined),
                     label: const Text('Create .dern-backup'),

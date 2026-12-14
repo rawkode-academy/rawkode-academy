@@ -1885,7 +1885,6 @@ class PreviewBridge implements DernBridge {
     final parsed = _parseImportItems(
       data: data,
       source: source,
-      password: password,
       defaultVaultName: fallbackVault,
     );
     final existingNames = <String, _PreviewItem>{};
@@ -2000,7 +1999,6 @@ class PreviewBridge implements DernBridge {
     final parsed = _parseImportItems(
       data: data,
       source: source,
-      password: password,
       defaultVaultName: targetName,
     );
 
@@ -2077,47 +2075,19 @@ class PreviewBridge implements DernBridge {
     );
   }
 
+  /// The sandbox has no argon2id or AEAD, so it never writes a backup that
+  /// claims to be encrypted with them. Real backups come from the native app.
+  static const DernBridgeException _backupUnavailable = DernBridgeException(
+    'Encrypted .dern-backup files are only available in the native Dern app or CLI, not in the Preview Sandbox.',
+    code: 'unsupported',
+    isUnsupportedInMode: true,
+  );
+
   @override
   Future<Uint8List> exportDernBackup(String backupPassword, {String? reauthPassphrase}) async {
     _requireUnlocked();
     _requireCurrentSecret(reauthPassphrase);
-    if (backupPassword.length < 8) {
-      throw const DernBridgeException('Backup password must be at least 8 characters.');
-    }
-    final vaultsPayload = <Map<String, dynamic>>[];
-    for (final v in _activeProfileVaults) {
-      if (_travelModeEnabled && !_travelSafeVaults.contains(v.reference)) continue;
-      vaultsPayload.add(<String, dynamic>{
-        'name': v.name,
-        'items': v.items.values
-            .where((i) => !i.trashed)
-            .map((i) => <String, dynamic>{
-                  'name': i.name,
-                  'kind': i.kind,
-                  'fields': i.fields.map((f) => f.toJson()).toList(),
-                  'notes': i.notes,
-                  'tags': i.tags,
-                })
-            .toList(),
-      });
-    }
-    final plaintext = utf8.encode(jsonEncode(<String, dynamic>{'vaults': vaultsPayload}));
-    final salt = Csprng.bytes(16);
-    final sealed = _xorKeystream(Uint8List.fromList(plaintext), backupPassword, salt);
-    final mac = Hmac(sha256, utf8.encode(backupPassword)).convert(<int>[...salt, ...sealed]).bytes;
-
-    final envelope = <String, dynamic>{
-      'format': 'dern-backup',
-      'version': 1,
-      'createdAt': _nowSecs(),
-      'accountDid': _activeDid,
-      'kdf': 'argon2id-v19',
-      'cipher': 'xchacha20-poly1305',
-      'salt': base64UrlEncode(salt),
-      'ciphertext': base64UrlEncode(sealed),
-      'mac': base64UrlEncode(mac),
-    };
-    return Uint8List.fromList(utf8.encode(jsonEncode(envelope)));
+    throw _backupUnavailable;
   }
 
   @override
@@ -2717,7 +2687,6 @@ class PreviewBridge implements DernBridge {
       _parseImportItems({
     required Uint8List data,
     required ImportSourceFormat source,
-    String? password,
     required String defaultVaultName,
   }) {
     final warnings = <ImportWarningInfo>[];
@@ -2725,47 +2694,7 @@ class PreviewBridge implements DernBridge {
     final text = utf8.decode(data, allowMalformed: true).trim();
 
     if (source == ImportSourceFormat.dernBackup) {
-      final env = jsonDecode(text) as Map<String, dynamic>;
-      if (env['format'] != 'dern-backup') {
-        throw const DernBridgeException('Invalid .dern-backup header.');
-      }
-      final pw = password ?? '';
-      if (pw.isEmpty) {
-        throw const DernBridgeException('Enter the backup password to unlock .dern-backup.');
-      }
-      final salt = base64Url.decode(env['salt'] as String);
-      final ct = base64Url.decode(env['ciphertext'] as String);
-      final mac = base64Url.decode(env['mac'] as String);
-      final expectedMac = Hmac(sha256, utf8.encode(pw)).convert(<int>[...salt, ...ct]).bytes;
-      if (!_ctBytesEq(mac, expectedMac)) {
-        throw const DernBridgeException('Wrong backup password or tampered archive.');
-      }
-      final plain = _xorKeystream(Uint8List.fromList(ct), pw, Uint8List.fromList(salt));
-      final body = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
-      final vaults = body['vaults'] as List<dynamic>? ?? const <dynamic>[];
-      for (final v in vaults) {
-        final vMap = v as Map<String, dynamic>;
-        final rawVName = (vMap['name'] as String?)?.trim();
-        final vName = (rawVName != null && rawVName.isNotEmpty)
-            ? rawVName
-            : defaultVaultName;
-        for (final rawItem in (vMap['items'] as List<dynamic>? ?? const <dynamic>[])) {
-          final m = rawItem as Map<String, dynamic>;
-          entries.add((
-            vaultName: vName,
-            item: RichItemInput(
-              name: m['name'] as String? ?? 'Restored Item',
-              kind: m['kind'] as String? ?? '#Secret',
-              fields: (m['fields'] as List<dynamic>? ?? const <dynamic>[])
-                  .map((f) => ItemField.fromJson(f as Map<String, dynamic>))
-                  .toList(),
-              notes: m['notes'] as String?,
-              tags: (m['tags'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
-            ),
-          ));
-        }
-      }
-      return (entries: entries, warnings: warnings);
+      throw _backupUnavailable;
     }
 
     if (source == ImportSourceFormat.dotEnv) {
@@ -2914,31 +2843,6 @@ class PreviewBridge implements DernBridge {
     }
     cols.add(buf.toString());
     return cols;
-  }
-
-  static Uint8List _xorKeystream(Uint8List input, String password, Uint8List salt) {
-    final key = sha256.convert(<int>[...utf8.encode(password), ...salt]).bytes;
-    final out = Uint8List(input.length);
-    var counter = 0;
-    var offset = 0;
-    while (offset < input.length) {
-      final block = sha256.convert(<int>[...key, (counter >> 8) & 0xff, counter & 0xff]).bytes;
-      for (var i = 0; i < block.length && offset < input.length; i++) {
-        out[offset] = input[offset] ^ block[i];
-        offset++;
-      }
-      counter++;
-    }
-    return out;
-  }
-
-  static bool _ctBytesEq(List<int> a, List<int> b) {
-    if (a.length != b.length) return false;
-    var diff = 0;
-    for (var i = 0; i < a.length; i++) {
-      diff |= a[i] ^ b[i];
-    }
-    return diff == 0;
   }
 
   static String _computeAuditHash({
