@@ -94,8 +94,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             None => AccountIndex::default(),
         };
         if has_index && !travel.enabled {
+            // Vaults marked unsafe here whose mark never reached the index
+            // stay unsafe; the index is only a copy of the other devices'.
             let mut next_travel = travel.clone();
-            next_travel.policy = TravelModePolicy::from_account_index(&index);
+            next_travel.mark_synced(&index);
+            next_travel.adopt_synced_policy(TravelModePolicy::from_account_index(&index));
             next_travel.updated_at = self.clock.now();
             self.trust.save_travel_state(&next_travel).await?;
         }
@@ -129,11 +132,29 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     .or_insert_with(|| fp.clone());
             }
         }
+        let travel = read_travel_state(&self.trust).await?;
+        if !travel.enabled && !travel.unsynced_unsafe.is_empty() && self.me.kind == DeviceKind::Full
+        {
+            // Try to publish the unsafe marks made offline; they stay
+            // applied here either way.
+            for v in &travel.unsynced_unsafe {
+                index
+                    .vault_meta
+                    .entry(v.to_string())
+                    .or_default()
+                    .safe_for_travel = false;
+            }
+            match self.push_account_index(&index).await {
+                Ok(_) | Err(Error::Port { .. } | Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         Ok(index)
     }
 
     /// Writes `index` into the encrypted `dern.index` item in this account's
-    /// Personal vault and updates local `known_vaults`.
+    /// Personal vault and updates local `known_vaults`. Vaults this device
+    /// marked unsafe while the index was out of reach are written as unsafe.
     pub async fn push_account_index(&self, index: &AccountIndex) -> Result<ItemRecord> {
         if self.me.kind != DeviceKind::Full {
             return Err(Error::NotAuthorized(
@@ -146,14 +167,21 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let now = self.clock.now();
         let mut to_save = index.clone();
         to_save.updated_at = now;
+        for v in &travel.unsynced_unsafe {
+            to_save
+                .vault_meta
+                .entry(v.to_string())
+                .or_default()
+                .safe_for_travel = false;
+        }
         for v in &to_save.known_vaults {
             if travel.is_vault_accessible(v) {
                 self.trust.remember_vault(v).await?;
             }
         }
         if !travel.enabled {
-            let mut next_travel = travel;
-            next_travel.policy = TravelModePolicy::from_account_index(&to_save);
+            let mut next_travel = travel.clone();
+            next_travel.adopt_synced_policy(TravelModePolicy::from_account_index(&to_save));
             next_travel.updated_at = now;
             self.trust.save_travel_state(&next_travel).await?;
         }
@@ -171,7 +199,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
         });
         plaintext.updated_at = now;
-        self.write_version(&view, item_id, &plaintext).await
+        let record = self.write_version(&view, item_id, &plaintext).await?;
+        if !travel.unsynced_unsafe.is_empty() {
+            let mut after = read_travel_state(&self.trust).await?;
+            after.mark_synced(&to_save);
+            self.trust.save_travel_state(&after).await?;
+        }
+        Ok(record)
     }
 
     // ─── Machines ───────────────────────────────────────────────────────────
@@ -251,7 +285,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 vault: vault.to_string(),
             });
         }
-        state.policy.set_safe(vault, safe);
+        state.mark(vault, safe);
         state.updated_at = self.clock.now();
         self.trust.save_travel_state(&state).await?;
 

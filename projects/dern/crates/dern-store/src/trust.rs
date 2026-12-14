@@ -5310,6 +5310,7 @@ mod tests {
             policy: TravelModePolicy::from_safe_vaults([safe_v.clone()]),
             updated_at: 500,
             enabled_at: Some(500),
+            ..TravelModeState::default()
         };
         let purged = store.enable_travel_mode_and_purge(&state).await.unwrap();
         assert_eq!(purged, vec![work_v.clone()]);

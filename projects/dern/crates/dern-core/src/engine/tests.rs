@@ -6173,3 +6173,50 @@ async fn crls_are_signed_by_the_account_root_key() {
     // Another account's keys cannot sign this account's CRL.
     assert!(alice.issue_crl(&bob_account, 60).await.is_err());
 }
+
+#[tokio::test]
+async fn travel_mark_made_offline_survives_the_next_index_sync() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let work_v = alice
+        .create_vault("Work", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    let travel_v = alice
+        .create_vault("Travel", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .set_vault_safe_for_travel(&work_v, true)
+        .await
+        .unwrap();
+    alice
+        .set_vault_safe_for_travel(&travel_v, true)
+        .await
+        .unwrap();
+
+    // Marking Work unsafe while offline saves only the local flag.
+    net.set_unreachable(true);
+    let _ = alice.set_vault_safe_for_travel(&work_v, false).await;
+    net.set_unreachable(false);
+    assert!(!alice.is_vault_safe_for_travel(&work_v).await.unwrap());
+
+    // A later sync (as `dern vault list` runs) keeps Work unsafe here and
+    // publishes the mark to the index.
+    let index = alice.sync_account_index().await.unwrap();
+    assert!(!alice.is_vault_safe_for_travel(&work_v).await.unwrap());
+    assert!(!index.vault_meta[work_v.as_str()].safe_for_travel);
+    assert!(
+        alice
+            .travel_status()
+            .await
+            .unwrap()
+            .unsynced_unsafe
+            .is_empty()
+    );
+    assert!(!alice.sync_account_index().await.unwrap().vault_meta[work_v.as_str()].safe_for_travel);
+
+    let report = alice.enable_travel_mode().await.unwrap();
+    assert!(report.purged_vaults.contains(&work_v));
+    assert_eq!(report.retained_vaults, vec![travel_v]);
+}
