@@ -1430,6 +1430,99 @@ fn kdbx_rejects_inner_payload_and_attachment_limits() {
 }
 
 #[test]
+fn kdbx_rejects_payloads_that_inflate_past_the_limit() {
+    const MIB: usize = 1024 * 1024;
+    let limits = ImportLimits {
+        max_total_decompressed_bytes: MIB as u64,
+        ..ImportLimits::default()
+    };
+    let password = composite_key(Some("pw"), None);
+    let inflated_past_limit = |result: Result<_, ImportError>| {
+        matches!(
+            result,
+            Err(ImportError::Security {
+                what: "kdbx decompressed size",
+                ..
+            })
+        )
+    };
+
+    // KDBX4: a few KiB of gzip that inflates to 4 MiB of inner payload.
+    let mut padded_payload = kdbx4_sample_inner_payload();
+    padded_payload.extend(std::iter::repeat_n(b' ', 4 * MIB));
+    let kdbx4_bomb = build_kdbx4_custom(
+        TestOuterCipher::ChaCha20,
+        true,
+        TestKdbx4Kdf::Argon2id,
+        1,
+        u64::from(Argon2Params::MIN_M_COST) * 1024,
+        1,
+        password,
+        padded_payload,
+    );
+    assert!(kdbx4_bomb.len() < 64 * 1024);
+    assert!(inflated_past_limit(import_kdbx_with_limits(
+        &kdbx4_bomb,
+        &KdbxCredentials::with_password("pw"),
+        &limits,
+    )));
+    // A wrong password is still reported as a wrong password.
+    assert!(matches!(
+        import_kdbx_with_limits(
+            &kdbx4_bomb,
+            &KdbxCredentials::with_password("wrong"),
+            &limits
+        ),
+        Err(ImportError::Decrypt(_))
+    ));
+    // Under the default limits the same file opens.
+    assert!(import_kdbx(&kdbx4_bomb, &KdbxCredentials::with_password("pw")).is_ok());
+
+    // KDBX3: an uncompressed payload whose Meta/Binaries entry inflates to
+    // 4 MiB, its base64 starting with a character reference.
+    let mut binary_gzip = GzEncoder::new(Vec::new(), Compression::default());
+    binary_gzip.write_all(&vec![0u8; 4 * MIB]).unwrap();
+    let binary_base64 = BASE64_STD.encode(binary_gzip.finish().unwrap());
+    let escaped_base64 = format!(
+        "&#{};{}",
+        u32::from(binary_base64.as_bytes()[0]),
+        &binary_base64[1..]
+    );
+    let root_uuid = BASE64_STD.encode([0xC1u8; 16]);
+    for cipher in [TestOuterCipher::Aes256Cbc, TestOuterCipher::TwofishCbc] {
+        let kdbx3_bomb = build_kdbx3_custom(
+            cipher,
+            false,
+            TestInnerCipher::Salsa20,
+            1,
+            password,
+            |_, _| {
+                format!(
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<KeePassFile>
+  <Meta>
+    <DatabaseName>Bomb</DatabaseName>
+    <Binaries>
+      <Binary ID="0" Compressed="True">
+        {escaped_base64}
+      </Binary>
+    </Binaries>
+  </Meta>
+  <Root><Group><UUID>{root_uuid}</UUID><Name>Bomb</Name></Group></Root>
+</KeePassFile>"#
+                )
+            },
+        );
+        assert!(kdbx3_bomb.len() < 64 * 1024);
+        assert!(inflated_past_limit(import_kdbx_with_limits(
+            &kdbx3_bomb,
+            &KdbxCredentials::with_password("pw"),
+            &limits,
+        )));
+    }
+}
+
+#[test]
 fn kdbx_rejects_malformed_variant_dictionary() {
     // Malformed VariantDictionary integer lengths rejected cleanly without panic.
     let mut bad_vd = Vec::new();

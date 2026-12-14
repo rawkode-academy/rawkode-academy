@@ -95,6 +95,10 @@ spki = "0.8"
 sec1 = "0.8"
 vsss-rs = { version = "6", default-features = false, features = ["std", "zeroize"] }
 keepass = { version = "0.18", default-features = false }
+# The same Argon2 and Twofish implementations keepass uses, for the bounded
+# KDBX payload check in dern-import that runs before keepass opens a file.
+rust_argon2 = { package = "rust-argon2", version = "3.0" }
+twofish = "0.7"
 totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
 
 [workspace.lints.rust]

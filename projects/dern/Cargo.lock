@@ -1352,6 +1352,7 @@ dependencies = [
  "proptest",
  "quick-xml",
  "rand 0.8.8",
+ "rust-argon2",
  "salsa20 0.10.2",
  "serde",
  "serde_json",
@@ -1359,6 +1360,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "twofish 0.7.1",
  "url",
  "zeroize",
  "zip 9.9.0",
@@ -2459,7 +2461,7 @@ dependencies = [
  "serde",
  "sha2 0.11.3",
  "thiserror",
- "twofish",
+ "twofish 0.8.0",
  "uuid",
  "zeroize",
 ]
@@ -5017,6 +5019,15 @@ dependencies = [
  "turso_sdk_kit",
  "turso_sdk_kit_macros",
  "turso_sync_engine",
+]
+
+[[package]]
+name = "twofish"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a78e83a30223c757c3947cd144a31014ff04298d8719ae10d03c31c0448c8013"
+dependencies = [
+ "cipher 0.4.4",
 ]
 
 [[package]]
