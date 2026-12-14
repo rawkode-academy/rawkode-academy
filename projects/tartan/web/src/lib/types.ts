@@ -99,8 +99,35 @@ export interface IssueMove {
 	changed: boolean;
 }
 
+/** One tool installed in the chosen scope and permitted for the current caller. */
+export interface InstalledTool {
+	extension: string;
+	version: string;
+	pin: string;
+	name: string;
+	description: string | null;
+	access: "read" | "participate" | "write";
+	input: Record<string, unknown>;
+	output: unknown;
+}
+
+/** Direct path ownership using the currently applied project map, with up to ten examples. */
+export interface ProjectImpact {
+	sha: string;
+	projectMapCommit: string | null;
+	changedPaths: number;
+	projects: Array<Pick<ProjectInfo, "name" | "root"> & {
+		displayName: string | null;
+		group: string | null;
+		files: { count: number; paths: string[] };
+	}>;
+	unassigned: { count: number; paths: string[] };
+}
+
 /** A cuenv project of a repository (spec monorepo-projects). */
 export interface ProjectInfo {
+	/** Latest open count reported by the project's enabled installations. */
+	open_issues?: number;
 	displayName?: string;
 	group?: string;
 	/** Its cuenv name, which addresses it. */

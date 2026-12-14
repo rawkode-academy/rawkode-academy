@@ -214,6 +214,24 @@ test.each([
 	expect(wrapper.text()).toContain(second);
 });
 
+test("a change links to affected projects and shows files outside their roots", async () => {
+	const state = sampleState();
+	state.orgs.get("acme")!.repos.get("api")!.projects = ["docs", "src"].map((root) => ({
+		name: root, displayName: root.toUpperCase(), group: "Academy", root, sha: tip!.sha, installations: [],
+	}));
+	const { calls } = gateway(state);
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${tip!.sha}`);
+	await settleUntil(() => wrapper.find("[data-testid=project-impact]").exists());
+	const impact = wrapper.get("[data-testid=project-impact]");
+	expect(impact.text()).toContain("DOCS");
+	expect(impact.text()).not.toContain("SRC");
+	expect(impact.text()).toContain("1 outside projects");
+	expect(impact.get("a").attributes("href")).toBe("/acme/api/-/p/docs");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/commits/${tip!.sha}/impact`);
+	wrapper.unmount();
+});
+
 test("a project overview scopes the files and history to its current directory", async () => {
 	const state = sampleState();
 	state.orgs.get("acme")!.repos.get("api")!.projects = ["docs", "src"].map((root) => ({

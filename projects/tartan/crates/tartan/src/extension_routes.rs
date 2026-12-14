@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::routing::get;
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tartan_extensions::contributions::{Right, SlotKind, SlotScope};
 use tartan_extensions::{Contributes, SLOT_CATALOGUE};
 use tartan_forge::{
@@ -87,16 +87,56 @@ async fn installed_manifest(
         return Ok(None);
     };
     let manifest = std::sync::Arc::new(package.manifest);
-    // Only reuse a manifest proven to match this installation's package.
-    if package.digest == installation.digest {
-        state
-            .access
-            .manifests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, manifest.clone());
+    // Never advertise a tool from a package that isn't the installed binary.
+    if package.digest != installation.digest {
+        return Err(ApiError::Conflict(
+            "installed package digest changed".to_owned(),
+        ));
     }
+    state
+        .access
+        .manifests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, manifest.clone());
     Ok(Some(manifest))
+}
+
+/// Discover tools only from enabled installations in this scope. Reuse the actor's
+/// access rules, including the conservative default for tools without an access declaration.
+pub(crate) async fn tools(
+    state: &GatewayState,
+    principal: &Principal,
+    repo: &NodeInfo,
+    project: Option<ProjectInfo>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let Json(installations) = list_on_repo(state, repo, project).await?;
+    let level = Right::level(&principal.rights.names());
+    let mut result = Vec::new();
+    for installation in installations {
+        let Some(manifest) = installed_manifest(state, &installation).await? else {
+            continue;
+        };
+        let Some(tools) = manifest["contributes"]["tools"].as_array() else {
+            continue;
+        };
+        for tool in tools {
+            let access = Right::tool_access(tool);
+            if access <= level {
+                result.push(json!({
+                    "extension": installation.extension_id,
+                    "version": installation.version,
+                    "pin": format!("{}.{}", installation.installation_id, installation.digest),
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "access": access.as_str(),
+                    "input": tool["input"],
+                    "output": tool["output"],
+                }));
+            }
+        }
+    }
+    Ok(Json(result))
 }
 
 /// The access an installation's manifest declares for the tool or action `name`: a tool's
@@ -180,20 +220,45 @@ fn body<T: for<'de> Deserialize<'de>>(input: Value, call: &str) -> Result<T, Api
         .map_err(|error| ApiError::BadRequest(format!("the {call} body: {error}")))
 }
 
-/// Calls an installation of the repository (`project` `""`) or of one of its projects: `call`
-/// is `tools`, `render` or `actions`, and `name` the tool, the contribution (page or slot
-/// contribution) or the action.
-#[allow(clippy::too_many_arguments)]
+/// A manifest entry to invoke. External tool callers can bind the operation to the
+/// installation they discovered. The actor checks the pin under the execution lock.
+pub(crate) struct Operation<'a> {
+    pub kind: &'a str,
+    pub name: String,
+    pub pin: Option<String>,
+}
+
+impl Operation<'static> {
+    /// An internal call to a tool on the current installation.
+    pub fn tool(name: &str) -> Self {
+        Self {
+            kind: "tools",
+            name: name.into(),
+            pin: None,
+        }
+    }
+}
+
+/// Calls a tool, renderer or action on a repository or project installation.
 pub(crate) async fn call_extension(
     state: &GatewayState,
     repo: &NodeInfo,
     project: &str,
     extension: &str,
-    call: &str,
-    name: String,
+    operation: Operation<'_>,
     input: Value,
     principal: &Principal,
 ) -> Result<Json<Value>, ApiError> {
+    let Operation {
+        kind: call,
+        name,
+        pin,
+    } = operation;
+    if pin.is_some() && call != "tools" {
+        return Err(ApiError::BadRequest(
+            "only tool calls accept tool_pin".to_owned(),
+        ));
+    }
     // The extension actor runs a tool only when its declared access is within the caller's
     // rights: someone who may only read calls `read` tools, run read-only, and a participant
     // also `participate` tools (design D4, *Rights*).
@@ -233,6 +298,7 @@ pub(crate) async fn call_extension(
         "tools" => {
             handle
                 .send(CallTool {
+                    pin,
                     tool: name,
                     args: input,
                     viewer,

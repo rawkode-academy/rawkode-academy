@@ -483,6 +483,23 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		if (extSeg === "activity" && extension === undefined) return json(200, answerActivity(SAMPLE_ACCOUNTS.alice, url.searchParams));
 		if (extSeg === "signatures") return json(200, repoEntry.branches);
 		if (extSeg === "config" && extension === "status") return json(200, repoEntry.config);
+		if (extSeg === "commits" && extension && call === "impact" && method === "GET") {
+			const projects = [...(repoEntry.projects ?? [])].sort((a, b) => b.root.length - a.root.length);
+			const detail = answerCode(["commit", extension], url.searchParams) as import("./code.ts").CommitDetail;
+			const groups = new Map<string, string[]>();
+			for (const { path } of detail.stats) {
+				const owner = projects.find((p) => !p.root || path.startsWith(`${p.root}/`))?.name ?? "";
+				const files = groups.get(owner) ?? [];
+				files.push(path);
+				groups.set(owner, files);
+			}
+			const sample = (paths: string[] = []) => ({ count: paths.length, paths: paths.slice(0, 10) });
+			return json(200, {
+				sha: extension, projectMapCommit: projects[0]?.sha, changedPaths: detail.stats.length,
+				projects: projects.filter((p) => groups.has(p.name)).map((p) => ({ ...p, files: sample(groups.get(p.name)) })),
+				unassigned: sample(groups.get("")),
+			});
+		}
 		if (extSeg === "commits" && extension !== undefined && call === "signature") {
 			const result = repoEntry.commits.get(extension);
 			if (!result) throw notFound(`commit ${extension}`);

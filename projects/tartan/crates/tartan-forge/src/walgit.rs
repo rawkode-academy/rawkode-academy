@@ -340,6 +340,16 @@ impl GitHost for WalgitClient {
         .await?
     }
 
+    async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, commit) = (self.token.clone(), commit.to_owned());
+        tokio::task::spawn_blocking(move || {
+            cache.changed_paths(&key, &url, token.as_deref(), &commit)
+        })
+        .await?
+    }
+
     async fn search(
         &self,
         owner: &str,

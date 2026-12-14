@@ -7,6 +7,8 @@ import { css } from "styled-system/css";
 import { tabs as tabsRecipe } from "styled-system/recipes";
 import { Badge, Button, Picker, Popover } from "../components/ds/index.ts";
 import type { Option } from "../components/ds/types.ts";
+import AgentSetup from "../components/AgentSetup.vue";
+import ProjectMap from "../components/projects/ProjectMap.vue";
 import ProjectIndex from "../components/projects/ProjectIndex.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
 import Avatar from "../components/ds/Avatar.vue";
@@ -261,6 +263,7 @@ const styles = {
 					<span v-if="focused" :class="styles.switcher" data-testid="project-switcher">
 						<Picker v-model="switched" :options="switcherOptions" label="Project" width="22rem" />
 					</span>
+					<AgentSetup v-if="!settings.sandbox" :org="props.org" :repo="props.repo" :project="project" />
 					<Popover v-if="info.data.value" v-model:open="cloneOpen" title="Clone" align="end" width="26rem">
 						<template #trigger>
 							<Button size="sm" variant="outline" icon="download" icon-end="chevron-down">Clone</Button>
@@ -335,7 +338,10 @@ const styles = {
 				<div :class="styles.commands"><CommandMenu :org="props.org" :repo="scope" /></div>
 			</div>
 		</header>
-		<ProjectIndex v-if="props.overview && focused" :org="props.org" :repo="props.repo" :projects="projectList" />
+		<template v-if="props.overview && focused">
+			<ProjectMap v-if="projectList[0]?.sha" :org="props.org" :repo="props.repo" :sha="projectList[0].sha" />
+			<ProjectIndex :org="props.org" :repo="props.repo" :projects="projectList" />
+		</template>
 		<RepoOverview v-else-if="props.overview" />
 		<RouterView v-else />
 		<PageDialog />

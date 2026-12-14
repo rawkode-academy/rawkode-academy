@@ -40,12 +40,67 @@ pub enum Command {
     Token(TokenArgs),
     /// Manage the forge's groups and repositories.
     Repo(RepoArgs),
+    /// Serve this repository's tools over Model Context Protocol (stdio, read-only by default).
+    Mcp(McpArgs),
+    /// Read a resumable page of events as JSON.
+    Events(EventsArgs),
     /// Resolve and verify ATProto identities.
     Identity(IdentityArgs),
     /// Sign and verify Git objects with ATProto records; set up Git; manage the queue.
     Sign(Box<SignArgs>),
     /// Operator commands that reach the forge's actors directly.
     Admin(AdminArgs),
+}
+
+/// A fixed target for non-interactive consumers. These commands never use a person's session.
+#[derive(Debug, Args)]
+pub struct Target {
+    /// Repository path, such as rawkode-academy or acme/platform.
+    pub repo: String,
+    /// The forge's origin (default: TT_FORGE, then the default forge).
+    #[arg(long)]
+    pub forge: Option<String>,
+    /// Scope extension discovery and calls to this stable cuenv project name.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Read a Tartan access token from this environment variable. Otherwise use public access.
+    #[arg(long, value_name = "VARIABLE")]
+    pub token_env: Option<String>,
+}
+
+/// `tt mcp` options.
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Repository, forge, project and caller.
+    #[command(flatten)]
+    pub target: Target,
+    /// Permit one mutating tool, for example issues.tartan.rawkode.academy/comment.
+    /// Repeat for multiple tools. The token must independently have permission.
+    #[arg(long, value_name = "EXTENSION/TOOL", requires = "token_env")]
+    pub allow_write: Vec<String>,
+}
+
+/// `tt events` options.
+#[derive(Debug, Args)]
+pub struct EventsArgs {
+    /// Repository, forge, project and caller.
+    #[command(flatten)]
+    pub target: Target,
+    /// Read this installation's event metadata instead of the repository log.
+    #[arg(long)]
+    pub extension: Option<String>,
+    /// Resume from this event source, with --after.
+    #[arg(long, requires = "after")]
+    pub source: Option<String>,
+    /// Last processed sequence number.
+    #[arg(long, requires = "source", conflicts_with = "latest")]
+    pub after: Option<u64>,
+    /// Start at the newest window instead of the start of history.
+    #[arg(long)]
+    pub latest: bool,
+    /// Page size from 1 to 100.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=100))]
+    pub limit: u32,
 }
 
 /// Which OAuth client signing uses.
@@ -394,7 +449,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "login", "logout", "status", "token", "repo", "identity", "sign", "admin"
+                "login", "logout", "status", "token", "repo", "mcp", "events", "identity", "sign",
+                "admin"
             ]
         );
     }

@@ -590,8 +590,7 @@ impl Run {
                 &self.repo,
                 "",
                 ISSUES,
-                "tools",
-                "list".to_owned(),
+                crate::extension_routes::Operation::tool("list"),
                 args,
                 &self.principal,
             )
@@ -665,8 +664,7 @@ impl Run {
                     &self.repo,
                     "",
                     ISSUES,
-                    "tools",
-                    "import".to_owned(),
+                    crate::extension_routes::Operation::tool("import"),
                     json!({ "source": "github", "issues": batch }),
                     &self.principal,
                 )

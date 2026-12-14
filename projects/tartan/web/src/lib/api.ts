@@ -31,6 +31,8 @@ import type {
 	Installation,
 	IssueMove,
 	ProjectInfo,
+	ProjectImpact,
+	InstalledTool,
 	Me,
 	NewToken,
 	OrgStatus,
@@ -380,6 +382,9 @@ export const createClient = (options: ClientOptions) => {
 		/** Approves `tt login`: answers the loopback address that hands `tt` its one-time code. */
 		approveCli: (approval: { port: number; state: string; challenge: string; device: string }) =>
 			request<{ redirect: string }>("POST", "/-/auth/cli/approve", approval),
+		/** Which project roots contain this commit's changed paths. */
+		impact: (org: string, repo: string, sha: string, signal?: AbortSignal) =>
+			request<ProjectImpact>("GET", `${repoPath(org, repo)}/commits/${segment(sha)}/impact`, undefined, signal),
 		commitSignature: (org: string, repo: string, sha: string, signal?: AbortSignal) =>
 			request<CommitSignature>("GET", commitPath(org, repo, sha), undefined, signal),
 		/** Queues an `unverifiable` result again: an owner's or its signer's re-check. */
@@ -455,6 +460,8 @@ export const createClient = (options: ClientOptions) => {
 		/** The repository's cuenv projects, with their installations. */
 		listProjects: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ProjectInfo[]>("GET", `${repoPath(org, repo)}/projects`, undefined, signal),
+		listTools: (org: string, repo: string, signal?: AbortSignal) =>
+			request<InstalledTool[]>("GET", `${repoPath(org, repo)}/tools`, undefined, signal),
 		listExtensions: (org: string, repo: string, signal?: AbortSignal) =>
 			request<Installation[]>("GET", `${repoPath(org, repo)}/extensions`, undefined, signal),
 		/** The UI the repository's enabled installations contribute, for this caller. */

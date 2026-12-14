@@ -75,6 +75,25 @@ describe("pages", () => {
 		wrapper.unmount();
 	});
 
+	test("filtering by open work preserves a direct link to the project installation", async () => {
+		as(sampleOwner(), withProjects([
+			{ ...project("site", "apps/web"), open_issues: 3, displayName: "Website" },
+			{ ...project("docs", "apps/docs"), open_issues: 0 },
+		]));
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
+		const index = wrapper.get("[data-testid=project-index]");
+		const work = index.get("button[aria-pressed]");
+		expect(work.text()).toContain("3 open issues");
+		await work.trigger("click");
+		expect(index.find("[data-testid=project-docs]").exists()).toBe(false);
+		expect(index.get("a[aria-label='Open issues in Website (3)']").attributes("href"))
+			.toContain("/acme/platform/web/-/p/site/x/issues.tartan.rawkode.academy");
+		await work.trigger("click");
+		expect(index.find("[data-testid=project-docs]").exists()).toBe(true);
+		wrapper.unmount();
+	});
+
 	test("groups display names and filters by group, title or stable name", async () => {
 		as(sampleOwner(), withProjects([
 			{ ...project("site", "apps/web"), group: "Academy", displayName: "Website" },

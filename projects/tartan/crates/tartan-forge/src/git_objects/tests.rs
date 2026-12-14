@@ -605,3 +605,30 @@ fn reads_the_conflict_jujutsu_recorded_in_a_commit() {
     assert_eq!(text(&a.bases[0]).as_deref(), Some("base\n"));
     assert_eq!(a.sides[0].as_ref().map(|t| t.mode.as_str()), Some("100644"));
 }
+
+#[test]
+fn impact_tracks_both_sides_of_a_move_and_skips_unchanged_files() {
+    let source = Source::new();
+    let path = &source.path;
+    std::fs::create_dir_all(path.join("site/src")).expect("mkdir");
+    std::fs::write(path.join("site/src/file"), b"some text").expect("write");
+    std::fs::write(path.join("README"), b"intro").expect("write");
+    git(path, &["add", "."]);
+    git(path, &["commit", "-qm", "root"]);
+    let root = git(path, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(path.join("mobile")).expect("mkdir");
+    git(path, &["mv", "site/src/file", "mobile/file"]);
+    git(path, &["commit", "-qm", "move"]);
+    let moved = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["commit", "-qm", "empty", "--allow-empty"]);
+    let empty = git(path, &["rev-parse", "HEAD"]);
+    let (_dir, cache) = cache();
+    let changed = |sha: &str| {
+        cache
+            .changed_paths("acme/mono", &source.url(), None, sha)
+            .expect("impact")
+    };
+    assert_eq!(changed(&root), ["README", "site/src/file"]);
+    assert_eq!(changed(&moved), ["mobile/file", "site/src/file"]);
+    assert!(changed(&empty).is_empty());
+}

@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 
 use crate::Envelope;
 use crate::actors::{Destroy, apply_schema, key_id};
-use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
+use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
 use crate::extensions::Loaded;
 use crate::outbox::{Flush, Outbox, SubscriberSource};
 use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA};
@@ -193,6 +193,10 @@ impl Caller {
 /// Calls one of the extension's tools.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallTool {
+    /// Optional `<installation_id>.<digest>` from discovery. Checked while holding the call
+    /// lock so an upgrade or replacement cannot silently change a tool's contract.
+    #[serde(default)]
+    pub pin: Option<String>,
     /// The tool.
     pub tool: String,
     /// Its JSON arguments.
@@ -351,6 +355,7 @@ impl Actor for Extension {
         DeliverEvents,
         Timer,
         ReadEvents,
+        ReadRecentEvents,
         Flush,
         PushOpenIssues,
         Destroy,
@@ -866,6 +871,14 @@ impl Handler<CallTool> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallTool) -> Result<CallReply> {
         let _call = self.calls.lock().await;
         let (spec, loaded) = self.installed(&ctx).await?;
+        if let Some(pin) = &action.pin
+            && *pin != format!("{}.{}", spec.installation_id, spec.digest)
+        {
+            return Ok(CallReply::Failed {
+                kind: "conflict".to_owned(),
+                message: "installation changed; list tools again".to_owned(),
+            });
+        }
         let mut context = slot_context(&spec, &action.viewer);
         grant(&mut context, &action.rights);
         let level = Right::level(&action.rights);
@@ -1142,6 +1155,22 @@ impl Handler<ReadEvents> for Extension {
     }
 }
 
+impl Handler<ReadRecentEvents> for Extension {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ReadRecentEvents,
+    ) -> Result<Vec<Envelope>> {
+        read_recent(
+            ctx.sql(),
+            &self.outbox_source(),
+            action.before,
+            action.limit,
+        )
+        .await
+    }
+}
+
 impl Handler<Flush> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
         self.outbox.flush(&ctx, SubscriberSource::Forge).await
@@ -1209,11 +1238,14 @@ fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
         rights: Vec::new(),
         route: Vec::new(),
         mode: InstallMode::Enforce,
-        // The project the installation is on, for an installation on one.
-        extra: spec
-            .project
-            .as_ref()
-            .map(|project| serde_json::json!({ "project": project }).to_string()),
+        // Extension links must come from the installed path, never a caller's view props.
+        extra: Some(
+            serde_json::json!({
+                "repositoryPath": spec.path,
+                "project": spec.project,
+            })
+            .to_string(),
+        ),
     }
 }
 
@@ -1450,6 +1482,7 @@ impl ToolCaller for InstallationCaller {
                 GetOptions::default(),
             )?
             .send(CallTool {
+                pin: None,
                 tool: tool.to_owned(),
                 args,
                 viewer: self.viewer.clone(),
@@ -1621,7 +1654,10 @@ mod tests {
             vec![("board".to_owned(), "triage".to_owned())]
         );
         assert_eq!(context.rights, vec!["read".to_owned(), "write".to_owned()]);
-        assert_eq!(context.extra.as_deref(), Some(r#"{"role":"owner"}"#));
+        let extra: Value =
+            serde_json::from_str(context.extra.as_deref().expect("extra")).expect("JSON");
+        assert_eq!(extra["role"], "owner");
+        assert_eq!(extra["repositoryPath"], "acme/web");
         assert_eq!(context.repo.as_deref(), Some("repo"));
         assert_eq!(context.git_ref, None, "repo.tab provides no ref");
         let missing = ViewContext {

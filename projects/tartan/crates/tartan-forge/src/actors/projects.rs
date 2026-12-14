@@ -13,7 +13,7 @@ use crate::actors::repo::{Reconciled, Repo, RepoNode};
 use crate::event_log::append;
 use crate::outbox::SubscriberSource;
 use crate::services::services;
-use crate::sql::{optional_text, param_optional_text, param_text, text};
+use crate::sql::{integer, optional_text, param_optional_text, param_text, text};
 
 /// The projects table. A project that is gone keeps its row (`present` 0), so its
 /// installations are found again if it comes back under the same name. `discovery` records the
@@ -90,6 +90,9 @@ pub struct ProjectInfo {
     pub group: Option<String>,
     /// The commit it was found at.
     pub sha: String,
+    /// Open issues reported by enabled installations of this project.
+    #[serde(default)]
+    pub open_issues: u64,
     /// Its enabled installations.
     pub installations: Vec<InstallationInfo>,
 }
@@ -141,8 +144,10 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 /// Include projects with no enabled extensions. Keep the enabled check in the join so
 /// disabling the last installation never removes a project from the switcher.
 const PROJECTS: &str =
-    "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name
+    "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name,
+        COALESCE(c.count, 0)
     FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
+    LEFT JOIN _tartan_open_issues AS c ON c.child = i.installation_id
     WHERE p.present = 1";
 
 /// Rows are ordered first by project, then by extension as in `installations::list`.
@@ -159,12 +164,14 @@ fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>>
                     sha: text(row, 2)?,
                     display_name: optional_text(row, 7)?,
                     group: optional_text(row, 8)?,
+                    open_issues: 0,
                     installations: Vec::new(),
                 });
                 projects.last_mut().expect("just inserted a project")
             }
         };
         if let Some(extension_id) = optional_text(row, 3)? {
+            project.open_issues += u64::try_from(integer(row, 9)?)?;
             project.installations.push(InstallationInfo {
                 project: project.name.clone(),
                 extension_id,
@@ -537,6 +544,7 @@ mod tests {
                 Text("digest".into()),
                 Text("API".into()),
                 Text("Services".into()),
+                rivetkit::ColumnValue::Integer(if extension == "issues" { 5 } else { 0 }),
             ]
         };
         let mut empty = row("site", "");
@@ -547,6 +555,8 @@ mod tests {
         assert_eq!(projects[0].display_name.as_deref(), Some("API"));
         assert_eq!(projects[0].group.as_deref(), Some("Services"));
         assert!(projects[1].group.is_none());
+        assert_eq!(projects[0].open_issues, 5);
+        assert_eq!(projects[1].open_issues, 0);
         assert_eq!(projects[0].installations.len(), 2);
         assert_eq!(projects[0].installations[0].extension_id, "issues");
         assert_eq!(projects[0].installations[1].installation_id, "id-kanban");

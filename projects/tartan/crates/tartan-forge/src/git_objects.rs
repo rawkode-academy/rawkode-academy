@@ -854,6 +854,7 @@ impl MemoryObjects {
     }
 }
 
+mod impact;
 mod jj;
 pub use jj::{ConflictPath, ConflictTerm, Conflicts, JjCommit};
 

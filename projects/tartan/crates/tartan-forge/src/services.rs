@@ -109,6 +109,12 @@ pub trait GitHost: Send + Sync {
         anyhow::bail!("this Git host cannot read commits")
     }
 
+    /// Paths changed since the first parent. A rename touches both paths.
+    async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
+        let _ = (owner, name, commit);
+        anyhow::bail!("this Git host cannot report changed paths")
+    }
+
     /// The paths of `commit` in `owner/name` containing `query`, and the lines of its text
     /// files that do, within the default [`SearchLimits`]. An empty query lists every path.
     async fn search(
@@ -175,6 +181,14 @@ pub trait GitHost: Send + Sync {
         }
         Ok(found)
     }
+}
+
+/// Changed files in a commit, without retrieving the patch.
+pub async fn git_host_changed_paths(owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
+    services()?
+        .git_host
+        .changed_paths(owner, name, commit)
+        .await
 }
 
 /// Searches `commit` of `owner/name` (see [`crate::git_objects::GitCache::search`]).
