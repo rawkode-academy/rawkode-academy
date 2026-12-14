@@ -53,17 +53,16 @@ const errors = {
 };
 const fail = (message) => result({ error: message }, true);
 
-function tools({ origin, repo, token }) {
+function tools({ origin, gateway, repo: restriction, token }) {
 	const server = new McpServer({ name: "tartan", version: "0.1.0" });
-	const path = origin + "/-/api/tree/" + repo;
-	const cloneUrl = origin + "/" + repo + ".git";
 
 	// Never forward caller headers, follow redirects, or reflect raw API errors.
-	async function request(suffix, fields) {
-		const response = await fetch(origin + "/-/oauth/api" + suffix, {
+	async function api(repo, suffix, fields) {
+		const response = await fetch(gateway + "/-/oauth/api" + suffix, {
 			method: fields ? "POST" : "GET",
 			headers: {
 				Authorization: "Bearer " + token,
+				"X-Tartan-Repository": repo,
 				"Content-Type": "application/json",
 			},
 			body: fields && JSON.stringify(fields),
@@ -78,8 +77,10 @@ function tools({ origin, repo, token }) {
 	}
 
 	function scoped(action) {
-		return async ({ repository, ...fields }) => {
-			if (repository !== repo) return fail(errors[403]);
+		return async ({ repository: repo, ...fields }) => {
+			if (restriction && restriction !== repo) return fail(errors[403]);
+			const cloneUrl = origin + "/" + repo + ".git";
+			const request = (suffix, data) => api(repo, suffix, data);
 			try {
 				const node = await request("/repo");
 				if (
@@ -90,7 +91,7 @@ function tools({ origin, repo, token }) {
 					return fail(
 						"INVALID_REPOSITORY: Check the forge origin and clone URL.",
 					);
-				const output = await action(fields);
+				const output = await action(fields, { repo, cloneUrl, request });
 				return result(output);
 			} catch (status) {
 				return fail(
@@ -115,10 +116,10 @@ function tools({ origin, repo, token }) {
 				openWorldHint: true,
 			},
 		},
-		scoped(async () => ({
+		scoped(async (_, { repo, cloneUrl }) => ({
 			repository: repo,
 			clone_url: cloneUrl,
-			clone_argv: ["tartan-runner", "clone"],
+			clone_argv: ["tartan-runner", "clone", repo],
 		})),
 	);
 	server.registerTool(
@@ -139,7 +140,7 @@ function tools({ origin, repo, token }) {
 				openWorldHint: true,
 			},
 		},
-		scoped(async ({ access, user_code }) => {
+		scoped(async ({ access, user_code }, { repo, request }) => {
 			const { expires_at } = z
 				.strictObject({ expires_at: z.number().int().positive() })
 				.parse(
@@ -179,7 +180,7 @@ function tools({ origin, repo, token }) {
 				openWorldHint: true,
 			},
 		},
-		scoped(async (fields) => {
+		scoped(async (fields, { repo, request }) => {
 			if (
 				fields.base === fields.head ||
 				Object.values(fields).some(
@@ -197,7 +198,7 @@ function tools({ origin, repo, token }) {
 			return {
 				...pull,
 				repository: repo,
-				api_url: path + "/-/pulls/" + pull.number,
+				api_url: origin + "/-/api/tree/" + repo + "/-/pulls/" + pull.number,
 			};
 		}),
 	);
@@ -206,8 +207,8 @@ function tools({ origin, repo, token }) {
 
 // Exchange only at the configured issuer. The API and Git service each
 // reject credentials issued to the other audiences.
-async function exchange(origin, subject_token) {
-	const response = await fetch(origin + "/-/oauth/token", {
+async function exchange(origin, gateway, subject_token) {
+	const response = await fetch(gateway + "/-/oauth/token", {
 		method: "POST",
 		redirect: "error",
 		signal: AbortSignal.timeout(15000),
@@ -226,7 +227,11 @@ async function exchange(origin, subject_token) {
 	return access_token;
 }
 
-export function endpoint({ TARTAN_ORIGIN: origin, TARTAN_REPO: repo }) {
+export function endpoint({
+	TARTAN_ORIGIN: origin,
+	TARTAN_REPO: repo,
+	TARTAN_GATEWAY: gateway = origin,
+}) {
 	if (
 		!URL.canParse(origin) ||
 		new URL(origin).origin !== origin ||
@@ -234,7 +239,8 @@ export function endpoint({ TARTAN_ORIGIN: origin, TARTAN_REPO: repo }) {
 			origin.startsWith("https://") ||
 			/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)
 		) ||
-		!repository.safeParse(repo).success
+		(gateway !== origin && !/^http:\/\/127\.0\.0\.1:\d+$/.test(gateway)) ||
+		(repo !== undefined && !repository.safeParse(repo).success)
 	)
 		throw new Error("Invalid Tartan MCP configuration");
 	return createServer(async (req, res) => {
@@ -249,7 +255,7 @@ export function endpoint({ TARTAN_ORIGIN: origin, TARTAN_REPO: repo }) {
 		)?.[1];
 		let token;
 		try {
-			token = subject && (await exchange(origin, subject));
+			token = subject && (await exchange(origin, gateway, subject));
 		} catch {
 			return res.writeHead(503).end();
 		}
@@ -264,7 +270,7 @@ export function endpoint({ TARTAN_ORIGIN: origin, TARTAN_REPO: repo }) {
 				.end();
 		if (req.method !== "POST")
 			return res.writeHead(405, { Allow: "POST" }).end();
-		const server = tools({ origin, repo, token });
+		const server = tools({ origin, gateway, repo, token });
 		const transport = new StreamableHTTPServerTransport({
 			sessionIdGenerator: undefined,
 			enableJsonResponse: true,

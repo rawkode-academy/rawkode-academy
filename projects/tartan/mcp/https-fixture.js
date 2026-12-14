@@ -8,7 +8,6 @@ import { join } from "node:path";
 
 import { setDefaultCACertificates } from "node:tls";
 import { once } from "node:events";
-import { repository } from "./harness.js";
 
 export async function ingress(root) {
 	const key = join(root, "test-key.pem");
@@ -66,7 +65,7 @@ export async function ingress(root) {
 		},
 		env: {
 			TARTAN_ORIGIN: origin,
-			TARTAN_REPO: repository,
+
 			NODE_EXTRA_CA_CERTS: cert,
 			GIT_SSL_CAINFO: cert,
 		},

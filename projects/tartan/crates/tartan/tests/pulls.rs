@@ -24,14 +24,17 @@ async fn login(forge: &Forge, origin: &str, session: &str, scope: &str) -> Strin
             .json(&json!({"redirect_uris":[callback],"token_endpoint_auth_method":"none"}))
             .send()
             .await
-            .unwrap()
+            .expect("register client")
     };
     assert_eq!(register("https://wrong.example/").await.status(), 400);
     let response = register(redirect).await;
     assert_eq!(response.status(), 201);
-    let client = response.json::<serde_json::Value>().await.unwrap();
+    let client = response
+        .json::<serde_json::Value>()
+        .await
+        .expect("registration JSON");
     assert!(client.get("client_secret").is_none());
-    let client_id = client["client_id"].as_str().unwrap();
+    let client_id = client["client_id"].as_str().expect("public client ID");
     let params = [
         ("client_id", client_id),
         ("redirect_uri", redirect),
@@ -46,11 +49,21 @@ async fn login(forge: &Forge, origin: &str, session: &str, scope: &str) -> Strin
     let mut wrong = params;
     wrong[1] = ("redirect_uri", "https://wrong.example/");
     assert_eq!(
-        http.get(&url).query(&wrong).send().await.unwrap().status(),
+        http.get(&url)
+            .query(&wrong)
+            .send()
+            .await
+            .expect("invalid callback response")
+            .status(),
         400
     );
     assert_eq!(
-        http.get(&url).query(&params).send().await.unwrap().status(),
+        http.get(&url)
+            .query(&params)
+            .send()
+            .await
+            .expect("sign-in redirect")
+            .status(),
         303
     );
     let consent = http
@@ -75,11 +88,16 @@ async fn login(forge: &Forge, origin: &str, session: &str, scope: &str) -> Strin
     let code = async || {
         let response = allow(origin).await;
         assert_eq!(response.status(), 303);
-        let target = reqwest::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+        let target = reqwest::Url::parse(
+            response.headers()["location"]
+                .to_str()
+                .expect("callback header"),
+        )
+        .expect("callback URL");
         target
             .query_pairs()
             .find(|(k, _)| k == "code")
-            .unwrap()
+            .expect("authorization code")
             .1
             .into_owned()
     };
@@ -103,9 +121,12 @@ async fn login(forge: &Forge, origin: &str, session: &str, scope: &str) -> Strin
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(redeem(&valid, &verifier).await.status(), 400);
-    response.json::<serde_json::Value>().await.unwrap()["access_token"]
+    response
+        .json::<serde_json::Value>()
+        .await
+        .expect("OAuth response")["access_token"]
         .as_str()
-        .unwrap()
+        .expect("MCP access")
         .to_owned()
 }
 
@@ -127,7 +148,11 @@ async fn clone_push_and_draft() {
         .expect("fixture ready")
         .parse()
         .expect("port number");
-    let origin = lines.next_line().await.unwrap().unwrap();
+    let origin = lines
+        .next_line()
+        .await
+        .expect("read fixture origin")
+        .expect("fixture origin");
     let host = WalgitClient::new(
         &format!("http://127.0.0.1:{port}"),
         Some("fixture-host".into()),
@@ -182,7 +207,11 @@ async fn clone_push_and_draft() {
             .count(),
         1
     );
-    let author = lines.next_line().await.unwrap().unwrap();
+    let author = lines
+        .next_line()
+        .await
+        .expect("read Git principal")
+        .expect("Git principal");
     assert_eq!(draft["author"], author);
     eprintln!("Verified persisted draft, event count and account.");
 
@@ -197,7 +226,7 @@ async fn clone_push_and_draft() {
         .header("cookie", format!("tartan_session={session}"))
         .send()
         .await
-        .unwrap();
+        .expect("logout");
     assert_eq!(out.status(), 204);
     assert_eq!(exchange(&forge, &origin, &fresh).await.status(), 400);
     eprintln!("Verified logout and MCP expiry. Stopping fixture.");
@@ -222,7 +251,7 @@ async fn exchange(forge: &Forge, origin: &str, writer: &str) -> reqwest::Respons
         ])
         .send()
         .await
-        .unwrap()
+        .expect("token exchange")
 }
 
 async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
@@ -230,7 +259,7 @@ async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
         .await
         .json::<serde_json::Value>()
         .await
-        .unwrap();
+        .expect("exchange response");
     let url = format!("{}/-/oauth", forge.base);
     let git = format!("{origin}/acme/api.git");
     let request = forge
@@ -243,10 +272,10 @@ async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
         ])
         .send()
         .await
-        .unwrap()
+        .expect("request device pairing")
         .json::<serde_json::Value>()
         .await
-        .unwrap();
+        .expect("device response");
     let poll = async || {
         forge
             .http
@@ -254,27 +283,42 @@ async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
             .form(&[
                 ("client_id", "tartan-git"),
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("device_code", request["device_code"].as_str().unwrap()),
+                (
+                    "device_code",
+                    request["device_code"].as_str().expect("device code"),
+                ),
                 ("resource", &git),
             ])
             .send()
             .await
-            .unwrap()
+            .expect("poll device")
     };
-    let pending = poll().await.json::<serde_json::Value>().await.unwrap();
-    assert_eq!(pending["error"], "authorization_pending");
-    let api = api["access_token"].as_str().unwrap();
-    let approved = forge
-        .http
-        .post(format!("{url}/api/runner"))
-        .bearer_auth(api)
-        .json(&json!({"push":false,"user_code":request["user_code"]}))
-        .send()
+    let pending = poll()
         .await
-        .unwrap();
-    assert_eq!(approved.status(), 200);
-    let access = poll().await.json::<serde_json::Value>().await.unwrap();
-    let key = access["access_token"].as_str().unwrap();
+        .json::<serde_json::Value>()
+        .await
+        .expect("pending response");
+    assert_eq!(pending["error"], "authorization_pending");
+    let api = api["access_token"].as_str().expect("API access");
+    let approve = async |path: &str| {
+        forge
+            .http
+            .post(format!("{url}/api/runner"))
+            .header("X-Tartan-Repository", path)
+            .bearer_auth(api)
+            .json(&json!({"push":false,"user_code":request["user_code"]}))
+            .send()
+            .await
+            .expect("approve pairing")
+    };
+    assert_eq!(approve("acme/other").await.status(), 403);
+    assert_eq!(approve("acme/api").await.status(), 200);
+    let access = poll()
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("Git grant response");
+    let key = access["access_token"].as_str().expect("Git access");
     assert_eq!(poll().await.status(), 400);
     let status = async |secret: &str, repo: &str| {
         forge
@@ -286,7 +330,7 @@ async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
             .bearer_auth(secret)
             .send()
             .await
-            .unwrap()
+            .expect("Git receive-pack status")
             .status()
     };
     assert_eq!(status(reader, "api").await, 401);
@@ -301,16 +345,17 @@ async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
         .bearer_auth(key)
         .send()
         .await
-        .unwrap();
+        .expect("cross-repository check");
     assert_eq!(other.status(), 403);
     let repo = async |secret: &str| {
         forge
             .http
             .get(format!("{url}/api/repo"))
+            .header("X-Tartan-Repository", "acme/api")
             .bearer_auth(secret)
             .send()
             .await
-            .unwrap()
+            .expect("repository status")
             .status()
     };
     assert_eq!(repo(key).await, 401);

@@ -199,8 +199,9 @@ async fn main() -> Result<()> {
                 trusted_proxies: settings.trusted_proxies.clone(),
                 clock: Arc::new(SystemClock),
             });
-            if let Ok(repo) = std::env::var("TARTAN_MCP_REPO") {
-                access.enable_mcp(&repo, &std::env::var("TARTAN_MCP_REDIRECT_URI")?)?;
+            let repo = std::env::var("TARTAN_MCP_REPO").ok();
+            if repo.is_some() || std::env::var_os("TARTAN_MCP_REDIRECT_URI").is_some() {
+                access.enable_mcp(repo.as_deref(), &std::env::var("TARTAN_MCP_REDIRECT_URI")?)?;
             }
             access
         }),

@@ -4,12 +4,13 @@
 import { spawnSync } from "node:child_process";
 
 async function run() {
-	const [operation, branch, ...extra] = process.argv.slice(2);
-	const { TARTAN_ORIGIN: origin, TARTAN_REPO: repo } = process.env;
+	const [operation, repo, branch, ...extra] = process.argv.slice(2);
+	const { TARTAN_ORIGIN: origin, TARTAN_REPO: restriction } = process.env;
 	if (
 		!/^https:\/\//.test(origin) ||
 		new URL(origin).origin !== origin ||
 		!repo ||
+		(restriction && restriction !== repo) ||
 		repo.length > 1024 ||
 		!repo
 			.split("/")
@@ -127,7 +128,7 @@ try {
 	process.exitCode = await run();
 } catch {
 	console.error(
-		"Check trusted Tartan settings and usage: tartan-runner clone | fetch | push <branch>",
+		"Check trusted Tartan settings and usage: tartan-runner <clone|fetch|push> <repository> [branch]",
 	);
 	process.exitCode = 2;
 }

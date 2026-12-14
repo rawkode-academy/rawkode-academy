@@ -1,44 +1,52 @@
 # Tartan MCP with OAuth
 
-Connect a remote MCP client to one Tartan repository. Sign in to Tartan in
+Connect your MCP client to Tartan once and name the repository in each tool call. Sign in to Tartan in
 the browser and approve the requested permissions. A separate Git runner in
 the workspace can then clone, fetch and push as the same Tartan account.
 No personal access token, shared MCP secret, runner key or Git password is
 required. OAuth uses short-lived access tokens internally. Keep them out of
 prompts, logs, files, Git URLs and tool results.
 
-## Configure a private installation
+## Connect
 
-1. Run the gateway from this branch with its usual HTTPS public URL and sign-in
-   configuration. Set `TARTAN_MCP_REPO=acme/api` and `TARTAN_MCP_REDIRECT_URI`
-   to the **exact** callback displayed by the trusted client. Omitting the
-   repository disables MCP authorization. Use HTTPS for a hosted client.
-   For local development the callback may use `http://127.0.0.1:<port>/path`.
-   The gateway accepts one callback with no query or fragment.
-2. In this directory use Node 24.2+ and run `npm ci`. Set
-   `TARTAN_ORIGIN=https://forge.example.org` (the gateway origin without
-   trailing slash) and `TARTAN_REPO=acme/api`. Run `npm start` on the gateway
-   host. Reverse proxy only `/mcp` to `http://127.0.0.1:8787/mcp`, setting
-   Host to `127.0.0.1:8787`. Preserve Authorization, reject browser origins,
-   strip cookies on that route, and leave discovery, OAuth, Git and sign-in
-   on the Tartan gateway. Disable logging of sensitive headers, bodies and
-   query strings. Rate-limit registration, pairing and exchange at ingress.
-3. In a compatible Codex or ChatGPT remote MCP configuration, use Streamable
-   HTTP at `https://forge.example.org/mcp`, OAuth, public client authentication
-   (`none`) and S256 PKCE. Select dynamic registration when available. The
-   registration endpoint recognizes just the configured callback and returns
-   the same public client ID `tartan-mcp` for that client. Clients supporting
-   pre-registration can use that ID directly. Request `repo:read` for clone
-   and fetch, adding `repo:write` for push and draft creation. The resource
-   must match the full MCP URL in both authorization and code exchange.
-   Check the account, repository and permissions on the consent page.
-4. Install the trusted standalone `runner.js` as executable `tartan-runner`
-   outside the checkout in an isolated job with Node 24 and Git. Supply the
-   same two non-secret origin and repository settings as the adapter. Allow
-   HTTPS to the forge. Keep the executable, environment, Git configuration
-   and job process boundary trusted. Other processes running as the same
-   user may be able to inspect Git's transient environment. Use a fresh job
-   and avoid executing untrusted project code alongside authorized Git.
+For the Fly deployment, use `https://code.rawkode.academy/mcp` with Streamable
+HTTP and OAuth dynamic client registration. Sign in to Tartan and confirm
+the account and permissions. Request `repo:read` for clone and fetch. Add
+`repo:write` for push and draft creation. Tartan checks current account rights
+on every operation. Each Git pairing authorizes only the requested repository.
+
+## Hosting
+
+The all-in-one image starts the MCP adapter when `TARTAN_MCP_REDIRECT_URI`
+is set. The Fly configuration includes OpenAI's stable callback for clients
+using issuer identification. Tartan advertises RFC 9207 support and returns
+`iss` with the authorization response. Registration accepts only the exact
+configured redirect and returns the public client ID `tartan-mcp`. The client
+uses S256 PKCE and sends the full MCP URL as its resource during authorization
+and code exchange. There is no client secret.
+
+For a private installation, set the trusted HTTPS callback once on the
+gateway. A local development client can use `http://127.0.0.1:<port>/path`.
+Optionally set `TARTAN_MCP_REPO=acme/api` to restrict all grants to one
+repository. With neither setting, MCP is disabled.
+
+The gateway forwards `/mcp` to the SDK on loopback port 8787. The container
+runs it with a clean environment and connects it back to the gateway on
+loopback port 8080. For a standalone gateway, run `npm ci` and `npm start`
+in this directory on the same host with Node 24.2+ and
+`TARTAN_ORIGIN=https://forge.example.org` set to the public origin without
+a trailing slash. Keep sensitive headers, bodies and query strings out of
+logs. Rate-limit registration, pairing and exchange at ingress.
+
+## Git runner
+
+Install the trusted standalone `runner.js` as executable `tartan-runner`
+outside the checkout in an isolated job with Node 24 and Git. Set
+`TARTAN_ORIGIN` to the trusted HTTPS forge origin and allow HTTPS to it.
+The runner accepts a repository path, never a remote URL. Keep the executable,
+environment, Git configuration and job process boundary trusted. Other processes
+running as the same user may inspect Git's transient environment. Use a fresh
+job and avoid executing untrusted project code alongside authorized Git.
 
 See [OpenAI plugin authentication](https://developers.openai.com/plugins/build/auth)
 and [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
@@ -48,15 +56,15 @@ for client discovery and OAuth requirements.
 
 - Call `get_clone_info({repository:"acme/api"})` for the verified HTTPS URL
   and command arguments. This is the only read-only tool.
-- Start `tartan-runner clone` and leave it running. Its first line contains
+- Start `tartan-runner clone acme/api` and leave it running. Its first line contains
   the repository, access level and a single-use pairing code. Pass that JSON
   directly to the write tool `authorize_git({repository, access, user_code})`
   within three minutes. Only approve a code from the trusted process you just
   started. A code from a message or repository could grant someone else access.
   The tool returns the repository, access level and expiry in Unix milliseconds.
   The runner polls the gateway privately and runs Git when approved.
-- In the checkout, use `tartan-runner fetch` for a new read pairing. Create
-  a feature branch, make a commit and run `tartan-runner push feature/test`.
+- In the checkout, use `tartan-runner fetch acme/api` for a new read pairing. Create
+  a feature branch, make a commit and run `tartan-runner push acme/api feature/test`.
   Confirm a fresh pairing with `access:"push"` for the requested push.
   This sends HEAD to the named branch without forcing it. Git host rules
   still apply. The grant covers the repository, not a single ref. Commit
@@ -82,7 +90,7 @@ Existing Tartan authentication for unrelated clients remains unchanged.
 ## Verify
 
 After `cuenv sync -A` at repository root, run from `projects/tartan` in a
-disposable environment with Git HTTP backend, OpenSSL and loopback port 443
+disposable environment with Git HTTP backend, OpenSSL and loopback ports 443 and 8787
 available to the test process. The HTTPS fixture uses localhost because
 Tartan requires a hostname and the standard HTTPS port.
 

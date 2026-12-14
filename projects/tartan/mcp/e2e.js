@@ -10,7 +10,8 @@ import { text, buffer } from "node:stream/consumers";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { ingress } from "./https-fixture.js";
-import { connect, fields, listen, repository } from "./harness.js";
+import { endpoint } from "./server.js";
+import { connectRemote, fields, listen, repository } from "./harness.js";
 
 const root = mkdtempSync(join(tmpdir(), "tartan-pull-"));
 const bare = join(root, "repo.git");
@@ -68,7 +69,7 @@ const host = createServer(async (req, res) => {
 });
 
 const clients = [];
-let remote;
+let remote, adapter;
 try {
 	local("init", "--bare", "-q", "-b", "main", bare);
 	local("init", "-q", "-b", "main", "seed");
@@ -86,13 +87,42 @@ try {
 	const { upstream, writer, reader } = JSON.parse(await text(process.stdin));
 	remote.forward(upstream);
 	const origin = remote.origin;
+	adapter = endpoint({ TARTAN_ORIGIN: origin, TARTAN_GATEWAY: upstream });
+	adapter.listen(8787, "127.0.0.1");
+	await once(adapter, "listening");
+	const challenge = await fetch(origin + "/mcp");
+	assert.equal(challenge.status, 401);
+	assert.ok(
+		challenge.headers
+			.get("www-authenticate")
+			.includes(origin + "/.well-known/oauth-protected-resource/mcp"),
+	);
+	const metadata = await (
+		await fetch(origin + "/.well-known/oauth-protected-resource/mcp")
+	).json();
+	assert.equal(metadata.resource, origin + "/mcp");
+	assert.equal(
+		(
+			await fetch(origin + "/mcp", {
+				method: "POST",
+				headers: { Origin: "https://wrong.example" },
+			})
+		).status,
+		403,
+	);
 	for (const token of [writer, reader])
-		clients.push(await connect(origin, token));
+		clients.push(await connectRemote(origin, token));
 	const [write, read] = clients;
+	const other = await read.client.callTool({
+		name: "get_clone_info",
+		arguments: { repository: "acme/other" },
+	});
+	assert.equal(other.structuredContent.clone_url, origin + "/acme/other.git");
 	const clone = await read.clone();
 	assert.deepEqual(clone.structuredContent.clone_argv, [
 		"tartan-runner",
 		"clone",
+		repository,
 	]);
 	async function run(operation) {
 		const child = spawn(
@@ -100,6 +130,7 @@ try {
 			[
 				join(import.meta.dirname, "runner.js"),
 				operation,
+				repository,
 				...(operation === "push" ? [fields.head] : []),
 			],
 			{
@@ -170,5 +201,7 @@ try {
 	host.close();
 	host.closeAllConnections();
 	remote?.close();
+	adapter?.close();
+	adapter?.closeAllConnections();
 	rmSync(root, { recursive: true, force: true });
 }

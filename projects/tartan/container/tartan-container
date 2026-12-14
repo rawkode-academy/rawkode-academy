@@ -108,6 +108,16 @@ all)
 	}
 	trap 'signalled=1; stop' TERM INT
 
+	# The MCP process has no need for storage, identity, Git host or engine secrets.
+	# The gateway proxies /mcp and the adapter calls back over loopback.
+	if [[ -n "${TARTAN_MCP_REDIRECT_URI:-}" ]]; then
+		mcp_env=("TARTAN_ORIGIN=${TARTAN_PUBLIC_URL:?}" "TARTAN_GATEWAY=http://127.0.0.1:8080")
+		if [[ -n "${TARTAN_MCP_REPO:-}" ]]; then
+			mcp_env+=("TARTAN_REPO=$TARTAN_MCP_REPO")
+		fi
+		env -i "${mcp_env[@]}" /usr/local/bin/node /usr/share/tartan/mcp/server.js &
+		pids+=($!)
+	fi
 	walgit-server &
 	pids+=($!)
 	tartan &

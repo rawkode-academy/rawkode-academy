@@ -20,7 +20,10 @@ export async function listen(server) {
 
 export async function connect(origin, token) {
 	const server = endpoint({ TARTAN_ORIGIN: origin, TARTAN_REPO: repository });
-	const url = new URL("/mcp", await listen(server));
+	return connectRemote(await listen(server), token, server);
+}
+export async function connectRemote(origin, token, server) {
+	const url = new URL("/mcp", origin);
 	const client = new Client({ name: "test", version: "1" });
 	await client.connect(
 		new StreamableHTTPClientTransport(url, {
@@ -42,8 +45,8 @@ export async function connect(origin, token) {
 			client.callTool({ name: "open_draft_pull_request", arguments: args }),
 		async close() {
 			await client.close();
-			server.close();
-			server.closeAllConnections();
+			server?.close();
+			server?.closeAllConnections();
 		},
 	};
 }
