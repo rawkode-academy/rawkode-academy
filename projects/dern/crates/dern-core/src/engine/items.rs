@@ -134,6 +134,9 @@ pub struct CompactionReport {
     pub purged_tombstones: usize,
     /// Orphaned blob metadata records deleted from own repo.
     pub deleted_blobs: usize,
+    /// Writers' tombstones rewritten as this owner's, so their retention
+    /// period runs from now by this device's clock.
+    pub adopted_tombstones: usize,
 }
 
 /// Competing concurrent branches detected for one item in [`VaultView::conflicts`].
@@ -2108,7 +2111,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Authority-only compaction of superseded old-epoch records and expired
     /// tombstones beyond `retention_secs`. Only an owner's tombstone counts
-    /// as expired, since a tombstone's age comes from its author's clock.
+    /// as expired, since a tombstone's age comes from its author's clock;
+    /// a writer's tombstone over this owner's versions is adopted instead.
     /// Never prunes `MetaRecord` logs, signed recovery sets, or chains still
     /// referenced by non-owner items.
     #[allow(clippy::too_many_lines)]
@@ -2151,8 +2155,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         // A tombstone's age comes from its author's own clock, so only an
         // owner's tombstone is trusted to have passed the retention period.
         // A writer's tombstone becomes an owner's when a rotation re-encrypts
-        // it. Honest clients never set `deleted_at` on a tombstone, so it is
-        // ignored.
+        // it or when compaction adopts it below. `deleted_at` marks an item
+        // in Trash, which is not deleted, and every client clears it when
+        // writing a tombstone, so it is ignored here.
         let expired_tombstones: BTreeSet<&str> = view
             .latest
             .iter()
@@ -2241,6 +2246,38 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         for id in expired_tombstones {
             let _ = self.trust.remove_item_index(vault, id).await;
+        }
+
+        // A writer's tombstone over versions this owner holds is rewritten as
+        // this owner's, so a later compaction can purge those versions once
+        // the retention period has passed by this device's clock.
+        let own_items: BTreeSet<String> = own_repo
+            .records
+            .iter()
+            .filter(|raw| raw.collection == nsid::ITEM)
+            .filter_map(|raw| raw.parse::<ItemRecord>().ok())
+            .map(|rec| rec.item_id)
+            .collect();
+        let writer_tombstones: Vec<(String, ItemPlaintext)> = view
+            .latest
+            .iter()
+            .filter(|(id, cur)| {
+                cur.plaintext.deleted
+                    && !cur.plaintext.kind.is_internal()
+                    && cur.record.epoch == current_epoch
+                    && view
+                        .log
+                        .role_during(&cur.record.author.did, cur.record.epoch)
+                        != Some(Role::Owner)
+                    && own_items.contains(id.as_str())
+            })
+            .map(|(id, cur)| (id.clone(), cur.plaintext.clone()))
+            .collect();
+        for (id, mut tomb) in writer_tombstones {
+            tomb.deleted_at = None;
+            tomb.updated_at = self.clock.now();
+            self.write_version(&view, &id, &tomb).await?;
+            report.adopted_tombstones += 1;
         }
         Ok(report)
     }

@@ -3913,6 +3913,18 @@ async fn compaction_ignores_a_writer_tombstone_backdated_past_retention() {
             == Some("root-pw")),
         "the owner's version stays restorable within retention"
     );
+
+    // Compaction adopted the tombstone, so the retention period runs from
+    // now by Alice's clock.
+    assert_eq!(report.adopted_tombstones, 1);
+    let latest = &after.latest[&id];
+    assert!(latest.plaintext.deleted);
+    assert_eq!(latest.record.author.did, "did:plc:alice");
+    let report = alice.compact_vault(&team, 30 * 24 * 3600).await.unwrap();
+    assert_eq!(report.purged_tombstones, 0);
+    assert_eq!(report.adopted_tombstones, 0);
+    let report = alice.compact_vault(&team, 0).await.unwrap();
+    assert!(report.purged_tombstones > 0);
 }
 
 #[tokio::test]
