@@ -2086,7 +2086,7 @@ class PreviewBridge implements DernBridge {
   @override
   Future<Uint8List> exportDernBackup(String backupPassword, {String? reauthPassphrase}) async {
     _requireUnlocked();
-    _requireCurrentSecret(reauthPassphrase);
+    // The sandbox never writes a backup, so there is nothing to re-authenticate.
     throw _backupUnavailable;
   }
 
