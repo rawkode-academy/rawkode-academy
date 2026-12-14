@@ -2,14 +2,14 @@
 # Opens the GPUI desktop client's window headlessly and checks that it draws a
 # frame: on Wayland (weston --backend=headless) and on X11 (Xvfb), each with
 # Vulkan (Mesa lavapipe) and with Vulkan hidden so wgpu falls back to GLES
-# (Mesa llvmpipe through EGL). Uses only Mesa from the `desktop` dev shell
+# (Mesa llvmpipe through EGL). Uses only Mesa from the dev shell
 # (GPUI_SMOKE_MESA), never the host's drivers.
-# Usage: nix develop .#desktop -c scripts/desktop-window-smoke.sh [binary]
+# Usage: nix develop -c scripts/desktop-window-smoke.sh [binary]
 # The binary defaults to a debug build of apps/desktop-gpui.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-mesa=${GPUI_SMOKE_MESA:?run inside nix develop .#desktop}
+mesa=${GPUI_SMOKE_MESA:?run inside nix develop}
 binary=${1:-}
 if [ -z "$binary" ]; then
   cargo build --manifest-path apps/desktop-gpui/Cargo.toml

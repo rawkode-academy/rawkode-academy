@@ -61,8 +61,8 @@
 
       # What the GPUI desktop client (apps/desktop-gpui) links against or loads
       # at run time on Linux, checked against the resolved gpui 0.3.0 tree.
-      # Only the dern-gpui package and the `desktop` shell use them, so the
-      # root workspace's jobs and the default shell never fetch them.
+      # The dern-gpui package and the Linux dev shell use them (design-gpui
+      # section 9.2); the root workspace never links them.
       gpuiBuildLibraries =
         pkgs: with pkgs; [
           fontconfig
@@ -78,6 +78,43 @@
           libx11
           libxcb
         ];
+
+      # The GPUI spike, built for `pkgs`' host platform.
+      gpuiPackage =
+        { pkgs, rustPlatform }:
+        rustPlatform.buildRustPackage {
+          pname = gpuiToml.package.name;
+          inherit (gpuiToml.package) version;
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [ ./apps/desktop-gpui ];
+          };
+          cargoRoot = "apps/desktop-gpui";
+          buildAndTestSubdir = "apps/desktop-gpui";
+          cargoLock.lockFile = ./apps/desktop-gpui/Cargo.lock;
+          nativeBuildInputs = [
+            pkgs.buildPackages.pkg-config
+            pkgs.buildPackages.makeWrapper
+          ];
+          buildInputs = lib.unique (gpuiBuildLibraries pkgs ++ gpuiRuntimeLibraries pkgs);
+          # Headless TestAppContext tests; no display needed. Debug, because
+          # release builds do not record the debug selectors the tests read.
+          doCheck = true;
+          checkType = "debug";
+          # The renderer and the Wayland and X11 clients load these with dlopen.
+          postFixup = ''
+            wrapProgram $out/bin/dern-gpui \
+              --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath (gpuiRuntimeLibraries pkgs)}
+          '';
+
+          meta = {
+            description = "Dern desktop client on GPUI (build spike)";
+            homepage = "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/dern";
+            license = lib.licenses.agpl3Plus;
+            mainProgram = "dern-gpui";
+            platforms = lib.platforms.linux;
+          };
+        };
 
       packagesFor =
         pkgs:
@@ -133,37 +170,10 @@
 
           # WP-0 build spike of the GPUI desktop client: a hello-world window,
           # no Dern code yet. Its own Cargo workspace and lock file.
-          dern-gpui = rustPlatform.buildRustPackage {
-            pname = gpuiToml.package.name;
-            inherit (gpuiToml.package) version;
-            src = lib.fileset.toSource {
-              root = ./.;
-              fileset = lib.fileset.unions [ ./apps/desktop-gpui ];
-            };
-            cargoRoot = "apps/desktop-gpui";
-            buildAndTestSubdir = "apps/desktop-gpui";
-            cargoLock.lockFile = ./apps/desktop-gpui/Cargo.lock;
-            nativeBuildInputs = [
-              pkgs.pkg-config
-              pkgs.makeWrapper
-            ];
-            buildInputs = lib.unique (gpuiBuildLibraries pkgs ++ gpuiRuntimeLibraries pkgs);
-            # Headless TestAppContext tests; no display needed.
-            doCheck = true;
-            # The renderer and the Wayland and X11 clients load these with dlopen.
-            postFixup = ''
-              wrapProgram $out/bin/dern-gpui \
-                --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath (gpuiRuntimeLibraries pkgs)}
-            '';
-
-            meta = {
-              description = "Dern desktop client on GPUI (build spike)";
-              homepage = "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/dern";
-              license = lib.licenses.agpl3Plus;
-              mainProgram = "dern-gpui";
-              platforms = lib.platforms.linux;
-            };
+          dern-gpui = gpuiPackage {
+            inherit pkgs rustPlatform;
           };
+
         in
         {
           inherit dern;
@@ -214,28 +224,48 @@
               includeSystemImages = false;
             }).androidsdk;
           sdkRoot = "${androidSdk}/libexec/android-sdk";
+          isLinux = pkgs.stdenv.hostPlatform.isLinux;
           defaultShell = pkgs.mkShell (
             {
               inputsFrom = [
                 node.devShells.${system}.default
                 self.packages.${system}.dern
               ];
-              packages =
-                [
-                  rustToolchain
-                  pkgs.pkg-config
-                  pkgs.cargo-deny
-                  # Fuzzing runs on the stable toolchain; see scripts/fuzz.sh.
-                  pkgs.cargo-fuzz
-                  # scripts/e2e.sh reads devnet.json.
-                  pkgs.jq
-                  # apps/flutter, and its Android build.
-                  pkgs.flutter
-                  pkgs.jdk17
-                  pkgs.cargo-ndk
-                ]
-                ++ lib.optionals androidSupported [ androidSdk ];
+              packages = [
+                rustToolchain
+                pkgs.pkg-config
+                pkgs.cargo-deny
+                # Fuzzing runs on the stable toolchain; see scripts/fuzz.sh.
+                pkgs.cargo-fuzz
+                # scripts/e2e.sh reads devnet.json.
+                pkgs.jq
+                # apps/flutter, and its Android build.
+                pkgs.flutter
+                pkgs.jdk17
+                pkgs.cargo-ndk
+              ]
+              ++ lib.optionals androidSupported [ androidSdk ]
+              # The GPUI desktop client (apps/desktop-gpui): headless window
+              # checks with weston --backend=headless or xvfb-run, on Mesa's
+              # lavapipe (Vulkan) and llvmpipe (GLES), and its packaging tools.
+              ++ lib.optionals isLinux [
+                pkgs.weston
+                pkgs.xvfb-run
+                pkgs.mesa
+                pkgs.wl-clipboard
+                pkgs.desktop-file-utils
+                pkgs.appstream
+              ];
+              buildInputs = lib.optionals isLinux (
+                lib.unique (gpuiBuildLibraries pkgs ++ gpuiRuntimeLibraries pkgs)
+              );
               JAVA_HOME = "${pkgs.jdk17}";
+            }
+            // lib.optionalAttrs isLinux {
+              LD_LIBRARY_PATH = lib.makeLibraryPath (gpuiRuntimeLibraries pkgs);
+              # scripts/desktop-window-smoke.sh takes lavapipe and llvmpipe from
+              # here, not from the host's drivers.
+              GPUI_SMOKE_MESA = "${pkgs.mesa}";
             }
             // lib.optionalAttrs androidSupported {
               ANDROID_HOME = sdkRoot;
@@ -248,30 +278,6 @@
         in
         {
           default = defaultShell;
-        }
-        # The GPUI desktop client (apps/desktop-gpui): the default shell plus
-        # its system libraries and the tools for headless window checks.
-        # `nix develop .#desktop`. Kept apart so the root workspace's jobs,
-        # which run in the default shell, do not fetch them.
-        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          desktop = pkgs.mkShell {
-            inputsFrom = [ defaultShell ];
-            packages = with pkgs; [
-              # Headless window checks: weston --backend=headless, or xvfb-run,
-              # with Mesa's lavapipe (Vulkan) and llvmpipe (GLES).
-              weston
-              xvfb-run
-              mesa
-              wl-clipboard
-              desktop-file-utils
-              appstream
-            ];
-            buildInputs = lib.unique (gpuiBuildLibraries pkgs ++ gpuiRuntimeLibraries pkgs);
-            LD_LIBRARY_PATH = lib.makeLibraryPath (gpuiRuntimeLibraries pkgs);
-            # scripts/desktop-window-smoke.sh takes lavapipe and llvmpipe from
-            # here, not from the host's drivers.
-            GPUI_SMOKE_MESA = "${pkgs.mesa}";
-          };
         }
         # The Tauri shell (apps/desktop/src-tauri with the tauri-desktop
         # feature) links WebKitGTK, which the default shell leaves out. CI's

@@ -7,21 +7,24 @@ that the exact pins `gpui = "=0.3.0"` and `gpui_platform = "=0.3.0"` build,
 test and open a window on Linux before anything depends on them.
 
 It is its own Cargo workspace with its own `Cargo.lock` and `deny.toml`. The
-root workspace, its CI jobs and the default dev shell never build GPUI or
-fetch its system libraries.
+root workspace and its CI jobs never build GPUI. On Linux the default dev
+shell carries GPUI's system libraries and the tools for headless window
+checks (design-gpui section 9.2); the macOS shell is unchanged.
 
 ## Build, test and run
 
-Use the `desktop` dev shell, which adds GPUI's system libraries to the
-default shell:
+From `projects/dern`:
 
 ```sh
-nix develop .#desktop
+nix develop
 cargo build --manifest-path apps/desktop-gpui/Cargo.toml
 cargo test --manifest-path apps/desktop-gpui/Cargo.toml   # headless, no display needed
 cargo run --manifest-path apps/desktop-gpui/Cargo.toml
 nix build .#dern-gpui                                     # Linux only; runs the tests
 ```
+
+Run the tests in a debug build: release builds do not record the debug
+selectors `window_paints_the_greeting` reads, so it is ignored there.
 
 `dern-gpui --smoke` prints `window opened` after the first frame and quits.
 `scripts/desktop-window-smoke.sh [binary]` runs it on headless Weston and on
@@ -48,5 +51,6 @@ Checked against the resolved gpui 0.3.0 tree (`flake.nix`,
 | `vulkan-loader` | loaded: `libvulkan.so.1` |
 | `libGL` (libglvnd) | loaded: `libEGL.so.1` for the GLES fallback |
 
-The package wraps the binary with these on `LD_LIBRARY_PATH`. The graphics
-drivers themselves (Mesa or the vendor's) come from the host.
+The package wraps the binary with these on `LD_LIBRARY_PATH`, and the dev
+shell exports the same `LD_LIBRARY_PATH`. The graphics drivers themselves
+(Mesa or the vendor's) come from the host.
