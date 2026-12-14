@@ -405,6 +405,59 @@ pub fn autofill_matches(
     out
 }
 
+/// The logins in `entries` saved for the app `app_package` only through an
+/// `androidapp://` binding with no signing-certificate pin, as importers from
+/// other password managers create them. [`autofill_matches`] never returns
+/// these, since any app can claim a package name: a caller may offer them
+/// only behind a confirmation that then pins the binding to the app's
+/// certificate. Logins that already match the app are left out.
+#[uniffi::export]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)] // UniFFI passes arguments by value.
+pub fn autofill_unpinned_app_matches(
+    entries: Vec<LoginEntry>,
+    app_package: String,
+    app_cert_sha256s: Vec<String>,
+) -> Vec<LoginEntry> {
+    let package = app_package.trim();
+    if package.is_empty() {
+        return Vec::new();
+    }
+    let certs: Vec<String> = app_cert_sha256s
+        .iter()
+        .filter_map(|c| normalize_sha256(c))
+        .collect();
+    let unpinned_for_package = |url: &str| {
+        parse_app_binding(url).is_some_and(|(pkg, pins)| pkg == package && pins.is_empty())
+    };
+    let mut out: Vec<LoginEntry> = entries
+        .into_iter()
+        .filter(|e| {
+            let primary = e.url.as_deref().is_some_and(|url| {
+                !primary_url_is_bound(url, &e.url_bindings) && unpinned_for_package(url)
+            });
+            let bound = e.url_bindings.iter().any(|b| {
+                parse_url_mode(&b.mode).is_ok_and(|mode| mode != UrlMatchMode::Never)
+                    && unpinned_for_package(&b.url)
+            });
+            let pinned = e.url_bindings.iter().any(|b| {
+                parse_url_mode(&b.mode).is_ok_and(|mode| mode != UrlMatchMode::Never)
+                    && app_matches(package, &certs, &b.url)
+            }) || e
+                .url
+                .as_deref()
+                .is_some_and(|url| app_matches(package, &certs, url));
+            (primary || bound) && !pinned
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.vault_name.cmp(&b.vault_name))
+    });
+    out
+}
+
 /// Whether `url` is the URL (or the web origin) of one of `bindings`, so the
 /// binding's match mode governs it rather than domain mode.
 fn primary_url_is_bound(url: &str, bindings: &[UrlBindingEntry]) -> bool {
@@ -708,44 +761,47 @@ fn normalize_sha256(s: &str) -> Option<String> {
     (compact.len() == 64 && compact.bytes().all(|b| b.is_ascii_hexdigit())).then_some(compact)
 }
 
-fn app_matches(target_pkg: &str, target_certs: &[String], saved_url: &str) -> bool {
-    let trimmed = saved_url.trim();
-    let Some(rest) = trimmed.strip_prefix(APP_SCHEME) else {
-        return false;
-    };
+/// The package and the normalized certificate pins of an `androidapp://`
+/// binding, or `None` when `saved_url` is not one or carries a malformed pin.
+fn parse_app_binding(saved_url: &str) -> Option<(&str, Vec<String>)> {
+    let rest = saved_url.trim().strip_prefix(APP_SCHEME)?;
     let (authority_and_path, suffix) = match rest.find(['?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
     let pkg = authority_and_path.trim_end_matches('/');
-    if pkg.is_empty() || pkg.contains('/') || pkg != target_pkg {
-        return false;
+    if pkg.is_empty() || pkg.contains('/') {
+        return None;
     }
     let mut pins = Vec::new();
     if let Some(after_q) = suffix.strip_prefix('?') {
         let query = after_q.split('#').next().unwrap_or(after_q);
         for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
             if k.eq_ignore_ascii_case("sha256") {
-                let Some(hex) = normalize_sha256(&v) else {
-                    return false;
-                };
-                pins.push(hex);
+                pins.push(normalize_sha256(&v)?);
             }
         }
     }
     if let Some((_, frag)) = suffix.split_once('#') {
         for (k, v) in url::form_urlencoded::parse(frag.as_bytes()) {
             if k.eq_ignore_ascii_case("sha256") {
-                let Some(hex) = normalize_sha256(&v) else {
-                    return false;
-                };
-                pins.push(hex);
+                pins.push(normalize_sha256(&v)?);
             }
         }
     }
+    Some((pkg, pins))
+}
+
+fn app_matches(target_pkg: &str, target_certs: &[String], saved_url: &str) -> bool {
+    let Some((pkg, pins)) = parse_app_binding(saved_url) else {
+        return false;
+    };
+    if pkg != target_pkg {
+        return false;
+    }
     // A package name alone proves nothing: any app can claim it. Without a
-    // pinned signing certificate the login is offered only through the
-    // mismatch confirmation, which can then pin it.
+    // pinned signing certificate the login is offered only behind a
+    // confirmation that pins it (`autofill_unpinned_app_matches`).
     if pins.is_empty() {
         return false;
     }
@@ -946,6 +1002,53 @@ mod tests {
             m("com.example.frag", vec![&CERT_B.to_ascii_uppercase()]),
             ["app_pinned_frag"]
         );
+    }
+
+    #[test]
+    fn unpinned_app_logins_are_listed_only_for_confirmation() {
+        let m = |p: &str, certs: Vec<&str>| {
+            names(&autofill_unpinned_app_matches(
+                all(),
+                p.into(),
+                certs.into_iter().map(str::to_owned).collect(),
+            ))
+        };
+        assert_eq!(m("com.example.bank", vec![]), ["app"]);
+        assert_eq!(m("com.example.bank", vec![CERT_A]), ["app"]);
+        assert_eq!(m("com.example", vec![]), Vec::<String>::new());
+        assert_eq!(m(" ", vec![]), Vec::<String>::new());
+        // Pinned bindings are never listed: they match or they do not.
+        assert_eq!(m("com.example.pinned", vec![CERT_B]), Vec::<String>::new());
+
+        // A login already pinned to this app is a match, not a candidate.
+        let mut remembered = entry("remembered", "androidapp://com.example.bank");
+        remembered.url_bindings = vec![UrlBindingEntry {
+            url: format!("androidapp://com.example.bank?sha256={CERT_A}"),
+            mode: "exact".into(),
+            label: None,
+        }];
+        let found = autofill_unpinned_app_matches(
+            vec![remembered.clone()],
+            "com.example.bank".into(),
+            vec![CERT_A.into()],
+        );
+        assert_eq!(names(&found), Vec::<String>::new());
+        let found = autofill_unpinned_app_matches(
+            vec![remembered],
+            "com.example.bank".into(),
+            vec![CERT_B.into()],
+        );
+        assert_eq!(names(&found), ["remembered"]);
+
+        // A never-mode binding is not offered at all.
+        let mut never = entry("never", "https://example.com");
+        never.url_bindings = vec![UrlBindingEntry {
+            url: "androidapp://com.example.bank".into(),
+            mode: "never".into(),
+            label: None,
+        }];
+        let found = autofill_unpinned_app_matches(vec![never], "com.example.bank".into(), vec![]);
+        assert_eq!(names(&found), Vec::<String>::new());
     }
 
     #[test]

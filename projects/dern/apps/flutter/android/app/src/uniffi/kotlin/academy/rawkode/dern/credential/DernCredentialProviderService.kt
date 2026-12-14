@@ -37,6 +37,7 @@ import academy.rawkode.dern.autofill.TrustedBrowsers
 import academy.rawkode.dern.client
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.autofillMatches
+import academy.rawkode.dern.core.autofillUnpinnedAppMatches
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -395,6 +396,41 @@ class DernCredentialProviderService : CredentialProviderService() {
                                 }
                                 .setIcon(icon)
                                 .build()
+                        }
+                        // Imported app logins carry no certificate pin. Offer
+                        // them only behind a confirmation that pins them to
+                        // this caller's certificate.
+                        val callerPackage = target.packageName?.takeIf { it.isNotBlank() }
+                        if (target.webDomain == null && callerPackage != null && target.certSha256s.isNotEmpty()) {
+                            autofillUnpinnedAppMatches(logins, callerPackage, target.certSha256s)
+                                .filter { entry ->
+                                    option.allowedUserIds.isEmpty() ||
+                                        (entry.username != null && entry.username in option.allowedUserIds)
+                                }
+                                .forEach { login ->
+                                    val username = login.username ?: login.name
+                                    val pi = PendingIntent.getActivity(
+                                        serviceContext,
+                                        nextRequestCode(),
+                                        CredentialGetActivity.passwordIntent(
+                                            serviceContext,
+                                            vault = login.vault,
+                                            itemName = login.name,
+                                            username = username,
+                                            confirmApp = true,
+                                        ),
+                                        PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                                    )
+                                    entries += PasswordCredentialEntry.Builder(
+                                        serviceContext,
+                                        username,
+                                        pi,
+                                        option,
+                                    )
+                                        .setDisplayName("${login.name} · not verified for this app")
+                                        .setIcon(icon)
+                                        .build()
+                                }
                         }
                     }
                 }

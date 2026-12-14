@@ -13,6 +13,7 @@ import academy.rawkode.dern.client
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.TotpEntry
 import academy.rawkode.dern.core.autofillMatches
+import academy.rawkode.dern.core.autofillUnpinnedAppMatches
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +57,7 @@ class DernAutofillService : AutofillService() {
                     val totpMatches: List<TotpEntry>
                     val matches: List<academy.rawkode.dern.core.LoginEntry>
                     val totpKeys: Set<Pair<String, String>>
+                    var unverifiedAppMatches: List<academy.rawkode.dern.core.LoginEntry> = emptyList()
                     if (isOtpOnly) {
                         val allTotps = LoginIndex.totps(client)
                         val byKey = allTotps.associateBy { it.vault to it.name }
@@ -80,6 +82,13 @@ class DernAutofillService : AutofillService() {
                             LoginIndex.totps(client).map { it.vault to it.name }.toSet()
                         }
                         totpMatches = emptyList()
+                        // Imported app logins carry no certificate pin: offer
+                        // them only through a confirmation that pins them, and
+                        // only when this app's certificate can be pinned.
+                        val appPackage = form.packageName
+                        if (!form.trustedBrowser && form.webDomain == null && !appPackage.isNullOrBlank() && certs.isNotEmpty()) {
+                            unverifiedAppMatches = autofillUnpinnedAppMatches(LoginIndex.get(client), appPackage, certs)
+                        }
                     } else {
                         matches = emptyList()
                         totpMatches = emptyList()
@@ -96,6 +105,7 @@ class DernAutofillService : AutofillService() {
                         totpMatches = totpMatches,
                         totpKeys = totpKeys,
                         canGenerate = true,
+                        unverifiedAppMatches = unverifiedAppMatches,
                     )
                 } else {
                     suggestions.locked()

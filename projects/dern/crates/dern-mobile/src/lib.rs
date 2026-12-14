@@ -70,7 +70,7 @@ pub use passkeys::{
 
 pub use autofill::{
     CardEntry, IdentityEntry, LoginEntry, SaveTarget, TotpEntry, autofill_matches,
-    autofill_save_target,
+    autofill_save_target, autofill_unpinned_app_matches,
 };
 pub use import_export::{
     DernBackupHeaderInfo, ImportApplyResult, ImportConflictInfo, ImportDuplicatePolicy,

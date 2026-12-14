@@ -273,7 +273,7 @@ typedef void (*UniffiCallbackInterfaceSignInListenerMethod0)(uint64_t, RustBuffe
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RECOVERY_PROVIDER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RECOVERY_PROVIDER_METHOD0
-typedef void (*UniffiCallbackInterfaceRecoveryProviderMethod0)(uint64_t, RustBuffer, int8_t, RustBuffer, RustBuffer, RustBuffer* _Nonnull,
+typedef void (*UniffiCallbackInterfaceRecoveryProviderMethod0)(uint64_t, RustBuffer, int8_t, RustBuffer, RustBuffer, RustBuffer* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
@@ -916,6 +916,11 @@ RustBuffer uniffi_dern_mobile_fn_func_autofill_matches(RustBuffer entries, RustB
 RustBuffer uniffi_dern_mobile_fn_func_autofill_save_target(RustBuffer web_domain, RustBuffer web_scheme, RustBuffer app_package, RustBuffer app_cert_sha256, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
+RustBuffer uniffi_dern_mobile_fn_func_autofill_unpinned_app_matches(RustBuffer entries, RustBuffer app_package, RustBuffer app_cert_sha256s, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_INSPECT_DERN_BACKUP
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_INSPECT_DERN_BACKUP
 RustBuffer uniffi_dern_mobile_fn_func_inspect_dern_backup(RustBuffer backup_bytes, RustCallStatus *_Nonnull out_status
@@ -1213,6 +1218,12 @@ uint16_t uniffi_dern_mobile_checksum_func_autofill_save_target(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
+uint16_t uniffi_dern_mobile_checksum_func_autofill_unpinned_app_matches(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_INSPECT_DERN_BACKUP
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_INSPECT_DERN_BACKUP
 uint16_t uniffi_dern_mobile_checksum_func_inspect_dern_backup(void
@@ -1390,31 +1401,31 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_unlock_method(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_VAULTS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_VAULTS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_vaults(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_MANAGE_RECOVERY_PASSKEY
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_MANAGE_RECOVERY_PASSKEY
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_manage_recovery_passkey(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECOVERY_PASSKEYS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECOVERY_PASSKEYS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_recovery_passkeys(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REPLACE_PASSKEYS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REPLACE_PASSKEYS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_replace_passkeys(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_PASSKEY
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_PASSKEY
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_revoke_device_with_passkey(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SETUP_WITH_PASSKEYS
@@ -1504,7 +1515,7 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_archived_items(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CREATE_LOGIN
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CREATE_LOGIN
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_create_login(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_DELETE_ATTACHMENT
@@ -1828,7 +1839,7 @@ uint16_t uniffi_dern_mobile_checksum_method_signinlistener_open_sign_in(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
 uint16_t uniffi_dern_mobile_checksum_method_recoveryprovider_assert_passkey(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_SPONSORLISTENER_SHOW_TICKET
