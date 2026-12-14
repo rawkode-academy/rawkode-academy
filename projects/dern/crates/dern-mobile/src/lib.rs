@@ -2749,6 +2749,68 @@ mod tests {
             .await
             .unwrap();
         eng_rec.trash_item(&vref, "UK Passport").await.unwrap();
+        // A passkey item and a login with an attached passkey section, whose
+        // private keys the app never sees and must never lose on a save.
+        eng_rec
+            .put_rich_item(
+                &vref,
+                dern_core::engine::RichItemInput {
+                    name: "Example passkey".into(),
+                    kind: ItemType::parse("#Passkey").unwrap(),
+                    fields: BTreeMap::from([
+                        ("rpId".into(), "example.com".into()),
+                        ("userName".into(), "alice".into()),
+                        ("credentialId".into(), "credential-item".into()),
+                        ("privateKey".into(), "item-private-key".into()),
+                    ]),
+                    notes: None,
+                    tags: vec![],
+                    favorite: false,
+                    archived: false,
+                    urls: vec![],
+                    sections: vec![],
+                    attachments: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        eng_rec
+            .put_rich_item(
+                &vref,
+                dern_core::engine::RichItemInput {
+                    name: "Forge login".into(),
+                    kind: ItemType::parse("#Login").unwrap(),
+                    fields: BTreeMap::from([("username".into(), "alice".into())]),
+                    notes: None,
+                    tags: vec![],
+                    favorite: false,
+                    archived: false,
+                    urls: vec![],
+                    sections: vec![CustomSection {
+                        title: "Passkey".into(),
+                        fields: vec![
+                            CustomField {
+                                label: "rpId".into(),
+                                value: "forge.example".into(),
+                                kind: CustomFieldKind::Text,
+                            },
+                            CustomField {
+                                label: "credentialId".into(),
+                                value: "credential-section".into(),
+                                kind: CustomFieldKind::Text,
+                            },
+                            CustomField {
+                                label: "privateKey".into(),
+                                value: "section-private-key".into(),
+                                kind: CustomFieldKind::Concealed,
+                            },
+                        ],
+                    }],
+                    attachments: vec![],
+                },
+            )
+            .await
+            .unwrap();
 
         // Hydrate a DernClient with cached snapshot and exercise mobile APIs.
         let client = DernClient::new(dir.path().join("client").to_string_lossy().into_owned());
@@ -2818,8 +2880,14 @@ mod tests {
         client.unlock(prot).await.unwrap();
 
         let listed = client.items(vref.to_string()).await.unwrap();
-        assert_eq!(listed.len(), 1);
-        assert!(listed[0].favorite);
+        assert_eq!(listed.len(), 3);
+        assert!(
+            listed
+                .iter()
+                .find(|i| i.name == "Bank Login")
+                .unwrap()
+                .favorite
+        );
         let trashed = client.trashed_items(vref.to_string()).await.unwrap();
         assert_eq!(trashed.len(), 1);
         assert_eq!(trashed[0].name, "UK Passport");
@@ -2845,6 +2913,111 @@ mod tests {
         assert_eq!(client.pending_writes(None).await.unwrap().len(), 1);
         client.drop_pending_write(queued.id).await.unwrap();
         assert_eq!(client.pending_writes(None).await.unwrap(), vec![]);
+
+        saves_keep_passkey_private_keys(&client, &vref).await;
+    }
+
+    /// The input the app sends back after editing `detail`: everything it
+    /// was shown, which leaves out passkey private keys.
+    fn edited_input(detail: &ItemDetail, name: &str, tag: &str) -> RichItemInput {
+        RichItemInput {
+            name: name.into(),
+            kind: detail.kind.clone(),
+            fields: detail
+                .fields
+                .iter()
+                .filter(|f| !f.derived)
+                .cloned()
+                .collect(),
+            notes: detail.notes.clone(),
+            tags: vec![tag.into()],
+            favorite: detail.favorite,
+            archived: detail.archived,
+            urls: detail.urls.clone(),
+            sections: detail.sections.clone(),
+        }
+    }
+
+    /// The private keys an edit of a passkey item, or of a login with a
+    /// passkey section, keeps on every save path the apps use: the Android
+    /// outbox draft, the iOS offline upsert and a rename.
+    async fn saves_keep_passkey_private_keys(client: &DernClient, vref: &VaultRef) {
+        use dern_core::ports::OfflineWriteOp;
+
+        let vault = vref.to_string();
+        let passkey = client
+            .item(vault.clone(), "Example passkey".into())
+            .await
+            .unwrap();
+        let login = client
+            .item(vault.clone(), "Forge login".into())
+            .await
+            .unwrap();
+        for detail in [&passkey, &login] {
+            assert!(detail.fields.iter().all(|f| f.key != "privateKey"));
+            assert!(
+                detail
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.fields)
+                    .all(|f| f.label != "privateKey")
+            );
+        }
+
+        // Android saves every edit as an outbox draft, found by name.
+        client
+            .queue_offline_write(
+                vault.clone(),
+                None,
+                "save".into(),
+                Some(edited_input(&passkey, "Example passkey", "tagged")),
+            )
+            .await
+            .unwrap();
+        let engine = client.engine().await.unwrap();
+        let staged = engine.local_item(vref, "Example passkey").await.unwrap();
+        assert_eq!(staged.plaintext.tags, vec!["tagged"]);
+        assert_eq!(staged.plaintext.fields["privateKey"], "item-private-key");
+
+        // iOS queues an offline upsert by id, here also renaming the item.
+        client
+            .queue_offline_write(
+                vault.clone(),
+                Some(login.item_id.clone()),
+                "upsert".into(),
+                Some(edited_input(&login, "Forge login renamed", "offline")),
+            )
+            .await
+            .unwrap();
+        let upserted = engine
+            .pending_writes(Some(vref))
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|w| match &w.op {
+                OfflineWriteOp::Upsert(pt) if w.item_id == login.item_id => Some(pt.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(upserted.name, "Forge login renamed");
+        assert!(
+            upserted.sections[0]
+                .fields
+                .iter()
+                .any(|f| f.label == "privateKey" && f.value == "section-private-key")
+        );
+
+        // A rename finds the stored item by its original name.
+        let mut renamed =
+            items::to_core_rich(edited_input(&passkey, "Renamed passkey", "renamed")).unwrap();
+        items::restore_stored_passkey_keys(
+            &engine,
+            vref,
+            items::EditedItem::NameFollowingLinks("Example passkey"),
+            &mut renamed,
+        )
+        .await;
+        assert_eq!(renamed.fields["privateKey"], "item-private-key");
     }
 
     struct ApprovesEverything;

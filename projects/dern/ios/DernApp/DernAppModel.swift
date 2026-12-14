@@ -641,9 +641,17 @@ public final class DernAppModel {
         defer { busy = false }
         let existingId = selectedItem?.itemId.isEmpty == false ? selectedItem?.itemId : nil
         do {
-            let saved = try await client.putRichItem(vault: vault.reference, input: input)
-            if let originalName, originalName != input.name {
-                try await client.deleteItem(vault: vault.reference, name: originalName)
+            let renamedFrom = originalName.flatMap { $0 != input.name ? $0 : nil }
+            // A rename saves from the item under its old name, so passkey
+            // private keys the editor never saw are kept.
+            let saved: ItemDetail
+            if let renamedFrom {
+                saved = try await client.putRenamedRichItem(vault: vault.reference, originalName: renamedFrom, input: input)
+            } else {
+                saved = try await client.putRichItem(vault: vault.reference, input: input)
+            }
+            if let renamedFrom {
+                try await client.deleteItem(vault: vault.reference, name: renamedFrom)
             }
             selectedItem = saved
             await loadVaultContents(vault)

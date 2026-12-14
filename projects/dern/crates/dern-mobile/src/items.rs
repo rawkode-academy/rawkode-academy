@@ -15,7 +15,8 @@ use rand::Rng as _;
 use rand::rngs::OsRng;
 
 use crate::{
-    DernClient, DernError, ItemDetail, ItemField, ItemSummary, Result, summary_of_view_item,
+    DernClient, DernError, ItemDetail, ItemField, ItemSummary, MobileEngine, Result,
+    summary_of_view_item,
 };
 
 /// The shortest and longest passwords [`DernClient::generate_password`]
@@ -32,6 +33,9 @@ const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
 /// the raw key leaves the device only through the re-authenticated CXF
 /// export, and saving an edited item puts the stored key back.
 const PASSKEY_PRIVATE_KEY_FIELD: &str = "privateKey";
+
+/// The field that tells passkeys apart.
+const PASSKEY_CREDENTIAL_FIELD: &str = "credentialId";
 
 /// Whether `key` is the private key field of an item of type `kind`.
 pub(crate) fn is_passkey_private_key(kind: &str, key: &str) -> bool {
@@ -50,7 +54,7 @@ fn passkey_section_credential(section: &CustomSection) -> Option<&str> {
             section
                 .fields
                 .iter()
-                .find(|f| f.label == "credentialId")
+                .find(|f| f.label == PASSKEY_CREDENTIAL_FIELD)
                 .map(|f| f.value.as_str())
         })
         .flatten()
@@ -58,7 +62,8 @@ fn passkey_section_credential(section: &CustomSection) -> Option<&str> {
 
 /// Puts back the passkey private keys that [`ItemDetail`] leaves out, from
 /// the stored version of the item, so saving an edited passkey keeps a key
-/// the app never saw. A key the input does give is kept as given.
+/// the app never saw. A key the input does give is kept as given, and a key
+/// goes back only into the passkey it belongs to: the same `credentialId`.
 fn restore_passkey_private_keys(
     existing: Option<&dern_core::item::ItemPlaintext>,
     kind: &ItemType,
@@ -71,6 +76,7 @@ fn restore_passkey_private_keys(
     if kind.as_str() == PASSKEY_ITEM_TYPE
         && existing.kind.as_str() == PASSKEY_ITEM_TYPE
         && !fields.contains_key(PASSKEY_PRIVATE_KEY_FIELD)
+        && fields.get(PASSKEY_CREDENTIAL_FIELD) == existing.fields.get(PASSKEY_CREDENTIAL_FIELD)
         && let Some(key) = existing.fields.get(PASSKEY_PRIVATE_KEY_FIELD)
     {
         fields.insert(PASSKEY_PRIVATE_KEY_FIELD.to_owned(), key.clone());
@@ -99,6 +105,70 @@ fn restore_passkey_private_keys(
         if let Some((at, field)) = stored {
             let at = at.min(section.fields.len());
             section.fields.insert(at, field);
+        }
+    }
+}
+
+/// Which stored item an edit replaces, so its passkey private keys can be
+/// put back before the edit is written.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EditedItem<'a> {
+    /// The item with this id, written in place (an outbox upsert).
+    Id(&'a str),
+    /// The active or archived item with this name in the vault itself (an
+    /// outbox draft, which never follows shared links).
+    Name(&'a str),
+    /// The item with this name, following a shared link to its source as a
+    /// direct write does.
+    NameFollowingLinks(&'a str),
+}
+
+/// Puts back the passkey private keys of the stored item `edited` into
+/// `input`, which the app built from an [`ItemDetail`] without them. Every
+/// path that saves an app-edited item calls this before writing, so an edit,
+/// a rename, a tag change or an offline save never drops a stored key.
+pub(crate) async fn restore_stored_passkey_keys(
+    engine: &MobileEngine,
+    vault: &VaultRef,
+    edited: EditedItem<'_>,
+    input: &mut CoreRichItemInput,
+) {
+    let stored = stored_plaintext(engine, vault, edited).await;
+    restore_passkey_private_keys(
+        stored.as_ref(),
+        &input.kind,
+        &mut input.fields,
+        &mut input.sections,
+    );
+}
+
+async fn stored_plaintext(
+    engine: &MobileEngine,
+    vault: &VaultRef,
+    edited: EditedItem<'_>,
+) -> Option<dern_core::item::ItemPlaintext> {
+    let view = engine.local_items(vault).await.ok()?;
+    let by_name = |name: &str| {
+        view.items().get(name).copied().or_else(|| {
+            view.archived_items()
+                .into_iter()
+                .find(|i| i.plaintext.name == name)
+        })
+    };
+    match edited {
+        EditedItem::Id(id) => view.latest.get(id).map(|i| i.plaintext.clone()),
+        EditedItem::Name(name) => by_name(name).map(|i| i.plaintext.clone()),
+        EditedItem::NameFollowingLinks(name) => {
+            let item = by_name(name)?;
+            if item.plaintext.kind.as_str() == ItemType::LINK {
+                engine
+                    .local_item(vault, name)
+                    .await
+                    .ok()
+                    .map(|resolved| resolved.plaintext)
+            } else {
+                Some(item.plaintext.clone())
+            }
         }
     }
 }
@@ -327,14 +397,21 @@ impl DernClient {
         let engine = self.engine().await?;
         let vref = VaultRef::parse(&vault)?;
         let name = input.name.trim().to_owned();
-        let mut input = to_core(input)?;
-        let existing = engine.local_item(&vref, &input.name).await.ok();
-        restore_passkey_private_keys(
-            existing.as_ref().map(|i| &i.plaintext),
-            &input.kind,
-            &mut input.fields,
-            &mut [],
-        );
+        let input = to_core(input)?;
+        let mut rich: CoreRichItemInput = input.into();
+        restore_stored_passkey_keys(
+            &engine,
+            &vref,
+            EditedItem::NameFollowingLinks(&name),
+            &mut rich,
+        )
+        .await;
+        let input = CoreItemInput {
+            name: rich.name,
+            kind: rich.kind,
+            fields: rich.fields,
+            notes: rich.notes,
+        };
         engine.put_item(&vref, input).await?;
         drop(engine);
         self.item(vault, name).await
@@ -343,17 +420,40 @@ impl DernClient {
     /// Creates or updates a full rich item (tags, multi-URLs, favourite,
     /// archived, custom sections), preserving existing attachments.
     pub async fn put_rich_item(&self, vault: String, input: RichItemInput) -> Result<ItemDetail> {
+        let name = input.name.trim().to_owned();
+        self.save_rich_item(vault, &name, input).await
+    }
+
+    /// Saves `input` as the new version of the item called `original_name`
+    /// under a new name, keeping its stored passkey private keys. The caller
+    /// deletes the item under its old name once this succeeds.
+    pub async fn put_renamed_rich_item(
+        &self,
+        vault: String,
+        original_name: String,
+        input: RichItemInput,
+    ) -> Result<ItemDetail> {
+        self.save_rich_item(vault, original_name.trim(), input)
+            .await
+    }
+
+    async fn save_rich_item(
+        &self,
+        vault: String,
+        stored_name: &str,
+        input: RichItemInput,
+    ) -> Result<ItemDetail> {
         let engine = self.engine().await?;
         let vref = VaultRef::parse(&vault)?;
         let name = input.name.trim().to_owned();
         let mut input = to_core_rich(input)?;
-        let existing = engine.local_item(&vref, &input.name).await.ok();
-        restore_passkey_private_keys(
-            existing.as_ref().map(|i| &i.plaintext),
-            &input.kind,
-            &mut input.fields,
-            &mut input.sections,
-        );
+        restore_stored_passkey_keys(
+            &engine,
+            &vref,
+            EditedItem::NameFollowingLinks(stored_name),
+            &mut input,
+        )
+        .await;
         engine.edit_rich_item(&vref, input).await?;
         drop(engine);
         self.item(vault, name).await
