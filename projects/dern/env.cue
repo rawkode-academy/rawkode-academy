@@ -66,6 +66,9 @@ let _androidSources = [
 	"apps/android/gradlew",
 	"apps/android/gradlew.bat",
 	"apps/android/gradle/**",
+	"apps/android/lint-rules/build.gradle.kts",
+	"apps/android/lint-rules/src/**",
+	"apps/android/lint.xml",
 	"apps/android/platform/build.gradle.kts",
 	"apps/android/platform/proguard-rules.pro",
 	"apps/android/platform/src/main/AndroidManifest.xml",
@@ -436,13 +439,14 @@ tasks: {
 		inputs: list.Concat([_rust, ["fuzz/**", "scripts/fuzz.sh"]])
 	}
 
-	// The shared Android module, with dern-mobile bound for arm64-v8a: the
-	// signing pin, the single-copy check, no client-side cryptography, the
-	// JVM security tests and lint.
+	// The Android modules, with dern-mobile bound for arm64-v8a: the signing
+	// pin, the single-copy check, no client-side cryptography, the JVM
+	// security tests (including the custom Lint checks' own tests) and lint
+	// with those checks.
 	android: schema.#Task & {
-		description: "Check the Android signing pin, single copy and client-side cryptography, then test and lint the shared Android module"
+		description: "Check the Android signing pin, single copy and client-side cryptography, then test and lint the Android modules"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest lintDebug"]
+		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :lint-rules:test lintDebug"]
 		inputs: list.Concat([_rust, _androidInputs])
 		ci: github: steps: before: [_gradleWrapperValidationStep]
 	}

@@ -9,6 +9,8 @@
 // screens call, and :app is the native app, which wires the repository to
 // :platform through small adapters. Both need the UniFFI bindings
 // (scripts/android.sh), so the Flutter build includes neither.
+//
+// :lint-rules holds the custom Lint checks every Android module runs.
 pluginManagement {
     repositories {
         google()
@@ -30,3 +32,4 @@ rootProject.name = "dern-android"
 include(":platform")
 include(":core:data")
 include(":app")
+include(":lint-rules")

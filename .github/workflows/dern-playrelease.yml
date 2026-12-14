@@ -25,6 +25,11 @@ on:
     - projects/dern/apps/android/gradlew.bat
     - projects/dern/apps/android/gradlew.bat/**
     - projects/dern/apps/android/gradlew/**
+    - projects/dern/apps/android/lint-rules/build.gradle.kts
+    - projects/dern/apps/android/lint-rules/build.gradle.kts/**
+    - projects/dern/apps/android/lint-rules/src/**
+    - projects/dern/apps/android/lint.xml
+    - projects/dern/apps/android/lint.xml/**
     - projects/dern/apps/android/platform/build.gradle.kts
     - projects/dern/apps/android/platform/build.gradle.kts/**
     - projects/dern/apps/android/platform/proguard-rules.pro
