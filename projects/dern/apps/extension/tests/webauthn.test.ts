@@ -335,10 +335,22 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
     expect(origGet).toHaveBeenCalledTimes(1);
     expect(requests).toHaveLength(0);
 
-    // With publickey-credentials-get delegated to the frame, get() reaches Dern.
+    // With publickey-credentials-get delegated to the frame, get() reaches Dern,
+    // but only where the browser can report whether Dern's sheet is visible.
     Object.defineProperty(frameWindow.document, "featurePolicy", {
       configurable: true,
       value: { allowsFeature: (feature: string) => feature === "publickey-credentials-get" }
+    });
+    await frameWindow.navigator.credentials.get(getOptions);
+    expect(origGet).toHaveBeenCalledTimes(2);
+    expect(requests).toHaveLength(0);
+
+    class FakeIntersectionObserver {}
+    class FakeIntersectionObserverEntry {}
+    Object.defineProperty(FakeIntersectionObserverEntry.prototype, "isVisible", { value: false });
+    Object.assign(frameWindow, {
+      IntersectionObserver: FakeIntersectionObserver,
+      IntersectionObserverEntry: FakeIntersectionObserverEntry
     });
     const abort = new AbortController();
     const pending = frameWindow.navigator.credentials.get({ ...getOptions, signal: abort.signal });

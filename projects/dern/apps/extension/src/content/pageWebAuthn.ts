@@ -9,6 +9,8 @@
  * passkey fallback or when non-`publicKey` credentials are requested.
  */
 
+import { browserReportsVisibility } from "./presentation.js";
+
 export const WEBAUTHN_REQ_EVENT = "__dern_webauthn_req_v1__";
 export const WEBAUTHN_RES_PREFIX = "__dern_webauthn_res_v1__:";
 
@@ -99,6 +101,11 @@ function isTopLevelFrame(win: Window): boolean {
  * replaces the native API, so it must apply the same rules: when they are not
  * met, the call goes to the browser, which enforces them. Fails closed (to the
  * browser) when the frame's policy or activation cannot be read.
+ *
+ * In a nested frame Dern's sheet also needs the browser to report whether it is
+ * visible: the frame cannot see an embedder that makes it transparent or covers
+ * it, and the browser's own passkey UI cannot be hidden that way. Where the
+ * browser gives no such report, nested frames are left to the browser.
  */
 export function dernMayHandleWebAuthn(win: Window, op: "create" | "get"): boolean {
   if (!isTopLevelFrame(win)) {
@@ -115,6 +122,7 @@ export function dernMayHandleWebAuthn(win: Window, op: "create" | "get"): boolea
       delegated = false;
     }
     if (!delegated) return false;
+    if (!browserReportsVisibility(win)) return false;
   }
   if (op === "create") {
     const activation = (win.navigator as Navigator & { userActivation?: { isActive?: boolean } })

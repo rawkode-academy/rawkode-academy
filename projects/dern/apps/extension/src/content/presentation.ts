@@ -13,6 +13,14 @@
  * unobstructed, for `minimumVisibleMs` before the click, and the click itself
  * lands on the host. The continuous window matters: a page can restore the
  * host's styles from a capturing `pointerdown` listener, just before the click.
+ *
+ * Those checks run inside the frame and see only its own document: they cannot
+ * see an embedder that makes the whole frame transparent or covers it, nor an
+ * element with `pointer-events: none` painted over the host. Where the browser
+ * computes visibility itself (IntersectionObserver with `trackVisibility`,
+ * in Chromium), the guard also requires the browser to have reported the UI as
+ * visible, without a break, for the same time; that report covers the whole
+ * frame tree.
  */
 
 /** Inline style every Dern host carries; a page change to it is tampering. */
@@ -175,6 +183,26 @@ function activationPoint(event: Event): { x: number; y: number } {
   };
 }
 
+interface VisibilityEntry {
+  isVisible?: boolean;
+}
+
+/**
+ * True when the browser can report whether an element is really visible:
+ * unoccluded, unfaded and untransformed across every frame up to the top.
+ */
+export function browserReportsVisibility(win: Window): boolean {
+  const scope = win as unknown as {
+    IntersectionObserver?: unknown;
+    IntersectionObserverEntry?: { prototype: object };
+  };
+  return (
+    typeof scope.IntersectionObserver === "function" &&
+    scope.IntersectionObserverEntry !== undefined &&
+    "isVisible" in scope.IntersectionObserverEntry.prototype
+  );
+}
+
 export interface PresentationGuardOptions {
   now?: () => number;
   minimumVisibleMs?: number;
@@ -198,6 +226,10 @@ export class PresentationGuard {
   private topLayerChanged = false;
   private readonly listenedRoots = new WeakSet<Document | ShadowRoot | Window>();
   private readonly listened: Array<{ target: EventTarget; type: string }> = [];
+  private readonly reportsVisibility: boolean;
+  private visibilityObserver: IntersectionObserver | null = null;
+  /** Since when the browser has reported the UI visible; null when it has not. */
+  private browserVisibleSince: number | null = null;
   private readonly onTopLayerEvent = (event: Event): void => {
     if (isDernHost(event.target as Element | null)) return;
     this.topLayerChanged = true;
@@ -223,11 +255,13 @@ export class PresentationGuard {
     this.minimumVisibleMs = options?.minimumVisibleMs ?? DEFAULT_MINIMUM_VISIBLE_MS;
     this.sampleIntervalMs = options?.sampleIntervalMs ?? DEFAULT_SAMPLE_INTERVAL_MS;
     this.expectedParent = host.parentNode;
+    this.reportsVisibility = browserReportsVisibility(win);
   }
 
   start(): void {
     this.listenForTopLayerChanges(this.win);
     this.raise();
+    this.observeVisibility();
     this.sample();
     this.timer = setInterval(() => this.sample(), this.sampleIntervalMs);
   }
@@ -240,7 +274,43 @@ export class PresentationGuard {
     for (const { target, type } of this.listened.splice(0)) {
       target.removeEventListener(type, this.onTopLayerEvent, true);
     }
+    this.visibilityObserver?.disconnect();
+    this.visibilityObserver = null;
     this.visibleSince = null;
+    this.browserVisibleSince = null;
+  }
+
+  /** Asks the browser to report, at least every 100 ms, whether the UI is visible. */
+  private observeVisibility(): void {
+    if (!this.reportsVisibility) return;
+    const probe = this.probe();
+    if (!probe) return;
+    const Observer = (this.win as unknown as { IntersectionObserver: typeof IntersectionObserver })
+      .IntersectionObserver;
+    try {
+      this.visibilityObserver = new Observer(
+        (entries) => {
+          for (const entry of entries as Array<IntersectionObserverEntry & VisibilityEntry>) {
+            if (entry.isVisible === true) {
+              if (this.browserVisibleSince === null) this.browserVisibleSince = this.now();
+            } else {
+              this.browserVisibleSince = null;
+            }
+          }
+        },
+        { threshold: [0, 1], trackVisibility: true, delay: 100 } as IntersectionObserverInit
+      );
+      this.visibilityObserver.observe(probe);
+    } catch {
+      this.visibilityObserver = null;
+    }
+  }
+
+  /** True when the browser, if it can tell, has seen the UI visible for long enough. */
+  private browserSawVisible(): boolean {
+    if (!this.reportsVisibility) return true;
+    if (this.visibilityObserver === null || this.browserVisibleSince === null) return false;
+    return this.now() - this.browserVisibleSince >= this.minimumVisibleMs;
   }
 
   /**
@@ -320,6 +390,7 @@ export class PresentationGuard {
       this.visibleSince = null;
       return false;
     }
+    if (!this.browserSawVisible()) return false;
     return this.visibleSince !== null && this.now() - this.visibleSince >= this.minimumVisibleMs;
   }
 

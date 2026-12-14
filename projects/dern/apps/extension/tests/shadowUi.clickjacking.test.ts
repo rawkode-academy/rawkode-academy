@@ -306,6 +306,57 @@ describe("Clickjacking defences for in-page Dern UI", () => {
     expect(activated).toHaveBeenCalledTimes(1);
     ui.destroyAll();
   });
+
+  it("also requires the browser's own visibility report, where the browser gives one", () => {
+    const { doc, win, anchor, ui, paint } = setup();
+    // Stand in for Chromium's IntersectionObserver v2.
+    const observers: Array<{ report: (isVisible: boolean) => void; observed: Element[] }> = [];
+    class FakeIntersectionObserver {
+      observed: Element[] = [];
+      constructor(callback: (entries: Array<{ isVisible: boolean }>) => void, options: { trackVisibility?: boolean }) {
+        expect(options.trackVisibility).toBe(true);
+        observers.push({ report: (isVisible) => callback([{ isVisible }]), observed: this.observed });
+      }
+      observe(el: Element) {
+        this.observed.push(el);
+      }
+      disconnect() {}
+    }
+    class FakeIntersectionObserverEntry {}
+    Object.defineProperty(FakeIntersectionObserverEntry.prototype, "isVisible", { value: false });
+    Object.assign(win, {
+      IntersectionObserver: FakeIntersectionObserver,
+      IntersectionObserverEntry: FakeIntersectionObserverEntry
+    });
+
+    const activated = vi.fn();
+    ui.showFieldIcon(anchor, activated);
+    const host = doc.querySelector("dern-ui-portal[data-dern-icon]") as HTMLElement;
+    const button = ui._getInternalShadowsForTest().icon!.querySelector(".dern-icon-btn") as HTMLButtonElement;
+    paint(() => host);
+    expect(observers).toHaveLength(1);
+    expect(observers[0]!.observed).toEqual([button]);
+
+    // Everything the frame can see looks fine, but the browser says the UI is
+    // not visible (an embedder made the frame transparent, say).
+    observers[0]!.report(false);
+    vi.advanceTimersByTime(1_000);
+    button.click();
+    expect(activated).not.toHaveBeenCalled();
+
+    observers[0]!.report(true);
+    vi.advanceTimersByTime(100);
+    button.click();
+    expect(activated).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(500);
+    button.click();
+    expect(activated).toHaveBeenCalledTimes(1);
+
+    observers[0]!.report(false);
+    button.click();
+    expect(activated).toHaveBeenCalledTimes(1);
+    ui.destroyAll();
+  });
 });
 
 /**
