@@ -850,7 +850,8 @@ impl NmhServerSession {
         };
         if *version != NMH_PROTOCOL_VERSION {
             return Err(AgentError::Protocol(format!(
-                "unsupported NMH version {version}"
+                "unsupported NMH version {version}: this dern-agent speaks version \
+                 {NMH_PROTOCOL_VERSION}; update the Dern browser extension and dern-agent together"
             )));
         }
         let canonical_origin = validate_extension_origin(origin, allowlist)?;
@@ -1294,6 +1295,28 @@ mod tests {
             "3a680afc4641283d8f6104517baa48188748d456d1cddd67756b5cf43345270f"
         );
         assert_eq!(&*keys.sas_code, "489693");
+    }
+
+    /// An extension that predates the nonce commitment gets a clear version
+    /// error rather than a JSON parse failure.
+    #[test]
+    fn version_one_hello_is_refused_with_an_update_hint() {
+        let origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+        let allowlist = ExtensionAllowlist::new([origin]).unwrap();
+        let hello: NmhWireMessage = serde_json::from_value(serde_json::json!({
+            "type": "hello",
+            "version": 1,
+            "origin": origin,
+            "client_nonce_b64": BASE64_STD.encode([0u8; 32]),
+            "client_kem_pub_b64": BASE64_STD.encode(KemKey::generate().public_key().as_slice()),
+        }))
+        .unwrap();
+        let Err(AgentError::Protocol(message)) =
+            NmhServerSession::accept_hello(&hello, &allowlist, true, 0)
+        else {
+            panic!("expected a protocol error");
+        };
+        assert!(message.contains("update the Dern browser extension"));
     }
 
     /// A relay that swaps the browser's X-Wing key, opens the session secret

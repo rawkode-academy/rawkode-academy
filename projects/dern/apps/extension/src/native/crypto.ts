@@ -364,7 +364,11 @@ export class PendingNmhClientHandshake {
     this.completed = true;
     try {
       if (msg.type === "error") {
-        throw new AgentProtocolError(msg.code, msg.message);
+        // A dern-agent older than NMH protocol 2 cannot parse this hello.
+        throw new AgentProtocolError(
+          msg.code,
+          `${msg.message} (NMH protocol ${NMH_PROTOCOL_VERSION}: update dern-agent and the browser extension together)`
+        );
       }
       if (msg.type !== "serverHello") {
         throw new AgentProtocolError("protocol", `expected serverHello during NMH handshake, got ${msg.type}`);

@@ -374,6 +374,17 @@ describe("NMH Crypto, X-Wing draft-06 KAT & Framing", () => {
     expect(sasCode).toBe("489693");
   });
 
+  it("tells the user to update both sides when an older agent rejects the hello", () => {
+    const { pending } = PendingNmhClientHandshake.initiate("chrome-extension://abcdefghijklmnopabcdefghijklmnop/");
+    expect(() =>
+      pending.complete({
+        type: "error",
+        code: "internal",
+        message: "JSON error: missing field `client_nonce_b64`"
+      })
+    ).toThrow(/update dern-agent and the browser extension together/);
+  });
+
   it("gives a relay that swaps the X-Wing key different codes on each side", () => {
     const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
     const server = new MockAgentNmhServer(false);

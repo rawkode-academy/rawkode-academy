@@ -1000,6 +1000,9 @@ pub enum NmhWireMessage {
         /// Caller origin (`chrome-extension://...` or `moz-extension://...`).
         origin: String,
         /// Base64-encoded SHA-256 commitment to the 32-byte client nonce.
+        /// Defaults to empty so a version 1 `Hello`, which has no commitment,
+        /// still parses and is refused with a clear version error.
+        #[serde(default)]
         client_nonce_commitment_b64: String,
         /// Base64-encoded X-Wing encapsulation key (1216 bytes).
         client_kem_pub_b64: String,
