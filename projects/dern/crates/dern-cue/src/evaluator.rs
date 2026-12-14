@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dern_core::item::ItemPlaintext;
 use dern_core::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData};
@@ -17,6 +17,10 @@ const ITEMS_FILE: &str = "zz_dern_items.cue";
 
 /// Optional registry pin file.
 const SUM_FILE: &str = "cue.mod/sum.cue";
+
+/// Wall-clock time after which isolating a vault's failing items gives up,
+/// so a writer's items cannot stall every member's evaluation.
+const ISOLATION_TIME_BUDGET: Duration = Duration::from_secs(60);
 
 /// Options for CUE evaluation.
 #[derive(Debug, Clone)]
@@ -361,7 +365,9 @@ impl CueEvaluator {
     ///
     /// If full evaluation fails, `protected` items are evaluated first; any
     /// unprotected item that fails validation is quarantined with a warning
-    /// instead of breaking the whole vault.
+    /// instead of breaking the whole vault. The search runs at most
+    /// [`schema::MAX_ISOLATION_EVALUATIONS`] evaluations and for at most a
+    /// minute, failing closed either way.
     pub fn evaluate_isolated(
         &self,
         module: &ConfigModule,
@@ -369,99 +375,23 @@ impl CueEvaluator {
         protected: &BTreeSet<String>,
         options: &EvaluateOptions,
     ) -> Result<(Evaluated, Vec<String>)> {
-        match self.evaluate_with_options(module, items, options) {
-            Ok(eval) => Ok((eval, Vec::new())),
-            Err(full_err) => {
-                let candidates: Vec<String> = items
-                    .keys()
-                    .filter(|k| !items[*k].kind.is_internal() && !protected.contains(*k))
-                    .cloned()
-                    .collect();
-                if candidates.is_empty() {
-                    return Err(full_err);
+        let started = Instant::now();
+        schema::evaluate_isolated_with(
+            |trial| {
+                if started.elapsed() >= ISOLATION_TIME_BUDGET {
+                    return Err(Error::port(
+                        "cue evaluator",
+                        format!(
+                            "isolating failing items took longer than {}s",
+                            ISOLATION_TIME_BUDGET.as_secs()
+                        ),
+                    ));
                 }
-
-                let mut base: BTreeMap<String, ItemData> = items
-                    .iter()
-                    .filter(|(k, _)| protected.contains(*k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-
-                // If protected items + module alone fail, the module or a
-                // protected item is broken. However, `env` in `module` might
-                // reference a valid non-owner writer item, so only bail early
-                // if ALL items stripped down fails when there are no
-                // non-protected items needed by `env`. Still verify module +
-                // protected items if base is non-empty and candidates can't fix it.
-                let mut quarantined = Vec::new();
-                isolate_candidates(
-                    *self,
-                    module,
-                    items,
-                    &mut base,
-                    &candidates,
-                    options,
-                    &mut quarantined,
-                )?;
-                if quarantined.is_empty() {
-                    return Err(full_err);
-                }
-                let eval = self.evaluate_with_options(module, &base, options)?;
-                Ok((eval, quarantined))
-            }
-        }
-    }
-}
-
-fn isolate_candidates(
-    evaluator: CueEvaluator,
-    module: &ConfigModule,
-    all_items: &BTreeMap<String, ItemData>,
-    accepted: &mut BTreeMap<String, ItemData>,
-    candidates: &[String],
-    options: &EvaluateOptions,
-    quarantined: &mut Vec<String>,
-) -> Result<()> {
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let mut trial = accepted.clone();
-    for name in candidates {
-        if let Some(data) = all_items.get(name) {
-            trial.insert(name.clone(), data.clone());
-        }
-    }
-    match evaluator.evaluate_with_options(module, &trial, options) {
-        Ok(_) => {
-            *accepted = trial;
-            Ok(())
-        }
-        Err(err) => {
-            if candidates.len() == 1 {
-                let bad = &candidates[0];
-                quarantined.push(format!("quarantined malformed item {bad:?}: {err}"));
-                return Ok(());
-            }
-            let mid = candidates.len() / 2;
-            isolate_candidates(
-                evaluator,
-                module,
-                all_items,
-                accepted,
-                &candidates[..mid],
-                options,
-                quarantined,
-            )?;
-            isolate_candidates(
-                evaluator,
-                module,
-                all_items,
-                accepted,
-                &candidates[mid..],
-                options,
-                quarantined,
-            )
-        }
+                self.evaluate_with_options(module, trial, options)
+            },
+            items,
+            protected,
+        )
     }
 }
 
@@ -472,6 +402,15 @@ impl Evaluator for CueEvaluator {
         items: &BTreeMap<String, ItemData>,
     ) -> Result<Evaluated> {
         self.evaluate_with_options(module, items, &EvaluateOptions::default())
+    }
+
+    fn evaluate_isolated(
+        &self,
+        module: &ConfigModule,
+        items: &BTreeMap<String, ItemData>,
+        protected: &BTreeSet<String>,
+    ) -> Result<(Evaluated, Vec<String>)> {
+        CueEvaluator::evaluate_isolated(self, module, items, protected, &EvaluateOptions::default())
     }
 }
 

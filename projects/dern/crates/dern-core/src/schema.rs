@@ -51,81 +51,112 @@ pub trait Evaluator: Send + Sync {
         items: &BTreeMap<String, ItemData>,
         protected: &BTreeSet<String>,
     ) -> Result<(Evaluated, Vec<String>)> {
-        match self.evaluate(module, items) {
-            Ok(eval) => Ok((eval, Vec::new())),
-            Err(e @ Error::Port { .. }) => Err(e),
-            Err(full_err) => {
-                let candidates: Vec<String> = items
-                    .keys()
-                    .filter(|k| !items[*k].kind.is_internal() && !protected.contains(*k))
-                    .cloned()
-                    .collect();
-                if candidates.is_empty() {
-                    return Err(full_err);
-                }
-                let mut base: BTreeMap<String, ItemData> = items
-                    .iter()
-                    .filter(|(k, _)| protected.contains(*k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                let mut warnings = Vec::new();
-                isolate_candidates(self, module, items, &mut base, &candidates, &mut warnings)?;
-                if warnings.is_empty() {
-                    return Err(full_err);
-                }
-                let eval = self.evaluate(module, &base)?;
-                Ok((eval, warnings))
+        evaluate_isolated_with(|trial| self.evaluate(module, trial), items, protected)
+    }
+}
+
+/// Most evaluations one quarantine pass may run after the full evaluation
+/// fails. Bisection costs about two evaluations per failing item at each
+/// level, so this isolates a few bad items among thousands. A writer who
+/// pushes more failing items than that makes evaluation fail rather than run
+/// for a time that grows with their item count.
+pub const MAX_ISOLATION_EVALUATIONS: usize = 128;
+
+/// Evaluates `items` with `evaluate`; if that fails, bisects the items not in
+/// `protected` to quarantine the failing ones, within
+/// [`MAX_ISOLATION_EVALUATIONS`]. [`Error::Port`] from `evaluate` stops the
+/// search, so an adapter can also give it a time budget.
+pub fn evaluate_isolated_with<F>(
+    mut evaluate: F,
+    items: &BTreeMap<String, ItemData>,
+    protected: &BTreeSet<String>,
+) -> Result<(Evaluated, Vec<String>)>
+where
+    F: FnMut(&BTreeMap<String, ItemData>) -> Result<Evaluated>,
+{
+    match evaluate(items) {
+        Ok(eval) => Ok((eval, Vec::new())),
+        Err(e @ Error::Port { .. }) => Err(e),
+        Err(full_err) => {
+            let candidates: Vec<String> = items
+                .keys()
+                .filter(|k| !items[*k].kind.is_internal() && !protected.contains(*k))
+                .cloned()
+                .collect();
+            if candidates.is_empty() {
+                return Err(full_err);
             }
+            let mut base: BTreeMap<String, ItemData> = items
+                .iter()
+                .filter(|(k, _)| protected.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut search = Isolation {
+                evaluate: &mut evaluate,
+                all_items: items,
+                remaining: MAX_ISOLATION_EVALUATIONS,
+                warnings: Vec::new(),
+            };
+            search.isolate(&mut base, &candidates)?;
+            let warnings = search.warnings;
+            if warnings.is_empty() {
+                return Err(full_err);
+            }
+            let eval = evaluate(&base)?;
+            Ok((eval, warnings))
         }
     }
 }
 
-fn isolate_candidates<E: Evaluator + ?Sized>(
-    evaluator: &E,
-    module: &ConfigModule,
-    all_items: &BTreeMap<String, ItemData>,
-    accepted: &mut BTreeMap<String, ItemData>,
-    candidates: &[String],
-    warnings: &mut Vec<String>,
-) -> Result<()> {
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let mut trial = accepted.clone();
-    for name in candidates {
-        if let Some(data) = all_items.get(name) {
-            trial.insert(name.clone(), data.clone());
+struct Isolation<'a, F> {
+    evaluate: &'a mut F,
+    all_items: &'a BTreeMap<String, ItemData>,
+    remaining: usize,
+    warnings: Vec<String>,
+}
+
+impl<F> Isolation<'_, F>
+where
+    F: FnMut(&BTreeMap<String, ItemData>) -> Result<Evaluated>,
+{
+    fn isolate(
+        &mut self,
+        accepted: &mut BTreeMap<String, ItemData>,
+        candidates: &[String],
+    ) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
         }
-    }
-    match evaluator.evaluate(module, &trial) {
-        Ok(_) => {
-            *accepted = trial;
-            Ok(())
+        if self.remaining == 0 {
+            return Err(Error::Protocol(format!(
+                "too many items fail the vault config to isolate them within \
+                 {MAX_ISOLATION_EVALUATIONS} evaluations"
+            )));
         }
-        Err(e @ Error::Port { .. }) => Err(e),
-        Err(err) => {
-            if candidates.len() == 1 {
-                let bad = &candidates[0];
-                warnings.push(format!("quarantined malformed item {bad:?}: {err}"));
-                return Ok(());
+        self.remaining -= 1;
+        let mut trial = accepted.clone();
+        for name in candidates {
+            if let Some(data) = self.all_items.get(name) {
+                trial.insert(name.clone(), data.clone());
             }
-            let mid = candidates.len() / 2;
-            isolate_candidates(
-                evaluator,
-                module,
-                all_items,
-                accepted,
-                &candidates[..mid],
-                warnings,
-            )?;
-            isolate_candidates(
-                evaluator,
-                module,
-                all_items,
-                accepted,
-                &candidates[mid..],
-                warnings,
-            )
+        }
+        match (self.evaluate)(&trial) {
+            Ok(_) => {
+                *accepted = trial;
+                Ok(())
+            }
+            Err(e @ Error::Port { .. }) => Err(e),
+            Err(err) => {
+                if candidates.len() == 1 {
+                    let bad = &candidates[0];
+                    self.warnings
+                        .push(format!("quarantined malformed item {bad:?}: {err}"));
+                    return Ok(());
+                }
+                let mid = candidates.len() / 2;
+                self.isolate(accepted, &candidates[..mid])?;
+                self.isolate(accepted, &candidates[mid..])
+            }
         }
     }
 }
@@ -310,6 +341,70 @@ mod tests {
             ("vault.cue".into(), "package vault".into()),
         ]);
         assert!(validate_module(&sum_only).is_err());
+    }
+
+    /// Fails while any item named `bad-*` is present, counting calls.
+    struct Picky(std::cell::Cell<usize>);
+
+    impl Picky {
+        fn evaluate(&self, items: &BTreeMap<String, ItemData>) -> Result<Evaluated> {
+            self.0.set(self.0.get() + 1);
+            if items.keys().any(|k| k.starts_with("bad-")) {
+                return Err(Error::Protocol("does not conform".into()));
+            }
+            PassThrough.evaluate(&ConfigModule::new(), items)
+        }
+    }
+
+    fn secrets(good: usize, bad: usize) -> BTreeMap<String, ItemData> {
+        let item = || ItemData {
+            kind: ItemType::parse("#Secret").unwrap(),
+            fields: BTreeMap::new(),
+        };
+        (0..good)
+            .map(|i| (format!("good-{i:04}"), item()))
+            .chain((0..bad).map(|i| (format!("bad-{i:04}"), item())))
+            .collect()
+    }
+
+    #[test]
+    fn quarantines_a_few_failing_items() {
+        let picky = Picky(std::cell::Cell::new(0));
+        let items = secrets(500, 2);
+        let (eval, warnings) =
+            evaluate_isolated_with(|i| picky.evaluate(i), &items, &BTreeSet::new()).unwrap();
+        assert_eq!(eval.items.len(), 500);
+        assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn gives_up_on_many_failing_items_within_the_budget() {
+        let picky = Picky(std::cell::Cell::new(0));
+        let items = secrets(10, 2_000);
+        let result = evaluate_isolated_with(|i| picky.evaluate(i), &items, &BTreeSet::new());
+        assert!(matches!(result, Err(Error::Protocol(_))));
+        // The full evaluation, then at most the budget.
+        assert!(picky.0.get() <= MAX_ISOLATION_EVALUATIONS + 1);
+    }
+
+    #[test]
+    fn a_port_error_stops_isolation() {
+        let calls = std::cell::Cell::new(0);
+        let items = secrets(10, 10);
+        let result = evaluate_isolated_with(
+            |_| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(Error::Protocol("does not conform".into()))
+                } else {
+                    Err(Error::port("evaluator", "out of time"))
+                }
+            },
+            &items,
+            &BTreeSet::new(),
+        );
+        assert!(matches!(result, Err(Error::Port { .. })));
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
