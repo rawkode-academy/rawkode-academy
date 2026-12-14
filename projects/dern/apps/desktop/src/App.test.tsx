@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { createPreviewHost } from './api/previewHost';
 
@@ -328,6 +328,11 @@ describe('Dern Desktop UI', () => {
     // offers no in-WebView download of the archive bytes.
     expect(screen.getByText(/Saved: .*\/backups\/dern-backup-/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Download `\.dern-backup`/i })).toBeNull();
+    // The user can still reach the archive: the backend opens the folder it
+    // chose, without the WebView naming any path.
+    const openFolder = vi.spyOn(api, 'openSavedFilesFolder');
+    fireEvent.click(screen.getByRole('button', { name: /Show in Folder/i }));
+    await waitFor(() => expect(openFolder).toHaveBeenCalledWith('backups'));
 
     // Inspect & Restore .dern-backup
     const backupJson = JSON.stringify({

@@ -158,6 +158,9 @@ export interface SavedAttachment {
   savedPath: string;
 }
 
+/** A Dern-owned folder where the backend saves files for the user. */
+export type SavedFilesFolder = 'downloads' | 'backups';
+
 export interface TotpResult {
   code: string;
   period: number;

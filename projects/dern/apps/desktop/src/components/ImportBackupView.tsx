@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Download,
   FileUp,
+  FolderOpen,
   Lock,
   RotateCcw,
   ShieldCheck,
@@ -34,6 +35,7 @@ interface ImportBackupViewProps {
   onCancelImport: (previewId: string) => Promise<void>;
   onInspectBackup: (dataB64: string) => Promise<BackupHeader>;
   onExportBackup: (backupPassword: string) => Promise<BackupExportSummary>;
+  onOpenBackupsFolder: () => Promise<void>;
   onRestoreBackup: (
     backupPassword: string,
     defaultPolicy: ImportConflictPolicy,
@@ -75,6 +77,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
   onCancelImport,
   onInspectBackup,
   onExportBackup,
+  onOpenBackupsFolder,
   onRestoreBackup,
   onWorkspaceChanged,
 }) => {
@@ -677,6 +680,19 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                 <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
                   Saved: {exportSummary.savedPath}
                 </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ marginTop: 8 }}
+                  onClick={() => {
+                    onOpenBackupsFolder().catch((err: unknown) => {
+                      setError(err instanceof Error ? err.message : String(err));
+                    });
+                  }}
+                >
+                  <FolderOpen size={13} />
+                  Show in Folder
+                </button>
               </div>
             )}
           </div>

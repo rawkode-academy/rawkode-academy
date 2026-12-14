@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  FolderOpen,
   GitBranch,
   History,
   Key,
@@ -54,6 +55,7 @@ interface ItemWorkspaceProps {
   onResolveConflict: (itemId: string, branchDigestHex: string) => Promise<void>;
   onUploadAttachment: (filename: string, mimeType: string, dataB64: string) => Promise<void>;
   onDownloadAttachment: (blobId: string, filename: string) => Promise<void>;
+  onOpenDownloadsFolder: () => Promise<void>;
   onDeleteAttachment: (blobId: string) => Promise<void>;
 }
 
@@ -75,6 +77,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
   onResolveConflict,
   onUploadAttachment,
   onDownloadAttachment,
+  onOpenDownloadsFolder,
   onDeleteAttachment,
 }) => {
   const [subTab, setSubTab] = useState<'details' | 'history' | 'conflicts'>('details');
@@ -649,18 +652,26 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                 <Paperclip size={13} />
                 Encrypted Attachments ({item.attachments.length})
               </div>
-              {!item.trashed && (
-                <label className="btn btn-sm" style={{ cursor: busyAction ? 'wait' : 'pointer' }}>
-                  <Upload size={13} />
-                  Attach File
-                  <input
-                    type="file"
-                    style={{ display: 'none' }}
-                    disabled={busyAction}
-                    onChange={(e) => void handleFileUpload(e)}
-                  />
-                </label>
-              )}
+              <div style={{ display: 'flex', gap: 6 }}>
+                {item.attachments.length > 0 && (
+                  <button type="button" className="btn btn-sm" onClick={() => void onOpenDownloadsFolder()}>
+                    <FolderOpen size={13} />
+                    Show Downloads
+                  </button>
+                )}
+                {!item.trashed && (
+                  <label className="btn btn-sm" style={{ cursor: busyAction ? 'wait' : 'pointer' }}>
+                    <Upload size={13} />
+                    Attach File
+                    <input
+                      type="file"
+                      style={{ display: 'none' }}
+                      disabled={busyAction}
+                      onChange={(e) => void handleFileUpload(e)}
+                    />
+                  </label>
+                )}
+              </div>
             </div>
             {item.attachments.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>

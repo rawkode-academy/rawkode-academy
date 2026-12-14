@@ -399,6 +399,16 @@ pub struct SavedAttachmentDto {
     pub saved_path: String,
 }
 
+/// A folder in Dern's home where the backend saves files for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SavedFilesFolderDto {
+    /// Decrypted attachments saved by `download_attachment`.
+    Downloads,
+    /// Encrypted archives written by `export_dern_backup`.
+    Backups,
+}
+
 /// Live RFC 6238 TOTP code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

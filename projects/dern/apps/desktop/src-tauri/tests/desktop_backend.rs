@@ -36,7 +36,8 @@ use dern_desktop_lib::commands::validate_launch_url;
 use dern_desktop_lib::state::{
     ApprovalKindDto, DesktopError, GeneratorInput, ImportConflictPolicyDto, ImportFormatDto,
     ImportPreviewInput, LockReasonDto, OnboardingInitInput, OnboardingPairInput,
-    OnboardingRecoverInput, ProtectorKind, PutItemInput, SignInSessionDto, UnlockInput,
+    OnboardingRecoverInput, ProtectorKind, PutItemInput, SavedFilesFolderDto, SignInSessionDto,
+    UnlockInput,
 };
 use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
 use dern_store::{AccountProfile, KeyringContents, SessionConfig};
@@ -765,6 +766,18 @@ async fn item_history_restore_trash_attachments_and_cue_studio() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+    assert_eq!(
+        serde_json::from_str::<SavedFilesFolderDto>("\"downloads\"").unwrap(),
+        SavedFilesFolderDto::Downloads
+    );
+    // The UI's "Show in folder" button opens the folder the backend named,
+    // which is where the attachment was saved.
+    assert_eq!(
+        rig.backend
+            .saved_files_folder(SavedFilesFolderDto::Downloads)
+            .expect("downloads folder"),
+        downloads
+    );
 
     // Trash & restore
     rig.backend
@@ -1773,6 +1786,15 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
     );
     let summary_json = serde_json::to_value(&exported).unwrap();
     assert!(summary_json.get("dataB64").is_none());
+    assert_eq!(
+        Some(
+            rig.backend
+                .saved_files_folder(SavedFilesFolderDto::Backups)
+                .expect("backups folder")
+                .as_path()
+        ),
+        backup_path.parent()
+    );
     let backup_b64 = BASE64_STD.encode(std::fs::read(&backup_path).unwrap());
 
     // The WebView cannot make the backend read a local file by naming its

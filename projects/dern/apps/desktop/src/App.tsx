@@ -882,6 +882,13 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
                     const saved = await api.downloadAttachment(selectedItem.vault, selectedItem.itemId, blobId);
                     showToast(`Verified & saved to ${saved.savedPath}`);
                   }}
+                  onOpenDownloadsFolder={async () => {
+                    try {
+                      await api.openSavedFilesFolder('downloads');
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
                   onDeleteAttachment={async (blobId) => {
                     const updated = await api.deleteAttachment(selectedItem.vault, selectedItem.itemId, blobId);
                     setSelectedItem(updated);
@@ -953,6 +960,9 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
             onCancelImport={(id) => api.cancelImport(id)}
             onInspectBackup={(b64) => api.inspectDernBackup(b64)}
             onExportBackup={(pw) => api.exportDernBackup(pw)}
+            onOpenBackupsFolder={async () => {
+              await api.openSavedFilesFolder('backups');
+            }}
             onRestoreBackup={(pw, policy, personal, b64) =>
               api.restoreDernBackup(pw, policy, personal, b64)
             }

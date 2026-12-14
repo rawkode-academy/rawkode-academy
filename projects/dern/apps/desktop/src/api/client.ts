@@ -36,6 +36,7 @@ import type {
   RootAuthInput,
   SampleCueItemInput,
   SavedAttachment,
+  SavedFilesFolder,
   SignInSession,
   TotpResult,
   UnlockInput,
@@ -167,6 +168,8 @@ export interface DesktopApi {
   submitOauthCallback(sessionId: string, callbackUrl: string): Promise<SignInSession>;
   cancelOauthSignIn(sessionId: string): Promise<SignInSession>;
   openExternalUrl(url: string): Promise<void>;
+  /** Opens the backend's private downloads or backups folder; returns its path. */
+  openSavedFilesFolder(folder: SavedFilesFolder): Promise<string>;
   onboardingInitPasskey(input: OnboardingInitInput): Promise<OnboardingInitResult>;
   onboardingRecover(input: OnboardingRecoverInput): Promise<OnboardingRecoverResult>;
   onboardingStartPairing(input: OnboardingPairInput): Promise<PairingSession>;
@@ -374,6 +377,7 @@ export function createTauriApi(): DesktopApi {
       tauriInvoke('submit_oauth_callback', { sessionId, callbackUrl }),
     cancelOauthSignIn: (sessionId) => tauriInvoke('cancel_oauth_sign_in', { sessionId }),
     openExternalUrl: (url) => tauriInvoke('open_external_url', { url }),
+    openSavedFilesFolder: (folder) => tauriInvoke('open_saved_files_folder', { folder }),
     onboardingInitPasskey: (input) => tauriInvoke('onboarding_init_passkey', { input }),
     onboardingRecover: (input) => tauriInvoke('onboarding_recover', { input }),
     onboardingStartPairing: (input) => tauriInvoke('onboarding_start_pairing', { input }),

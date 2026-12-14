@@ -40,6 +40,7 @@ import type {
   RevealedGeneratorEntry,
   SampleCueItemInput,
   SavedAttachment,
+  SavedFilesFolder,
   SignInSession,
   TotpResult,
   UnlockInput,
@@ -2857,6 +2858,10 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       if (!url.startsWith('https://') && !url.startsWith('http://127.0.0.1') && !url.startsWith('http://localhost')) {
         throw new Error('refusing unsafe URL scheme');
       }
+    },
+
+    async openSavedFilesFolder(folder: SavedFilesFolder): Promise<string> {
+      return `/Users/alice/.dern/${folder}`;
     },
 
     async onboardingInitPasskey(input: OnboardingInitInput): Promise<OnboardingInitResult> {

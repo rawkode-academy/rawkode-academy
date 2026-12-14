@@ -108,9 +108,10 @@ use crate::state::{
     OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
     OnboardingRecoverResultDto, PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto,
     ProtectorKind, PutItemInput, Result, RevealedFieldDto, RevealedGeneratorEntryDto,
-    SavedAttachmentDto, SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto,
-    WatchtowerFindingDto, WatchtowerRelatedItemDto, WatchtowerReportDto, WatchtowerSummaryDto,
-    is_secret_field_key, is_unrevealable_field, mask_secret_preview, redact_evaluated_value,
+    SavedAttachmentDto, SavedFilesFolderDto, SignInSessionDto, TotpDto, UnlockInput,
+    VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto, WatchtowerRelatedItemDto,
+    WatchtowerReportDto, WatchtowerSummaryDto, is_secret_field_key, is_unrevealable_field,
+    mask_secret_preview, redact_evaluated_value,
 };
 
 const DEFAULT_PLC: &str = "https://plc.directory";
@@ -799,6 +800,20 @@ pub struct PendingSignInHandle {
 pub fn open_browser_url(url: &str) -> Result<()> {
     let validated =
         crate::commands::validate_launch_url(url).map_err(DesktopError::InvalidInput)?;
+    launch_system_opener(std::ffi::OsStr::new(&validated))
+}
+
+/// Opens one of Dern's own folders of saved files in the system file
+/// manager. The backend names the folder; nothing from the `WebView` is
+/// turned into a path.
+pub fn open_folder(directory: &Path) -> Result<()> {
+    launch_system_opener(directory.as_os_str())
+}
+
+/// Hands `target` (a validated URL or a Dern-owned directory) to the
+/// platform opener, scrubbing `DERN_*` environment variables from the child
+/// process. `DERN_NO_BROWSER` turns it into a no-op for headless runs.
+fn launch_system_opener(target: &std::ffi::OsStr) -> Result<()> {
     if std::env::var_os("DERN_NO_BROWSER").is_some_and(|v| !v.is_empty()) {
         return Ok(());
     }
@@ -810,7 +825,7 @@ pub fn open_browser_url(url: &str) -> Result<()> {
         "xdg-open"
     };
     let mut cmd = std::process::Command::new(opener);
-    cmd.arg(&validated)
+    cmd.arg(target)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     for (k, _) in std::env::vars_os() {
@@ -820,7 +835,7 @@ pub fn open_browser_url(url: &str) -> Result<()> {
         }
     }
     cmd.spawn()
-        .map_err(|e| DesktopError::Internal(format!("launching browser with {opener}: {e}")))?;
+        .map_err(|e| DesktopError::Internal(format!("launching {opener}: {e}")))?;
     Ok(())
 }
 
@@ -4086,6 +4101,18 @@ impl DesktopBackend {
         Ok(map_backup_header(&header))
     }
 
+    /// Returns Dern's private folder for `folder`, creating it (`0700`) if
+    /// it does not exist yet, so the UI can show the user where downloads
+    /// and backups were saved.
+    pub fn saved_files_folder(&self, folder: SavedFilesFolderDto) -> Result<PathBuf> {
+        let directory = self.home.join(match folder {
+            SavedFilesFolderDto::Downloads => DOWNLOADS_DIRECTORY,
+            SavedFilesFolderDto::Backups => BACKUPS_DIRECTORY,
+        });
+        create_private_directory(&directory)?;
+        Ok(directory)
+    }
+
     /// Exports all readable vaults, CUE configs, rich items, passkeys, and
     /// attachments into an Argon2id + XChaCha20-Poly1305 `.dern-backup` archive.
     ///
@@ -4975,10 +5002,9 @@ fn is_windows_device_name(file_name: &str) -> bool {
     }
 }
 
-/// Creates `directory` (`0700` on Unix) and writes `bytes` to a new `0600`
-/// file named `file_name` inside it, adding ` (n)` before the extension
-/// rather than replacing or following anything already there.
-fn write_new_private_file(directory: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
+/// Creates `directory` if needed and restricts it to its owner (`0700` on
+/// Unix).
+fn create_private_directory(directory: &Path) -> Result<()> {
     std::fs::create_dir_all(directory)
         .map_err(|e| DesktopError::Internal(format!("creating directory: {e}")))?;
     #[cfg(unix)]
@@ -4987,6 +5013,14 @@ fn write_new_private_file(directory: &Path, file_name: &str, bytes: &[u8]) -> Re
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| DesktopError::Internal(format!("setting permissions: {e}")))?;
     }
+    Ok(())
+}
+
+/// Creates `directory` (`0700` on Unix) and writes `bytes` to a new `0600`
+/// file named `file_name` inside it, adding ` (n)` before the extension
+/// rather than replacing or following anything already there.
+fn write_new_private_file(directory: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    create_private_directory(directory)?;
     let (stem, extension) = match file_name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
         _ => (file_name, None),

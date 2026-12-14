@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use dern_core::schema::ConfigModule;
 
-use crate::backend::{DesktopBackend, RootAuthInput, SampleCueItemInput, open_browser_url};
+use crate::backend::{
+    DesktopBackend, RootAuthInput, SampleCueItemInput, open_browser_url, open_folder,
+};
 use crate::state::{
     AccountCheckDto, ApprovalRequestDto, AttachmentMetaDto, BackupExportSummaryDto,
     BackupHeaderDto, ClipboardStatusDto, CueEvalPreviewDto, DesktopStatusDto, DeviceTreeDto,
@@ -16,7 +18,8 @@ use crate::state::{
     ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput, OnboardingInitResultDto,
     OnboardingPairInput, OnboardingRecoverInput, OnboardingRecoverResultDto, PairingSessionDto,
     PutItemInput, RevealedFieldDto, RevealedGeneratorEntryDto, SavedAttachmentDto,
-    SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerReportDto,
+    SavedFilesFolderDto, SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto,
+    WatchtowerReportDto,
 };
 
 /// Shared application state managed by Tauri (or held directly in headless tests).
@@ -764,6 +767,18 @@ pub fn dispatch_open_external_url(url: &str) -> std::result::Result<(), String> 
     map_err(open_browser_url(url))
 }
 
+/// Opens Dern's private downloads or backups folder in the system file
+/// manager and returns its path. The backend picks the folder.
+pub fn dispatch_open_saved_files_folder(
+    backend: &DesktopBackend,
+    folder: SavedFilesFolderDto,
+) -> std::result::Result<String, String> {
+    map_err(backend.saved_files_folder(folder).and_then(|directory| {
+        open_folder(&directory)?;
+        Ok(directory.display().to_string())
+    }))
+}
+
 /// Creates a brand-new hardware key account after OAuth sign-in, saves the `0600`
 /// Emergency Kit PDF, and unlocks the desktop.
 pub async fn dispatch_onboarding_init_passkey(
@@ -1451,6 +1466,15 @@ pub mod tauri_commands {
     #[tauri::command]
     pub fn open_external_url(url: String) -> std::result::Result<(), String> {
         dispatch_open_external_url(&url)
+    }
+
+    /// Opens Dern's private downloads or backups folder in the file manager.
+    #[tauri::command]
+    pub fn open_saved_files_folder(
+        state: State<'_, AppState>,
+        folder: SavedFilesFolderDto,
+    ) -> std::result::Result<String, String> {
+        dispatch_open_saved_files_folder(&state.backend, folder)
     }
 
     /// Creates a brand-new hardware key account after OAuth sign-in and unlocks the desktop.
