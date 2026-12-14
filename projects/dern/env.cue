@@ -22,6 +22,10 @@ _ciInfisicalOidc: true
 
 _dernSecret: _infisicalSecret & {secretPath: "/projects/dern"}
 
+// Dern uses no Cloudflare API, so it opts out of the repository's Cloudflare
+// tokens: no context resolves CLOUDFLARE_API_TOKEN for any Dern task.
+_ownCloudflareToken: true
+
 let _t = tasks
 
 let _rust = [
@@ -176,10 +180,14 @@ ci: pipelines: {
 	}
 
 	// Publishes to Google Play: the internal track on every change to main, any
-	// track by hand.
+	// track by hand. The pipeline sets no cuenv environment: the repository's
+	// `production` environment holds 1Password references and Cloudflare
+	// variables for other projects, and the release job beside the signing key
+	// must hold none of them. The task's secrets name their Infisical
+	// environment themselves, and the job keeps the GitHub `production`
+	// environment (ci.github.environment on the task).
 	playRelease: {
-		mode:        "expanded"
-		environment: "production"
+		mode: "expanded"
 		concurrency: {
 			group:            "dern-play-release"
 			cancelInProgress: false

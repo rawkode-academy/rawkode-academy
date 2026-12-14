@@ -168,10 +168,6 @@ jobs:
       run: cuenv exec -- bun install --frozen-lockfile
     - name: cuenv:contributor:bun.workspace.setup
       run: 'true'
-    - name: Setup 1Password
-      run: cuenv secrets setup onepassword
-      env:
-        OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
     - name: Setup Infisical
       run: cuenv exec -- cuenv secrets setup infisical
       env:
@@ -232,7 +228,7 @@ jobs:
         INPUT_STATUS: ${{ inputs.status || 'auto' }}
         INPUT_TRACK: ${{ inputs.track || 'internal' }}
     - name: playRelease
-      run: cuenv task playRelease -e production --skip-dependencies
+      run: cuenv task playRelease --skip-dependencies
       working-directory: projects/dern
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -240,7 +236,6 @@ jobs:
         GITHUB_REF_TYPE: ${{ github.ref_type }}
         GITHUB_REF_NAME: ${{ github.ref_name }}
         INFISICAL_MACHINE_IDENTITY_ID: ${{ endsWith(github.workflow, '-infrastructure-apply') && vars.INFISICAL_READ_WRITE_IDENTITY_ID || endsWith(github.workflow, '-infrastructure-plan') && vars.INFISICAL_READ_ONLY_IDENTITY_ID || vars.INFISICAL_MACHINE_IDENTITY_ID }}
-        OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
         INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
         INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
         INFISICAL_ORGANIZATION_SLUG: ${{ secrets.INFISICAL_ORGANIZATION_SLUG }}
