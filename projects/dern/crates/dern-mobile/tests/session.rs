@@ -673,6 +673,17 @@ async fn each_real_trigger_tells_the_listener_once() {
         client.record_activity().await;
         client.app_foregrounded().await;
         let _ = client.session_state().await;
+        // On this multi-thread runtime the idle task may win the race to a
+        // passed deadline. It then runs the fan-out, listener included, on
+        // its own task, and the calls above already see the client locked.
+        // Wait for that notification, then long enough to catch a second.
+        for _ in 0..500 {
+            if !recorder.reasons().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
         recorder.reasons()
     }
 
