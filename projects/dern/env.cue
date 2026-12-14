@@ -124,15 +124,9 @@ let _javaSetupStep = {
 	}
 	}
 
-let _rustCacheStep = {
-	name: "Cache Rust Android targets"
-	uses: "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0" // v2.9.3
-	with: {
-		workspaces: "projects/dern"
-		key:        "flutter-android"
-	}
-	}
-
+// The release job restores no Rust cache: the Actions cache is shared with
+// every other workflow on main, so a cache entry one of them wrote could feed
+// compiled code into the signed bundle. The release builds from source.
 let _cargoNdkStep = {
 	name: "Install cargo-ndk"
 	run:  "PATH=\"${CARGO_HOME:-$HOME/.cargo}/bin:$PATH\" cargo install cargo-ndk --locked --version 4.1.2"
@@ -361,7 +355,6 @@ tasks: {
 							targets:   "aarch64-linux-android,armv7-linux-androideabi"
 						}
 					},
-					_rustCacheStep,
 					_cargoNdkStep,
 					_javaSetupStep,
 					_androidSdkSetupStep,

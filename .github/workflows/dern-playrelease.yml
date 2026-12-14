@@ -176,11 +176,6 @@ jobs:
       with:
         targets: aarch64-linux-android,armv7-linux-androideabi
         toolchain: stable
-    - name: Cache Rust Android targets
-      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      with:
-        key: flutter-android
-        workspaces: projects/dern
     - name: Install cargo-ndk
       run: PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" cargo install cargo-ndk --locked --version 4.1.2
     - name: Setup Java 17
