@@ -1939,6 +1939,10 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       requireUnlocked();
       const allowedVaults = new Set((vaultsByDid[activeDid] ?? []).map((v) => v.vault));
       const allFindings: WatchtowerFinding[] = [];
+      // Mirrors the real IDs, which end in the item's record revision so a
+      // dismissal never hides an alert raised by a later write.
+      const itemDismissalId = (category: string, it: InternalItem) =>
+        `${category}:${it.vault}:${it.itemId}:r${String(it.version).padStart(16, '0')}`;
       let totalItemsAudited = 0;
       let totalPasswordsAudited = 0;
 
@@ -1960,7 +1964,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
           const strength = measurePreviewStrength(pw);
           if (strength.level === 'weak' || strength.level === 'fair') {
             allFindings.push({
-              dismissalId: `weak:${it.vault}:${it.itemId}`,
+              dismissalId: itemDismissalId('weak_password', it),
               category: 'weakPassword',
               severity: strength.level === 'weak' ? 'high' : 'medium',
               title: `Weak password on ${it.name}`,
@@ -1984,7 +1988,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
 
           if (checkBreaches && knownBreached.has(pw)) {
             allFindings.push({
-              dismissalId: `breached:${it.vault}:${it.itemId}`,
+              dismissalId: itemDismissalId('breached', it),
               category: 'breachedPassword',
               severity: 'critical',
               title: `Breached password on ${it.name}`,
@@ -2009,7 +2013,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
 
         if (it.needsRotation) {
           allFindings.push({
-            dismissalId: `needs_rotation:${it.vault}:${it.itemId}`,
+            dismissalId: itemDismissalId('needs_rotation', it),
             category: 'needsRotation',
             severity: 'high',
             title: `Secret rotation required for ${it.name}`,
@@ -2064,7 +2068,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
           const gid = reuseGroup++;
           for (const it of groupItems) {
             allFindings.push({
-              dismissalId: `reused:${it.vault}:${it.itemId}`,
+              dismissalId: itemDismissalId('reused', it),
               category: 'reusedPassword',
               severity: 'high',
               title: `Reused password on ${it.name}`,
