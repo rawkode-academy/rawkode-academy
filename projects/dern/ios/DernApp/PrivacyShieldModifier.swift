@@ -1,12 +1,16 @@
+import DernKit
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 #endif
 
-/// Covers the window with a privacy blur immediately on `willResignActiveNotification`
-/// (preventing iOS App Switcher snapshots from capturing visible secrets) and
-/// drives background/idle auto-lock plus `protectedDataWillBecomeUnavailable` locking.
+/// Covers the scene with an opaque privacy cover while it is not active
+/// (from `willResignActiveNotification`, so iOS App Switcher snapshots never
+/// capture visible secrets) and while its screen is recorded, mirrored or
+/// shared, and drives background/idle auto-lock plus
+/// `protectedDataWillBecomeUnavailable` locking. It is applied to the root of
+/// every `WindowGroup` scene, so each iPad window has its own cover.
 public struct PrivacyShieldModifier: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     let isUnlocked: Bool
@@ -14,7 +18,7 @@ public struct PrivacyShieldModifier: ViewModifier {
     let onCheckAutoLock: () -> Void
     let onImmediateLock: () -> Void
 
-    @State private var obscured = false
+    @State private var shield = PrivacyShieldState()
 
     public init(
         isUnlocked: Bool,
@@ -29,34 +33,29 @@ public struct PrivacyShieldModifier: ViewModifier {
     }
 
     public func body(content: Content) -> some View {
+        let covered = shield.coversContent(isUnlocked: isUnlocked)
+        // No animation: a fading cover could be snapshotted half transparent.
         ZStack {
             content
-                .blur(radius: obscured && isUnlocked ? 18 : 0)
-                .disabled(obscured && isUnlocked)
+                .disabled(covered)
+                .accessibilityHidden(covered)
 
-            if obscured && isUnlocked {
-                Rectangle()
-                    .fill(.ultraThinMaterial)
-                    .ignoresSafeArea()
-                    .overlay {
-                        VStack(spacing: 12) {
-                            Image(systemName: "lock.shield.fill")
-                                .font(.system(size: 48))
-                                .foregroundStyle(.tint)
-                            Text("Dern Protected")
-                                .font(.headline)
-                        }
-                    }
-                    .transition(.opacity)
+            if covered {
+                PrivacyCover()
             }
         }
-        .animation(.easeInOut(duration: 0.15), value: obscured)
         #if canImport(UIKit)
+        .background(
+            SceneCaptureProbe { captured in
+                // Capture only covers the scene; it never locks.
+                shield.screenIsCaptured = captured
+            }
+        )
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            obscured = true
+            shield.sceneIsActive = false
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            obscured = false
+            shield.sceneIsActive = true
             onCheckAutoLock()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
@@ -66,19 +65,98 @@ public struct PrivacyShieldModifier: ViewModifier {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .inactive:
-                obscured = true
+                shield.sceneIsActive = false
             case .background:
-                obscured = true
+                shield.sceneIsActive = false
                 onAppBackgrounded()
             case .active:
-                obscured = false
+                shield.sceneIsActive = true
                 onCheckAutoLock()
             @unknown default:
-                break
+                shield.sceneIsActive = false
             }
         }
     }
 }
+
+/// An opaque cover in the system background colour: unlike a blur, large text
+/// under it can never stay legible in a snapshot or a recording.
+private struct PrivacyCover: View {
+    var body: some View {
+        Rectangle()
+            .fill(.background)
+            .ignoresSafeArea()
+            .overlay {
+                VStack(spacing: 12) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.tint)
+                    Text("Dern Protected")
+                        .font(.headline)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+#if canImport(UIKit)
+/// Reports whether the screen of the scene it is shown in is being captured
+/// (recorded, mirrored, shared or sent over AirPlay). It follows the scene's
+/// `UITraitCollection.sceneCaptureState` and, as a second signal, the
+/// screen's `isCaptured` through `UIScreen.capturedDidChangeNotification`.
+private struct SceneCaptureProbe: UIViewRepresentable {
+    let onChange: @MainActor (Bool) -> Void
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView(frame: .zero)
+        view.onChange = onChange
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: ProbeView, context: Context) {
+        view.onChange = onChange
+    }
+
+    final class ProbeView: UIView {
+        var onChange: @MainActor (Bool) -> Void = { _ in }
+        private var lastReported: Bool?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            _ = registerForTraitChanges([UITraitSceneCaptureState.self], action: #selector(captureStateChanged))
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(captureStateChanged),
+                name: UIScreen.capturedDidChangeNotification,
+                object: nil
+            )
+        }
+
+        required init?(coder: NSCoder) {
+            return nil
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            captureStateChanged()
+        }
+
+        @objc private func captureStateChanged() {
+            let sceneCaptured = traitCollection.sceneCaptureState == .active
+            let screenCaptured = window?.windowScene?.screen.isCaptured ?? false
+            let captured = sceneCaptured || screenCaptured
+            guard captured != lastReported else { return }
+            lastReported = captured
+            // Deliver outside the current layout pass, so SwiftUI state is
+            // never modified during a view update.
+            Task { @MainActor [weak self] in
+                self?.onChange(captured)
+            }
+        }
+    }
+}
+#endif
 
 public extension View {
     func dernPrivacyShield(
