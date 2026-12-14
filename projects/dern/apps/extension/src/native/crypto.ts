@@ -239,32 +239,53 @@ function frameAad(
     .toBytes();
 }
 
-function deriveChannelKeys(
+/**
+ * Fields of `hello` and `serverHello` that the channel keys and SAS code are
+ * bound to, matching `HandshakeTranscript` in `crates/dern-agent/src/nmh.rs`.
+ * A relay that swaps the X-Wing key or changes any other field leaves the two
+ * sides with different keys and different codes.
+ */
+export interface HandshakeTranscript {
+  version: number;
+  origin: string;
+  clientNonceCommitment: Uint8Array;
+  clientKemPublicKey: Uint8Array;
+  sessionId: string;
+  serverNonce: Uint8Array;
+  kemEncapsulation: Uint8Array;
+  kemCiphertext: Uint8Array;
+  pairingRequired: boolean;
+}
+
+export function handshakeTranscriptHash(transcript: HandshakeTranscript): Uint8Array {
+  return sha256(
+    new DernTranscript("dern/v2/nmh-handshake-transcript")
+      .appendU64("version", transcript.version)
+      .appendStr("origin", transcript.origin)
+      .append("client_nonce_commitment", transcript.clientNonceCommitment)
+      .append("client_kem_pub", transcript.clientKemPublicKey)
+      .appendStr("session_id", transcript.sessionId)
+      .append("server_nonce", transcript.serverNonce)
+      .append("kem_enc", transcript.kemEncapsulation)
+      .append("kem_ct", transcript.kemCiphertext)
+      .appendU64("pairing_required", transcript.pairingRequired ? 1 : 0)
+      .toBytes()
+  );
+}
+
+export function deriveChannelKeys(
   sessionSecret: Uint8Array,
   clientNonce: Uint8Array,
-  serverNonce: Uint8Array,
-  sessionId: string,
-  origin: string
+  transcriptHash: Uint8Array
 ): { c2sKey: Uint8Array; s2cKey: Uint8Array; sasCode: string } {
-  const salt = concatBytes(clientNonce, serverNonce);
+  const salt = concatBytes(clientNonce, transcriptHash);
   const prk = hkdfExtract(sha256, sessionSecret, salt);
+  const info = (label: string): Uint8Array =>
+    new DernTranscript(label).append("transcript", transcriptHash).toBytes();
   try {
-    const c2sInfo = new DernTranscript("dern/v1/nmh-c2s")
-      .appendStr("session_id", sessionId)
-      .appendStr("origin", origin)
-      .toBytes();
-    const s2cInfo = new DernTranscript("dern/v1/nmh-s2c")
-      .appendStr("session_id", sessionId)
-      .appendStr("origin", origin)
-      .toBytes();
-    const sasInfo = new DernTranscript("dern/v1/nmh-sas")
-      .appendStr("session_id", sessionId)
-      .appendStr("origin", origin)
-      .toBytes();
-
-    const c2sKey = hkdfExpand(sha256, prk, c2sInfo, 32);
-    const s2cKey = hkdfExpand(sha256, prk, s2cInfo, 32);
-    const sasBytes = hkdfExpand(sha256, prk, sasInfo, 4);
+    const c2sKey = hkdfExpand(sha256, prk, info("dern/v2/nmh-c2s"), 32);
+    const s2cKey = hkdfExpand(sha256, prk, info("dern/v2/nmh-s2c"), 32);
+    const sasBytes = hkdfExpand(sha256, prk, info("dern/v2/nmh-sas"), 4);
     try {
       const sasNum = new DataView(sasBytes.buffer, sasBytes.byteOffset, 4).getUint32(0, false) % 1_000_000;
       const sasCode = String(sasNum).padStart(6, "0");
@@ -296,12 +317,19 @@ export class PendingNmhClientHandshake {
   readonly origin: string;
   private clientNonce: Uint8Array;
   private kemSeed: Uint8Array;
+  private readonly kemPublicKey: Uint8Array;
   private completed = false;
 
-  private constructor(origin: string, clientNonce: Uint8Array, kemSeed: Uint8Array) {
+  private constructor(
+    origin: string,
+    clientNonce: Uint8Array,
+    kemSeed: Uint8Array,
+    kemPublicKey: Uint8Array
+  ) {
     this.origin = origin;
     this.clientNonce = clientNonce;
     this.kemSeed = kemSeed;
+    this.kemPublicKey = kemPublicKey;
   }
 
   static initiate(origin: string): { pending: PendingNmhClientHandshake; hello: NmhWireMessage } {
@@ -313,7 +341,7 @@ export class PendingNmhClientHandshake {
       throw new Error(`unexpected X-Wing public key length: ${publicKey.length}`);
     }
     const clientNonce = randomBytes(NONCE_32_BYTES);
-    const pending = new PendingNmhClientHandshake(origin, clientNonce, kemSeed);
+    const pending = new PendingNmhClientHandshake(origin, clientNonce, kemSeed, publicKey);
     const hello: NmhWireMessage = {
       type: "hello",
       version: NMH_PROTOCOL_VERSION,
@@ -379,12 +407,21 @@ export class PendingNmhClientHandshake {
 
       const sessionSecret = decodeExact32(payload.session_secret_b64, "session_secret");
       try {
+        const transcriptHash = handshakeTranscriptHash({
+          version: msg.version,
+          origin: this.origin,
+          clientNonceCommitment: clientNonceCommitment(this.clientNonce),
+          clientKemPublicKey: this.kemPublicKey,
+          sessionId: msg.session_id,
+          serverNonce,
+          kemEncapsulation: enc,
+          kemCiphertext: ct,
+          pairingRequired: msg.pairing_required
+        });
         const { c2sKey, s2cKey, sasCode } = deriveChannelKeys(
           sessionSecret,
           this.clientNonce,
-          serverNonce,
-          msg.session_id,
-          this.origin
+          transcriptHash
         );
         const session = new NmhClientSession(
           msg.session_id,

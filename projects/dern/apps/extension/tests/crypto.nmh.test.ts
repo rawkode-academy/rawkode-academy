@@ -13,6 +13,8 @@ import {
   base64StdEncode,
   clientNonceCommitment,
   concatBytes,
+  deriveChannelKeys,
+  handshakeTranscriptHash,
   kemDemOpen,
   kemDemSeal,
   randomBytes
@@ -51,7 +53,7 @@ class MockAgentNmhServer {
   sasCode: string | null = null;
   private commitment!: Uint8Array;
   private sessionSecret!: Uint8Array;
-  private serverNonce!: Uint8Array;
+  private transcriptHash!: Uint8Array;
   paired: boolean;
   recvSeq = 1n;
   sendSeq = 1n;
@@ -68,7 +70,6 @@ class MockAgentNmhServer {
     const sessionSecret = randomBytes(32);
     this.commitment = commitment;
     this.sessionSecret = sessionSecret;
-    this.serverNonce = serverNonce;
 
     const aad = new DernTranscript("dern/v2/nmh-handshake-aad")
       .appendU64("version", 2)
@@ -91,6 +92,20 @@ class MockAgentNmhServer {
       payload
     );
 
+    this.transcriptHash = sha256(
+      new DernTranscript("dern/v2/nmh-handshake-transcript")
+        .appendU64("version", 2)
+        .appendStr("origin", this.origin)
+        .append("client_nonce_commitment", commitment)
+        .append("client_kem_pub", clientKemPub)
+        .appendStr("session_id", this.sessionId)
+        .append("server_nonce", serverNonce)
+        .append("kem_enc", enc)
+        .append("kem_ct", ct)
+        .appendU64("pairing_required", this.paired ? 0 : 1)
+        .toBytes()
+    );
+
     return {
       type: "serverHello",
       version: 2,
@@ -108,19 +123,16 @@ class MockAgentNmhServer {
     if (bytesToHex(clientNonceCommitment(clientNonce)) !== bytesToHex(this.commitment)) {
       return { type: "error", code: "internal", message: "client nonce does not match its commitment" };
     }
-    const salt = concatBytes(clientNonce, this.serverNonce);
+    const salt = concatBytes(clientNonce, this.transcriptHash);
     const prk = hkdfExtract(sha256, this.sessionSecret, salt);
-    const c2sInfo = new DernTranscript("dern/v1/nmh-c2s")
-      .appendStr("session_id", this.sessionId)
-      .appendStr("origin", this.origin)
+    const c2sInfo = new DernTranscript("dern/v2/nmh-c2s")
+      .append("transcript", this.transcriptHash)
       .toBytes();
-    const s2cInfo = new DernTranscript("dern/v1/nmh-s2c")
-      .appendStr("session_id", this.sessionId)
-      .appendStr("origin", this.origin)
+    const s2cInfo = new DernTranscript("dern/v2/nmh-s2c")
+      .append("transcript", this.transcriptHash)
       .toBytes();
-    const sasInfo = new DernTranscript("dern/v1/nmh-sas")
-      .appendStr("session_id", this.sessionId)
-      .appendStr("origin", this.origin)
+    const sasInfo = new DernTranscript("dern/v2/nmh-sas")
+      .append("transcript", this.transcriptHash)
       .toBytes();
 
     this.c2sKey = hkdfExpand(sha256, prk, c2sInfo, 32);
@@ -335,6 +347,75 @@ describe("NMH Crypto, X-Wing draft-06 KAT & Framing", () => {
     expect(() =>
       session.acceptNonceAcknowledgement({ type: "nonceAccepted", session_id: "someone-else" })
     ).toThrow(/nonceAccepted/);
+  });
+
+  it("derives the same transcript hash, channel key and SAS code as the agent", () => {
+    // Same known answers as `channel_key_derivation_known_answer` in nmh.rs.
+    const transcriptHash = handshakeTranscriptHash({
+      version: 2,
+      origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+      clientNonceCommitment: new Uint8Array(32).fill(0x01),
+      clientKemPublicKey: new Uint8Array(8).fill(0x02),
+      sessionId: "0123456789abcdef0123456789abcdef",
+      serverNonce: new Uint8Array(32).fill(0x03),
+      kemEncapsulation: new Uint8Array(8).fill(0x04),
+      kemCiphertext: new Uint8Array(8).fill(0x05),
+      pairingRequired: true
+    });
+    expect(bytesToHex(transcriptHash)).toBe(
+      "5a82da49d067a4e809062a2023ab3b370229db1cd7bab4cf263e6850d415ee56"
+    );
+    const { c2sKey, sasCode } = deriveChannelKeys(
+      new Uint8Array(32).fill(0x11),
+      new Uint8Array(32).fill(0x22),
+      transcriptHash
+    );
+    expect(bytesToHex(c2sKey)).toBe("3a680afc4641283d8f6104517baa48188748d456d1cddd67756b5cf43345270f");
+    expect(sasCode).toBe("489693");
+  });
+
+  it("gives a relay that swaps the X-Wing key different codes on each side", () => {
+    const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+    const server = new MockAgentNmhServer(false);
+    const { pending, hello } = PendingNmhClientHandshake.initiate(origin);
+    if (hello.type !== "hello") throw new Error("expected hello");
+
+    // The relay forwards the commitment unchanged but swaps in its own key.
+    const relaySeed = randomBytes(32);
+    const relayPublicKey = ml_kem768_x25519.keygen(relaySeed).publicKey;
+    const serverHello = server.acceptHello({
+      ...hello,
+      client_kem_pub_b64: base64StdEncode(relayPublicKey)
+    });
+    if (serverHello.type !== "serverHello") throw new Error("expected serverHello");
+
+    // It opens the session secret and seals it again to the extension's key
+    // under the same AAD, which it can compute from public values.
+    const aad = new DernTranscript("dern/v2/nmh-handshake-aad")
+      .appendU64("version", 2)
+      .appendStr("origin", origin)
+      .appendStr("session_id", serverHello.session_id)
+      .append("client_nonce_commitment", base64StdDecode(hello.client_nonce_commitment_b64))
+      .append("server_nonce", base64StdDecode(serverHello.server_nonce_b64))
+      .toBytes();
+    const info = new TextEncoder().encode("dern/v1/nmh-handshake");
+    const payload = kemDemOpen(
+      relaySeed,
+      info,
+      aad,
+      base64StdDecode(serverHello.kem_enc_b64),
+      base64StdDecode(serverHello.kem_ct_b64)
+    );
+    const resealed = kemDemSeal(base64StdDecode(hello.client_kem_pub_b64), info, aad, payload);
+    const { session, reveal } = pending.complete({
+      ...serverHello,
+      kem_enc_b64: base64StdEncode(resealed.enc),
+      kem_ct_b64: base64StdEncode(resealed.ct)
+    });
+    session.acceptNonceAcknowledgement(server.acceptReveal(reveal));
+
+    expect(session.sasCode).not.toBe(server.sasCode);
+    expect(() => server.openRequest(session.sealRequest({ op: "status" }))).toThrow();
   });
 
   it("serializes concurrent NmhClient requests cleanly without sequence desync and syncs lock state", async () => {
