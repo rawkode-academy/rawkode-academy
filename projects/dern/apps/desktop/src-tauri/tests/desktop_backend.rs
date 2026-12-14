@@ -824,6 +824,75 @@ async fn item_history_restore_trash_attachments_and_cue_studio() {
 }
 
 #[tokio::test]
+async fn sponsor_pairing_cannot_be_approved_after_lock() {
+    let rig = build_rig().await;
+    rig.backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("unlock");
+
+    let sponsor = rig
+        .backend
+        .start_pairing_sponsor(None, None)
+        .await
+        .expect("sponsor");
+    let joiner = rig
+        .backend
+        .start_pairing_joiner(
+            "Late Laptop".into(),
+            "full",
+            Some(sponsor.ticket.clone().expect("ticket")),
+        )
+        .await
+        .expect("joiner");
+
+    let mut awaiting = false;
+    for _ in 0..100 {
+        let s = rig
+            .backend
+            .pairing_status(&sponsor.session_id)
+            .await
+            .unwrap();
+        if s.state == "AwaitingApproval" {
+            awaiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(awaiting, "sponsor never reached AwaitingApproval");
+
+    // The session locks while the sponsor prompt is still open.
+    rig.backend
+        .lock_now(LockReasonDto::Manual)
+        .await
+        .expect("lock");
+    assert!(matches!(
+        rig.backend.respond_pairing(&sponsor.session_id, true).await,
+        Err(DesktopError::Locked)
+    ));
+    let _ = rig.backend.respond_pairing(&joiner.session_id, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let s = rig
+        .backend
+        .pairing_status(&sponsor.session_id)
+        .await
+        .unwrap();
+    assert_ne!(s.state, "Done", "a locked sponsor must not enrol a device");
+
+    // Denying stays possible while locked.
+    rig.backend
+        .respond_pairing(&sponsor.session_id, false)
+        .await
+        .expect("deny while locked");
+}
+
+#[tokio::test]
 async fn device_vouch_tree_cascade_revoke_qr_pairing_team() {
     let rig = build_rig().await;
     rig.backend

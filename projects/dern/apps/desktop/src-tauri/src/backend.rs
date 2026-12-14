@@ -1648,6 +1648,9 @@ struct DesktopSponsorHooks {
     engine: Arc<dyn EnginePort>,
     state: Arc<std::sync::Mutex<PairingSessionDto>>,
     approval_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
+    /// The desktop session, checked again after approval: a lock while the
+    /// prompt was open must cancel the pairing, not let it finish.
+    session: Arc<Mutex<Option<UnlockedSession>>>,
 }
 
 #[async_trait]
@@ -1663,7 +1666,7 @@ impl SponsorHooks for DesktopSponsorHooks {
             st.peer_device_kind = Some(device.kind.as_str().to_owned());
             st.peer_device_id = Some(device.public.id.0.clone());
         }
-        rx.await.unwrap_or(false)
+        rx.await.unwrap_or(false) && self.session.lock().await.is_some()
     }
 
     async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {
@@ -3412,7 +3415,7 @@ impl DesktopBackend {
             (t, Some(encoded.as_str().to_owned()), Some(svg_str))
         };
 
-        let session_id = format!("sponsor:{}", ticket.secret.session_id());
+        let session_id = format!("{SPONSOR_SESSION_PREFIX}{}", ticket.secret.session_id());
         let dto = PairingSessionDto {
             session_id: session_id.clone(),
             mode: "sponsor".to_owned(),
@@ -3449,11 +3452,13 @@ impl DesktopBackend {
         let st_clone = Arc::clone(&state);
         let tx_clone = Arc::clone(&approval_tx);
         let eng_clone = Arc::clone(&engine);
+        let session_clone = Arc::clone(&self.session);
         tokio::spawn(async move {
             let hooks = DesktopSponsorHooks {
                 engine: eng_clone,
                 state: Arc::clone(&st_clone),
                 approval_tx: tx_clone,
+                session: session_clone,
             };
             let res = drive_sponsor(machine, &mut channel, &hooks).await;
             let mut st = st_clone.lock().expect("lock");
@@ -3579,11 +3584,17 @@ impl DesktopBackend {
 
     /// Confirms or rejects the 8-digit SAS comparison on a pending pairing
     /// session.
+    ///
+    /// Approving a sponsor session enrols a new device and wraps vault keys
+    /// for it, so it needs an unlocked session, just like starting one.
     pub async fn respond_pairing(
         &self,
         session_id: &str,
         approved: bool,
     ) -> Result<PairingSessionDto> {
+        if approved && session_id.starts_with(SPONSOR_SESSION_PREFIX) {
+            self.active_engine().await?;
+        }
         let guard = self.pairing_sessions.lock().await;
         let handle = guard
             .get(session_id)
@@ -4902,6 +4913,9 @@ fn render_qr_svg(text: &str) -> Result<String> {
         .light_color(svg::Color("#ffffff"))
         .build())
 }
+
+/// Prefix of the identifiers of sponsor-side pairing sessions.
+const SPONSOR_SESSION_PREFIX: &str = "sponsor:";
 
 /// Directory under Dern's home that receives downloaded attachments.
 const DOWNLOADS_DIRECTORY: &str = "downloads";
