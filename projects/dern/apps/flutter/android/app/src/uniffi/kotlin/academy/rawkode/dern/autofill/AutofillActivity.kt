@@ -845,7 +845,10 @@ class AutofillActivity : FragmentActivity() {
 
     private fun showConfirmMismatch(entry: LoginEntry, onBack: () -> Unit) {
         val colors = scaffold.colors
-        val canRememberApp = !form.trustedBrowser && form.webDomain == null && !form.packageName.isNullOrBlank()
+        // Remember an app only with its signing certificate: an unpinned
+        // binding would vouch for any app that reuses the package name.
+        val canRememberApp = !form.trustedBrowser && form.webDomain == null &&
+            !form.packageName.isNullOrBlank() && certs.isNotEmpty()
         var busy = false
         scaffold.setError(null)
         scaffold.showContent { container ->

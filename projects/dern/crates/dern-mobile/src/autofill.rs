@@ -339,8 +339,9 @@ fn join_non_empty(first: Option<&str>, second: Option<&str>) -> Option<String> {
 }
 
 /// The logins in `entries` that fit a web page on `web_scheme://web_domain`,
-/// or else the app `app_package` (verified against `app_cert_sha256s` when a
-/// login pins a signing certificate). A verified browser passes `web_domain`
+/// or else the app `app_package` (verified against `app_cert_sha256s`: an
+/// `androidapp://` login must pin a signing certificate, since any app can
+/// claim a package name). A verified browser passes `web_domain`
 /// and `web_scheme`: the page's origin wins and never falls back to the
 /// browser's package.
 #[uniffi::export]
@@ -416,8 +417,10 @@ fn primary_url_is_bound(url: &str, bindings: &[UrlBindingEntry]) -> bool {
 }
 
 /// A suggested item name and `url` for saving a login from `web_domain` /
-/// `web_scheme` or `app_package` (optionally certificate-pinned with
-/// `app_cert_sha256`).
+/// `web_scheme` or `app_package` pinned to `app_cert_sha256`. Without a valid
+/// certificate the app gets a name but no `url`: an unpinned
+/// `androidapp://` binding would never match, and would name any app that
+/// reuses the package.
 #[uniffi::export]
 #[must_use]
 #[allow(clippy::needless_pass_by_value)] // UniFFI passes arguments by value.
@@ -445,10 +448,12 @@ pub fn autofill_save_target(
             url: String::new(),
         };
     }
-    let url = match app_cert_sha256.as_deref().and_then(normalize_sha256) {
-        Some(sha) => format!("{APP_SCHEME}{package}?sha256={sha}"),
-        None => format!("{APP_SCHEME}{package}"),
-    };
+    let url = app_cert_sha256
+        .as_deref()
+        .and_then(normalize_sha256)
+        .map_or_else(String::new, |sha| {
+            format!("{APP_SCHEME}{package}?sha256={sha}")
+        });
     SaveTarget { name: package, url }
 }
 
@@ -738,8 +743,11 @@ fn app_matches(target_pkg: &str, target_certs: &[String], saved_url: &str) -> bo
             }
         }
     }
+    // A package name alone proves nothing: any app can claim it. Without a
+    // pinned signing certificate the login is offered only through the
+    // mismatch confirmation, which can then pin it.
     if pins.is_empty() {
-        return true;
+        return false;
     }
     pins.iter().any(|pin| target_certs.iter().any(|c| c == pin))
 }
@@ -924,7 +932,9 @@ mod tests {
                 certs.into_iter().map(str::to_owned).collect(),
             ))
         };
-        assert_eq!(m("com.example.bank", vec![]), ["app"]);
+        // An unpinned binding matches no app, whatever its certificate.
+        assert_eq!(m("com.example.bank", vec![]), Vec::<String>::new());
+        assert_eq!(m("com.example.bank", vec![CERT_A]), Vec::<String>::new());
         assert_eq!(m("com.example", vec![]), Vec::<String>::new());
         assert_eq!(m("com.github.android", vec![]), Vec::<String>::new());
 
@@ -1001,8 +1011,21 @@ mod tests {
             }
         );
         assert_eq!(
-            autofill_save_target(None, None, Some("com.example.bank".into()), None).url,
-            "androidapp://com.example.bank"
+            autofill_save_target(None, None, Some("com.example.bank".into()), None),
+            SaveTarget {
+                name: "com.example.bank".into(),
+                url: String::new(),
+            }
+        );
+        assert_eq!(
+            autofill_save_target(
+                None,
+                None,
+                Some("com.example.bank".into()),
+                Some("not-a-digest".into()),
+            )
+            .url,
+            ""
         );
     }
 
