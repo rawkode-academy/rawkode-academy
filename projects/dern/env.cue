@@ -101,7 +101,9 @@ let _flutterSetupStep = {
 	with: {
 		"flutter-version": "3.50.0"
 		channel:           "stable"
-		cache:             true
+		// The release job installs a fresh SDK instead of restoring one from the
+		// Actions cache, which other workflows on main can write.
+		cache: false
 	}
 	}
 
