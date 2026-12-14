@@ -11,7 +11,10 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use dern_agent::{ActionKind, ApprovalHandler, ClipboardBackend, ClockSource, LockReason};
+use dern_agent::{
+    ActionKind, ApprovalHandler, ClipboardBackend, ClockSource, LockReason, LockTrigger,
+    MockClipboardBackend, NoopLockWatcher, OsLockWatcher,
+};
 use dern_core::cert::{certify_device, sign_root, vouch_for_device};
 use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::encoding::Bytes;
@@ -72,40 +75,15 @@ impl ClockSource for ManualClock {
     }
 }
 
-#[derive(Default)]
-struct MockClipboard {
-    contents: Mutex<Vec<u8>>,
-}
-
-impl MockClipboard {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.contents.lock().expect("lock")).into_owned()
-    }
-}
-
-impl ClipboardBackend for MockClipboard {
-    fn write(&self, data: &[u8], _concealed: bool) -> dern_agent::Result<()> {
-        *self.contents.lock().expect("lock") = data.to_vec();
-        Ok(())
-    }
-
-    fn clear(&self) -> dern_agent::Result<()> {
-        self.contents.lock().expect("lock").clear();
-        Ok(())
-    }
-
-    fn read(&self) -> dern_agent::Result<Option<Zeroizing<Vec<u8>>>> {
-        Ok(Some(Zeroizing::new(
-            self.contents.lock().expect("lock").clone(),
-        )))
-    }
+fn clip_text(clipboard: &MockClipboardBackend) -> String {
+    String::from_utf8_lossy(&clipboard.current().unwrap_or_default()).into_owned()
 }
 
 struct TestRig {
     tmp: tempfile::TempDir,
     net: MemoryNetwork,
     clock: Arc<ManualClock>,
-    clip_backend: Arc<MockClipboard>,
+    clip_backend: Arc<MockClipboardBackend>,
     backend: DesktopBackend,
     personal_did: String,
     work_did: String,
@@ -387,7 +365,7 @@ async fn build_rig() -> TestRig {
     ));
 
     let clock = Arc::new(ManualClock::new());
-    let clip_backend = Arc::new(MockClipboard::default());
+    let clip_backend = Arc::new(MockClipboardBackend::new());
     let clipboard = Arc::new(DesktopClipboard::new(
         Arc::clone(&clip_backend) as Arc<dyn ClipboardBackend>,
         Arc::clone(&clock) as Arc<dyn ClockSource>,
@@ -632,7 +610,10 @@ async fn multi_account_switch_clipboard_wipe_and_auto_lock() {
         .await
         .expect("copy");
     assert!(clip_st.active);
-    assert_eq!(rig.clip_backend.text(), "correct-horse-battery-staple-99!");
+    assert_eq!(
+        clip_text(&rig.clip_backend),
+        "correct-horse-battery-staple-99!"
+    );
 
     // Advance clock past idle TTL -> auto-lock + immediate clipboard wipe
     rig.clock.advance(Duration::from_secs(601));
@@ -640,7 +621,7 @@ async fn multi_account_switch_clipboard_wipe_and_auto_lock() {
         rig.backend.check_auto_lock().await,
         Some(LockReasonDto::IdleTimeout)
     );
-    assert_eq!(rig.clip_backend.text(), "");
+    assert_eq!(clip_text(&rig.clip_backend), "");
     assert!(rig.backend.list_vaults().await.is_err());
 
     // Unlock again and trigger OS screen lock
@@ -1552,7 +1533,7 @@ async fn unified_generator_and_encrypted_30d_history_never_dumps_secrets_eagerly
         .copy_generator_history_entry(pw_id)
         .await
         .expect("copy history entry");
-    assert_eq!(rig.clip_backend.text(), pw.value);
+    assert_eq!(clip_text(&rig.clip_backend), pw.value);
 
     rig.backend
         .clear_generator_history()
@@ -2176,7 +2157,7 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
         factory,
         Arc::new(ManualClock::new()),
         Arc::new(DesktopClipboard::new(
-            Arc::new(MockClipboard::default()),
+            Arc::new(MockClipboardBackend::new()),
             Arc::new(ManualClock::new()),
         )),
         Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
@@ -2258,7 +2239,7 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
         rec_factory,
         Arc::new(ManualClock::new()),
         Arc::new(DesktopClipboard::new(
-            Arc::new(MockClipboard::default()),
+            Arc::new(MockClipboardBackend::new()),
             Arc::new(ManualClock::new()),
         )),
         Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
@@ -2311,7 +2292,7 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
         pair_factory,
         Arc::new(ManualClock::new()),
         Arc::new(DesktopClipboard::new(
-            Arc::new(MockClipboard::default()),
+            Arc::new(MockClipboardBackend::new()),
             Arc::new(ManualClock::new()),
         )),
         Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
@@ -2507,4 +2488,171 @@ async fn secret_field_rule_is_default_deny() {
         .await
         .expect("copy custom field");
     assert!(status.active);
+}
+
+/// Waits for the backend's lock notifier to report a lock, without sending
+/// the backend a command.
+async fn next_lock(
+    locks: &mut tokio::sync::mpsc::UnboundedReceiver<LockReasonDto>,
+) -> LockReasonDto {
+    tokio::time::timeout(Duration::from_secs(5), locks.recv())
+        .await
+        .expect("the session never locked")
+        .expect("lock channel open")
+}
+
+fn lock_channel(backend: &DesktopBackend) -> tokio::sync::mpsc::UnboundedReceiver<LockReasonDto> {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    backend.set_lock_notifier(Arc::new(move |reason| {
+        let _ = sender.send(reason);
+    }));
+    receiver
+}
+
+async fn unlock_rig(backend: &DesktopBackend) {
+    backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("unlock");
+}
+
+/// An OS lock watcher a test fires by hand.
+struct ScriptedWatcher {
+    fire: Arc<tokio::sync::Notify>,
+    reason: LockReason,
+}
+
+#[async_trait::async_trait]
+impl OsLockWatcher for ScriptedWatcher {
+    async fn watch(&self, trigger: LockTrigger, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        tokio::select! {
+            () = self.fire.notified() => trigger.trigger_lock(self.reason),
+            _ = shutdown.changed() => return,
+        }
+        let _ = shutdown.changed().await;
+    }
+}
+
+#[tokio::test]
+async fn idle_lock_fires_with_no_command_arriving() {
+    let TestRig {
+        tmp: _tmp,
+        backend,
+        clock,
+        clip_backend,
+        personal_vault,
+        ..
+    } = build_rig().await;
+    let backend = Arc::new(backend);
+    let mut locks = lock_channel(&backend);
+    let _tasks =
+        backend.start_session_tasks_with(Arc::new(NoopLockWatcher), Duration::from_millis(10));
+    unlock_rig(&backend).await;
+    backend
+        .copy_item_field(&personal_vault, "GitHub", "field", "password")
+        .await
+        .expect("copy");
+    assert_eq!(clip_text(&clip_backend), "correct-horse-battery-staple-99!");
+
+    // Time passes and nothing calls in: the timer locks at the deadline and
+    // wipes the clipboard.
+    clock.advance(Duration::from_secs(601));
+    assert_eq!(next_lock(&mut locks).await, LockReasonDto::IdleTimeout);
+    assert_eq!(clip_text(&clip_backend), "");
+    assert!(matches!(
+        backend.list_vaults().await,
+        Err(DesktopError::Locked)
+    ));
+}
+
+#[tokio::test]
+async fn the_idle_timeout_is_the_shared_default_and_clamped() {
+    let rig = build_rig().await;
+    let status = rig
+        .backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            Some(5),
+        )
+        .await
+        .expect("unlock");
+    assert_eq!(
+        status.idle_ttl_secs,
+        dern_session::policy::MIN_IDLE_TTL_SECS
+    );
+    let status = rig
+        .backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            Some(24 * 60 * 60),
+        )
+        .await
+        .expect("unlock");
+    assert_eq!(
+        status.idle_ttl_secs,
+        dern_session::policy::MAX_IDLE_TTL_SECS
+    );
+    assert_eq!(status.clipboard_clear_secs, 30);
+
+    let production = DesktopBackend::new(rig.tmp.path().join("fresh"));
+    let status = production.status().await.expect("status");
+    assert_eq!(
+        status.idle_ttl_secs,
+        dern_session::policy::DEFAULT_IDLE_TTL_SECS
+    );
+}
+
+#[tokio::test]
+async fn an_os_lock_or_sleep_from_the_watcher_locks() {
+    for reason in [LockReason::OsScreenLock, LockReason::OsSleep] {
+        let TestRig {
+            tmp: _tmp, backend, ..
+        } = build_rig().await;
+        let backend = Arc::new(backend);
+        let mut locks = lock_channel(&backend);
+        let fire = Arc::new(tokio::sync::Notify::new());
+        let _tasks = backend.start_session_tasks_with(
+            Arc::new(ScriptedWatcher {
+                fire: Arc::clone(&fire),
+                reason,
+            }),
+            // A long tick: the trigger itself wakes the timer.
+            Duration::from_secs(60),
+        );
+        unlock_rig(&backend).await;
+        fire.notify_one();
+        assert_eq!(next_lock(&mut locks).await, LockReasonDto::from(reason));
+        assert!(!backend.status().await.expect("status").unlocked);
+    }
+}
+
+#[tokio::test]
+async fn quit_wipes_the_clipboard() {
+    let rig = build_rig().await;
+    unlock_rig(&rig.backend).await;
+    rig.backend
+        .copy_item_field(&rig.personal_vault, "GitHub", "field", "password")
+        .await
+        .expect("copy");
+    assert_eq!(
+        clip_text(&rig.clip_backend),
+        "correct-horse-battery-staple-99!"
+    );
+    let status = rig.backend.quit().await.expect("quit");
+    assert!(!status.unlocked);
+    assert_eq!(status.last_lock_reason, Some(LockReasonDto::Shutdown));
+    assert_eq!(rig.clip_backend.current(), None);
+    assert_eq!(rig.clip_backend.clear_count(), 1);
 }

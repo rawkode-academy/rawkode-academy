@@ -15,10 +15,11 @@ use std::sync::Arc;
 /// `--features tauri-desktop`.
 #[cfg(feature = "tauri-desktop")]
 pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    use tauri::Emitter as _;
+    use tauri::{Emitter as _, Manager as _};
 
     let state = build_app_state(default_dern_home());
     let backend_for_events = Arc::clone(&state.backend);
+    let backend_for_exit = Arc::clone(&state.backend);
 
     tauri::Builder::default()
         .manage(state)
@@ -33,6 +34,13 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
             backend_for_events.set_lock_notifier(Arc::new(move |reason| {
                 let _ = handle_lock.emit("dern://locked", reason);
             }));
+            // The session timer and the OS lock watcher run for the life
+            // of the app, held in its managed state, so the session locks
+            // at its deadline and on an OS lock or sleep even when the
+            // WebView is idle.
+            let tasks =
+                tauri::async_runtime::block_on(async { backend_for_events.start_session_tasks() });
+            app.manage(tasks);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -114,6 +122,15 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::tauri_commands::onboarding_recover,
             commands::tauri_commands::onboarding_start_pairing,
         ])
-        .run(tauri::generate_context!())?;
+        .build(tauri::generate_context!())?
+        .run(move |_app, event| {
+            // Quitting locks for good: the session is zeroised and the
+            // clipboard wiped before the process goes.
+            if let tauri::RunEvent::Exit = event {
+                tauri::async_runtime::block_on(async {
+                    let _ = backend_for_exit.quit().await;
+                });
+            }
+        });
     Ok(())
 }

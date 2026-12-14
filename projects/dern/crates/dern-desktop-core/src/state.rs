@@ -75,6 +75,20 @@ pub enum LockReasonDto {
     Shutdown,
 }
 
+impl From<dern_session::LockReason> for LockReasonDto {
+    fn from(reason: dern_session::LockReason) -> Self {
+        use dern_session::LockReason as Session;
+        match reason {
+            Session::Idle | Session::Background => Self::IdleTimeout,
+            Session::OsLocked => Self::OsScreenLock,
+            Session::Sleep => Self::OsSleep,
+            Session::SleepJump => Self::SleepJump,
+            Session::Quit => Self::Shutdown,
+            Session::Explicit | Session::AccountReset | Session::Purge => Self::Manual,
+        }
+    }
+}
+
 impl From<LockReason> for LockReasonDto {
     fn from(reason: LockReason) -> Self {
         match reason {

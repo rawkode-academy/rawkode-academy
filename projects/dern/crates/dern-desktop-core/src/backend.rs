@@ -20,8 +20,8 @@ use dern_agent::protectors::{
     LinuxSecretServiceProtector, MacOsKeychainProtector, WindowsDpapiProtector,
 };
 use dern_agent::{
-    AgentKeyringStore, AnyAgentProtector, ClipboardBackend, ClockSource, DEFAULT_IDLE_TTL,
-    LockReason, LockTrigger, SystemClipboardBackend, socket_path_for_home,
+    AgentKeyringStore, AnyAgentProtector, ClipboardBackend, ClockSource, DefaultOsLockWatcher,
+    LockReason, LockTrigger, OsLockWatcher, SystemClipboardBackend, socket_path_for_home,
 };
 use dern_atproto::oauth::{
     self, GrantSink, Loopback, ManualCallback, OAuthGrant, validate_manual_callback_url,
@@ -80,6 +80,8 @@ use dern_pairing::{
 use dern_session::clipboard::{ClipboardKind, SENSITIVE_CLIPBOARD_TTL_SECS};
 use dern_session::fields::{self, FieldSpecification};
 use dern_session::files::attachment_file_name;
+use dern_session::policy::{DEFAULT_BACKGROUND_GRACE_SECS, DEFAULT_IDLE_TTL_SECS};
+use dern_session::{Decision, SessionPolicy, SessionState, UnlockOrigin};
 use dern_store::{
     AccountProfile, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig,
     TursoTrustStore, sealed_scheme,
@@ -93,11 +95,12 @@ use qrcode::QrCode;
 use rand::Rng as _;
 use rand::rngs::OsRng;
 use serde::Deserialize;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
+use tokio::task::JoinHandle;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::clipboard::DesktopClipboard;
-use crate::clock::BootClockSource;
+use crate::clock::{BootClockSource, moment};
 use crate::state::{
     AccountCheckDto, ApprovalCoordinator, ApprovalKindDto, ApprovalRequestDto, AttachmentMetaDto,
     BackupExportSummaryDto, BackupHeaderDto, ClipboardStatusDto, ConfigFileDiffDto,
@@ -118,6 +121,11 @@ use crate::state::{
 };
 
 const DEFAULT_PLC: &str = "https://plc.directory";
+/// The idle timeout a desktop session has unless the user picks another:
+/// the one every client shares.
+const DESKTOP_DEFAULT_IDLE_TTL: Duration = Duration::from_secs(DEFAULT_IDLE_TTL_SECS);
+/// How often the session timer checks the deadlines and the clipboard.
+pub const SESSION_TICK: Duration = Duration::from_secs(1);
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
 
 const LOWER: &str = "abcdefghijkmnopqrstuvwxyz";
@@ -718,7 +726,7 @@ impl UnlockedSession {
             staged_imports: BTreeMap::new(),
             cached_dismissals: BTreeSet::new(),
             live_db_path: None,
-            idle_ttl: DEFAULT_IDLE_TTL,
+            idle_ttl: DESKTOP_DEFAULT_IDLE_TTL,
             last_activity_mono: now_mono,
             last_activity_wall: now_wall,
             last_tick_mono: now_mono,
@@ -1244,7 +1252,7 @@ impl LiveDesktopFactory {
             staged_imports: BTreeMap::new(),
             cached_dismissals: BTreeSet::new(),
             live_db_path: Some(db_path),
-            idle_ttl: DEFAULT_IDLE_TTL,
+            idle_ttl: DESKTOP_DEFAULT_IDLE_TTL,
             last_activity_mono: now_mono,
             last_activity_wall: now_wall,
             last_tick_mono: now_mono,
@@ -1327,7 +1335,7 @@ impl DesktopFactory for LiveDesktopFactory {
             staged_imports: BTreeMap::new(),
             cached_dismissals: BTreeSet::new(),
             live_db_path: Some(db_path),
-            idle_ttl: DEFAULT_IDLE_TTL,
+            idle_ttl: DESKTOP_DEFAULT_IDLE_TTL,
             last_activity_mono: now_mono,
             last_activity_wall: now_wall,
             last_tick_mono: now_mono,
@@ -1734,6 +1742,30 @@ impl JoinerHooks for DesktopJoinerHooks {
 
 type LockHook = Arc<dyn Fn(LockReasonDto) + Send + Sync>;
 
+/// The background work that keeps a desktop session's deadlines while no
+/// command arrives: the session timer and the OS lock watcher. Dropping it,
+/// or calling [`SessionTasks::stop`], stops both.
+pub struct SessionTasks {
+    shutdown: watch::Sender<bool>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl SessionTasks {
+    /// Stops the timer and the watcher.
+    pub fn stop(&self) {
+        let _ = self.shutdown.send(true);
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for SessionTasks {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Core stateful backend driving all Desktop UI commands and tests.
 pub struct DesktopBackend {
     home: PathBuf,
@@ -1742,6 +1774,9 @@ pub struct DesktopBackend {
     clipboard: Arc<DesktopClipboard>,
     approvals: Arc<ApprovalCoordinator>,
     session: Arc<Mutex<Option<UnlockedSession>>>,
+    /// The session deadlines, decided by `dern-session`. Taken after
+    /// `session`, never before it.
+    policy: Arc<std::sync::Mutex<SessionState>>,
     last_lock_reason: Arc<Mutex<Option<LockReasonDto>>>,
     lock_trigger: LockTrigger,
     last_trigger_seq: Mutex<u64>,
@@ -1769,7 +1804,7 @@ impl DesktopBackend {
             clock,
             clipboard,
             Arc::new(ApprovalCoordinator::new()),
-            DEFAULT_IDLE_TTL,
+            DESKTOP_DEFAULT_IDLE_TTL,
         )
     }
 
@@ -1791,6 +1826,9 @@ impl DesktopBackend {
             clipboard,
             approvals,
             session: Arc::new(Mutex::new(None)),
+            policy: Arc::new(std::sync::Mutex::new(SessionState::new(
+                SessionPolicy::new(idle_ttl.as_secs(), DEFAULT_BACKGROUND_GRACE_SECS),
+            ))),
             last_lock_reason: Arc::new(Mutex::new(None)),
             lock_trigger: LockTrigger::new(),
             last_trigger_seq: Mutex::new(0),
@@ -1830,7 +1868,83 @@ impl DesktopBackend {
         self.lock_trigger.clone()
     }
 
-    /// Checks idle timeout, sleep-jump, and OS lock triggers before operations.
+    /// Starts the session timer and the platform's OS lock watcher on the
+    /// current Tokio runtime. Without them a session locks only when the
+    /// next command arrives; with them it locks at its deadline, on an OS
+    /// lock and before sleep, whether or not the UI calls in.
+    #[must_use]
+    pub fn start_session_tasks(self: &Arc<Self>) -> SessionTasks {
+        self.start_session_tasks_with(Arc::new(DefaultOsLockWatcher), SESSION_TICK)
+    }
+
+    /// [`Self::start_session_tasks`] with an injected watcher and tick, for
+    /// tests and for hosts with their own OS integration.
+    #[must_use]
+    pub fn start_session_tasks_with(
+        self: &Arc<Self>,
+        watcher: Arc<dyn OsLockWatcher>,
+        tick: Duration,
+    ) -> SessionTasks {
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let trigger = self.lock_trigger();
+        let watcher_shutdown = shutdown_rx.clone();
+        let watcher_task = tokio::spawn(async move {
+            watcher.watch(trigger, watcher_shutdown).await;
+        });
+        let backend = Arc::downgrade(self);
+        let mut triggers = self.lock_trigger.subscribe();
+        let mut stopping = shutdown_rx;
+        let timer_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    changed = triggers.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = stopping.changed() => {
+                        if changed.is_err() || *stopping.borrow() {
+                            break;
+                        }
+                    }
+                }
+                let Some(backend) = backend.upgrade() else {
+                    break;
+                };
+                backend.tick().await;
+            }
+        });
+        SessionTasks {
+            shutdown,
+            handles: vec![watcher_task, timer_task],
+        }
+    }
+
+    /// One tick of the session timer: the deadlines, the OS lock triggers
+    /// and the clipboard's timed wipe.
+    async fn tick(&self) {
+        let _ = self.check_auto_lock().await;
+        let _ = self.clipboard.expire();
+    }
+
+    /// Locks for good as the app quits: zeroises the session and wipes the
+    /// clipboard, whether or not a session was unlocked.
+    pub async fn quit(&self) -> Result<DesktopStatusDto> {
+        let _ = self.policy_state().quit();
+        self.lock_now(LockReasonDto::Shutdown).await
+    }
+
+    fn policy_state(&self) -> std::sync::MutexGuard<'_, SessionState> {
+        self.policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Checks the session deadlines and the OS lock triggers, and locks when
+    /// one has passed or fired.
     pub async fn check_auto_lock(&self) -> Option<LockReasonDto> {
         let mut guard = self.session.lock().await;
         let (trig_seq, trig_reason) = {
@@ -1840,17 +1954,24 @@ impl DesktopBackend {
         let mut last_seq = self.last_trigger_seq.lock().await;
         if trig_seq != *last_seq {
             *last_seq = trig_seq;
-            let r = LockReasonDto::from(trig_reason.unwrap_or(LockReason::OsScreenLock));
-            Self::clear_session(&mut guard, &self.last_lock_reason, &self.clipboard, r).await;
+            drop(last_seq);
+            let reason = trig_reason.unwrap_or(LockReason::OsScreenLock);
+            // An OS lock or sleep locks whatever the settings (S2).
+            let _ = match reason {
+                LockReason::OsSleep | LockReason::SleepJump => self.policy_state().system_sleep(),
+                _ => self.policy_state().os_locked(),
+            };
+            let r = LockReasonDto::from(reason);
+            self.clear_session(&mut guard, r).await;
             self.notify_lock(r);
             return Some(r);
         }
         drop(last_seq);
 
+        let now = moment(&*self.clock);
         let now_mono = self.clock.now_mono();
         let now_wall = self.clock.now_wall();
         let reason = if let Some(rt) = guard.as_mut() {
-            let mono_idle = now_mono.saturating_sub(rt.last_activity_mono);
             let wall_idle = now_wall
                 .duration_since(rt.last_activity_wall)
                 .unwrap_or(Duration::ZERO);
@@ -1859,10 +1980,16 @@ impl DesktopBackend {
                 .duration_since(rt.last_tick_wall)
                 .unwrap_or(Duration::ZERO);
             let sleep_jump = tick_wall.saturating_sub(tick_mono);
+            let decision = self.policy_state().poll(now);
 
             if sleep_jump > rt.idle_ttl {
                 Some(LockReasonDto::SleepJump)
-            } else if mono_idle >= rt.idle_ttl || wall_idle >= rt.idle_ttl {
+            } else if let Decision::LockNow(reason) = decision {
+                Some(LockReasonDto::from(reason))
+            } else if wall_idle >= rt.idle_ttl {
+                // The boot clock decides; the wall clock can only lock
+                // sooner, for a platform whose monotonic clock stops in
+                // sleep.
                 Some(LockReasonDto::IdleTimeout)
             } else {
                 rt.last_tick_mono = now_mono;
@@ -1873,7 +2000,7 @@ impl DesktopBackend {
             None
         };
         if let Some(r) = reason {
-            Self::clear_session(&mut guard, &self.last_lock_reason, &self.clipboard, r).await;
+            self.clear_session(&mut guard, r).await;
             self.notify_lock(r);
         }
         reason
@@ -1885,22 +2012,30 @@ impl DesktopBackend {
         }
     }
 
+    /// Locks: zeroises the unlocked session and wipes the clipboard. The
+    /// caller holds the session mutex, so nothing unlocks in between.
     async fn clear_session(
+        &self,
         session_guard: &mut Option<UnlockedSession>,
-        last_reason: &Mutex<Option<LockReasonDto>>,
-        clipboard: &DesktopClipboard,
         reason: LockReasonDto,
     ) {
+        self.policy_state().locked();
         if let Some(mut old) = session_guard.take() {
             old.zeroize_all();
         }
-        *last_reason.lock().await = Some(reason);
-        let _ = clipboard.wipe_now();
+        *self.last_lock_reason.lock().await = Some(reason);
+        let _ = self.clipboard.wipe_now();
+        self.pulled_configs.lock().await.clear();
     }
 
     async fn touch_activity(&self) {
         let mut guard = self.session.lock().await;
         if let Some(rt) = guard.as_mut() {
+            // Activity never moves a deadline that has already passed: the
+            // policy refuses, and the next check locks.
+            if let Decision::LockNow(_) = self.policy_state().activity(moment(&*self.clock)) {
+                return;
+            }
             let now_mono = self.clock.now_mono();
             let now_wall = self.clock.now_wall();
             rt.last_activity_mono = now_mono;
@@ -1930,8 +2065,10 @@ impl DesktopBackend {
                 let profiles = profiles_from_contents(&rt.contents.0);
                 let active_did = rt.contents.0.active_did.clone();
                 let active_label = rt.contents.0.active_profile().map(|p| p.label.clone());
-                let mono_idle = self.clock.now_mono().saturating_sub(rt.last_activity_mono);
-                let rem = rt.idle_ttl.saturating_sub(mono_idle).as_secs();
+                let rem = self
+                    .policy_state()
+                    .idle_remaining_secs(moment(&*self.clock))
+                    .unwrap_or(0);
                 (
                     true,
                     active_did,
@@ -1970,6 +2107,7 @@ impl DesktopBackend {
     ) -> Result<DesktopStatusDto> {
         activate_unlocked_session(
             &self.session,
+            &self.policy,
             &self.last_lock_reason,
             &self.clock,
             self.idle_ttl,
@@ -2186,6 +2324,7 @@ impl DesktopBackend {
             approval_tx,
             factory: Arc::clone(&self.factory),
             session_arc: Arc::clone(&self.session),
+            policy_arc: Arc::clone(&self.policy),
             last_lock_arc: Arc::clone(&self.last_lock_reason),
             clock_arc: Arc::clone(&self.clock),
             idle_ttl: self.idle_ttl,
@@ -2202,9 +2341,8 @@ impl DesktopBackend {
     pub async fn lock_now(&self, reason: LockReasonDto) -> Result<DesktopStatusDto> {
         {
             let mut guard = self.session.lock().await;
-            Self::clear_session(&mut guard, &self.last_lock_reason, &self.clipboard, reason).await;
+            self.clear_session(&mut guard, reason).await;
         }
-        self.pulled_configs.lock().await.clear();
         self.notify_lock(reason);
         self.status().await
     }
@@ -5037,18 +5175,24 @@ fn write_new_private_file(directory: &Path, file_name: &str, bytes: &[u8]) -> Re
 
 async fn activate_unlocked_session(
     session_arc: &Mutex<Option<UnlockedSession>>,
+    policy: &std::sync::Mutex<SessionState>,
     last_lock_reason: &Mutex<Option<LockReasonDto>>,
     clock: &Arc<dyn ClockSource>,
     default_idle_ttl: Duration,
     mut session: UnlockedSession,
     idle_ttl_secs: Option<u64>,
 ) {
-    let ttl = idle_ttl_secs
-        .filter(|&s| s > 0)
-        .map_or(default_idle_ttl, Duration::from_secs);
+    // The shared policy clamps the timeout to the range every client
+    // allows, whatever the UI asked for.
+    let session_policy = SessionPolicy::new(
+        idle_ttl_secs
+            .filter(|&s| s > 0)
+            .unwrap_or(default_idle_ttl.as_secs()),
+        DEFAULT_BACKGROUND_GRACE_SECS,
+    );
     let now_mono = clock.now_mono();
     let now_wall = clock.now_wall();
-    session.idle_ttl = ttl;
+    session.idle_ttl = Duration::from_secs(session_policy.idle_ttl_secs());
     session.last_activity_mono = now_mono;
     session.last_activity_wall = now_wall;
     session.last_tick_mono = now_mono;
@@ -5058,6 +5202,15 @@ async fn activate_unlocked_session(
         let mut guard = session_arc.lock().await;
         if let Some(mut old) = guard.take() {
             old.zeroize_all();
+        }
+        {
+            let mut state = policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.locked();
+            let now = moment(&**clock);
+            let _ = state.set_policy(session_policy, now);
+            let _ = state.unlocked(UnlockOrigin::App, now);
         }
         *guard = Some(session);
     }
@@ -5271,6 +5424,7 @@ struct OnboardingJoinerTaskParams {
     approval_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
     factory: Arc<dyn DesktopFactory>,
     session_arc: Arc<Mutex<Option<UnlockedSession>>>,
+    policy_arc: Arc<std::sync::Mutex<SessionState>>,
     last_lock_arc: Arc<Mutex<Option<LockReasonDto>>>,
     clock_arc: Arc<dyn ClockSource>,
     idle_ttl: Duration,
@@ -5305,6 +5459,7 @@ fn spawn_onboarding_joiner_task(mut p: OnboardingJoinerTaskParams) {
                     Ok(unlocked) => {
                         activate_unlocked_session(
                             &p.session_arc,
+                            &p.policy_arc,
                             &p.last_lock_arc,
                             &p.clock_arc,
                             p.idle_ttl,
