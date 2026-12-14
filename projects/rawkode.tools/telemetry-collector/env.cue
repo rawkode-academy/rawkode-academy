@@ -89,7 +89,15 @@ tasks: {
 		hermetic: false
 		command:  "bun"
 		args: ["run", "test"]
-		inputs: list.Concat([_deployInputs, ["test/**", "tsconfig.json", "../star-catcher/src/**", "../../../packages/worker-telemetry/**"]])
+		inputs: list.Concat([_deployInputs, [
+			"test/**",
+			"tsconfig.json",
+			schema.#ModuleFiles & {paths: [
+				"bun.lock",
+				"packages/worker-telemetry/src/**",
+				"projects/rawkode.tools/star-catcher/src/**",
+			]},
+		]])
 	}
 
 	"retention-test": schema.#Task & {
