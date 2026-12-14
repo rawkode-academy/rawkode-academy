@@ -74,7 +74,7 @@ describe("Clickjacking defences for in-page Dern UI", () => {
   });
 
   it("locks each host's style and refuses clicks until the UI has been visible for a while", () => {
-    const { doc, anchor, ui, paint } = setup();
+    const { doc, anchor, ui, paint } = setupWithTopLayer();
     const activated = vi.fn();
     ui.showFieldIcon(anchor, activated);
     const host = doc.querySelector("dern-ui-portal[data-dern-icon]") as HTMLElement;
@@ -94,7 +94,7 @@ describe("Clickjacking defences for in-page Dern UI", () => {
   });
 
   it("ignores clicks while the host is transparent, and restarts the clock when it is restored", () => {
-    const { doc, anchor, ui, paint } = setup();
+    const { doc, anchor, ui, paint } = setupWithTopLayer();
     const activated = vi.fn();
     ui.showFieldIcon(anchor, activated);
     const host = doc.querySelector("dern-ui-portal[data-dern-icon]") as HTMLElement;
@@ -120,8 +120,8 @@ describe("Clickjacking defences for in-page Dern UI", () => {
     ui.destroyAll();
   });
 
-  it("refuses clicks when the page makes an ancestor transparent or covers the UI", () => {
-    const { doc, anchor, ui, paint } = setup();
+  it("refuses clicks while the page covers the UI", () => {
+    const { doc, anchor, ui, paint } = setupWithTopLayer();
     const onSelectItem = vi.fn();
     ui.showDropdown({
       anchor,
@@ -142,14 +142,8 @@ describe("Clickjacking defences for in-page Dern UI", () => {
     item.click();
     expect(onSelectItem).not.toHaveBeenCalled();
 
-    // The page fades the whole document.
+    // Uncovered (in the top layer, the page's own opacity does not reach it).
     paint(() => host);
-    doc.documentElement.style.opacity = "0.01";
-    vi.advanceTimersByTime(2_000);
-    item.click();
-    expect(onSelectItem).not.toHaveBeenCalled();
-
-    doc.documentElement.style.opacity = "";
     vi.advanceTimersByTime(2_000);
     item.click();
     expect(onSelectItem).toHaveBeenCalledTimes(1);
@@ -157,7 +151,7 @@ describe("Clickjacking defences for in-page Dern UI", () => {
   });
 
   it("guards Update Existing on the save banner the same way", () => {
-    const { doc, ui, paint } = setup();
+    const { doc, ui, paint } = setupWithTopLayer();
     const onSave = vi.fn();
     ui.showSaveBanner({ preview, onSave, onDismiss: vi.fn() });
     const host = doc.querySelector("dern-ui-portal[data-dern-save-banner]") as HTMLElement;
@@ -179,7 +173,7 @@ describe("Clickjacking defences for in-page Dern UI", () => {
   });
 
   it("accepts a keyboard activation on the presented button, where the click carries no position", () => {
-    const { doc, win, anchor, ui, paint } = setup();
+    const { doc, win, anchor, ui, paint } = setupWithTopLayer();
     const activated = vi.fn();
     ui.showFieldIcon(anchor, activated);
     const host = doc.querySelector("dern-ui-portal[data-dern-icon]") as HTMLElement;
@@ -201,7 +195,7 @@ describe("Clickjacking defences for in-page Dern UI", () => {
   });
 
   it("refuses a keyboard activation when the focused button is covered", () => {
-    const { doc, win, anchor, ui, paint } = setup();
+    const { doc, win, anchor, ui, paint } = setupWithTopLayer();
     const activated = vi.fn();
     ui.showFieldIcon(anchor, activated);
     const button = ui._getInternalShadowsForTest().icon!.querySelector(".dern-icon-btn") as HTMLButtonElement;
@@ -308,7 +302,7 @@ describe("Clickjacking defences for in-page Dern UI", () => {
   });
 
   it("also requires the browser's own visibility report, where the browser gives one", () => {
-    const { doc, win, anchor, ui, paint } = setup();
+    const { doc, win, anchor, ui, paint } = setupWithTopLayer();
     // Stand in for Chromium's IntersectionObserver v2.
     const observers: Array<{ report: (isVisible: boolean) => void; observed: Element[] }> = [];
     class FakeIntersectionObserver {
@@ -359,7 +353,7 @@ describe("Clickjacking defences for in-page Dern UI", () => {
   });
 
   it("shows the fill confirmation page in a locked host and reports whether it was presented", () => {
-    const { doc, ui, paint } = setup();
+    const { doc, ui, paint } = setupWithTopLayer();
     ui.showFillConfirmation({ token: "t1", url: "chrome-extension://dern/fillConfirm.html#t1" });
     const host = doc.querySelector("dern-ui-portal[data-dern-fill-confirmation]") as HTMLElement;
     expect(host.getAttribute("style")).toBe(LOCKED_HOST_STYLE);
@@ -385,6 +379,19 @@ describe("Clickjacking defences for in-page Dern UI", () => {
     expect(doc.querySelector("dern-ui-portal[data-dern-fill-confirmation]")).toBeNull();
     expect(ui.isFillConfirmationPresented("t1")).toBe(false);
   });
+
+  it("refuses every click when Dern could not raise its UI into the top layer", () => {
+    const { doc, anchor, ui, paint } = setup();
+    const activated = vi.fn();
+    ui.showFieldIcon(anchor, activated);
+    const host = doc.querySelector("dern-ui-portal[data-dern-icon]") as HTMLElement;
+    const button = ui._getInternalShadowsForTest().icon!.querySelector(".dern-icon-btn") as HTMLButtonElement;
+    paint(() => host);
+    vi.advanceTimersByTime(2_000);
+    button.click();
+    expect(activated).not.toHaveBeenCalled();
+    ui.destroyAll();
+  });
 });
 
 /**
@@ -394,7 +401,13 @@ describe("Clickjacking defences for in-page Dern UI", () => {
  */
 function setupWithTopLayer() {
   const base = setup();
-  const { doc, win } = base;
+  installTopLayer(base.win);
+  return { ...base, topLayer: topLayers.get(base.win)! };
+}
+
+const topLayers = new WeakMap<Window, { show: (el: Element) => void; hide: (el: Element) => void; elements: Element[] }>();
+
+function installTopLayer(win: Window) {
   const layer: Element[] = [];
   const EventCtor = (win as unknown as { Event: typeof Event }).Event;
   const elementProto = (win as unknown as { HTMLElement: typeof HTMLElement }).HTMLElement.prototype as HTMLElement & {
@@ -442,5 +455,5 @@ function setupWithTopLayer() {
   shadowProto.querySelectorAll = function (this: ShadowRoot, selector: string) {
     return querySelectorAllFor(this, originalShadowQuery as never)(selector);
   } as never;
-  return { ...base, topLayer: { show, hide, elements: layer } };
+  topLayers.set(win, { show, hide, elements: layer });
 }

@@ -420,6 +420,10 @@ export class PresentationGuard {
     if (host.getAttribute("style") !== LOCKED_HOST_STYLE) return false;
     if (host.hasAttribute("inert")) return false;
     if (this.topLayerChanged) return false;
+    // Outside the top layer any page element, even one hit testing skips
+    // (pointer-events: none), can paint over the host; only the browser's own
+    // visibility report could tell. Without either, refuse.
+    if (!this.inTopLayer && !this.reportsVisibility) return false;
     if (this.inTopLayer) {
       try {
         if (!host.matches(":popover-open")) return false;
