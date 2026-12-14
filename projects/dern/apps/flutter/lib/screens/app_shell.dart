@@ -10,6 +10,7 @@ import '../state/dern_controller.dart';
 import '../state/generator_settings.dart';
 import '../widgets/oauth_pending_card.dart';
 import '../widgets/privacy_shield_overlay.dart';
+import '../widgets/session_gate.dart';
 import 'generator_screen.dart';
 import 'import_export_screen.dart';
 import 'lock_screen.dart';
@@ -125,10 +126,18 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_lastStatus == DeviceStatus.unlocked && status != DeviceStatus.unlocked) {
       // Locking swaps only this shell's body for the lock screen. Pop every
       // route pushed above it too, such as the Devices pane with its
-      // add-device approval, so none stays usable after Dern locked.
+      // add-device approval, so none stays usable after Dern locked. A reset
+      // to not set up keeps the routes SessionGate keeps, such as the PDS
+      // purge summary, which hold no vault secrets.
       scheduleMicrotask(() {
-        if (!mounted || widget.controller.status == DeviceStatus.unlocked) return;
-        Navigator.of(context).popUntil((route) => route.isFirst);
+        final current = widget.controller.status;
+        if (!mounted || current == DeviceStatus.unlocked) return;
+        Navigator.of(context).popUntil(
+          (route) =>
+              route.isFirst ||
+              (current == DeviceStatus.notSetUp &&
+                  route.settings.name == SessionRouteObserver.keptOnResetRouteName),
+        );
       });
     }
     _lastStatus = status;
