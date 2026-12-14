@@ -617,7 +617,9 @@ pub trait RollbackStore: Send + Sync {
 /// the encrypted local search/autofill item index.
 #[async_trait]
 pub trait VaultCacheStore: Send + Sync {
-    /// Stores a vault snapshot for offline use.
+    /// Stores a vault snapshot for offline use. Fails with
+    /// [`crate::Error::TravelModeActive`], writing nothing, when Travel Mode
+    /// as stored at the time of the write excludes the vault.
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()>;
     /// Loads the cached snapshot of a vault.
     async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>>;
@@ -634,6 +636,7 @@ pub trait VaultCacheStore: Send + Sync {
     async fn known_vaults(&self) -> Result<Vec<VaultRef>>;
     /// Reconciles the normalized search/autofill index for `vault`: upserts
     /// `items` and removes entries for `vault` that are no longer in `items`.
+    /// Fails, writing nothing, when Travel Mode excludes `vault`.
     async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()>;
     /// Removes a single item from `vault`'s normalized index.
     async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()>;
@@ -648,6 +651,7 @@ pub trait VaultCacheStore: Send + Sync {
         include_trashed: bool,
     ) -> Result<Vec<IndexedItemMeta>>;
     /// Saves the incremental delta sync cursor for `(cursor.vault, cursor.repo_did)`.
+    /// Fails, writing nothing, when Travel Mode excludes the vault.
     async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()>;
     /// Loads the saved incremental delta sync cursor for `(vault, repo_did)`.
     async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>>;

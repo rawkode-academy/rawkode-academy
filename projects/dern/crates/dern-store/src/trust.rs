@@ -1567,6 +1567,51 @@ impl TursoTrustStore {
         }
     }
 
+    /// Fails unless Travel Mode, as committed in the store, allows `vault`.
+    /// Called inside the transaction that writes a vault's local copy: a
+    /// sync that started before another process enabled Travel Mode must
+    /// not write back what that process just purged.
+    async fn require_travel_accessible_in_transaction(&self, vault: &VaultRef) -> Result<()> {
+        let rows = rows_with(
+            &self.conn,
+            "SELECT blob FROM travel_state WHERE id = 'device'",
+            vec![],
+        )
+        .await?;
+        let state = match rows.first() {
+            Some(row) => open_travel_state_row(&self.col_key, &as_blob(&row[0])?)?,
+            None => TravelModeState::default(),
+        };
+        state.require_vault_accessible(vault)
+    }
+
+    /// Runs one write to `vault`'s local copy in a transaction that first
+    /// checks Travel Mode still allows the vault.
+    async fn exec_if_travel_accessible(
+        &self,
+        vault: &VaultRef,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let res = async {
+            self.require_travel_accessible_in_transaction(vault).await?;
+            exec_with(&self.conn, sql, params).await
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await.map_err(db_err)?;
+                harden_db_files(&self.path)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
     async fn cache_snapshot_inner(&self, snapshot: &VaultSnapshot) -> Result<()> {
         let body = Zeroizing::new(
             serde_json::to_vec(snapshot).map_err(|e| Error::malformed("snapshot", e))?,
@@ -1578,7 +1623,8 @@ impl TursoTrustStore {
             SCHEMA_VERSION,
             &body,
         );
-        self.exec(
+        self.exec_if_travel_accessible(
+            &snapshot.vault,
             "INSERT INTO snapshots (vault, body) VALUES (?1, ?2)
              ON CONFLICT (vault) DO UPDATE SET body = excluded.body",
             vec![text(snapshot.vault.as_str()), Value::Blob(sealed)],
@@ -1704,7 +1750,11 @@ impl TursoTrustStore {
             .collect();
         let _busy = self.busy.lock().await;
         let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
-        let res = self.reconcile_index(vault, &keep).await;
+        let res = async {
+            self.require_travel_accessible_in_transaction(vault).await?;
+            self.reconcile_index(vault, &keep).await
+        }
+        .await;
         match res {
             Ok(()) => {
                 tx.commit().await.map_err(db_err)?;
@@ -1981,7 +2031,8 @@ impl TursoTrustStore {
             "sync cursor",
             cursor,
         )?;
-        self.exec(
+        self.exec_if_travel_accessible(
+            &cursor.vault,
             "INSERT INTO sync_cursors (vault, repo_did, blob)
              VALUES (?1, ?2, ?3)
              ON CONFLICT (vault, repo_did) DO UPDATE SET blob = excluded.blob",
@@ -5170,6 +5221,81 @@ mod tests {
         .await
         .unwrap();
         assert!(store.travel_state().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_sync_in_flight_cannot_write_back_a_vault_another_process_purged() {
+        use dern_core::travel::{TravelModePolicy, TravelModeState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("travel-race.db");
+        let key = SymmetricKey::generate();
+        let safe_v = test_vault("safe");
+        let work_v = test_vault("work");
+        // The agent and the CLI each open the same store.
+        let agent = TursoTrustStore::open(&path, &key).await.unwrap();
+        let cli = TursoTrustStore::open(&path, &key).await.unwrap();
+        seed_vault_cache_for_travel(&agent, &work_v).await;
+
+        let state = TravelModeState {
+            enabled: true,
+            policy: TravelModePolicy::from_safe_vaults([safe_v.clone()]),
+            updated_at: 500,
+            enabled_at: Some(500),
+        };
+        assert_eq!(
+            cli.enable_travel_mode_and_purge(&state).await.unwrap(),
+            vec![work_v.clone()]
+        );
+
+        // The agent's sync of the excluded vault finishes after the purge.
+        let snapshot = VaultSnapshot {
+            vault: work_v.clone(),
+            repos: vec![],
+        };
+        assert!(matches!(
+            agent.cache_snapshot(&snapshot).await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        assert!(matches!(
+            agent
+                .upsert_item_index(
+                    &work_v,
+                    &[make_indexed_meta(&work_v, 1, IndexFlags::default())]
+                )
+                .await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        assert!(matches!(
+            agent
+                .save_sync_cursor(&SyncCursor {
+                    vault: work_v.clone(),
+                    repo_did: "did:a".into(),
+                    rev: Some("rev-2".into()),
+                    last_rkeys: BTreeMap::new(),
+                    updated_at: 600,
+                })
+                .await,
+            Err(Error::TravelModeActive { .. })
+        ));
+        assert!(cli.cached_snapshot(&work_v).await.unwrap().is_none());
+        assert!(cli.sync_cursor(&work_v, "did:a").await.unwrap().is_none());
+        assert_eq!(
+            cli.search_item_index(None, "Service", true, true)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // A safe vault still syncs.
+        agent
+            .cache_snapshot(&VaultSnapshot {
+                vault: safe_v.clone(),
+                repos: vec![],
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

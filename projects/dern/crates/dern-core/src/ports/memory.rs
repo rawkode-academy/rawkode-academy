@@ -989,12 +989,15 @@ impl MemoryTrust {
             .extend(devices.iter().cloned());
     }
 
-    fn cache_snapshot_inner(&self, snapshot: &VaultSnapshot) {
-        self.state
-            .lock()
-            .expect("lock")
-            .cache
-            .insert(snapshot.vault.clone(), snapshot.clone());
+    // Each write to a vault's local copy checks Travel Mode under the same
+    // lock, so a sync in flight cannot write back a purged vault.
+    fn cache_snapshot_inner(&self, snapshot: &VaultSnapshot) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        guard
+            .travel_state
+            .require_vault_accessible(&snapshot.vault)?;
+        guard.cache.insert(snapshot.vault.clone(), snapshot.clone());
+        Ok(())
     }
 
     fn cached_snapshot_inner(&self, vault: &VaultRef) -> Option<VaultSnapshot> {
@@ -1049,8 +1052,9 @@ impl MemoryTrust {
         self.state.lock().expect("lock").rotations.remove(vault);
     }
 
-    fn upsert_item_index_inner(&self, vault: &VaultRef, items: &[IndexedItemMeta]) {
+    fn upsert_item_index_inner(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()> {
         let mut guard = self.state.lock().expect("lock");
+        guard.travel_state.require_vault_accessible(vault)?;
         guard.item_index.retain(|(v, _), _| v != vault);
         for item in items {
             if &item.vault == vault {
@@ -1059,6 +1063,7 @@ impl MemoryTrust {
                     .insert((vault.clone(), item.item_id.clone()), item.clone());
             }
         }
+        Ok(())
     }
 
     fn remove_item_index_inner(&self, vault: &VaultRef, item_id: &str) {
@@ -1178,11 +1183,14 @@ impl MemoryTrust {
             .retain(|w| w.id != id);
     }
 
-    fn save_sync_cursor_inner(&self, cursor: &SyncCursor) {
-        self.state.lock().expect("lock").sync_cursors.insert(
+    fn save_sync_cursor_inner(&self, cursor: &SyncCursor) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        guard.travel_state.require_vault_accessible(&cursor.vault)?;
+        guard.sync_cursors.insert(
             (cursor.vault.clone(), cursor.repo_did.clone()),
             cursor.clone(),
         );
+        Ok(())
     }
 
     fn sync_cursor_inner(&self, vault: &VaultRef, repo_did: &str) -> Option<SyncCursor> {
@@ -1388,8 +1396,7 @@ impl MemoryTrust {
         &self,
         snapshot: &VaultSnapshot,
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.cache_snapshot_inner(snapshot);
-        std::future::ready(Ok(()))
+        std::future::ready(self.cache_snapshot_inner(snapshot))
     }
 
     /// Loads the cached snapshot of `vault`.
@@ -1465,8 +1472,7 @@ impl MemoryTrust {
         vault: &VaultRef,
         items: &[IndexedItemMeta],
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.upsert_item_index_inner(vault, items);
-        std::future::ready(Ok(()))
+        std::future::ready(self.upsert_item_index_inner(vault, items))
     }
 
     /// Removes a single item from `vault`'s normalized index.
@@ -1537,8 +1543,7 @@ impl MemoryTrust {
         &self,
         cursor: &SyncCursor,
     ) -> impl std::future::Future<Output = Result<()>> {
-        self.save_sync_cursor_inner(cursor);
-        std::future::ready(Ok(()))
+        std::future::ready(self.save_sync_cursor_inner(cursor))
     }
 
     /// Loads the saved incremental delta sync cursor.
@@ -1691,8 +1696,7 @@ impl RollbackStore for MemoryTrust {
 #[async_trait]
 impl VaultCacheStore for MemoryTrust {
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()> {
-        self.cache_snapshot_inner(snapshot);
-        Ok(())
+        self.cache_snapshot_inner(snapshot)
     }
 
     async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
@@ -1718,8 +1722,7 @@ impl VaultCacheStore for MemoryTrust {
     }
 
     async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()> {
-        self.upsert_item_index_inner(vault, items);
-        Ok(())
+        self.upsert_item_index_inner(vault, items)
     }
 
     async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()> {
@@ -1742,8 +1745,7 @@ impl VaultCacheStore for MemoryTrust {
     }
 
     async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()> {
-        self.save_sync_cursor_inner(cursor);
-        Ok(())
+        self.save_sync_cursor_inner(cursor)
     }
 
     async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>> {
