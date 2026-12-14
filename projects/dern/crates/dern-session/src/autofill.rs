@@ -157,6 +157,9 @@ pub enum OverrideConfirmation {
     /// The user confirmed returning the value to the app that asked through
     /// process-text, which has no verified target.
     ProcessText,
+    /// The user confirmed filling a payment card into a page served over
+    /// plain `http`, where the number travels unencrypted.
+    InsecurePage,
 }
 
 /// Why a login was not released.
@@ -168,6 +171,9 @@ pub enum Refusal {
     /// The login does not fit the target, and the user has not confirmed
     /// filling it anyway.
     ConfirmationRequired,
+    /// The target is a page served over plain `http`, and the user has not
+    /// confirmed filling a card into it.
+    InsecurePage,
 }
 
 impl std::fmt::Display for Refusal {
@@ -175,6 +181,7 @@ impl std::fmt::Display for Refusal {
         f.write_str(match self {
             Self::NoTarget => "no verified app or site to fill",
             Self::ConfirmationRequired => "this login is not saved for this app or site",
+            Self::InsecurePage => "this page is not encrypted (http)",
         })
     }
 }
@@ -194,7 +201,44 @@ pub fn release_allowed(
         (_, Some(OverrideConfirmation::ProcessText)) => Ok(()),
         (Some(target), _) if login_matches(target, login) => Ok(()),
         (Some(_), Some(OverrideConfirmation::ManualFill)) => Ok(()),
-        (Some(_), None) => Err(Refusal::ConfirmationRequired),
+        (Some(_), None | Some(OverrideConfirmation::InsecurePage)) => {
+            Err(Refusal::ConfirmationRequired)
+        }
+        (None, _) => Err(Refusal::NoTarget),
+    }
+}
+
+/// Whether a payment card may be released to `target`. Cards carry no
+/// address, so any verified target may receive one, but a page served over
+/// plain `http` needs the user's [`OverrideConfirmation::InsecurePage`]. With
+/// no verified target only a process-text confirmation releases it.
+pub fn card_release_allowed(
+    target: Option<&AutofillTarget>,
+    confirmation: Option<OverrideConfirmation>,
+) -> Result<(), Refusal> {
+    match (target, confirmation) {
+        (_, Some(OverrideConfirmation::ProcessText)) => Ok(()),
+        (None, _) => Err(Refusal::NoTarget),
+        (Some(target), confirmation) => {
+            if target.is_insecure_page() && confirmation != Some(OverrideConfirmation::InsecurePage)
+            {
+                Err(Refusal::InsecurePage)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Whether an identity (an address, passport or driving licence) may be
+/// released to `target`: to any verified target, or with no verified
+/// target only after a process-text confirmation.
+pub fn identity_release_allowed(
+    target: Option<&AutofillTarget>,
+    confirmation: Option<OverrideConfirmation>,
+) -> Result<(), Refusal> {
+    match (target, confirmation) {
+        (_, Some(OverrideConfirmation::ProcessText)) | (Some(_), _) => Ok(()),
         (None, _) => Err(Refusal::NoTarget),
     }
 }
@@ -250,6 +294,22 @@ impl AutofillTarget {
             package: package.to_owned(),
             certs: normalize_certs(app_cert_sha256s),
         })
+    }
+
+    /// Whether the target is a page served over plain `http`.
+    #[must_use]
+    pub fn is_insecure_page(&self) -> bool {
+        matches!(self, Self::Web(origin) if origin.scheme == "http")
+    }
+
+    /// The target as the user should see it: the page's origin, or the
+    /// app's package name.
+    #[must_use]
+    pub fn display(&self) -> String {
+        match self {
+            Self::Web(origin) => origin.format_origin(),
+            Self::App { package, .. } => package.clone(),
+        }
     }
 
     fn accepts_with_mode(&self, url: &str, mode: UrlMatchMode) -> bool {
@@ -637,6 +697,61 @@ mod tests {
             &[CERT_A.to_owned()],
             &pinned
         ));
+    }
+
+    #[test]
+    fn an_insecure_page_confirmation_never_releases_a_login() {
+        let login = primary("https://github.com");
+        assert_eq!(
+            release_allowed(
+                &login,
+                Some(&web("gitlab.com")),
+                Some(OverrideConfirmation::InsecurePage)
+            ),
+            Err(Refusal::ConfirmationRequired)
+        );
+    }
+
+    #[test]
+    fn a_card_needs_a_target_and_a_confirmation_for_an_http_page() {
+        let secure = web("shop.example");
+        let insecure =
+            AutofillTarget::from_request(Some("shop.example"), Some("http"), None, &[]).unwrap();
+        let app = AutofillTarget::from_request(None, None, Some("com.shop"), &[]).unwrap();
+        assert!(insecure.is_insecure_page());
+        assert!(!secure.is_insecure_page());
+        assert!(!app.is_insecure_page());
+        assert_eq!(card_release_allowed(Some(&secure), None), Ok(()));
+        assert_eq!(card_release_allowed(Some(&app), None), Ok(()));
+        assert_eq!(
+            card_release_allowed(Some(&insecure), None),
+            Err(Refusal::InsecurePage)
+        );
+        assert_eq!(
+            card_release_allowed(Some(&insecure), Some(OverrideConfirmation::ManualFill)),
+            Err(Refusal::InsecurePage)
+        );
+        assert_eq!(
+            card_release_allowed(Some(&insecure), Some(OverrideConfirmation::InsecurePage)),
+            Ok(())
+        );
+        assert_eq!(card_release_allowed(None, None), Err(Refusal::NoTarget));
+        assert_eq!(
+            card_release_allowed(None, Some(OverrideConfirmation::ProcessText)),
+            Ok(())
+        );
+        assert_eq!(identity_release_allowed(Some(&insecure), None), Ok(()));
+        assert_eq!(identity_release_allowed(None, None), Err(Refusal::NoTarget));
+        assert_eq!(
+            identity_release_allowed(None, Some(OverrideConfirmation::ManualFill)),
+            Err(Refusal::NoTarget)
+        );
+        assert_eq!(
+            identity_release_allowed(None, Some(OverrideConfirmation::ProcessText)),
+            Ok(())
+        );
+        assert_eq!(insecure.display(), "http://shop.example");
+        assert_eq!(app.display(), "com.shop");
     }
 
     #[test]

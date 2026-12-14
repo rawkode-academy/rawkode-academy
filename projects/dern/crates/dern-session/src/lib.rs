@@ -5,7 +5,8 @@
 //! deadlines, lock reasons and the lock generation, the wrong-secret
 //! attempt limiter, clipboard policy, re-authentication ticket scopes and the presence keys that prove them,
 //! secret-field classification, attachment file names, the website-icon
-//! host policy and the autofill release rule. `dern-mobile` (Android and
+//! host policy and fetch steps, the autofill release rule, and the trusted
+//! browsers and passkey caller origins. `dern-mobile` (Android and
 //! iOS) and the desktop core enforce it; every client displays what it
 //! returns.
 //!
@@ -15,6 +16,7 @@
 
 pub mod attempts;
 pub mod autofill;
+pub mod browsers;
 pub mod clipboard;
 pub mod clock;
 pub mod fields;
