@@ -20,6 +20,16 @@ class StructureTest {
         assertFalse(includeEmailAsUsername(listOf(Kind.ID_EMAIL, Kind.ID_PHONE)))
     }
 
+    @Test fun tinyAndOffScreenFieldsAreHidden() {
+        assertTrue(fieldIsVisibleOnScreen(absoluteLeft = 32, width = 600, height = 120, windowWidth = 1080))
+        // Below-the-fold fields only differ vertically, so they stay.
+        assertTrue(fieldIsVisibleOnScreen(absoluteLeft = 0, width = 600, height = 120, windowWidth = 0))
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 32, width = 1, height = 1, windowWidth = 1080))
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 32, width = 600, height = 4, windowWidth = 1080))
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = -9999, width = 600, height = 120, windowWidth = 1080))
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 1080, width = 600, height = 120, windowWidth = 1080))
+    }
+
     @Test fun nativeAndWebContactHints() {
         assertEquals(Kind.ID_FIRST_NAME, hintKind(listOf("personGivenName")))
         assertEquals(Kind.ID_LAST_NAME, hintKind(listOf("personFamilyName")))

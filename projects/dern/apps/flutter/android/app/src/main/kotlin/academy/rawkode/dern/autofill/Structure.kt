@@ -97,6 +97,9 @@ private val NEW_PASSWORD_WORDS = Regex("(?i)new.?pass|confirm|sign.?up|register|
 private val PASSWORD_HINTS = setOf(View.AUTOFILL_HINT_PASSWORD, "current-password", "password")
 private val NEW_PASSWORD_HINTS = setOf("new-password", "newpassword")
 private val OTP_HINTS = setOf("one-time-code", "smsotpcode", "otp", "2facode")
+/** Smaller fields are treated as hidden: real inputs are far larger. */
+private const val MIN_FIELD_SIDE_PX = 8
+
 private val HIDDEN_CSS_PATTERN = Regex("(?i)(display\\s*:\\s*none|visibility\\s*:\\s*hidden)")
 
 private val CC_NUMBER_WORDS = Regex("(?i)card.?(number|num|no\\b)|cc.?num|credit.?card.?num|debit.?card")
@@ -132,7 +135,9 @@ internal enum class Kind {
  * Finds the login, payment card, and identity fields of [structure].
  *
  * When [allowHidden] is `false` (all fill requests), invisible, zero-alpha,
- * `View.GONE`, `View.INVISIBLE`, and zero-dimension views are excluded.
+ * `View.GONE`, `View.INVISIBLE`, tiny (under 8 px a side) and horizontally
+ * off-screen views are excluded, so a page cannot collect fields it hides.
+ * Fields below the fold stay, since the user can scroll to them.
  * [webDomain] and [webScheme] are accepted ONLY from verified trusted browsers
  * and rejected if conflicting origins appear across windows or nodes.
  */
@@ -166,7 +171,8 @@ fun parseLoginForm(
         return false
     }
 
-    fun visit(node: AssistStructure.ViewNode, ancestorHidden: Boolean) {
+    fun visit(node: AssistStructure.ViewNode, ancestorHidden: Boolean, parentLeft: Int, windowWidth: Int) {
+        val absoluteLeft = parentLeft + node.left
         if (trustedBrowser && documentTitle == null) {
             val html = node.htmlInfo
             val candidate = when (html?.tag?.lowercase()) {
@@ -202,7 +208,8 @@ fun parseLoginForm(
             node.importantForAutofill != View.IMPORTANT_FOR_AUTOFILL_NO &&
             node.importantForAutofill != View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         ) {
-            val hasBounds = allowHidden || (node.width > 0 && node.height > 0)
+            val hasBounds = allowHidden ||
+                fieldIsVisibleOnScreen(absoluteLeft, node.width, node.height, windowWidth)
             if (hasBounds) {
                 val kind = kindOf(node)
                 if (kind != Kind.NONE) {
@@ -222,7 +229,7 @@ fun parseLoginForm(
             }
         }
         for (i in 0 until node.childCount) {
-            visit(node.getChildAt(i), selfHidden)
+            visit(node.getChildAt(i), selfHidden, absoluteLeft - node.scrollX, windowWidth)
         }
     }
 
@@ -231,7 +238,7 @@ fun parseLoginForm(
         if (trustedBrowser && structure.windowNodeCount == 1) {
             windowTitle = cleanPageTitle(window.title?.toString())
         }
-        visit(window.rootViewNode, ancestorHidden = false)
+        visit(window.rootViewNode, ancestorHidden = false, parentLeft = 0, windowWidth = window.width)
     }
 
     val conflicting = trustedBrowser && (seenDomains.size > 1 || seenSchemes.size > 1)
@@ -327,6 +334,19 @@ fun parseLoginForm(
         identity = IdentityFields(),
         manualIds = listOf(target),
     )
+}
+
+/**
+ * Whether a field at [absoluteLeft] (window coordinates) of [width] by [height]
+ * pixels can be seen: at least [MIN_FIELD_SIDE_PX] a side and not pushed out
+ * of the window sideways (the `left: -9999px` trick). An unknown window width
+ * (zero) skips the right-hand check.
+ */
+internal fun fieldIsVisibleOnScreen(absoluteLeft: Int, width: Int, height: Int, windowWidth: Int): Boolean {
+    if (width < MIN_FIELD_SIDE_PX || height < MIN_FIELD_SIDE_PX) return false
+    if (absoluteLeft + width <= 0) return false
+    if (windowWidth > 0 && absoluteLeft >= windowWidth) return false
+    return true
 }
 
 internal fun includeEmailAsUsername(fields: List<Kind>): Boolean =
