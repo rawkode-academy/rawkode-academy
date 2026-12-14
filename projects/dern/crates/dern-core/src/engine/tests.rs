@@ -3652,6 +3652,43 @@ async fn incremental_delta_sync_and_authority_compaction() {
 }
 
 #[tokio::test]
+async fn compaction_ignores_a_writer_tombstone_backdated_past_retention() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let view = bob.open_vault(&team).await.unwrap();
+    let cur = view.item("aws").unwrap();
+    let id = cur.record.item_id.clone();
+    let mut tomb = cur.plaintext.clone();
+    tomb.deleted = true;
+    tomb.deleted_at = Some(0);
+    tomb.updated_at = 0;
+    tomb.fields.clear();
+    forge_item(
+        &bob,
+        &view,
+        &id,
+        cur.record.version + 1,
+        Some(cur.record.digest()),
+        &tomb,
+    )
+    .await;
+    assert!(alice.open_vault(&team).await.unwrap().item("aws").is_err());
+
+    let report = alice.compact_vault(&team, 30 * 24 * 3600).await.unwrap();
+    assert_eq!(report.purged_tombstones, 0);
+    let after = alice.open_vault(&team).await.unwrap();
+    assert!(
+        after.item_versions(&id).iter().any(|v| v
+            .plaintext
+            .fields
+            .get("password")
+            .map(String::as_str)
+            == Some("root-pw")),
+        "the owner's version stays restorable within retention"
+    );
+}
+
+#[tokio::test]
 async fn encrypted_account_index_and_invite_links_and_discovery() {
     let net = MemoryNetwork::new();
     let (laptop, _) = account(&net, "did:plc:alice").await;

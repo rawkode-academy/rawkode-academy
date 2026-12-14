@@ -2095,8 +2095,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 
     /// Authority-only compaction of superseded old-epoch records and expired
-    /// tombstones beyond `retention_secs`. Never prunes `MetaRecord` logs,
-    /// signed recovery sets, or chains still referenced by non-owner items.
+    /// tombstones beyond `retention_secs`. Only an owner's tombstone counts
+    /// as expired, since a tombstone's age comes from its author's clock.
+    /// Never prunes `MetaRecord` logs, signed recovery sets, or chains still
+    /// referenced by non-owner items.
     #[allow(clippy::too_many_lines)]
     pub async fn compact_vault(
         &self,
@@ -2134,15 +2136,22 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .map(|(id, _)| id.as_str())
             .collect();
 
+        // A tombstone's age comes from its author's own clock, so only an
+        // owner's tombstone is trusted to have passed the retention period.
+        // A writer's tombstone becomes an owner's when a rotation re-encrypts
+        // it. Honest clients never set `deleted_at` on a tombstone, so it is
+        // ignored.
         let expired_tombstones: BTreeSet<&str> = view
             .latest
             .iter()
             .filter(|(_, cur)| {
                 cur.plaintext.deleted
                     && !cur.plaintext.kind.is_internal()
-                    && cur.plaintext.deleted_at.unwrap_or_else(|| {
-                        cur.record.created_at.unwrap_or(cur.plaintext.updated_at)
-                    }) <= cutoff
+                    && view
+                        .log
+                        .role_during(&cur.record.author.did, cur.record.epoch)
+                        == Some(Role::Owner)
+                    && cur.record.created_at.unwrap_or(cur.plaintext.updated_at) <= cutoff
             })
             .map(|(id, _)| id.as_str())
             .collect();
