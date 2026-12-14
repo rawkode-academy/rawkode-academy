@@ -122,6 +122,22 @@ fn challenge(message: &str) -> Response {
     response
 }
 
+const GRANT_HEADER: &str = "x-tartan-grant";
+const RUNNER_PREFIX: &str = "tartan_runner_";
+
+fn hex_key(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// The adapter knows only the runner key fingerprint. Bind it to a fresh
+// public challenge so earlier approvals cannot be replayed after rotation.
+fn runner_verifier(grant: &str, fingerprint: &str) -> [u8; 32] {
+    Sha256::digest(format!("tartan-runner-v1:{grant}:{fingerprint}")).into()
+}
+
 /// A dedicated PAT can delegate only its own repository and existing Git rights.
 pub(crate) async fn issue_lease(
     state: &GatewayState,
@@ -133,6 +149,7 @@ pub(crate) async fn issue_lease(
     #[serde(deny_unknown_fields)]
     struct Request {
         push: bool,
+        runner_sha256: Option<String>,
     }
     let request: Request = serde_json::from_slice(body)
         .map_err(|_| ApiError::BadRequest("expected a push flag".into()))?;
@@ -155,26 +172,48 @@ pub(crate) async fn issue_lease(
     {
         return Err(denied());
     }
-    let lease = identity_handle(&state.client)?
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| ApiError::Unavailable(anyhow::anyhow!("random source unavailable")))?;
+    let (verifier, mut reply) = if let Some(fingerprint) = request.runner_sha256 {
+        if !hex_key(&fingerprint) {
+            return Err(ApiError::BadRequest("invalid runner fingerprint".into()));
+        }
+        let grant = hex::encode(bytes);
+        (
+            runner_verifier(&grant, &fingerprint),
+            serde_json::json!({"grant_id":grant}),
+        )
+    } else {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let secret = format!("{GIT_PREFIX}{encoded}");
+        (
+            Sha256::digest(secret.as_bytes()).into(),
+            serde_json::json!({"secret":secret}),
+        )
+    };
+    let expires_at = identity_handle(&state.client)?
         .send(IssueGitLease {
             parent: id.clone(),
+            verifier,
             path,
             repo_id: repo.id.clone(),
             push: request.push,
         })
         .await?
         .ok_or_else(denied)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(lease)).into_response())
+    reply["expires_at"] = expires_at.into();
+    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(reply)).into_response())
 }
 
 async fn delegated(
     state: &GatewayState,
-    secret: &str,
+    verifier: [u8; 32],
     repo_id: &str,
 ) -> Result<Option<Principal>, ApiError> {
     let found = identity_handle(&state.client)?
         .send(CheckGitLease {
-            digest: hex::encode(Sha256::digest(secret.as_bytes())),
+            digest: hex::encode(verifier),
             repo_id: repo_id.to_owned(),
         })
         .await?;
@@ -190,11 +229,31 @@ async fn person(
     repo_id: &str,
     push: bool,
 ) -> Result<Option<String>, Box<Response>> {
+    let invalid = || Box::new(challenge("invalid runner grant"));
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return Err(invalid());
+    }
     let Some(secret) = presented_secret(headers) else {
+        if headers.contains_key(GRANT_HEADER) {
+            return Err(invalid());
+        }
         return Ok(None);
     };
-    let result = if secret.starts_with(GIT_PREFIX) {
-        delegated(state, &secret, repo_id).await
+    let result = if secret.starts_with(RUNNER_PREFIX) || headers.contains_key(GRANT_HEADER) {
+        let grant = headers
+            .get(GRANT_HEADER)
+            .and_then(|h| h.to_str().ok())
+            .filter(|s| hex_key(s))
+            .ok_or_else(invalid)?;
+        if headers.get_all(GRANT_HEADER).iter().count() != 1
+            || !secret.strip_prefix(RUNNER_PREFIX).is_some_and(hex_key)
+        {
+            return Err(invalid());
+        }
+        let fingerprint = hex::encode(Sha256::digest(secret.as_bytes()));
+        delegated(state, runner_verifier(grant, &fingerprint), repo_id).await
+    } else if secret.starts_with(GIT_PREFIX) {
+        delegated(state, Sha256::digest(secret.as_bytes()).into(), repo_id).await
     } else if secret.starts_with(TOKEN_PREFIX) || secret.starts_with(CLI_SESSION_PREFIX) {
         state.access.bearer_principal(&state.client, &secret).await
     } else {

@@ -4,24 +4,13 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use rivetkit::prelude::*;
-use tartan_identity_api::{
-    Authenticated, CheckGitLease, Credential, GIT_PREFIX, GitLease, IssueGitLease, TokenScope,
-};
+use tartan_identity_api::{Authenticated, CheckGitLease, Credential, IssueGitLease, TokenScope};
 
-use super::{
-    Identity, MINUTE_MS,
-    secrets::{digest_from_hex, random_secret, sha256},
-    sessions::authenticate_token,
-};
+use super::{Identity, MINUTE_MS, secrets::digest_from_hex, sessions::authenticate_token};
 use crate::sql::{integer, now_ms, param_blob, param_integer, param_text, text};
 
 impl Handler<IssueGitLease> for Identity {
-    async fn handle(
-        self: Arc<Self>,
-        ctx: Ctx<Self>,
-        action: IssueGitLease,
-    ) -> Result<Option<GitLease>> {
-        let secret = format!("{GIT_PREFIX}{}", random_secret()?);
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: IssueGitLease) -> Result<Option<i64>> {
         let now = now_ms();
         // Only a PAT dedicated to this repository may delegate. Its scopes and
         // repository list are immutable. One row per parent also bounds storage.
@@ -33,7 +22,7 @@ impl Handler<IssueGitLease> for Identity {
              WHERE id = ? AND revoked_at IS NULL AND expires_at > ? AND repos = ?
              RETURNING expires_at",
                 Some(vec![
-                    param_blob(sha256(&secret)),
+                    param_blob(action.verifier.to_vec()),
                     param_text(action.repo_id),
                     param_integer(i64::from(action.push)),
                     param_integer(now + 5 * MINUTE_MS),
@@ -46,10 +35,7 @@ impl Handler<IssueGitLease> for Identity {
         let Some(row) = result.rows.first() else {
             return Ok(None);
         };
-        Ok(Some(GitLease {
-            secret,
-            expires_at: integer(row, 0)?,
-        }))
+        Ok(Some(integer(row, 0)?))
     }
 }
 

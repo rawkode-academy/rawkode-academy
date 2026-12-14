@@ -164,3 +164,21 @@ test("Git delegation is opt-in, write annotated and rejects malformed leases wit
 	assert.equal(response.isError, true);
 	assert.ok(!JSON.stringify(response).includes(token));
 });
+
+test("remote grants require HTTPS, one delivery mode and an operator-supplied fingerprint", async () => {
+	const { endpoint } = await import("./server.js");
+	const config = {
+		TARTAN_ORIGIN: "https://forge.example.org",
+		TARTAN_REPO: repository,
+		TARTAN_TOKEN: token,
+		MCP_SECRET: "s".repeat(43),
+		TARTAN_RUNNER_SHA256: "a".repeat(64),
+	};
+	for (const change of [
+		{ TARTAN_ORIGIN: "http://127.0.0.1:8888" },
+		{ TARTAN_GIT_CACHE_DIR: "/tmp" },
+		{ TARTAN_RUNNER_SHA256: "tartan_runner_" + "a".repeat(64) },
+	]) {
+		assert.throws(() => endpoint({ ...config, ...change }), /Invalid Tartan/);
+	}
+});

@@ -3,6 +3,7 @@ mod common;
 
 use common::Forge;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{process::Stdio, sync::Arc};
 use tartan_forge::{WalgitClient, identity_handle};
 use tartan_identity_api::{
@@ -145,6 +146,40 @@ async fn check_lease_lifetime(forge: &Forge, writer: NewToken) {
             .expect("Git response")
             .status()
     };
+    let key = format!("tartan_runner_{}", "a".repeat(64));
+    let fingerprint = hex::encode(Sha256::digest(key.as_bytes()));
+    let remote = forge
+        .http
+        .post(&url)
+        .bearer_auth(&writer.secret)
+        .json(&json!({"push":false,"runner_sha256":fingerprint}))
+        .send()
+        .await
+        .expect("remote issue")
+        .json::<serde_json::Value>()
+        .await
+        .expect("grant");
+    assert!(remote.get("secret").is_none());
+    let grant = remote["grant_id"].as_str().expect("grant id");
+    let try_runner = async |repo: &str, with_key: bool, with_grant: bool| {
+        let mut req = forge.http.get(format!(
+            "{}/{repo}.git/info/refs?service=git-receive-pack",
+            forge.base
+        ));
+        if with_key {
+            req = req.bearer_auth(&key);
+        }
+        if with_grant {
+            req = req.header("X-Tartan-Grant", grant);
+        }
+        req.send().await.expect("git grant").status()
+    };
+    assert_eq!(try_runner("acme/api", true, true).await, 403);
+    assert_eq!(try_runner("acme/api", false, true).await, 401);
+    assert_eq!(try_runner("acme/api", true, false).await, 401);
+    assert_eq!(try_runner("acme/other", true, true).await, 401);
+    forge.clock.advance(std::time::Duration::from_secs(301));
+    assert_eq!(try_runner("acme/api", true, true).await, 401);
     let first = issue().await;
     assert_eq!(git_status(&first).await, 403);
     let cross_repo = forge

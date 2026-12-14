@@ -55,7 +55,7 @@ const errors = {
 };
 const fail = (message) => result({ error: message }, true);
 
-function tools({ origin, repo, token, secret, cache }) {
+function tools({ origin, repo, token, secret, cache, runner }) {
 	const server = new McpServer({ name: "tartan", version: "0.1.0" });
 	const path = origin + "/-/api/tree/" + repo;
 	const cloneUrl = origin + "/" + repo + ".git";
@@ -120,10 +120,16 @@ function tools({ origin, repo, token, secret, cache }) {
 			repository: repo,
 			clone_url: cloneUrl,
 			clone_argv: ["git", "clone", "--", cloneUrl],
+			...(runner
+				? {
+						runner:
+							"After authorize_git, run the trusted tartan-runner with grant_id and clone, fetch or push <branch>.",
+					}
+				: {}),
 		})),
 	);
 
-	if (cache)
+	if (cache || runner)
 		server.registerTool(
 			"authorize_git",
 			{
@@ -143,7 +149,17 @@ function tools({ origin, repo, token, secret, cache }) {
 			scoped(async ({ access }) => {
 				const lease = await request("/-/git-lease", {
 					push: access === "push",
+					runner_sha256: runner,
 				});
+				if (runner) {
+					const grant = z
+						.strictObject({
+							grant_id: z.string().regex(/^[0-9a-f]{64}$/),
+							expires_at: z.number().int().positive(),
+						})
+						.parse(lease);
+					return { repository: repo, access, ...grant };
+				}
 				let expires_at;
 				try {
 					expires_at = cache(cloneUrl, lease);
@@ -187,7 +203,7 @@ function tools({ origin, repo, token, secret, cache }) {
 					(s) =>
 						s.includes(token) ||
 						s.includes(secret) ||
-						/tartan_(pat|cli|git)_/.test(s),
+						/tartan_(pat|cli|git|runner)_/.test(s),
 				)
 			)
 				throw 400;
@@ -216,9 +232,14 @@ export function endpoint({
 	TARTAN_TOKEN: token,
 	MCP_SECRET: secret,
 	TARTAN_GIT_CACHE_DIR: directory,
+	TARTAN_RUNNER_SHA256: runner,
 }) {
 	if (
 		!URL.canParse(origin) ||
+		(runner !== undefined &&
+			(directory !== undefined ||
+				!origin.startsWith("https://") ||
+				!/^[0-9a-f]{64}$/.test(runner))) ||
 		new URL(origin).origin !== origin ||
 		!(
 			origin.startsWith("https://") ||
@@ -245,7 +266,7 @@ export function endpoint({
 			return res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
 		if (req.method !== "POST")
 			return res.writeHead(405, { Allow: "POST" }).end();
-		const server = tools({ origin, repo, token, secret, cache });
+		const server = tools({ origin, repo, token, secret, cache, runner });
 		const transport = new StreamableHTTPServerTransport({
 			sessionIdGenerator: undefined,
 			enableJsonResponse: true,

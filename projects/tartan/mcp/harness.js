@@ -18,7 +18,7 @@ export async function listen(server) {
 	return "http://127.0.0.1:" + server.address().port;
 }
 
-export async function connect(origin, token, directory) {
+export async function connect(origin, token, directory, runner) {
 	const secret = randomBytes(32).toString("hex");
 	const server = endpoint({
 		TARTAN_ORIGIN: origin,
@@ -26,6 +26,7 @@ export async function connect(origin, token, directory) {
 		TARTAN_TOKEN: token,
 		MCP_SECRET: secret,
 		TARTAN_GIT_CACHE_DIR: directory,
+		TARTAN_RUNNER_SHA256: runner,
 	});
 	const url = new URL("/mcp", await listen(server));
 	const client = new Client({ name: "test", version: "1" });

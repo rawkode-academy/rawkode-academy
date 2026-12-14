@@ -26,6 +26,7 @@ const principals = new Set();
 const host = createServer(async (req, res) => {
 	if (req.headers.authorization !== "Bearer fixture-host")
 		return res.writeHead(403).end();
+	assert.equal(req.headers["x-tartan-grant"], undefined);
 	const url = new URL(req.url, "http://localhost");
 	if (req.method === "PUT" && url.pathname.endsWith("/api"))
 		return res.writeHead(201).end();
@@ -65,8 +66,12 @@ const host = createServer(async (req, res) => {
 });
 
 const clients = [];
-const cache = mkdtempSync(join(root, "cache-"));
-const socket = join(cache, "socket");
+let remote;
+const cache =
+	process.env.TARTAN_TEST_HTTPS === "1"
+		? undefined
+		: mkdtempSync(join(root, "cache-"));
+const socket = cache && join(cache, "socket");
 try {
 	local("init", "--bare", "-q", "-b", "main", bare);
 	local("init", "-q", "-b", "main", "seed");
@@ -79,11 +84,19 @@ try {
 	local("-C", "seed", ...author, "commit", "--allow-empty", "-qm", "seed");
 	local("-C", "seed", "push", "-q", bare, "main");
 	console.log(new URL(await listen(host)).port);
-	const { origin, reader, writer, other } = JSON.parse(
-		await text(process.stdin),
-	);
+	const {
+		origin: upstream,
+		reader,
+		writer,
+		other,
+	} = JSON.parse(await text(process.stdin));
+	if (process.env.TARTAN_TEST_HTTPS === "1") {
+		const { ingress } = await import("./https-fixture.js");
+		remote = await ingress(root, upstream);
+	}
+	const origin = remote?.origin ?? upstream;
 	for (const token of [writer, reader, other])
-		clients.push(await connect(origin, token, cache));
+		clients.push(await connect(origin, token, cache, remote?.fingerprint));
 	const [write, read, denied] = clients;
 	assert.equal((await denied.clone()).isError, true);
 	const { clone_argv } = (await read.clone()).structuredContent;
@@ -93,7 +106,22 @@ try {
 		"--",
 		origin + "/" + repository + ".git",
 	]);
-	// Only the sidecar sees the parent PAT. Git has just its private cache.
+	// A separate runner process sees only a domain-bound placeholder.
+	const run = (grant, operation, override = {}) =>
+		promisify(execFile)(
+			process.execPath,
+			[
+				join(import.meta.dirname, "runner.js"),
+				grant.structuredContent.grant_id,
+				operation,
+				...(operation === "push" ? [fields.head] : []),
+			],
+			{
+				cwd: operation === "clone" ? root : join(root, "api"),
+				env: { ...env, ...remote.env, ...override },
+			},
+		);
+	// Exercise the local Git cache independently without runner credentials.
 	const git = (...args) =>
 		promisify(execFile)(
 			"git",
@@ -126,7 +154,24 @@ try {
 			!JSON.stringify(grant).includes(writer),
 	);
 	assert.equal(grant.structuredContent.access, "read");
-	await git(...clone_argv.slice(1));
+	if (remote) {
+		assert.match(grant.structuredContent.grant_id, /^[0-9a-f]{64}$/);
+		assert.ok(!JSON.stringify(grant).includes(remote.fingerprint));
+		await run(grant, "clone");
+		await run(grant, "fetch");
+		await assert.rejects(
+			run(grant, "fetch", {
+				TARTAN_RUNNER_KEY: "tartan_runner_" + remote.fingerprint,
+			}),
+			/Authentication failed|401|terminal prompts disabled/,
+		);
+		await assert.rejects(
+			run(grant, "fetch", {
+				TARTAN_RUNNER_KEY: "tartan_runner_" + "0".repeat(64),
+			}),
+			/Authentication failed|401|terminal prompts disabled/,
+		);
+	} else await git(...clone_argv.slice(1));
 	assert.equal(
 		local("-C", "api", "remote", "get-url", "origin"),
 		clone_argv.at(-1),
@@ -136,11 +181,17 @@ try {
 	local("-C", "api", "add", "README.md");
 	local("-C", "api", ...author, "commit", "-qm", "change");
 	const push = ["-C", "api", "push", "origin", fields.head];
-	await assert.rejects(git(...push), /403/);
+	await assert.rejects(remote ? run(grant, "push") : git(...push), /403/);
 	const pushGrant = await write.authorize("push");
 	assert.equal(pushGrant.structuredContent.access, "push");
 	assert.ok(!JSON.stringify(pushGrant).includes("tartan_git_"));
-	await git(...push);
+	if (remote) {
+		await assert.rejects(
+			run(grant, "fetch"),
+			/Authentication failed|401|terminal prompts disabled/,
+		);
+		await run(pushGrant, "push");
+	} else await git(...push);
 	assert.match((await read.open()).structuredContent.error, /FORBIDDEN/);
 	assert.match(
 		(await write.open({ ...fields, head: "missing" })).structuredContent.error,
@@ -164,11 +215,13 @@ try {
 	assert.equal(persisted.title, fields.title);
 	assert.deepEqual([...principals], [persisted.author]);
 	console.error(
+		remote ? "HTTPS runner with simulated substitution" : "Unix cache",
 		"Authenticated clone, denied read-only push, authorized push, draft #1, replay and conflict passed.",
 	);
 } finally {
 	for (const client of clients) await client.close();
 	host.close();
-	local("credential-cache", "--socket=" + socket, "exit");
+	if (remote) remote.close();
+	else local("credential-cache", "--socket=" + socket, "exit");
 	rmSync(root, { recursive: true, force: true });
 }
