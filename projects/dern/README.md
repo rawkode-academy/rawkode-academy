@@ -352,6 +352,7 @@ dern machine keygen --out machine.key
 dern machine bundle api-prod --to dern-machine:... --ttl 1h --out bundle.json
 dern machine crl --ttl 1h --out crl.json
 dern machine run --key machine.key --bundle bundle.json --trust "$(dern anchor)" --crl crl.json -- ./server
+# --crl is required (or --no-revocation-check); revocations it lists stay in the machine state
 ```
 
 ### 6. Enterprise Governance: Travel Mode, Audit Log, Shamir & Workloads

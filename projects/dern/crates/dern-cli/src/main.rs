@@ -723,6 +723,49 @@ mod tests {
                 ..
             })
         ));
+        let unchecked = Cli::try_parse_from([
+            "dern",
+            "machine",
+            "run",
+            "--key",
+            "machine.key",
+            "--bundle",
+            "bundle.json",
+            "--trust",
+            "did:plc:alice#0000",
+            "--no-revocation-check",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            unchecked.command,
+            Command::Machine(MachineCommand::Run {
+                crl: None,
+                no_revocation_check: true,
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "dern",
+                "machine",
+                "run",
+                "--key",
+                "machine.key",
+                "--bundle",
+                "bundle.json",
+                "--trust",
+                "did:plc:alice#0000",
+                "--crl",
+                "crl.json",
+                "--no-revocation-check",
+                "--",
+                "true",
+            ])
+            .is_err(),
+            "a list and --no-revocation-check conflict"
+        );
         assert!(matches!(
             Cli::try_parse_from(["dern", "machine", "crl", "--out", "crl.json"])
                 .unwrap()

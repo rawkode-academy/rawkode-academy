@@ -34,8 +34,9 @@ pub enum MachineCommand {
         /// The machine's `dern-machine:` public key.
         #[arg(long)]
         to: String,
-        /// Lifetime (`90s`, `30m`, `12h`, up to `7d`). Machines cannot see
-        /// revocations, so keep it short.
+        /// Lifetime (`90s`, `30m`, `12h`, up to `7d`). A short lifetime
+        /// limits replay of old bundles; only a CRL stops a revoked device
+        /// from issuing new ones.
         #[arg(long)]
         ttl: Option<String>,
         /// Output file.
@@ -62,9 +63,15 @@ pub enum MachineCommand {
         /// Accepted issuer, `<did>#<fingerprint>` from `dern anchor`.
         #[arg(long, env = "DERN_TRUST_ANCHOR")]
         trust: String,
-        /// Optional signed revocation list JSON file from `dern machine crl`.
+        /// Signed revocation list JSON file from `dern machine crl`.
+        /// Required unless `--no-revocation-check` is given: without it,
+        /// nothing stops a revoked device from issuing new bundles.
         #[arg(long, env = "DERN_CRL")]
         crl: Option<PathBuf>,
+        /// Run without a revocation list. Revocations from lists applied
+        /// on earlier runs still hold.
+        #[arg(long, conflicts_with = "crl")]
+        no_revocation_check: bool,
         /// Optional issuer device ID allowlist (repeatable).
         #[arg(long = "allow-issuer")]
         allowed_issuers: Vec<String>,
@@ -245,6 +252,25 @@ fn open_bundle_locked(
     Ok(env)
 }
 
+/// Reads the revocation list for `machine run`. Without one, nothing stops a
+/// revoked device from issuing new bundles, so it is required unless the
+/// operator opts out with `--no-revocation-check`.
+fn read_crl(path: Option<&Path>, no_revocation_check: bool) -> Result<Option<SignedCrl>> {
+    let Some(path) = path else {
+        if no_revocation_check {
+            return Ok(None);
+        }
+        bail!(
+            "no revocation list: pass --crl (or DERN_CRL) with a fresh list from \
+             `dern machine crl`, or --no-revocation-check to run without one"
+        );
+    };
+    let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let crl =
+        serde_json::from_slice(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(crl))
+}
+
 /// Runs a machine subcommand.
 pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
     match cmd {
@@ -293,6 +319,7 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             bundle: path,
             trust,
             crl,
+            no_revocation_check,
             allowed_issuers,
             vault,
             state,
@@ -300,6 +327,7 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             command,
         } => {
             drop(ctx);
+            let parsed_crl = read_crl(crl.as_deref(), no_revocation_check)?;
             let keys = read_key(&key)?;
             let state = state.unwrap_or_else(|| {
                 let mut p = key.clone().into_os_string();
@@ -312,17 +340,6 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             let b: Bundle = serde_json::from_slice(&raw_bundle)
                 .with_context(|| format!("parsing {}", path.display()))?;
             drop(raw_bundle);
-            let parsed_crl: Option<SignedCrl> = match crl {
-                Some(crl_path) => {
-                    let raw = std::fs::read(&crl_path)
-                        .with_context(|| format!("reading {}", crl_path.display()))?;
-                    Some(
-                        serde_json::from_slice(&raw)
-                            .with_context(|| format!("parsing {}", crl_path.display()))?,
-                    )
-                }
-                None => None,
-            };
             let allowed: Option<BTreeSet<DeviceId>> = if allowed_issuers.is_empty() {
                 None
             } else {
@@ -372,7 +389,13 @@ mod tests {
     use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind, LocalIdentity};
     use dern_core::vault::VaultRef;
 
-    use super::{open_bundle_locked, read_key, write_private};
+    use super::{open_bundle_locked, read_crl, read_key, write_private};
+
+    #[test]
+    fn run_requires_a_revocation_list_unless_opted_out() {
+        assert!(read_crl(None, false).is_err());
+        assert!(read_crl(None, true).unwrap().is_none());
+    }
 
     #[test]
     fn private_files_are_new_and_owner_only() {
