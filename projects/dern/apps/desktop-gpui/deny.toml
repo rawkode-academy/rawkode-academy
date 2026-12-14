@@ -1,0 +1,79 @@
+# cargo-deny configuration for the GPUI desktop client's own workspace. It
+# starts as a copy of projects/dern/deny.toml (whose advisory ignores apply
+# again once the in-process test agent joins as a dev-dependency) and adds
+# [bans]. Run `cargo deny --manifest-path apps/desktop-gpui/Cargo.toml check
+# advisories bans sources licenses`.
+#
+# Licence findings in the gpui 0.3.0 tree, left for review one by one (WP-10)
+# rather than allowed here:
+# - tiny-keccak 2.0.2 is CC0-1.0, through ahash -> zed-xim ->
+#   gpui_platform_linux (X11 input method support).
+
+[advisories]
+# Every RustSec advisory, including unmaintained and unsound crates, fails the
+# check. Add an entry here only with a comment saying why it does not apply.
+ignore = [
+    # chrono is unmaintained, with no vulnerability. It comes in through turso,
+    # not through Dern's own code, and turso offers no build without it yet.
+    # Drop this once it moves to jiff or time.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono, transitive via turso; no fix upstream" },
+    # zip 2.x advisories. zip comes in only through rscue-loader, which builds
+    # with the deflate feature only (no aes-crypto), reads archives with
+    # ZipArchive, and writes files with its own extractor: it never calls
+    # zip's extract(), ZipStreamReader or the decrypting readers these
+    # advisories cover. Dern also rejects CUE module dependencies before
+    # rscue would fetch or unpack a module archive. Drop these once rscue
+    # moves to a fixed zip release.
+    { id = "RUSTSEC-2026-0367", reason = "SUID/SGID in zip extract(); rscue never calls it and Dern unpacks no module archives" },
+    { id = "RUSTSEC-2026-0368", reason = "symlinks in zip extract(); rscue never calls it and Dern unpacks no module archives" },
+    { id = "RUSTSEC-2026-0369", reason = "permissions through symlinks in zip extract(); rscue never calls it and Dern unpacks no module archives" },
+    { id = "RUSTSEC-2026-0429", reason = "symlink entry abort in zip extract(); rscue never calls it and Dern unpacks no module archives" },
+    { id = "RUSTSEC-2026-0545", reason = "AES entries; rscue builds zip without aes-crypto" },
+    { id = "RUSTSEC-2026-0548", reason = "ZipStreamReader only; rscue reads with ZipArchive and Dern unpacks no module archives" },
+]
+
+[licenses]
+allow = [
+    "AGPL-3.0-or-later",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    # UniFFI, which binds dern-mobile for the Android app. MPL-2.0 is
+    # file-level copyleft and compatible with the AGPL.
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+# cfg_block ships the Apache-2.0 text as a licence file instead of declaring
+# an SPDX expression.
+[[licenses.clarify]]
+crate = "cfg_block"
+expression = "Apache-2.0"
+license-files = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# rscue, the pure-Rust CUE evaluator dern-cue runs. It is not on crates.io;
+# Cargo.toml pins it to an exact commit.
+allow-git = ["https://github.com/rawkode/rscue"]
+
+[bans]
+# Never in the GPUI tree: gpui's `hot-reload` feature (a development-time
+# network listener) and the `screen-capture` feature.
+deny = [
+    { crate = "async-tungstenite", reason = "gpui hot-reload: a development-time network listener" },
+    { crate = "subsecond", reason = "gpui hot-reload" },
+    { crate = "dioxus-devtools-types", reason = "gpui hot-reload" },
+    { crate = "dioxus-cli-config", reason = "gpui hot-reload" },
+    { crate = "scap", reason = "gpui screen-capture" },
+    { crate = "zed-scap", reason = "gpui screen-capture (scap as published by Zed)" },
+    { crate = "windows-capture", reason = "gpui screen-capture" },
+]
