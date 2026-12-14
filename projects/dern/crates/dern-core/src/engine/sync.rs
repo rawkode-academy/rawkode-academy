@@ -344,6 +344,39 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.sync_view(vault, false, true).await
     }
 
+    /// Opens a vault between the steps of a rotation already under way. A
+    /// repo another account's host will not serve does not stop the
+    /// rotation, so a member cannot block their own removal by making their
+    /// host fail; its cached copy stands in.
+    async fn open_while_rotating(&self, vault: &VaultRef) -> Result<VaultView> {
+        self.sync_view(vault, true, true).await
+    }
+
+    /// [`Self::open_while_rotating`] for a step of `machine` that collects
+    /// items. Refuses when a member the rotation keeps, other than one in
+    /// `departing`, has a repo that could not be fetched: the new epoch
+    /// would lose what that repo holds.
+    async fn open_rotation_source(
+        &self,
+        vault: &VaultRef,
+        machine: &Rotation,
+        departing: &[String],
+    ) -> Result<VaultView> {
+        let view = self.open_while_rotating(vault).await?;
+        if let Some(did) = view.unsynced.iter().find(|did| {
+            machine
+                .plan_ref()
+                .is_some_and(|plan| plan.members.contains_key(*did))
+                && !departing.contains(did)
+        }) {
+            return Err(Error::port(
+                "network",
+                format!("cannot fetch the repository of vault member {did}"),
+            ));
+        }
+        Ok(view)
+    }
+
     /// Syncs `vault`'s snapshot. Offline, falls back to `cached` when
     /// `allow_cached`. Returns the snapshot, whether it is fresh, the delta
     /// cursors to save and the repos that could not be fetched.
@@ -1128,7 +1161,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// epoch.
     pub async fn unshare(&self, vault: &VaultRef, did: &str) -> Result<u64> {
         if let Some(saved) = load_pending_rotation_in(&self.trust, vault).await? {
-            let epoch = self.drive_rotation(vault, saved.clone(), None).await?;
+            // An interrupted rotation that keeps `did` is finished first,
+            // without waiting on `did`'s host or wrapping them its key, then
+            // `did` is removed by a rotation of its own.
+            let departing = [did.to_owned()];
+            let epoch = self
+                .drive_rotation(vault, saved.clone(), None, &departing)
+                .await?;
             if saved
                 .plan_ref()
                 .is_some_and(|p| p.removed.iter().any(|d| d == did))
@@ -1165,10 +1204,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             return Ok(None);
         };
         let cached_latest = self.cached_latest_items(vault).await;
-        let view = self.open_vault(vault).await?;
+        let view = self.open_while_rotating(vault).await?;
         self.require_authority_owner(&view)?;
         let merged = merge_latest_items(cached_latest.as_ref(), &view.latest);
-        let epoch = self.drive_rotation(vault, saved, Some(&merged)).await?;
+        let epoch = self
+            .drive_rotation(vault, saved, Some(&merged), &[])
+            .await?;
         Ok(Some(epoch))
     }
 
@@ -1201,8 +1242,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if let Some(saved) = load_pending_rotation_in(&self.trust, &view.vault).await? {
             let cached_latest = self.cached_latest_items(&view.vault).await;
             let base = merge_latest_items(cached_latest.as_ref(), &view.latest);
-            let done_epoch = self.drive_rotation(&view.vault, saved, Some(&base)).await?;
-            let refreshed = self.open_vault(&view.vault).await?;
+            let done_epoch = self
+                .drive_rotation(&view.vault, saved, Some(&base), &removed)
+                .await?;
+            let refreshed = self.open_while_rotating(&view.vault).await?;
             let cur_members = refreshed.log.members();
             let already_removed = removed.iter().all(|d| !cur_members.contains_key(d));
             if removed.is_empty()
@@ -1278,7 +1321,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             removed,
             compromised,
         );
-        self.drive_rotation(&view.vault, machine, Some(&view.latest))
+        self.drive_rotation(&view.vault, machine, Some(&view.latest), &[])
             .await
     }
 
@@ -1294,11 +1337,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Some(view.latest)
     }
 
+    /// Runs `machine` to completion. `departing` are members the caller is
+    /// about to remove with a rotation of its own: a resumed rotation that
+    /// still keeps them neither waits on their host nor wraps them its key.
     async fn drive_rotation(
         &self,
         vault: &VaultRef,
         mut machine: Rotation,
         initial_latest: Option<&BTreeMap<String, ViewItem>>,
+        departing: &[String],
     ) -> Result<u64> {
         // Carry pre-removal items (including items authored by a just-removed
         // member whose repo is no longer served once RevokeSpaceAccess runs)
@@ -1316,7 +1363,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 return Ok(plan.new_epoch);
             }
             if let Some(plan) = machine.plan_ref() {
-                for did in plan.members.keys() {
+                for did in plan.members.keys().filter(|d| !departing.contains(d)) {
                     self.confirmed_account(did).await?;
                 }
             }
@@ -1325,6 +1372,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 effect,
                 &mut preserved_latest,
                 &mut sealed_sources,
+                departing,
             )
             .await?;
             RotationEvent::Applied
@@ -1351,6 +1399,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     effect,
                     &mut preserved_latest,
                     &mut sealed_sources,
+                    departing,
                 )
                 .await?;
             }
@@ -1359,7 +1408,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 
     async fn is_rotation_already_active(&self, vault: &VaultRef, plan: &Plan) -> Result<bool> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_while_rotating(vault).await?;
         Ok(view.epoch() >= plan.new_epoch)
     }
 
@@ -1445,7 +1494,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                             if conflicts > super::items::MAX_WRITE_CONFLICT_RETRIES {
                                 return Err(e);
                             }
-                            let view = self.open_vault(vault).await?;
+                            let view = self.open_while_rotating(vault).await?;
                             if view.epoch() >= epoch {
                                 return Ok(count);
                             }
@@ -1511,6 +1560,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         effect: RotationEffect,
         preserved_latest: &mut BTreeMap<String, ViewItem>,
         sealed_sources: &mut BTreeMap<String, (u64, [u8; 32])>,
+        departing: &[String],
     ) -> Result<()> {
         match effect {
             RotationEffect::RevokeSpaceAccess { vault, dids } => {
@@ -1524,14 +1574,22 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 epoch,
                 key,
                 members,
-            } => self.wrap_to_members(&vault, epoch, &key, &members).await,
+            } => {
+                let members: Vec<String> = members
+                    .into_iter()
+                    .filter(|did| !departing.contains(did))
+                    .collect();
+                self.wrap_to_members(&vault, epoch, &key, &members).await
+            }
             RotationEffect::Reencrypt {
                 vault,
                 epoch,
                 key,
                 flag_items,
             } => {
-                let view = self.open_vault(&vault).await?;
+                let view = self
+                    .open_rotation_source(&vault, machine, departing)
+                    .await?;
                 if view.epoch() >= epoch {
                     return Ok(());
                 }
@@ -1558,7 +1616,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 // Re-sync right before Activate so any concurrent writer updates
                 // written under the old epoch during Reencrypt are picked up and
                 // re-encrypted into `epoch` (zero lost writes).
-                let mut fresh_view = self.open_vault(&vault).await?;
+                let mut fresh_view = self
+                    .open_rotation_source(&vault, machine, departing)
+                    .await?;
                 if fresh_view.epoch() >= epoch {
                     return Ok(());
                 }
@@ -1578,7 +1638,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     if delta == 0 {
                         break;
                     }
-                    fresh_view = self.open_vault(&vault).await?;
+                    fresh_view = self
+                        .open_rotation_source(&vault, machine, departing)
+                        .await?;
                     if fresh_view.epoch() >= epoch {
                         return Ok(());
                     }

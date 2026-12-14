@@ -2732,14 +2732,14 @@ async fn crash_resumable_rotation_resumes_at_every_stage_and_captures_concurrent
     let mut sealed = BTreeMap::new();
     for fx in fx_revoke {
         alice
-            .execute_rotation_step(&revoking, fx, &mut preserved, &mut sealed)
+            .execute_rotation_step(&revoking, fx, &mut preserved, &mut sealed, &[])
             .await
             .unwrap();
     }
     let (wrapping, fx_wrap) = revoking.handle(RotationEvent::Applied).unwrap();
     for fx in fx_wrap {
         alice
-            .execute_rotation_step(&wrapping, fx, &mut preserved, &mut sealed)
+            .execute_rotation_step(&wrapping, fx, &mut preserved, &mut sealed, &[])
             .await
             .unwrap();
     }
@@ -5065,6 +5065,94 @@ async fn a_writer_whose_host_fails_can_still_be_removed() {
     assert_eq!(epoch, 2);
     let view = alice.open_vault(&team).await.unwrap();
     assert_eq!(view.epoch(), 2);
+    assert!(!view.log.members().contains_key("did:plc:bob"));
+    assert_eq!(
+        view.item("gcp").unwrap().plaintext.fields["password"],
+        "bob-wrote-this",
+        "Bob's items are carried from the cached copy"
+    );
+    net.set_failing("did:plc:bob", false);
+    assert!(bob.open_vault(&team).await.is_err());
+}
+
+#[tokio::test]
+async fn a_writer_whose_host_fails_during_a_resumed_rotation_can_still_be_removed() {
+    use crate::rotation::{Rotation, RotationEvent};
+
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    introduce(&alice, &bob).await;
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .put_item(&team, login("aws", "root-pw"))
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:plc:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    bob.put_item(&team, login("gcp", "bob-wrote-this"))
+        .await
+        .unwrap();
+
+    // A rotation that keeps Bob, as a sweep for his revoked device would,
+    // is interrupted before it re-encrypts.
+    let view = alice.open_vault(&team).await.unwrap();
+    let plan = Rotation::plan(
+        team.clone(),
+        view.epoch(),
+        view.log.members(),
+        view.log.expiries(),
+        vec![],
+        true,
+    );
+    let (revoking, effects) = plan.handle(RotationEvent::Start).unwrap();
+    let mut preserved = view.latest.clone();
+    let mut sealed = BTreeMap::new();
+    for effect in effects {
+        alice
+            .execute_rotation_step(&revoking, effect, &mut preserved, &mut sealed, &[])
+            .await
+            .unwrap();
+    }
+    let (wrapping, effects) = revoking.handle(RotationEvent::Applied).unwrap();
+    for effect in effects {
+        alice
+            .execute_rotation_step(&wrapping, effect, &mut preserved, &mut sealed, &[])
+            .await
+            .unwrap();
+    }
+    let (reencrypting, _) = wrapping.handle(RotationEvent::Applied).unwrap();
+    alice
+        .trust()
+        .save_rotation(&team, &reencrypting)
+        .await
+        .unwrap();
+
+    // Bob makes his own host fail. Resuming the rotation that keeps him
+    // would lose what his repo holds, so a plain rotate still refuses.
+    net.set_failing("did:plc:bob", true);
+    let alice = restarted(&net, &alice);
+    assert!(alice.rotate(&team).await.is_err());
+
+    // Removing Bob finishes the interrupted rotation without him, then
+    // rotates him out.
+    let epoch = alice.unshare(&team, "did:plc:bob").await.unwrap();
+    assert_eq!(epoch, 3);
+    assert!(
+        alice
+            .trust()
+            .pending_rotation(&team)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let view = alice.open_vault(&team).await.unwrap();
+    assert_eq!(view.epoch(), 3);
     assert!(!view.log.members().contains_key("did:plc:bob"));
     assert_eq!(
         view.item("gcp").unwrap().plaintext.fields["password"],
