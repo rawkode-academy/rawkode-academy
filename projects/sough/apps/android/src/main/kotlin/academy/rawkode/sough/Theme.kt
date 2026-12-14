@@ -44,8 +44,9 @@ private fun typography(): Typography {
 }
 
 private val shapes = Shapes(
-    extraSmall = RoundedCornerShape(6.dp), small = RoundedCornerShape(10.dp), medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(20.dp), extraLarge = RoundedCornerShape(28.dp),
+    // Brand radii are tight (3, 4 and 6px on the web), so Sough stays square-edged.
+    extraSmall = RoundedCornerShape(3.dp), small = RoundedCornerShape(4.dp), medium = RoundedCornerShape(6.dp),
+    large = RoundedCornerShape(8.dp), extraLarge = RoundedCornerShape(12.dp),
 )
 
 @Composable

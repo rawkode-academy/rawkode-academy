@@ -37,7 +37,7 @@ internal class WorkspaceModel(
     var chapters by mutableStateOf(emptyList<ChapterInfo>())
     val appearance = app.getSharedPreferences("sough_appearance_prefs", Context.MODE_PRIVATE)
     val priority = app.getSharedPreferences("article_priority", Context.MODE_PRIVATE)
-    var preset by mutableStateOf(appearance.getString("themePreset", "materialYou")!!)
+    var preset by mutableStateOf(appearance.getString("themePreset", "rawkode")!!)
     var mode by mutableStateOf(appearance.getString("themeMode", "system")!!)
     var flavour by mutableStateOf(appearance.getString("darkFlavor", "")!!)
     private val browser = Channel<String>(Channel.CONFLATED)

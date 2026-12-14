@@ -30,7 +30,7 @@ class ScreenshotTest {
 
     private fun shot(name: String, dark: Boolean, content: @Composable () -> Unit) {
         capture(name, dark) {
-            SoughTheme(palette("sough", "default", dark)) { Surface(Modifier.fillMaxSize()) { content() } }
+            SoughTheme(palette("rawkode", "default", dark)) { Surface(Modifier.fillMaxSize()) { content() } }
         }
     }
 

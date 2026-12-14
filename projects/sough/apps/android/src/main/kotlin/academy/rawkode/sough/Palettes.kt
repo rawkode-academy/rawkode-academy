@@ -6,6 +6,11 @@ import androidx.compose.ui.graphics.lerp
 
 // Match theme_presets.dart identifiers and base colours for existing installations.
 internal val palettes = mapOf(
+    // Rawkode Academy brand: tokens from packages/design-system/panda.config.ts. Built in rawkodeScheme().
+    "rawkode" to mapOf(
+        "light" to colours(0xFFF4F7FB, 0xFF0C1626, 0xFFC2185B, 0xFF33425A, 0xFF6D28D9, 0xFFEAF0F8),
+        "default" to colours(0xFF0A1220, 0xFFE8EEF8, 0xFFFF7AB6, 0xFFBFCBDD, 0xFFC4B5FD, 0xFF111D31),
+    ),
     "sough" to mapOf(
         "light" to colours(0xFFF6FAFA, 0xFF161D1E, 0xFF0D6E6E, 0xFF4A6365, 0xFF6B5780, 0xFFE8F0F1),
         "default" to colours(0xFF0F1416, 0xFFDEE4E5, 0xFF7FD5D5, 0xFFA9C5C7, 0xFFCBB2E5, 0xFF1C2428),
@@ -49,7 +54,29 @@ internal val palettes = mapOf(
 )
 private fun colours(vararg values: Long) = values.map { Color(it) }
 
+private fun rawkodeScheme(dark: Boolean): ColorScheme {
+    fun c(light: Long, night: Long) = Color(if (dark) night else light)
+    val canvas = c(0xFFF4F7FB, 0xFF0A1220); val ground = c(0xFFEAF0F8, 0xFF0D1728); val panel = c(0xFFFFFFFF, 0xFF111D31)
+    val border = c(0xFFCFDAE8, 0xFF22324D); val text = c(0xFF0C1626, 0xFFE8EEF8); val soft = c(0xFF33425A, 0xFFBFCBDD)
+    val muted = c(0xFF526178, 0xFF8FA0B8); val accent = c(0xFFC2185B, 0xFFFF7AB6); val onAccent = c(0xFFFFFFFF, 0xFF2A0616)
+    val sky = c(0xFF0369A1, 0xFF7DD3FC); val violet = c(0xFF6D28D9, 0xFFC4B5FD); val rust = c(0xFFB23B26, 0xFFEF8F78)
+    val base = if (dark) darkColorScheme() else lightColorScheme()
+    return base.copy(
+        background = canvas, onBackground = text, surface = canvas, onSurface = text,
+        surfaceVariant = ground, onSurfaceVariant = muted, surfaceTint = accent,
+        primary = accent, onPrimary = onAccent,
+        primaryContainer = lerp(canvas, accent, if (dark) 0.22f else 0.14f), onPrimaryContainer = text,
+        secondary = sky, onSecondary = canvas, secondaryContainer = ground, onSecondaryContainer = soft,
+        tertiary = violet, onTertiary = canvas, tertiaryContainer = lerp(canvas, violet, 0.2f), onTertiaryContainer = text,
+        error = rust, onError = canvas,
+        surfaceContainerLowest = canvas, surfaceContainerLow = canvas, surfaceContainer = ground,
+        surfaceContainerHigh = panel, surfaceContainerHighest = lerp(panel, text, 0.06f),
+        outline = c(0xFF6D7C93, 0xFF64768F), outlineVariant = border,
+    )
+}
+
 internal fun palette(name: String, flavour: String, dark: Boolean): ColorScheme {
+    if (name == "rawkode") return rawkodeScheme(dark)
     val options = palettes[name] ?: palettes.getValue("sough")
     val base = if (dark) darkColorScheme() else lightColorScheme()
     val scheme = if (!dark) options.getValue("light") else options[flavour.takeUnless { it == "light" }]

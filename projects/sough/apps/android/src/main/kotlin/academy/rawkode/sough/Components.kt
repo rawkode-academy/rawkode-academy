@@ -13,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
@@ -72,7 +73,7 @@ internal fun SearchField(value: String, label: String, onChange: (String) -> Uni
     val fill = MaterialTheme.colorScheme.surfaceContainerHigh
     TextField(value, onChange, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), singleLine = true,
         placeholder = { Text(label) }, leadingIcon = { Icon(Icons.Default.Search, null) },
-        shape = RoundedCornerShape(28.dp),
+        shape = MaterialTheme.shapes.medium,
         colors = TextFieldDefaults.colors(focusedIndicatorColor = transparent, unfocusedIndicatorColor = transparent,
             disabledIndicatorColor = transparent, focusedContainerColor = fill, unfocusedContainerColor = fill))
 }
@@ -103,7 +104,7 @@ internal fun MiniPlayer(
     title: String, subtitle: String, playing: Boolean, enabled: Boolean, progress: Float,
     toggle: () -> Unit, open: () -> Unit,
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RectangleShape) {
         Column {
             LinearProgressIndicator({ progress.coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(3.dp),
                 color = MaterialTheme.colorScheme.primary, trackColor = MaterialTheme.colorScheme.outlineVariant)
