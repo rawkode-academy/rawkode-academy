@@ -5389,3 +5389,75 @@ async fn rotating_recovery_removes_expired_grants_instead_of_wrapping_them() {
     );
     assert!(bob.open_vault(&team).await.is_err());
 }
+
+#[tokio::test]
+async fn superseded_recovery_is_deleted_even_when_the_root_rotation_fails_late() {
+    use crate::passkey::{
+        PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
+    };
+    use crate::recovery_prf::{Challenge, RecoverySet};
+    use zeroize::Zeroizing;
+    let net = MemoryNetwork::new();
+    let did = "did:plc:alice";
+    let (rp, origin) = ("example.com", "https://example.com");
+    let (alice, keys) = account(&net, did).await;
+    let factor = || {
+        let mut request = PasskeyCreateRequest::new(
+            rp,
+            origin,
+            Bytes(vec![42; 16]),
+            "alice",
+            Bytes(vec![55; 32]),
+        );
+        request.pub_key_cred_params = vec![-7];
+        let credential = create_credential(&request, 1_700_000_100).unwrap();
+        let challenge = Challenge::new(did, rp, origin);
+        let get = PasskeyGetRequest::new(rp, origin, Bytes::from(challenge.nonce()));
+        let assertion = get_assertion(&credential.credential, &get).unwrap();
+        challenge
+            .finish(
+                &credential.public_key_cose,
+                &assertion,
+                Zeroizing::new(vec![42; 32]),
+            )
+            .unwrap()
+    };
+    let personal = TestEngine::personal_vault(did).unwrap();
+    let recovery_rkeys = || {
+        let mut rkeys = Vec::new();
+        net.tamper_quietly(&personal, did, |records| {
+            rkeys.extend(
+                records
+                    .keys()
+                    .filter(|(collection, _)| collection == nsid::PASSKEY_RECOVERY)
+                    .map(|(_, rkey)| rkey.clone()),
+            );
+        });
+        rkeys
+    };
+    let root_before = keys.root().verifying_key();
+    let set = RecoverySet::seal(did, rp, &keys, &[factor()]).unwrap();
+    alice
+        .publish_recovery_set(&personal, rp, &root_before, &set)
+        .await
+        .unwrap();
+    assert_eq!(recovery_rkeys(), vec![RecoverySet::rkey(&root_before)]);
+
+    // The host refuses the envelope writes that come after the new root is
+    // published, so the root rotation itself reports a failure.
+    net.set_refused_collection(nsid::ENVELOPE, true);
+    assert!(
+        alice
+            .rotate_recovery(&keys, rp, &[factor()], None)
+            .await
+            .is_err()
+    );
+    net.set_refused_collection(nsid::ENVELOPE, false);
+    let root = alice.verified_account(did).await.unwrap().root;
+    assert_ne!(root, root_before, "the new root was published");
+    assert_eq!(
+        recovery_rkeys(),
+        vec![RecoverySet::rkey(&root)],
+        "the old root's recovery envelopes are gone"
+    );
+}

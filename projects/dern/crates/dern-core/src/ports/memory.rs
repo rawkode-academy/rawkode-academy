@@ -86,6 +86,8 @@ struct World {
     /// Accounts whose own host answers every request for their repos and
     /// records with an error.
     failing: BTreeSet<String>,
+    /// Collections whose space record writes are refused.
+    refused: BTreeSet<String>,
 }
 
 /// A shared in-memory network of accounts and spaces.
@@ -224,6 +226,17 @@ impl MemoryNetwork {
             w.failing.insert(did.to_owned());
         } else {
             w.failing.remove(did);
+        }
+    }
+
+    /// Makes every write of a `collection` record into a space fail, as a
+    /// host that errors partway through a multi-step change might.
+    pub fn set_refused_collection(&self, collection: &str, refused: bool) {
+        let mut w = self.world.lock().expect("lock");
+        if refused {
+            w.refused.insert(collection.to_owned());
+        } else {
+            w.refused.remove(collection);
         }
     }
 
@@ -494,6 +507,9 @@ impl VaultTransport for MemoryClient {
     async fn put_record(&self, vault: &VaultRef, record: &RawRecord) -> Result<()> {
         self.reachable()?;
         self.with(|w| {
+            if w.refused.contains(&record.collection) {
+                return Err(Error::port("network", "the host refused the write"));
+            }
             let leaky = w.leaky;
             let space = w
                 .spaces

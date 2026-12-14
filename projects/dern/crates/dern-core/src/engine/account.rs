@@ -186,7 +186,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     // Require a complete, verifiable read-back even when the PDS reports
     // success. A later withholding attack still needs independent backups.
-    async fn publish_recovery_set(
+    pub(super) async fn publish_recovery_set(
         &self,
         personal: &VaultRef,
         rp: &str,
@@ -334,10 +334,19 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if let Some(revision) = expected {
             self.recovery_edit(rp).await?.check_revision(revision)?;
         }
-        let record = self.rotate_root_key(old, &next).await?;
+        let root_rotation = self.rotate_root_key(old, &next).await;
+        // Once the new root is out, the old roots' recovery envelopes must
+        // go, even when a later step of the root rotation failed: they would
+        // still give a retired credential the old root's seed.
+        let deleted = if root_rotation.is_ok() || self.root_is_published(&root).await {
+            self.delete_superseded_recovery(&personal, &root).await
+        } else {
+            Ok(())
+        };
+        let record = root_rotation?;
         let mut rotated = Vec::new();
         let mut failed = Vec::new();
-        if let Err(e) = self.delete_superseded_recovery(&personal, &root).await {
+        if let Err(e) = deleted {
             failed.push((
                 personal.clone(),
                 format!("superseded recovery envelopes were not deleted: {e}"),
@@ -369,6 +378,27 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             rotated,
             failed,
         })
+    }
+
+    /// Whether `root` is this account's root now: pinned on this device, or
+    /// published on the PDS. Only this device holds its seed to sign it.
+    async fn root_is_published(&self, root: &VerifyingKey) -> bool {
+        if self
+            .trust
+            .pinned_root(&self.me.did)
+            .await
+            .is_ok_and(|pinned| pinned.as_ref() == Some(root))
+        {
+            return true;
+        }
+        self.net
+            .account_records(&self.me.did)
+            .await
+            .is_ok_and(|records| {
+                records
+                    .root
+                    .is_some_and(|published| published.root_key.as_slice() == root.as_slice())
+            })
     }
 
     /// Deletes the recovery envelopes of every root but `root`. A retired
