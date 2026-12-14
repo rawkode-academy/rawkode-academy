@@ -68,6 +68,8 @@ let _androidSources = [
 	"apps/android/gradle/**",
 	"apps/android/core/security/build.gradle.kts",
 	"apps/android/core/security/src/**",
+	"apps/android/core/ui/build.gradle.kts",
+	"apps/android/core/ui/src/**",
 	"apps/android/lint-rules/build.gradle.kts",
 	"apps/android/lint-rules/src/**",
 	"apps/android/lint.xml",
@@ -442,8 +444,8 @@ tasks: {
 	}
 
 	// The Android modules, with dern-mobile bound for arm64-v8a: the signing
-	// pin, the single-copy check, no client-side cryptography, the JVM
-	// security tests (including the custom Lint checks' own tests) and lint
+	// pin, the single-copy check, no client-side cryptography, the JVM and
+	// Robolectric tests (including the custom Lint checks' own tests) and lint
 	// with those checks.
 	android: schema.#Task & {
 		description: "Check the Android signing pin, single copy and client-side cryptography, then test and lint the Android modules"

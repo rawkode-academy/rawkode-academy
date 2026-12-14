@@ -21,6 +21,9 @@ on:
     - projects/dern/apps/android/core/security/build.gradle.kts
     - projects/dern/apps/android/core/security/build.gradle.kts/**
     - projects/dern/apps/android/core/security/src/**
+    - projects/dern/apps/android/core/ui/build.gradle.kts
+    - projects/dern/apps/android/core/ui/build.gradle.kts/**
+    - projects/dern/apps/android/core/ui/src/**
     - projects/dern/apps/android/gradle.properties
     - projects/dern/apps/android/gradle.properties/**
     - projects/dern/apps/android/gradle/**

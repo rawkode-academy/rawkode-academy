@@ -11,8 +11,8 @@
 // (scripts/android.sh), so the Flutter build includes neither.
 //
 // :core:security is plain Kotlin with no Android dependency (secret input
-// buffers). :lint-rules holds the custom Lint checks every Android module
-// runs.
+// buffers). :core:ui is the Compose design system and its secure primitives.
+// :lint-rules holds the custom Lint checks every Android module runs.
 pluginManagement {
     repositories {
         google()
@@ -33,6 +33,7 @@ rootProject.name = "dern-android"
 
 include(":platform")
 include(":core:security")
+include(":core:ui")
 include(":core:data")
 include(":app")
 include(":lint-rules")
