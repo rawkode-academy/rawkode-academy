@@ -25,29 +25,15 @@ let _deployInputs = [
 	"wrangler.jsonc",
 ]
 
-_ciInfisicalOidc:           true
-_ciInfisicalInfrastructure: true
+_ciInfisicalOidc: true
 
-let _infrastructure = [{allowInfrastructure: ["plan", "apply", "import", "destroy"]}]
-
-// Where infrastructure.cue writes the Basin tokens.
+// Where the observability collector's infrastructure.cue writes the catalog
+// token for this project.
 _basinSecret: _infisicalSecret & {secretPath: "/projects/rawkode-tools/telemetry-collector"}
 
 env: {
 	SERVICE_NAME:          "telemetry-collector"
 	CLOUDFLARE_ACCOUNT_ID: "0aeb879de8e3cdde5fb3d413025222ce"
-
-	// cuenv withholds Infisical credentials from providers unless the project
-	// passes them explicitly. The Infisical provider logs in with these; in CI
-	// the Infisical OIDC contributor sets them.
-	INFISICAL_AUTH_JWT: {
-		value: schema.#ExecSecret & {command: "printenv", args: ["INFISICAL_AUTH_JWT"]}
-		policies: _infrastructure
-	}
-	INFISICAL_MACHINE_IDENTITY_ID: {
-		value: schema.#ExecSecret & {command: "printenv", args: ["INFISICAL_MACHINE_IDENTITY_ID"]}
-		policies: _infrastructure
-	}
 }
 
 ci: pipelines: {
@@ -66,8 +52,7 @@ ci: pipelines: {
 		tasks: [_t.test, _t."retention-test", _t."deploy-dry-run"]
 	}
 
-	// Deletes expired rows (errors after 180 days, logs after 7) and keeps the
-	// catalog's snapshot expiry in step. Daily, plus manual.
+	// Deletes expired rows: errors after 180 days, logs after 7. Daily, plus manual.
 	retention: {
 		environment: "production"
 		when: {
@@ -82,7 +67,7 @@ tasks: {
 	dev: schema.#Task & {
 		hermetic: false
 		command:  "bun"
-		args: ["x", "wrangler", "dev", "--env", "staging"]
+		args: ["x", "wrangler", "dev"]
 	}
 
 	test: schema.#Task & {
@@ -107,11 +92,10 @@ tasks: {
 		inputs: ["basin/**", "flake.nix", "flake.lock"]
 	}
 
-	// The staging collector. A production one is added with the production lake.
 	deploy: schema.#Task & {
 		hermetic: false
 		command:  "bun"
-		args: ["x", "wrangler", "deploy", "--env", "staging"]
+		args: ["x", "wrangler", "deploy"]
 		dependsOn: [_t.test]
 		inputs: _deployInputs
 	}
@@ -119,7 +103,7 @@ tasks: {
 	"deploy-dry-run": schema.#Task & {
 		hermetic: false
 		command:  "bun"
-		args: ["x", "wrangler", "deploy", "--env", "staging", "--dry-run", "--outdir", "/tmp/telemetry-collector-build"]
+		args: ["x", "wrangler", "deploy", "--dry-run", "--outdir", "/tmp/telemetry-collector-build"]
 		inputs: _deployInputs
 	}
 
@@ -129,7 +113,7 @@ tasks: {
 		hermetic: false
 		command:  "python3"
 		args: ["basin/retention.py"]
-		inputs: ["basin/retention.py", "infrastructure.cue"]
+		inputs: ["basin/retention.py"]
 		labels: ["infisical"]
 		env: BASIN_CATALOG_TOKEN: _basinSecret & {secretName: "BASIN_CATALOG_TOKEN"}
 	}

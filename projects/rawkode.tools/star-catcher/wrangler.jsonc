@@ -20,10 +20,10 @@
 	"version_metadata": { "binding": "CF_VERSION_METADATA" },
 	"services": [
 		{ "binding": "ANALYTICS", "service": "rawkode-tools-observability-collector" },
-		// Errors and logs, via the staging collector for milestone 1.
+		// Errors and logs, via the telemetry collector.
 		{
 			"binding": "TELEMETRY",
-			"service": "rawkode-tools-telemetry-collector-staging",
+			"service": "rawkode-tools-telemetry-collector",
 			"entrypoint": "Ingest",
 			"props": { "project": "star-catcher" }
 		}

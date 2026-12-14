@@ -1,4 +1,4 @@
-INSERT INTO {{sink}}
+INSERT INTO telemetry_errors_sink
 SELECT
 	json_get_str(value, 'event_id') AS event_id,
 	json_get_str(value, 'project') AS project,
@@ -16,4 +16,4 @@ SELECT
 	json_get_str(value, 'method') AS method,
 	json_get_str(value, 'url_path') AS url_path,
 	json_get_str(value, 'frames') AS frames
-FROM {{stream}}
+FROM telemetry_errors

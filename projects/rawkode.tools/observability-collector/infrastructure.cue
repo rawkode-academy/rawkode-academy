@@ -75,6 +75,12 @@ _permissions: {
 _archiveSql: string @embed(file=basin/archive.sql, type=text)
 _typedSql:   string @embed(file=basin/typed.sql, type=text)
 
+// Errors and logs from the Workers, written by the telemetry collector
+// (projects/rawkode.tools/telemetry-collector). Their own namespace, tables and
+// streams in this lake; the catalog token is the one above.
+_telemetryErrorsSql: string @embed(file=basin/telemetry_errors.sql, type=text)
+_telemetryLogsSql:   string @embed(file=basin/telemetry_logs.sql, type=text)
+
 // Every sink writes Parquet into the analytics namespace of the catalog.
 _icebergSink: {
 	account_id: _account
@@ -86,7 +92,7 @@ _icebergSink: {
 	config: {
 		account_id: _account
 		bucket:     infrastructure.resources.catalog.outputs.bucket_name
-		namespace:  "analytics"
+		namespace:  *"analytics" | string
 		token:      infrastructure.resources.catalog_token.outputs.value
 		rolling_policy: interval_seconds: 300
 	}
@@ -298,6 +304,63 @@ infrastructure: {
 				account_id: _account
 				name:       "analytics_typed"
 				sql:        _typedSql
+			}
+		}
+
+		// Errors and logs: one stream, sink and pipeline each, in the `telemetry`
+		// namespace. Rows are at least once: deduplicate on event_id and log_id.
+		// Retention (errors 180 days, logs 7) is the telemetry collector's
+		// retention task, which deletes rows; this catalog's snapshot expiry then
+		// removes the files.
+		for t, sql in {errors: _telemetryErrorsSql, logs: _telemetryLogsSql} {
+			"telemetry_\(t)_stream": pipeline_stream.#Resource & {
+				configuration: {
+					account_id: _account
+					name:       "telemetry_\(t)"
+					format: type: "json"
+					schema: fields: [{
+						name:     "value"
+						type:     "json"
+						required: true
+					}]
+					worker_binding: enabled: true
+					http: {
+						enabled:        false
+						authentication: false
+						cors: {}
+					}
+				}
+			}
+
+			"telemetry_\(t)_sink": pipeline_sink.#Resource & {
+				configuration: _icebergSink & {
+					name: "telemetry_\(t)_sink"
+					config: {
+						namespace:  "telemetry"
+						table_name: t
+					}
+				}
+			}
+
+			"telemetry_\(t)_pipeline": pipeline.#Resource & {
+				dependsOn: ["telemetry_\(t)_stream", "telemetry_\(t)_sink"]
+				configuration: {
+					account_id: _account
+					name:       "telemetry_\(t)_pipeline"
+					sql:        sql
+				}
+			}
+		}
+
+		// The telemetry collector's retention task reads the catalog token from
+		// its own folder.
+		telemetry_catalog_token_secret: infisical_secret.#Resource & {
+			configuration: {
+				workspace_id: _infisicalSecret.projectId
+				env_slug:     _infisicalSecret.environment
+				folder_path:  "/projects/rawkode-tools/telemetry-collector"
+				name:         "BASIN_CATALOG_TOKEN"
+				value:        infrastructure.resources.catalog_token.outputs.value
 			}
 		}
 

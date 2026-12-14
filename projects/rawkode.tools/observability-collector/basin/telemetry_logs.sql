@@ -1,4 +1,4 @@
-INSERT INTO {{sink}}
+INSERT INTO telemetry_logs_sink
 SELECT
 	json_get_str(value, 'log_id') AS log_id,
 	json_get_str(value, 'project') AS project,
@@ -10,4 +10,4 @@ SELECT
 	json_get_str(value, 'message') AS message,
 	json_get_str(value, 'trace_id') AS trace_id,
 	json_get_str(value, 'attributes') AS attributes
-FROM {{stream}}
+FROM telemetry_logs
