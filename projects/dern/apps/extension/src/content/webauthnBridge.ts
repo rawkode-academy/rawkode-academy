@@ -110,15 +110,13 @@ export class IsolatedWebAuthnBridge {
       .lookupPasskeysForRp(rpId, frameUrl, [])
       .catch(() => ({ locked: true, options: [] as PasskeyOptionSummary[] }));
 
+    // Whether Dern holds an excluded credential is only revealed once the user
+    // has approved the sheet, as WebAuthn requires; replying before that would
+    // let any page test which of its credential IDs this user has.
     const excludeSet = new Set(req.excludeCredentials ?? []);
-    if (existing.options.some((opt) => excludeSet.has(opt.credentialIdB64))) {
-      this.reply(req.requestId, {
-        action: "error",
-        name: "InvalidStateError",
-        message: "Credential already exists in excludeCredentials"
-      });
-      return;
-    }
+    const holdsExcludedCredential = existing.options.some((opt) =>
+      excludeSet.has(opt.credentialIdB64)
+    );
 
     this.ui.showPasskeyCreateSheet({
       rpId,
@@ -126,6 +124,14 @@ export class IsolatedWebAuthnBridge {
       userName: req.userName || "Account",
       locked: existing.locked,
       onApproveDern: () => {
+        if (holdsExcludedCredential) {
+          this.reply(req.requestId, {
+            action: "error",
+            name: "InvalidStateError",
+            message: "Credential already exists in excludeCredentials"
+          });
+          return;
+        }
         void this.backend
           .createPasskey(frameUrl, {
             rpId,

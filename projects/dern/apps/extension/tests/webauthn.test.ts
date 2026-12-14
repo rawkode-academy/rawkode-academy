@@ -68,9 +68,9 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
     const bridge = new IsolatedWebAuthnBridge(win, ui, backend);
     bridge.start();
 
-    // 1. excludeCredentials match must reject with InvalidStateError
-    await expect(
-      win.navigator.credentials.create({
+    // 1. excludeCredentials match rejects with InvalidStateError, but only after
+    // the user has approved the sheet: nothing is revealed before consent.
+    const excludedPromise = win.navigator.credentials.create({
         publicKey: {
           rp: { id: "github.com", name: "GitHub" },
           user: {
@@ -82,8 +82,22 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
           pubKeyCredParams: [{ type: "public-key", alg: -7 }],
           excludeCredentials: [{ type: "public-key", id: new Uint8Array([1, 2, 3, 4]) }]
         }
-      })
-    ).rejects.toThrow(/excludeCredentials/i);
+      });
+    let excludedSettled = false;
+    excludedPromise.then(
+      () => {
+        excludedSettled = true;
+      },
+      () => {
+        excludedSettled = true;
+      }
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(excludedSettled).toBe(false);
+    const excludedSheet = ui._getInternalShadowsForTest().passkey!;
+    (excludedSheet.querySelector('[data-action="dern-passkey-create"]') as HTMLButtonElement).click();
+    await expect(excludedPromise).rejects.toThrow(/excludeCredentials/i);
+    expect(backend.createPasskey).not.toHaveBeenCalled();
 
     // 2. Valid create() opens closed Shadow DOM sheet -> user clicks Save Passkey (UV=1)
     const createPromise = win.navigator.credentials.create({
@@ -188,5 +202,54 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
     const hwCred = await fallbackPromise;
     expect(origGet).toHaveBeenCalledTimes(1);
     expect(hwCred).toEqual({ id: "hw-cred-get", type: "public-key" });
+  });
+
+  it("answers a create() with an excluded credential like any other once the user cancels", async () => {
+    const { dom, win } = setupWebAuthnDom();
+    installMainWorldWebAuthnHook(win);
+    const ui = new ClosedShadowUi(dom.window.document, win, { requireTrustedEvent: false });
+    const backend: WebAuthnBackendClient = {
+      lookupPasskeysForRp: vi.fn().mockResolvedValue({
+        locked: false,
+        options: [
+          {
+            vault: "v",
+            itemId: "pk-existing",
+            name: "github.com (alice)",
+            rpId: "github.com",
+            userName: "alice",
+            credentialIdB64: "AQIDBA"
+          }
+        ]
+      }),
+      createPasskey: vi.fn(),
+      getPasskeyAssertion: vi.fn()
+    };
+    new IsolatedWebAuthnBridge(win, ui, backend).start();
+
+    const create = (excluded: Uint8Array<ArrayBuffer>) =>
+      win.navigator.credentials.create({
+        publicKey: {
+          rp: { id: "github.com", name: "GitHub" },
+          user: { id: new Uint8Array([1]), name: "alice", displayName: "Alice" },
+          challenge: new Uint8Array([1, 2, 3]),
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          excludeCredentials: [{ type: "public-key", id: excluded }]
+        }
+      });
+    const cancel = async (pending: Promise<unknown>) => {
+      await new Promise((r) => setTimeout(r, 15));
+      const sheet = ui._getInternalShadowsForTest().passkey!;
+      (sheet.querySelector(".dern-btn-ghost") as HTMLButtonElement).click();
+      return pending.then(
+        () => "resolved",
+        (err: Error) => `${err.name}: ${err.message}`
+      );
+    };
+
+    const held = await cancel(create(new Uint8Array([1, 2, 3, 4])));
+    const notHeld = await cancel(create(new Uint8Array([9, 9, 9, 9])));
+    expect(held).toMatch(/^NotAllowedError/);
+    expect(held).toBe(notHeld);
   });
 });
