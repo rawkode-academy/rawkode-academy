@@ -845,7 +845,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             return Err(Error::Protocol("links do not chain".into()));
         }
         for att in &entry.attachments {
-            validate_attachment_meta(&att.filename, &att.mime_type)?;
+            item::validate_attachment_meta(&att.filename, &att.mime_type)?;
         }
         let (item_id, mut plaintext) =
             self.prepare_item(view, input, false, entry.source.as_ref())?;
@@ -1341,7 +1341,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         mime_type: &str,
         data: &[u8],
     ) -> Result<AttachmentRef> {
-        validate_attachment_meta(filename, mime_type)?;
+        item::validate_attachment_meta(filename, mime_type)?;
         let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
         if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
@@ -1365,7 +1365,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         mime_type: &str,
         data: &[u8],
     ) -> Result<AttachmentRef> {
-        validate_attachment_meta(filename, mime_type)?;
+        item::validate_attachment_meta(filename, mime_type)?;
         let vault = VaultRef::parse(&record.vault)?;
         let view = self.open_for_write(&vault).await?;
         if head != view.log.head().digest() {
@@ -1503,6 +1503,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .find(|a| a.blob_id == blob_id)
             .cloned()
             .ok_or_else(|| Error::NotFound(format!("attachment {blob_id}")))?;
+        // Another member wrote this reference; its filename reaches the
+        // caller, which may save the file under it.
+        item::validate_attachment_meta(&att.filename, &att.mime_type)?;
         let expected_sha = att.sha256_ciphertext.to_array::<32>("sha256_ciphertext")?;
         let key_bytes = Zeroizing::new(att.blob_key.to_array::<32>("blob_key")?);
         let snapshot = match self.trust.cached_snapshot(&view.vault).await? {
@@ -2440,26 +2443,4 @@ fn find_any_item<'a>(view: &'a VaultView, name_or_id: &str) -> Result<&'a ViewIt
         .values()
         .find(|i| !i.plaintext.kind.is_internal() && i.plaintext.name == name_or_id)
         .ok_or_else(|| Error::NotFound(format!("item {name_or_id}")))
-}
-
-fn validate_attachment_meta(filename: &str, mime_type: &str) -> Result<()> {
-    let trimmed_name = filename.trim();
-    if trimmed_name.is_empty()
-        || trimmed_name.len() > 255
-        || trimmed_name == "."
-        || trimmed_name == ".."
-        || trimmed_name.contains('/')
-        || trimmed_name.contains('\\')
-        || trimmed_name.chars().any(|c| c.is_control() || c == '\0')
-    {
-        return Err(Error::malformed("attachment filename", "invalid filename"));
-    }
-    let trimmed_mime = mime_type.trim();
-    if trimmed_mime.is_empty()
-        || trimmed_mime.len() > 128
-        || trimmed_mime.chars().any(|c| c.is_control() || c == '\0')
-    {
-        return Err(Error::malformed("attachment mimeType", "invalid MIME type"));
-    }
-    Ok(())
 }

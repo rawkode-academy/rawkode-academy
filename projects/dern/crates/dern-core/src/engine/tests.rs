@@ -3209,6 +3209,49 @@ async fn encrypted_file_attachments_upload_download_tamper_and_delete() {
 }
 
 #[tokio::test]
+async fn a_writer_cannot_plant_an_attachment_name_that_escapes_a_directory() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let view = bob.open_vault(&team).await.unwrap();
+    let cur = view.item("aws").unwrap();
+    let id = cur.record.item_id.clone();
+    let mut evil = cur.plaintext.clone();
+    evil.attachments.push(item::AttachmentRef {
+        blob_id: "planted".into(),
+        filename: "../home/alice/.bashrc".into(),
+        mime_type: "text/plain".into(),
+        size_bytes: 1,
+        sha256_ciphertext: Bytes(vec![0; 32]),
+        blob_key: Bytes(vec![0; 32]),
+    });
+    forge_item(
+        &bob,
+        &view,
+        &id,
+        cur.record.version + 1,
+        Some(cur.record.digest()),
+        &evil,
+    )
+    .await;
+
+    let seen = alice.open_vault(&team).await.unwrap();
+    let aws = seen.item("aws").unwrap();
+    assert_eq!(aws.record.version, cur.record.version);
+    assert_eq!(aws.plaintext.attachments, Vec::new());
+    assert!(
+        seen.warnings
+            .iter()
+            .any(|w| w.contains("invalid attachment name"))
+    );
+    assert!(
+        alice
+            .download_attachment(&team, "aws", "planted")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn rich_items_search_index_archive_and_trash_lifecycle() {
     use crate::item::{CustomField, CustomFieldKind, CustomSection, UrlBinding, UrlMatchMode};

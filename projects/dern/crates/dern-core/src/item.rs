@@ -310,6 +310,31 @@ impl Drop for CustomSection {
 
 impl ZeroizeOnDrop for CustomSection {}
 
+/// Checks an attachment's filename and media type: a filename must be a
+/// single path component (no separators, `.` or `..`) without control
+/// characters, so it is safe to save a download under it.
+pub fn validate_attachment_meta(filename: &str, mime_type: &str) -> Result<()> {
+    let trimmed_name = filename.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.len() > 255
+        || trimmed_name == "."
+        || trimmed_name == ".."
+        || trimmed_name.contains('/')
+        || trimmed_name.contains('\\')
+        || trimmed_name.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(Error::malformed("attachment filename", "invalid filename"));
+    }
+    let trimmed_mime = mime_type.trim();
+    if trimmed_mime.is_empty()
+        || trimmed_mime.len() > 128
+        || trimmed_mime.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(Error::malformed("attachment mimeType", "invalid MIME type"));
+    }
+    Ok(())
+}
+
 /// Reference to an encrypted out-of-band file attachment blob.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

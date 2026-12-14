@@ -683,6 +683,19 @@ fn validate_item_plaintext(
         warnings.push(format!("item {} has unknown internal type", a.rec.item_id));
         return false;
     }
+    // Uploads check attachment names, but a member's modified client can
+    // sign any name, and readers save downloads under it.
+    if plaintext
+        .attachments
+        .iter()
+        .any(|att| item::validate_attachment_meta(&att.filename, &att.mime_type).is_err())
+    {
+        warnings.push(format!(
+            "item {} v{} from {} has an invalid attachment name or type",
+            a.rec.item_id, a.rec.version, a.rec.author.did
+        ));
+        return false;
+    }
     true
 }
 
