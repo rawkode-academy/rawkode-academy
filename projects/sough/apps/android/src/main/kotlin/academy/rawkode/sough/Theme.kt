@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 // Rawkode type: Besley for headings, Figtree for text. Both are variable fonts bundled under res/font.
+@OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
 private fun family(res: Int, vararg weights: Int) = FontFamily(weights.map {
     Font(res, FontWeight(it), variationSettings = FontVariation.Settings(FontVariation.weight(it)))
 })
