@@ -1,7 +1,7 @@
 //! `dern-agent` daemon server, idle TTL & sleep-jump auto-lock, OS
 //! screen-lock/sleep watchers, and zeroizing memory lifecycle.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -72,13 +72,9 @@ const UNPAIRED_NMH_SESSION_TTL_SECS: u64 = 300;
 /// Most Native Messaging sessions, paired or not, the daemon keeps at once.
 const MAX_NMH_SESSIONS: usize = 32;
 
-/// Window over which Native Messaging handshakes are counted.
-const NMH_HELLO_WINDOW: Duration = Duration::from_mins(1);
-
-/// Most Native Messaging handshakes accepted per [`NMH_HELLO_WINDOW`]. Each
-/// handshake yields a fresh SAS code, so this also bounds how fast a relay can
-/// search for a code that matches another session.
-const MAX_NMH_HELLOS_PER_WINDOW: usize = 10;
+/// Most unpaired Native Messaging sessions one origin keeps at once, so two
+/// browser profiles of the same extension can pair at the same time.
+const MAX_UNPAIRED_NMH_SESSIONS_PER_ORIGIN: usize = 4;
 
 /// Drops unpaired sessions that have waited longer than
 /// [`UNPAIRED_NMH_SESSION_TTL_SECS`] for confirmation.
@@ -89,25 +85,47 @@ fn expire_unpaired_nmh_sessions(sessions: &mut BTreeMap<String, NmhServerSession
     });
 }
 
-/// Stores a new session. Unpaired sessions of the same origin are superseded
-/// by it, and when the map is full the oldest session goes, unpaired first.
+/// Removes the oldest session that `evictable` picks, if there is one.
+fn evict_oldest_nmh_session(
+    sessions: &mut BTreeMap<String, NmhServerSession>,
+    evictable: impl Fn(&NmhServerSession) -> bool,
+) -> bool {
+    let oldest = sessions
+        .values()
+        .filter(|existing| evictable(existing))
+        .min_by_key(|existing| (existing.is_paired(), existing.created_at()))
+        .map(|existing| existing.session_id().to_owned());
+    oldest.is_some_and(|session_id| sessions.remove(&session_id).is_some())
+}
+
+/// Stores a new session. An origin keeps at most
+/// [`MAX_UNPAIRED_NMH_SESSIONS_PER_ORIGIN`] unpaired sessions, and when the map
+/// is full the oldest session goes, unpaired first. Handshakes are not rate
+/// limited: the keys and SAS code are bound to the whole handshake transcript,
+/// so extra handshakes give a relay nothing, and a limit shared by every caller
+/// would let one caller keep the real extension from connecting.
 fn admit_nmh_session(
     sessions: &mut BTreeMap<String, NmhServerSession>,
     session: NmhServerSession,
     now_secs: u64,
 ) {
     expire_unpaired_nmh_sessions(sessions, now_secs);
-    sessions.retain(|_, existing| existing.is_paired() || existing.origin() != session.origin());
+    let same_origin_unpaired = |existing: &NmhServerSession| {
+        !existing.is_paired() && existing.origin() == session.origin()
+    };
+    while sessions
+        .values()
+        .filter(|existing| same_origin_unpaired(existing))
+        .count()
+        >= MAX_UNPAIRED_NMH_SESSIONS_PER_ORIGIN
+    {
+        if !evict_oldest_nmh_session(sessions, same_origin_unpaired) {
+            break;
+        }
+    }
     while sessions.len() >= MAX_NMH_SESSIONS {
-        let oldest = sessions
-            .values()
-            .min_by_key(|existing| (existing.is_paired(), existing.created_at()))
-            .map(|existing| existing.session_id().to_owned());
-        match oldest {
-            Some(session_id) => {
-                sessions.remove(&session_id);
-            }
-            None => break,
+        if !evict_oldest_nmh_session(sessions, |_| true) {
+            break;
         }
     }
     sessions.insert(session.session_id().to_owned(), session);
@@ -1432,8 +1450,6 @@ struct DaemonState {
     /// Failed unlock attempts and pauses, kept apart for each kind of caller
     /// so a paired extension that guesses cannot lock out the local user.
     unlock_backoffs: BTreeMap<UnlockCaller, UnlockBackoff>,
-    /// Monotonic times of recent Native Messaging handshakes.
-    recent_nmh_hellos: VecDeque<Duration>,
     nmh_sessions: BTreeMap<String, NmhServerSession>,
     shutdown: bool,
 }
@@ -2542,23 +2558,6 @@ impl ServerConnHandles {
                         "NMH Hello origin does not match Native Messaging caller origin".into(),
                     ));
                 }
-                {
-                    let mut guard = self.state.lock().await;
-                    let now_mono = self.clock.now_mono();
-                    while guard
-                        .recent_nmh_hellos
-                        .front()
-                        .is_some_and(|&at| now_mono.saturating_sub(at) >= NMH_HELLO_WINDOW)
-                    {
-                        guard.recent_nmh_hellos.pop_front();
-                    }
-                    if guard.recent_nmh_hellos.len() >= MAX_NMH_HELLOS_PER_WINDOW {
-                        return Err(AgentError::ActionDenied(
-                            "too many Native Messaging handshakes; try again in a minute".into(),
-                        ));
-                    }
-                    guard.recent_nmh_hellos.push_back(now_mono);
-                }
                 let now_secs = self.clock.unix_secs();
                 let (session, server_hello) = NmhServerSession::accept_hello(
                     &message,
@@ -2631,6 +2630,7 @@ impl ServerConnHandles {
         message: &NmhWireMessage,
     ) -> Result<AgentResponse> {
         let mut guard = self.state.lock().await;
+        expire_unpaired_nmh_sessions(&mut guard.nmh_sessions, self.clock.unix_secs());
         let sess = guard
             .nmh_sessions
             .get_mut(session_id)
@@ -2652,6 +2652,7 @@ impl ServerConnHandles {
     ) -> Result<AgentResponse> {
         let inner_req = {
             let mut guard = self.state.lock().await;
+            expire_unpaired_nmh_sessions(&mut guard.nmh_sessions, self.clock.unix_secs());
             let sess = guard
                 .nmh_sessions
                 .get_mut(sid)

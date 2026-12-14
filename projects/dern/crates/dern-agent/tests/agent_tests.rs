@@ -2266,43 +2266,63 @@ async fn pending_pairings(server: &AgentServer) -> Vec<dern_agent::PendingPairin
 }
 
 #[tokio::test]
-async fn nmh_sessions_are_superseded_expired_capped_and_rate_limited() {
+async fn nmh_sessions_are_bounded_per_origin_expired_and_capped() {
     let clock = Arc::new(ManualClockSource::new(1_700_000_000));
     let (server, origin) = nmh_test_server(Arc::clone(&clock));
 
-    // A new handshake supersedes an unpaired session of the same origin.
+    // Two browser profiles of the same extension can pair at the same time.
     let first = handshake_via_server(&server, &origin).await;
     let second = handshake_via_server(&server, &origin).await;
     let pending = pending_pairings(&server).await;
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].session_id, second.session_id());
-    assert_ne!(pending[0].session_id, first.session_id());
+    assert_eq!(pending.len(), 2);
+    confirm_pairing_locally(&server, second.session_id(), second.sas_code()).await;
+    confirm_pairing_locally(&server, first.session_id(), first.sas_code()).await;
 
-    // An unpaired session expires.
-    clock.advance(Duration::from_secs(300));
-    assert_eq!(pending_pairings(&server).await.len(), 0);
-
-    // Handshakes are rate limited.
-    for _ in 0..10 {
-        let (_pending, hello) = PendingNmhClientHandshake::initiate(&origin);
-        nmh_exchange_via_server(&server, &origin, hello).await;
+    // An origin keeps at most four unpaired sessions; the oldest goes first.
+    let mut unpaired = Vec::new();
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(1));
+        unpaired.push(handshake_via_server(&server, &origin).await);
     }
-    let (_pending, hello) = PendingNmhClientHandshake::initiate(&origin);
+    let pending = pending_pairings(&server).await;
+    assert_eq!(pending.iter().filter(|p| !p.confirmed).count(), 4);
+    assert!(
+        !pending
+            .iter()
+            .any(|p| p.session_id == unpaired[0].session_id())
+    );
+    assert_eq!(pending.iter().filter(|p| p.confirmed).count(), 2);
+
+    // An unpaired session expires, and an expired one cannot finish its
+    // handshake.
+    let (late_pending, late_hello) = PendingNmhClientHandshake::initiate(&origin);
+    let late_server_hello = nmh_exchange_via_server(&server, &origin, late_hello).await;
+    clock.advance(Duration::from_secs(300));
+    assert_eq!(pending_pairings(&server).await.len(), 2);
+    let (_late_session, late_reveal) = late_pending.complete(&late_server_hello).unwrap();
     assert!(matches!(
         server
             .handle_request(
                 AgentRequest::NmhExchange {
                     origin: origin.clone(),
-                    message: hello,
+                    message: late_reveal,
                 },
                 None,
             )
             .await,
         AgentResponse::Error {
-            code: dern_agent::AgentErrorCode::ActionDenied,
+            code: dern_agent::AgentErrorCode::NotFound,
             ..
         }
     ));
+
+    // Handshakes are not rate limited, so a burst cannot keep the real
+    // extension from connecting.
+    for _ in 0..20 {
+        let (_pending, hello) = PendingNmhClientHandshake::initiate(&origin);
+        nmh_exchange_via_server(&server, &origin, hello).await;
+    }
+    handshake_via_server(&server, &origin).await;
 
     // The session map is capped; the oldest session goes first.
     clock.advance(Duration::from_mins(1));
