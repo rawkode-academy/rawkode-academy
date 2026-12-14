@@ -19,7 +19,7 @@ class RepositoryEpochGuardTest {
     /** Repository methods whose results may carry a secret. */
     private val secretMethods = setOf(
         "item", "saveItem", "restoreItemVersion", "itemHistory", "itemVersionDiff", "downloadAttachment",
-        "generateSecret", "generatorHistory", "totpNow", "validateTotpSecret", "exportPlaintext",
+        "generateSecret", "generatorHistory", "currentTotpCode", "validateTotpSecret", "exportPlaintext",
         "exportPasskeysCxf", "exportDernBackup",
     )
 
