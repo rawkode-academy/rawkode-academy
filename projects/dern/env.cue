@@ -217,7 +217,7 @@ ci: pipelines: {
 	// bindings and the Tauri desktop backend, which sits outside the workspace.
 	pullRequest: {
 		when: pullRequest: true
-		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri, _t.desktopTauriShell]
+		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri, _t.desktopTauriShell, _t.desktopGpui, _t.desktopGpuiDeny]
 	}
 	default: {
 		when: {
@@ -225,7 +225,7 @@ ci: pipelines: {
 			defaultBranch: true
 			manual:        true
 		}
-		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri, _t.desktopTauriShell]
+		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri, _t.desktopTauriShell, _t.desktopGpui, _t.desktopGpuiDeny]
 	}
 
 	// Slower layers get their own jobs so they run alongside the checks.
@@ -290,7 +290,7 @@ ci: pipelines: {
 			scheduled: "41 6 * * *"
 			manual:    true
 		}
-		tasks: [_t.deny, _t.desktopTauriDeny]
+		tasks: [_t.deny, _t.desktopTauriDeny, _t.desktopGpuiDeny]
 	}
 }
 
@@ -327,8 +327,7 @@ tasks: {
 
 	// apps/desktop/src-tauri is its own Cargo workspace with its own lock file.
 	// --all-features audits the Tauri shell's dependencies as well as the
-	// backend's. Give apps/desktop-gpui/Cargo.lock the same check when that
-	// workspace lands.
+	// backend's.
 	desktopTauriDeny: schema.#Task & {
 		description: "Audit the Tauri desktop app's dependencies for advisories, sources and licences"
 		command:     "cargo"
@@ -371,6 +370,26 @@ tasks: {
 		command:     "nix"
 		args: ["develop", "--accept-flake-config", ".#tauri", "-c", "bash", "-euo", "pipefail", "-c", "cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --features tauri-desktop -- -D warnings && cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri-desktop"]
 		inputs: list.Concat([_rust, ["apps/desktop/src-tauri/**"]])
+	}
+
+	// apps/desktop-gpui is its own Cargo workspace with its own lock file and
+	// deny.toml, which adds [bans] for gpui's hot-reload and screen-capture
+	// crates.
+	desktopGpuiDeny: schema.#Task & {
+		description: "Audit the GPUI desktop app's dependencies for advisories, bans, sources and licences"
+		command:     "cargo"
+		args: ["deny", "--manifest-path", "apps/desktop-gpui/Cargo.toml", "--locked", "check", "advisories", "bans", "sources", "licenses"]
+		inputs: ["apps/desktop-gpui/Cargo.toml", "apps/desktop-gpui/Cargo.lock", "apps/desktop-gpui/deny.toml"]
+	}
+
+	// Lint the GPUI workspace in the dev shell, which carries its Wayland, X11
+	// and Vulkan libraries, then build and test the dern-gpui package. The
+	// root workspace jobs never see these libraries.
+	desktopGpui: schema.#Task & {
+		description: "Lint, build and test the GPUI desktop app"
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", "nix develop --accept-flake-config -c cargo clippy --locked --manifest-path apps/desktop-gpui/Cargo.toml --all-targets -- -D warnings && nix build --no-link -L .#dern-gpui"]
+		inputs: ["apps/desktop-gpui/**", "flake.nix", "flake.lock"]
 	}
 
 	quint: schema.#Task & {

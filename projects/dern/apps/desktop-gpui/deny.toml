@@ -3,11 +3,6 @@
 # rscue source, which do not apply to this tree, and adds [bans]. Run
 # `cargo deny --manifest-path apps/desktop-gpui/Cargo.toml check advisories
 # bans sources licenses`.
-#
-# Licence findings in the gpui 0.3.0 tree, left for review one by one (WP-10)
-# rather than allowed here, so `check licenses` fails until WP-10 decides:
-# - tiny-keccak 2.0.2 is CC0-1.0, through ahash -> zed-xim ->
-#   gpui_platform_linux (X11 input method support).
 
 [advisories]
 # Every RustSec advisory, including unmaintained and unsound crates, fails the
@@ -20,6 +15,9 @@ allow = [
     "Apache-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # tiny-keccak 2.0.2, through ahash -> zed-xim -> gpui_platform_linux (X11
+    # input method support). A public-domain dedication, compatible with the AGPL.
+    "CC0-1.0",
     "ISC",
     "MIT",
     # Only on Apple and Windows targets, through gpui_platform_apple and

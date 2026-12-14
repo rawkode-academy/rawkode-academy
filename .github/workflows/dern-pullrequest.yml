@@ -14,6 +14,13 @@ on:
     - projects/dern/Cargo.lock/**
     - projects/dern/Cargo.toml
     - projects/dern/Cargo.toml/**
+    - projects/dern/apps/desktop-gpui/**
+    - projects/dern/apps/desktop-gpui/Cargo.lock
+    - projects/dern/apps/desktop-gpui/Cargo.lock/**
+    - projects/dern/apps/desktop-gpui/Cargo.toml
+    - projects/dern/apps/desktop-gpui/Cargo.toml/**
+    - projects/dern/apps/desktop-gpui/deny.toml
+    - projects/dern/apps/desktop-gpui/deny.toml/**
     - projects/dern/apps/desktop/src-tauri/**
     - projects/dern/apps/desktop/src-tauri/Cargo.lock
     - projects/dern/apps/desktop/src-tauri/Cargo.lock/**
