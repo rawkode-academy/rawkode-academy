@@ -64,7 +64,9 @@ the flake's Linux `tauri` shell, which adds WebKitGTK (`nix develop .#tauri`).
 The backend they wrap, `crates/dern-desktop-core`, is tested by `test`.
 `android` checks the Play signing pin and that no Kotlin is copied, builds
 `dern-mobile` for `arm64-v8a` and runs `./gradlew testDebugUnitTest
-lintDebug` in `apps/android`. Run the first three before every commit:
+lintDebug` in `apps/android`. The `android` and `playRelease` jobs first
+check the committed Gradle wrapper jar against Gradle's published checksums.
+Run the first three before every commit:
 
 ```sh
 cuenv task fmt        # cargo fmt --all --check
