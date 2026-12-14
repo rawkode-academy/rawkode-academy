@@ -333,6 +333,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
   const existingAccount = options.existingAccount ?? false;
   let unlocked = false;
   let lastLockReason: LockReason | null = null;
+  const lockListeners = new Set<(reason: LockReason) => void>();
   let activeDid = 'did:plc:personal001';
   let clipGeneration = 0;
   let clipActive = false;
@@ -1212,7 +1213,15 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       lastLockReason = reason;
       clipActive = false;
       stagedImports.clear();
+      // Like the Rust backend, announce every lock, whoever started it.
+      for (const listener of lockListeners) listener(reason);
       return currentStatus();
+    },
+    onLocked(handler: (reason: LockReason) => void) {
+      lockListeners.add(handler);
+      return () => {
+        lockListeners.delete(handler);
+      };
     },
     async touchActivity() {
       return currentStatus();

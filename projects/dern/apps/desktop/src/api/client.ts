@@ -49,6 +49,11 @@ export interface DesktopApi {
   status(): Promise<DesktopStatus>;
   unlock(input: UnlockInput, profileDid?: string, idleTtlSecs?: number): Promise<DesktopStatus>;
   lockNow(reason?: LockReason): Promise<DesktopStatus>;
+  /**
+   * Calls `handler` whenever the backend locks, including locks it starts
+   * itself (idle timeout, sleep, OS screen lock). Returns an unsubscribe.
+   */
+  onLocked(handler: (reason: LockReason) => void): () => void;
   touchActivity(): Promise<DesktopStatus>;
   switchProfile(did: string): Promise<DesktopStatus>;
 
@@ -169,6 +174,11 @@ export interface DesktopApi {
 
 interface TauriInternals {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  transformCallback?(callback: (message: unknown) => void, once?: boolean): number;
+}
+
+interface TauriEventPluginInternals {
+  unregisterListener?(event: string, eventId: number): void;
 }
 
 export function isTauriRuntime(): boolean {
@@ -188,12 +198,53 @@ async function tauriInvoke<T>(cmd: string, args: Record<string, unknown> = {}): 
   return internals.invoke<T>(cmd, args);
 }
 
+/**
+ * Subscribes to a Tauri event through the IPC runtime, as
+ * `@tauri-apps/api/event` does, and returns an unsubscribe function.
+ */
+function listenTauriEvent<T>(event: string, handler: (payload: T) => void): () => void {
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  if (!internals?.transformCallback) {
+    return () => {};
+  }
+  let disposed = false;
+  let eventId: number | null = null;
+  const unlisten = (id: number) => {
+    (
+      window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: TauriEventPluginInternals }
+    ).__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener?.(event, id);
+    void internals.invoke('plugin:event|unlisten', { event, eventId: id }).catch(() => {});
+  };
+  const callbackId = internals.transformCallback((message) => {
+    handler((message as { payload: T }).payload);
+  });
+  internals
+    .invoke<number>('plugin:event|listen', { event, target: { kind: 'Any' }, handler: callbackId })
+    .then((id) => {
+      if (disposed) {
+        unlisten(id);
+      } else {
+        eventId = id;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    if (eventId !== null) {
+      unlisten(eventId);
+      eventId = null;
+    }
+  };
+}
+
 export function createTauriApi(): DesktopApi {
   return {
     status: () => tauriInvoke('status'),
     unlock: (input, profileDid, idleTtlSecs) =>
       tauriInvoke('unlock', { input, profileDid, idleTtlSecs }),
     lockNow: (reason) => tauriInvoke('lock_now', { reason }),
+    onLocked: (handler) => listenTauriEvent<LockReason>('dern://locked', handler),
     touchActivity: () => tauriInvoke('touch_activity'),
     switchProfile: (did) => tauriInvoke('switch_profile', { did }),
 
