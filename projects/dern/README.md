@@ -492,7 +492,7 @@ scripts/ios.sh --bindings-only                  # Linux/macOS: regenerate ios/Ge
 ```sh
 scripts/quint.sh 10000                          # Quint models (run mode, 10k traces/property; or: cuenv task quint)
 scripts/quint.sh --verify 10000                 # simulation + Apalache bounded model checking (needs Java)
-scripts/fuzz.sh 120                             # fuzz all 8 targets (parsers, pairing, bundle, view, items, cert, store, atproto)
+scripts/fuzz.sh 120                             # fuzz all 9 targets (parsers, pairing, bundle, view, items, cert, store, atproto, session)
 cuenv task devnet                               # starts local PLC + 2 PDSes, runs devnet tests, e2e.sh, oauth-e2e.mjs
 ```
 
