@@ -89,7 +89,8 @@ private fun Account(w: WorkspaceModel) {
         Text(status.handle.orEmpty() + " · ${status.pendingMutations} pending")
         status.lastSyncAt?.let { Text("Last sync ${java.util.Date(it * 1000)}") }
         Strip {
-            Button({ w.sync() }, enabled = !w.busy && status.remoteResetState == null && !BuildConfig.MIGRATION_TEST) {
+            Button({ w.sync() }, shape = MaterialTheme.shapes.small,
+                enabled = !w.busy && status.remoteResetState == null && !BuildConfig.MIGRATION_TEST) {
                 Text("Sync now")
             }
             Confirm("Sign out", "Disconnect this device? Pending changes may not sync.", !w.busy) {
@@ -149,7 +150,7 @@ internal fun SignInForm(enabled: Boolean, working: Boolean, failure: String?, cl
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false,
             imeAction = ImeAction.Go),
         keyboardActions = KeyboardActions(onGo = { start() }))
-    Button(::start, Modifier.fillMaxWidth(), enabled = enabled && handle.isNotBlank()) {
+    Button(::start, Modifier.fillMaxWidth(), enabled = enabled && handle.isNotBlank(), shape = MaterialTheme.shapes.small) {
         Text(if (working) "Signing in…" else "Sign in")
     }
 }
