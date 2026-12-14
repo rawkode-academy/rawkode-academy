@@ -3,6 +3,7 @@ package academy.rawkode.sough
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -78,7 +79,7 @@ class ScreenshotTest {
                 }
                 NavigationBar {
                     listOf("Unread", "Episodes", "Up Next (3)", "Library", "Settings").forEachIndexed { i, l ->
-                        NavigationBarItem(i == 0, {}, icon = { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Default.Home, null) },
+                        NavigationBarItem(i == 0, {}, icon = { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.Home, null) },
                             label = { Text(l, maxLines = 1) })
                     }
                 }
