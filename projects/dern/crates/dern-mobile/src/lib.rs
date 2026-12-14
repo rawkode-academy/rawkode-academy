@@ -1772,12 +1772,21 @@ impl DernClient {
         // Drop the unlocked engine (and its Turso connection) before removing database files.
         if self.session.is_some() {
             // A client that owns its session tells its listener, like every
-            // other lock.
+            // other lock; the fan-out also wipes a live secret clip.
             let guard = self.unlocked.lock().await;
             self.lock_holding(guard, dern_session::LockReason::Purge)
                 .await;
         } else {
-            *self.unlocked.lock().await = None;
+            // This ends the unlocked session as a lock does: bump the
+            // generation under the `unlocked` mutex so a flow started before
+            // it, such as a copy, cannot publish after, and wipe a live
+            // secret clip.
+            {
+                let mut unlocked = self.unlocked.lock().await;
+                self.lock_generation.bump();
+                *unlocked = None;
+            }
+            self.wipe_clipboard_on_lock().await;
         }
 
         let keyring_path = self.keyring_path();
@@ -3894,6 +3903,16 @@ mod tests {
         assert!(client.keyring_path().exists());
         assert_eq!(state.lock().await.spaces.len(), 3);
 
+        // A secret clip copied just before the purge is wiped with the
+        // account, as on a lock.
+        let clipboard = CountingClipboard::new(false);
+        client.register_clipboard_sink(Arc::clone(&clipboard) as Arc<dyn clipboard::ClipboardSink>);
+        client
+            .copy_secret(clipboard::SecretCopyKind::TotpCode, "123456".into())
+            .await
+            .unwrap();
+        let generation = client.lock_generation();
+
         // Exact confirmation DID (even with whitespace) purges PDS, revokes session, and wipes local files.
         let purged = client
             .purge_pds_and_reset(format!("  {did_a}  "), prot.clone(), true)
@@ -3910,6 +3929,9 @@ mod tests {
         assert_eq!(client.unlock_method().unwrap(), None);
         assert!(!client.keyring_path().exists());
         assert!(!dir.path().join("dern.db").exists());
+        assert_eq!(clipboard.clears.load(Ordering::SeqCst), 1);
+        assert_eq!(client.clipboard_status().await.expires_in_secs, None);
+        assert!(!client.unlocked_since(generation));
 
         {
             let st = state.lock().await;
