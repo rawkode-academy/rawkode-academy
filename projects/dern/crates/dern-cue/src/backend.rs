@@ -516,6 +516,12 @@ fn source_nesting_depth(src: &str) -> usize {
             Some(Ctx::Str(q, triple, hashes)) => {
                 let (q, triple, hashes) = (*q, *triple, *hashes);
                 let hashes_at = |k: usize| (0..hashes).all(|h| b.get(k + h) == Some(&b'#'));
+                if !triple && b[i] == b'\n' {
+                    // rscue's lexer ends an unterminated single-line string
+                    // at the newline and parses on, so do the same here.
+                    stack.pop();
+                    continue;
+                }
                 if b[i] == b'\\' && hashes_at(i + 1) {
                     let k = i + 1 + hashes;
                     if b.get(k) == Some(&b'(') {
@@ -523,6 +529,10 @@ fn source_nesting_depth(src: &str) -> usize {
                         depth += 1;
                         max = max.max(depth);
                         stack.push(Ctx::Code(Some(depth)));
+                    } else if !triple && b.get(k) == Some(&b'\n') {
+                        // A single-line string cannot escape its newline.
+                        i = k;
+                        continue;
                     }
                     i = k + 1;
                     continue;
@@ -873,6 +883,14 @@ mod tests {
         assert_eq!(source_nesting_depth(r#"a: "\("\([x])")""#), 3);
         assert_eq!(source_nesting_depth("a: '''\n\\({b: 1})\n'''"), 2);
         assert_eq!(source_nesting_depth(r"#D: {x: '\''}"), 1);
+        // An unterminated single-line string ends at the newline, as in
+        // rscue's lexer, so brackets on the following lines still count.
+        assert_eq!(source_nesting_depth("a: \"x\nb: [[[]]]\n"), 3);
+        assert_eq!(source_nesting_depth("a: 'x\nb: [[[]]]\n"), 3);
+        assert_eq!(source_nesting_depth("a: \"x\\\nb: [[[]]]\n"), 3);
+        assert_eq!(source_nesting_depth("a: #\"x\nb: [[[]]]\n"), 3);
+        // Multi-line strings still span lines.
+        assert_eq!(source_nesting_depth("a: \"\"\"\n[[[\n\"\"\"\n"), 0);
     }
 
     #[test]
@@ -894,6 +912,12 @@ mod tests {
                 "package vault\nd: \"{}x{}\"\n",
                 "\\(\"".repeat(300),
                 "\")".repeat(300)
+            ),
+            // An unterminated string must not hide the nesting after it.
+            format!(
+                "package vault\na: \"x\nd: {}{}\n",
+                "[".repeat(100_000),
+                "]".repeat(100_000)
             ),
         ] {
             let m = module(&[("vault.cue", src.as_str())]);
