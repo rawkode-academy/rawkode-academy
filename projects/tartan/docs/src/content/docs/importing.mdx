@@ -28,7 +28,9 @@ Both repositories must have a `main` branch. If a tip changed, compare again. If
 
 Open **GitHub** and choose **Import issues** for repository-wide work. For work owned by one project, open that project first and choose **Import issues** in its header. Check the destination on the form. The selected scope must have Issues installed.
 
-Open and closed issues keep their GitHub numbers, authors, comments and supported labels. Pull requests are skipped. Running the import again skips numbers already in that installation, including locally created issues. Choose a fresh installation if the numbering overlaps. The same number can exist independently in another project.
+Enter up to 25 distinct issue numbers, such as `#7, #42`. Tartan fetches those issues directly. If an unoccupied number refers to a pull request, has moved or cannot be read, the selection stops before any issues are written. Check the numbers and retry. To copy the whole backlog, choose **Import all open and closed issues**. This mode skips pull requests.
+
+Open and closed issues keep their GitHub numbers, authors, comments and supported labels. Running the import again skips numbers already in that installation, including locally created issues. Choose a fresh installation if the numbering overlaps. The same number can exist independently in another project.
 
 ## API
 
@@ -46,7 +48,7 @@ An owner can compare the Academy’s repository with `POST /-/api/imports/previe
 
 The response gives the canonical GitHub name, Tartan path, repository ID, and the `from` and `to` commits. When the tips differ, send the original request to `POST /-/api/imports` with the entire preview object in `refresh`. Omitting `refresh` requests creation and fails if the path already exists. Include the GitHub token in both requests when needed.
 
-To import issues into the Tartan project instead, use `POST /-/api/imports` with the stable project name.
+To import just issues 7 and 42 into the Tartan project, use `POST /-/api/imports` with the stable project name and `issue_numbers`.
 
 ```json
 {
@@ -54,9 +56,12 @@ To import issues into the Tartan project instead, use `POST /-/api/imports` with
   "into": "",
   "slug": "rawkode-academy",
   "project": "tartan",
+  "issue_numbers": [7, 42],
   "code": false,
   "issues": true
 }
 ```
+
+Omit `project` to use the repository's own installation. Omitting `issue_numbers` requests the entire backlog. An empty array, null, duplicate numbers and values outside the allowed range are refused.
 
 Each accepted job returns an ID. Read `GET /-/api/imports/<id>` to follow it or reload the progress page. The gateway keeps job progress in memory. After a restart, compare the branches or check the destination issues before retrying.

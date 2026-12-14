@@ -124,6 +124,8 @@ struct Job {
     path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue_numbers: Option<Vec<u32>>,
     code: bool,
     issues: bool,
     state: JobState,
@@ -166,12 +168,32 @@ struct ImportBody {
     /// Whether to import the issues.
     #[serde(default = "yes")]
     issues: bool,
+    /// When present, fetch only these issues. Only omission means every issue.
+    #[serde(default, deserialize_with = "issue_numbers")]
+    issue_numbers: Option<Vec<u32>>,
     /// The exact previously compared tips for an in-place update.
     #[serde(default)]
     refresh: Option<git::Preview>,
     /// A GitHub token, for private repositories and GitHub's higher rate limit.
     #[serde(default)]
     token: Option<String>,
+}
+
+// Reject null and empty selections. A malformed selection must never become a full import.
+fn issue_numbers<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<Vec<u32>>, D::Error> {
+    let numbers = Vec::<u32>::deserialize(decoder)?;
+    if numbers.is_empty()
+        || numbers.len() > BATCH
+        || numbers.contains(&0)
+        || numbers.iter().collect::<HashSet<_>>().len() != numbers.len()
+    {
+        return Err(serde::de::Error::custom(format!(
+            "choose 1 to {BATCH} distinct, positive GitHub issue numbers"
+        )));
+    }
+    Ok(Some(numbers))
 }
 
 fn github_source() -> String {
@@ -266,6 +288,11 @@ async fn select(state: &GatewayState, body: &mut ImportBody) -> Result<Selection
     if body.code == body.issues || (body.refresh.is_some() && !body.code) {
         return Err(ApiError::BadRequest(
             "Choose code or issues. A refresh can update code only.".to_owned(),
+        ));
+    }
+    if body.code && body.issue_numbers.is_some() {
+        return Err(ApiError::BadRequest(
+            "Issue numbers apply to issue imports only.".into(),
         ));
     }
     if body.code && body.project.is_some() {
@@ -472,6 +499,7 @@ async fn start(
         repository: meta.full_name.clone(),
         path: path.to_string(),
         project: body.project.clone(),
+        issue_numbers: body.issue_numbers.clone(),
         code: body.code,
         issues,
         state: JobState::Running,
@@ -491,6 +519,7 @@ async fn start(
         repo,
         job: shared,
         project: body.project.unwrap_or_default(),
+        issue_numbers: body.issue_numbers,
         refresh: body.refresh,
         code: body.code,
         issues,
@@ -539,6 +568,7 @@ struct Run {
     repo: NodeInfo,
     job: Arc<Mutex<Job>>,
     project: String,
+    issue_numbers: Option<Vec<u32>>,
     refresh: Option<git::Preview>,
     code: bool,
     issues: bool,
@@ -790,10 +820,41 @@ impl Run {
         );
         let repository = &self.meta.full_name;
         let existing = self.existing_numbers().await;
-        let mut pages = self.github.issues(repository);
         let options = config::label_options(labels);
         let (mut imported, mut skipped, mut page) = (0usize, 0usize, 0usize);
-        while let Some(mut issues) = pages.next_issues().await.map_err(|e| fail(e.to_string()))? {
+        // A selection is at most one batch. Resolve every requested number before
+        // writing. A missing issue or a pull request stops the entire selection.
+        enum Source<'a> {
+            Listing(github::Pages<'a>),
+            Selection(Option<Vec<Value>>),
+        }
+        let mut source = match &self.issue_numbers {
+            Some(numbers) => {
+                let missing: Vec<_> = numbers
+                    .iter()
+                    .copied()
+                    .filter(|n| !existing.contains(&u64::from(*n)))
+                    .collect();
+                skipped = numbers.len() - missing.len();
+                let issues = self
+                    .github
+                    .selected_issues(repository, missing)
+                    .await
+                    .map_err(|e| fail(e.to_string()))?;
+                Source::Selection(Some(issues))
+            }
+            None => Source::Listing(self.github.issues(repository)),
+        };
+        loop {
+            let next = match &mut source {
+                Source::Listing(pages) => {
+                    pages.next_issues().await.map_err(|e| fail(e.to_string()))?
+                }
+                Source::Selection(selection) => selection.take(),
+            };
+            let Some(mut issues) = next else {
+                break;
+            };
             page += 1;
             let read = issues.len();
             issues.retain(|issue| {
@@ -807,7 +868,12 @@ impl Run {
                     "issues",
                     StepState::Running,
                     Some(format!(
-                        "GitHub page {page} · {imported} imported · {skipped} already there"
+                        "{} · {imported} imported · {skipped} already there",
+                        if self.issue_numbers.is_some() {
+                            "Selected issues".to_owned()
+                        } else {
+                            format!("GitHub page {page}")
+                        }
                     )),
                 );
             };
@@ -935,6 +1001,38 @@ mod tests {
             Some("my-repo")
         );
         assert_eq!(slug_of("___"), None);
+    }
+
+    #[test]
+    fn invalid_selections_cannot_expand_into_whole_repository_imports() {
+        let body = json!({"repository":"acme/mono","issues":true,"code":false});
+        let decode = |n: Value| {
+            let mut selected = body.clone();
+            selected["issue_numbers"] = n;
+            serde_json::from_value::<ImportBody>(selected)
+        };
+        assert!(
+            serde_json::from_value::<ImportBody>(body.clone())
+                .expect("all")
+                .issue_numbers
+                .is_none()
+        );
+        assert_eq!(
+            decode(json!([42, 7])).expect("valid").issue_numbers,
+            Some(vec![42, 7])
+        );
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!(["7"]),
+            json!([1, 0]),
+            json!([1, 1]),
+            json!([-1]),
+            json!([4_294_967_296_u64]),
+            json!((1..=BATCH + 1).collect::<Vec<_>>()),
+        ] {
+            assert!(decode(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -421,6 +421,7 @@ export interface ImportJob {
 	/** The repository's path in the tree. */
 	path: string;
 	project?: string;
+	issue_numbers?: number[];
 	code: boolean;
 	issues: boolean;
 	state: "running" | "done" | "failed";
@@ -449,6 +450,8 @@ export interface ImportRequest {
 	slug?: string;
 	/** Only for issue imports. */
 	project?: string;
+	/** One batch of 1–25 distinct numbers. Omit to import every issue. */
+	issue_numbers?: number[];
 	/** Only for an in-place, fast-forward-only update of main. */
 	refresh?: ImportPreview;
 	code: boolean;

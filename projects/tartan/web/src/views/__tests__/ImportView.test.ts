@@ -95,14 +95,40 @@ describe("GitHub imports", () => {
 		wrapper.unmount();
 	});
 
+	test("a full import needs a deliberate choice that does not follow a changed project", async () => {
+		as(sampleOwner());
+		const start = startJob("web");
+		const { wrapper, router } = await mountAt("/-/import?issues=acme/platform/web&project=site&repository=acme/web");
+		await wrapper.get("form").trigger("submit");
+		expect(start).not.toHaveBeenCalled();
+		expect(wrapper.text()).toContain("1 to 25");
+		await wrapper.get('[role="checkbox"]').trigger("click");
+		await settle();
+		expect(wrapper.get('button[type="submit"]').text()).toContain("Import all issues");
+		await router.replace("/-/import?issues=acme/platform/web&project=web&repository=acme/web");
+		await wrapper.get("form").trigger("submit");
+		expect(start).not.toHaveBeenCalled();
+		await wrapper.get('[role="checkbox"]').trigger("click");
+		await settle();
+		await wrapper.get("form").trigger("submit");
+		await settleUntil(() => start.mock.calls.length === 1);
+		expect(start).toHaveBeenCalledWith({ ...request, code: false, issues: true, project: "web" });
+		wrapper.unmount();
+	});
+
 	test("issues go into the selected project and the completed job links back to it", async () => {
 		as(sampleOwner());
 		const start = startJob("site");
 		const { wrapper } = await mountAt("/-/import?issues=acme/platform/web&project=site&repository=acme/web");
 		expect(wrapper.text()).toContain("acme/platform/web / site");
+		await wrapper.get("input[name=issue_numbers]").setValue("#7, 7");
+		await wrapper.get("form").trigger("submit");
+		expect(start).not.toHaveBeenCalled();
+		await wrapper.get("input[name=issue_numbers]").setValue("#7, 42");
+		expect(wrapper.get('button[type="submit"]').text()).toContain("Import 2 issues");
 		await wrapper.get("form").trigger("submit");
 		await settleUntil(() => wrapper.text().includes("Open acme/platform/web / site"));
-		expect(start).toHaveBeenCalledWith({ ...request, code: false, issues: true, project: "site" });
+		expect(start).toHaveBeenCalledWith({ ...request, code: false, issues: true, project: "site", issue_numbers: [7, 42] });
 		expect(wrapper.get('a[href="/acme/platform/web/-/p/site"]').text()).toContain("Open");
 		wrapper.unmount();
 	});

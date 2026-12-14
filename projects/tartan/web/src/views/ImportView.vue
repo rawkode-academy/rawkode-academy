@@ -12,14 +12,14 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
-import { Alert, Button, Field, Input, Spinner } from "../components/ds";
+import { Alert, Button, Checkbox, Field, Input, Spinner } from "../components/ds";
 import Icon from "../components/ui/Icon.vue";
 import PageHeader from "../components/ui/PageHeader.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import { hasRight } from "../lib/account.ts";
 import { isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
-import { githubRepository, slugFromName } from "../lib/import.ts";
+import { githubIssueNumbers, githubRepository, slugFromName } from "../lib/import.ts";
 import { nodeLocation, projectLocation, splitPath } from "../lib/paths.ts";
 import { slugProblem } from "../lib/slug.ts";
 import { treeNav } from "../lib/tree-nav.ts";
@@ -49,10 +49,22 @@ const busy = ref(false);
 const error = ref<unknown>();
 
 const repository = computed(() => githubRepository(source.value));
+const numbers = ref("");
+const allIssues = ref<boolean | "indeterminate">(false);
+const selection = computed(() => issuesMode.value && allIssues.value !== true ? githubIssueNumbers(numbers.value) : null);
+const selectionRequired = computed(() => issuesMode.value && allIssues.value !== true);
+const clearSelection = () => {
+	numbers.value = "";
+	allIssues.value = false;
+	touched.value = false;
+};
+// A deliberate choice to import everything only applies to the original source and destination.
+watch([repository, target, project, issuesMode], clearSelection, { flush: "sync" });
 const suggested = computed(() => (repository.value ? slugFromName(repository.value.split("/")[1] ?? "") : ""));
 const slug = computed(() => target.value ? splitPath(target.value).repo : name.value.trim() || suggested.value);
 const prefix = computed(() => (into.value ? `${into.value}/` : ""));
 const problems = computed(() => ({
+	numbers: selectionRequired.value && !selection.value ? "Enter 1 to 25 distinct positive issue numbers or choose all issues." : null,
 	source: repository.value ? null : source.value.trim() ? "Give owner/name or the repository's GitHub URL." : "Enter a GitHub repository.",
 	name: target.value ? null : slug.value ? slugProblem(slug.value) : "Enter a name.",
 }));
@@ -61,13 +73,18 @@ const invalid = computed(() => Object.values(problems.value).some(Boolean));
 const preview = ref<ImportPreview>();
 const current = computed(() => preview.value && preview.value.from === preview.value.to);
 const submitLabel = computed(() => {
+	if (issuesMode.value) {
+		if (allIssues.value === true) return "Import all issues";
+		const count = selection.value?.length;
+		return count ? `Import ${count} ${count === 1 ? "issue" : "issues"}` : "Import selected issues";
+	}
 	if (!refreshMode.value) return "Import";
 	if (current.value) return "Compare again";
 	return preview.value ? "Fast-forward main" : "Compare main";
 });
 // Discard the confirmation on any edit, even if the values are later changed back.
 let revision = 0;
-watch([source, target, token, refreshMode, project], () => {
+watch([source, target, token, refreshMode, project, allIssues, numbers], () => {
 	revision++;
 	preview.value = undefined;
 	error.value = undefined;
@@ -159,6 +176,7 @@ const onSubmit = async () => {
 			into: target.value ? splitPath(target.value).org : into.value,
 			slug: slug.value,
 			project: project.value,
+			issue_numbers: selection.value ?? undefined,
 			code: !issuesMode.value,
 			issues: issuesMode.value,
 			token: token.value.trim() || undefined,
@@ -190,6 +208,7 @@ const onSubmit = async () => {
 };
 
 const again = () => {
+	clearSelection();
 	const { job: _job, ...rest } = route.query;
 	void router.replace({ query: rest });
 };
@@ -278,6 +297,7 @@ const styles = {
 				<h2 id="import-progress" :class="cardStyles.title">{{ job.repository }} → {{ label(job.path, job.project) }}</h2>
 			</div>
 			<div :class="[cardStyles.body, styles.body]">
+				<p v-if="job.issue_numbers" :class="styles.into">Selected issues · #{{ job.issue_numbers.join(", #") }}</p>
 				<ol :class="styles.steps" aria-live="polite">
 					<li v-for="step in job.steps" :key="step.id" :class="styles.step" :data-testid="`import-step-${step.id}`" :data-state="step.state">
 						<span :class="styles.stepIcon" :data-state="step.state" :aria-label="step.state">
@@ -332,10 +352,24 @@ const styles = {
 						</div>
 					</Field>
 				</template>
-				<p v-else-if="issuesMode" :class="styles.into">
-					Open and closed issues keep their numbers, comments and supported labels. Existing numbers in
-					<code>{{ label(target, project) }}</code> are skipped. Pull requests stay on GitHub.
-				</p>
+				<template v-else-if="issuesMode">
+					<Field
+						v-if="selectionRequired"
+						v-slot="field"
+						label="GitHub issue numbers"
+						help="Enter up to 25 numbers separated by commas or spaces. A missing issue or pull request stops the selection before import."
+						:error="touched ? problems.numbers : null"
+						required
+					>
+						<Input v-model="numbers" v-bind="field" :disabled="busy" name="issue_numbers" placeholder="#7, #42" mono autocomplete="off" />
+					</Field>
+					<Checkbox v-model="allIssues" :disabled="busy" label="Import all open and closed issues"
+						:description="`Include every issue from the GitHub repository in ${label(target, project)}. Pull requests are skipped.`" />
+					<p :class="styles.into">
+						Issues keep their numbers, comments and supported labels. Existing numbers in
+						<code>{{ label(target, project) }}</code> are skipped.
+					</p>
+				</template>
 				<p v-else :class="styles.into">
 					Tartan checks that GitHub main contains the current commit of <code>{{ target }}</code> before updating it.
 					If the histories diverge, the refresh stops. A push to main evaluates the repository’s configuration and cuenv projects.

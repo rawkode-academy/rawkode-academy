@@ -38,6 +38,27 @@ pub(super) fn github(router: Router, base: &str) -> Router {
             get(|| async { Json(json!([])) }),
         )
         .route(
+            "/repos/acme/upstream/issues/{number}",
+            get(|axum::extract::Path(n): axum::extract::Path<u32>| async move {
+                let mut issue = json!({
+                    "number":n, "title":format!("Issue {n}"),"comments":0,"state":"open",
+                    "created_at":"2026-06-08T00:00:00Z","user":{"login":"alice"}
+                });
+                match n {
+                    9 => issue["pull_request"] = json!({}),
+                    10 => issue["number"] = json!(999),
+                    11 => issue["comments"] = json!(1),
+                    12 => issue["url"] = json!("https://api.github.com/repos/other/repo/issues/12"),
+                    _ => return Err(axum::http::StatusCode::NOT_FOUND),
+                }
+                Ok(Json(issue))
+            }),
+        )
+        .route(
+            "/repos/acme/upstream/issues/11/comments",
+            get(|| async {Json(json!([{"body":"Only on Website","user":{"login":"bob"},"created_at":"2026-06-09T00:00:00Z"}]))}),
+        )
+        .route(
             "/repos/acme/upstream/issues",
             get(|| async {
                 Json(json!([{
@@ -62,13 +83,18 @@ async fn read(http: &Client, base: &str, path: &str) -> Value {
 }
 
 async fn import(http: &Client, base: &str, body: Value) -> Value {
+    let job = completed_job(http, base, body).await;
+    assert_eq!(job["state"], "done", "{job}");
+    job
+}
+
+async fn completed_job(http: &Client, base: &str, body: Value) -> Value {
     let job = api(http, base, JOBS, body).await;
     let path = format!("{JOBS}/{}", job["id"].as_str().expect("job id"));
     let start = Instant::now();
     loop {
         let job = read(http, base, &path).await;
         if job["state"] != "running" {
-            assert_eq!(job["state"], "done", "{job}");
             return job;
         }
         assert!(start.elapsed() < DEADLINE, "job timed out: {job}");
@@ -194,7 +220,35 @@ pub(super) async fn refresh(http: &Client, base: &str, dir: &Path) {
             "{job}"
         );
     }
-    for (scope, count) in [("", 0), ("projects/web/", 1), ("projects/api/", 1)] {
+    // Only the explicit issue endpoint returns #11. A missing issue, transfer
+    // or PR following it must fail before any writes, without listing the backlog.
+    issues["project"] = json!("web");
+    for (n, problem) in [
+        (9, "pull request"),
+        (10, "no longer matches"),
+        (12, "no longer matches"),
+        (13, "Cannot read"),
+    ] {
+        issues["issue_numbers"] = json!([11, n]);
+        let job = completed_job(http, base, issues.clone()).await;
+        assert_eq!(job["state"], "failed", "{job}");
+        assert!(
+            job["error"].as_str().expect("reason").contains(problem),
+            "{job}"
+        );
+    }
+    issues["issue_numbers"] = json!([7, 11]);
+    for expected in [
+        "Imported 1 issue; 1 already there",
+        "Imported 0 issues; 2 already there",
+    ] {
+        let job = import(http, base, issues.clone()).await;
+        assert_eq!(job["issue_numbers"], json!([7, 11]));
+        assert_eq!(job["steps"][1]["detail"], expected, "{job}");
+    }
+    let detail = api(http,base,"/-/api/tree/acme/refresh/-/projects/web/extensions/issues.tartan.rawkode.academy/tools/get",json!({"number":11})).await;
+    assert!(detail.to_string().contains("Only on Website"), "{detail}");
+    for (scope, count) in [("", 0), ("projects/web/", 2), ("projects/api/", 1)] {
         let path = format!(
             "/-/api/tree/acme/refresh/-/{scope}extensions/issues.tartan.rawkode.academy/tools/list"
         );

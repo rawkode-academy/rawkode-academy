@@ -55,3 +55,20 @@ existing numbers and linking to the destination. Git transfers are repository-wi
 - **WHEN** one project imports issue 7 twice and another imports it once
 - **THEN** each project has one issue 7 and the repository's own Issues is unchanged
 - **AND** an unknown project cannot silently fall back to the repository
+
+### Requirement: Select issues for a project
+
+The import form SHALL require a selection or an explicit choice to import all
+issues. A selection contains 1 to 25 distinct positive issue numbers. Only
+omitting `issue_numbers` from the API request asks for the full GitHub listing.
+
+#### Scenario: A selected issue cannot be imported
+
+- **WHEN** an owner selects a new issue and a pull request, missing issue or transferred issue
+- **THEN** the import fails before writing the batch
+- **AND** a retry with a corrected selection fetches only the requested, unoccupied numbers
+
+#### Scenario: A destination changes
+
+- **WHEN** the owner selects the entire backlog and switches to a different project
+- **THEN** the form requires a new selection

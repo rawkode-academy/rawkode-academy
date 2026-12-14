@@ -253,6 +253,42 @@ impl GitHub {
         )
     }
 
+    /// Fetch only requested issue numbers, in input order, without scanning the
+    /// repository backlog. GitHub also serves pull requests on this endpoint.
+    pub(crate) async fn selected_issues(
+        &self,
+        repository: &str,
+        numbers: Vec<u32>,
+    ) -> Result<Vec<Value>, GitHubError> {
+        stream::iter(numbers)
+            .map(|number| async move {
+                let path = format!("/repos/{repository}/issues/{number}");
+                let issue = self.get(&path, repository).await.map_err(|error| match error {
+                    GitHubError::NotFound(_) => GitHubError::Other(format!(
+                        "Cannot read {repository}#{number}. Check the number and token."
+                    )),
+                    other => other,
+                })?;
+                if issue.get("pull_request").is_some() {
+                    return Err(GitHubError::Other(format!(
+                        "{repository}#{number} is a pull request. Select issues only."
+                    )));
+                }
+                // A transferred issue can redirect to another repository or number.
+                if issue["number"] != number || issue["url"].as_str()
+                    .is_some_and(|url| !url.eq_ignore_ascii_case(&format!("{}{path}", self.api)))
+                {
+                    return Err(GitHubError::Other(format!(
+                        "{repository}#{number} no longer matches this issue. Check its current location."
+                    )));
+                }
+                Ok(issue)
+            })
+            .buffered(4)
+            .try_collect()
+            .await
+    }
+
     /// Read independent comment threads concurrently, keeping the input order and
     /// following each thread's cursor sequentially. Drop outstanding reads on error.
     pub(crate) async fn comments_for(
