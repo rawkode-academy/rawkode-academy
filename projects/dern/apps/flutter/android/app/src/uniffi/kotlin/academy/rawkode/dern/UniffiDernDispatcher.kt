@@ -3,8 +3,6 @@ package academy.rawkode.dern
 import academy.rawkode.dern.core.PasskeySetup
 import academy.rawkode.dern.core.RecoveryAction
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.os.Handler
 import android.os.Looper
 import androidx.fragment.app.FragmentActivity
@@ -211,8 +209,14 @@ private class UniffiDernDispatcher(
                                         "Paste or scan this ticket on your already enrolled device:\n\n$ticket",
                                     )
                                     .setPositiveButton("Copy ticket") { _, _ ->
-                                        val cm = activity.getSystemService(ClipboardManager::class.java)
-                                        cm?.setPrimaryClip(ClipData.newPlainText("Dern pairing ticket", ticket))
+                                        // The ticket holds the pairing secret: mark it
+                                        // sensitive so it is wiped after its TTL.
+                                        DernClipboard.copy(
+                                            activity,
+                                            ticket,
+                                            sensitive = true,
+                                            label = "Dern pairing ticket",
+                                        )
                                     }
                                     .setNegativeButton("Hide", null)
                                     .show()

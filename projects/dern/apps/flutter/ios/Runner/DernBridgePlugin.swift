@@ -232,7 +232,11 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                     handle: args["handle"] as? String ?? "",
                     settings: AccountRecovery.settings(args["deviceName"] as? String ?? ""),
                     mode: mode, protection: protection,
-                    listener: BridgeSetupListener(channel: channel, allowPairingPrompts: false),
+                    listener: BridgeSetupListener(
+                        channel: channel,
+                        pasteboard: pasteboard,
+                        allowPairingPrompts: false
+                    ),
                     provider: AccountRecovery())
                 let acc = setup.account
                 result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName,
@@ -246,6 +250,7 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
                 let listener = BridgeSetupListener(
                     channel: channel,
+                    pasteboard: pasteboard,
                     allowPairingPrompts: true
                 )
                 let acc = try await client.pair(
@@ -540,13 +545,16 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
 
     private final class BridgeSetupListener: SetupListener, @unchecked Sendable {
         private weak var channel: FlutterMethodChannel?
+        private let pasteboard: SensitivePasteboard
         private let allowPairingPrompts: Bool
 
         init(
             channel: FlutterMethodChannel?,
+            pasteboard: SensitivePasteboard,
             allowPairingPrompts: Bool
         ) {
             self.channel = channel
+            self.pasteboard = pasteboard
             self.allowPairingPrompts = allowPairingPrompts
         }
 
@@ -572,8 +580,11 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                     message: "Paste or scan this ticket on your already enrolled device:\n\n\(ticket)",
                     preferredStyle: .alert
                 )
+                let pasteboard = self.pasteboard
                 alert.addAction(UIAlertAction(title: "Copy ticket", style: .default) { _ in
-                    UIPasteboard.general.string = ticket
+                    // The ticket holds the pairing secret: keep it on this
+                    // device, let it expire, and wipe it on lock.
+                    pasteboard.copy(ticket, sensitive: true, ttlSeconds: 60)
                 })
                 alert.addAction(UIAlertAction(title: "Hide", style: .cancel))
                 presenter.present(alert, animated: true)

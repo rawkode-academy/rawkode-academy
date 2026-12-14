@@ -293,9 +293,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                     child: TextButton.icon(
                       onPressed: () {
                         unawaited(
+                          // The ticket holds the pairing secret, so it is
+                          // wiped from the clipboard after its TTL.
                           ctrl.security.copyToClipboard(
                             _pairingSession!.ticket,
-                            sensitive: false,
+                            sensitive: true,
                           ),
                         );
                         ctrl.setNotice('Pairing ticket copied to clipboard.');
