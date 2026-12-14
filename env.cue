@@ -19,6 +19,10 @@ let _removeDeterminateReceipt = """
 // Cache the Nix store on the Namespace runner's persistent volume and install
 // Determinate Nix on top. Replaces the stock `c.#Nix` contributor so the cache,
 // receipt cleanup and install steps stay in a single ordered group.
+//
+// These steps run first in every generated job, including jobs that later hold
+// release secrets, so both third-party actions are pinned to full commit SHAs
+// rather than mutable tags. Bump the SHA and the version comment together.
 let _NamespaceNix = schema.#Contributor & {
 	id: "namespaceNix"
 	tasks: [
@@ -27,7 +31,7 @@ let _NamespaceNix = schema.#Contributor & {
 			label:    "Cache /nix on Namespace volume"
 			priority: 0
 			provider: github: {
-				uses: "namespacelabs/nscloud-cache-action@v1"
+				uses: "namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9" // v1.7.0
 				with: cache: "nix"
 			}
 		},
@@ -44,7 +48,7 @@ let _NamespaceNix = schema.#Contributor & {
 			priority: 2
 			dependsOn: ["namespaceNix.prepareReceipt"]
 			provider: github: {
-				uses: "DeterminateSystems/determinate-nix-action@v3"
+				uses: "DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f" // v3.25.0
 				with: "extra-conf": "accept-flake-config = true"
 			}
 		},
