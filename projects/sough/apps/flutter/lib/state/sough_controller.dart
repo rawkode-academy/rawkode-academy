@@ -38,6 +38,10 @@ class SoughController extends ChangeNotifier {
         notifyListeners();
       }
     });
+    final backend = bridge;
+    if (backend is BackgroundFeedRefreshBridge) {
+      backend.setBackgroundFeedRefreshListener(() => unawaited(_reloadAfterBackgroundRefresh()));
+    }
     bridge.setEpisodePlayedListener((id) async {
       try {
         await _applyPlayed(id, true);
@@ -184,6 +188,16 @@ class SoughController extends ChangeNotifier {
     });
   }
 
+  Future<void> _reloadAfterBackgroundRefresh() async {
+    if (_closed) return;
+    try {
+      await _reloadState();
+      if (!_closed) notifyListeners();
+    } catch (_) {
+      // A missed view update must not interfere with playback or account sync.
+    }
+  }
+
   Future<void> _afterPull() async {
     // Only a complete successful pull can establish a missing checkpoint.
     final missing = await bridge.caughtUpThrough() == null;
@@ -192,7 +206,12 @@ class SoughController extends ChangeNotifier {
       _restored = true;
       await _reloadState();
       notifyListeners();
-      await bridge.refreshAllFeeds();
+      final backend = bridge;
+      if (backend is BackgroundFeedRefreshBridge) {
+        await backend.refreshAllFeedsIfStale();
+      } else {
+        await bridge.refreshAllFeeds();
+      }
     }
     await _reloadState();
   }
@@ -861,6 +880,10 @@ class SoughController extends ChangeNotifier {
     downloads.dispose();
     videos.dispose();
     playbackNotifier.dispose();
+    final backend = bridge;
+    if (backend is BackgroundFeedRefreshBridge) {
+      backend.setBackgroundFeedRefreshListener(null);
+    }
     bridge.setEpisodePlayedListener(null);
     bridge.setPendingSignInListener(null);
     super.dispose();

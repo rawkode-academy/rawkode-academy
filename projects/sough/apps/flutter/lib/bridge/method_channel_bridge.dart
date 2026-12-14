@@ -9,7 +9,7 @@ import 'sough_bridge.dart';
 
 /// Native Android [SoughBridge] communicating over Flutter [MethodChannel] and
 /// [EventChannel] with `SoughBridgePlugin`, Rust `SoughClient`, and Media3.
-class MethodChannelSoughBridge implements SoughBridge {
+class MethodChannelSoughBridge implements BackgroundFeedRefreshBridge {
   MethodChannelSoughBridge({
     MethodChannel? channel,
     EventChannel? playbackChannel,
@@ -22,6 +22,7 @@ class MethodChannelSoughBridge implements SoughBridge {
   final EventChannel _playbackChannel;
   Stream<PlaybackState>? _playbackStream;
   void Function(String id)? _onEpisodePlayed;
+  void Function()? _onBackgroundFeedsRefreshed;
   void Function(String? url)? _pendingSignInListener;
 
   @override
@@ -53,6 +54,8 @@ class MethodChannelSoughBridge implements SoughBridge {
       case 'onEpisodePlayed':
         final id = call.arguments;
         if (id is String) _onEpisodePlayed?.call(id);
+      case 'onBackgroundFeedsRefreshed':
+        _onBackgroundFeedsRefreshed?.call();
       case 'onSignInPending':
         final args = call.arguments;
         final url = args is Map ? args['url'] as String? : null;
@@ -255,6 +258,22 @@ class MethodChannelSoughBridge implements SoughBridge {
       <String, dynamic>{'feedId': feedId},
     );
     return RefreshSummary.fromMap(_asStringKeyMap(map));
+  }
+
+  @override
+  Future<int> backgroundFeedRefreshMinutes() =>
+      _invoke<int>('backgroundFeedRefreshMinutes');
+
+  @override
+  Future<void> setBackgroundFeedRefreshMinutes(int minutes) =>
+      _invoke<void>('setBackgroundFeedRefreshMinutes', {'minutes': minutes});
+
+  @override
+  Future<void> refreshAllFeedsIfStale() => _invoke<void>('refreshAllFeedsIfStale');
+
+  @override
+  void setBackgroundFeedRefreshListener(void Function()? listener) {
+    _onBackgroundFeedsRefreshed = listener;
   }
 
   @override

@@ -8,6 +8,7 @@ import '../widgets/article_priority.dart';
 import '../widgets/formatters.dart';
 import '../widgets/oauth_pending_card.dart';
 import 'appearance_screen.dart';
+import 'background_feed_refresh_settings.dart';
 import 'opml_screen.dart';
 
 /// Settings screen covering optional ATProto personal space sync, OPML tools,
@@ -61,12 +62,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (context, _) {
         final ctrl = widget.controller;
         final status = ctrl.accountStatus;
+        final backend = ctrl.bridge;
         final prefs = ctrl.preferences;
         final scheme = Theme.of(context).colorScheme;
 
         return SoughPage(
           maxWidth: SoughBreakpoints.detail,
           children: <Widget>[
+            if (backend is BackgroundFeedRefreshBridge)
+              BackgroundFeedRefreshSettings(bridge: backend),
             SoughSection(
               title: 'ATProto personal space',
               footer:

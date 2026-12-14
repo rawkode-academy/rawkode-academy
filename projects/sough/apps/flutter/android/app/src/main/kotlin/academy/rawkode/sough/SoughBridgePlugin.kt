@@ -125,6 +125,9 @@ class SoughBridgePlugin(
         scope.launch {
             app.playedEpisodes.collect { id -> channel.invokeMethod("onEpisodePlayed", id) }
         }
+        scope.launch {
+            app.feedsRefreshed.collect { channel.invokeMethod("onBackgroundFeedsRefreshed", null) }
+        }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -189,6 +192,16 @@ class SoughBridgePlugin(
                     } catch (_: Exception) {
                         replyError("BRIEFING_STORAGE", "Cannot access private briefing storage.", null)
                     }
+                }
+            }
+            "backgroundFeedRefreshMinutes" -> replySuccess(app.feedRefresh.minutes)
+            "setBackgroundFeedRefreshMinutes" -> {
+                val minutes = call.argument<Int>("minutes")
+                try {
+                    app.feedRefresh.setMinutes(requireNotNull(minutes))
+                    replySuccess(null)
+                } catch (_: Exception) {
+                    replyError("FEED_REFRESH_SCHEDULE", "Could not change the feed refresh schedule.", null)
                 }
             }
             "getDynamicColorPalette" -> replySuccess(readDynamicColorPalette())

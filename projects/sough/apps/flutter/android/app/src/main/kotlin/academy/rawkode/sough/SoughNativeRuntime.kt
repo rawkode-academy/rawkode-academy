@@ -1,6 +1,8 @@
 package academy.rawkode.sough
 
 internal interface SoughNativeRuntime {
+    /** Refresh feed metadata only; true only if every feed was fetched successfully. */
+    suspend fun refreshFeedMetadata(): Boolean = false
     suspend fun consumeQueueEntry(itemId: String) {}
     suspend fun listQueue(): List<AutoEpisodeRecord>
     suspend fun listAutoPodcasts(): List<AutoPodcastRecord>
