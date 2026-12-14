@@ -319,8 +319,11 @@ pub fn import_backup_with_limits(
         p_cost: header.p_cost,
     };
     params.validate()?;
-    if u64::from(header.m_cost) * 1024 > limits.max_kdf_memory_bytes
+    let memory_bytes = u64::from(header.m_cost) * 1024;
+    if memory_bytes > limits.max_kdf_memory_bytes
         || u64::from(header.t_cost) > limits.max_argon2_iterations
+        || memory_bytes.saturating_mul(u64::from(header.t_cost))
+            > limits.max_argon2_memory_iteration_product
     {
         return Err(ImportError::security(
             "dern-backup KDF",

@@ -1301,6 +1301,15 @@ fn kdbx_rejects_header_and_kdf_dos_limits() {
         Err(ImportError::Security { .. })
     ));
 
+    // 3b. Memory and iterations each at their ceiling but with a combined cost
+    // above max_argon2_memory_iteration_product rejected before Argon2 runs.
+    let huge_cost_kdbx4 =
+        build_kdbx4_header_only_for_dos(TestKdbx4Kdf::Argon2id, 1_000, 1024 * 1024 * 1024u64, 2);
+    assert!(matches!(
+        import_kdbx(&huge_cost_kdbx4, &KdbxCredentials::with_password("pw")),
+        Err(ImportError::Security { .. })
+    ));
+
     // 4. Argon2 parallelism (lanes > 64 or 0) rejected before Argon2 runs.
     let huge_lanes_kdbx4 =
         build_kdbx4_header_only_for_dos(TestKdbx4Kdf::Argon2id, 1, 64 * 1024, 512);

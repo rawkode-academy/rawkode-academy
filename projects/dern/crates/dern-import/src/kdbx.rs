@@ -619,6 +619,15 @@ fn validate_kdbx4_kdf_limits(
             format!("iterations {iters} out of allowed bounds"),
         ));
     }
+    if mem_bytes.saturating_mul(*iters) > limits.max_argon2_memory_iteration_product {
+        return Err(ImportError::security(
+            "KDBX4 Argon2 cost",
+            format!(
+                "memory {mem_bytes} times iterations {iters} exceeds limit {}",
+                limits.max_argon2_memory_iteration_product
+            ),
+        ));
+    }
     if *lanes == 0 || *lanes > MAX_ARGON2_PARALLELISM {
         return Err(ImportError::security(
             "KDBX4 Argon2 parallelism",
@@ -1407,6 +1416,56 @@ mod tests {
             }
         }
         out
+    }
+
+    fn argon2_parameters(
+        memory_bytes: u64,
+        iterations: u64,
+    ) -> HashMap<String, CheckedVariantValue> {
+        HashMap::from([
+            (
+                "$UUID".to_owned(),
+                CheckedVariantValue::Bytes(KDF_ARGON2ID.to_vec()),
+            ),
+            ("S".to_owned(), CheckedVariantValue::Bytes(vec![0; 32])),
+            ("P".to_owned(), CheckedVariantValue::U32(2)),
+            ("M".to_owned(), CheckedVariantValue::U64(memory_bytes)),
+            ("I".to_owned(), CheckedVariantValue::U64(iterations)),
+            ("V".to_owned(), CheckedVariantValue::U32(0x13)),
+        ])
+    }
+
+    #[test]
+    fn argon2_memory_and_iterations_are_bounded_together() {
+        const MIB: u64 = 1024 * 1024;
+        let limits = ImportLimits::default();
+
+        // Each value is within its own ceiling but their product is not.
+        let worst_case =
+            argon2_parameters(limits.max_kdf_memory_bytes, limits.max_argon2_iterations);
+        assert!(matches!(
+            validate_kdbx4_kdf_limits(&worst_case, &limits),
+            Err(ImportError::Security { .. })
+        ));
+        let large_memory_many_passes = argon2_parameters(1024 * MIB, 65);
+        assert!(matches!(
+            validate_kdbx4_kdf_limits(&large_memory_many_passes, &limits),
+            Err(ImportError::Security { .. })
+        ));
+
+        // Settings that KeePass and KeePassXC produce still open.
+        for (memory, iterations) in [
+            (64 * MIB, 2),
+            (64 * MIB, 100),
+            (1024 * MIB, 64),
+            (MIB, 1_000),
+        ] {
+            let parameters = argon2_parameters(memory, iterations);
+            assert!(
+                validate_kdbx4_kdf_limits(&parameters, &limits).is_ok(),
+                "{memory} bytes x {iterations}"
+            );
+        }
     }
 
     #[test]

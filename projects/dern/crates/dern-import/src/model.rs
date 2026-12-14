@@ -159,6 +159,12 @@ pub struct ImportLimits {
     pub max_kdf_memory_bytes: u64,
     /// Maximum Argon2 iteration count accepted from an untrusted KDF header.
     pub max_argon2_iterations: u64,
+    /// Maximum Argon2 memory cost in bytes multiplied by the iteration count.
+    ///
+    /// The memory and iteration limits each allow a high value, but together
+    /// they would let an untrusted header demand hours of key derivation
+    /// before the key is checked, so their product has its own ceiling.
+    pub max_argon2_memory_iteration_product: u64,
     /// Maximum AES-KDF transform rounds accepted from an untrusted header.
     pub max_aes_kdf_rounds: u64,
 }
@@ -174,6 +180,9 @@ impl Default for ImportLimits {
             ratio_threshold_bytes: 1024 * 1024,
             max_kdf_memory_bytes: 1024 * 1024 * 1024,
             max_argon2_iterations: 1_000,
+            // 1 GiB for 64 passes, or the usual 64 MiB for 1,024 passes: well
+            // above what KeePass and KeePassXC choose for a slow unlock.
+            max_argon2_memory_iteration_product: 64 * 1024 * 1024 * 1024,
             max_aes_kdf_rounds: 10_000_000,
         }
     }
