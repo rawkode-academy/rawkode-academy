@@ -840,7 +840,15 @@ mod tests {
 
         // Rekey to DeviceKey and verify DeviceKey re-authentication gate.
         let device_key = Protection::DeviceKey { key: vec![9; 32] };
-        client.change_protection(device_key.clone()).await.unwrap();
+        client
+            .change_protection(
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                device_key.clone(),
+            )
+            .await
+            .unwrap();
         assert!(
             client
                 .export_plaintext_reauth(

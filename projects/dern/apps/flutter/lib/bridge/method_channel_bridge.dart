@@ -250,9 +250,10 @@ class MethodChannelBridge implements DernBridge {
   Future<void> lock() => _invoke<void>('lock');
 
   @override
-  Future<void> changeProtection(KeyringProtection protection) =>
+  Future<void> changeProtection(KeyringProtection protection, {String? currentPassphrase}) =>
       _invoke<void>('changeProtection', <String, dynamic>{
         'protection': protection.toJson(),
+        'current': <String, dynamic>{'reauthPassphrase': ?currentPassphrase},
       });
 
   @override

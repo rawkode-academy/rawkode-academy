@@ -556,7 +556,7 @@ class WebCompanionBridge implements DernBridge {
   }) async =>
       throw _unsupported('Account recovery');
   @override
-  Future<void> changeProtection(KeyringProtection protection) async =>
+  Future<void> changeProtection(KeyringProtection protection, {String? currentPassphrase}) async =>
       throw _unsupported('Changing keyring protection');
 
   void Function(String? url)? _pendingSignInListener;

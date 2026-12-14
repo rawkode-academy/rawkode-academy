@@ -36,6 +36,25 @@ void main() {
     expect(await ctrl.suggestedDeviceName(), 'Device');
   });
 
+  test('changeProtection sends the current secret for Rust to check', () async {
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    final bridge = MethodChannelBridge(channel: channel);
+    await bridge.changeProtection(
+      const KeyringProtection.deviceKey(),
+      currentPassphrase: 'current passphrase',
+    );
+    expect(calls.single.method, 'changeProtection');
+    expect(calls.single.arguments, <String, dynamic>{
+      'protection': const KeyringProtection.deviceKey().toJson(),
+      'current': <String, dynamic>{'reauthPassphrase': 'current passphrase'},
+    });
+  });
+
   group('MethodChannelBridge PDS purge and error round-trips', () {
     test('round-trips canonical UniffiDernDispatcher previewPurgePds and purgePdsAndReset shapes',
         () async {

@@ -763,22 +763,44 @@ impl DernClient {
     }
 
     /// Seals the keyring with `protection` from now on, for example to move
-    /// from a passphrase to a Keystore-held key. Needs the app unlocked.
-    pub async fn change_protection(&self, protection: Protection) -> Result<()> {
+    /// from a passphrase to a Keystore-held key. Needs the app unlocked and
+    /// the `current` passphrase or device key, which must open the keyring:
+    /// being unlocked alone does not let anyone replace the unlock secret.
+    pub async fn change_protection(
+        &self,
+        current: Protection,
+        protection: Protection,
+    ) -> Result<()> {
+        let current = Zeroizing::new(current);
         let protection = Zeroizing::new(protection);
         let guard = self.unlocked.lock().await;
-        guard.as_ref().ok_or_else(locked)?;
-        let current = self
-            .protection
-            .lock()
-            .map_err(|_| DernError::new("protection lock poisoned"))?
-            .clone()
-            .ok_or_else(locked)?;
-        let cur_protector = current.protector()?;
-        let new_protector = protection.protector()?;
+        let active_did = guard
+            .as_ref()
+            .ok_or_else(locked)?
+            .engine
+            .identity()
+            .did
+            .clone();
         let path = self.keyring_path();
+        if !path.exists() {
+            return Err(locked());
+        }
+        let current_protector = current.protector()?;
+        let new_protector = protection.protector()?;
         tokio::task::spawn_blocking(move || {
-            Keyring::new(&path, cur_protector).rekey(&new_protector, |_| Ok(()))
+            // Rekeying opens the keyring with the protector it was given, so
+            // a wrong current secret fails here before anything is written.
+            Keyring::new(&path, current_protector).rekey(&new_protector, |contents| {
+                contents.sync_active_profile();
+                if has_identity_for(contents, &active_did) {
+                    Ok(())
+                } else {
+                    Err(dern_core::Error::NotAuthorized(
+                        "re-authentication failed: active account profile missing from keyring"
+                            .into(),
+                    ))
+                }
+            })
         })
         .await
         .map_err(|e| DernError::new(format!("rekey task failed: {e}")))??;
@@ -1424,13 +1446,7 @@ impl DernClient {
                 .await
                 .map_err(|e| DernError::new(format!("re-authentication task failed: {e}")))??;
         contents.sync_active_profile();
-        let has_active_profile = contents
-            .profile(&active_did)
-            .is_some_and(|p| p.identity.is_some())
-            || contents
-                .identity
-                .as_ref()
-                .is_some_and(|id| id.did == active_did);
+        let has_active_profile = has_identity_for(&contents, &active_did);
         contents.zeroize();
         if !has_active_profile {
             return Err(dern_core::Error::NotAuthorized(
@@ -1790,6 +1806,12 @@ fn vault_summary(engine: &MobileEngine, vault: &VaultRef, view: &VaultView) -> V
         warnings: view.warnings.clone(),
         role: vaults::my_role(engine, view),
     }
+}
+
+/// Whether `contents` holds a device identity for the account `did`.
+fn has_identity_for(contents: &KeyringContents, did: &str) -> bool {
+    contents.profile(did).is_some_and(|p| p.identity.is_some())
+        || contents.identity.as_ref().is_some_and(|id| id.did == did)
 }
 
 fn locked() -> DernError {
@@ -2207,9 +2229,33 @@ mod tests {
         assert_eq!(info.did, did);
         assert_eq!(client.status().await, DeviceStatus::Unlocked);
 
-        // Switching protection via Keyring::rekey works while unlocked.
+        // Changing protection needs the current secret, not just the
+        // unlocked state: a wrong current passphrase leaves the keyring as it was.
         let new_key = Protection::DeviceKey { key: vec![7; 32] };
-        client.change_protection(new_key.clone()).await.unwrap();
+        assert!(
+            client
+                .change_protection(pass("attacker guess"), pass("attacker"))
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .change_protection(new_key.clone(), pass("attacker"))
+                .await
+                .is_err(),
+            "a device key cannot open a passphrase-sealed keyring"
+        );
+        assert_eq!(
+            client.unlock_method().unwrap(),
+            Some(UnlockMethod::Passphrase)
+        );
+        assert!(client.keyring(&pass("pass")).unwrap().load().is_ok());
+
+        // Switching protection via Keyring::rekey works with the current secret.
+        client
+            .change_protection(pass("pass"), new_key.clone())
+            .await
+            .unwrap();
         assert_eq!(
             client.unlock_method().unwrap(),
             Some(UnlockMethod::DeviceKey)

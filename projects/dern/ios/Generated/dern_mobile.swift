@@ -703,9 +703,11 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Seals the keyring with `protection` from now on, for example to move
-     * from a passphrase to a Keystore-held key. Needs the app unlocked.
+     * from a passphrase to a Keystore-held key. Needs the app unlocked and
+     * the `current` passphrase or device key, which must open the keyring:
+     * being unlocked alone does not let anyone replace the unlock secret.
      */
-    func changeProtection(protection: Protection) async throws 
+    func changeProtection(current: Protection, protection: Protection) async throws
     
     /**
      * This account's devices (active and revoked, with vouch lineage).
@@ -1361,14 +1363,16 @@ open func cancelPendingOauth()  {try! rustCall() {
     
     /**
      * Seals the keyring with `protection` from now on, for example to move
-     * from a passphrase to a Keystore-held key. Needs the app unlocked.
+     * from a passphrase to a Keystore-held key. Needs the app unlocked and
+     * the `current` passphrase or device key, which must open the keyring:
+     * being unlocked alone does not let anyone replace the unlock secret.
      */
-open func changeProtection(protection: Protection)async throws   {
+open func changeProtection(current: Protection, protection: Protection)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_change_protection(
-                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(protection)
+                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(current),FfiConverterTypeProtection_lower(protection)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_void,
@@ -13546,7 +13550,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_cancel_pending_oauth() != 11937) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_change_protection() != 59606) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_change_protection() != 27520) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_devices() != 48392) {

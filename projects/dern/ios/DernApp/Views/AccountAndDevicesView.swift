@@ -436,10 +436,22 @@ private struct ChangeProtectionSheet: View {
     @State private var requireCurrentBiometry = false
     @State private var passphrase = ""
     @State private var confirm = ""
+    @State private var currentPassphrase = ""
+
+    /// A passphrase-sealed keyring needs its passphrase again before the
+    /// unlock method changes; a Secure Enclave one asks for Face ID instead.
+    private var needsCurrentPassphrase: Bool {
+        model.unlockMethod != .deviceKey
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                if needsCurrentPassphrase {
+                    Section("Current Passphrase") {
+                        SecureField("Current Local Passphrase", text: $currentPassphrase)
+                    }
+                }
                 if model.deviceAuthAvailable {
                     Picker("Protection", selection: $useEnclave) {
                         Text("Secure Enclave").tag(true)
@@ -464,16 +476,24 @@ private struct ChangeProtectionSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Apply") {
+                        let current = needsCurrentPassphrase ? currentPassphrase : nil
+                        currentPassphrase = ""
                         Task {
                             if model.deviceAuthAvailable && useEnclave {
-                                await model.switchToSecureEnclave(requireCurrentBiometry: requireCurrentBiometry)
+                                await model.switchToSecureEnclave(
+                                    requireCurrentBiometry: requireCurrentBiometry,
+                                    currentPassphrase: current
+                                )
                             } else {
-                                await model.switchToPassphrase(passphrase)
+                                await model.switchToPassphrase(passphrase, currentPassphrase: current)
                             }
                             dismiss()
                         }
                     }
-                    .disabled(!(model.deviceAuthAvailable && useEnclave) && (passphrase.count < 8 || passphrase != confirm))
+                    .disabled(
+                        (needsCurrentPassphrase && currentPassphrase.isEmpty)
+                            || (!(model.deviceAuthAvailable && useEnclave) && (passphrase.count < 8 || passphrase != confirm))
+                    )
                 }
             }
             .onAppear {

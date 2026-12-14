@@ -467,9 +467,9 @@ class DernController extends ChangeNotifier {
     });
   }
 
-  Future<void> changeProtection(KeyringProtection protection) async {
+  Future<void> changeProtection(KeyringProtection protection, {String? currentPassphrase}) async {
     await _runGuarded(() async {
-      await _bridge.changeProtection(protection);
+      await _bridge.changeProtection(protection, currentPassphrase: currentPassphrase);
       _unlockMethod = protection.kind;
       _notice = protection.kind == UnlockMethod.deviceKey
           ? 'Device biometric protection enabled.'

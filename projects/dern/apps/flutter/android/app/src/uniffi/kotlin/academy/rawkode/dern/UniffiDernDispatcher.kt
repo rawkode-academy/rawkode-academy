@@ -274,8 +274,12 @@ private class UniffiDernDispatcher(
             "changeProtection" -> {
                 val protMap = argMap(call, "protection")
                 val kind = protMap["kind"] as? String ?: "passphrase"
-                withNewProtection(protMap) { prot ->
-                    client.changeProtection(prot)
+                // The current secret must open the keyring before Rust rekeys
+                // it: a biometric unwrap of the stored key, or the passphrase.
+                withReauthProtection(argMap(call, "current")) { current ->
+                    withNewProtection(protMap) { prot ->
+                        client.changeProtection(current, prot)
+                    }
                 }
                 if (kind != "deviceKey") {
                     keystore.deleteStoredKey()

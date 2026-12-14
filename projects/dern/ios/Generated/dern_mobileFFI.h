@@ -363,7 +363,7 @@ void uniffi_dern_mobile_fn_method_dernclient_cancel_pending_oauth(uint64_t ptr, 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CHANGE_PROTECTION
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CHANGE_PROTECTION
-uint64_t uniffi_dern_mobile_fn_method_dernclient_change_protection(uint64_t ptr, RustBuffer protection
+uint64_t uniffi_dern_mobile_fn_method_dernclient_change_protection(uint64_t ptr, RustBuffer current, RustBuffer protection
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_DEVICES

@@ -439,18 +439,26 @@ public final class DernAppModel {
         }
     }
 
-    public func switchToSecureEnclave(requireCurrentBiometry: Bool) async {
+    /// Reseals the keyring with a new Secure Enclave key. The current unlock
+    /// secret (a fresh Face ID / Touch ID unwrap, or `currentPassphrase`) must
+    /// open the keyring first, so an unattended unlocked phone is not enough.
+    public func switchToSecureEnclave(requireCurrentBiometry: Bool, currentPassphrase: String?) async {
         await performBusyAction {
-            let staged = try await enclave.createDeviceKey(
-                requireCurrentBiometry: requireCurrentBiometry,
-                reason: "Protect Dern with Face ID / Touch ID"
-            )
-            do {
-                try await client.changeProtection(protection: .deviceKey(key: staged.keyData))
-                try staged.commit()
-            } catch {
-                staged.rollback()
-                throw error
+            try await withReauthorizedProtection(
+                passphrase: currentPassphrase,
+                reason: "Confirm your identity before changing how Dern unlocks"
+            ) { current in
+                let staged = try await enclave.createDeviceKey(
+                    requireCurrentBiometry: requireCurrentBiometry,
+                    reason: "Protect Dern with Face ID / Touch ID"
+                )
+                do {
+                    try await client.changeProtection(current: current, protection: .deviceKey(key: staged.keyData))
+                    try staged.commit()
+                } catch {
+                    staged.rollback()
+                    throw error
+                }
             }
             unlockMethod = .deviceKey
             if let updated = try? sessionStore.update({ $0.requireCurrentBiometry = requireCurrentBiometry }) {
@@ -460,9 +468,16 @@ public final class DernAppModel {
         }
     }
 
-    public func switchToPassphrase(_ passphrase: String) async {
+    /// Reseals the keyring with `passphrase`, after the current unlock secret
+    /// (a fresh Face ID / Touch ID unwrap, or `currentPassphrase`) opens it.
+    public func switchToPassphrase(_ passphrase: String, currentPassphrase: String?) async {
         await performBusyAction {
-            try await client.changeProtection(protection: .passphrase(passphrase: passphrase))
+            try await withReauthorizedProtection(
+                passphrase: currentPassphrase,
+                reason: "Confirm your identity before changing how Dern unlocks"
+            ) { current in
+                try await client.changeProtection(current: current, protection: .passphrase(passphrase: passphrase))
+            }
             enclave.deleteStoredKey()
             unlockMethod = .passphrase
             noticeMessage = "Switched unlock method to local passphrase."
@@ -1306,7 +1321,7 @@ public final class DernAppModel {
         }
         guard let passphrase, !passphrase.isEmpty else {
             throw SecureEnclaveError.userVerificationFailed(
-                "Enter your local unlock passphrase to authorize this export."
+                "Enter your local unlock passphrase to confirm."
             )
         }
         return try await body(.passphrase(passphrase: passphrase))

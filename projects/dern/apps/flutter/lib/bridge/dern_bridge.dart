@@ -59,7 +59,10 @@ abstract class DernBridge {
   });
   Future<AccountInfo> unlock(KeyringProtection protection);
   Future<void> lock();
-  Future<void> changeProtection(KeyringProtection protection);
+  /// Reseals the keyring with [protection]. The current secret must open the
+  /// keyring first: [currentPassphrase] when it is passphrase-sealed, or a
+  /// biometric unwrap of the stored device key otherwise.
+  Future<void> changeProtection(KeyringProtection protection, {String? currentPassphrase});
   Future<void> reauthorize();
   void setPendingSignInListener(void Function(String? url)? listener);
   Future<void> submitOAuthCallback(String callbackUrl);

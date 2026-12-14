@@ -654,8 +654,9 @@ class PreviewBridge implements DernBridge {
   }
 
   @override
-  Future<void> changeProtection(KeyringProtection protection) async {
+  Future<void> changeProtection(KeyringProtection protection, {String? currentPassphrase}) async {
     _requireUnlocked();
+    _requireCurrentSecret(currentPassphrase);
     if (protection.kind == UnlockMethod.passphrase) {
       final p = protection.passphrase ?? '';
       if (p.length < 8) {
@@ -664,6 +665,17 @@ class PreviewBridge implements DernBridge {
       _localPassphrase = p;
     }
     _unlockMethod = protection.kind;
+  }
+
+  /// Mirrors Rust: a passphrase-sealed keyring needs its passphrase again
+  /// before its unlock secret changes or its data leaves the device.
+  void _requireCurrentSecret(String? passphrase) {
+    if (_unlockMethod == UnlockMethod.passphrase && passphrase != _localPassphrase) {
+      throw const DernBridgeException(
+        'Enter your current local passphrase to confirm.',
+        code: 'unauthorized',
+      );
+    }
   }
 
   void Function(String? url)? _pendingSignInListener;

@@ -1171,7 +1171,15 @@ mod tests {
 
         // DeviceKey-sealed keyring also enforces DeviceKey re-authentication for CXF export.
         let device_key = Protection::DeviceKey { key: vec![9; 32] };
-        client.change_protection(device_key.clone()).await.unwrap();
+        client
+            .change_protection(
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                device_key.clone(),
+            )
+            .await
+            .unwrap();
         assert!(
             client
                 .export_passkeys_cxf(
