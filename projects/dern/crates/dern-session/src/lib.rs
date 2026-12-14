@@ -3,7 +3,7 @@
 //! The same rules used to live in Dart, Kotlin, Swift and the Tauri backend,
 //! and they drifted. This crate holds one copy: the session clock and its
 //! deadlines, lock reasons and the lock generation, the wrong-secret
-//! attempt limiter, clipboard policy, re-authentication ticket scopes,
+//! attempt limiter, clipboard policy, re-authentication ticket scopes and the presence keys that prove them,
 //! secret-field classification, attachment file names, the website-icon
 //! host policy and the autofill release rule. `dern-mobile` (Android and
 //! iOS) and the desktop core enforce it; every client displays what it
@@ -22,6 +22,7 @@ pub mod files;
 pub mod generation;
 pub mod icons;
 pub mod policy;
+pub mod presence;
 pub mod reason;
 pub mod reauth;
 

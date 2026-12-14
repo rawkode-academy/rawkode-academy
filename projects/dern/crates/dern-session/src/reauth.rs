@@ -8,6 +8,13 @@
 //! proof over [`Challenge::signed_message`], and turns the challenge into a
 //! ticket. A ticket is good for one use, for that scope and DID only, for
 //! [`TICKET_TTL_SECS`] on the boot clock, and never after a lock.
+//!
+//! An [`ReauthScope::Export`] challenge can also record that the user
+//! acknowledged the risk of a plaintext or CXF export
+//! ([`Tickets::begin_acknowledged`]). The acknowledgement then belongs to
+//! the ticket the proof turns it into, and
+//! [`Tickets::redeem_acknowledged`] refuses a ticket without one, so a
+//! client cannot add it after the user proved their presence.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -83,6 +90,7 @@ pub struct Challenge {
     scope: ReauthScope,
     did: String,
     issued: Moment,
+    acknowledged_risk: bool,
 }
 
 impl fmt::Debug for Challenge {
@@ -91,6 +99,7 @@ impl fmt::Debug for Challenge {
             .field("scope", &self.scope)
             .field("did", &self.did)
             .field("issued", &self.issued)
+            .field("acknowledged_risk", &self.acknowledged_risk)
             .finish_non_exhaustive()
     }
 }
@@ -118,6 +127,12 @@ impl Challenge {
     #[must_use]
     pub fn issued(&self) -> Moment {
         self.issued
+    }
+
+    /// Whether the user acknowledged the risk of the export it is for.
+    #[must_use]
+    pub fn acknowledged_risk(&self) -> bool {
+        self.acknowledged_risk
     }
 
     /// The message a presence proof signs:
@@ -179,6 +194,9 @@ pub enum TicketRefusal {
     Expired,
     /// A lock ran since it was issued.
     Locked,
+    /// The operation needs the user's acknowledgement of its risk, and the
+    /// challenge did not record one.
+    Unacknowledged,
 }
 
 impl fmt::Display for TicketRefusal {
@@ -189,6 +207,7 @@ impl fmt::Display for TicketRefusal {
             Self::WrongAccount => "re-authentication was for another account",
             Self::Expired => "re-authentication expired; authenticate again",
             Self::Locked => "Dern is locked",
+            Self::Unacknowledged => "the export risk was not acknowledged before re-authentication",
         })
     }
 }
@@ -201,6 +220,7 @@ struct Outstanding {
     did: String,
     issued: Moment,
     guard: Guard,
+    acknowledged_risk: bool,
 }
 
 impl Outstanding {
@@ -251,6 +271,31 @@ impl Tickets {
         nonce: [u8; 32],
         now: Moment,
     ) -> Challenge {
+        self.issue(generation, scope, did, nonce, now, false)
+    }
+
+    /// Issues an [`ReauthScope::Export`] challenge, like [`Self::begin`],
+    /// that records the user's acknowledgement of the export's risk. Only a
+    /// ticket from such a challenge passes [`Self::redeem_acknowledged`].
+    pub fn begin_acknowledged(
+        &mut self,
+        generation: &Generation,
+        did: &str,
+        nonce: [u8; 32],
+        now: Moment,
+    ) -> Challenge {
+        self.issue(generation, ReauthScope::Export, did, nonce, now, true)
+    }
+
+    fn issue(
+        &mut self,
+        generation: &Generation,
+        scope: ReauthScope,
+        did: &str,
+        nonce: [u8; 32],
+        now: Moment,
+        acknowledged_risk: bool,
+    ) -> Challenge {
         self.prune(generation, now);
         self.challenges.insert(
             nonce,
@@ -259,6 +304,7 @@ impl Tickets {
                 did: did.to_owned(),
                 issued: now,
                 guard: generation.start(),
+                acknowledged_risk,
             },
         );
         Challenge {
@@ -266,6 +312,7 @@ impl Tickets {
             scope,
             did: did.to_owned(),
             issued: now,
+            acknowledged_risk,
         }
     }
 
@@ -278,7 +325,14 @@ impl Tickets {
             scope: c.scope,
             did: c.did.clone(),
             issued: c.issued,
+            acknowledged_risk: c.acknowledged_risk,
         })
+    }
+
+    /// Drops the challenge `nonce` unanswered, for example when its proof
+    /// failed, so it cannot be answered again.
+    pub fn cancel(&mut self, nonce: &[u8; 32]) {
+        self.challenges.remove(nonce);
     }
 
     /// Turns the challenge `nonce` into a ticket, once the facade has
@@ -317,6 +371,28 @@ impl Tickets {
             .remove(&ticket.id)
             .ok_or(TicketRefusal::Unknown)?;
         outstanding.check(generation, scope, did, now)
+    }
+
+    /// Spends `ticket` on an [`ReauthScope::Export`] that needs the user's
+    /// acknowledgement of its risk, like [`Self::redeem`], and refuses it
+    /// unless its challenge recorded one ([`Self::begin_acknowledged`]).
+    pub fn redeem_acknowledged(
+        &mut self,
+        generation: &Generation,
+        ticket: Ticket,
+        did: &str,
+        now: Moment,
+    ) -> Result<(), TicketRefusal> {
+        let outstanding = self
+            .tickets
+            .remove(&ticket.id)
+            .ok_or(TicketRefusal::Unknown)?;
+        outstanding.check(generation, ReauthScope::Export, did, now)?;
+        if outstanding.acknowledged_risk {
+            Ok(())
+        } else {
+            Err(TicketRefusal::Unacknowledged)
+        }
     }
 
     /// Voids every challenge and ticket. The facade calls it on every lock,
@@ -460,6 +536,82 @@ mod tests {
         tickets.clear();
         assert_eq!(
             tickets.redeem(&generation, t, ReauthScope::Purge, DID, clock.now()),
+            Err(TicketRefusal::Unknown)
+        );
+    }
+
+    #[test]
+    fn an_acknowledgement_belongs_to_the_challenge_and_its_ticket() {
+        let (mut tickets, generation, clock) =
+            (Tickets::new(), Generation::new(), ManualClock::new());
+        // A ticket from a plain export challenge cannot pass for an
+        // acknowledged one, and the refusal spends it.
+        let t = ticket(&mut tickets, &generation, &clock, ReauthScope::Export);
+        assert_eq!(
+            tickets.redeem_acknowledged(&generation, t, DID, clock.now()),
+            Err(TicketRefusal::Unacknowledged)
+        );
+        assert_eq!(
+            tickets.redeem(&generation, t, ReauthScope::Export, DID, clock.now()),
+            Err(TicketRefusal::Unknown)
+        );
+        let challenge = tickets.begin_acknowledged(&generation, DID, [5; 32], clock.now());
+        assert!(challenge.acknowledged_risk());
+        assert_eq!(challenge.scope(), ReauthScope::Export);
+        assert!(
+            tickets
+                .challenge(&challenge.nonce())
+                .unwrap()
+                .acknowledged_risk()
+        );
+        let t = tickets
+            .complete(
+                &generation,
+                &challenge.nonce(),
+                ReauthScope::Export,
+                DID,
+                [6; 32],
+                clock.now(),
+            )
+            .unwrap();
+        assert_eq!(
+            tickets.redeem_acknowledged(&generation, t, DID, clock.now()),
+            Ok(())
+        );
+        // The other checks still apply.
+        let challenge = tickets.begin_acknowledged(&generation, DID, [7; 32], clock.now());
+        let t = tickets
+            .complete(
+                &generation,
+                &challenge.nonce(),
+                ReauthScope::Export,
+                DID,
+                [8; 32],
+                clock.now(),
+            )
+            .unwrap();
+        assert_eq!(
+            tickets.redeem_acknowledged(&generation, t, "did:plc:mallory", clock.now()),
+            Err(TicketRefusal::WrongAccount)
+        );
+    }
+
+    #[test]
+    fn a_cancelled_challenge_cannot_be_answered() {
+        let (mut tickets, generation, clock) =
+            (Tickets::new(), Generation::new(), ManualClock::new());
+        let challenge = tickets.begin(&generation, ReauthScope::Purge, DID, [3; 32], clock.now());
+        tickets.cancel(&challenge.nonce());
+        assert!(tickets.challenge(&challenge.nonce()).is_none());
+        assert_eq!(
+            tickets.complete(
+                &generation,
+                &challenge.nonce(),
+                ReauthScope::Purge,
+                DID,
+                [4; 32],
+                clock.now()
+            ),
             Err(TicketRefusal::Unknown)
         );
     }
