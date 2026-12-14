@@ -102,25 +102,28 @@ class DernApplication : Application() {
     }
 
     /**
-     * Synchronously wipes in-memory autofill caches, pending save tokens, and
-     * sensitive clipboard entries, bumps [lockEpoch], and locks the native client.
+     * Bumps [lockEpoch] first, so every collector and the repository's
+     * lock-epoch guard see the lock before anything else happens, then
+     * synchronously wipes in-memory autofill caches, pending save tokens and
+     * sensitive clipboard entries, and locks the native client.
      */
     fun lockNow() {
+        _lockEpoch.update { it + 1 }
         allowScreenCapture(false)
         cancelAutoLock()
         runtime.onLock(this)
-        _lockEpoch.update { it + 1 }
     }
 
     /**
-     * Synchronously clears cached autofill, pending save, and clipboard state
-     * and bumps [lockEpoch] after a full local account reset (e.g. PDS purge).
+     * Bumps [lockEpoch] first, then synchronously clears cached autofill,
+     * pending save and clipboard state after a full local account reset
+     * (e.g. PDS purge).
      */
     fun onAccountReset() {
+        _lockEpoch.update { it + 1 }
         allowScreenCapture(false)
         cancelAutoLock()
         runtime.onAccountReset(this)
-        _lockEpoch.update { it + 1 }
     }
 
     /**
