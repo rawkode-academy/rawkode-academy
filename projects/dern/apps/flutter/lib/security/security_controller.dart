@@ -141,15 +141,31 @@ class SecurityController extends ChangeNotifier {
       await clearClipboardIfSensitive();
     }
     if (_isUnlocked) {
-      final reference = _backgroundedAt ?? _lastActivityAt;
-      if (reference != null && now.difference(reference).inSeconds >= _idleTtlSeconds) {
+      // Idle time runs from the last user activity, which is never later than
+      // the moment the app was backgrounded; time spent idle before leaving
+      // the foreground counts towards the deadline.
+      final reference = _earlierOf(_lastActivityAt, _backgroundedAt);
+      _backgroundedAt = null;
+      if (reference == null) {
+        _resetIdleTimer();
+        return;
+      }
+      final idle = now.difference(reference);
+      final ttl = Duration(seconds: _idleTtlSeconds);
+      if (idle >= ttl) {
         await markLocked();
         onAutoLockTriggered?.call();
         return;
       }
-      _backgroundedAt = null;
-      _resetIdleTimer();
+      // Keep the original deadline instead of granting a fresh full TTL.
+      _resetIdleTimer(idle.isNegative ? ttl : ttl - idle);
     }
+  }
+
+  static DateTime? _earlierOf(DateTime? first, DateTime? second) {
+    if (first == null) return second;
+    if (second == null) return first;
+    return first.isBefore(second) ? first : second;
   }
 
   /// Copies [value] to the clipboard; when [sensitive] is true, schedules
@@ -189,9 +205,9 @@ class SecurityController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _resetIdleTimer() {
+  void _resetIdleTimer([Duration? remaining]) {
     _idleTimer?.cancel();
-    _idleTimer = Timer(Duration(seconds: _idleTtlSeconds), () async {
+    _idleTimer = Timer(remaining ?? Duration(seconds: _idleTtlSeconds), () async {
       await markLocked();
       onAutoLockTriggered?.call();
     });
