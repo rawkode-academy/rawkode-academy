@@ -76,10 +76,18 @@ let _androidSources = [
 	"apps/android/platform/src/uniffi/**",
 ]
 
+// The native app's own modules: the repository over DernClient (core/data).
+// The Flutter release never builds them, so they feed the android check only.
+let _nativeAndroidSources = [
+	"apps/android/core/data/build.gradle.kts",
+	"apps/android/core/data/src/**",
+]
+
 // The shared Android Kotlin and the Flutter Android shell that builds it, with
 // the scripts that bundle dern-mobile and check them.
 let _androidInputs = list.Concat([
 	_androidSources,
+	_nativeAndroidSources,
 	[
 		"apps/flutter/android/**",
 		"scripts/android.sh",

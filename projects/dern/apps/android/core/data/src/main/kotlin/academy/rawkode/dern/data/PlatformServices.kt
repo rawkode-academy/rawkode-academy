@@ -1,0 +1,155 @@
+package academy.rawkode.dern.data
+
+import academy.rawkode.dern.core.DernClientInterface
+import academy.rawkode.dern.core.LockReason
+import academy.rawkode.dern.core.RecoveryProvider
+import academy.rawkode.dern.core.RecoverySettings
+import academy.rawkode.dern.core.UnlockOrigin
+import android.net.Uri
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+// The services the repository and the screens need from the platform. :app
+// implements each one as a small adapter over the Kotlin in :platform, so
+// new code never reaches into the moved, security-critical classes.
+
+/** The process's one Rust client, shared with the autofill and credential sheets. */
+fun interface ClientHandle {
+    /** The client. Never constructed by the repository itself. */
+    fun client(): DernClientInterface
+}
+
+/**
+ * The app's lock state. [lockEpoch] is the lock signal every Kotlin
+ * collector watches: the lock fan-out bumps it before anything else, so a
+ * result that completes after a lock always sees a changed epoch.
+ */
+interface LockController {
+    /** Increments on every lock and account reset. */
+    val lockEpoch: StateFlow<Long>
+
+    /** Whether the user allowed screenshots of the main window until the next lock. */
+    val screenCaptureAllowed: StateFlow<Boolean>
+
+    /** Allows or forbids screenshots of the main window until the next lock. */
+    fun allowScreenCapture(allowed: Boolean)
+
+    /** Locks now, for [reason]. Safe on any thread. */
+    fun lockNow(reason: LockReason)
+
+    /** Tells the app it unlocked from [origin] (sync, the background deadline). */
+    fun onUnlocked(origin: UnlockOrigin)
+
+    /** Tells the app the local account was wiped (caches, clipboard, epoch). */
+    fun onAccountReset()
+}
+
+/** Reports user activity to the Rust session, so the idle deadline moves. */
+fun interface SessionActivity {
+    /** The user touched, typed or opened something. Cheap: throttled by the adapter. */
+    fun recordActivity()
+}
+
+/** The autofill caches that hold decrypted login metadata. */
+fun interface AutofillCaches {
+    /** Drops the login index the autofill service matches against. */
+    fun clearLoginIndex()
+}
+
+/** The background publisher of the encrypted outbox. */
+interface SyncScheduler {
+    /** Emits whenever a background sync changed what the vaults hold. */
+    val syncChanges: Flow<Unit>
+
+    /** Publishes the outbox soon, retrying with backoff. */
+    fun scheduleSync()
+}
+
+/** The Keystore-wrapped device key, as far as the repository needs it. */
+fun interface DeviceKeyStorage {
+    /** Deletes the wrapped key and its Keystore entry. */
+    fun deleteStoredKey()
+}
+
+/** One passkey ceremony with Credential Manager, bound to the current activity. */
+interface RecoveryCeremony {
+    /** The provider Rust calls back for the passkey assertions. */
+    val provider: RecoveryProvider
+
+    /** The relying party and signer pins, from compiled constants, for [deviceName]. */
+    fun settings(deviceName: String): RecoverySettings
+
+    /** Runs [block], turning a cancelled or failed passkey prompt into its user text. */
+    suspend fun <T> perform(block: suspend () -> T): T
+}
+
+/** Starts passkey ceremonies. */
+fun interface RecoveryCeremonies {
+    /** A new ceremony; fails when no activity is attached. */
+    fun create(): RecoveryCeremony
+}
+
+/** Opens sign-in pages and tracks the pending sign-in. */
+interface SignInLauncher {
+    /**
+     * Opens [url] in a Custom Tab. Refuses anything but `https` with a
+     * host. Called from Rust's worker threads.
+     */
+    fun open(url: String)
+
+    /** The sign-in ended, whatever its outcome: stop the keep-alive and clear the pending URL. */
+    fun signInEnded()
+}
+
+/** A document's bytes, read through a stream that stops at the size cap. */
+class BoundedBytes(val displayName: String?, val bytes: ByteArray)
+
+/** The Storage Access Framework, for imports and exports. */
+interface DocumentIo {
+    /**
+     * Asks the user where to create [name]. Returns `null` when the user
+     * cancels. [localOnly] hints the picker away from cloud providers.
+     */
+    suspend fun pickForCreate(name: String, mimeType: String, localOnly: Boolean): Uri?
+
+    /** Writes [bytes] to [uri], truncating whatever it held. */
+    suspend fun write(uri: Uri, bytes: ByteArray)
+
+    /** Deletes a document this app just created, after a failed or abandoned export. */
+    suspend fun delete(uri: Uri)
+
+    /** Asks the user for a document of one of [mimeTypes] and reads it, at most 50 MB. */
+    suspend fun pickForOpen(mimeTypes: List<String>): BoundedBytes?
+}
+
+/** A contact the user picked from the system contacts. */
+data class SystemContact(
+    val contactUri: String,
+    val lookupKey: String?,
+    val displayName: String,
+    val givenName: String?,
+    val familyName: String?,
+    val emails: List<String>,
+    val phones: List<String>,
+    val company: String?,
+    val jobTitle: String?,
+    val street: String?,
+    val city: String?,
+    val state: String?,
+    val postalCode: String?,
+    val country: String?,
+    val website: String?,
+    val note: String?,
+)
+
+/** The system contact picker. */
+fun interface ContactPicker {
+    /** Asks the user for a contact; `null` when the user cancels. */
+    suspend fun pickContact(): SystemContact?
+}
+
+/** The name the user gave this device. */
+fun interface DeviceName {
+    /** The configured device name, else the model. */
+    fun deviceName(): String
+}

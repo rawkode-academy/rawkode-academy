@@ -1,0 +1,48 @@
+package academy.rawkode.dern.data
+
+import academy.rawkode.dern.core.DernBackupHeaderInfo
+import academy.rawkode.dern.core.DernException
+import academy.rawkode.dern.core.SessionPolicyLimits
+import academy.rawkode.dern.core.TotpCode
+
+/**
+ * The free functions of the bindings the app uses. The repository calls
+ * them through this interface, off the main thread like every client call,
+ * and tests replace it.
+ */
+interface DernFunctions {
+    /** The current code for an `otpauth://` URI or base32 secret. */
+    @Throws(DernException::class)
+    fun totpNow(totp: String): TotpCode
+
+    /** The secret normalised, or a failure when it is not a valid TOTP secret. */
+    @Throws(DernException::class)
+    fun validateTotpSecret(totp: String): String
+
+    /** Whether a field of [kind] is secret (Rust decides; unknown fields are secret). */
+    fun isSecretField(kind: String, key: String): Boolean
+
+    /** The unencrypted header of a `.dern-backup`. */
+    @Throws(DernException::class)
+    fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo
+
+    /** The range Rust clamps the session policy to. */
+    fun sessionPolicyLimits(): SessionPolicyLimits
+}
+
+/** [DernFunctions] over the generated bindings. */
+object BindingsFunctions : DernFunctions {
+    override fun totpNow(totp: String): TotpCode = academy.rawkode.dern.core.totpNow(totp)
+
+    override fun validateTotpSecret(totp: String): String =
+        academy.rawkode.dern.core.validateTotpSecret(totp)
+
+    override fun isSecretField(kind: String, key: String): Boolean =
+        academy.rawkode.dern.core.isSecretField(kind, key)
+
+    override fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo =
+        academy.rawkode.dern.core.inspectDernBackup(backupBytes)
+
+    override fun sessionPolicyLimits(): SessionPolicyLimits =
+        academy.rawkode.dern.core.sessionPolicyLimits()
+}
