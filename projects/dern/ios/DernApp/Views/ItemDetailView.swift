@@ -193,10 +193,22 @@ struct ItemDetailView: View {
             }
 
             if let notes = detail.notes, !notes.isEmpty {
+                // Notes are not selectable: a system Copy would bypass
+                // ClipboardManager (no localOnly, no expiry, no wipe on lock).
                 Section("Notes") {
-                    Text(notes)
-                        .font(.body)
-                        .textSelection(.enabled)
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(notes)
+                            .font(.body)
+                        Spacer()
+                        Button {
+                            ClipboardManager.shared.copy(notes, sensitive: true)
+                            model.noticeMessage = "Copied notes (clears in 60s)"
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Copy notes")
+                    }
                 }
             }
 
@@ -408,9 +420,10 @@ private struct DetailFieldRow: View {
                             .background(.secondary.opacity(0.15), in: Capsule())
                     }
                 }
+                // Never selectable: copying goes through the Copy button and
+                // ClipboardManager only.
                 Text(isSecret && !isRevealed ? "••••••••••••" : value)
                     .font(.system(.body, design: isSecret ? .monospaced : .default))
-                    .textSelection(.enabled)
             }
             Spacer()
             if isSecret {
@@ -506,7 +519,6 @@ private struct AttachmentPreviewSheet: View {
                         Text(text)
                             .font(.system(.caption, design: .monospaced))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
                     } else {
                         ContentUnavailableView(
                             attachment.filename,

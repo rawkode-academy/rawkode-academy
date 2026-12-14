@@ -266,18 +266,29 @@ private struct GeneratorCoreView: View {
 
             if let generated {
                 Section("Generated Output") {
+                    // Not selectable: the secret is copied only through
+                    // ClipboardManager (localOnly, expiring, wiped on lock).
                     Text(generated.value)
                         .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
 
                     if let pub = generated.publicValue {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Public Key")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Text(pub)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Public Key")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Text(pub)
+                                    .font(.system(.caption, design: .monospaced))
+                            }
+                            Spacer()
+                            Button {
+                                ClipboardManager.shared.copy(pub, sensitive: false)
+                                model.noticeMessage = "Copied public key"
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Copy public key")
                         }
                     }
 
