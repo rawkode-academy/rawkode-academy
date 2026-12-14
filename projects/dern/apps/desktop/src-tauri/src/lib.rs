@@ -15,8 +15,6 @@ use std::sync::Arc;
 /// `--features tauri-desktop`.
 #[cfg(feature = "tauri-desktop")]
 pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    use tauri::{Emitter as _, Manager as _};
-
     let state = build_app_state(default_dern_home());
     let backend_for_events = Arc::clone(&state.backend);
     let backend_for_exit = Arc::clone(&state.backend);
@@ -24,23 +22,7 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
-            let handle_auth = app.handle().clone();
-            backend_for_events
-                .approvals()
-                .set_notifier(Arc::new(move |req| {
-                    let _ = handle_auth.emit("dern://approval-requested", req);
-                }));
-            let handle_lock = app.handle().clone();
-            backend_for_events.set_lock_notifier(Arc::new(move |reason| {
-                let _ = handle_lock.emit("dern://locked", reason);
-            }));
-            // The session timer and the OS lock watcher run for the life
-            // of the app, held in its managed state, so the session locks
-            // at its deadline and on an OS lock or sleep even when the
-            // WebView is idle.
-            let tasks =
-                tauri::async_runtime::block_on(async { backend_for_events.start_session_tasks() });
-            app.manage(tasks);
+            connect_backend(app, &backend_for_events);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -133,4 +115,24 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
             }
         });
     Ok(())
+}
+
+/// Forwards the backend's approval and lock events to the `WebView` and
+/// starts the session timer and the OS lock watcher. They run for the life
+/// of the app, held in its managed state, so the session locks at its
+/// deadline and on an OS lock or sleep even when the `WebView` is idle.
+#[cfg(feature = "tauri-desktop")]
+fn connect_backend(app: &tauri::App, backend: &Arc<backend::DesktopBackend>) {
+    use tauri::{Emitter as _, Manager as _};
+
+    let handle_auth = app.handle().clone();
+    backend.approvals().set_notifier(Arc::new(move |req| {
+        let _ = handle_auth.emit("dern://approval-requested", req);
+    }));
+    let handle_lock = app.handle().clone();
+    backend.set_lock_notifier(Arc::new(move |reason| {
+        let _ = handle_lock.emit("dern://locked", reason);
+    }));
+    let tasks = tauri::async_runtime::block_on(async { backend.start_session_tasks() });
+    app.manage(tasks);
 }
