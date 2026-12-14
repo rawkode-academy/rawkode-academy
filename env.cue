@@ -23,6 +23,13 @@ let _removeDeterminateReceipt = """
 // These steps run first in every generated job, including jobs that later hold
 // release secrets, so both third-party actions are pinned to full commit SHAs
 // rather than mutable tags. Bump the SHA and the version comment together.
+//
+// The cached /nix volume is shared by every job on the runner profile, pull
+// requests included, and Nix trusts store paths already on it without checking
+// them again. A project whose release job must not build from that volume sets
+// _ciNixCacheTasks to the tasks whose jobs may mount it; every other job then
+// installs Nix on an empty store and fetches signed paths from the binary
+// caches.
 let _NamespaceNix = schema.#Contributor & {
 	id: "namespaceNix"
 	tasks: [
@@ -30,6 +37,9 @@ let _NamespaceNix = schema.#Contributor & {
 			id:       "namespaceNix.cache"
 			label:    "Cache /nix on Namespace volume"
 			priority: 0
+			if _ciNixCacheTasks != _|_ {
+				ci: github: tasks: _ciNixCacheTasks
+			}
 			provider: github: {
 				uses: "namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9" // v1.7.0
 				with: cache: "nix"
@@ -63,6 +73,8 @@ let _NamespaceNix = schema.#Contributor & {
 }
 
 schema.#Base...
+
+_ciNixCacheTasks?: [...string]
 
 // A project may set _cuenvBinary to pin a different cuenv release for its own
 // generated workflows; every other project keeps the repository-wide pin.

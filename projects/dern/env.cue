@@ -30,6 +30,11 @@ _ownCloudflareToken: true
 // task uses Bun, so its jobs skip the workspace's `bun install`.
 _ciSkipBunWorkspace: true
 
+// The release job holds the upload key and the Play credentials, so it never
+// mounts the repository's shared /nix volume, which pull request jobs write.
+// Every other Dern job keeps the cache.
+_ciNixCacheTasks: [for name, _ in tasks if name != "playRelease" {name}]
+
 let _t = tasks
 
 let _rust = [
