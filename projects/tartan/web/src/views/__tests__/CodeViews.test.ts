@@ -185,6 +185,13 @@ test("the overview leads with recent changes and the README, and folds the setup
 	expect(wrapper.find("#setup-steps").isVisible()).toBe(false);
 	await wrapper.find("[aria-controls=setup-steps]").trigger("click");
 	expect(wrapper.find("#setup-steps").isVisible()).toBe(true);
+	const setup = wrapper.get("#setup-steps");
+	expect(setup.text()).not.toContain("reviews.tartan.rawkode.academy");
+	await setup.get('input[type="checkbox"]').setValue(true);
+	expect(setup.text()).toContain("reviews.tartan.rawkode.academy");
+	expect(setup.text()).toContain("delivery.tartan.rawkode.academy");
+	await setup.get('input[type="checkbox"]').setValue(false);
+	expect(setup.text()).not.toContain("delivery.tartan.rawkode.academy");
 });
 
 test.each([

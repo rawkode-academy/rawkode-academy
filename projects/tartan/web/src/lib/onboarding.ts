@@ -6,6 +6,8 @@
  * forge installs.
  */
 
+import { joinPath } from "./paths.ts";
+
 /** The module versions the example pins. */
 export const MODULE_VERSIONS = {
 	types: "v0.2.0",
@@ -15,17 +17,26 @@ export const MODULE_VERSIONS = {
 
 /** `cue.mod/module.cue` for a repository. */
 export const moduleCue = (org: string, repo: string): string =>
-	`module: "tartan.example/${org}/${repo}"
+	`module: "tartan.example/${joinPath(org, repo)}"
 language: version: "v0.14.1"
 deps: {
-	"tartan.rawkode.academy/types@v0": v:                     "${MODULE_VERSIONS.types}"
+	"tartan.rawkode.academy/types@v0": v:  "${MODULE_VERSIONS.types}"
 	"tartan.rawkode.academy/issues@v0": v: "${MODULE_VERSIONS.issues}"
 	"tartan.rawkode.academy/kanban@v0": v: "${MODULE_VERSIONS.kanban}"
 }
 `;
 
-/** `tartan.cue`: Issues with typed properties and a Kanban board over them. */
-export const tartanCue = (): string =>
+// As in the Academy monorepo, these entries use the forge catalogue directly.
+const deliveryExtensions = `
+// Ask for a decision on a pushed commit.
+extensions: "reviews.tartan.rawkode.academy": {version: "0.1.0", settings: {}}
+
+// Track issues, reviews and releases together.
+extensions: "delivery.tartan.rawkode.academy": {version: "0.1.0", settings: {}}
+`;
+
+/** Issues and a board, with optional commit reviews and delivery tracking. */
+export const tartanCue = (includeDelivery = false): string =>
 	`package tartan
 
 import (
@@ -40,6 +51,7 @@ extensions: "issues.tartan.rawkode.academy": issues.#Extension & {
 	settings: properties: {
 		status: types.#Select & {
 			label: "Status"
+
 			options: ["todo", "doing", "review", "done"]
 			labels: {
 				todo:   "To do"
@@ -51,14 +63,27 @@ extensions: "issues.tartan.rawkode.academy": issues.#Extension & {
 		}
 		priority: types.#Select & {
 			label: "Priority"
+
 			options: ["p1", "p2", "p3"]
 		}
-		tags: types.#MultiSelect & {options: ["bug", "feature", "docs"]}
+		tags: types.#MultiSelect & {
+			options: ["bug", "feature", "docs"]
+		}
+
 		assignee: types.#Person
 		due:      types.#Date
-		estimate: types.#Number & {min: 0, max: 21}
-		budget: types.#Money & {currency: "GBP"}
-		spec: types.#URL & {label: "Design doc"}
+
+		estimate: types.#Number & {
+			min: 0
+			max: 21
+		}
+		budget: types.#Money & {
+			currency: "GBP"
+		}
+
+		spec: types.#URL & {
+			label: "Design doc"
+		}
 		notes: types.#LongText
 	}
 }
@@ -72,7 +97,7 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
 		group:   "project"
 	}
 }
-`;
+${includeDelivery ? deliveryExtensions : ""}`;
 
 export interface PushCommandsInput {
 	cloneUrl: string;

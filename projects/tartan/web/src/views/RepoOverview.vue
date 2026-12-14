@@ -45,6 +45,8 @@ const configured = computed(() => (extensions.data.value?.length ?? 0) > 0);
 /** Whether the repository has code to show; the setup steps fold away once it is configured. */
 const hasCode = ref(false);
 const setupOpen = ref(true);
+const includeDelivery = ref(false);
+watch([org, repo], () => { includeDelivery.value = false; });
 watch([configured, hasCode], ([isConfigured, withCode]) => {
 	setupOpen.value = !(isConfigured && withCode);
 }, { immediate: true });
@@ -187,7 +189,14 @@ const styles = {
 					</div>
 					<div :class="styles.step">
 						<div :class="styles.stepHead"><span :class="stepNumber()">2</span> Install Issues and a Kanban board</div>
-						<CodeBlock filename="tartan.cue" :code="tartanCue()" />
+						<label :class="styles.stepHead">
+							<input v-model="includeDelivery" type="checkbox" />
+							Include Reviews and Delivery
+						</label>
+						<p v-if="includeDelivery" :class="styles.note">
+							Claim issues, review pushed commits and track release results. Your forge must offer both extensions.
+						</p>
+						<CodeBlock filename="tartan.cue" :code="tartanCue(includeDelivery)" />
 						<p :class="styles.note">
 							A board's <code>columns</code> must be one of Issues' select properties, so a typo fails
 							<code>cue export</code> before it reaches the forge.
