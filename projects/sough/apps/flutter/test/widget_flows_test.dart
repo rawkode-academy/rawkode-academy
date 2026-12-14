@@ -154,7 +154,7 @@ void main() {
       expect(bridge.writes, action == 'dismiss' ? 0 : 1);
     });
   }
-  testWidgets('Now playing marks the active episode and pauses without skipping', (tester) async {
+  testWidgets('Now playing marks the active episode and advances Up Next', (tester) async {
     final bridge = LocalSoughBridge(seedSamples: true);
     final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
     addTearDown(() async {
@@ -172,12 +172,12 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Mark played'));
     await tester.pumpAndSettle();
-    expect(find.text('Played'), findsOneWidget);
-    expect(find.byTooltip('Play'), findsWidgets);
+    expect(find.text(before[1].title), findsWidgets);
+    expect(find.byIcon(Icons.pause), findsWidgets);
     final after = await bridge.listQueue();
-    expect(after.map((ep) => ep.id), before.map((ep) => ep.id));
-    expect(after.first.isPlayed, isTrue);
-    expect(after.last.isPlayed, isFalse);
+    expect(after.map((ep) => ep.id), before.skip(1).map((ep) => ep.id));
+    expect((await bridge.getItemDetail(before.first.id)).summary.isPlayed, isTrue);
+    expect(after.first.isPlayed, isFalse);
     expect((await bridge.countNewItems()).episodes, 2);
   });
 
