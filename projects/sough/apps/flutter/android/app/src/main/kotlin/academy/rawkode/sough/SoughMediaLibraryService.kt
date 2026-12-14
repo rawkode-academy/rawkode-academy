@@ -313,9 +313,9 @@ class SoughMediaLibraryService : MediaLibraryService() {
                         }
                     }
                     (application as SoughApplication).playedEpisodes.emit(id)
-                    session.notifyChildrenChanged(QUEUE_ID, Int.MAX_VALUE, null)
-                    session.notifyChildrenChanged(LATEST_ID, Int.MAX_VALUE, null)
-                    session.notifyChildrenChanged(PODCASTS_ID, Int.MAX_VALUE, null)
+                    mediaLibrarySession?.notifyChildrenChanged(QUEUE_ID, Int.MAX_VALUE, null)
+                    mediaLibrarySession?.notifyChildrenChanged(LATEST_ID, Int.MAX_VALUE, null)
+                    mediaLibrarySession?.notifyChildrenChanged(PODCASTS_ID, Int.MAX_VALUE, null)
                     SessionResult(SessionResult.RESULT_SUCCESS)
                 } catch (e: CancellationException) {
                     throw e
