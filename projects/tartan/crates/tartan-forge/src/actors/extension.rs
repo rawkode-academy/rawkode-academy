@@ -197,6 +197,10 @@ pub struct CallTool {
     /// lock so an upgrade or replacement cannot silently change a tool's contract.
     #[serde(default)]
     pub pin: Option<String>,
+    /// One additional operation approved by the gateway for a read token.
+    /// Never pass that extra right on to another installation.
+    #[serde(default)]
+    pub granted: bool,
     /// The tool.
     pub tool: String,
     /// Its JSON arguments.
@@ -880,9 +884,22 @@ impl Handler<CallTool> for Extension {
             });
         }
         let mut context = slot_context(&spec, &action.viewer);
-        grant(&mut context, &action.rights);
-        let level = Right::level(&action.rights);
         let declared = declared_tool_access(&loaded.package.manifest.raw, &action.tool);
+        // Keep the token's actual rights intact for nested calls. Augment only the
+        // pinned outer tool after checking the immutable manifest under this lock.
+        let mut local = action.rights.clone();
+        if action.granted {
+            if action.pin.is_none()
+                || action.viewer.kind != CallerKind::Agent
+                || action.rights != ["read"]
+                || declared == Right::Read
+            {
+                return Ok(refusal("denied", "invalid tool grant".into()));
+            }
+            local.push(declared.as_str().into());
+        }
+        grant(&mut context, &local);
+        let level = Right::level(&local);
         if declared > level {
             let message = match level {
                 Right::Participate => format!(
@@ -1483,6 +1500,7 @@ impl ToolCaller for InstallationCaller {
             )?
             .send(CallTool {
                 pin: None,
+                granted: false,
                 tool: tool.to_owned(),
                 args,
                 viewer: self.viewer.clone(),

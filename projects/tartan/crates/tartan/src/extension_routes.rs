@@ -348,7 +348,7 @@ pub(crate) async fn call_extension(
     // rights: someone who may only read calls `read` tools, run read-only, and a participant
     // also `participate` tools (design D4, *Rights*).
     let viewer = principal.caller();
-    let mut rights: Vec<String> = principal
+    let rights: Vec<String> = principal
         .rights
         .names()
         .into_iter()
@@ -367,6 +367,7 @@ pub(crate) async fn call_extension(
                 repo.path
             )),
         })?;
+    let mut granted = false;
     if call == "tools"
         && allow_grant
         && let Some(grant) = grant_for(principal, repo, &installation, &name)
@@ -380,9 +381,7 @@ pub(crate) async fn call_extension(
         // the tool's declared right to this call, including direct HTTP clients.
         pin = Some(grant.pin.clone());
         match declared_access(state, &installation, call, &name).await? {
-            Some(access @ (Right::Write | Right::Participate)) => {
-                rights.push(access.as_str().into())
-            }
+            Some(Right::Write | Right::Participate) => granted = true,
             _ => {
                 return Err(ApiError::Forbidden(
                     "the granted mutation is no longer available".into(),
@@ -407,6 +406,7 @@ pub(crate) async fn call_extension(
             handle
                 .send(CallTool {
                     pin,
+                    granted,
                     tool: name,
                     args: input,
                     viewer,

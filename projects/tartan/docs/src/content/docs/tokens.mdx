@@ -64,7 +64,7 @@ To do this via the API, find the tool in `GET /-/api/tree/rawkode-academy/-/proj
 
 Use the stable project name. For the repository installation, omit `projects/tartan/` from the catalogue URL and use an empty project string. A grant needs exactly one repository and only the `read` scope. Wildcards and extra scopes are refused.
 
-The token can read the repository, including its other projects. The grant allows repeated direct calls to that one mutation in that installation, with any valid arguments. It grants no other writes, including Git pushes or UI actions. Changes to the installation or component invalidate the grant. Read access lasts until the token expires, is revoked or loses the underlying access. Check `tt token list` to see which tool each token can call.
+The token can read the repository, including its other projects. The grant allows repeated direct calls to that one mutation in that installation, with any valid arguments. It grants no other writes, including Git pushes or UI actions. Any calls the granted tool makes to other installations retain only read access. Changes to the installation or component invalidate the grant. Read access lasts until the token expires, is revoked or loses the underlying access. Check `tt token list` to see which tool each token can call.
 
 ## Using a token
 
