@@ -1048,11 +1048,11 @@ public final class DernAppModel {
         await performBusyAction {
             testedRecoveryHandle = nil
             do {
-                let handle = try await client.manageRecoveryPasskey(
+                let outcome = try await client.manageRecoveryPasskey(
                     action: action, revision: revision, target: target,
                     settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
                 if action == .test {
-                    testedRecoveryHandle = handle
+                    testedRecoveryHandle = outcome.handle
                     return
                 }
                 if target != nil {
@@ -1060,7 +1060,7 @@ public final class DernAppModel {
                 }
                 recoveryPasskeys = try await client.recoveryPasskeys()
                 noticeMessage = target == nil ? "Passkey added. Test it on another device."
-                    : "Recovery updated. Save the new fingerprint independently."
+                    : Self.recoveryUpdatedNotice(failedVaults: outcome.failedVaults)
             } catch {
                 if action != .test {
                     recoveryPasskeys = nil
@@ -1076,15 +1076,29 @@ public final class DernAppModel {
         recoveryPasskeys = nil
         testedRecoveryHandle = nil
         await performBusyAction {
+            let failedVaults: [String]
             do {
-                try await client.replacePasskeys(count: count, settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
+                failedVaults = try await client.replacePasskeys(count: count, settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
             } catch {
                 trustAnchor = try? await client.trustAnchor()
                 throw error
             }
             await loadUnlockedWorkspace(syncNetwork: true)
-            noticeMessage = "Recovery credentials replaced and owned vault keys rotated."
+            noticeMessage = failedVaults.isEmpty
+                ? "Recovery credentials replaced and owned vault keys rotated."
+                : Self.recoveryUpdatedNotice(failedVaults: failedVaults)
         }
+    }
+
+    /// The recovery change has taken effect even when some owned vaults
+    /// could not be rotated, so name those rather than report a failure.
+    static func recoveryUpdatedNotice(failedVaults: [String]) -> String {
+        if failedVaults.isEmpty {
+            return "Recovery updated. Save the new fingerprint independently."
+        }
+        return "Recovery updated. Save the new fingerprint independently. "
+            + "These vaults were not rotated; rotate them again: "
+            + failedVaults.joined(separator: "; ")
     }
 
     // MARK: - Outbox & Conflicts

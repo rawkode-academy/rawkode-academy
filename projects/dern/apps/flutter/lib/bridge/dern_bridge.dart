@@ -4,6 +4,11 @@ import 'models.dart';
 /// Verified account recovery metadata. Never contains raw credential IDs.
 typedef RecoveryPasskeys = ({String revision, List<String> handles});
 
+/// What a recovery passkey change did: the verified handle for a test, and
+/// the owned vaults (`vault: reason`) a change that took effect could not
+/// rotate.
+typedef RecoveryPasskeyResult = ({String? handle, List<String> failedVaults});
+
 enum RecoveryAction { test, add, replace, remove }
 
 /// Error raised by any [DernBridge] backend.
@@ -179,10 +184,13 @@ abstract class DernBridge {
   Future<List<DeviceSummary>> devices();
   Future<RevokePreview> previewRevokeDevice(String deviceId);
   Future<RecoveryPasskeys> recoveryPasskeys();
-  Future<String?> manageRecoveryPasskey(
+  Future<RecoveryPasskeyResult> manageRecoveryPasskey(
     RecoveryAction action, String revision, {String? target}
   );
-  Future<void> replacePasskeys(int count);
+
+  /// Returns the owned vaults (`vault: reason`) that could not be rotated;
+  /// the replacement has taken effect either way.
+  Future<List<String>> replacePasskeys(int count);
   Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,
   });

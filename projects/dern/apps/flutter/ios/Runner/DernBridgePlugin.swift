@@ -271,15 +271,17 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                     result(FlutterError(code: "INVALID_ACTION", message: "Unknown recovery action.", details: nil))
                     return
                 }
-                let verified = try await client.manageRecoveryPasskey(
+                let outcome = try await client.manageRecoveryPasskey(
                     action: action, revision: args["revision"] as? String ?? "",
                     target: args["target"] as? String, settings: AccountRecovery.settings("Device"),
                     provider: AccountRecovery())
-                result(verified)
+                var payload: [String: Any] = ["failedVaults": outcome.failedVaults]
+                if let handle = outcome.handle { payload["handle"] = handle }
+                result(payload)
             case "replacePasskeys":
-                try await client.replacePasskeys(count: UInt8(clamping: args["count"] as? Int ?? 0),
+                let failedVaults = try await client.replacePasskeys(count: UInt8(clamping: args["count"] as? Int ?? 0),
                     settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
-                result(nil)
+                result(["failedVaults": failedVaults])
             case "revokeDeviceWithPasskey":
                 let revoked = try await client.revokeDeviceWithPasskey(
                     deviceId: args["deviceId"] as? String ?? "", settings: AccountRecovery.settings("Device"),

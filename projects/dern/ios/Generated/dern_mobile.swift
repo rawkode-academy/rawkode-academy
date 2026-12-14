@@ -845,9 +845,10 @@ public protocol DernClientProtocol: AnyObject, Sendable {
 
     /**
      * Use only native assertions. No secret material crosses into the UI.
-     * Test returns the matching handle. Edits return no handle.
+     * Test returns the matching handle. Edits return no handle, and the
+     * owned vaults a retirement could not rotate.
      */
-    func manageRecoveryPasskey(action: RecoveryAction, revision: String, target: String?, settings: RecoverySettings, provider: RecoveryProvider) async throws  -> String?
+    func manageRecoveryPasskey(action: RecoveryAction, revision: String, target: String?, settings: RecoverySettings, provider: RecoveryProvider) async throws  -> RecoveryPasskeyResult
 
     /**
      * Show the latest signed recovery set for the active account.
@@ -855,9 +856,11 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func recoveryPasskeys() async throws  -> RecoveryPasskeys
 
     /**
-     * Replace all credentials with freshly registered ones and rotate owned vaults.
+     * Replace all credentials with freshly registered ones and rotate owned
+     * vaults. Returns the owned vaults that could not be rotated
+     * (`vault: reason`); the replacement has taken effect either way.
      */
-    func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: RecoveryProvider) async throws
+    func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: RecoveryProvider) async throws  -> [String]
 
     /**
      * Require fresh user verification before revoking a device.
@@ -1796,9 +1799,10 @@ open func vaults()async throws  -> [VaultSummary]  {
 
     /**
      * Use only native assertions. No secret material crosses into the UI.
-     * Test returns the matching handle. Edits return no handle.
+     * Test returns the matching handle. Edits return no handle, and the
+     * owned vaults a retirement could not rotate.
      */
-open func manageRecoveryPasskey(action: RecoveryAction, revision: String, target: String?, settings: RecoverySettings, provider: RecoveryProvider)async throws  -> String?  {
+open func manageRecoveryPasskey(action: RecoveryAction, revision: String, target: String?, settings: RecoverySettings, provider: RecoveryProvider)async throws  -> RecoveryPasskeyResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -1809,7 +1813,7 @@ open func manageRecoveryPasskey(action: RecoveryAction, revision: String, target
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionString.lift,
+            liftFunc: FfiConverterTypeRecoveryPasskeyResult_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -1834,9 +1838,11 @@ open func recoveryPasskeys()async throws  -> RecoveryPasskeys  {
 }
 
     /**
-     * Replace all credentials with freshly registered ones and rotate owned vaults.
+     * Replace all credentials with freshly registered ones and rotate owned
+     * vaults. Returns the owned vaults that could not be rotated
+     * (`vault: reason`); the replacement has taken effect either way.
      */
-open func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: RecoveryProvider)async throws   {
+open func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: RecoveryProvider)async throws  -> [String]  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -1844,10 +1850,10 @@ open func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: Re
                         self.uniffiCloneHandle(),FfiConverterUInt8.lower(count),FfiConverterTypeRecoverySettings_lower(settings),FfiConverterTypeRecoveryProvider_lower(provider)
                 )
             },
-            pollFunc: ffi_dern_mobile_rust_future_poll_void,
-            completeFunc: ffi_dern_mobile_rust_future_complete_void,
-            freeFunc: ffi_dern_mobile_rust_future_free_void,
-            liftFunc: { $0 },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -9225,6 +9231,77 @@ public func FfiConverterTypeRecoveryAssertion_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * What [`DernClient::manage_recovery_passkey`] did.
+ */
+public struct RecoveryPasskeyResult: Equatable, Hashable {
+    /**
+     * The verified passkey's handle, for a test. Edits return none.
+     */
+    public var handle: String?
+    /**
+     * Owned vaults whose keys could not be rotated after the change took
+     * effect (`vault: reason`). Rotate them again.
+     */
+    public var failedVaults: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The verified passkey's handle, for a test. Edits return none.
+         */handle: String?, 
+        /**
+         * Owned vaults whose keys could not be rotated after the change took
+         * effect (`vault: reason`). Rotate them again.
+         */failedVaults: [String]) {
+        self.handle = handle
+        self.failedVaults = failedVaults
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension RecoveryPasskeyResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecoveryPasskeyResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecoveryPasskeyResult {
+        return
+            try RecoveryPasskeyResult(
+                handle: FfiConverterOptionString.read(from: &buf), 
+                failedVaults: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecoveryPasskeyResult, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.handle, into: &buf)
+        FfiConverterSequenceString.write(value.failedVaults, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecoveryPasskeyResult_lift(_ buf: RustBuffer) throws -> RecoveryPasskeyResult {
+    return try FfiConverterTypeRecoveryPasskeyResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRecoveryPasskeyResult_lower(_ value: RecoveryPasskeyResult) -> RustBuffer {
+    return FfiConverterTypeRecoveryPasskeyResult.lower(value)
+}
+
+
+/**
  * Public metadata only. Handles are account-scoped, never raw credential IDs.
  */
 public struct RecoveryPasskeys: Equatable, Hashable {
@@ -13535,13 +13612,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_vaults() != 34201) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_manage_recovery_passkey() != 52391) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_manage_recovery_passkey() != 9534) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_recovery_passkeys() != 41633) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_replace_passkeys() != 61763) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_replace_passkeys() != 63877) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_revoke_device_with_passkey() != 50087) {

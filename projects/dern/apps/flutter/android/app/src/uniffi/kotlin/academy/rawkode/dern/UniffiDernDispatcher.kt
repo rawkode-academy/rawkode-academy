@@ -689,24 +689,24 @@ private class UniffiDernDispatcher(
             "manageRecoveryPasskey" -> {
                 val provider = AccountRecovery(activity)
                 val action = RecoveryAction.valueOf(requireNotNull(call.argument<String>("action")).uppercase())
-                val verified = provider.perform {
+                val outcome = provider.perform {
                     client.manageRecoveryPasskey(
                         action, requireNotNull(call.argument<String>("revision")),
                         call.argument<String>("target"), provider.settings("Device"), provider
                     )
                 }
                 if (action != RecoveryAction.TEST) LoginIndex.clear()
-                verified
+                mapOf("handle" to outcome.handle, "failedVaults" to outcome.failedVaults)
             }
             "replacePasskeys" -> {
                 val provider = AccountRecovery(activity)
                 val count = requireNotNull(call.argument<Int>("count"))
                 require(count in 1..8)
-                provider.perform {
+                val failedVaults = provider.perform {
                     client.replacePasskeys(count.toUByte(), provider.settings("Device"), provider)
                 }
                 LoginIndex.clear()
-                null
+                mapOf("failedVaults" to failedVaults)
             }
             "revokeDeviceWithPasskey" -> {
                 val provider = AccountRecovery(activity)

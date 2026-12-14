@@ -784,12 +784,12 @@ class WebCompanionBridge implements DernBridge {
       throw UnsupportedError('Use a native device for account recovery.');
 
   @override
-  Future<String?> manageRecoveryPasskey(
+  Future<RecoveryPasskeyResult> manageRecoveryPasskey(
     RecoveryAction action, String revision, {String? target}
   ) async => throw UnsupportedError('Use a native device for account recovery.');
 
   @override
-  Future<void> replacePasskeys(int count) async {
+  Future<List<String>> replacePasskeys(int count) async {
     throw UnsupportedError('Use a native device for account recovery.');
   }
 

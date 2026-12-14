@@ -19,21 +19,15 @@ use crate::{
 use dern_core::engine::RecoveryRotation;
 use dern_core::fsm::StateMachine as _;
 
-/// The passkey change has already taken effect. Owned vaults that could not
-/// be rotated still open with the old account key, so say which ones.
-fn report_unrotated(outcome: &RecoveryRotation) -> Result<()> {
-    if outcome.failed.is_empty() {
-        return Ok(());
-    }
-    let vaults: Vec<String> = outcome
+/// Owned vaults a recovery change could not rotate (`vault: reason`). The
+/// change itself has already taken effect, so these are reported with the
+/// success, not as an error: retrying the change would fail.
+fn unrotated_vaults(outcome: RecoveryRotation) -> Vec<String> {
+    outcome
         .failed
-        .iter()
+        .into_iter()
         .map(|(vault, reason)| format!("{vault}: {reason}"))
-        .collect();
-    Err(DernError::new(format!(
-        "Recovery passkeys were updated, but these vaults were not rotated. Rotate them now: {}",
-        vaults.join("; ")
-    )))
+        .collect()
 }
 
 /// Stable settings bundled with the app. Never take these from the PDS.
@@ -78,6 +72,16 @@ pub struct RecoveryPasskeys {
     pub revision: String,
     /// Ordered credential handles.
     pub handles: Vec<String>,
+}
+
+/// What [`DernClient::manage_recovery_passkey`] did.
+#[derive(uniffi::Record)]
+pub struct RecoveryPasskeyResult {
+    /// The verified passkey's handle, for a test. Edits return none.
+    pub handle: Option<String>,
+    /// Owned vaults whose keys could not be rotated after the change took
+    /// effect (`vault: reason`). Rotate them again.
+    pub failed_vaults: Vec<String>,
 }
 
 /// A single user-confirmed change to the signed recovery set.
@@ -201,7 +205,8 @@ impl DernClient {
     }
 
     /// Use only native assertions. No secret material crosses into the UI.
-    /// Test returns the matching handle. Edits return no handle.
+    /// Test returns the matching handle. Edits return no handle, and the
+    /// owned vaults a retirement could not rotate.
     pub async fn manage_recovery_passkey(
         &self,
         action: RecoveryAction,
@@ -209,7 +214,7 @@ impl DernClient {
         target: Option<String>,
         settings: RecoverySettings,
         provider: Arc<dyn RecoveryProvider>,
-    ) -> Result<Option<String>> {
+    ) -> Result<RecoveryPasskeyResult> {
         let _operation = self.claim_recovery()?;
         let engine = self.engine().await?;
         let mut edit = engine.recovery_edit(&settings.rp_id).await?;
@@ -240,7 +245,10 @@ impl DernClient {
                 output,
             })?;
             if action == RecoveryAction::Test {
-                return Ok(Some(handle));
+                return Ok(RecoveryPasskeyResult {
+                    handle: Some(handle),
+                    failed_vaults: Vec::new(),
+                });
             }
             if handles.len() > 1 && target.as_ref() == Some(&handle) {
                 return Err(DernError::new("Verify a passkey you are keeping."));
@@ -256,17 +264,22 @@ impl DernClient {
         if !Arc::ptr_eq(&engine, &self.engine().await?) {
             return Err(DernError::new("The active session changed. Please retry."));
         }
-        match (target, new) {
-            (Some(id), replacement) => {
-                let outcome = engine
+        let failed_vaults = match (target, new) {
+            (Some(id), replacement) => unrotated_vaults(
+                engine
                     .retire_recovery_passkey(edit, &id, replacement)
-                    .await?;
-                report_unrotated(&outcome)?;
+                    .await?,
+            ),
+            (None, Some(factor)) => {
+                engine.add_recovery_passkey(edit, factor).await?;
+                Vec::new()
             }
-            (None, Some(factor)) => engine.add_recovery_passkey(edit, factor).await?,
             (None, None) => return Err(DernError::new("Missing recovery credential.")),
-        }
-        Ok(None)
+        };
+        Ok(RecoveryPasskeyResult {
+            handle: None,
+            failed_vaults,
+        })
     }
 
     /// Require fresh user verification before revoking a device.
@@ -290,13 +303,15 @@ impl DernClient {
         crate::revoke_with_account(&engine, &keys, &device_id).await
     }
 
-    /// Replace all credentials with freshly registered ones and rotate owned vaults.
+    /// Replace all credentials with freshly registered ones and rotate owned
+    /// vaults. Returns the owned vaults that could not be rotated
+    /// (`vault: reason`); the replacement has taken effect either way.
     pub async fn replace_passkeys(
         &self,
         count: u8,
         settings: RecoverySettings,
         provider: Arc<dyn RecoveryProvider>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if !(1..=MAX_FACTORS).contains(&usize::from(count)) {
             return Err(DernError::new("invalid credential count"));
         }
@@ -322,7 +337,7 @@ impl DernClient {
                 &factors,
             )
             .await?;
-        report_unrotated(&outcome)
+        Ok(unrotated_vaults(outcome))
     }
 
     /// Use OAuth for transport and the platform's PRF-capable passkeys for account recovery.
