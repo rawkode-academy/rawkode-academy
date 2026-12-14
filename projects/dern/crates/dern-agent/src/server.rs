@@ -2114,7 +2114,7 @@ impl ServerConnHandles {
                         Duration::from_secs(s)
                     }
                 });
-                let lock_generation_at_start = {
+                let (lock_generation_at_start, started_mono, started_wall) = {
                     let mut guard = self.state.lock().await;
                     let now_mono = self.clock.now_mono();
                     if let Some(retry_after) = guard.unlock_retry_after
@@ -2131,7 +2131,7 @@ impl ServerConnHandles {
                     guard.unlock_retry_after =
                         unlock_backoff(guard.unlock_attempts).map(|pause| now_mono + pause);
                     // Dispatch has already applied any pending lock trigger.
-                    guard.lock_generation
+                    (guard.lock_generation, now_mono, self.clock.now_wall())
                 };
                 let mut backend = self.factory.unlock(&method, profile_did.as_deref()).await?;
                 let now_mono = self.clock.now_mono();
@@ -2155,6 +2155,19 @@ impl ServerConnHandles {
                         // The user (or the OS) locked while this unlock was
                         // in flight. The lock wins: never install the backend.
                         backend.zeroize_and_clear();
+                        return Err(AgentError::Locked);
+                    }
+                    // The machine may have slept while the backend was opening
+                    // (a slow PDS sign-in, say) on a system with no OS sleep
+                    // signal. Wall-clock time keeps running across a suspend
+                    // and monotonic time does not, as the idle ticker checks.
+                    let slept = now_wall
+                        .duration_since(started_wall)
+                        .unwrap_or(Duration::ZERO)
+                        .saturating_sub(now_mono.saturating_sub(started_mono));
+                    if slept > ttl {
+                        backend.zeroize_and_clear();
+                        AgentServer::lock_state(&mut guard, &self.clipboard, LockReason::SleepJump);
                         return Err(AgentError::Locked);
                     }
                     if let Some(mut old) = guard.unlocked.take() {

@@ -1144,6 +1144,66 @@ async fn os_lock_trigger_during_unlock_is_not_lost() {
 }
 
 #[tokio::test]
+async fn sleep_during_unlock_keeps_daemon_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig::for_home(dir.path());
+    let idle_ttl = cfg.idle_ttl;
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (inner, zeroized_flag) = TestBackendFactory::new("pw");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let factory = GatedBackendFactory {
+        inner,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    };
+    // No OS lock watcher, as on macOS or Linux without gdbus.
+    let server = Arc::new(AgentServer::with_clipboard_backend(
+        cfg,
+        Arc::clone(&clock) as Arc<_>,
+        Arc::new(MockClipboardBackend::new()),
+        Arc::new(factory),
+    ));
+
+    let unlock_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { unlock_with(&server, "pw").await })
+    };
+    entered.notified().await;
+    // The machine sleeps for longer than the idle TTL while the unlock waits.
+    clock.advance_wall_only(idle_ttl + Duration::from_secs(1));
+    release.notify_one();
+
+    assert!(matches!(
+        unlock_task.await.unwrap(),
+        AgentResponse::Error {
+            code: dern_agent::AgentErrorCode::Locked,
+            ..
+        }
+    ));
+    assert!(zeroized_flag.load(Ordering::SeqCst));
+    let AgentResponse::Status(status) = server.handle_request(AgentRequest::Status, None).await
+    else {
+        panic!("expected status");
+    };
+    assert!(!status.unlocked);
+    assert_eq!(status.last_lock_reason, Some(LockReason::SleepJump));
+
+    // A short pause in the same place does not lock.
+    let unlock_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { unlock_with(&server, "pw").await })
+    };
+    entered.notified().await;
+    clock.advance_wall_only(Duration::from_secs(5));
+    release.notify_one();
+    assert!(matches!(
+        unlock_task.await.unwrap(),
+        AgentResponse::Status(status) if status.unlocked
+    ));
+}
+
+#[tokio::test]
 async fn os_lock_trigger_checked_during_unlock_is_not_lost() {
     lock_during_unlock_keeps_daemon_locked(async |server: &AgentServer| {
         server.lock_trigger().trigger_lock(LockReason::OsSleep);
