@@ -548,6 +548,33 @@ async fn security_invariant_never_leaks_secrets_across_ipc_dtos() {
         .reveal_item_field(&rig.personal_vault, &pk_item.item_id, "field", "privateKey")
         .await;
     assert!(pk_err.is_err());
+
+    // A passkey attached to a Login lives in its "Passkey" section: neither
+    // reveal nor copy may hand out its private key.
+    let section_scope = format!("section:{}", dern_core::item::PASSKEY_SECTION_TITLE);
+    assert!(matches!(
+        rig.backend
+            .reveal_item_field(
+                &rig.personal_vault,
+                &github.item_id,
+                &section_scope,
+                "privateKey"
+            )
+            .await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        rig.backend
+            .copy_item_field(
+                &rig.personal_vault,
+                &github.item_id,
+                &section_scope,
+                "privateKey"
+            )
+            .await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    assert!(!rig.backend.clipboard_status().active);
 }
 
 #[tokio::test]

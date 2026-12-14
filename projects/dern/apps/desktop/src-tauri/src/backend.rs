@@ -2700,6 +2700,11 @@ impl DesktopBackend {
                 is_secret_field_key(cur.plaintext.kind.as_str(), key),
             )
         } else if let Some(section_title) = scope.strip_prefix("section:") {
+            if section_title == dern_core::item::PASSKEY_SECTION_TITLE {
+                return Err(DesktopError::Unauthorized(
+                    "passkey private keys cannot be copied".into(),
+                ));
+            }
             let field = cur
                 .plaintext
                 .sections
