@@ -29,16 +29,23 @@ use rand::RngCore as _;
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
+use dern_core::vault::VaultRef;
+use dern_core::view::VaultView;
+
+use crate::items::types_of;
 use crate::unlock_attempts::write_private;
-use crate::{DernClient, DernError, ItemField, Result};
+use crate::{DernClient, DernError, ItemField, Result, locked};
 
 /// Where the record of a live secret clip is kept, in `home`.
 const FILE_NAME: &str = "clipboard-record.json";
 
 /// The platform clipboard, as the app adapts it. Called from Rust's
 /// threads, while Rust holds the client's clipboard state: a sink must not
-/// call back into the client's clipboard methods. A sink must not throw;
-/// it reports a failure by doing nothing.
+/// call back into the client's clipboard methods. A sink reports a failure
+/// by throwing: Rust then fails the copy, treats ownership as unknown, or
+/// keeps the record of a clip it could not clear so the next wipe retries.
+/// Whatever a sink throws reaches Rust as a [`ClipboardSinkError`], never as
+/// a panic, so a failing clipboard cannot stop [`DernClient::lock`].
 #[uniffi::export(with_foreign)]
 pub trait ClipboardSink: Send + Sync {
     /// Puts `value` on the clipboard. When `sensitive`, marks it sensitive
@@ -54,15 +61,38 @@ pub trait ClipboardSink: Send + Sync {
         sensitive: bool,
         local_only: bool,
         expires_in_secs: Option<u64>,
-    ) -> Option<String>;
+    ) -> std::result::Result<Option<String>, ClipboardSinkError>;
 
     /// Whether the clipboard still holds the clip `record` describes. When
     /// the platform cannot tell (Android 10+ hides the clip from background
     /// apps), answer [`ClipboardOwnership::Unknown`]: the wipe then clears.
-    fn ownership(&self, record: ClipboardSinkRecord) -> ClipboardOwnership;
+    fn ownership(
+        &self,
+        record: ClipboardSinkRecord,
+    ) -> std::result::Result<ClipboardOwnership, ClipboardSinkError>;
 
     /// Clears the clipboard.
-    fn clear(&self);
+    fn clear(&self) -> std::result::Result<(), ClipboardSinkError>;
+}
+
+/// A [`ClipboardSink`] call that failed.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum ClipboardSinkError {
+    /// The platform clipboard refused, or the sink threw something else.
+    #[error("{reason}")]
+    Failed {
+        /// What went wrong. Not `message`, which clashes with Kotlin's
+        /// `Throwable.message`.
+        reason: String,
+    },
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for ClipboardSinkError {
+    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Failed {
+            reason: error.reason,
+        }
+    }
 }
 
 /// What the sink is told about a live secret clip.
@@ -188,12 +218,15 @@ impl DernClient {
     /// Copies the field `field` of the item `item` in `vault`. Rust reads
     /// the value and decides from the item's type whether it is a secret,
     /// so the app never holds it. A passkey's private key is never copied.
+    /// A lock that lands while the copy runs fails it with the locked
+    /// error: the value never reaches the clipboard after that lock's wipe.
     pub async fn copy_item_field(
         &self,
         vault: String,
         item: String,
         field: String,
     ) -> Result<ClipboardStatus> {
+        let generation = self.lock_generation();
         let detail = self.item(vault, item).await?;
         if is_unrevealable(&detail.kind, &field) {
             return Err(DernError::new("a passkey's private key cannot be copied"));
@@ -212,7 +245,7 @@ impl DernClient {
             .declared_secret(&detail.vault, &detail.kind, &key)
             .await;
         let kind = field_copy_kind(&detail.kind, &key, derived, declared_secret);
-        self.copy(kind, value).await
+        self.copy(kind, value, Some(generation)).await
     }
 
     /// Copies a secret that is not an item field: a pairing ticket,
@@ -223,14 +256,15 @@ impl DernClient {
         kind: SecretCopyKind,
         value: String,
     ) -> Result<ClipboardStatus> {
-        self.copy(kind.into(), Zeroizing::new(value)).await
+        self.copy(kind.into(), Zeroizing::new(value), None).await
     }
 
     /// Copies a value that is not a secret, such as a URL or an account's
     /// trust anchor. A live secret clip keeps its record, so its wipe still
     /// runs; the sink then reports the clipboard as no longer Dern's.
     pub async fn copy_public(&self, value: String) -> Result<ClipboardStatus> {
-        self.copy(ClipboardKind::Url, Zeroizing::new(value)).await
+        self.copy(ClipboardKind::Url, Zeroizing::new(value), None)
+            .await
     }
 
     /// Wipes the live secret clip if its deadline has passed. The Android
@@ -285,16 +319,31 @@ impl DernClient {
             .and_then(|guard| guard.clone())
     }
 
-    async fn copy(&self, kind: ClipboardKind, value: Zeroizing<String>) -> Result<ClipboardStatus> {
+    /// Writes `value` to the clipboard as `kind` says. With `generation`,
+    /// the lock generation read before the value was, it refuses once a
+    /// lock has run since.
+    async fn copy(
+        &self,
+        kind: ClipboardKind,
+        value: Zeroizing<String>,
+        generation: Option<u64>,
+    ) -> Result<ClipboardStatus> {
         let sink = self
             .sink()
             .ok_or_else(|| DernError::new("no clipboard is registered"))?;
         let write = ClipboardPolicy.write_for(kind);
         let mut state = self.clipboard.lock().await;
+        // `lock()` bumps the generation before it takes this mutex to wipe.
+        // So either this check sees the bump, or the wipe runs after this
+        // copy and sees its record: no clip outlives a lock.
+        if generation.is_some_and(|started| !self.unlocked_since(started)) {
+            return Err(locked());
+        }
         state.load(&self.home);
         let now = state.clock.now();
         if !write.sensitive {
-            sink.write(value.to_string(), false, false, None);
+            sink.write(value.to_string(), false, false, None)
+                .map_err(|error| sink_failed(&error))?;
             return Ok(state.status(now));
         }
         let path = record_path(&self.home);
@@ -306,12 +355,16 @@ impl DernClient {
             DernError::new(format!("cannot record the clipboard wipe: {error}"))
         })?;
         state.record = Some(provisional);
-        let token = sink.write(
-            value.to_string(),
-            write.sensitive,
-            write.local_only,
-            write.expires_in_secs,
-        );
+        // Should the write fail, the provisional record stays: the clip may
+        // have landed, and its wipe clears.
+        let token = sink
+            .write(
+                value.to_string(),
+                write.sensitive,
+                write.local_only,
+                write.expires_in_secs,
+            )
+            .map_err(|error| sink_failed(&error))?;
         let record = ClipboardRecord::new(&state.key, value.as_bytes(), token, now);
         // Should this save fail, the provisional record stays on disk, and
         // its wipe still clears.
@@ -321,7 +374,9 @@ impl DernClient {
     }
 
     /// Asks the sink who owns the live clip, clears it when `clears` says
-    /// so, and forgets the record unless no sink could be asked.
+    /// so, and forgets the record unless no sink could be asked or the clear
+    /// failed. A sink that cannot tell who owns the clip counts as
+    /// [`Ownership::Unknown`], so the wipe still clears.
     fn wipe(
         &self,
         state: &mut ClipboardState,
@@ -338,20 +393,27 @@ impl DernClient {
             .ownership(ClipboardSinkRecord {
                 platform_token: record.platform_token().map(str::to_owned),
             })
-            .into();
-        if clears(record, ownership) {
-            sink.clear();
+            .map_or(Ownership::Unknown, Ownership::from);
+        // A clip that could not be cleared keeps its record, so the next
+        // wipe, on the alarm, at app start or on the next lock, retries.
+        if clears(record, ownership) && sink.clear().is_err() {
+            return;
         }
         // Cleared, or someone else's clip now: nothing left to wipe.
         state.record = None;
         let _ = std::fs::remove_file(record_path(&self.home));
     }
 
-    /// Whether the item type `kind` in `vault` declares `key` secret, or
-    /// `None` when the type or the field is not known.
+    /// Whether the item type `kind` in `vault` declares `key` secret, read
+    /// from the copy of the vault this device holds, with no network round
+    /// trip. `None` when the vault's types are read but do not declare this
+    /// type or field. When the types cannot be read, `Some(true)`: a failed
+    /// lookup never lets the key allowlist make a declared secret public.
     async fn declared_secret(&self, vault: &str, kind: &str, key: &str) -> Option<bool> {
-        let types = self.item_types(vault.to_owned()).await.ok()?;
-        types
+        let Some(view) = self.cached_view(vault).await else {
+            return Some(true);
+        };
+        types_of(&view)
             .into_iter()
             .find(|info| info.kind == kind)?
             .fields
@@ -359,6 +421,18 @@ impl DernClient {
             .find(|spec| spec.key == key)
             .map(|spec| spec.secret)
     }
+
+    /// The copy of `vault` this device holds, or `None` when it holds none
+    /// or it cannot be opened.
+    async fn cached_view(&self, vault: &str) -> Option<VaultView> {
+        let engine = self.engine().await.ok()?;
+        let vault = VaultRef::parse(vault).ok()?;
+        engine.open_cached(&vault).await.ok().flatten()
+    }
+}
+
+fn sink_failed(error: &ClipboardSinkError) -> DernError {
+    DernError::new(format!("cannot write to the clipboard: {error}"))
 }
 
 /// What kind of copy the field `key` of an item of type `kind` is.
@@ -471,12 +545,14 @@ mod tests {
     }
 
     /// A clipboard that records what it is asked and answers ownership as
-    /// told.
+    /// told. While `failing`, every call throws, as Android's
+    /// `ClipboardManager` can.
     struct MockSink {
         writes: StandardMutex<Vec<Write>>,
         asked: StandardMutex<Vec<ClipboardSinkRecord>>,
         clears: StandardMutex<u32>,
         ownership: StandardMutex<ClipboardOwnership>,
+        failing: StandardMutex<bool>,
     }
 
     impl MockSink {
@@ -486,7 +562,21 @@ mod tests {
                 asked: StandardMutex::new(Vec::new()),
                 clears: StandardMutex::new(0),
                 ownership: StandardMutex::new(ownership),
+                failing: StandardMutex::new(false),
             })
+        }
+
+        fn fail(&self, failing: bool) {
+            *self.failing.lock().unwrap() = failing;
+        }
+
+        fn check(&self) -> std::result::Result<(), ClipboardSinkError> {
+            if *self.failing.lock().unwrap() {
+                return Err(ClipboardSinkError::Failed {
+                    reason: "SecurityException".into(),
+                });
+            }
+            Ok(())
         }
 
         fn writes(&self) -> Vec<Write> {
@@ -517,7 +607,8 @@ mod tests {
             sensitive: bool,
             local_only: bool,
             expires_in_secs: Option<u64>,
-        ) -> Option<String> {
+        ) -> std::result::Result<Option<String>, ClipboardSinkError> {
+            self.check()?;
             let mut writes = self.writes.lock().unwrap();
             writes.push(Write {
                 value,
@@ -525,16 +616,22 @@ mod tests {
                 local_only,
                 expires_in_secs,
             });
-            Some(format!("clip-{}", writes.len()))
+            Ok(Some(format!("clip-{}", writes.len())))
         }
 
-        fn ownership(&self, record: ClipboardSinkRecord) -> ClipboardOwnership {
+        fn ownership(
+            &self,
+            record: ClipboardSinkRecord,
+        ) -> std::result::Result<ClipboardOwnership, ClipboardSinkError> {
             self.asked.lock().unwrap().push(record);
-            *self.ownership.lock().unwrap()
+            self.check()?;
+            Ok(*self.ownership.lock().unwrap())
         }
 
-        fn clear(&self) {
+        fn clear(&self) -> std::result::Result<(), ClipboardSinkError> {
+            self.check()?;
             *self.clears.lock().unwrap() += 1;
+            Ok(())
         }
     }
 
@@ -887,6 +984,125 @@ mod tests {
             field_copy_kind("#Login", "password", false, Some(false)),
             secret
         );
+        // A key the allowlist covers stays secret when the type says so, as
+        // it does when the type lookup fails.
+        assert_eq!(
+            field_copy_kind("#Login", "username", false, Some(true)),
+            secret
+        );
+        assert_eq!(
+            field_copy_kind("#Login", "username", false, Some(false)),
+            public
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_sink_does_not_stop_a_lock_and_the_wipe_retries() {
+        let home = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new());
+        let sink = MockSink::new(ClipboardOwnership::Owned);
+        let client = client_with(home.path(), &clock, &sink).await;
+        client
+            .copy_secret(SecretCopyKind::TotpCode, "123456".into())
+            .await
+            .unwrap();
+
+        // The clipboard throws: the lock still finishes, and the clip it
+        // could not clear keeps its record.
+        sink.fail(true);
+        client.lock().await;
+        assert_eq!(sink.clears(), 0);
+        assert!(record_path(home.path()).exists());
+        assert_eq!(
+            client.clipboard_status().await.expires_in_secs,
+            Some(SENSITIVE_CLIPBOARD_TTL_SECS)
+        );
+
+        // A failed write fails the copy, and its provisional record stays.
+        assert!(
+            client
+                .copy_secret(SecretCopyKind::GeneratedSecret, "hunter2".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .copy_public("https://example.com".into())
+                .await
+                .is_err()
+        );
+        assert!(record_path(home.path()).exists());
+
+        // The next wipe retries once the clipboard works again.
+        sink.fail(false);
+        client.lock().await;
+        assert_eq!(sink.clears(), 1);
+        assert!(!record_path(home.path()).exists());
+        assert_eq!(client.clipboard_status().await.expires_in_secs, None);
+    }
+
+    /// A sink that throws only when asked who owns the clip still gets the
+    /// clip cleared: the wipe treats it as [`Ownership::Unknown`].
+    #[tokio::test]
+    async fn an_ownership_failure_counts_as_unknown() {
+        struct NoOwnership(Arc<MockSink>);
+        impl ClipboardSink for NoOwnership {
+            fn write(
+                &self,
+                value: String,
+                sensitive: bool,
+                local_only: bool,
+                expires_in_secs: Option<u64>,
+            ) -> std::result::Result<Option<String>, ClipboardSinkError> {
+                self.0.write(value, sensitive, local_only, expires_in_secs)
+            }
+
+            fn ownership(
+                &self,
+                _: ClipboardSinkRecord,
+            ) -> std::result::Result<ClipboardOwnership, ClipboardSinkError> {
+                Err(ClipboardSinkError::Failed {
+                    reason: "hidden from background apps".into(),
+                })
+            }
+
+            fn clear(&self) -> std::result::Result<(), ClipboardSinkError> {
+                self.0.clear()
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let sink = MockSink::new(ClipboardOwnership::NotOwned);
+        let client = DernClient::new(home.path().to_string_lossy().into_owned());
+        client.register_clipboard_sink(Arc::new(NoOwnership(Arc::clone(&sink))));
+        client
+            .copy_secret(SecretCopyKind::ShamirShare, "share".into())
+            .await
+            .unwrap();
+        client.lock().await;
+        assert_eq!(sink.clears(), 1);
+        assert!(!record_path(home.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_read_its_value_before_a_lock_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new());
+        let sink = MockSink::new(ClipboardOwnership::Owned);
+        let client = client_with(home.path(), &clock, &sink).await;
+        let generation = client.lock_generation();
+        client.lock().await;
+        let refused = client
+            .copy(
+                ClipboardKind::SecretField,
+                Zeroizing::new("4111 1111 1111 1111".into()),
+                Some(generation),
+            )
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(sink.writes(), Vec::new());
+        assert!(!record_path(home.path()).exists());
+        assert_eq!(client.clipboard_status().await.expires_in_secs, None);
     }
 
     /// A client unlocked offline on an account with one vault holding
@@ -1093,5 +1309,73 @@ mod tests {
         assert_eq!(sink.clears(), 1);
         assert!(copy("Visa", "number").await.is_err());
         assert_eq!(sink.writes().len(), copies);
+    }
+
+    #[tokio::test]
+    async fn a_lock_during_copy_item_field_keeps_the_value_off_the_clipboard() {
+        let home = tempfile::tempdir().unwrap();
+        let sink = MockSink::new(ClipboardOwnership::Owned);
+        let (client, vault) = unlocked_client_with_items(
+            home.path(),
+            &sink,
+            vec![rich_item(
+                "Visa",
+                "#CreditCard",
+                &[("number", "4111 1111 1111 1111")],
+            )],
+        )
+        .await;
+
+        // Hold the clipboard state, so the copy reads the value and then
+        // waits, as it would on a slow vault read, while the screen locks.
+        let held = client.clipboard.lock().await;
+        let copying = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                client
+                    .copy_item_field(vault, "Visa".into(), "number".into())
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let locking = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.lock().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(held);
+        locking.await.unwrap();
+        let copied = copying.await.unwrap();
+
+        assert!(copied.is_err(), "{copied:?}");
+        assert_eq!(sink.writes(), Vec::new());
+        assert!(!record_path(&home.path().join("client")).exists());
+        assert_eq!(client.clipboard_status().await.expires_in_secs, None);
+    }
+
+    #[tokio::test]
+    async fn a_field_is_secret_when_the_vault_types_cannot_be_read() {
+        let home = tempfile::tempdir().unwrap();
+        let sink = MockSink::new(ClipboardOwnership::Owned);
+        let (client, vault) = unlocked_client_with_items(home.path(), &sink, vec![]).await;
+        // A vault this device holds: the core #Login type declares
+        // `username` public.
+        assert_eq!(
+            client.declared_secret(&vault, "#Login", "username").await,
+            Some(false)
+        );
+        // A vault it holds no copy of, or no unlocked engine: secret.
+        let (space, _) = vault.rsplit_once('/').unwrap();
+        let unknown = format!("{space}/elsewhere");
+        assert_ne!(unknown, vault);
+        assert_eq!(
+            client.declared_secret(&unknown, "#Login", "username").await,
+            Some(true)
+        );
+        client.lock().await;
+        assert_eq!(
+            client.declared_secret(&vault, "#Login", "username").await,
+            Some(true)
+        );
     }
 }

@@ -3338,6 +3338,58 @@ mod tests {
         assert_eq!(renamed.fields["privateKey"], "item-private-key");
     }
 
+    /// A clipboard that counts its clears, and throws on every ownership
+    /// question and clear while `failing`.
+    struct CountingClipboard {
+        clears: std::sync::atomic::AtomicUsize,
+        failing: AtomicBool,
+    }
+
+    impl CountingClipboard {
+        fn new(failing: bool) -> Arc<Self> {
+            Arc::new(Self {
+                clears: std::sync::atomic::AtomicUsize::new(0),
+                failing: AtomicBool::new(failing),
+            })
+        }
+
+        fn check(&self) -> std::result::Result<(), clipboard::ClipboardSinkError> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(clipboard::ClipboardSinkError::Failed {
+                    reason: "TransactionTooLargeException".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl clipboard::ClipboardSink for CountingClipboard {
+        fn write(
+            &self,
+            _: String,
+            _: bool,
+            _: bool,
+            _: Option<u64>,
+        ) -> std::result::Result<Option<String>, clipboard::ClipboardSinkError> {
+            Ok(Some("clip".into()))
+        }
+
+        fn ownership(
+            &self,
+            _: clipboard::ClipboardSinkRecord,
+        ) -> std::result::Result<clipboard::ClipboardOwnership, clipboard::ClipboardSinkError>
+        {
+            self.check()?;
+            Ok(clipboard::ClipboardOwnership::Owned)
+        }
+
+        fn clear(&self) -> std::result::Result<(), clipboard::ClipboardSinkError> {
+            self.check()?;
+            self.clears.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
     struct ApprovesEverything;
 
     impl SponsorListener for ApprovesEverything {
@@ -4430,9 +4482,22 @@ mod tests {
         assert_eq!(state.lock().await.revoked_sessions, 2);
         assert!(client.pending_purge.lock().await.is_some());
 
+        // A clipboard that throws during the lock's wipe stops neither the
+        // lock nor the revoke; the clip keeps its record for the next wipe.
+        let clipboard = CountingClipboard::new(true);
+        client.register_clipboard_sink(Arc::clone(&clipboard) as Arc<dyn clipboard::ClipboardSink>);
+        client
+            .copy_secret(clipboard::SecretCopyKind::GeneratedSecret, "hunter2".into())
+            .await
+            .unwrap();
         client.lock().await;
         assert!(client.pending_purge.lock().await.is_none());
         assert_eq!(state.lock().await.revoked_sessions, 3);
+        assert_eq!(clipboard.clears.load(Ordering::SeqCst), 0);
+        assert!(client.clipboard_status().await.expires_in_secs.is_some());
+        clipboard.failing.store(false, Ordering::SeqCst);
+        client.lock().await;
+        assert_eq!(clipboard.clears.load(Ordering::SeqCst), 1);
 
         // 3. Mismatched confirm_did invalidates and revokes cached session before rejecting.
         let opens3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));

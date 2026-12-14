@@ -371,11 +371,7 @@ impl DernClient {
     pub async fn item_types(&self, vault: String) -> Result<Vec<ItemTypeInfo>> {
         let engine = self.engine().await?;
         let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
-        let config = crate::MobileEngine::config_of(&view);
-        Ok(match config {
-            Some(cfg) => types_in(cfg.module.values().map(String::as_str)),
-            None => core_types(),
-        })
+        Ok(types_of(&view))
     }
 
     /// The fields of `kind` in `vault` that are secret: masked by default
@@ -1565,6 +1561,15 @@ fn secret_fields_in<'a>(
         }
     }
     secret.into_iter().collect()
+}
+
+/// The item types `view` offers: the types its config defines, or the core
+/// types when it has no config.
+pub(crate) fn types_of(view: &VaultView) -> Vec<ItemTypeInfo> {
+    match crate::MobileEngine::config_of(view) {
+        Some(config) => types_in(config.module.values().map(String::as_str)),
+        None => core_types(),
+    }
 }
 
 fn core_types() -> Vec<ItemTypeInfo> {
