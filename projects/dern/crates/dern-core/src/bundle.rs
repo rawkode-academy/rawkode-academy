@@ -13,11 +13,18 @@
 //! the vault it is bound to, the newest bundle `(epoch, issued_at, digest)`
 //! it applied and the devices that issued it, and the newest CRL it applied
 //! with every device a CRL has revoked. An old bundle, a same-second swap, one
-//! from another vault, one whose epoch jumps further ahead than
-//! [`MAX_EPOCH_ADVANCE`] allows, or an older CRL is refused, and revocations
-//! stay in force once seen. The first bundle a machine applies, or the first
-//! after a CRL revoked the issuer of the newest one, sets the epoch freely. Only the account root key signs CRLs, so neither a revoked
-//! device nor a stolen one can vouch that it is not revoked, or revoke others.
+//! from another vault, one that moves the epoch further ahead than the
+//! machine's epoch allowance permits, or an older CRL is refused, and
+//! revocations stay in force once seen. The allowance is cumulative: at most
+//! [`MAX_EPOCH_ADVANCE`] epochs at once, recovering one per
+//! [`EPOCH_ADVANCE_PERIOD`]. The epoch is the issuer's word, so the floor it
+//! sets lapses once the bundle that set it can no longer be live: a bundle
+//! issued more than [`MAX_TTL`] after the newest one applied is not held to
+//! it. An inflated epoch, from the first bundle a machine applies or from any
+//! other, therefore locks out legitimate bundles for at most [`MAX_TTL`], and
+//! a CRL that revokes its issuer clears it at once. Only the account root key
+//! signs CRLs, so neither a revoked device nor a stolen one can vouch that it
+//! is not revoked, or revoke others.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,17 +48,19 @@ pub const MAX_TTL: u64 = 7 * 24 * 3600;
 /// How far in the future a bundle's issue time may be, for clock skew.
 pub const MAX_SKEW: u64 = 300;
 
-/// How many vault epochs a bundle may move a machine forward past the newest
-/// epoch it applied, before the allowance in [`EPOCH_ADVANCE_PERIOD`].
+/// How many vault epochs a machine's replay guard may move forward at once.
 ///
-/// The bundle epoch is the issuer's word, not a signed vault record, so
-/// without a bound one bundle from a valid issuer could set the replay guard
-/// to an epoch no later legitimate bundle reaches.
+/// The bundle epoch is the issuer's word, not a signed vault record, so the
+/// advance is rationed: the guard holds an allowance of this many epochs,
+/// every applied bundle spends the epochs it advances, and one epoch comes
+/// back per [`EPOCH_ADVANCE_PERIOD`]. A chain of bundles therefore cannot move
+/// the guard further than one large bundle could. A burst of more rotations
+/// than this between two bundles is refused until the allowance recovers, or
+/// until the newest applied bundle is [`MAX_TTL`] old and its epoch floor
+/// lapses; resetting the machine's state also clears it.
 pub const MAX_EPOCH_ADVANCE: u64 = 8;
 
-/// Each period of this many seconds between the newest bundle applied and a
-/// new one allows one more epoch of advance, so a machine that missed many
-/// rotations still catches up.
+/// Seconds for one epoch of spent allowance to come back.
 pub const EPOCH_ADVANCE_PERIOD: u64 = 24 * 3600;
 
 /// A machine's public keys, shareable as a single string.
@@ -326,9 +335,44 @@ pub struct ReplayGuard {
     /// cannot lift these revocations.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub revoked: BTreeSet<DeviceId>,
+    /// Epochs of the [`MAX_EPOCH_ADVANCE`] allowance spent and not yet
+    /// recovered. Zero means the whole allowance is available.
+    #[serde(default)]
+    pub epoch_advance_spent: u64,
+    /// The machine time from which spent allowance recovers, one epoch per
+    /// [`EPOCH_ADVANCE_PERIOD`].
+    #[serde(default)]
+    pub epoch_advance_counted_at: u64,
 }
 
-fn check_replay_guard(bundle: &Bundle, guard: &ReplayGuard, digest: [u8; 32]) -> Result<()> {
+/// The epoch allowance a guard holds at `now`: epochs spent and the time
+/// they recover from. Whole periods since the guard last counted are given
+/// back, and the part of a period not yet over is kept.
+fn recovered_epoch_advance(guard: &ReplayGuard, now: u64) -> (u64, u64) {
+    let periods = now.saturating_sub(guard.epoch_advance_counted_at) / EPOCH_ADVANCE_PERIOD;
+    let spent = guard
+        .epoch_advance_spent
+        .min(MAX_EPOCH_ADVANCE)
+        .saturating_sub(periods);
+    if spent == 0 {
+        (0, now.max(guard.epoch_advance_counted_at))
+    } else {
+        (
+            spent,
+            guard.epoch_advance_counted_at + periods * EPOCH_ADVANCE_PERIOD,
+        )
+    }
+}
+
+/// Checks `bundle` against what the machine already applied and returns the
+/// epoch allowance to store with it: epochs spent and the time they recover
+/// from.
+fn check_replay_guard(
+    bundle: &Bundle,
+    guard: &ReplayGuard,
+    digest: [u8; 32],
+    now: u64,
+) -> Result<(u64, u64)> {
     if let Some(expected_vault) = &guard.vault
         && *expected_vault != bundle.vault
     {
@@ -337,32 +381,37 @@ fn check_replay_guard(bundle: &Bundle, guard: &ReplayGuard, digest: [u8; 32]) ->
             bundle.vault
         )));
     }
+    let (spent, counted_at) = recovered_epoch_advance(guard, now);
+    // The epoch floor binds only while the bundle that set it could still be
+    // live. A bundle issued more than MAX_TTL after it is newer than anything
+    // that floor protects, and its issue time is capped at the machine's clock
+    // plus the allowed skew, so an inflated epoch cannot lock legitimate
+    // bundles out for longer.
+    let floor_is_live =
+        guard.epoch > 0 && bundle.issued_at <= guard.issued_at.saturating_add(MAX_TTL);
+    if !floor_is_live {
+        if guard.digest.is_none() && bundle.issued_at < guard.issued_at {
+            return Err(Error::Rollback(
+                "bundle is older than one already applied".into(),
+            ));
+        }
+        return Ok((spent, counted_at));
+    }
     if bundle.epoch < guard.epoch {
         return Err(Error::Rollback(
             "bundle epoch is older than one already applied".into(),
         ));
     }
-    // Once a machine has applied an epoch, a bundle may move it forward only
-    // by a bounded step, plus one epoch per elapsed period. The issue time is
-    // already capped at now plus the allowed skew, so the allowance tracks
-    // real time.
-    if guard.epoch > 0 {
-        let elapsed = bundle.issued_at.saturating_sub(guard.issued_at);
-        let limit = guard
-            .epoch
-            .saturating_add(MAX_EPOCH_ADVANCE)
-            .saturating_add(elapsed / EPOCH_ADVANCE_PERIOD);
-        if bundle.epoch > limit {
-            return Err(Error::Protocol(format!(
-                "bundle epoch {} is too far ahead of epoch {} already applied (at most {limit})",
-                bundle.epoch, guard.epoch
-            )));
-        }
-    }
-    if guard.epoch == 0 && guard.digest.is_none() && bundle.issued_at < guard.issued_at {
-        return Err(Error::Rollback(
-            "bundle is older than one already applied".into(),
-        ));
+    // The advance is rationed across bundles, so a chain of small steps cannot
+    // move the floor further than one large step.
+    let advance = bundle.epoch - guard.epoch;
+    let available = MAX_EPOCH_ADVANCE - spent;
+    if advance > available {
+        return Err(Error::Protocol(format!(
+            "bundle epoch {} is too far ahead of epoch {} already applied \
+             (at most {} more epochs for now)",
+            bundle.epoch, guard.epoch, available
+        )));
     }
     if bundle.epoch == guard.epoch {
         if bundle.issued_at < guard.issued_at {
@@ -376,7 +425,7 @@ fn check_replay_guard(bundle: &Bundle, guard: &ReplayGuard, digest: [u8; 32]) ->
             ));
         }
     }
-    Ok(())
+    Ok((spent + advance, counted_at))
 }
 
 /// A short-lived signed list of revoked device IDs for offline machine bundle
@@ -686,7 +735,8 @@ pub fn open_with_crl(
         return Err(Error::NotAuthorized("bundle has expired".into()));
     }
     let digest = bundle.digest();
-    check_replay_guard(bundle, &guard, digest)?;
+    let (epoch_advance_spent, epoch_advance_counted_at) =
+        check_replay_guard(bundle, &guard, digest, now)?;
     let ctx = bundle.context();
     let plain = machine.open(
         "bundle",
@@ -713,6 +763,8 @@ pub fn open_with_crl(
                 .collect(),
             crl_issued_at: guard.crl_issued_at,
             revoked: guard.revoked,
+            epoch_advance_spent,
+            epoch_advance_counted_at,
         },
     ))
 }
@@ -1476,99 +1528,161 @@ mod tests {
         assert!(open(&f.bundle_from_parent, &f.machine, &f.anchor, &cleared, 140).is_err());
     }
 
-    #[test]
-    fn bundle_epoch_cannot_jump_past_the_allowed_advance() {
-        let (_account, root, cert, issuer, anchor) = test_issuer();
-        let machine = DeviceKeys::generate();
-        let recipient = MachinePublic::of(&machine);
-        let env = BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://x".to_owned())]);
-        let vault = "at:space/did:plc:alice/academy.rawkode.dern.vault/prod";
-        let bundle_at = |epoch: u64, now: u64| {
+    struct EpochFixture {
+        issuer: LocalIdentity,
+        root: RootRecord,
+        cert: DeviceRecord,
+        anchor: TrustAnchor,
+        machine: DeviceKeys,
+        env: BTreeMap<String, String>,
+    }
+
+    impl EpochFixture {
+        fn new() -> Self {
+            let (_account, root, cert, issuer, anchor) = test_issuer();
+            Self {
+                issuer,
+                root,
+                cert,
+                anchor,
+                machine: DeviceKeys::generate(),
+                env: BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://x".to_owned())]),
+            }
+        }
+
+        fn bundle(&self, epoch: u64, now: u64) -> Bundle {
             seal(&SealBundle {
-                vault,
+                vault: "at:space/did:plc:alice/academy.rawkode.dern.vault/prod",
                 epoch,
-                env: &env,
-                issuer: &issuer,
-                issuer_root: &root,
-                issuer_device: &cert,
+                env: &self.env,
+                issuer: &self.issuer,
+                issuer_root: &self.root,
+                issuer_device: &self.cert,
                 issuer_chain: &[],
-                recipient: &recipient,
+                recipient: &MachinePublic::of(&self.machine),
                 now,
                 ttl: 60,
             })
             .unwrap()
-        };
-        let (_, applied) = open(
-            &bundle_at(3, 100),
-            &machine,
-            &anchor,
-            &ReplayGuard::default(),
-            110,
-        )
-        .unwrap();
+        }
+
+        fn open(&self, epoch: u64, issued_at: u64, guard: &ReplayGuard) -> Result<ReplayGuard> {
+            open(
+                &self.bundle(epoch, issued_at),
+                &self.machine,
+                &self.anchor,
+                guard,
+                issued_at + 10,
+            )
+            .map(|(_, next)| next)
+        }
+    }
+
+    #[test]
+    fn bundle_epoch_cannot_jump_past_the_allowed_advance() {
+        let f = EpochFixture::new();
+        let applied = f.open(3, 100, &ReplayGuard::default()).unwrap();
         assert_eq!(applied.epoch, 3);
 
         // An inflated epoch from a valid issuer is refused, so the guard stays
         // where legitimate bundles can still pass it.
         assert!(matches!(
-            open(&bundle_at(u64::MAX, 120), &machine, &anchor, &applied, 130),
+            f.open(u64::MAX, 120, &applied),
             Err(Error::Protocol(_))
         ));
         assert!(matches!(
-            open(
-                &bundle_at(3 + MAX_EPOCH_ADVANCE + 1, 120),
-                &machine,
-                &anchor,
-                &applied,
-                130
-            ),
+            f.open(3 + MAX_EPOCH_ADVANCE + 1, 120, &applied),
             Err(Error::Protocol(_))
         ));
 
-        // A legitimate advance within the bound is applied.
-        let (_, advanced) = open(
-            &bundle_at(3 + MAX_EPOCH_ADVANCE, 120),
-            &machine,
-            &anchor,
-            &applied,
-            130,
-        )
-        .unwrap();
+        // A legitimate advance within the allowance is applied.
+        let advanced = f.open(3 + MAX_EPOCH_ADVANCE, 120, &applied).unwrap();
         assert_eq!(advanced.epoch, 3 + MAX_EPOCH_ADVANCE);
 
-        // A machine offline for longer may catch up one more epoch per period.
+        // A machine offline for longer catches up one epoch per period.
         let later = 120 + 2 * EPOCH_ADVANCE_PERIOD;
-        let far = advanced.epoch + MAX_EPOCH_ADVANCE + 2;
-        let (_, caught_up) = open(
-            &bundle_at(far, later),
-            &machine,
-            &anchor,
-            &advanced,
-            later + 10,
-        )
-        .unwrap();
-        assert_eq!(caught_up.epoch, far);
+        let caught_up = f.open(advanced.epoch + 2, later, &advanced).unwrap();
         assert!(matches!(
-            open(
-                &bundle_at(far + MAX_EPOCH_ADVANCE + 1, later + 20),
-                &machine,
-                &anchor,
-                &caught_up,
-                later + 30
-            ),
+            f.open(caught_up.epoch + 1, later + 20, &caught_up),
             Err(Error::Protocol(_))
         ));
 
         // Older bundles are still refused.
         assert!(matches!(
-            open(
-                &bundle_at(3, later),
-                &machine,
-                &anchor,
-                &caught_up,
-                later + 10
-            ),
+            f.open(3, later, &caught_up),
             Err(Error::Rollback(_))
         ));
+    }
+
+    #[test]
+    fn a_chain_of_small_epoch_steps_cannot_exceed_the_allowance() {
+        let f = EpochFixture::new();
+        let mut guard = f.open(3, 100, &ReplayGuard::default()).unwrap();
+        // Every bundle in the chain is sealed at the same moment, each one a
+        // step ahead of the guard the previous one wrote.
+        for step in 1..=MAX_EPOCH_ADVANCE {
+            guard = f.open(3 + step, 110, &guard).unwrap();
+        }
+        assert_eq!(guard.epoch, 3 + MAX_EPOCH_ADVANCE);
+        assert!(matches!(
+            f.open(guard.epoch + 1, 110, &guard),
+            Err(Error::Protocol(_))
+        ));
+        // Bundles at the epoch reached are still applied.
+        let same = f.open(guard.epoch, 120, &guard).unwrap();
+        // A day later exactly one more epoch is allowed, not a fresh step.
+        let day = 120 + EPOCH_ADVANCE_PERIOD;
+        let next = f.open(same.epoch + 1, day, &same).unwrap();
+        assert!(matches!(
+            f.open(next.epoch + 1, day + 10, &next),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn an_inflated_first_epoch_lapses_after_the_longest_bundle_lifetime() {
+        let f = EpochFixture::new();
+        // The first bundle a fresh machine applies has nothing to be measured
+        // against, so its epoch is taken as given.
+        let inflated = f.open(u64::MAX, 100, &ReplayGuard::default()).unwrap();
+        assert_eq!(inflated.epoch, u64::MAX);
+
+        // While that bundle could still be live, lower epochs are refused.
+        assert!(matches!(
+            f.open(5, 100 + MAX_TTL, &inflated),
+            Err(Error::Rollback(_))
+        ));
+
+        // Once it cannot be, its epoch floor lapses and a legitimate bundle at
+        // the real epoch is applied, and the guard is measured from there.
+        let recovered = f.open(5, 101 + MAX_TTL, &inflated).unwrap();
+        assert_eq!(recovered.epoch, 5);
+        assert!(matches!(
+            f.open(4, 102 + MAX_TTL, &recovered),
+            Err(Error::Rollback(_))
+        ));
+        assert!(matches!(
+            f.open(u64::MAX, 102 + MAX_TTL, &recovered),
+            Err(Error::Protocol(_))
+        ));
+
+        // A bundle older than the one applied is still refused after the lapse.
+        assert!(matches!(
+            f.open(5, 100 + MAX_TTL, &recovered),
+            Err(Error::Rollback(_))
+        ));
+    }
+
+    #[test]
+    fn a_rotation_burst_past_the_allowance_recovers_when_the_floor_lapses() {
+        let f = EpochFixture::new();
+        let applied = f.open(3, 100, &ReplayGuard::default()).unwrap();
+        let burst = 3 + MAX_EPOCH_ADVANCE + 10;
+        assert!(matches!(
+            f.open(burst, 200, &applied),
+            Err(Error::Protocol(_))
+        ));
+        let recovered = f.open(burst, 101 + MAX_TTL, &applied).unwrap();
+        assert_eq!(recovered.epoch, burst);
     }
 }

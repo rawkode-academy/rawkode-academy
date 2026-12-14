@@ -82,6 +82,7 @@ run_fails certs.qnt certs witnessNoRootRotation 10 8
 run_holds rollback.qnt rollback safety 20 8
 run_fails rollback.qnt rollback witnessNoProgress 20 8
 run_fails rollback.qnt rollback witnessBundleNoProgress 20 8
+run_fails rollback.qnt rollback witnessBundleNoLapse 20 8
 
 run_holds travel.qnt travel safety 16 8
 run_fails travel.qnt travelWithoutPurge safety 16 8

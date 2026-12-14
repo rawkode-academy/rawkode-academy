@@ -218,7 +218,15 @@ fuzz_target!(|data: &[u8]| {
         bundle::open_with_crl(&b, &f.machine, &f.anchor, &guard, crl_opt, allowed_opt, now)
     {
         assert!(env_policy::validate_env(&env).is_ok());
-        assert!(next_guard.epoch >= guard.epoch);
+        // The epoch floor binds while the bundle that set it could be live,
+        // and the advance it allows is bounded; once it lapses, only a
+        // strictly newer bundle is applied.
+        if guard.epoch > 0 && b.issued_at <= guard.issued_at.saturating_add(bundle::MAX_TTL) {
+            assert!(next_guard.epoch >= guard.epoch);
+            assert!(next_guard.epoch - guard.epoch <= bundle::MAX_EPOCH_ADVANCE);
+        } else if next_guard.epoch < guard.epoch {
+            assert!(next_guard.issued_at > guard.issued_at);
+        }
         if next_guard.epoch == guard.epoch {
             assert!(next_guard.issued_at >= guard.issued_at);
         }
