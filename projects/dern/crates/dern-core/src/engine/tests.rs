@@ -4448,6 +4448,76 @@ async fn travel_mode_purges_excluded_vaults_blocks_access_and_resyncs_on_disable
 }
 
 #[tokio::test]
+async fn travel_mark_does_not_resurrect_a_vault_marked_unsafe_elsewhere() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let work_v = alice
+        .create_vault("Work", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    let travel_v = alice
+        .create_vault("Travel", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .set_vault_safe_for_travel(&work_v, true)
+        .await
+        .unwrap();
+
+    // Another device marks Work unsafe; this device's local policy is stale
+    // and still lists Work as safe.
+    let stale = alice.travel_status().await.unwrap();
+    alice
+        .set_vault_safe_for_travel(&work_v, false)
+        .await
+        .unwrap();
+    alice.trust().save_travel_state(&stale).await.unwrap();
+
+    alice
+        .set_vault_safe_for_travel(&travel_v, true)
+        .await
+        .unwrap();
+    let index = alice.sync_account_index().await.unwrap();
+    assert!(!index.vault_meta[work_v.as_str()].safe_for_travel);
+    assert!(index.vault_meta[travel_v.as_str()].safe_for_travel);
+
+    let report = alice.enable_travel_mode().await.unwrap();
+    assert!(report.purged_vaults.contains(&work_v));
+    assert!(!report.retained_vaults.contains(&work_v));
+}
+
+#[tokio::test]
+async fn enabling_travel_purges_a_vault_marked_unsafe_here_but_not_in_the_index() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let work_v = alice
+        .create_vault("Work", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    let travel_v = alice
+        .create_vault("Travel", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .set_vault_safe_for_travel(&work_v, true)
+        .await
+        .unwrap();
+    alice
+        .set_vault_safe_for_travel(&travel_v, true)
+        .await
+        .unwrap();
+
+    // Marking Work unsafe saved locally, but the index update never landed.
+    let mut local = alice.travel_status().await.unwrap();
+    local.policy.set_safe(&work_v, false);
+    alice.trust().save_travel_state(&local).await.unwrap();
+
+    let report = alice.enable_travel_mode().await.unwrap();
+    assert!(report.purged_vaults.contains(&work_v));
+    assert_eq!(report.retained_vaults, vec![travel_v]);
+}
+
+#[tokio::test]
 async fn team_audit_log_multi_member_verify_and_siem_export() {
     use crate::audit_log::{AuditAction, SiemAuditRecord};
 

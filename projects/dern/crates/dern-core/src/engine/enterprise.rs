@@ -272,12 +272,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         },
                         None => AccountIndex::default(),
                     };
+                    // Only seed vaults the index has no entry for: this
+                    // device's other flags may be stale, and must not undo a
+                    // vault marked unsafe on another device.
                     for safe_v in state.policy.safe_vaults() {
                         index
                             .vault_meta
                             .entry(safe_v.to_string())
-                            .or_default()
-                            .safe_for_travel = true;
+                            .or_insert_with(|| VaultMetaEntry {
+                                safe_for_travel: true,
+                                ..Default::default()
+                            });
                     }
                     index
                         .vault_meta
@@ -308,7 +313,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         {
             let index = serde_json::from_str::<AccountIndex>(raw)
                 .map_err(|e| Error::malformed("account index", e))?;
-            state.policy = TravelModePolicy::from_account_index(&index);
+            // A vault stays only if both the index and this device's own
+            // policy mark it safe, so a vault marked unsafe here whose index
+            // update never landed is still purged.
+            let synced = TravelModePolicy::from_account_index(&index);
+            state.policy = TravelModePolicy::from_safe_vaults(
+                state
+                    .policy
+                    .safe_vaults()
+                    .iter()
+                    .filter(|v| synced.is_safe(v))
+                    .cloned(),
+            );
         }
 
         let mut all_vaults = self.trust.known_vaults().await?;
