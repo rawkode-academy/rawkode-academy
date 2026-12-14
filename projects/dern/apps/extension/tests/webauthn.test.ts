@@ -282,28 +282,63 @@ describe("WebAuthn Passkey Interception, exclude/allowCredentials & Hardware Fal
     expect(held).toBe(notHeld);
   });
 
-  it("leaves create() without user activation to the browser, in the hook and in the bridge", async () => {
-    const { dom, win, origCreate, userActivation } = setupWebAuthnDom();
+  it("lets a top-level create() without user activation reach Dern, as browsers allow", async () => {
+    const { win, origCreate, userActivation } = setupWebAuthnDom();
     userActivation.isActive = false;
     installMainWorldWebAuthnHook(win);
     const requests: unknown[] = [];
     win.addEventListener("__dern_webauthn_req_v1__", (ev) => requests.push((ev as CustomEvent).detail));
 
-    const cred = await win.navigator.credentials.create(createOptions);
-    expect(cred).toEqual({ id: "hw-cred-create", type: "public-key" });
+    const abort = new AbortController();
+    const pending = win.navigator.credentials.create({ ...createOptions, signal: abort.signal });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(requests).toHaveLength(1);
+    expect(origCreate).not.toHaveBeenCalled();
+    abort.abort();
+    await expect(pending).rejects.toThrow(/aborted/i);
+  });
+
+  it("leaves a nested frame's create() without user activation to the browser, in the hook and in the bridge", async () => {
+    const dom = new JSDOM(`<!doctype html><html><body><iframe id="pay"></iframe></body></html>`, {
+      url: "https://github.com/"
+    });
+    const frameWindow = (dom.window.document.getElementById("pay") as HTMLIFrameElement)
+      .contentWindow as unknown as Window;
+    const { origCreate } = stubCredentials(frameWindow);
+    Object.defineProperty(frameWindow.navigator, "userActivation", {
+      configurable: true,
+      value: { isActive: false }
+    });
+    Object.defineProperty(frameWindow.document, "featurePolicy", {
+      configurable: true,
+      value: { allowsFeature: () => true }
+    });
+    class FakeIntersectionObserver {}
+    class FakeIntersectionObserverEntry {}
+    Object.defineProperty(FakeIntersectionObserverEntry.prototype, "isVisible", { value: false });
+    Object.assign(frameWindow, {
+      IntersectionObserver: FakeIntersectionObserver,
+      IntersectionObserverEntry: FakeIntersectionObserverEntry
+    });
+    installMainWorldWebAuthnHook(frameWindow);
+    const requests: unknown[] = [];
+    frameWindow.addEventListener("__dern_webauthn_req_v1__", (ev) => requests.push((ev as CustomEvent).detail));
+
+    const cred = await frameWindow.navigator.credentials.create(createOptions);
+    expect(cred).toEqual({ id: "native-create", type: "public-key" });
     expect(origCreate).toHaveBeenCalledTimes(1);
     expect(requests).toHaveLength(0);
 
     // A page that dispatches the bridge event itself gets the same answer.
-    const ui = new ClosedShadowUi(dom.window.document, win, { requireTrustedEvent: false });
+    const ui = new ClosedShadowUi(frameWindow.document, frameWindow, { requireTrustedEvent: false });
     const backend: WebAuthnBackendClient = {
       lookupPasskeysForRp: vi.fn().mockResolvedValue({ locked: false, options: [] }),
       createPasskey: vi.fn(),
       getPasskeyAssertion: vi.fn()
     };
-    const bridge = new IsolatedWebAuthnBridge(win, ui, backend);
+    const bridge = new IsolatedWebAuthnBridge(frameWindow, ui, backend);
     const replies: unknown[] = [];
-    win.addEventListener("__dern_webauthn_res_v1__:forged", (ev) => replies.push((ev as CustomEvent).detail));
+    frameWindow.addEventListener("__dern_webauthn_res_v1__:forged", (ev) => replies.push((ev as CustomEvent).detail));
     await bridge.handleBridgeRequest({
       requestId: "forged",
       op: "create",

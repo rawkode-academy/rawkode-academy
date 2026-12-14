@@ -97,10 +97,13 @@ function isTopLevelFrame(win: Window): boolean {
  *
  * The native API refuses calls from nested frames that their embedder has not
  * delegated `publickey-credentials-get` / `publickey-credentials-create` to,
- * and refuses `create()` without transient user activation. Dern's hook
- * replaces the native API, so it must apply the same rules: when they are not
- * met, the call goes to the browser, which enforces them. Fails closed (to the
- * browser) when the frame's policy or activation cannot be read.
+ * and refuses a nested frame's `create()` without transient user activation.
+ * Dern's hook replaces the native API, so it must apply the same rules: when
+ * they are not met, the call goes to the browser, which enforces them. Fails
+ * closed (to the browser) when the frame's policy or activation cannot be read.
+ * A top-level `create()` needs no activation (a page may register a passkey
+ * after an await, or upgrade a password sign-in to a passkey); Dern's sheet
+ * still waits for the user's click.
  *
  * In a nested frame Dern's sheet also needs the browser to report whether it is
  * visible: the frame cannot see an embedder that makes it transparent or covers
@@ -123,11 +126,11 @@ export function dernMayHandleWebAuthn(win: Window, op: "create" | "get"): boolea
     }
     if (!delegated) return false;
     if (!browserReportsVisibility(win)) return false;
-  }
-  if (op === "create") {
-    const activation = (win.navigator as Navigator & { userActivation?: { isActive?: boolean } })
-      .userActivation;
-    if (activation?.isActive !== true) return false;
+    if (op === "create") {
+      const activation = (win.navigator as Navigator & { userActivation?: { isActive?: boolean } })
+        .userActivation;
+      if (activation?.isActive !== true) return false;
+    }
   }
   return true;
 }
