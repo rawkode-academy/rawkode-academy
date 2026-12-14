@@ -99,9 +99,10 @@ let _playInputsStep = {
 		"""
 	}
 
-// Third-party actions in the playRelease job run beside the upload signing key
-// and the Play publisher credentials, so they are pinned to full commit SHAs
-// rather than mutable tags or branches. Bump the SHA and the version comment
+// Every action in the playRelease job runs beside the upload signing key and
+// the Play publisher credentials, so each is pinned to a full commit SHA rather
+// than a mutable tag or branch, and the pipeline sets requirePinnedActions so
+// `cuenv sync ci` refuses an unpinned one. Bump the SHA and the version comment
 // together.
 let _flutterSetupStep = {
 	name: "Setup Flutter"
@@ -117,7 +118,7 @@ let _flutterSetupStep = {
 
 let _javaSetupStep = {
 	name: "Setup Java 17"
-	uses: "actions/setup-java@v5"
+	uses: "actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961" // v5.7.0
 	with: {
 		distribution:   "temurin"
 		"java-version": "17"
@@ -186,6 +187,13 @@ ci: pipelines: {
 	// environment (ci.github.environment on the task).
 	playRelease: {
 		mode: "expanded"
+		provider: github: {
+			requirePinnedActions: true
+			pins: "actions/checkout": {
+				ref: "3d3c42e5aac5ba805825da76410c181273ba90b1"
+				tag: "v7.0.1"
+			}
+		}
 		concurrency: {
 			group:            "dern-play-release"
 			cancelInProgress: false
@@ -364,7 +372,7 @@ tasks: {
 				after: [{
 					name: "Upload signed Android App Bundle"
 					if:   "always()"
-					uses: "actions/upload-artifact@v4"
+					uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" // v4.6.2
 					with: {
 						name:                "dern-play-release-aab"
 						path:                "projects/dern/apps/flutter/build/app/outputs/bundle/release/app-release.aab"
