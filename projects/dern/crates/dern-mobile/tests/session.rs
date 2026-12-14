@@ -650,6 +650,94 @@ async fn the_listener_fires_once_per_lock_for_every_reason_and_may_call_back() {
     assert_eq!(recorder.reasons().len(), every.len() + 1);
 }
 
+/// Each trigger Rust has for a lock calls the listener exactly once, with
+/// its own reason, however many calls follow it. `SleepJump`, `Quit` and
+/// `AccountReset` have no Rust trigger: the app reports them through
+/// `lock_with_reason` (above). `Purge` comes from `purge_pds_and_reset`,
+/// which needs a PDS: `a_session_purge_and_reset_tells_the_listener_purge_once`
+/// in `src/lib.rs` drives it against a mock one.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_real_trigger_tells_the_listener_once() {
+    let dir = tempfile::tempdir().unwrap();
+    enrolled(dir.path()).await;
+
+    async fn after(
+        dir: &tempfile::TempDir,
+        trigger: impl AsyncFnOnce(&DernClient, &ManualClock),
+    ) -> Vec<LockReason> {
+        let clock = Arc::new(ManualClock::new());
+        let client = DernClient::with_session_clock(home_of(dir), app(), clock.clone());
+        let recorder = listen(&client);
+        client.unlock(key()).await.unwrap();
+        trigger(&client, &clock).await;
+        // Whatever comes next sees it locked and locks nothing again.
+        assert_eq!(client.status().await, DeviceStatus::Locked);
+        assert!(client.account().await.is_err());
+        client.record_activity().await;
+        client.app_foregrounded().await;
+        let _ = client.session_state().await;
+        recorder.reasons()
+    }
+
+    assert_eq!(
+        after(&dir, async |client, _| client.lock().await).await,
+        vec![LockReason::Explicit]
+    );
+    assert_eq!(
+        after(&dir, async |client, _| client.os_locked().await).await,
+        vec![LockReason::OsLocked]
+    );
+    assert_eq!(
+        after(&dir, async |client, _| client.system_sleep().await).await,
+        vec![LockReason::Sleep]
+    );
+    assert_eq!(
+        after(&dir, async |client, _| client.app_backgrounded().await).await,
+        vec![LockReason::Background]
+    );
+    // The lazy check on the next call.
+    assert_eq!(
+        after(&dir, async |client, clock| {
+            clock.advance(300);
+            let _ = client.status().await;
+        })
+        .await,
+        vec![LockReason::Idle]
+    );
+    // An extension's session the main app may not take over.
+    assert_eq!(
+        after(&dir, async |client, _| {
+            client.lock().await;
+            client.app_backgrounded().await;
+            client
+                .unlock_from(key(), UnlockOrigin::Extension)
+                .await
+                .unwrap();
+            client.app_foregrounded().await;
+        })
+        .await,
+        vec![LockReason::Explicit, LockReason::Background]
+    );
+    // Tightening the policy below the time already idle.
+    assert_eq!(
+        after(&dir, async |client, clock| {
+            clock.advance(120);
+            client
+                .set_session_policy(
+                    SessionPolicy {
+                        idle_ttl_secs: 60,
+                        background_grace_secs: 0,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        })
+        .await,
+        vec![LockReason::Idle]
+    );
+}
+
 #[tokio::test]
 async fn loosening_the_policy_needs_reauthentication_and_the_policy_survives_a_lock() {
     let dir = tempfile::tempdir().unwrap();

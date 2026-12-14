@@ -3689,8 +3689,35 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // end-to-end enrolled purge, DID confirmation, local wipe, and immediate re-init
     async fn enrolled_purge_pds_and_reset_wipes_pds_local_state_and_allows_reinit() {
+        let reasons = purge_pds_and_reset_end_to_end(false).await;
+        // A legacy client tells no listener: its app locks on its own.
+        assert_eq!(reasons, Vec::<LockReason>::new());
+    }
+
+    /// The real purge-and-reset trigger, on a `with_session` client, runs
+    /// the lock fan-out once and tells the listener `Purge`, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_purge_and_reset_tells_the_listener_purge_once() {
+        let reasons = purge_pds_and_reset_end_to_end(true).await;
+        assert_eq!(reasons, vec![LockReason::Purge]);
+    }
+
+    /// Records every lock reason it is told.
+    #[derive(Default)]
+    struct LockReasons(std::sync::Mutex<Vec<LockReason>>);
+
+    impl LockListener for LockReasons {
+        fn on_locked(&self, reason: LockReason) {
+            self.0.lock().unwrap().push(reason);
+        }
+    }
+
+    /// Purges an enrolled account end to end against a mock PDS, on a
+    /// client made with `with_session` when `session`, else with `new`.
+    /// Returns the lock reasons its listener was told.
+    #[allow(clippy::too_many_lines)] // end-to-end enrolled purge, DID confirmation, local wipe, and immediate re-init
+    async fn purge_pds_and_reset_end_to_end(session: bool) -> Vec<LockReason> {
         let did_a = "did:plc:alicepurgeaaaaaaaaaaaaaa";
         let did_b = "did:plc:bobbbbbbbbbbbbbbbbbbbbbb";
         let (base, state) = spawn_mock_pds(did_a).await;
@@ -3700,7 +3727,21 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let home = dir.path().to_string_lossy().into_owned();
+        let client = if session {
+            DernClient::with_session_clock(
+                home,
+                SessionConfiguration {
+                    policy_default: None,
+                    process: SessionProcess::App,
+                },
+                Arc::new(dern_session::ManualClock::new()),
+            )
+        } else {
+            DernClient::new(home)
+        };
+        let listener = Arc::new(LockReasons::default());
+        client.register_lock_listener(listener.clone());
         let prot = pass("pass");
         let mut contents = client.keyring(&prot).unwrap().load().unwrap();
         let dev = DeviceKeys::generate();
@@ -3826,6 +3867,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(reinit_engine.identity().did, did_a);
+        listener.0.lock().unwrap().clone()
     }
 
     #[tokio::test]
