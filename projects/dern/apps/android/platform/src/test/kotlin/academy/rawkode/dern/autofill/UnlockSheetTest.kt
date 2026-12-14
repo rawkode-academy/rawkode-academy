@@ -107,6 +107,15 @@ class UnlockSheetTest {
         assertFalse(passphrase.isSaveEnabled)
     }
 
+    @Test fun noSheetInputIsSavedIntoTheInstanceState() {
+        val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
+        val colors = SheetColors(activity)
+        val loginName = labeledInput(activity, colors, "Username", initialValue = "alice")
+        val password = labeledInput(activity, colors, "Password", isPassword = true)
+        assertFalse(loginName.editText.isSaveEnabled)
+        assertFalse(password.editText.isSaveEnabled)
+    }
+
     @Test fun theSheetWindowAndRootAreHardened() {
         val sheet = inflateUnlockSheet(FakeUnlocker())
         val window = sheet.activity.window

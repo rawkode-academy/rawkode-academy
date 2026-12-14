@@ -515,9 +515,10 @@ internal fun labeledInput(
         setBackgroundColor(Color.TRANSPARENT)
         isSingleLine = true
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        // A secret never goes into the saved instance state, where it would
-        // outlive the sheet in the activity's saved bundle.
-        if (isPassword) isSaveEnabled = false
+        // No sheet input goes into the saved instance state, where it would
+        // outlive the sheet in the activity's saved bundle: a secret never,
+        // and a login name or site names the account it belongs to.
+        isSaveEnabled = false
         applySheetInputConfiguration(isPassword, passwordVisible = false, submitsOnDone = onDone != null)
         setPadding(0, dp(context, 10), dp(context, 6), dp(context, 10))
         addTextChangedListener(
