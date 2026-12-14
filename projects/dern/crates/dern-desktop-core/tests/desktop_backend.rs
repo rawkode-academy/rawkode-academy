@@ -2840,3 +2840,129 @@ async fn unlock_rig_without_hook(backend: &DesktopBackend) {
     backend.set_release_hook(None);
     unlock_rig(backend).await;
 }
+
+/// A factory whose Secret Service key no longer opens the keyring, as after
+/// the key was replaced in the user's keyring.
+struct StaleSecretServiceFactory {
+    inner: Arc<dyn DesktopFactory>,
+}
+
+#[async_trait::async_trait]
+impl DesktopFactory for StaleSecretServiceFactory {
+    fn keyring_info(&self) -> dern_desktop_core::state::Result<(bool, Option<String>)> {
+        self.inner.keyring_info()
+    }
+
+    fn available_protectors(&self) -> Vec<ProtectorKind> {
+        self.inner.available_protectors()
+    }
+
+    async fn unlock(
+        &self,
+        input: &UnlockInput,
+        profile_did: Option<&str>,
+    ) -> dern_desktop_core::state::Result<UnlockedSession> {
+        if let UnlockInput::SystemProtector {
+            protector: ProtectorKind::SecretService,
+        } = input
+        {
+            return Err(DesktopError::Unauthorized(
+                "the Secret Service key does not open the keyring".into(),
+            ));
+        }
+        self.inner.unlock(input, profile_did).await
+    }
+}
+
+/// Five wrong secrets are free; the sixth waits, the right secret included,
+/// and deleting the attempts file does not end the wait in this process.
+async fn assert_the_sixth_wrong_secret_waits(rig: &TestRig, wrong: impl Fn() -> UnlockInput) {
+    for attempt in 1..=dern_session::attempts::FREE_ATTEMPTS {
+        let refused = rig.backend.unlock(wrong(), None, None).await;
+        assert!(
+            matches!(refused, Err(DesktopError::Unauthorized(_))),
+            "attempt {attempt}: {refused:?}"
+        );
+    }
+    let attempts_file = rig.tmp.path().join("unlock-attempts.json");
+    assert!(attempts_file.exists(), "the count is persisted");
+
+    assert!(matches!(
+        rig.backend.unlock(wrong(), None, None).await,
+        Err(DesktopError::TooManyAttempts(wait)) if wait == dern_session::attempts::FIRST_DELAY_SECS
+    ));
+    assert!(matches!(
+        unlock_rig_result(&rig.backend).await,
+        Err(DesktopError::TooManyAttempts(_))
+    ));
+
+    std::fs::remove_file(&attempts_file).expect("delete the attempts file");
+    assert!(matches!(
+        unlock_rig_result(&rig.backend).await,
+        Err(DesktopError::TooManyAttempts(_))
+    ));
+
+    // Once the wait has passed on the boot clock, the right secret unlocks
+    // and clears the count.
+    rig.clock.advance(Duration::from_secs(
+        dern_session::attempts::FIRST_DELAY_SECS,
+    ));
+    unlock_rig(&rig.backend).await;
+    assert!(!attempts_file.exists());
+}
+
+#[tokio::test]
+async fn a_sixth_wrong_passphrase_waits() {
+    let rig = build_rig().await;
+    assert_the_sixth_wrong_secret_waits(&rig, || UnlockInput::Passphrase {
+        passphrase: "wrong-passphrase".into(),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sixth_wrong_secret_service_key_waits() {
+    let rig = build_rig_with(|inner| Arc::new(StaleSecretServiceFactory { inner })).await;
+    assert_the_sixth_wrong_secret_waits(&rig, || UnlockInput::SystemProtector {
+        protector: ProtectorKind::SecretService,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_wait_survives_a_new_backend() {
+    let rig = build_rig().await;
+    for _ in 0..dern_session::attempts::FREE_ATTEMPTS {
+        let _ = rig
+            .backend
+            .unlock(
+                UnlockInput::Passphrase {
+                    passphrase: "wrong-passphrase".into(),
+                },
+                None,
+                None,
+            )
+            .await;
+    }
+    // A restarted app reads the persisted count from the same home.
+    let restarted = DesktopBackend::with_components(
+        rig.tmp.path(),
+        Arc::new(InMemoryDesktopFactory::new(
+            "desktop-passphrase",
+            KeyringContents::fresh(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )),
+        Arc::clone(&rig.clock) as Arc<dyn ClockSource>,
+        Arc::new(DesktopClipboard::new(
+            Arc::new(MockClipboardBackend::new()),
+            Arc::clone(&rig.clock) as Arc<dyn ClockSource>,
+        )),
+        Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
+        Duration::from_secs(600),
+    );
+    assert!(matches!(
+        unlock_rig_result(&restarted).await,
+        Err(DesktopError::TooManyAttempts(_))
+    ));
+}

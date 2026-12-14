@@ -12,6 +12,7 @@
 //! crate. What crosses to a UI is a DTO from [`state`], with secret fields
 //! masked unless one is revealed on request.
 
+pub mod attempts;
 pub mod backend;
 pub mod clipboard;
 pub mod clock;

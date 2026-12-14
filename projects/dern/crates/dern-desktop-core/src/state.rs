@@ -25,6 +25,10 @@ pub enum DesktopError {
     /// Vault / keyring is currently locked.
     #[error("vault is locked")]
     Locked,
+    /// Too many wrong secrets in a row: the next unlock must wait this many
+    /// seconds.
+    #[error("too many unlock attempts; try again in {0}s")]
+    TooManyAttempts(u64),
     /// Item, vault, profile, or resource was not found.
     #[error("not found: {0}")]
     NotFound(String),

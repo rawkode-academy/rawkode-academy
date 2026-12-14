@@ -99,6 +99,7 @@ use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::attempts::{FileAttemptStore, UnlockAttempts, is_wrong_secret};
 use crate::clipboard::DesktopClipboard;
 use crate::clock::{BootClockSource, moment};
 use crate::state::{
@@ -1785,6 +1786,12 @@ pub struct DesktopBackend {
     /// Bumped by every lock, under the session mutex: work that started
     /// before a lock cannot release a secret or install an unlock after it.
     generation: Arc<Generation>,
+    /// The wrong-secret limiter, kept for the backend's life so deleting
+    /// its file does not reset the count.
+    unlock_attempts: UnlockAttempts,
+    /// Runs unlocks one at a time, so guesses sent in parallel are counted
+    /// one by one.
+    unlock_gate: Mutex<()>,
     last_lock_reason: Arc<Mutex<Option<LockReasonDto>>>,
     lock_trigger: LockTrigger,
     last_trigger_seq: Mutex<u64>,
@@ -1829,8 +1836,11 @@ impl DesktopBackend {
         approvals: Arc<ApprovalCoordinator>,
         idle_ttl: Duration,
     ) -> Self {
+        let home = home.into();
         Self {
-            home: home.into(),
+            unlock_attempts: UnlockAttempts::new(FileAttemptStore::in_home(&home)),
+            unlock_gate: Mutex::new(()),
+            home,
             factory,
             clock,
             clipboard,
@@ -2225,9 +2235,25 @@ impl DesktopBackend {
         profile_did: Option<String>,
         idle_ttl_secs: Option<u64>,
     ) -> Result<DesktopStatusDto> {
+        let _gate = self.unlock_gate.lock().await;
         let _ = self.check_auto_lock().await;
+        // Every protector counts: a wrong FIDO2 PIN or a Secret Service key
+        // that no longer opens the keyring waits like a wrong passphrase.
+        let wait = self.unlock_attempts.wait_remaining(moment(&*self.clock));
+        if wait > 0 {
+            return Err(DesktopError::TooManyAttempts(wait));
+        }
         let guard = self.generation.start();
-        let session = self.factory.unlock(&input, profile_did.as_deref()).await?;
+        let session = match self.factory.unlock(&input, profile_did.as_deref()).await {
+            Ok(session) => session,
+            Err(error) => {
+                if is_wrong_secret(&error) {
+                    self.unlock_attempts.record_failure(moment(&*self.clock));
+                }
+                return Err(error);
+            }
+        };
+        self.unlock_attempts.reset();
         self.activate_session(guard, session, idle_ttl_secs).await
     }
 
