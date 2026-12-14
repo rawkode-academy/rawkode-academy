@@ -235,6 +235,9 @@ pub(crate) struct Session {
     screen_capture_allowed: AtomicBool,
     /// Wakes the idle task to look at the deadline again.
     wake: tokio::sync::Notify,
+    /// How many times the idle task has woken, so tests can show it parks.
+    #[cfg(feature = "test-support")]
+    pub(crate) idle_task_turns: std::sync::atomic::AtomicU64,
     /// Set when the client goes away, so the idle task ends.
     closed: AtomicBool,
 }
@@ -251,6 +254,8 @@ impl Session {
             machine: std::sync::Mutex::new(dern_session::SessionState::new(policy_default)),
             screen_capture_allowed: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            idle_task_turns: std::sync::atomic::AtomicU64::new(0),
             closed: AtomicBool::new(false),
         }
     }
@@ -265,6 +270,15 @@ impl Session {
 
     fn now(&self) -> Moment {
         self.clock.now()
+    }
+
+    /// Checks the deadline without waking the idle task. A poll moves no
+    /// deadline, and a poll that decides to lock wakes the task through
+    /// [`Self::locked`]; waking it here would make the idle task, which
+    /// polls on every turn, wake itself forever.
+    pub(crate) fn poll(&self) -> Decision {
+        let now = self.now();
+        self.machine().poll(now)
     }
 
     /// Runs one event through the machine and wakes the idle task, which
@@ -336,9 +350,12 @@ async fn idle_task(client: Weak<DernClient>, session: Arc<Session>) {
                 }
             }
         }
+        #[cfg(feature = "test-support")]
+        session.idle_task_turns.fetch_add(1, Ordering::Relaxed);
         let Some(client) = client.upgrade() else {
             return;
         };
+        // Polls without waking itself: see `Session::poll`.
         drop(client.unlocked_guard().await);
     }
 }

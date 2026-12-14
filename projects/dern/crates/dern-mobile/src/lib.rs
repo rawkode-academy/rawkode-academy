@@ -1497,7 +1497,7 @@ impl DernClient {
         let Some(session) = &self.session else {
             return guard;
         };
-        match session.decide(dern_session::SessionState::poll) {
+        match session.poll() {
             dern_session::Decision::LockNow(reason) => {
                 self.lock_holding(guard, reason).await;
                 self.unlocked.lock().await

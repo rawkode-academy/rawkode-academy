@@ -22,6 +22,17 @@ impl DernClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
+
+    /// How many times the idle task of a client made with
+    /// [`DernClient::with_session`] has woken; 0 for a legacy client.
+    #[must_use]
+    pub fn idle_task_turns(&self) -> u64 {
+        self.session.as_ref().map_or(0, |session| {
+            session
+                .idle_task_turns
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
 }
 
 /// Asks `listener` to approve a set-up pairing code the way device set-up

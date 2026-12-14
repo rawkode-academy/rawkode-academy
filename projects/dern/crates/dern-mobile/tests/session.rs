@@ -210,6 +210,59 @@ async fn the_idle_task_locks_with_no_call_arriving() {
     assert_eq!(client.status().await, DeviceStatus::Locked);
 }
 
+/// Lets every task that is ready run, many times over.
+async fn let_tasks_run() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn the_idle_task_parks_between_events() {
+    let dir = tempfile::tempdir().unwrap();
+    enrolled(dir.path()).await;
+    let clock = Arc::new(ManualClock::new());
+    let client = DernClient::with_session_clock(home_of(&dir), app(), clock.clone());
+    // Timers only move when nothing can run, so a task that keeps waking
+    // itself shows up as turns while the test yields.
+    tokio::time::pause();
+    let parked = |client: &DernClient| client.idle_task_turns();
+
+    // Locked: calls poll the deadline, and polling must not wake the task.
+    let_tasks_run().await;
+    let before = parked(&client);
+    for _ in 0..20 {
+        assert_eq!(client.status().await, DeviceStatus::Locked);
+    }
+    let_tasks_run().await;
+    assert!(
+        parked(&client) <= before + 1,
+        "the idle task kept waking while locked: {} turns after {before}",
+        parked(&client)
+    );
+
+    // Unlocked: the unlock wakes it once to read the new deadline, then it
+    // sleeps on its timer.
+    client.unlock(key()).await.unwrap();
+    let_tasks_run().await;
+    let before = parked(&client);
+    for _ in 0..20 {
+        client.account().await.unwrap();
+    }
+    let_tasks_run().await;
+    assert!(
+        parked(&client) <= before + 1,
+        "the idle task kept waking while unlocked: {} turns after {before}",
+        parked(&client)
+    );
+
+    // Activity moves the deadline: each report wakes it at most once.
+    let before = parked(&client);
+    client.record_activity().await;
+    let_tasks_run().await;
+    assert!(parked(&client) <= before + 2);
+}
+
 #[tokio::test]
 async fn a_new_client_on_the_same_home_starts_locked() {
     let dir = tempfile::tempdir().unwrap();
