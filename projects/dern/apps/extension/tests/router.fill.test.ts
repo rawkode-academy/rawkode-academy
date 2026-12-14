@@ -101,6 +101,9 @@ function createRouter(now: () => number = () => 1_000): ExtensionBackgroundRoute
         return { status: "searchResults", items: items.map(searchResult) } as AgentResponse;
       }
       if (req.op === "getItem") {
+        if (req.name_or_id === "agent-times-out") {
+          throw new AgentProtocolError("internal", "NMH request timed out reading agent-times-out");
+        }
         const found = items.find((i) => i.itemId === req.name_or_id);
         if (!found) throw new AgentProtocolError("notFound", `item ${req.name_or_id} not found`);
         return { status: "item", ...found } as AgentResponse;
@@ -201,5 +204,24 @@ describe("Background fill releases", () => {
     );
     router.clearTabSaves(3);
     await expect(request("home")).rejects.toThrow(/not available to this origin/i);
+  });
+
+  it("reports agent failures as themselves, not as an unavailable item, and without the item", async () => {
+    const router = createRouter();
+    for (const kind of ["bg.getItemForFill", "bg.getTotpForFill"] as const) {
+      let failure: unknown = null;
+      try {
+        await router.handleMessage(
+          { kind, vault: "v1", itemId: "agent-times-out", pageUrl: "https://bank.example/login" },
+          { ...evilFrame, senderUrl: "https://bank.example/login" }
+        );
+      } catch (err) {
+        failure = err;
+      }
+      expect(failure).toBeInstanceOf(AgentProtocolError);
+      expect((failure as AgentProtocolError).code).toBe("internal");
+      expect((failure as Error).message).not.toMatch(/not available to this origin/i);
+      expect((failure as Error).message).not.toContain("agent-times-out");
+    }
   });
 });

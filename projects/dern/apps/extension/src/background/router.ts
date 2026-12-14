@@ -226,6 +226,25 @@ export class ExtensionBackgroundRouter {
     return resp;
   }
 
+  /**
+   * Reads an item a frame asked to fill. A missing item, or one the agent will
+   * not give out, is `null`, so the caller reports it like an item bound to
+   * another origin. Any other failure (a locked agent, a dropped connection) is
+   * not about the item and is reported as itself, by its code only: the
+   * agent's message may name the item.
+   */
+  private async getItemDetailForFrame(vault: string, itemId: string): Promise<ItemDetail | null> {
+    try {
+      return await this.getItemDetail(vault, itemId);
+    } catch (err) {
+      const code = err instanceof AgentProtocolError ? err.code : "internal";
+      if (code === "notFound" || code === "invalidRequest" || code === "unauthorized") {
+        return null;
+      }
+      throw new AgentProtocolError(code, `Dern could not read the item to fill (${code})`);
+    }
+  }
+
   private async listVaultsInternal(): Promise<VaultSummary[]> {
     const resp = await this.client.call({ op: "listVaults" });
     if (resp.status !== "vaults") {
@@ -559,7 +578,7 @@ export class ExtensionBackgroundRouter {
         // A missing item and an item bound to another origin fail with the same
         // message, which names neither the item nor its vault, so a frame cannot
         // use the error to test which items exist.
-        const detail = await this.getItemDetail(msg.vault, msg.itemId).catch(() => null);
+        const detail = await this.getItemDetailForFrame(msg.vault, msg.itemId);
         if (!detail) {
           throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
         }
@@ -580,7 +599,7 @@ export class ExtensionBackgroundRouter {
           throw new AgentProtocolError("unauthorized", iso.reason);
         }
         await this.ensureUnlockedAndPaired();
-        const detail = await this.getItemDetail(msg.vault, msg.itemId).catch(() => null);
+        const detail = await this.getItemDetailForFrame(msg.vault, msg.itemId);
         if (!detail || !matchesItemForOrigin(iso.page.hrefWithoutHash, detail)) {
           throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
         }
