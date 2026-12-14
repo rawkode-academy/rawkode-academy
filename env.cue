@@ -109,6 +109,13 @@ _ciInfisicalInfrastructure?: true
 let _infisicalIdentity = "${{ endsWith(github.workflow, '-infrastructure-apply') && vars.INFISICAL_READ_WRITE_IDENTITY_ID || endsWith(github.workflow, '-infrastructure-plan') && vars.INFISICAL_READ_ONLY_IDENTITY_ID || vars.INFISICAL_MACHINE_IDENTITY_ID }}"
 let _infisicalOidcTasks = (c.#InfisicalOidc & {#identityId: _infisicalIdentity}).tasks
 
+// A project outside the Bun workspace sets _ciSkipBunWorkspace, so its jobs
+// don't run `bun install` for the whole repository. cuenv still detects the
+// root bun.lock for a project the workspace excludes, so without this flag
+// every job would install the workspace's packages and run their install
+// scripts, including jobs that hold release secrets.
+_ciSkipBunWorkspace?: true
+
 ci: providers: ["github"]
 
 // Pull request jobs run code anyone with write access can change, so their
@@ -121,7 +128,9 @@ ci: pipelines: pullRequest?: provider: github: permissions: {
 }
 ci: contributors: [
 	_NamespaceNix,
-	c.#BunWorkspace,
+	if _ciSkipBunWorkspace == _|_ {
+		c.#BunWorkspace
+	},
 	c.#CuenvRelease,
 	c.#OnePassword,
 	if _ciInfisicalOidc != _|_ {

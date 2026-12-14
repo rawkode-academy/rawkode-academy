@@ -26,6 +26,10 @@ _dernSecret: _infisicalSecret & {secretPath: "/projects/dern"}
 // tokens: no context resolves CLOUDFLARE_API_TOKEN for any Dern task.
 _ownCloudflareToken: true
 
+// Dern is outside the Bun workspace (the root package.json excludes it) and no
+// task uses Bun, so its jobs skip the workspace's `bun install`.
+_ciSkipBunWorkspace: true
+
 let _t = tasks
 
 let _rust = [
