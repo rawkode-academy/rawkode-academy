@@ -278,6 +278,13 @@ typedef void (*UniffiCallbackInterfaceRecoveryProviderMethod0)(uint64_t, RustBuf
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOCK_LISTENER_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOCK_LISTENER_METHOD0
+typedef void (*UniffiCallbackInterfaceLockListenerMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_SPONSOR_LISTENER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_SPONSOR_LISTENER_METHOD0
 typedef void (*UniffiCallbackInterfaceSponsorListenerMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
@@ -321,6 +328,15 @@ typedef struct UniffiVTableCallbackInterfaceRecoveryProvider {
 } UniffiVTableCallbackInterfaceRecoveryProvider;
 
 #endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LOCK_LISTENER
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LOCK_LISTENER
+typedef struct UniffiVTableCallbackInterfaceLockListener {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceLockListenerMethod0 _Nonnull onLocked;
+} UniffiVTableCallbackInterfaceLockListener;
+
+#endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_SPONSOR_LISTENER
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_SPONSOR_LISTENER
 typedef struct UniffiVTableCallbackInterfaceSponsorListener {
@@ -344,6 +360,11 @@ void uniffi_dern_mobile_fn_free_dernclient(uint64_t handle, RustCallStatus *_Non
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CONSTRUCTOR_DERNCLIENT_NEW
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CONSTRUCTOR_DERNCLIENT_NEW
 uint64_t uniffi_dern_mobile_fn_constructor_dernclient_new(RustBuffer home, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CONSTRUCTOR_DERNCLIENT_WITH_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CONSTRUCTOR_DERNCLIENT_WITH_SESSION
+uint64_t uniffi_dern_mobile_fn_constructor_dernclient_with_session(RustBuffer home, RustBuffer configuration
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_ACCOUNT
@@ -631,6 +652,11 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_restore_item_version(uint64_t p
 uint64_t uniffi_dern_mobile_fn_method_dernclient_restore_trashed_item(uint64_t ptr, RustBuffer vault, RustBuffer name_or_id
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SECRET_FIELDS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SECRET_FIELDS
+uint64_t uniffi_dern_mobile_fn_method_dernclient_secret_fields(uint64_t ptr, RustBuffer vault, RustBuffer kind
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SET_ITEM_ARCHIVED
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SET_ITEM_ARCHIVED
 uint64_t uniffi_dern_mobile_fn_method_dernclient_set_item_archived(uint64_t ptr, RustBuffer vault, RustBuffer name_or_id, int8_t archived
@@ -719,6 +745,66 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_import_passkeys_cxf(uint64_t pt
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_LIST_PASSKEYS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_LIST_PASSKEYS
 uint64_t uniffi_dern_mobile_fn_method_dernclient_list_passkeys(uint64_t ptr, RustBuffer vault, RustBuffer rp_id
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_APP_BACKGROUNDED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_APP_BACKGROUNDED
+uint64_t uniffi_dern_mobile_fn_method_dernclient_app_backgrounded(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_APP_FOREGROUNDED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_APP_FOREGROUNDED
+uint64_t uniffi_dern_mobile_fn_method_dernclient_app_foregrounded(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_LOCK_WITH_REASON
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_LOCK_WITH_REASON
+uint64_t uniffi_dern_mobile_fn_method_dernclient_lock_with_reason(uint64_t ptr, RustBuffer reason
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_OS_LOCKED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_OS_LOCKED
+uint64_t uniffi_dern_mobile_fn_method_dernclient_os_locked(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_RECORD_ACTIVITY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_RECORD_ACTIVITY
+uint64_t uniffi_dern_mobile_fn_method_dernclient_record_activity(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REGISTER_LOCK_LISTENER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REGISTER_LOCK_LISTENER
+void uniffi_dern_mobile_fn_method_dernclient_register_lock_listener(uint64_t ptr, uint64_t listener, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SESSION_POLICY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SESSION_POLICY
+RustBuffer uniffi_dern_mobile_fn_method_dernclient_session_policy(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SESSION_STATE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SESSION_STATE
+uint64_t uniffi_dern_mobile_fn_method_dernclient_session_state(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SET_SCREEN_CAPTURE_ALLOWED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SET_SCREEN_CAPTURE_ALLOWED
+uint64_t uniffi_dern_mobile_fn_method_dernclient_set_screen_capture_allowed(uint64_t ptr, int8_t allowed
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SET_SESSION_POLICY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SET_SESSION_POLICY
+uint64_t uniffi_dern_mobile_fn_method_dernclient_set_session_policy(uint64_t ptr, RustBuffer policy, RustBuffer reauthentication
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SYSTEM_SLEEP
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SYSTEM_SLEEP
+uint64_t uniffi_dern_mobile_fn_method_dernclient_system_sleep(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_UNLOCK_FROM
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_UNLOCK_FROM
+uint64_t uniffi_dern_mobile_fn_method_dernclient_unlock_from(uint64_t ptr, RustBuffer protection, RustBuffer origin
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_ADD_DEVICE
@@ -881,6 +967,26 @@ void uniffi_dern_mobile_fn_init_callback_vtable_recoveryprovider(const UniffiVTa
 RustBuffer uniffi_dern_mobile_fn_method_recoveryprovider_assert_passkey(uint64_t ptr, RustBuffer rp_id, int8_t register, RustBuffer challenge, RustBuffer prf_input, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_LOCKLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_LOCKLISTENER
+uint64_t uniffi_dern_mobile_fn_clone_locklistener(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FREE_LOCKLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FREE_LOCKLISTENER
+void uniffi_dern_mobile_fn_free_locklistener(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_INIT_CALLBACK_VTABLE_LOCKLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_INIT_CALLBACK_VTABLE_LOCKLISTENER
+void uniffi_dern_mobile_fn_init_callback_vtable_locklistener(const UniffiVTableCallbackInterfaceLockListener* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_LOCKLISTENER_ON_LOCKED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_LOCKLISTENER_ON_LOCKED
+void uniffi_dern_mobile_fn_method_locklistener_on_locked(uint64_t ptr, RustBuffer reason, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_SPONSORLISTENER
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_SPONSORLISTENER
 uint64_t uniffi_dern_mobile_fn_clone_sponsorlistener(uint64_t handle, RustCallStatus *_Nonnull out_status
@@ -926,6 +1032,11 @@ RustBuffer uniffi_dern_mobile_fn_func_autofill_unpinned_app_matches(RustBuffer e
 RustBuffer uniffi_dern_mobile_fn_func_inspect_dern_backup(RustBuffer backup_bytes, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_IS_SECRET_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_IS_SECRET_FIELD
+int8_t uniffi_dern_mobile_fn_func_is_secret_field(RustBuffer kind, RustBuffer key, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_ANDROID_APK_KEY_HASH_ORIGIN
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_ANDROID_APK_KEY_HASH_ORIGIN
 RustBuffer uniffi_dern_mobile_fn_func_android_apk_key_hash_origin(RustBuffer cert_sha256_hex, RustCallStatus *_Nonnull out_status
@@ -934,6 +1045,12 @@ RustBuffer uniffi_dern_mobile_fn_func_android_apk_key_hash_origin(RustBuffer cer
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_VERIFY_ANDROID_ASSET_LINKS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_VERIFY_ANDROID_ASSET_LINKS
 uint64_t uniffi_dern_mobile_fn_func_verify_android_asset_links(RustBuffer rp_id, RustBuffer package_name, RustBuffer cert_sha256s, int8_t require_all_signers
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_SESSION_POLICY_LIMITS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_SESSION_POLICY_LIMITS
+RustBuffer uniffi_dern_mobile_fn_func_session_policy_limits(RustCallStatus *_Nonnull out_status
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_TOTP_NOW
@@ -1230,6 +1347,12 @@ uint16_t uniffi_dern_mobile_checksum_func_inspect_dern_backup(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_IS_SECRET_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_IS_SECRET_FIELD
+uint16_t uniffi_dern_mobile_checksum_func_is_secret_field(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_ANDROID_APK_KEY_HASH_ORIGIN
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_ANDROID_APK_KEY_HASH_ORIGIN
 uint16_t uniffi_dern_mobile_checksum_func_android_apk_key_hash_origin(void
@@ -1239,6 +1362,12 @@ uint16_t uniffi_dern_mobile_checksum_func_android_apk_key_hash_origin(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_VERIFY_ANDROID_ASSET_LINKS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_VERIFY_ANDROID_ASSET_LINKS
 uint16_t uniffi_dern_mobile_checksum_func_verify_android_asset_links(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_SESSION_POLICY_LIMITS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_SESSION_POLICY_LIMITS
+uint16_t uniffi_dern_mobile_checksum_func_session_policy_limits(void
     
 );
 #endif
@@ -1596,6 +1725,12 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_restore_trashed_item(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SECRET_FIELDS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SECRET_FIELDS
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_secret_fields(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SET_ITEM_ARCHIVED
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SET_ITEM_ARCHIVED
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_set_item_archived(void
@@ -1701,6 +1836,78 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_import_passkeys_cxf(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_LIST_PASSKEYS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_LIST_PASSKEYS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_list_passkeys(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_APP_BACKGROUNDED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_APP_BACKGROUNDED
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_app_backgrounded(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_APP_FOREGROUNDED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_APP_FOREGROUNDED
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_app_foregrounded(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_LOCK_WITH_REASON
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_LOCK_WITH_REASON
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_lock_with_reason(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_OS_LOCKED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_OS_LOCKED
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_os_locked(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECORD_ACTIVITY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECORD_ACTIVITY
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_record_activity(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REGISTER_LOCK_LISTENER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REGISTER_LOCK_LISTENER
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_register_lock_listener(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SESSION_POLICY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SESSION_POLICY
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_session_policy(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SESSION_STATE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SESSION_STATE
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_session_state(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SET_SCREEN_CAPTURE_ALLOWED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SET_SCREEN_CAPTURE_ALLOWED
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_set_screen_capture_allowed(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SET_SESSION_POLICY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SET_SESSION_POLICY
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_set_session_policy(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SYSTEM_SLEEP
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SYSTEM_SLEEP
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_system_sleep(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_UNLOCK_FROM
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_UNLOCK_FROM
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_unlock_from(void
     
 );
 #endif
@@ -1842,6 +2049,12 @@ uint16_t uniffi_dern_mobile_checksum_method_recoveryprovider_assert_passkey(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_LOCKLISTENER_ON_LOCKED
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_LOCKLISTENER_ON_LOCKED
+uint16_t uniffi_dern_mobile_checksum_method_locklistener_on_locked(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_SPONSORLISTENER_SHOW_TICKET
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_SPONSORLISTENER_SHOW_TICKET
 uint16_t uniffi_dern_mobile_checksum_method_sponsorlistener_show_ticket(void
@@ -1857,6 +2070,12 @@ uint16_t uniffi_dern_mobile_checksum_method_sponsorlistener_approve(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_CONSTRUCTOR_DERNCLIENT_NEW
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_CONSTRUCTOR_DERNCLIENT_NEW
 uint16_t uniffi_dern_mobile_checksum_constructor_dernclient_new(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_CONSTRUCTOR_DERNCLIENT_WITH_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_CONSTRUCTOR_DERNCLIENT_WITH_SESSION
+uint16_t uniffi_dern_mobile_checksum_constructor_dernclient_with_session(void
     
 );
 #endif
