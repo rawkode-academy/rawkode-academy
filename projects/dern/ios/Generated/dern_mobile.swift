@@ -1341,9 +1341,11 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func autofillFillField(vault: String, item: String, field: String, target: AutofillTarget?, confirmation: OverrideConfirmation?) async throws  -> String
     
     /**
-     * The releases this process made on the user's confirmation, newest
-     * last. They name items and targets, so they are read only while
-     * unlocked. Kept in memory; at most the last 100.
+     * The releases this process made on the user's confirmation for the
+     * active account since the last lock, newest last. They name items and
+     * targets, so they are read only while unlocked, never for another
+     * account, and dropped by every lock. Kept in memory; at most the last
+     * 100.
      */
     func autofillOverrides() async throws  -> [AutofillOverride]
     
@@ -3065,9 +3067,11 @@ open func autofillFillField(vault: String, item: String, field: String, target: 
 }
     
     /**
-     * The releases this process made on the user's confirmation, newest
-     * last. They name items and targets, so they are read only while
-     * unlocked. Kept in memory; at most the last 100.
+     * The releases this process made on the user's confirmation for the
+     * active account since the last lock, newest last. They name items and
+     * targets, so they are read only while unlocked, never for another
+     * account, and dropped by every lock. Kept in memory; at most the last
+     * 100.
      */
 open func autofillOverrides()async throws  -> [AutofillOverride]  {
     return
@@ -19284,7 +19288,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_autofill_fill_field() != 11902) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_overrides() != 44489) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_overrides() != 50294) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_pin_app_binding() != 31191) {
