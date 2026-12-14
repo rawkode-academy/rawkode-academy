@@ -1119,6 +1119,16 @@ mod tests {
         )
         .unwrap();
 
+        // The item detail never carries the raw private key: only the
+        // re-authenticated CXF export below hands it out.
+        let detail = client
+            .item(vault_ref.to_string(), "Example Passkey".into())
+            .await
+            .unwrap();
+        assert_eq!(detail.kind, "#Passkey");
+        assert!(detail.fields.iter().any(|f| f.key == "credentialId"));
+        assert!(detail.fields.iter().all(|f| f.key != "privateKey"));
+
         // Wrong passphrase, wrong device key, and unacknowledged risk must all fail cleanly.
         assert!(
             client

@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dern_core::engine::{ItemInput as CoreItemInput, RichItemInput as CoreRichItemInput};
 use dern_core::item::{
-    CustomField, CustomFieldKind, CustomSection, ItemType, UrlBinding, UrlMatchMode,
+    CustomField, CustomFieldKind, CustomSection, ItemType, PASSKEY_ITEM_TYPE,
+    PASSKEY_SECTION_TITLE, UrlBinding, UrlMatchMode,
 };
 use dern_core::vault::VaultRef;
 use dern_core::view::{VaultView, ViewItem};
@@ -25,6 +26,82 @@ const LOWER: &str = "abcdefghijkmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DIGITS: &str = "23456789";
 const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
+
+/// The field that holds a passkey's private key, in a `#Passkey` item and in
+/// a passkey section attached to another item. The app never receives it:
+/// the raw key leaves the device only through the re-authenticated CXF
+/// export, and saving an edited item puts the stored key back.
+const PASSKEY_PRIVATE_KEY_FIELD: &str = "privateKey";
+
+/// Whether `key` is the private key field of an item of type `kind`.
+pub(crate) fn is_passkey_private_key(kind: &str, key: &str) -> bool {
+    kind == PASSKEY_ITEM_TYPE && key == PASSKEY_PRIVATE_KEY_FIELD
+}
+
+/// Whether `label` in a section titled `title` is a passkey's private key.
+fn is_passkey_section_private_key(title: &str, label: &str) -> bool {
+    title == PASSKEY_SECTION_TITLE && label == PASSKEY_PRIVATE_KEY_FIELD
+}
+
+/// The `credentialId` of a passkey section, which tells passkeys apart.
+fn passkey_section_credential(section: &CustomSection) -> Option<&str> {
+    (section.title == PASSKEY_SECTION_TITLE)
+        .then(|| {
+            section
+                .fields
+                .iter()
+                .find(|f| f.label == "credentialId")
+                .map(|f| f.value.as_str())
+        })
+        .flatten()
+}
+
+/// Puts back the passkey private keys that [`ItemDetail`] leaves out, from
+/// the stored version of the item, so saving an edited passkey keeps a key
+/// the app never saw. A key the input does give is kept as given.
+fn restore_passkey_private_keys(
+    existing: Option<&dern_core::item::ItemPlaintext>,
+    kind: &ItemType,
+    fields: &mut BTreeMap<String, String>,
+    sections: &mut [CustomSection],
+) {
+    let Some(existing) = existing else {
+        return;
+    };
+    if kind.as_str() == PASSKEY_ITEM_TYPE
+        && existing.kind.as_str() == PASSKEY_ITEM_TYPE
+        && !fields.contains_key(PASSKEY_PRIVATE_KEY_FIELD)
+        && let Some(key) = existing.fields.get(PASSKEY_PRIVATE_KEY_FIELD)
+    {
+        fields.insert(PASSKEY_PRIVATE_KEY_FIELD.to_owned(), key.clone());
+    }
+    for section in sections.iter_mut() {
+        if section
+            .fields
+            .iter()
+            .any(|f| is_passkey_section_private_key(&section.title, &f.label))
+        {
+            continue;
+        }
+        let Some(credential) = passkey_section_credential(section) else {
+            continue;
+        };
+        let stored = existing
+            .sections
+            .iter()
+            .filter(|s| passkey_section_credential(s) == Some(credential))
+            .find_map(|s| {
+                s.fields
+                    .iter()
+                    .position(|f| is_passkey_section_private_key(&s.title, &f.label))
+                    .map(|at| (at, s.fields[at].clone()))
+            });
+        if let Some((at, field)) = stored {
+            let at = at.min(section.fields.len());
+            section.fields.insert(at, field);
+        }
+    }
+}
 
 /// Display priority tier for a field within an item type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
@@ -248,9 +325,17 @@ impl DernClient {
     /// Creates or updates an item. The vault's config must accept it.
     pub async fn put_item(&self, vault: String, input: ItemInput) -> Result<ItemDetail> {
         let engine = self.engine().await?;
+        let vref = VaultRef::parse(&vault)?;
         let name = input.name.trim().to_owned();
-        let input = to_core(input)?;
-        engine.put_item(&VaultRef::parse(&vault)?, input).await?;
+        let mut input = to_core(input)?;
+        let existing = engine.local_item(&vref, &input.name).await.ok();
+        restore_passkey_private_keys(
+            existing.as_ref().map(|i| &i.plaintext),
+            &input.kind,
+            &mut input.fields,
+            &mut [],
+        );
+        engine.put_item(&vref, input).await?;
         drop(engine);
         self.item(vault, name).await
     }
@@ -261,7 +346,15 @@ impl DernClient {
         let engine = self.engine().await?;
         let vref = VaultRef::parse(&vault)?;
         let name = input.name.trim().to_owned();
-        engine.edit_rich_item(&vref, to_core_rich(input)?).await?;
+        let mut input = to_core_rich(input)?;
+        let existing = engine.local_item(&vref, &input.name).await.ok();
+        restore_passkey_private_keys(
+            existing.as_ref().map(|i| &i.plaintext),
+            &input.kind,
+            &mut input.fields,
+            &mut input.sections,
+        );
+        engine.edit_rich_item(&vref, input).await?;
         drop(engine);
         self.item(vault, name).await
     }
@@ -591,6 +684,7 @@ pub(crate) fn section_entries_of(sections: &[CustomSection]) -> Vec<CustomSectio
             fields: s
                 .fields
                 .iter()
+                .filter(|f| !is_passkey_section_private_key(&s.title, &f.label))
                 .map(|f| CustomFieldEntry {
                     label: f.label.clone(),
                     value: f.value.clone(),
@@ -627,6 +721,7 @@ fn history_entry_of(item: &ViewItem) -> ItemHistoryVersion {
         fields: pt
             .fields
             .iter()
+            .filter(|(k, _)| !is_passkey_private_key(pt.kind.as_str(), k))
             .map(|(k, v)| ItemField {
                 key: k.clone(),
                 value: v.clone(),
@@ -709,7 +804,15 @@ fn diff_view_items(old_v: &ViewItem, new_v: &ViewItem) -> Vec<ItemVersionDiffEnt
             false,
         );
     }
-    let all_keys: BTreeSet<&String> = a.fields.keys().chain(b.fields.keys()).collect();
+    let all_keys: BTreeSet<&String> = a
+        .fields
+        .keys()
+        .chain(b.fields.keys())
+        .filter(|k| {
+            !is_passkey_private_key(a.kind.as_str(), k)
+                && !is_passkey_private_key(b.kind.as_str(), k)
+        })
+        .collect();
     for k in all_keys {
         push_change(
             k.clone(),
@@ -770,7 +873,11 @@ fn diff_sections(
     let map_secs = |secs: &[CustomSection]| -> BTreeMap<String, (String, bool)> {
         let mut m = BTreeMap::new();
         for s in secs {
-            for f in &s.fields {
+            for f in s
+                .fields
+                .iter()
+                .filter(|f| !is_passkey_section_private_key(&s.title, &f.label))
+            {
                 let k = format!("{} · {}", s.title, f.label);
                 let sec = matches!(f.kind, CustomFieldKind::Concealed | CustomFieldKind::Totp);
                 m.insert(k, (f.value.clone(), sec));
@@ -1356,6 +1463,95 @@ mod tests {
     fn password_lengths_are_clamped() {
         assert_eq!(generate_password(1, false).len(), 8);
         assert_eq!(generate_password(10_000, true).len(), 128);
+    }
+
+    fn passkey_section(credential: &str, private_key: Option<&str>) -> CustomSection {
+        let text = |label: &str, value: &str| CustomField {
+            label: label.into(),
+            value: value.into(),
+            kind: CustomFieldKind::Text,
+        };
+        let mut fields = vec![
+            text("rpId", "example.com"),
+            text("credentialId", credential),
+        ];
+        if let Some(key) = private_key {
+            fields.push(CustomField {
+                label: PASSKEY_PRIVATE_KEY_FIELD.into(),
+                value: key.into(),
+                kind: CustomFieldKind::Concealed,
+            });
+        }
+        fields.push(text("publicKey", "cose"));
+        CustomSection {
+            title: PASSKEY_SECTION_TITLE.into(),
+            fields,
+        }
+    }
+
+    #[test]
+    fn passkey_private_keys_never_reach_the_app() {
+        let entries = section_entries_of(&[
+            passkey_section("cred-1", Some("secret-key")),
+            CustomSection {
+                title: "Other".into(),
+                fields: vec![CustomField {
+                    label: PASSKEY_PRIVATE_KEY_FIELD.into(),
+                    value: "not a passkey".into(),
+                    kind: CustomFieldKind::Concealed,
+                }],
+            },
+        ]);
+        assert!(
+            entries[0]
+                .fields
+                .iter()
+                .all(|f| f.label != PASSKEY_PRIVATE_KEY_FIELD && f.value != "secret-key")
+        );
+        assert_eq!(entries[0].fields.len(), 3);
+        assert_eq!(entries[1].fields[0].value, "not a passkey");
+        assert!(is_passkey_private_key(PASSKEY_ITEM_TYPE, "privateKey"));
+        assert!(!is_passkey_private_key("#Login", "privateKey"));
+    }
+
+    #[test]
+    fn saving_an_edited_passkey_keeps_its_stored_private_key() {
+        let passkey = ItemType::parse(PASSKEY_ITEM_TYPE).unwrap();
+        let mut stored = dern_core::item::ItemPlaintext::new("pk", passkey.clone());
+        stored
+            .fields
+            .insert(PASSKEY_PRIVATE_KEY_FIELD.into(), "stored-key".into());
+        stored.sections = vec![passkey_section("cred-1", Some("stored-section-key"))];
+
+        // What the app sends back after editing: no private keys.
+        let mut fields = BTreeMap::from([("rpId".to_owned(), "example.com".to_owned())]);
+        let mut sections = vec![
+            passkey_section("cred-1", None),
+            passkey_section("cred-unknown", None),
+        ];
+        restore_passkey_private_keys(Some(&stored), &passkey, &mut fields, &mut sections);
+        assert_eq!(fields[PASSKEY_PRIVATE_KEY_FIELD], "stored-key");
+        assert_eq!(sections[0].fields[2].label, PASSKEY_PRIVATE_KEY_FIELD);
+        assert_eq!(sections[0].fields[2].value, "stored-section-key");
+        assert!(
+            sections[1]
+                .fields
+                .iter()
+                .all(|f| f.label != PASSKEY_PRIVATE_KEY_FIELD)
+        );
+
+        // A key the input gives is kept, and other item types get nothing.
+        let mut given = BTreeMap::from([(PASSKEY_PRIVATE_KEY_FIELD.to_owned(), "new".to_owned())]);
+        restore_passkey_private_keys(Some(&stored), &passkey, &mut given, &mut []);
+        assert_eq!(given[PASSKEY_PRIVATE_KEY_FIELD], "new");
+        let mut login = BTreeMap::new();
+        restore_passkey_private_keys(
+            Some(&stored),
+            &ItemType::parse("#Login").unwrap(),
+            &mut login,
+            &mut [],
+        );
+        assert!(login.is_empty());
     }
 
     #[test]

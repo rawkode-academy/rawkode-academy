@@ -1200,7 +1200,11 @@ impl DernClient {
                 kind: item.plaintext.kind.as_str().to_owned(),
                 vault: item.vault.to_string(),
                 version: item.version,
-                fields: fields_of(&item.plaintext.fields, &item.value),
+                fields: fields_of(
+                    item.plaintext.kind.as_str(),
+                    &item.plaintext.fields,
+                    &item.value,
+                ),
                 notes: item.plaintext.notes.clone(),
                 needs_rotation: item.plaintext.needs_rotation,
                 tags: item.plaintext.tags.clone(),
@@ -1723,13 +1727,15 @@ impl DernClient {
 }
 
 /// The stored fields, then the fields the item's type derived, as
-/// evaluated.
+/// evaluated. A passkey's private key is left out of both.
 fn fields_of(
+    kind: &str,
     stored: &std::collections::BTreeMap<String, String>,
     value: &serde_json::Value,
 ) -> Vec<ItemField> {
     let mut out: Vec<ItemField> = stored
         .iter()
+        .filter(|(key, _)| !items::is_passkey_private_key(kind, key))
         .map(|(key, value)| ItemField {
             key: key.clone(),
             value: value.clone(),
@@ -1738,7 +1744,7 @@ fn fields_of(
         .collect();
     if let serde_json::Value::Object(evaluated) = value {
         for (key, v) in evaluated {
-            if stored.contains_key(key) {
+            if stored.contains_key(key) || items::is_passkey_private_key(kind, key) {
                 continue;
             }
             let value = match v {
@@ -1785,7 +1791,7 @@ pub(crate) fn detail_of_view_item(
         kind: pt.kind.as_str().to_owned(),
         vault: vault.to_string(),
         version: i.record.version,
-        fields: fields_of(&pt.fields, evaluated),
+        fields: fields_of(pt.kind.as_str(), &pt.fields, evaluated),
         notes: pt.notes.clone(),
         needs_rotation: pt.needs_rotation,
         tags: pt.tags.clone(),
