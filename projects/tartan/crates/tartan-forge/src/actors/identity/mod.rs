@@ -211,6 +211,7 @@ impl Actor for Identity {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        crate::actors::add_column(ctx.sql(), "tokens", "tool_grant", "TEXT").await?;
         Ok(Self {
             outbox: Outbox::new(SOURCE.to_owned()),
         })

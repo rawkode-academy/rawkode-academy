@@ -23,7 +23,7 @@ pub(crate) fn segment(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn validate(repo: &str, project: Option<&str>) -> Result<()> {
+pub(crate) fn validate(repo: &str, project: Option<&str>) -> Result<()> {
     ensure!(
         repo.len() <= 1024
             && repo.split('/').all(|s| {

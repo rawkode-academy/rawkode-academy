@@ -215,10 +215,14 @@ const styles = {
 					<div :class="panel.main">
 						<span :class="panel.primary">
 							<span :class="styles.name">{{ token.name }}</span>
+							<Badge v-if="token.tool_grant" tone="warning">One tool</Badge>
 							<Badge v-for="scope in token.scopes" :key="scope" tone="neutral">{{ scope }}</Badge>
 						</span>
 						<span :class="panel.meta">
 							<span v-if="token.repos">{{ token.repos.join(", ") }}</span>
+							<span v-if="token.tool_grant" :title="token.tool_grant.pin">
+								{{ token.tool_grant.project || "Repository" }} · {{ token.tool_grant.extension }}/{{ token.tool_grant.tool }}
+							</span>
 							<span :title="absoluteTime(token.expires_at)">expires {{ relativeTime(token.expires_at) }}</span>
 							<span :class="panel.wide">{{ token.last_used_at ? `used ${relativeTime(token.last_used_at)}` : "never used" }}</span>
 						</span>

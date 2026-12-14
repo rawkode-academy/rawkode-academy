@@ -1177,6 +1177,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
             request: tartan_identity_api::TokenRequest {
                 name: "repository".to_owned(),
                 scopes: common::all_scopes(),
+                tool_grant: None,
                 repos: Some(vec![REPO.to_owned()]),
                 expires_in_days: 1,
             },

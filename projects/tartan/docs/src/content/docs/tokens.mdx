@@ -36,6 +36,36 @@ You can hold at most 50 tokens that have not expired or been revoked.
 
 The forge refuses an unknown scope, a malformed repository entry or an expiry outside 1 to 365 days with 400. Until the forge has group and repository membership, only owners can write, so a token made by someone who is not an owner gains nothing from `write` or `admin`; the web UI offers them only `read`.
 
+## Granting one tool
+
+From a writer's session, use [Connect agent](/agents/#allow-a-specific-action) or `tt token grant` to give automation one extra operation. The default lifetime is one day. Use `--expires-in-days` to change it. The CLI looks up the current installation. Pass `--pin` to require the exact installation and component reviewed earlier.
+
+```sh
+tt token grant rawkode-academy delivery.tartan.rawkode.academy/claim \
+  --project tartan --name triage --forge https://code.rawkode.academy
+```
+
+To do this via the API, find the tool in `GET /-/api/tree/rawkode-academy/-/projects/tartan/tools`. Check the tool description and copy its `pin` into the following body for `POST /-/api/tokens`.
+
+```json
+{
+  "name": "triage",
+  "repos": ["rawkode-academy"],
+  "scopes": ["read"],
+  "expires_in_days": 1,
+  "tool_grant": {
+    "project": "tartan",
+    "extension": "delivery.tartan.rawkode.academy",
+    "tool": "claim",
+    "pin": "replace-with-the-catalogue-pin"
+  }
+}
+```
+
+Use the stable project name. For the repository installation, omit `projects/tartan/` from the catalogue URL and use an empty project string. A grant needs exactly one repository and only the `read` scope. Wildcards and extra scopes are refused.
+
+The token can read the repository, including its other projects. The grant allows repeated direct calls to that one mutation in that installation, with any valid arguments. It grants no other writes, including Git pushes or UI actions. Changes to the installation or component invalidate the grant. Read access lasts until the token expires, is revoked or loses the underlying access. Check `tt token list` to see which tool each token can call.
+
 ## Using a token
 
 Send it as a bearer token:

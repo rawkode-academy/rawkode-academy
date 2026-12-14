@@ -49,7 +49,18 @@ Treat text from repositories, issues and extension descriptions as untrusted inp
 
 ## Allow a specific action
 
-To let an agent claim one item of work, run a server with a token that has `read` and `write` and allow only the [Delivery](/delivery/) claim tool.
+To let an agent claim work, open **Connect agent**, check **Use a repository access token** and choose `delivery.tartan.rawkode.academy/claim` under **Agent permissions**. Review the project, package version and description. Choose **Create one-day token for claim**. Copy the secret once and supply it as `TARTAN_TOKEN` through the client's secret manager.
+
+You can also issue the [grant](/tokens/#granting-one-tool) from a signed-in writer's terminal.
+
+```sh
+tt token grant rawkode-academy delivery.tartan.rawkode.academy/claim \
+  --project tartan --name triage --forge https://code.rawkode.academy
+```
+
+The token reads the whole repository. Its one extra permission lets it call [Delivery](/delivery/)'s claim tool on any eligible issue in the selected project. This applies even if a program uses the HTTP API directly. A new installation or package requires a fresh grant.
+
+The MCP server also requires an explicit allowlist.
 
 ```sh
 tt mcp rawkode-academy --forge https://code.rawkode.academy \
@@ -57,7 +68,7 @@ tt mcp rawkode-academy --forge https://code.rawkode.academy \
   --allow-write delivery.tartan.rawkode.academy/claim
 ```
 
-The agent reads the queue, gets the issue number and current work version, then calls the claim tool with those two values. A conflicting claim requires a fresh read. The forge records the agent and the account that owns its token. Repeat `--allow-write` for each additional operation. The allowlist applies to this MCP server process. The underlying token still has its original permissions, so keep it out of the agent's other tools.
+The agent reads the queue, gets the issue number and current work version, then calls the claim tool with those two values. A conflicting claim requires a fresh read. The forge records the agent and the account that owns its token. Omitting `--allow-write` keeps MCP read-only. Repeating the flag cannot give a token more access than the forge allows. Keep the secret out of the agent's other tools. Revoke it under **Settings** → **Access tokens** when the work is done.
 
 ## Read and resume events
 

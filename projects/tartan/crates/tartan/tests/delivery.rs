@@ -255,5 +255,210 @@ async fn planning_review_and_release_follow_their_sources() {
     );
     assert_eq!(original["reviews"][0]["id"], id);
     assert_eq!(original["work"]["production"]["sha"], sha);
+    one_tool_agent(&forge, &project_work["work"]["version"]).await;
     forge.stop().await;
+}
+
+/// Exercise the raw gateway, independently of MCP's own write allowlist.
+async fn one_tool_agent(forge: &Forge, version: &Value) {
+    const TOKENS: &str = "/-/api/tokens";
+    let session = common::cli_session(forge, &forge.identity.owner).await;
+    let url = |path: &str| format!("{}{path}", forge.base);
+    let scoped = |path: &str| path.replacen("/-/extensions/", "/-/projects/web/extensions/", 1);
+    let catalogue = format!("{BASE}/projects/web/tools");
+    let (_, tools) = forge.get(&catalogue).await;
+    let claim = tools
+        .as_array()
+        .expect("catalogue")
+        .iter()
+        .find(|t| t["extension"] == "delivery.tartan.rawkode.academy" && t["name"] == "claim")
+        .expect("claim tool");
+    grant_with_cli(forge, claim["pin"].as_str().expect("installation pin")).await;
+    let grant = json!({"project":"web", "extension":claim["extension"], "tool":"claim", "pin":claim["pin"]});
+    let spec = json!({"name":"web triage","repos":["acme/app"],"scopes":["read"],
+        "tool_grant":grant,"expires_in_days":1});
+    let mint = async |body: &Value| {
+        forge
+            .http
+            .post(url(TOKENS))
+            .bearer_auth(&session)
+            .json(body)
+            .send()
+            .await
+            .expect("mint")
+    };
+    for (field, value, status) in [
+        ("scopes", json!(["read", "write"]), 400),
+        ("repos", json!(["acme/*"]), 400),
+        (
+            "tool_grant",
+            json!({"pin":"old.digest", "project":"web","extension":claim["extension"],"tool":"claim"}),
+            409,
+        ),
+        (
+            "tool_grant",
+            json!({"pin":claim["pin"], "project":"web","extension":claim["extension"],"tool":"get"}),
+            400,
+        ),
+    ] {
+        let mut bad = spec.clone();
+        bad[field] = value;
+        assert_eq!(mint(&bad).await.status().as_u16(), status, "{bad}");
+    }
+    let created = mint(&spec).await;
+    assert_eq!(created.status().as_u16(), 201);
+    let created: Value = created.json().await.expect("new token");
+    assert_eq!(created["token"]["tool_grant"], grant);
+    let token = created["secret"].as_str().expect("secret shown once");
+    let listing: Value = forge
+        .http
+        .get(url(TOKENS))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .expect("list")
+        .json()
+        .await
+        .expect("tokens");
+    assert!(!listing.to_string().contains(token));
+    assert!(
+        listing
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .any(|t| t["tool_grant"] == grant)
+    );
+    let get = async |path: &str| {
+        forge
+            .http
+            .get(url(path))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("get")
+    };
+    let post = async |path: &str, payload: &Value| {
+        forge
+            .http
+            .post(url(path))
+            .bearer_auth(token)
+            .json(payload)
+            .send()
+            .await
+            .expect("post")
+    };
+    for (path, mutations) in [(catalogue, 1), (format!("{BASE}/tools"), 0)] {
+        let tools: Value = get(&path).await.json().await.expect("catalogue");
+        let tools = tools.as_array().expect("descriptors");
+        assert!(tools.iter().any(|t| t["access"] == "read"));
+        assert_eq!(
+            tools.iter().filter(|t| t["access"] != "read").count(),
+            mutations
+        );
+        assert_eq!(tools.contains(claim), mutations == 1);
+    }
+    let path = scoped(&tool("delivery", "claim"));
+    let body = json!({"number":1,"version":version});
+    for denied in [
+        tool("delivery", "claim"),
+        scoped(&tool("delivery", "release")),
+        scoped(&route("delivery", "actions", "claim")),
+        format!("{path}?read_only=true"),
+        TOKENS.to_owned(),
+        "/-/api/imports".to_owned(),
+    ] {
+        let response = post(&denied, &body).await;
+        assert_eq!(response.status().as_u16(), 403, "{denied}");
+    }
+    let stale = post(&format!("{path}?tool_pin=wrong.digest"), &body).await;
+    assert_eq!(stale.status().as_u16(), 409);
+    let response = post(&path, &body).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let claimed: Value = response.json().await.expect("claimed");
+    let id = created["token"]["id"].as_str().expect("id");
+    assert_eq!(claimed["work"]["owner"]["agent"], format!("token:{id}"));
+    let revoked = forge
+        .http
+        .delete(url(&format!("{TOKENS}/{id}")))
+        .bearer_auth(session)
+        .send()
+        .await
+        .expect("revoked");
+    assert_eq!(revoked.status().as_u16(), 204);
+    assert_eq!(get(&format!("{BASE}/tools")).await.status().as_u16(), 401);
+}
+
+/// A person grants access through their CLI session. The agent receives only the
+/// short-lived token. A stale pin must fail before exposing any credential.
+async fn grant_with_cli(forge: &Forge, pin: &str) {
+    use common::tt::{Answer, Machine, tt_binary};
+
+    let laptop = Machine::new(&tt_binary(), forge);
+    let session = common::sign_in_oidc(&forge.base, "alice", "/", None)
+        .await
+        .session();
+    let login = laptop
+        .login(
+            &["login", "--forge", &forge.base, "--no-open", "--no-signing"],
+            vec![Answer::Forge {
+                base: &forge.base,
+                session: &session,
+                approve: true,
+            }],
+        )
+        .await;
+    assert!(
+        login.status.success(),
+        "{}",
+        String::from_utf8_lossy(&login.stderr)
+    );
+    let grant = |expected: &str| {
+        laptop.run(
+            &[
+                "token",
+                "grant",
+                "acme/app",
+                "delivery.tartan.rawkode.academy/claim",
+                "--name",
+                "cli-grant",
+                "--project",
+                "web",
+                "--pin",
+                expected,
+            ],
+            None,
+        )
+    };
+    let stale = grant("wrong.digest");
+    assert!(!stale.status.success());
+    assert!(!String::from_utf8_lossy(&stale.stdout).contains("tartan_pat_"));
+    let output = grant(pin);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(printed.matches("tartan_pat_").count(), 1);
+    let token = printed
+        .lines()
+        .find(|line| line.starts_with("tartan_pat_"))
+        .expect("one token");
+    let list = laptop.run(&["token", "list"], None);
+    let shown = String::from_utf8_lossy(&list.stdout);
+    assert!(list.status.success() && !shown.contains(token));
+    assert!(shown.contains("delivery.tartan.rawkode.academy/claim on acme/app (project web)"));
+    let me: Value = forge
+        .http
+        .get(format!("{}/-/api/me", forge.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("me")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(me["rights"], json!(["read"]));
+    let id = printed.split_whitespace().nth(2).expect("token id");
+    assert!(laptop.run(&["token", "revoke", id], None).status.success());
 }

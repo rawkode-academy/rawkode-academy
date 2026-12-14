@@ -18,8 +18,9 @@ use tartan_forge::{
 };
 
 use crate::ApiError;
-use crate::access::Principal;
+use crate::access::{Principal, PrincipalKind};
 use crate::gateway::GatewayState;
+use tartan_identity_api::{TokenRequest, TokenScope, ToolGrant};
 
 /// The extension routes, relative to `/-/api`. A repository's installations, contributions and
 /// calls are tree resources (`/-/api/tree/<repo path>/-/…`, see `tree_routes`).
@@ -102,6 +103,82 @@ async fn installed_manifest(
     Ok(Some(manifest))
 }
 
+fn pin_of(installation: &InstallationInfo) -> String {
+    format!("{}.{}", installation.installation_id, installation.digest)
+}
+
+/// Validate against the live installation when the owner explicitly creates a tool
+/// token. An unrecognized pin may be an upgrade, so never silently substitute it.
+pub(crate) async fn validate_grant(
+    state: &GatewayState,
+    principal: &Principal,
+    request: &TokenRequest,
+    grant: &ToolGrant,
+) -> Result<(), ApiError> {
+    if !principal.rights.write || principal.session_id().is_none() {
+        return Err(ApiError::Forbidden(
+            "only a writer's session can grant a tool".into(),
+        ));
+    }
+    let Some([path]) = request.repos.as_deref() else {
+        return Err(ApiError::BadRequest(
+            "a tool grant needs one exact repository".into(),
+        ));
+    };
+    if request.scopes != [TokenScope::Read] {
+        return Err(ApiError::BadRequest(
+            "a tool grant requires read scope only".into(),
+        ));
+    }
+    let path = path
+        .parse()
+        .map_err(|_| ApiError::BadRequest("a tool grant needs an exact repository path".into()))?;
+    let repo = state.tree.repo(&state.client, &path).await?;
+    let project = if grant.project.is_empty() {
+        None
+    } else {
+        Some(crate::project_routes::project(state, &repo, &grant.project).await?)
+    };
+    let Json(available) = tools(state, principal, &repo, project).await?;
+    let tool = available
+        .iter()
+        .find(|entry| entry["extension"] == grant.extension && entry["name"] == grant.tool)
+        .ok_or_else(|| ApiError::BadRequest("unknown tool in this repository or project".into()))?;
+    if tool["access"] == "read" {
+        return Err(ApiError::BadRequest(
+            "read tools need no extra grant".into(),
+        ));
+    }
+    if tool["pin"] != grant.pin {
+        return Err(ApiError::Conflict(
+            "installation changed, review the tool again".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn grant_for<'a>(
+    principal: &'a Principal,
+    repo: &NodeInfo,
+    installation: &InstallationInfo,
+    name: &str,
+) -> Option<&'a ToolGrant> {
+    let PrincipalKind::Token {
+        repos: Some(repos),
+        tool_grant: Some(grant),
+        ..
+    } = &principal.kind
+    else {
+        return None;
+    };
+    (principal.rights.read
+        && matches!(repos.as_slice(), [path] if *path == repo.path.to_string())
+        && grant.project == installation.project
+        && grant.extension == installation.extension_id
+        && grant.tool == name)
+        .then_some(grant)
+}
+
 /// Discover tools only from enabled installations in this scope. Reuse the actor's
 /// access rules, including the conservative default for tools without an access declaration.
 pub(crate) async fn tools(
@@ -122,11 +199,15 @@ pub(crate) async fn tools(
         };
         for tool in tools {
             let access = Right::tool_access(tool);
-            if access <= level {
+            let granted = tool["name"]
+                .as_str()
+                .and_then(|name| grant_for(principal, repo, &installation, name))
+                .is_some_and(|grant| grant.pin == pin_of(&installation));
+            if access <= level || granted {
                 result.push(json!({
                     "extension": installation.extension_id,
                     "version": installation.version,
-                    "pin": format!("{}.{}", installation.installation_id, installation.digest),
+                    "pin": pin_of(&installation),
                     "name": tool["name"],
                     "description": tool["description"],
                     "access": access.as_str(),
@@ -226,6 +307,8 @@ pub(crate) struct Operation<'a> {
     pub kind: &'a str,
     pub name: String,
     pub pin: Option<String>,
+    /// Only a direct tool request can consume an agent grant.
+    pub allow_grant: bool,
 }
 
 impl Operation<'static> {
@@ -235,6 +318,7 @@ impl Operation<'static> {
             kind: "tools",
             name: name.into(),
             pin: None,
+            allow_grant: false,
         }
     }
 }
@@ -252,7 +336,8 @@ pub(crate) async fn call_extension(
     let Operation {
         kind: call,
         name,
-        pin,
+        mut pin,
+        allow_grant,
     } = operation;
     if pin.is_some() && call != "tools" {
         return Err(ApiError::BadRequest(
@@ -263,7 +348,7 @@ pub(crate) async fn call_extension(
     // rights: someone who may only read calls `read` tools, run read-only, and a participant
     // also `participate` tools (design D4, *Rights*).
     let viewer = principal.caller();
-    let rights: Vec<String> = principal
+    let mut rights: Vec<String> = principal
         .rights
         .names()
         .into_iter()
@@ -282,6 +367,29 @@ pub(crate) async fn call_extension(
                 repo.path
             )),
         })?;
+    if call == "tools"
+        && allow_grant
+        && let Some(grant) = grant_for(principal, repo, &installation, &name)
+    {
+        if grant.pin != pin_of(&installation) || pin.as_ref().is_some_and(|p| p != &grant.pin) {
+            return Err(ApiError::Conflict(
+                "the granted installation or package changed".into(),
+            ));
+        }
+        // The actor rechecks this pin while holding the execution lock. Apply only
+        // the tool's declared right to this call, including direct HTTP clients.
+        pin = Some(grant.pin.clone());
+        match declared_access(state, &installation, call, &name).await? {
+            Some(access @ (Right::Write | Right::Participate)) => {
+                rights.push(access.as_str().into())
+            }
+            _ => {
+                return Err(ApiError::Forbidden(
+                    "the granted mutation is no longer available".into(),
+                ));
+            }
+        }
+    }
     let participant = principal.rights.participate && !principal.rights.write;
     if participant && matches!(call, "tools" | "actions") {
         let declared = declared_access(state, &installation, call, &name).await?;

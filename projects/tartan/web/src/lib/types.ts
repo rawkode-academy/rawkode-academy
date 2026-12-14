@@ -274,7 +274,15 @@ export interface SessionInfo {
 }
 
 /** An access token as listed: never its secret. */
+export interface ToolGrant {
+	project: string;
+	extension: string;
+	tool: string;
+	pin: string;
+}
+
 export interface TokenInfo {
+	tool_grant?: ToolGrant;
 	id: string;
 	account: string;
 	name: string;
@@ -288,6 +296,7 @@ export interface TokenInfo {
 }
 
 export interface TokenRequest {
+	tool_grant?: ToolGrant;
 	name: string;
 	scopes: Right[];
 	repos: string[] | null;

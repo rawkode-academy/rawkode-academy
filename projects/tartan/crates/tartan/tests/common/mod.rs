@@ -310,6 +310,7 @@ pub async fn admin_token(client: &Client, owner: &str, scopes: Vec<TokenScope>) 
             request: TokenRequest {
                 name: "tests".to_owned(),
                 scopes,
+                tool_grant: None,
                 repos: None,
                 expires_in_days: 30,
             },

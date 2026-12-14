@@ -28,6 +28,7 @@ Put it on your `PATH`. Git runs it by name when `gpg.x509.program` is `tt`, so a
 | `tt logout [--forge <url>] [--did <DID>]` | End the forge session (when a forge is configured or named), revoke every stored signing session at its authorization server (only that DID's with `--did`), and delete local credentials, even when the forge is down. No forge is needed to end signing sessions. |
 | `tt status [--json]` | The forge you are signed in to (account, linked handle and DID, rights), each signing session with its client and when it ends, queued signature records and paused windows, records reported by a drain, and the last signing failure. |
 | `tt token create --name <n> --scopes <list> [--repos <list>] --expires-in-days <d>` | Create an access token (see [Access tokens](/tokens/)); the secret is printed once. |
+| `tt token grant <repository> <extension/tool> --name <n> [--project <name>] [--pin <pin>] [--expires-in-days <d>]` | Grant [one pinned tool](/tokens/#granting-one-tool) on a repository read token. Defaults to one day. |
 | `tt token list`, `tt token revoke <id>` | List or revoke your access tokens. |
 | `tt repo delete <path> [--yes]` | Delete a repository, with its Git history and its extensions' data, or an empty group ([Deleting](/tree/#deleting)). It asks you to type the path again unless `--yes` is given, which a script without a terminal needs. Needs `admin`. |
 | `tt identity resolve <handle-or-DID>` | Print the DID, the verified handle and the PDS, verified as the forge verifies them. Needs no forge. |

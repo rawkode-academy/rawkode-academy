@@ -163,6 +163,9 @@ async fn create_token(
     let session_id = principal
         .session_id()
         .ok_or_else(|| ApiError::Forbidden("tokens never create tokens".to_owned()))?;
+    if let Some(grant) = &request.tool_grant {
+        crate::extension_routes::validate_grant(&state, principal, &request, grant).await?;
+    }
     let created = identity_handle(&state.client)?
         .send(CreateToken {
             session_id: session_id.to_owned(),

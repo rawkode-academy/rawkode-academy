@@ -47,7 +47,14 @@ A writer can record a result on a work item, including after the issue closes. P
 | `check` | `success`, `failure` |
 | `staging`, `production` | `success`, `failure`, `rolled_back` |
 
-For a trusted CI job, save a short-lived repository token as a masked secret. Restrict it to `read` and `write` and keep it out of workflows running untrusted changes. Here is a report for issue 7 in the Tartan project. The job supplies `SHA` and `RUN_URL`.
+For a trusted CI job, grant only the [report tool](/tokens/#granting-one-tool) in addition to read access. Run this once from a writer's session.
+
+```sh
+tt token grant rawkode-academy delivery.tartan.rawkode.academy/report \
+  --project tartan --name ci-evidence --forge https://code.rawkode.academy
+```
+
+Save the one-day token as a masked secret. Keep it out of workflows running untrusted changes. It can report all stages for any issue in this project, including production. Here is a report for issue 7 in the Tartan project. The job supplies `SHA` and `RUN_URL`.
 
 ```sh
 set -eu

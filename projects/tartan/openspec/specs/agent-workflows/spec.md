@@ -102,3 +102,30 @@ map emits `projects.indexed` with the commit, count and problem count.
 - **WHEN** a code-only push reuses the existing map
 - **THEN** the status records the new checked head and keeps the original map commit
 - **AND** warnings from the checked map are preserved
+
+### Requirement: Delegate one pinned operation
+
+A writer's session MAY issue a token limited to read access to one exact repository
+and one additional mutation. The forge MUST check the repository, project, extension,
+tool, installation identity, component digest and current rights on use. Existing
+tokens without a grant retain their scopes. An MCP allowlist MAY reduce these rights.
+
+#### Scenario: A tool-specific token is used outside MCP
+
+- **GIVEN** a token for Delivery's claim tool in a project
+- **WHEN** a program calls the project's claim tool directly
+- **THEN** it can claim eligible work with the token's own identity
+- **AND** the same operation at repository scope, other mutations, Git writes,
+  UI actions and token creation are refused
+
+#### Scenario: A package changes
+
+- **WHEN** the installation or its component changes after the grant is issued
+- **THEN** the old grant can no longer invoke the mutation
+- **AND** a concurrent change is checked under the installation's execution lock
+
+#### Scenario: Secret handling
+
+- **WHEN** a writer creates a grant from the web UI
+- **THEN** the configuration references an environment variable
+- **AND** only the separate one-time secret display contains the token

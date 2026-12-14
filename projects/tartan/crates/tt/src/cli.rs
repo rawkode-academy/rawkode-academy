@@ -205,6 +205,25 @@ pub enum RepoCommand {
 pub enum TokenCommand {
     /// Create an access token; its secret is printed once.
     Create(TokenCreateArgs),
+    /// Create a repository read token with one pinned extension mutation.
+    Grant {
+        /// One exact repository path.
+        repo: String,
+        /// Full extension id and tool name, such as delivery.tartan.rawkode.academy/claim.
+        tool: String,
+        /// Stable cuenv project name. Omit for the repository installation.
+        #[arg(long)]
+        project: Option<String>,
+        /// Token name for your own reference.
+        #[arg(long)]
+        name: String,
+        /// Reject a different installation or package than the one reviewed.
+        #[arg(long)]
+        pin: Option<String>,
+        /// Lifetime in days (1 to 365).
+        #[arg(long, default_value_t = 1)]
+        expires_in_days: u32,
+    },
     /// List your access tokens.
     List,
     /// Revoke an access token.

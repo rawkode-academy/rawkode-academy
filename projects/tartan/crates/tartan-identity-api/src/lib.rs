@@ -486,6 +486,9 @@ pub enum Credential {
         scopes: Vec<TokenScope>,
         /// The repositories it is limited to, if any.
         repos: Option<Vec<String>>,
+        /// One additional, pinned extension tool permitted for this read token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_grant: Option<ToolGrant>,
     },
 }
 
@@ -505,6 +508,22 @@ pub enum TokenScope {
     Admin,
 }
 
+/// A single mutation in one installation, pinned to the reviewed component.
+/// A grant supplements read access on exactly one repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolGrant {
+    /// Stable cuenv name or the empty string for the repository.
+    #[serde(default)]
+    pub project: String,
+    /// Fully qualified extension id.
+    pub extension: String,
+    /// The manifest tool name.
+    pub tool: String,
+    /// Installation id and package digest from the tool catalogue.
+    pub pin: String,
+}
+
 /// What a new token should be.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenRequest {
@@ -514,6 +533,9 @@ pub struct TokenRequest {
     pub scopes: Vec<TokenScope>,
     /// `org/repo` or `org/*` entries it is limited to, if any.
     pub repos: Option<Vec<String>>,
+    /// One additional mutation for a repository read token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_grant: Option<ToolGrant>,
     /// Its lifetime, 1 to [`MAX_TOKEN_DAYS`] days.
     pub expires_in_days: u32,
 }
@@ -540,6 +562,9 @@ pub struct TokenInfo {
     pub scopes: Vec<TokenScope>,
     /// The repositories it is limited to, if any.
     pub repos: Option<Vec<String>>,
+    /// The additional tool this token may use, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_grant: Option<ToolGrant>,
     /// When it was created.
     pub created_at: i64,
     /// When it expires.
