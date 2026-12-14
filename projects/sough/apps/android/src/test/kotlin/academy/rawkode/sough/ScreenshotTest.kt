@@ -28,8 +28,9 @@ class ScreenshotTest {
     @get:Rule val rule = createComposeRule()
 
     private fun shot(name: String, dark: Boolean, content: @Composable () -> Unit) {
+        rule.mainClock.autoAdvance = false
         rule.setContent { SoughTheme(palette("sough", "default", dark)) { Surface(Modifier.fillMaxSize()) { content() } } }
-        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(600)
         val out = File("build/test-results/screens").apply { mkdirs() }
         File(out, "$name-${if (dark) "dark" else "light"}.png").outputStream().use {
             rule.onRoot().captureToImage().asAndroidBitmap().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
@@ -100,10 +101,11 @@ class ScreenshotTest {
     }
 
     private fun legacy(dark: Boolean) {
+        rule.mainClock.autoAdvance = false
         rule.setContent {
             MaterialTheme(colorScheme = palette("sough", "default", dark)) { Surface(Modifier.fillMaxSize()) { Before() } }
         }
-        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(600)
         val out = File("build/test-results/screens").apply { mkdirs() }
         File(out, "before-home-${if (dark) "dark" else "light"}.png").outputStream().use {
             rule.onRoot().captureToImage().asAndroidBitmap().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
