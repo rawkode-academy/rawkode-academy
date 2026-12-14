@@ -18,6 +18,7 @@ data-encoding.workspace = true
 dern-atproto.workspace = true
 dern-core.workspace = true
 dern-cue.workspace = true
+dern-session.workspace = true
 dern-store.workspace = true
 hkdf.workspace = true
 hmac.workspace = true

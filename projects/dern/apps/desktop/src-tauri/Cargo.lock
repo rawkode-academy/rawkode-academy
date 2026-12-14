@@ -1339,6 +1339,7 @@ dependencies = [
  "dern-atproto",
  "dern-core",
  "dern-cue",
+ "dern-session",
  "dern-store",
  "hkdf",
  "hmac 0.12.1",
@@ -1519,6 +1520,20 @@ dependencies = [
  "dern-core",
  "sha2 0.10.9",
  "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "dern-session"
+version = "0.1.0"
+dependencies = [
+ "dern-core",
+ "psl",
+ "rustix 1.1.6",
+ "serde",
+ "sha2 0.10.9",
+ "subtle",
+ "url",
  "zeroize",
 ]
 
