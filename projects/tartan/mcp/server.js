@@ -1,3 +1,4 @@
+import { gitCache } from "./git-cache.js";
 import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -50,10 +51,11 @@ const errors = {
 	404: "NOT_FOUND: Check repository path and visibility.",
 	409: "CONFLICT: A different draft already exists for these branches.",
 	429: "RATE_LIMITED: Retry later.",
+	503: "UNAVAILABLE: Check the forge and runner configuration. Reauthorizing Git replaces any previous grant.",
 };
 const fail = (message) => result({ error: message }, true);
 
-function tools({ origin, repo, token, secret }) {
+function tools({ origin, repo, token, secret, cache }) {
 	const server = new McpServer({ name: "tartan", version: "0.1.0" });
 	const path = origin + "/-/api/tree/" + repo;
 	const cloneUrl = origin + "/" + repo + ".git";
@@ -105,7 +107,7 @@ function tools({ origin, repo, token, secret }) {
 		"get_clone_info",
 		{
 			description:
-				"Get authenticated Git clone instructions. Use a separately configured Git credential helper.",
+				"Get authenticated Git clone instructions. Use authorize_git when enabled or a trusted Git credential helper.",
 			inputSchema: z.strictObject({ repository }),
 			annotations: {
 				readOnlyHint: true,
@@ -120,6 +122,37 @@ function tools({ origin, repo, token, secret }) {
 			clone_argv: ["git", "clone", "--", cloneUrl],
 		})),
 	);
+
+	if (cache)
+		server.registerTool(
+			"authorize_git",
+			{
+				description:
+					"Replace this runner's temporary Git access for up to five minutes. Request read for clone/fetch, push only for an approved push. Never inspect the credential cache.",
+				inputSchema: z.strictObject({
+					repository,
+					access: z.enum(["read", "push"]),
+				}),
+				annotations: {
+					readOnlyHint: false,
+					destructiveHint: true,
+					idempotentHint: false,
+					openWorldHint: true,
+				},
+			},
+			scoped(async ({ access }) => {
+				const lease = await request("/-/git-lease", {
+					push: access === "push",
+				});
+				let expires_at;
+				try {
+					expires_at = cache(cloneUrl, lease);
+				} catch {
+					throw 503;
+				}
+				return { repository: repo, access, expires_at };
+			}),
+		);
 
 	server.registerTool(
 		"open_draft_pull_request",
@@ -154,7 +187,7 @@ function tools({ origin, repo, token, secret }) {
 					(s) =>
 						s.includes(token) ||
 						s.includes(secret) ||
-						/tartan_(pat|cli)_/.test(s),
+						/tartan_(pat|cli|git)_/.test(s),
 				)
 			)
 				throw 400;
@@ -182,6 +215,7 @@ export function endpoint({
 	TARTAN_REPO: repo,
 	TARTAN_TOKEN: token,
 	MCP_SECRET: secret,
+	TARTAN_GIT_CACHE_DIR: directory,
 }) {
 	if (
 		!URL.canParse(origin) ||
@@ -197,6 +231,7 @@ export function endpoint({
 	)
 		throw new Error("Invalid Tartan MCP configuration");
 
+	const cache = gitCache(directory);
 	const expected = Buffer.from("Bearer " + secret);
 	return createServer(async (req, res) => {
 		if (
@@ -210,7 +245,7 @@ export function endpoint({
 			return res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
 		if (req.method !== "POST")
 			return res.writeHead(405, { Allow: "POST" }).end();
-		const server = tools({ origin, repo, token, secret });
+		const server = tools({ origin, repo, token, secret, cache });
 		const transport = new StreamableHTTPServerTransport({
 			sessionIdGenerator: undefined,
 			enableJsonResponse: true,

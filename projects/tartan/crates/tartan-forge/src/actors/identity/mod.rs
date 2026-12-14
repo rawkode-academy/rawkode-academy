@@ -13,6 +13,7 @@
 mod accounts;
 mod auth;
 mod cli;
+mod git;
 mod people;
 mod secrets;
 mod sessions;
@@ -28,11 +29,12 @@ use rivetkit::prelude::*;
 use rivetkit::{CronEveryOptions, Handler, action};
 use tartan_identity_api::{
     Accounts, AdminCreateToken, AdminListTokens, AdminRevokeToken, Authenticate, BeginAuth,
-    CompleteAuth, CreateSession, CreateToken, EndSession, GetJetstreamCursor, IssueCliCode,
-    KnowDid, KnownAs, LinkAtproto, ListSessions, ListTokens, People, PutOutcome, RecordSignature,
-    RedeemCliCode, RefreshIdentity, ReproveSignature, RevokeToken, SWEEP_SCHEDULE, Schedules,
-    SetJetstreamCursor, SignInCapacity, SignInOidc, SignatureRecordQuery, SignerStanding, Sweep,
-    TakeOutcome, UnlinkAtproto, WatchedDids, WithdrawSignature,
+    CheckGitLease, CompleteAuth, CreateSession, CreateToken, EndSession, GetJetstreamCursor,
+    IssueCliCode, IssueGitLease, KnowDid, KnownAs, LinkAtproto, ListSessions, ListTokens, People,
+    PutOutcome, RecordSignature, RedeemCliCode, RefreshIdentity, ReproveSignature, RevokeToken,
+    SWEEP_SCHEDULE, Schedules, SetJetstreamCursor, SignInCapacity, SignInOidc,
+    SignatureRecordQuery, SignerStanding, Sweep, TakeOutcome, UnlinkAtproto, WatchedDids,
+    WithdrawSignature,
 };
 
 use accounts::require_account;
@@ -110,6 +112,13 @@ const SCHEMA: &str = "
         revoked_by TEXT
     );
     CREATE INDEX IF NOT EXISTS tokens_account ON tokens (account);
+    CREATE TABLE IF NOT EXISTS git_leases (
+        parent TEXT PRIMARY KEY,
+        secret_sha256 BLOB UNIQUE NOT NULL,
+        repo_id TEXT NOT NULL,
+        push INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS oauth_requests (
         state TEXT PRIMARY KEY,
         did TEXT NOT NULL,
@@ -176,6 +185,8 @@ impl Actor for Identity {
         People,
         CreateSession,
         Authenticate,
+        IssueGitLease,
+        CheckGitLease,
         ListSessions,
         EndSession,
         CreateToken,

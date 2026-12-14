@@ -18,13 +18,14 @@ export async function listen(server) {
 	return "http://127.0.0.1:" + server.address().port;
 }
 
-export async function connect(origin, token) {
+export async function connect(origin, token, directory) {
 	const secret = randomBytes(32).toString("hex");
 	const server = endpoint({
 		TARTAN_ORIGIN: origin,
 		TARTAN_REPO: repository,
 		TARTAN_TOKEN: token,
 		MCP_SECRET: secret,
+		TARTAN_GIT_CACHE_DIR: directory,
 	});
 	const url = new URL("/mcp", await listen(server));
 	const client = new Client({ name: "test", version: "1" });
@@ -37,6 +38,11 @@ export async function connect(origin, token) {
 		client,
 		url,
 		secret,
+		authorize: (access) =>
+			client.callTool({
+				name: "authorize_git",
+				arguments: { repository, access },
+			}),
 		clone: () =>
 			client.callTool({ name: "get_clone_info", arguments: { repository } }),
 		open: (args = fields) =>

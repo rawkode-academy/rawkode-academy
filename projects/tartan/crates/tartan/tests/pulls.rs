@@ -5,13 +5,15 @@ use common::Forge;
 use serde_json::json;
 use std::{process::Stdio, sync::Arc};
 use tartan_forge::{WalgitClient, identity_handle};
-use tartan_identity_api::{AdminCreateToken, TokenRequest, TokenScope};
+use tartan_identity_api::{
+    AdminCreateToken, AdminRevokeToken, GitLease, NewToken, TokenRequest, TokenScope,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
 
-async fn scoped(forge: &Forge, scopes: Vec<TokenScope>, repo: &str) -> String {
+async fn scoped(forge: &Forge, scopes: Vec<TokenScope>, repo: &str) -> NewToken {
     identity_handle(&forge.client)
         .expect("identity")
         .send(AdminCreateToken {
@@ -26,7 +28,6 @@ async fn scoped(forge: &Forge, scopes: Vec<TokenScope>, repo: &str) -> String {
         .await
         .expect("identity answers")
         .expect("test token")
-        .secret
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -64,12 +65,24 @@ async fn clone_push_and_draft() {
     forge
         .ok("/-/api/tree/acme", json!({"kind":"repo","slug":"api"}))
         .await;
+    forge
+        .ok("/-/api/tree/acme", json!({"kind":"repo","slug":"other"}))
+        .await;
+    assert_eq!(
+        forge
+            .post("/-/api/tree/acme/api/-/git-lease", json!({"push":true}))
+            .await
+            .0,
+        403,
+        "unrestricted PAT cannot delegate"
+    );
     let scopes = vec![TokenScope::Read, TokenScope::Write];
+    let writer = scoped(&forge, scopes.clone(), "acme/api").await;
     let config = json!({
         "origin":forge.base,
-        "writer":scoped(&forge,scopes.clone(),"acme/api").await,
-        "reader":scoped(&forge,vec![TokenScope::Read],"acme/api").await,
-        "other":scoped(&forge,scopes,"acme/other").await,
+        "writer":writer.secret,
+        "reader":scoped(&forge,vec![TokenScope::Read],"acme/api").await.secret,
+        "other":scoped(&forge,scopes,"acme/other").await.secret,
     });
     node.stdin
         .take()
@@ -97,5 +110,86 @@ async fn clone_push_and_draft() {
             .count(),
         1
     );
+    assert_eq!(draft["author"], writer.token.account);
+    check_lease_lifetime(&forge, writer).await;
     forge.stop().await;
+}
+
+// Exercise the actual gateway after the fixture Git host has stopped. Rejected
+// requests must terminate at the gateway, before any attempt to forward.
+async fn check_lease_lifetime(forge: &Forge, writer: NewToken) {
+    let url = format!("{}/-/api/tree/acme/api/-/git-lease", forge.base);
+    let issue = async || {
+        let response = forge
+            .http
+            .post(&url)
+            .bearer_auth(&writer.secret)
+            .json(&json!({"push":false}))
+            .send()
+            .await
+            .expect("lease response");
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        response.json::<GitLease>().await.expect("lease")
+    };
+    let git_status = async |lease: &GitLease| {
+        forge
+            .http
+            .get(format!(
+                "{}/acme/api.git/info/refs?service=git-receive-pack",
+                forge.base
+            ))
+            .bearer_auth(&lease.secret)
+            .send()
+            .await
+            .expect("Git response")
+            .status()
+    };
+    let first = issue().await;
+    assert_eq!(git_status(&first).await, 403);
+    let cross_repo = forge
+        .http
+        .get(format!(
+            "{}/acme/other.git/info/refs?service=git-upload-pack",
+            forge.base
+        ))
+        .bearer_auth(&first.secret)
+        .send()
+        .await
+        .expect("other repository");
+    assert_eq!(cross_repo.status(), 401);
+    let api = forge
+        .http
+        .get(format!("{}/-/api/tree/acme/api", forge.base))
+        .bearer_auth(&first.secret)
+        .send()
+        .await
+        .expect("API response");
+    assert_eq!(api.status(), 401);
+    let second = issue().await;
+    assert_eq!(git_status(&first).await, 401);
+    assert_eq!(git_status(&second).await, 403);
+    forge.clock.advance(std::time::Duration::from_secs(301));
+    assert_eq!(git_status(&second).await, 401);
+    let third = issue().await;
+    assert_eq!(git_status(&third).await, 403);
+    identity_handle(&forge.client)
+        .expect("identity")
+        .send(AdminRevokeToken {
+            owner: forge.identity.owner.clone(),
+            id: writer.token.id,
+        })
+        .await
+        .expect("identity answers")
+        .expect("revoked");
+    assert_eq!(git_status(&third).await, 401);
+    let refused = forge
+        .http
+        .post(&url)
+        .bearer_auth(&writer.secret)
+        .json(&json!({"push":true}))
+        .send()
+        .await
+        .expect("lease response");
+    assert!(refused.status().is_client_error());
 }

@@ -457,7 +457,7 @@ pub(super) async fn delete_expired(ctx: &Ctx<Identity>) -> Result<u64> {
                     )
                     .await?
                     .changes;
-                for table in ["oauth_requests", "auth_outcomes", "cli_codes"] {
+                for table in ["oauth_requests", "auth_outcomes", "cli_codes", "git_leases"] {
                     deleted += tx
                         .execute(
                             &format!("DELETE FROM {table} WHERE expires_at <= ?"),

@@ -22,6 +22,7 @@ function local(...args) {
 	return execFileSync("git", args, { cwd: root, env, encoding: "utf8" }).trim();
 }
 
+const principals = new Set();
 const host = createServer(async (req, res) => {
 	if (req.headers.authorization !== "Bearer fixture-host")
 		return res.writeHead(403).end();
@@ -36,6 +37,7 @@ const host = createServer(async (req, res) => {
 		return res.end(JSON.stringify({ kind: "branch", ref, path: "", sha }));
 	}
 	if (!req.headers["x-walgit-principal"]) return res.writeHead(403).end();
+	principals.add(req.headers["x-walgit-principal"]);
 	const suffix = url.pathname.split(".git/")[1];
 	if (!["info/refs", "git-upload-pack", "git-receive-pack"].includes(suffix))
 		return res.writeHead(404).end();
@@ -63,6 +65,8 @@ const host = createServer(async (req, res) => {
 });
 
 const clients = [];
+const cache = mkdtempSync(join(root, "cache-"));
+const socket = join(cache, "socket");
 try {
 	local("init", "--bare", "-q", "-b", "main", bare);
 	local("init", "-q", "-b", "main", "seed");
@@ -79,7 +83,7 @@ try {
 		await text(process.stdin),
 	);
 	for (const token of [writer, reader, other])
-		clients.push(await connect(origin, token));
+		clients.push(await connect(origin, token, cache));
 	const [write, read, denied] = clients;
 	assert.equal((await denied.clone()).isError, true);
 	const { clone_argv } = (await read.clone()).structuredContent;
@@ -89,25 +93,54 @@ try {
 		"--",
 		origin + "/" + repository + ".git",
 	]);
-	// Keep synthetic credentials out of argv, remotes and diagnostic output.
-	const git = (token, ...args) =>
-		promisify(execFile)("git", args, {
-			cwd: root,
-			env: {
-				...env,
-				GIT_CONFIG_COUNT: "1",
-				GIT_CONFIG_KEY_0: "http.extraHeader",
-				GIT_CONFIG_VALUE_0: "Authorization: Bearer " + token,
-			},
-		});
-	await git(reader, ...clone_argv.slice(1));
+	// Only the sidecar sees the parent PAT. Git has just its private cache.
+	const git = (...args) =>
+		promisify(execFile)(
+			"git",
+			[
+				"-c",
+				"credential.helper=",
+				"-c",
+				"credential.helper=cache --socket=" + socket,
+				"-c",
+				"credential.useHttpPath=true",
+				"-c",
+				"http.followRedirects=false",
+				"-c",
+				"http.proactiveAuth=basic",
+				...args,
+			],
+			{ cwd: root, env },
+		);
+	assert.match(
+		(await denied.authorize("read")).structuredContent.error,
+		/FORBIDDEN/,
+	);
+	assert.match(
+		(await read.authorize("push")).structuredContent.error,
+		/FORBIDDEN/,
+	);
+	const grant = await write.authorize("read");
+	assert.ok(
+		!JSON.stringify(grant).includes("tartan_git_") &&
+			!JSON.stringify(grant).includes(writer),
+	);
+	assert.equal(grant.structuredContent.access, "read");
+	await git(...clone_argv.slice(1));
+	assert.equal(
+		local("-C", "api", "remote", "get-url", "origin"),
+		clone_argv.at(-1),
+	);
 	local("-C", "api", "switch", "-qc", fields.head);
 	writeFileSync(join(root, "api", "README.md"), "Fixture change\n");
 	local("-C", "api", "add", "README.md");
 	local("-C", "api", ...author, "commit", "-qm", "change");
 	const push = ["-C", "api", "push", "origin", fields.head];
-	await assert.rejects(git(reader, ...push), /403/);
-	await git(writer, ...push);
+	await assert.rejects(git(...push), /403/);
+	const pushGrant = await write.authorize("push");
+	assert.equal(pushGrant.structuredContent.access, "push");
+	assert.ok(!JSON.stringify(pushGrant).includes("tartan_git_"));
+	await git(...push);
 	assert.match((await read.open()).structuredContent.error, /FORBIDDEN/);
 	assert.match(
 		(await write.open({ ...fields, head: "missing" })).structuredContent.error,
@@ -127,12 +160,15 @@ try {
 	const response = await fetch(draft.api_url, {
 		headers: { Authorization: "Bearer " + reader },
 	});
-	assert.equal((await response.json()).title, fields.title);
+	const persisted = await response.json();
+	assert.equal(persisted.title, fields.title);
+	assert.deepEqual([...principals], [persisted.author]);
 	console.error(
 		"Authenticated clone, denied read-only push, authorized push, draft #1, replay and conflict passed.",
 	);
 } finally {
 	for (const client of clients) await client.close();
 	host.close();
+	local("credential-cache", "--socket=" + socket, "exit");
 	rmSync(root, { recursive: true, force: true });
 }

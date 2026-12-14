@@ -21,10 +21,14 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use tartan_forge::{NodePath, git_host_forwarding_token, git_host_url};
-use tartan_identity_api::{CLI_SESSION_PREFIX, TOKEN_PREFIX};
+use sha2::{Digest, Sha256};
+use tartan_forge::{NodeInfo, NodePath, git_host_forwarding_token, git_host_url, identity_handle};
+use tartan_identity_api::{
+    CLI_SESSION_PREFIX, CheckGitLease, GIT_PREFIX, IssueGitLease, TOKEN_PREFIX,
+};
 
-use crate::access::PrincipalKind;
+use crate::ApiError;
+use crate::access::{Principal, PrincipalKind};
 use crate::gateway::GatewayState;
 use crate::tree_routes::repos_cover;
 
@@ -118,21 +122,85 @@ fn challenge(message: &str) -> Response {
     response
 }
 
+/// A dedicated PAT can delegate only its own repository and existing Git rights.
+pub(crate) async fn issue_lease(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    principal: &Principal,
+    body: &[u8],
+) -> Result<Response, ApiError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        push: bool,
+    }
+    let request: Request = serde_json::from_slice(body)
+        .map_err(|_| ApiError::BadRequest("expected a push flag".into()))?;
+    let denied = || {
+        ApiError::Forbidden(
+            "a live token limited to this repository with the requested rights is required".into(),
+        )
+    };
+    let PrincipalKind::Token {
+        id,
+        repos: Some(repos),
+    } = &principal.kind
+    else {
+        return Err(denied());
+    };
+    let path = repo.path.to_string();
+    if repos.as_slice() != [path.as_str()]
+        || !principal.rights.read
+        || (request.push && !principal.rights.write)
+    {
+        return Err(denied());
+    }
+    let lease = identity_handle(&state.client)?
+        .send(IssueGitLease {
+            parent: id.clone(),
+            path,
+            repo_id: repo.id.clone(),
+            push: request.push,
+        })
+        .await?
+        .ok_or_else(denied)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(lease)).into_response())
+}
+
+async fn delegated(
+    state: &GatewayState,
+    secret: &str,
+    repo_id: &str,
+) -> Result<Option<Principal>, ApiError> {
+    let found = identity_handle(&state.client)?
+        .send(CheckGitLease {
+            digest: hex::encode(Sha256::digest(secret.as_bytes())),
+            repo_id: repo_id.to_owned(),
+        })
+        .await?;
+    Ok(found.map(|auth| state.access.principal(auth)))
+}
+
 /// Who a Git request is from, when it is a Tartan person: their account, once their rights on
 /// `path` admit the request. `Ok(None)` for any other credential, which is forwarded unchanged.
 async fn person(
     state: &GatewayState,
     headers: &HeaderMap,
     path: &NodePath,
+    repo_id: &str,
     push: bool,
 ) -> Result<Option<String>, Box<Response>> {
     let Some(secret) = presented_secret(headers) else {
         return Ok(None);
     };
-    if !secret.starts_with(TOKEN_PREFIX) && !secret.starts_with(CLI_SESSION_PREFIX) {
+    let result = if secret.starts_with(GIT_PREFIX) {
+        delegated(state, &secret, repo_id).await
+    } else if secret.starts_with(TOKEN_PREFIX) || secret.starts_with(CLI_SESSION_PREFIX) {
+        state.access.bearer_principal(&state.client, &secret).await
+    } else {
         return Ok(None);
-    }
-    let principal = match state.access.bearer_principal(&state.client, &secret).await {
+    };
+    let principal = match result {
         Ok(Some(principal)) => principal,
         Ok(None) => return Err(Box::new(challenge("this Tartan credential is not valid"))),
         Err(error) => return Err(Box::new(error.into_response())),
@@ -184,7 +252,7 @@ pub(crate) async fn git_smart_http(
         Err(error) => return error.into_response(),
     };
     let push = is_push(suffix, request.uri().query());
-    let account = match person(&state, request.headers(), &path, push).await {
+    let account = match person(&state, request.headers(), &path, &repo.id, push).await {
         Ok(account) => account,
         Err(response) => return *response,
     };

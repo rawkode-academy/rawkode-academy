@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
 import test from "node:test";
@@ -129,4 +132,35 @@ test("never return unsafe metadata, redirected responses or upstream diagnostics
 	f.node.redirect = true;
 	assert.equal((await f.clone()).isError, true);
 	assert.ok(!f.calls.some(([, path]) => path === "/other"));
+});
+
+test("Git delegation is opt-in, write annotated and rejects malformed leases without reflection", async (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "tartan-test-"));
+	const forge = createServer(async (req, res) => {
+		if (req.method === "GET")
+			return res.end(
+				JSON.stringify({
+					kind: "repo",
+					path: repository,
+					clone_url: origin + "/" + repository + ".git",
+				}),
+			);
+		assert.equal(req.url, "/-/api/tree/acme/api/-/git-lease");
+		assert.deepEqual(JSON.parse(await text(req)), { push: false });
+		res.end(JSON.stringify({ secret: token, expires_at: Date.now() + 300000 }));
+	});
+	const origin = await listen(forge);
+	const mcp = await connect(origin, token, directory);
+	t.after(async () => {
+		await mcp.close();
+		forge.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+	const { tools } = await mcp.client.listTools();
+	const tool = tools.find((tool) => tool.name === "authorize_git");
+	assert.equal(tool.annotations.readOnlyHint, false);
+	assert.equal(tool.annotations.idempotentHint, false);
+	const response = await mcp.authorize("read");
+	assert.equal(response.isError, true);
+	assert.ok(!JSON.stringify(response).includes(token));
 });
