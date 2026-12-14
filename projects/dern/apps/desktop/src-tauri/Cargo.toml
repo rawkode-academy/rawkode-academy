@@ -32,9 +32,13 @@ tauri-desktop = ["dep:tauri", "dep:tauri-build", "dep:dern-core"]
 dern-desktop-core = { path = "../../../crates/dern-desktop-core" }
 dern-core = { path = "../../../crates/dern-core", optional = true }
 
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "time", "sync"] }
 
 tauri = { version = "2", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
 
 [build-dependencies]
 tauri-build = { version = "2", optional = true }

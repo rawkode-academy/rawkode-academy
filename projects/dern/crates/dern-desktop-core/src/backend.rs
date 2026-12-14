@@ -90,7 +90,6 @@ use dern_watchtower::{
     WatchtowerFinding, WatchtowerInput, WatchtowerReport, WatchtowerSeverity,
 };
 use qrcode::QrCode;
-use qrcode::render::svg;
 use rand::Rng as _;
 use rand::rngs::OsRng;
 use serde::Deserialize;
@@ -109,7 +108,7 @@ use crate::state::{
     ItemSummaryDto, ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput,
     OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
     OnboardingRecoverResultDto, PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto,
-    ProtectorKind, PutItemInput, Result, RevealedFieldDto, RevealedGeneratorEntryDto,
+    ProtectorKind, PutItemInput, QrMatrixDto, Result, RevealedFieldDto, RevealedGeneratorEntryDto,
     SavedAttachmentDto, SavedFilesFolderDto, SignInSessionDto, TotpDto, UnlockInput,
     VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto, WatchtowerRelatedItemDto,
     WatchtowerReportDto, WatchtowerSummaryDto, is_secret_field_key, is_unrevealable_field,
@@ -2142,7 +2141,7 @@ impl DesktopBackend {
         let auth = self
             .authenticated_sign_in(&input.sign_in_session_id)
             .await?;
-        let (ticket, generated_text, qr_svg) =
+        let (ticket, generated_text, qr) =
             decode_or_generate_joiner_ticket(input.ticket.as_deref(), &auth.did)?;
 
         let session_id = format!("joiner:{}", ticket.secret.session_id());
@@ -2151,7 +2150,7 @@ impl DesktopBackend {
             mode: "joiner".to_owned(),
             state: "AwaitingChallenge".to_owned(),
             ticket: generated_text,
-            qr_svg,
+            qr,
             sas_code: None,
             peer_device_name: Some(input.device_name.clone()),
             peer_device_kind: Some("full".to_owned()),
@@ -3449,7 +3448,7 @@ impl DesktopBackend {
             engine.vouching_certifier().await?
         };
 
-        let (ticket, generated_text, qr_svg) = if let Some(raw) = ticket_str
+        let (ticket, generated_text, qr) = if let Some(raw) = ticket_str
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3458,8 +3457,8 @@ impl DesktopBackend {
         } else {
             let t = PairingTicket::generate().with_did_hint(&my_did);
             let encoded = t.encode();
-            let svg_str = render_qr_svg(encoded.as_str())?;
-            (t, Some(encoded.as_str().to_owned()), Some(svg_str))
+            let qr_code = qr_matrix(encoded.as_str())?;
+            (t, Some(encoded.as_str().to_owned()), Some(qr_code))
         };
 
         let session_id = format!("{SPONSOR_SESSION_PREFIX}{}", ticket.secret.session_id());
@@ -3468,7 +3467,7 @@ impl DesktopBackend {
             mode: "sponsor".to_owned(),
             state: "AwaitingHello".to_owned(),
             ticket: generated_text,
-            qr_svg,
+            qr,
             sas_code: None,
             peer_device_name: None,
             peer_device_kind: None,
@@ -3539,7 +3538,7 @@ impl DesktopBackend {
             "machine" => DeviceKind::Machine,
             _ => DeviceKind::Full,
         };
-        let (ticket, generated_text, qr_svg) = if let Some(raw) = ticket_str
+        let (ticket, generated_text, qr) = if let Some(raw) = ticket_str
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3548,8 +3547,8 @@ impl DesktopBackend {
         } else {
             let t = PairingTicket::generate().with_did_hint(&my_did);
             let encoded = t.encode();
-            let svg_str = render_qr_svg(encoded.as_str())?;
-            (t, Some(encoded.as_str().to_owned()), Some(svg_str))
+            let qr_code = qr_matrix(encoded.as_str())?;
+            (t, Some(encoded.as_str().to_owned()), Some(qr_code))
         };
 
         let session_id = format!("joiner:{}", ticket.secret.session_id());
@@ -3558,7 +3557,7 @@ impl DesktopBackend {
             mode: "joiner".to_owned(),
             state: "AwaitingChallenge".to_owned(),
             ticket: generated_text,
-            qr_svg,
+            qr,
             sas_code: None,
             peer_device_name: Some(device_name.clone()),
             peer_device_kind: Some(device_kind.as_str().to_owned()),
@@ -4962,15 +4961,17 @@ fn decode_hex_32(s: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-fn render_qr_svg(text: &str) -> Result<String> {
+fn qr_matrix(text: &str) -> Result<QrMatrixDto> {
     let code = QrCode::new(text.as_bytes())
         .map_err(|e| DesktopError::Internal(format!("QR encode failed: {e}")))?;
-    Ok(code
-        .render::<svg::Color<'_>>()
-        .min_dimensions(200, 200)
-        .dark_color(svg::Color("#0f172a"))
-        .light_color(svg::Color("#ffffff"))
-        .build())
+    Ok(QrMatrixDto {
+        width: code.width(),
+        modules: code
+            .to_colors()
+            .into_iter()
+            .map(|color| color == qrcode::Color::Dark)
+            .collect(),
+    })
 }
 
 /// Prefix of the identifiers of sponsor-side pairing sessions.
@@ -5249,7 +5250,7 @@ async fn install_personal_core_types(
 fn decode_or_generate_joiner_ticket(
     raw_ticket: Option<&str>,
     did: &str,
-) -> Result<(PairingTicket, Option<String>, Option<String>)> {
+) -> Result<(PairingTicket, Option<String>, Option<QrMatrixDto>)> {
     if let Some(raw) = raw_ticket.map(str::trim).filter(|s| !s.is_empty()) {
         let decoded = PairingTicket::decode(raw)?;
         if let Some(hint) = &decoded.did_hint
@@ -5263,8 +5264,8 @@ fn decode_or_generate_joiner_ticket(
     } else {
         let t = PairingTicket::generate().with_did_hint(did);
         let encoded = t.encode();
-        let svg_str = render_qr_svg(encoded.as_str())?;
-        Ok((t, Some(encoded.as_str().to_owned()), Some(svg_str)))
+        let qr_code = qr_matrix(encoded.as_str())?;
+        Ok((t, Some(encoded.as_str().to_owned()), Some(qr_code)))
     }
 }
 

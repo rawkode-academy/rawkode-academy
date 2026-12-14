@@ -14,6 +14,8 @@ pub mod tauri_commands {
     use dern_desktop_core::state::*;
     use tauri::State;
 
+    use crate::qr::PairingSessionView;
+
     #[tauri::command]
     pub async fn status(
         state: State<'_, AppState>,
@@ -364,8 +366,10 @@ pub mod tauri_commands {
         state: State<'_, AppState>,
         ticket: Option<String>,
         root_auth: Option<RootAuthInput>,
-    ) -> std::result::Result<PairingSessionDto, String> {
-        dispatch_start_pairing_sponsor(&state.backend, ticket, root_auth).await
+    ) -> std::result::Result<PairingSessionView, String> {
+        dispatch_start_pairing_sponsor(&state.backend, ticket, root_auth)
+            .await
+            .map(PairingSessionView::from)
     }
 
     #[tauri::command]
@@ -374,16 +378,20 @@ pub mod tauri_commands {
         device_name: String,
         kind: String,
         ticket: Option<String>,
-    ) -> std::result::Result<PairingSessionDto, String> {
-        dispatch_start_pairing_joiner(&state.backend, device_name, kind, ticket).await
+    ) -> std::result::Result<PairingSessionView, String> {
+        dispatch_start_pairing_joiner(&state.backend, device_name, kind, ticket)
+            .await
+            .map(PairingSessionView::from)
     }
 
     #[tauri::command]
     pub async fn pairing_status(
         state: State<'_, AppState>,
         session_id: String,
-    ) -> std::result::Result<PairingSessionDto, String> {
-        dispatch_pairing_status(&state.backend, session_id).await
+    ) -> std::result::Result<PairingSessionView, String> {
+        dispatch_pairing_status(&state.backend, session_id)
+            .await
+            .map(PairingSessionView::from)
     }
 
     #[tauri::command]
@@ -391,8 +399,10 @@ pub mod tauri_commands {
         state: State<'_, AppState>,
         session_id: String,
         approved: bool,
-    ) -> std::result::Result<PairingSessionDto, String> {
-        dispatch_respond_pairing(&state.backend, session_id, approved).await
+    ) -> std::result::Result<PairingSessionView, String> {
+        dispatch_respond_pairing(&state.backend, session_id, approved)
+            .await
+            .map(PairingSessionView::from)
     }
 
     #[tauri::command]
@@ -698,7 +708,9 @@ pub mod tauri_commands {
     pub async fn onboarding_start_pairing(
         state: State<'_, AppState>,
         input: OnboardingPairInput,
-    ) -> std::result::Result<PairingSessionDto, String> {
-        dispatch_onboarding_start_pairing(&state.backend, input).await
+    ) -> std::result::Result<PairingSessionView, String> {
+        dispatch_onboarding_start_pairing(&state.backend, input)
+            .await
+            .map(PairingSessionView::from)
     }
 }

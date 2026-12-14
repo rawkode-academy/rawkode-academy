@@ -4,6 +4,7 @@
 //! dispatchers in Tauri commands and forwards its events to the `WebView`.
 
 pub mod commands;
+pub mod qr;
 
 pub use dern_desktop_core::{backend, build_app_state, default_dern_home, state};
 

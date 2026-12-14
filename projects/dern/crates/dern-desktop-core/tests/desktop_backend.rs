@@ -956,12 +956,11 @@ async fn device_vouch_tree_cascade_revoke_qr_pairing_team() {
         .start_pairing_sponsor(None, None)
         .await
         .expect("sponsor");
-    assert!(
-        sponsor
-            .qr_svg
-            .as_deref()
-            .is_some_and(|s| s.contains("<svg"))
-    );
+    let qr = sponsor.qr.as_ref().expect("ticket QR code");
+    assert!(qr.width >= 21);
+    assert_eq!(qr.modules.len(), qr.width * qr.width);
+    // Every QR code has a dark finder pattern corner at the top left.
+    assert!(qr.is_dark(0, 0));
     let ticket = sponsor.ticket.clone().expect("ticket");
 
     let joiner = rig

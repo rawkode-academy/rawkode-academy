@@ -1453,6 +1453,8 @@ version = "0.1.0"
 dependencies = [
  "dern-core",
  "dern-desktop-core",
+ "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
@@ -1471,6 +1473,7 @@ dependencies = [
  "dern-cue",
  "dern-import",
  "dern-pairing",
+ "dern-session",
  "dern-store",
  "dern-watchtower",
  "qrcode",
