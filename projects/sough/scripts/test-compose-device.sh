@@ -38,11 +38,11 @@ session
 adb shell am start -W -n "$pkg/academy.rawkode.sough.MainActivity"
 adb shell pidof "$pkg"
 for _ in $(seq 1 90); do
-  if adb shell run-as "$pkg" test -f shared_prefs/feed_refresh.xml; then break; fi
+  if adb shell run-as "$pkg" ls shared_prefs/feed_refresh.xml; then break; fi
   sleep 2
 done
-adb shell run-as "$pkg" test -f shared_prefs/sough_briefings.xml
-adb shell run-as "$pkg" test -f shared_prefs/feed_refresh.xml
+adb shell run-as "$pkg" ls shared_prefs/sough_briefings.xml
+adb shell run-as "$pkg" ls shared_prefs/feed_refresh.xml
 adb shell am force-stop "$pkg"
 session
 adb install --no-streaming -t -r "$pair/compose.apk"
