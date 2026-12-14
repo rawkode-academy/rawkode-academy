@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -156,9 +157,10 @@ internal fun SignInForm(enabled: Boolean, working: Boolean, failure: String?, cl
 @Composable
 private fun PreferenceGroup(title: String, detail: String, content: @Composable ColumnScope.() -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+    OutlinedCard(colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         ListItem(
-            headlineContent = { Text(title) },
+            headlineContent = { Text(title, style = MaterialTheme.typography.titleMedium) },
             supportingContent = { Text(detail) },
             trailingContent = {
                 Icon(if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
@@ -178,14 +180,15 @@ internal fun Settings(w: WorkspaceModel, player: Playback) {
     val save = rememberLauncherForActivityResult(CreateDocument("text/xml")) { it?.let(w::export) }
     Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+        OutlinedCard(colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
             Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Account and sync", style = MaterialTheme.typography.titleLarge)
                 Account(w)
             }
         }
-        Text("Preferences", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.primary)
+        Text("PREFERENCES", Modifier.padding(top = 16.dp, bottom = 4.dp, start = 4.dp), style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary, letterSpacing = 1.2.sp)
         PreferenceGroup("Catch up", "Choose where new items begin") {
             CatchUp(w)
         }

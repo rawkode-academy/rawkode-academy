@@ -28,6 +28,26 @@ internal val PauseIcon: ImageVector by lazy {
     }.build()
 }
 
+private fun glyph(name: String, build: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit) =
+    ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).path(fill = SolidColor(Color.Black), pathBuilder = build).build()
+
+internal val UpNextIcon: ImageVector by lazy {
+    glyph("UpNext") {
+        moveTo(3f, 6f); horizontalLineTo(14f); verticalLineToRelative(2f); horizontalLineTo(3f); close()
+        moveTo(3f, 11f); horizontalLineTo(14f); verticalLineToRelative(2f); horizontalLineTo(3f); close()
+        moveTo(3f, 16f); horizontalLineTo(10f); verticalLineToRelative(2f); horizontalLineTo(3f); close()
+        moveTo(16f, 9f); lineTo(22f, 14f); lineTo(16f, 19f); close()
+    }
+}
+
+internal val LibraryIcon: ImageVector by lazy {
+    glyph("Library") {
+        moveTo(4f, 4f); horizontalLineTo(8f); verticalLineTo(20f); horizontalLineTo(4f); close()
+        moveTo(10f, 4f); horizontalLineTo(14f); verticalLineTo(20f); horizontalLineTo(10f); close()
+        moveTo(15.6f, 5.4f); lineTo(19.4f, 4.4f); lineTo(23f, 18.6f); lineTo(19.2f, 19.6f); close()
+    }
+}
+
 internal fun formatClock(ms: Long): String {
     val total = (ms / 1000).coerceAtLeast(0)
     val h = total / 3600
@@ -84,11 +104,16 @@ internal fun ShelfNavigation(selected: Shelf, queueCount: Int, select: (Shelf) -
         listOf(
             Shelf.Unread to Icons.Default.Home,
             Shelf.Episodes to Icons.Default.PlayArrow,
-            Shelf.Queue to Icons.Default.Menu,
-            Shelf.Library to Icons.Default.Star,
+            Shelf.Queue to UpNextIcon,
+            Shelf.Library to LibraryIcon,
             Shelf.Settings to Icons.Default.Settings,
         ).forEach { (shelf, image) ->
             NavigationBarItem(selected == shelf, { select(shelf) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = MaterialTheme.colorScheme.primary, selectedTextColor = MaterialTheme.colorScheme.primary,
+                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant),
                 icon = {
                     if (shelf == Shelf.Queue && queueCount > 0) BadgedBox({ Badge { Text("$queueCount") } }) { Icon(image, null) }
                     else Icon(image, null)

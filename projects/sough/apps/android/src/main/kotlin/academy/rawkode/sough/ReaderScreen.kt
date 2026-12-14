@@ -167,9 +167,9 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                     FilterChip(filter.unread, { model.refresh(filter.copy(unread = !filter.unread)) },
                                         { Text("Unread only") })
                                 }
-                                TextButton({ w.refreshFeeds(filter.source?.takeUnless { it.folder }?.id) },
-                                    enabled = !w.busy) { Text("Refresh") }
-                                if (rankable) TextButton({ w.rank(rows) }, enabled = !w.busy) { Text("Rank on device") }
+                                AssistChip({ w.refreshFeeds(filter.source?.takeUnless { it.folder }?.id) }, { Text("Refresh") },
+                                    enabled = !w.busy, leadingIcon = { Icon(Icons.Default.Refresh, null) })
+                                if (rankable) AssistChip({ w.rank(rows) }, { Text("Rank on device") }, enabled = !w.busy)
                                 if (filter.shelf == Shelf.Articles) {
                                     FilterChip(filter.bookmarks, {
                                         model.refresh(filter.copy(bookmarks = !filter.bookmarks, unread = false))

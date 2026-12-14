@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -70,6 +71,11 @@ class ScreenshotTest {
             Text("12 articles · 4 episodes · 2 videos", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 style = MaterialTheme.typography.labelMedium)
             SearchField("", "Search") {}
+            Strip {
+                FilterChip(true, {}, { Text("Unread only") })
+                AssistChip({}, { Text("Refresh") }, leadingIcon = { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Default.Refresh, null) })
+                Choice("Mark read", "Age", listOf("All", "1 day")) {}
+            }
             ItemRow("The New Stack", "Kubernetes 1.36 finally ships in-place pod resize to everyone", "14 Dec 2026", true, note = "Worth reading", onClick = {})
             ItemRow("Rawkode Live", "Building a Cloudflare-native error collector with Besley and Figtree", "14 Dec 2026 · 12:04 in", true, onClick = {}) {
                 IconButton({}) { androidx.compose.material3.Icon(PauseIcon, "Pause") }

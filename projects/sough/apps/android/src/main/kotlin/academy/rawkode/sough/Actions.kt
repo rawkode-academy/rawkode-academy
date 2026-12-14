@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -33,7 +34,8 @@ internal fun Confirm(label: String, detail: String, enabled: Boolean = true, act
 internal fun <T> Choice(label: String, value: T, values: List<T>, update: (T) -> Unit) {
     var show by remember { mutableStateOf(false) }
     Box {
-        TextButton({ show = true }) { Text("$label · $value ▾") }
+        AssistChip({ show = true }, { Text("$label · $value") },
+            trailingIcon = { Icon(androidx.compose.material.icons.Icons.Default.ArrowDropDown, null) })
         DropdownMenu(show, { show = false }) {
             values.forEach { choice ->
                 DropdownMenuItem({ Text(choice.toString()) }, { show = false; update(choice) })
