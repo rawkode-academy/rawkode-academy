@@ -866,7 +866,8 @@ impl DernClient {
     ) -> Result<()> {
         let protection = Zeroizing::new(protection);
         let new_protector = protection.protector()?;
-        self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::ChangeProtection)
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::ChangeProtection)
             .await?;
         // Held to the end, so no lock runs between the re-seal and keeping
         // the new protection.
@@ -878,6 +879,9 @@ impl DernClient {
             .identity()
             .did
             .clone();
+        if active_did != engine.identity().did {
+            return Err(account_changed());
+        }
         let current = self
             .protection
             .lock()
@@ -1308,8 +1312,8 @@ impl DernClient {
         let protection = Zeroizing::new(protection);
         // The purge cannot be undone, so the unlocked state alone is not
         // enough: the holder must prove they know the unlock secret.
-        self.reauthenticate(&protection).await?;
-        self.purge_pds_and_reset_authorized(&confirm_did, wipe_local)
+        let engine = self.reauthenticate(&protection).await?;
+        self.purge_pds_and_reset_authorized(engine, &confirm_did, wipe_local)
             .await
     }
 
@@ -1322,9 +1326,10 @@ impl DernClient {
         reauth: ReauthTicket,
         wipe_local: bool,
     ) -> Result<PdsPurgeSummary> {
-        self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::Purge)
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::Purge)
             .await?;
-        self.purge_pds_and_reset_authorized(&confirm_did, wipe_local)
+        self.purge_pds_and_reset_authorized(engine, &confirm_did, wipe_local)
             .await
     }
 
@@ -1827,7 +1832,7 @@ impl DernClient {
         format: ExportFormat,
         protection: Protection,
         acknowledged_risk: bool,
-    ) -> Result<(ExportAuthorization, u64)> {
+    ) -> Result<(ExportAuthorization, u64, Arc<MobileEngine>)> {
         let protection = Zeroizing::new(protection);
         self.engine().await?;
         if !acknowledged_risk {
@@ -1836,20 +1841,22 @@ impl DernClient {
             ))
             .into());
         }
-        self.reauthenticate(&protection).await?;
+        let engine = self.reauthenticate(&protection).await?;
         let now = SystemClock.now();
         let auth = ExportAuthorization::new(format, acknowledged_risk, now, now)?;
-        Ok((auth, now))
+        Ok((auth, now, engine))
     }
 
     /// The PDS purge and optional local reset of
     /// [`DernClient::purge_pds_and_reset`], once re-authenticated.
+    /// It purges the account of `engine`, the one the re-authentication
+    /// was for.
     async fn purge_pds_and_reset_authorized(
         &self,
+        engine: Arc<MobileEngine>,
         confirm_did: &str,
         wipe_local: bool,
     ) -> Result<PdsPurgeSummary> {
-        let engine = self.engine().await?;
         let me = engine.identity().did.clone();
         let summary = purge_pds_with_network(engine.network(), confirm_did).await?;
         let _ = engine.network().session().revoke().await;
@@ -1867,22 +1874,27 @@ impl DernClient {
         &self,
         format: ExportFormat,
         reauth: &ReauthTicket,
-    ) -> Result<(ExportAuthorization, u64)> {
-        self.redeem_acknowledged_export(reauth).await?;
+    ) -> Result<(ExportAuthorization, u64, Arc<MobileEngine>)> {
+        let engine = self.redeem_acknowledged_export(reauth).await?;
         let now = SystemClock.now();
         let auth = ExportAuthorization::new(format, true, now, now)?;
-        Ok((auth, now))
+        Ok((auth, now, engine))
     }
 
     /// Checks that `protection` opens the stored keyring and that the keyring
     /// holds the active account, as fresh proof that the person holding the
-    /// unlocked app knows its unlock secret.
-    pub(crate) async fn reauthenticate(&self, protection: &Protection) -> Result<()> {
-        let active_did = {
+    /// unlocked app knows its unlock secret. Returns the engine of the
+    /// account it checked, which the operation it authorises runs on.
+    pub(crate) async fn reauthenticate(
+        &self,
+        protection: &Protection,
+    ) -> Result<Arc<MobileEngine>> {
+        let engine = {
             let guard = self.unlocked_guard().await;
             let unlocked = guard.as_ref().ok_or_else(locked)?;
-            unlocked.engine.identity().did.clone()
+            Arc::clone(&unlocked.engine)
         };
+        let active_did = engine.identity().did.clone();
         let path = self.keyring_path();
         if !path.exists() {
             return Err(dern_core::Error::NotAuthorized(
@@ -1903,7 +1915,7 @@ impl DernClient {
             )
             .into());
         }
-        Ok(())
+        Ok(engine)
     }
 
     async fn wipe_local_account(&self, did: &str) -> Result<()> {
@@ -2283,6 +2295,12 @@ fn vault_summary(engine: &MobileEngine, vault: &VaultRef, view: &VaultView) -> V
 fn has_identity_for(contents: &KeyringContents, did: &str) -> bool {
     contents.profile(did).is_some_and(|p| p.identity.is_some())
         || contents.identity.as_ref().is_some_and(|id| id.did == did)
+}
+
+/// The error a ticket-authorised call returns when the active account
+/// changed after its ticket was spent.
+fn account_changed() -> DernError {
+    DernError::new("the active account changed during re-authentication; try again")
 }
 
 fn locked() -> DernError {

@@ -104,9 +104,12 @@ impl DernClient {
         ticket: Option<String>,
         listener: Arc<dyn SponsorListener>,
     ) -> Result<DeviceSummary> {
-        self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::AddDevice)
+        let generation = self.lock_generation();
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::AddDevice)
             .await?;
-        self.sponsor_device(ticket, listener).await
+        self.sponsor_device_in(generation, engine, ticket, listener)
+            .await
     }
 }
 
@@ -120,6 +123,19 @@ impl DernClient {
     ) -> Result<DeviceSummary> {
         let generation = self.lock_generation();
         let engine = self.engine().await?;
+        self.sponsor_device_in(generation, engine, ticket, listener)
+            .await
+    }
+
+    /// [`Self::sponsor_device`] for the account of `engine`, unless a lock
+    /// ran since `generation`.
+    async fn sponsor_device_in(
+        &self,
+        generation: u64,
+        engine: Arc<MobileEngine>,
+        ticket: Option<String>,
+        listener: Arc<dyn SponsorListener>,
+    ) -> Result<DeviceSummary> {
         let ticket = if let Some(t) = ticket {
             let decoded = PairingTicket::decode(&t)?;
             if let Some(hint) = &decoded.did_hint

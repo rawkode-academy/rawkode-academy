@@ -240,10 +240,9 @@ impl DernClient {
     ) -> Result<String> {
         let started = self.lock_generation.start();
         let json = async {
-            let (auth, _) = self
+            let (auth, _, engine) = self
                 .authorize_export(ExportFormat::FidoCxf, protection, acknowledged_risk)
                 .await?;
-            let engine = self.engine().await?;
             export_passkeys_cxf_with(engine.as_ref(), vault.as_deref(), true, &auth).await
         }
         .await;
@@ -263,10 +262,9 @@ impl DernClient {
     ) -> Result<String> {
         let started = self.lock_generation.start();
         let json = async {
-            let (auth, _) = self
+            let (auth, _, engine) = self
                 .authorize_export_with_reauth(ExportFormat::FidoCxf, &reauth)
                 .await?;
-            let engine = self.engine().await?;
             export_passkeys_cxf_with(engine.as_ref(), vault.as_deref(), true, &auth).await
         }
         .await;
@@ -318,15 +316,13 @@ impl DernClient {
         credential_id_b64: Option<String>,
     ) -> Result<()> {
         let engine = self.engine().await?;
-        let vref = resolve_vault_arg(engine.as_ref(), &vault, false).await?;
-        let cid = credential_id_b64
-            .as_deref()
-            .map(|s| decode_b64_any(s, "credential_id_b64"))
-            .transpose()?;
-        engine
-            .delete_passkey(&vref, &item_name_or_id, cid.as_deref())
-            .await?;
-        Ok(())
+        delete_passkey_in(
+            &engine,
+            &vault,
+            &item_name_or_id,
+            credential_id_b64.as_deref(),
+        )
+        .await
     }
 
     /// [`Self::delete_passkey`] that needs `reauth`, a
@@ -339,11 +335,34 @@ impl DernClient {
         credential_id_b64: Option<String>,
         reauth: ReauthTicket,
     ) -> Result<()> {
-        self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::DeletePasskey)
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::DeletePasskey)
             .await?;
-        self.delete_passkey(vault, item_name_or_id, credential_id_b64)
-            .await
+        delete_passkey_in(
+            &engine,
+            &vault,
+            &item_name_or_id,
+            credential_id_b64.as_deref(),
+        )
+        .await
     }
+}
+
+/// [`DernClient::delete_passkey`] on the account of `engine`.
+async fn delete_passkey_in<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    vault: &str,
+    item_name_or_id: &str,
+    credential_id_b64: Option<&str>,
+) -> Result<()> {
+    let vref = resolve_vault_arg(engine, vault, false).await?;
+    let cid = credential_id_b64
+        .map(|s| decode_b64_any(s, "credential_id_b64"))
+        .transpose()?;
+    engine
+        .delete_passkey(&vref, item_name_or_id, cid.as_deref())
+        .await?;
+    Ok(())
 }
 
 impl DernClient {

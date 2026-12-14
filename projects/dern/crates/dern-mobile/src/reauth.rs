@@ -26,7 +26,11 @@ use rand::RngCore as _;
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
-use crate::{DernClient, DernError, Protection, Result, UnlockOrigin, has_identity_for, locked};
+use std::sync::Arc;
+
+use crate::{
+    DernClient, DernError, MobileEngine, Protection, Result, UnlockOrigin, has_identity_for, locked,
+};
 
 /// What a re-authentication allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -229,7 +233,7 @@ impl DernClient {
                 let protection = Zeroizing::new(Protection::Passphrase {
                     passphrase: passphrase.clone(),
                 });
-                self.reauthenticate(&protection).await
+                self.reauthenticate(&protection).await.map(drop)
             }
             ReauthProof::PresenceSignature { signature } => {
                 self.verify_presence(&challenge.signed_message(), signature)
@@ -328,13 +332,29 @@ impl DernClient {
             .map_or_else(|| dern_session::SystemClock.now(), |session| session.now())
     }
 
-    /// Spends `ticket` on `scope` for the active account.
+    /// Spends `ticket` on `scope` for the active account and returns that
+    /// account's engine. The operation the ticket authorises runs on this
+    /// engine, never on one fetched again, so an account switch between the
+    /// two cannot move it to an account the ticket was not issued for.
     pub(crate) async fn redeem_reauth(
         &self,
         ticket: &ReauthTicket,
         scope: reauth::ReauthScope,
+    ) -> Result<Arc<MobileEngine>> {
+        let engine = self.engine().await?;
+        self.redeem_reauth_in(&engine, ticket, scope)?;
+        Ok(engine)
+    }
+
+    /// Spends `ticket` on `scope` for the account of `engine`, which the
+    /// caller then runs the operation on.
+    pub(crate) fn redeem_reauth_in(
+        &self,
+        engine: &MobileEngine,
+        ticket: &ReauthTicket,
+        scope: reauth::ReauthScope,
     ) -> Result<()> {
-        let did = self.engine().await?.identity().did.clone();
+        let did = engine.identity().did.clone();
         let ticket = Ticket::from_id(nonce_of(&ticket.id)?);
         let now = self.reauth_now();
         self.reauth_tickets()
@@ -344,13 +364,20 @@ impl DernClient {
 
     /// Spends `ticket` on an export that needs the user's acknowledgement
     /// of its risk, refusing a ticket whose challenge recorded none.
-    pub(crate) async fn redeem_acknowledged_export(&self, ticket: &ReauthTicket) -> Result<()> {
-        let did = self.engine().await?.identity().did.clone();
+    /// Returns the engine of the account the ticket was spent for, which
+    /// the export reads.
+    pub(crate) async fn redeem_acknowledged_export(
+        &self,
+        ticket: &ReauthTicket,
+    ) -> Result<Arc<MobileEngine>> {
+        let engine = self.engine().await?;
+        let did = engine.identity().did.clone();
         let ticket = Ticket::from_id(nonce_of(&ticket.id)?);
         let now = self.reauth_now();
         self.reauth_tickets()
             .redeem_acknowledged(&self.lock_generation, ticket, &did, now)
-            .map_err(refusal)
+            .map_err(refusal)?;
+        Ok(engine)
     }
 
     /// Checks `signature` over `message` with the enrolled presence key.

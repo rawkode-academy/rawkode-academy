@@ -16,7 +16,7 @@ use p256::elliptic_curve::pkcs8::EncodePublicKey as _;
 
 mod common;
 
-use common::{DID, SECRET, app, enrolled, home_of, key, wrong_key};
+use common::{DID, SECOND_DID, SECRET, add_second_account, app, enrolled, home_of, key, wrong_key};
 
 const PASSPHRASE: &str = "a long and memorable passphrase";
 
@@ -907,4 +907,54 @@ async fn a_caller_bound_assertion_takes_user_verification_from_a_proof() {
         .await
         .unwrap_err();
     assert!(!error.to_string().contains("verify"), "{error}");
+}
+
+#[tokio::test]
+async fn a_ticket_is_refused_after_a_switch_to_another_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = PresenceSigner::new(3);
+    let (client, vault) = unlocked_with_presence(&dir, &signer).await;
+    add_second_account(dir.path());
+    let did = String::from(DID);
+    for scope in [
+        ReauthScope::ConfirmAccount,
+        ReauthScope::GrantOwner,
+        ReauthScope::DeletePasskey,
+        ReauthScope::Export,
+    ] {
+        let issued = ticket(&client, &signer, scope, scope == ReauthScope::Export).await;
+        assert_eq!(
+            client.switch_account(SECOND_DID.into()).await.unwrap().did,
+            SECOND_DID
+        );
+        let error = match scope {
+            ReauthScope::ConfirmAccount => client
+                .confirm_account_with_reauth(did.clone(), "ab".repeat(32), issued)
+                .await
+                .unwrap_err(),
+            ReauthScope::GrantOwner => client
+                .share_vault_with_reauth(
+                    vault.clone(),
+                    "did:plc:carol".into(),
+                    "owner".into(),
+                    None,
+                    Some(issued),
+                )
+                .await
+                .unwrap_err(),
+            ReauthScope::DeletePasskey => client
+                .delete_passkey_with_reauth(vault.clone(), "Bank".into(), None, issued)
+                .await
+                .unwrap_err(),
+            _ => client
+                .export_dern_backup_with_reauth(issued, "a backup password".into())
+                .await
+                .unwrap_err(),
+        };
+        assert!(
+            error.to_string().contains("another account"),
+            "{scope:?}: {error}"
+        );
+        client.switch_account(did.clone()).await.unwrap();
+    }
 }

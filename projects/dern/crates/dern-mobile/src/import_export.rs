@@ -448,13 +448,12 @@ impl DernClient {
     async fn dern_backup_authorized_by(
         &self,
         backup_password: String,
-        authorize: impl std::future::Future<Output = Result<()>>,
+        authorize: impl std::future::Future<Output = Result<std::sync::Arc<crate::MobileEngine>>>,
     ) -> Result<Vec<u8>> {
         let backup_password = Zeroizing::new(backup_password);
         let started = self.lock_generation.start();
         let backup = async {
-            authorize.await?;
-            let engine = self.engine().await?;
+            let engine = authorize.await?;
             let batch = collect_mobile_engine_batch(&engine).await?;
             let options = BackupOptions {
                 account_did: Some(engine.identity().did.clone()),
@@ -481,12 +480,17 @@ impl DernClient {
         &self,
         export_format: ExportFormat,
         exact_csv: bool,
-        authorize: impl std::future::Future<Output = Result<(ExportAuthorization, u64)>>,
+        authorize: impl std::future::Future<
+            Output = Result<(
+                ExportAuthorization,
+                u64,
+                std::sync::Arc<crate::MobileEngine>,
+            )>,
+        >,
     ) -> Result<PlaintextExportResult> {
         let started = self.lock_generation.start();
         let exported = async {
-            let (auth, now) = authorize.await?;
-            let engine = self.engine().await?;
+            let (auth, now, engine) = authorize.await?;
             let mut batch = collect_mobile_engine_batch(&engine).await?;
             let exported = match export_format {
                 // Spreadsheet-safe unless the caller explicitly asks for

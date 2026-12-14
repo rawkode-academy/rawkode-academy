@@ -120,9 +120,9 @@ impl DernClient {
         fingerprint: String,
         reauth: ReauthTicket,
     ) -> Result<()> {
-        self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::ConfirmAccount)
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::ConfirmAccount)
             .await?;
-        let engine = self.engine().await?;
         engine.confirm_account(&anchor(&did, &fingerprint)?).await?;
         Ok(())
     }
@@ -140,9 +140,8 @@ impl DernClient {
         reauth: Option<ReauthTicket>,
     ) -> Result<ShareInvite> {
         let parsed = Role::parse(&role)?;
-        self.require_owner_grant_reauth(parsed, reauth.as_ref())
-            .await?;
         let engine = self.engine().await?;
+        self.require_owner_grant_reauth(&engine, parsed, reauth.as_ref())?;
         let vault = VaultRef::parse(&vault)?;
         engine
             .share(&vault, &did, parsed, expiry(expires_in)?)
@@ -163,9 +162,8 @@ impl DernClient {
         reauth: Option<ReauthTicket>,
     ) -> Result<ShareInvite> {
         let parsed = Role::parse(&role)?;
-        self.require_owner_grant_reauth(parsed, reauth.as_ref())
-            .await?;
         let engine = self.engine().await?;
+        self.require_owner_grant_reauth(&engine, parsed, reauth.as_ref())?;
         let shared = engine
             .share_item(
                 &VaultRef::parse(&vault)?,
@@ -335,10 +333,12 @@ pub(crate) fn my_role(engine: &MobileEngine, view: &dern_core::view::VaultView) 
 }
 
 impl DernClient {
-    /// Spends `reauth` on a grant of the owner role; any other role needs
-    /// no ticket.
-    async fn require_owner_grant_reauth(
+    /// Spends `reauth` on a grant of the owner role by the account of
+    /// `engine`, which then makes the grant; any other role needs no
+    /// ticket.
+    fn require_owner_grant_reauth(
         &self,
+        engine: &MobileEngine,
         role: Role,
         reauth: Option<&ReauthTicket>,
     ) -> Result<()> {
@@ -347,8 +347,11 @@ impl DernClient {
         }
         let reauth = reauth
             .ok_or_else(|| DernError::new("granting the owner role needs re-authentication"))?;
-        self.redeem_reauth(reauth, dern_session::reauth::ReauthScope::GrantOwner)
-            .await
+        self.redeem_reauth_in(
+            engine,
+            reauth,
+            dern_session::reauth::ReauthScope::GrantOwner,
+        )
     }
 }
 
