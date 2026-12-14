@@ -17,6 +17,7 @@ dern-ctap.workspace = true
 dern-cue.workspace = true
 dern-import.workspace = true
 dern-pairing.workspace = true
+dern-session.workspace = true
 dern-store.workspace = true
 dern-watchtower.workspace = true
 qrcode = { workspace = true, features = ["svg"] }

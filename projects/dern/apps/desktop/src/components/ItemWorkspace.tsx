@@ -503,16 +503,39 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                 );
               })}
 
-            {item.derivedFields.map((df) => (
-              <div key={`derived-${df.key}`} className="field-row">
-                <div className="field-key">
-                  {df.key}
-                  <div style={{ fontSize: 10, color: 'var(--info)', textTransform: 'none' }}>CUE derived</div>
+            {item.derivedFields.map((df) => {
+              // A derived value can carry secrets, so the backend masks it
+              // and reveals it only on request.
+              const revKey = `derived:${df.key}`;
+              const isRev = revealed[revKey] !== undefined;
+              const displayVal = df.secret
+                ? isRev
+                  ? revealed[revKey]
+                  : df.maskedPreview || '—'
+                : df.value || '—';
+              return (
+                <div key={`derived-${df.key}`} className="field-row">
+                  <div className="field-key">
+                    {df.key}
+                    <div style={{ fontSize: 10, color: 'var(--info)', textTransform: 'none' }}>CUE derived</div>
+                  </div>
+                  <div className="field-val">{displayVal}</div>
+                  <div className="field-actions">
+                    {df.secret && df.hasValue && (
+                      <button
+                        type="button"
+                        className="btn btn-icon btn-sm"
+                        onClick={() => void toggleReveal('derived', df.key)}
+                        aria-label={isRev ? `Hide ${df.key}` : `Reveal ${df.key}`}
+                      >
+                        {isRev ? <EyeOff size={13} /> : <Eye size={13} />}
+                      </button>
+                    )}
+                    <span className="pill info">Derived</span>
+                  </div>
                 </div>
-                <div className="field-val">{df.value}</div>
-                <span className="pill info">Derived</span>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Multi-URL Bindings */}

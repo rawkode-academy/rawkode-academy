@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use dern_agent::{ActionKind, ApprovalHandler, LockReason};
 use dern_core::item::{CustomFieldKind, UrlBinding};
+use dern_session::fields::{self, FieldSpecification};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -1132,41 +1133,19 @@ impl ApprovalHandler for ApprovalCoordinator {
     }
 }
 
-/// Returns whether a schema field key holds sensitive secret material that
-/// must be masked by default in `WebView` IPC DTOs.
+/// Whether the field `key` of an item of type `kind`, about which nothing
+/// else is known, is secret. The rule is `dern-session`'s and defaults to
+/// secret: only a short allowlist of descriptive keys is shown in clear.
 #[must_use]
 pub fn is_secret_field_key(kind: &str, key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    if matches!(
-        k.as_str(),
-        "password"
-            | "passphrase"
-            | "secret"
-            | "value"
-            | "key"
-            | "totp"
-            | "privatekey"
-            | "cvc"
-            | "pin"
-            | "seedphrase"
-            | "adminpassword"
-            | "licensekey"
-            | "accountnumber"
-            | "iban"
-            | "sshkey"
-    ) {
-        return true;
-    }
-    if k == "number" && matches!(kind, "#CreditCard" | "#Passport" | "#DrivingLicence") {
-        return true;
-    }
-    kind == "#Env"
+    fields::is_secret_field(kind, key, FieldSpecification::Unknown)
 }
 
-/// Never allow raw passkey private keys to be revealed across IPC.
+/// Whether the field may never be revealed or copied at all: a passkey's
+/// private key never crosses to a UI.
 #[must_use]
 pub fn is_unrevealable_field(kind: &str, key: &str) -> bool {
-    kind == "#Passkey" && key == "privateKey"
+    fields::is_unrevealable(kind, key)
 }
 
 /// Masks a secret string to a length-preserving bullet placeholder (clamped to

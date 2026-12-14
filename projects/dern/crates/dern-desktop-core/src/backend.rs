@@ -78,6 +78,8 @@ use dern_import::{
 use dern_pairing::{
     JoinerHooks, MailboxChannel, PairingTicket, SponsorHooks, drive_joiner, drive_sponsor,
 };
+use dern_session::fields::{self, FieldSpecification};
+use dern_session::files::attachment_file_name;
 use dern_store::{
     AccountProfile, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig,
     TursoTrustStore, sealed_scheme,
@@ -2466,8 +2468,14 @@ impl DesktopBackend {
 
         for spec in &specs {
             let val = cur.plaintext.fields.get(&spec.key);
-            let is_secret =
-                spec.secret || is_secret_field_key(cur.plaintext.kind.as_str(), &spec.key);
+            let is_secret = fields::is_secret_field(
+                cur.plaintext.kind.as_str(),
+                &spec.key,
+                FieldSpecification::Declared {
+                    secret: spec.secret,
+                    derived: false,
+                },
+            );
             if is_secret && let Some(v) = val {
                 secret_vals.insert(v.clone());
             }
@@ -2507,23 +2515,33 @@ impl DesktopBackend {
                 if cur.plaintext.fields.contains_key(k) {
                     continue;
                 }
+                // A derived value can interpolate secrets in a form no
+                // substring match finds (URL-encoded, split, hashed), so the
+                // shared rule masks every one; it is revealed on request.
+                let is_secret = fields::is_secret_field(
+                    cur.plaintext.kind.as_str(),
+                    k,
+                    FieldSpecification::Declared {
+                        secret: false,
+                        derived: true,
+                    },
+                );
                 let redacted = redact_evaluated_value(v, &secret_vals, cur.plaintext.kind.as_str());
-                let str_val = match redacted {
+                let str_val = Zeroizing::new(match redacted {
                     serde_json::Value::String(s) => s,
                     other => other.to_string(),
-                };
-                derived_fields.push(ItemFieldDto {
-                    key: k.clone(),
-                    value: Some(str_val.clone()),
-                    masked_preview: None,
-                    secret: false,
-                    derived: true,
-                    multiline: false,
-                    required: false,
-                    hint: Some("Derived by CUE".to_owned()),
-                    has_value: !str_val.is_empty(),
-                    value_len: str_val.len(),
                 });
+                let mut dto = build_field_dto(
+                    k,
+                    Some(str_val.as_str()),
+                    is_secret,
+                    true,
+                    false,
+                    false,
+                    Some("Derived by CUE".to_owned()),
+                );
+                dto.value_len = str_val.len();
+                derived_fields.push(dto);
             }
         }
 
@@ -2538,8 +2556,14 @@ impl DesktopBackend {
                     .fields
                     .iter()
                     .map(|f| {
-                        let is_secret =
-                            matches!(f.kind, CustomFieldKind::Concealed | CustomFieldKind::Totp);
+                        // Every custom field is secret, whatever its kind
+                        // or label: anyone who can edit the item chooses
+                        // both.
+                        let is_secret = fields::is_secret_field(
+                            cur.plaintext.kind.as_str(),
+                            &f.label,
+                            FieldSpecification::Open,
+                        );
                         CustomFieldDto {
                             label: f.label.clone(),
                             value: (!is_secret).then(|| f.value.clone()),
@@ -2647,6 +2671,15 @@ impl DesktopBackend {
                 .get(key)
                 .cloned()
                 .ok_or_else(|| DesktopError::NotFound(format!("field {key}")))?
+        } else if scope == "derived" {
+            // A value CUE derives, which the item view masks because it can
+            // carry secrets.
+            let resolved = engine.read_item(&vref, &cur.plaintext.name).await?;
+            match resolved.value.get(key) {
+                Some(serde_json::Value::String(value)) => value.clone(),
+                Some(other) => other.to_string(),
+                None => return Err(DesktopError::NotFound(format!("derived field {key}"))),
+            }
         } else if let Some(section_title) = scope.strip_prefix("section:") {
             if section_title == dern_core::item::PASSKEY_SECTION_TITLE {
                 return Err(DesktopError::Unauthorized(
@@ -2715,7 +2748,7 @@ impl DesktopBackend {
                 .ok_or_else(|| DesktopError::NotFound(format!("field {key}")))?;
             (
                 Zeroizing::new(v),
-                is_secret_field_key(cur.plaintext.kind.as_str(), key),
+                item_field_is_secret(&cur.plaintext.kind, key),
             )
         } else if let Some(section_title) = scope.strip_prefix("section:") {
             if section_title == dern_core::item::PASSKEY_SECTION_TITLE {
@@ -2734,9 +2767,10 @@ impl DesktopBackend {
                 })?;
             (
                 Zeroizing::new(field.value.clone()),
-                matches!(
-                    field.kind,
-                    CustomFieldKind::Concealed | CustomFieldKind::Totp
+                fields::is_secret_field(
+                    cur.plaintext.kind.as_str(),
+                    &field.label,
+                    FieldSpecification::Open,
                 ),
             )
         } else {
@@ -4948,58 +4982,6 @@ const DOWNLOADS_DIRECTORY: &str = "downloads";
 /// Directory under Dern's home that receives exported `.dern-backup` archives.
 const BACKUPS_DIRECTORY: &str = "backups";
 
-/// Reduces an attachment filename, which another vault member may have
-/// chosen, to one safe path component.
-///
-/// Besides dropping every directory part, it removes characters Windows
-/// refuses in names, strips the leading dots that hide a file and the
-/// trailing dots and spaces Windows silently drops, and renames device
-/// names such as `CON` or `com1.txt`, which Windows opens as devices.
-fn attachment_file_name(stored: &str) -> String {
-    let last_component = stored.rsplit(['/', '\\']).next().unwrap_or_default();
-    let cleaned: String = last_component
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
-        .take(200)
-        .collect();
-    let trimmed = cleaned
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches(['.', ' '])
-        .trim();
-    if trimmed.is_empty() {
-        "attachment".to_owned()
-    } else if is_windows_device_name(trimmed) {
-        format!("_{trimmed}")
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-/// Whether Windows treats `file_name` as a device such as `NUL` or `COM1`,
-/// whatever its case and with or without an extension.
-fn is_windows_device_name(file_name: &str) -> bool {
-    let stem = file_name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    match stem.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
-        _ => stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|number| {
-                let mut digits = number.chars();
-                matches!(
-                    (digits.next(), digits.next()),
-                    (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
-                )
-            }),
-    }
-}
-
 /// Creates `directory` if needed and restricts it to its owner (`0700` on
 /// Unix).
 fn create_private_directory(directory: &Path) -> Result<()> {
@@ -5354,6 +5336,21 @@ fn spawn_onboarding_joiner_task(mut p: OnboardingJoinerTaskParams) {
             }
         }
     });
+}
+
+/// Whether the field `key` of an item of type `kind` is secret, by the
+/// shared rule and what the type declares about the field.
+fn item_field_is_secret(kind: &ItemType, key: &str) -> bool {
+    let specification = specs_for_kind(kind, None)
+        .into_iter()
+        .find(|spec| spec.key == key)
+        .map_or(FieldSpecification::Unknown, |spec| {
+            FieldSpecification::Declared {
+                secret: spec.secret,
+                derived: false,
+            }
+        });
+    fields::is_secret_field(kind.as_str(), key, specification)
 }
 
 fn specs_for_kind(kind: &ItemType, cfg: Option<&VaultConfig>) -> Vec<FieldSpecDto> {

@@ -521,18 +521,26 @@ async fn security_invariant_never_leaks_secrets_across_ipc_dtos() {
         );
     }
 
-    // Derived #Database.url must appear with password masked
+    // A derived value can carry a secret in a form no substring match
+    // finds, so #Database.url is masked whole and revealed only on request.
     let db_url = proddb
         .derived_fields
         .iter()
         .find(|f| f.key == "url")
         .expect("derived url");
+    assert!(db_url.secret && db_url.derived);
+    assert_eq!(db_url.value, None);
+    let revealed_url = rig
+        .backend
+        .reveal_item_field(&rig.personal_vault, &proddb.item_id, "derived", "url")
+        .await
+        .expect("reveal derived url");
     assert!(
-        db_url.value.as_deref().is_some_and(|u| {
-            u.starts_with("postgres://analytics_rw:") && !u.contains("db-super-secret-password")
-        }),
+        revealed_url
+            .value
+            .starts_with("postgres://analytics_rw:db-super-secret-password@"),
         "unexpected derived url: {:?}",
-        db_url.value
+        revealed_url.value
     );
 
     // Explicit single-field reveal works for #Login.password...
@@ -2414,4 +2422,95 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
     assert!(final_pair_status.unlocked);
     assert!(final_pair_status.keyring_exists);
     assert_eq!(final_pair_status.active_did.as_deref(), Some(rec_did));
+}
+
+#[tokio::test]
+async fn secret_field_rule_is_default_deny() {
+    let rig = build_rig().await;
+    rig.backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("unlock");
+
+    // Descriptive keys stay in clear; every other key is masked.
+    let proddb = rig
+        .backend
+        .get_item(&rig.personal_vault, "ProdDB")
+        .await
+        .expect("get ProdDB");
+    let field = |key: &str| {
+        proddb
+            .fields
+            .iter()
+            .find(|f| f.key == key)
+            .unwrap_or_else(|| panic!("field {key}"))
+            .clone()
+    };
+    for key in ["user", "host", "port", "name"] {
+        let shown = field(key);
+        assert!(
+            !shown.secret && shown.value.is_some(),
+            "{key} should be shown"
+        );
+    }
+    for key in ["password", "scheme"] {
+        let masked = field(key);
+        assert!(
+            masked.secret && masked.value.is_none(),
+            "{key} should be masked"
+        );
+    }
+
+    // A key the shared allowlist does not name is secret, whatever its type.
+    rig.backend
+        .switch_profile(&rig.work_did)
+        .await
+        .expect("switch to work");
+    let vaults = rig.backend.list_vaults().await.expect("work vaults");
+    let token = rig
+        .backend
+        .get_item(&vaults[0].vault, "WorkApiToken")
+        .await
+        .expect("get WorkApiToken");
+    for key in ["key", "service"] {
+        let masked = token.fields.iter().find(|f| f.key == key).expect("field");
+        assert!(
+            masked.secret && masked.value.is_none(),
+            "{key} should be masked"
+        );
+    }
+
+    // Every custom field is secret, whatever its kind: copying a text one
+    // is a concealed, timed copy.
+    rig.backend
+        .switch_profile(&rig.personal_did)
+        .await
+        .expect("switch to personal");
+    let github = rig
+        .backend
+        .get_item(&rig.personal_vault, "GitHub")
+        .await
+        .expect("get GitHub");
+    for section in &github.sections {
+        for custom in &section.fields {
+            assert!(custom.secret && custom.value.is_none(), "{}", custom.label);
+        }
+    }
+    let status = rig
+        .backend
+        .copy_item_field(
+            &rig.personal_vault,
+            &github.item_id,
+            "section:Backup",
+            "RecoveryCode",
+        )
+        .await
+        .expect("copy custom field");
+    assert!(status.active);
 }
