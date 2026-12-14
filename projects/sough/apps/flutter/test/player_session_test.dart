@@ -81,19 +81,21 @@ void main() {
       ];
       final calls = <String>[];
       messenger.setMockMethodCallHandler(channel, (call) async {
+        final arguments = call.arguments as Map<Object?, Object?>?;
         switch (call.method) {
           case 'updatePlaybackProgress':
-            expect(call.arguments['itemId'], 'current');
-            expect(call.arguments['played'], isTrue);
+            expect(arguments?['itemId'], 'current');
+            expect(arguments?['played'], isTrue);
             calls.add('mark');
             return null;
           case 'removeFromQueue':
-            expect(call.arguments['itemId'], 'current');
+            expect(arguments?['itemId'], 'current');
             calls.add('remove');
             queue.removeWhere((item) => item['id'] == 'current');
             return queue;
           case 'playEpisode':
-            calls.add('play:${call.arguments['episode']['id']}');
+            final episode = arguments?['episode'] as Map<Object?, Object?>?;
+            calls.add('play:${episode?['id']}');
             return null;
           case 'pausePlayback':
             calls.add('pause');
