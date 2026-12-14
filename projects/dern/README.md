@@ -73,7 +73,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
      │     dern-atproto     │ │     dern-store     │ │    dern-pairing    │ │      dern-agent      │
      │ Directory, Publisher,│ │ Keyring (v3),      │ │ MailboxChannel,    │ │ IPC daemon, SSH/Git, │
      │ VaultTransport, OAuth│ │ TursoTrustStore    │ │ Sponsor / Joiner   │ │ OS protectors, NMH,  │
-     │ DPoP, Jetstream, SSRF│ │ (AEGIS-256 + v4)   │ │ drivers, tickets   │ │ CompanionBridgeServer│
+     │ DPoP, Jetstream, SSRF│ │ (AEGIS-256 + v4)   │ │ drivers, tickets   │ │ ConcealedClipboard   │
      └───────────┬──────────┘ └─────────┬──────────┘ └──────────┬─────────┘ └───────────┬──────────┘
                  └──────────────────────┴───────────────────────┴───────────────────────┘
                                                 │
@@ -100,12 +100,12 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 | `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), `_dern.<handle>` DNS anchors, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
 | `dern-cue` | `crates/dern-cue` | `CueEvaluator` on [rscue](https://github.com/rawkode/rscue) (pure Rust, pinned git rev) over a wiped-on-drop in-memory file system; refuses registry dependencies, enforces source size, timeout/output/depth/node budgets and refuses a config's new evaluations while its timed-out ones still run (with a process-wide backstop); 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
-| `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral), `CompanionBridgeServer` loopback HTTP/CORS bridge (`--web-bridge`), and `dern-nmh` |
+| `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral), and `dern-nmh`; it opens no TCP listener, only local IPC sockets and Native Messaging over standard input and output |
 | `dern-session` | `crates/dern-session` | Sans-IO security policy every client shares: boot-clock session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, and the secret-field, file-name, website-icon and autofill rules ([client conformance](docs/client-conformance.md)) |
 | `dern-watchtower` | `crates/dern-watchtower` | `WatchtowerEngine`: k-Anonymity HIBP `/range` (`Add-Padding: true`), local password strength scorer, ephemeral `HKDF`/`HMAC-SHA256` reuse detector, `http://` checks, offline `2fa.directory` / `passkeys.directory`, lifecycle alerts, and `WatchtowerDismissal`s |
 | `dern-import` | `crates/dern-import` | Importers (`.1pux`, 1P CSV, Bitwarden JSON/CSV, `keepass` `.kdbx` v3/v4 with pre-decryption `ImportLimits`, Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF), dry-run `ImportPreview` & conflict policies, `.dern-backup` archives, and `ExportAuthorization`-gated plaintext CSV/JSON export (CSV is spreadsheet-safe by default: cells starting with `=`, `+`, `-`, `@`, tab or CR get a leading `'`; `dern export --format plaintext-csv --exact` or `exactCsv: true` on mobile writes exact values for migration) |
 | `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by Android, iOS, and Flutter native shells, evaluating CUE with rscue (pure Rust, no extra native library), supporting PDS purge (`preview_purge_pds*`/`purge_pds*`), shared `dern-core::totp`, and `Protection`-verified `ExportAuthorization` |
-| `dern` | `crates/dern-cli` | The `dern` CLI binary (`--home`, `--json`, core-dump suppression, terminal control-char sanitisation, `dern-agent` session reuse, `dern account purge-pds`, `dern agent start --web-bridge`) |
+| `dern` | `crates/dern-cli` | The `dern` CLI binary (`--home`, `--json`, core-dump suppression, terminal control-char sanitisation, `dern-agent` session reuse, `dern account purge-pds`, `dern agent start`) |
 
 ### Client Applications (5)
 
@@ -113,7 +113,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 | --- | --- | --- |
 | Desktop | `apps/desktop` | Tauri v2 (`src-tauri` + React/TypeScript) with strict `connect-src 'none'` WebView CSP, zero raw secrets crossing WebView IPC, masked inspector fields, `ConcealedClipboard`, SSH algorithm policy feedback, and CUE Studio |
 | Browser Extension | `apps/extension` | Manifest V3 (Chromium + Firefox `dern@rawkode.academy`), communicating via `dern-nmh` over ephemeral X-Wing + XChaCha20-Poly1305 + 6-digit SAS, zero secrets in `chrome.storage`, closed Shadow DOM autofill, and `MAIN`-world WebAuthn L3 passkey interception |
-| Flutter | `apps/flutter` | Multi-platform Flutter (Web via `WebCompanionBridge` loopback HTTP + strict loopback CSP + zero external CDNs; Android/iOS via `MethodChannelBridge` to hardware-wrapped keys & `DernClient` UniFFI), `Random.secure()`, pure-Dart RFC 6238 TOTP, GF(256) Shamir, EFF Diceware, QR matrix encoder, and PDS purge |
+| Flutter | `apps/flutter` | Flutter for Android and iOS only, being replaced by native clients (there is no Flutter web client: `dern-agent` has no loopback HTTP bridge for a browser page to reach); `MethodChannelBridge` to hardware-wrapped keys & `DernClient` UniFFI, `Random.secure()`, pure-Dart RFC 6238 TOTP, GF(256) Shamir, EFF Diceware, QR matrix encoder, and PDS purge |
 | iOS | `ios/` | Native SwiftUI (`DernApp`), `DernKit` framework, and `ASCredentialProviderViewController` (`DernCredentialProvider`) over `DernMobileFFI.xcframework`, Apple Secure Enclave P-256 ECIES (`.biometryCurrentSet`), App Group `NSFileProtectionCompleteUnlessOpen` storage, `Protection`-verified CXF/plaintext export auth, and Danger Zone / fresh-device PDS purge (see [ios/README.md](ios/README.md)) |
 
 ### State Machines & Trust Rules
@@ -324,9 +324,9 @@ limit the export to one vault.
 ### 5. Local Unlock Agent, SSH Agent, Passkeys, Devices & Machines
 
 ```sh
-# Local unlock daemon (`dern-agent`) & optional Flutter Web Companion Bridge
+# Local unlock daemon (`dern-agent`); it serves only its local IPC socket
 dern unlock --ttl 15m
-dern agent start --web-bridge 43120 --web-origin http://localhost:8080
+dern agent start
 dern agent status
 dern lock
 
@@ -407,8 +407,9 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 - `apps/desktop` — Tauri v2 desktop app (`src-tauri/` + Vite/React UI;
   see [apps/desktop/README.md](apps/desktop/README.md)).
 - `apps/extension` — Manifest V3 Chromium/Firefox browser extension.
-- `apps/flutter` — Multi-platform Flutter app (Web via `CompanionBridgeServer`,
-  Android & iOS via `MethodChannelBridge` + `dern-mobile`).
+- `apps/flutter` — Flutter app for Android & iOS via `MethodChannelBridge` +
+  `dern-mobile`, being replaced by native clients. There is no Flutter web
+  client.
 - `ios/` — iOS SwiftUI app, `DernKit`, and `DernCredentialProvider`.
 - `lexicons/`, `specs/`, `fuzz/`, `devnet/`, `scripts/`, `flake.nix`,
   `env.cue`, `deny.toml`.
@@ -474,7 +475,7 @@ Other writers' changed repositories still use full listings. Both paths verify
 the resulting snapshot before saving its cursor.
 
 ```sh
-scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, release Web CSP build
+scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, Web build (compile check only; Flutter web is unsupported)
 scripts/flutter.sh apk [--with-rust-android]    # Android APK (optionally bundles dern-mobile UniFFI)
 scripts/flutter.sh aab --with-rust-android      # Android release App Bundle for Google Play (arm64-v8a, armeabi-v7a)
 scripts/flutter.sh ios [--with-rust-ios]        # macOS: iOS Runner build (optionally bundles DernMobileFFI)
