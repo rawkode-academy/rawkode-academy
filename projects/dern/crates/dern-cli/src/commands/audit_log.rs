@@ -8,7 +8,9 @@ use clap::Subcommand;
 use dern_core::audit_log::AuditAction;
 use dern_core::encoding::hex;
 
-use crate::context::{Ctx, print_json, resolve_vault, sanitize_terminal, write_private_atomic};
+use crate::context::{
+    Ctx, print_json, print_warnings, resolve_vault, sanitize_terminal, write_private_atomic,
+};
 
 /// Signed team audit log subcommands (`dern audit-log ...`).
 #[derive(Subcommand)]
@@ -24,7 +26,8 @@ pub enum AuditLogCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Strictly verify sequence continuity, SHA-256 hash chain, and ML-DSA-65 signatures.
+    /// Verify sequence continuity, SHA-256 hash chain, and ML-DSA-65 signatures,
+    /// reporting entries left off the chain as warnings.
     Verify {
         /// Vault name or reference.
         vault: String,
@@ -84,6 +87,7 @@ async fn list_events(
     let filter_action = action.map(AuditAction::parse).transpose()?;
     let vref = resolve_vault(engine, vault).await?;
     let chain = engine.audit_log(&vref).await?;
+    print_warnings(chain.warnings());
     let mut entries: Vec<_> = chain
         .entries()
         .iter()
@@ -133,6 +137,7 @@ async fn list_events(
 async fn verify_chain(ctx: &Ctx, engine: &crate::context::DernEngine, vault: &str) -> Result<i32> {
     let vref = resolve_vault(engine, vault).await?;
     let chain = engine.audit_log(&vref).await?;
+    print_warnings(chain.warnings());
     let head_hash = chain.head_hash().map(|h| hex(&h));
     let head_seq = chain.head().map(|e| e.seq);
     if ctx.is_json() {
@@ -142,6 +147,7 @@ async fn verify_chain(ctx: &Ctx, engine: &crate::context::DernEngine, vault: &st
             "entryCount": chain.len(),
             "headSeq": head_seq,
             "headHash": head_hash,
+            "warnings": chain.warnings(),
         }))?;
     } else {
         println!(
@@ -162,7 +168,9 @@ async fn export_chain(
     out_file: Option<&std::path::Path>,
 ) -> Result<i32> {
     let vref = resolve_vault(engine, vault).await?;
-    let jsonl = engine.export_audit_jsonl(&vref).await?;
+    let chain = engine.audit_log(&vref).await?;
+    print_warnings(chain.warnings());
+    let jsonl = chain.to_jsonl();
     if let Some(path) = out_file {
         write_private_atomic(path, jsonl.as_bytes())?;
         let line_count = jsonl.lines().count();

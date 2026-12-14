@@ -23,6 +23,10 @@ use crate::workload::{
 };
 use crate::{Error, Result};
 
+/// How many times [`Engine::append_audit_event`] appends again after losing
+/// a concurrent append of the same `seq`.
+pub const AUDIT_APPEND_ATTEMPTS: usize = 3;
+
 /// Per-vault UI ordering and display metadata synced via [`AccountIndex`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -402,6 +406,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Appends a hash-chained, ML-DSA-65 signed [`AuditEntry`] to `vault`'s
     /// audit log and publishes it via [`crate::ports::VaultTransport::put_audit_entry`].
+    ///
+    /// Each member writes to their own repository, so two members appending at
+    /// once can both write the same `seq`. After publishing, the log is read
+    /// again; if another entry won that `seq`, the event is appended again on
+    /// the new head, up to [`AUDIT_APPEND_ATTEMPTS`] times.
     pub async fn append_audit_event(
         &self,
         vault: &VaultRef,
@@ -411,25 +420,37 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<AuditEntry> {
         self.require_travel_accessible(vault).await?;
         let mut chain = self.audit_log(vault).await?;
-        chain.append(
-            action,
-            self.clock.now(),
-            &self.author(),
-            self.me.device.signer(),
-            target,
-            metadata,
-        )?;
-        let entry = chain
-            .head()
-            .cloned()
-            .ok_or_else(|| Error::Protocol("missing newly appended audit entry".into()))?;
-        self.net.put_audit_entry(vault, &entry).await?;
-        Ok(entry)
+        for _ in 0..AUDIT_APPEND_ATTEMPTS {
+            chain.append(
+                action,
+                self.clock.now(),
+                &self.author(),
+                self.me.device.signer(),
+                target,
+                metadata.clone(),
+            )?;
+            let entry = chain
+                .head()
+                .cloned()
+                .ok_or_else(|| Error::Protocol("missing newly appended audit entry".into()))?;
+            self.net.put_audit_entry(vault, &entry).await?;
+            chain = self.audit_log(vault).await?;
+            if chain.entries().contains(&entry) {
+                return Ok(entry);
+            }
+        }
+        Err(Error::Protocol(format!(
+            "audit entry for {vault} lost {AUDIT_APPEND_ATTEMPTS} concurrent appends; try again"
+        )))
     }
 
-    /// Fetches and strictly verifies `vault`'s signed, hash-chained audit log
-    /// against the vault's verified membership log and every actor's pinned
-    /// account and certified active device keys.
+    /// Fetches and verifies `vault`'s signed, hash-chained audit log against
+    /// the vault's verified membership log and every actor's pinned account
+    /// and certified active device keys.
+    ///
+    /// The chain is rebuilt with [`AuditChain::verify_unordered`]: entries that
+    /// fail verification or fall off the chosen chain are reported in
+    /// [`AuditChain::warnings`] rather than failing the whole log.
     pub async fn audit_log(&self, vault: &VaultRef) -> Result<AuditChain> {
         self.require_travel_accessible(vault).await?;
         let view = self.open_vault(vault).await?;
@@ -442,18 +463,21 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let raw_entries = self.net.list_audit_entries(vault).await?;
         let mut entries = Vec::with_capacity(raw_entries.len());
         let mut dids = BTreeSet::new();
+        let mut rejected = Vec::new();
         for (repo_did, entry) in raw_entries {
             if entry.actor.did != repo_did {
-                return Err(Error::Protocol(format!(
-                    "audit entry seq {} stored outside its actor's repo {repo_did}",
+                rejected.push(format!(
+                    "audit entry seq {} was rejected: stored outside its actor's repo {repo_did}",
                     entry.seq
-                )));
+                ));
+                continue;
             }
             if !allowed_actors.contains(entry.actor.did.as_str()) {
-                return Err(Error::NotAuthorized(format!(
-                    "audit entry seq {} actor {} is not a verified member of {vault}",
+                rejected.push(format!(
+                    "audit entry seq {} was rejected: actor {} is not a verified member of {vault}",
                     entry.seq, entry.actor.did
-                )));
+                ));
+                continue;
             }
             dids.insert(entry.actor.did.clone());
             entries.push(entry);
@@ -461,7 +485,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let did_list: Vec<String> = dids.into_iter().collect();
         let mut warnings = Vec::new();
         let accounts = self.accounts(&did_list, &mut warnings).await?;
-        AuditChain::verify_unordered(vault.as_str(), entries, &accounts)
+        let mut chain = AuditChain::verify_unordered(vault.as_str(), entries, &accounts)?;
+        chain.add_warnings(rejected.into_iter().chain(warnings));
+        Ok(chain)
     }
 
     /// Fetches, verifies, and exports `vault`'s audit log as SIEM JSONL lines.

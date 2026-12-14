@@ -291,6 +291,7 @@ Native Android, iOS, and Flutter native shells bind `crates/dern-mobile` (`DernC
 - Appends `AuditEntry` records (`academy.rawkode.dern.audit`, `rkey = a<12-digit seq>`) with optimistic non-existence (`swapRecord: null`).
 - Each entry binds `(ty, vault, seq, timestamp, action, actor, target, metadata, prev_hash)` in `Transcript("dern/v2/audit")`, chains `prev_hash = SHA-256(prev_entry_transcript || prev_sig)` (`None` at `seq == 0`), and carries an ML-DSA-65 signature from an active certified device of a vault member in that actor's own repo.
 - `AuditChain::verify` enforces strict `0..N` continuity, vault scope, and actor device validity; `to_siem_record` exports verified SIEM JSONL (`academy.rawkode.dern.audit/v1`).
+- Entries live in each author's own repo, so `seq` is unique only per repo. `AuditChain::verify_unordered` rebuilds the chain from genesis along `prev_hash` links, taking the longest branch and the lowest entry hash on a tie, so a duplicate `seq` (two members appending at once) or a deleted entry costs only the entries off the chosen chain, which are reported as warnings. `append_audit_event` reads the log again after publishing and appends again on the new head if its entry lost.
 
 ### 8.4 M-of-N Shamir Recovery Shares (`dern-core::shamir`)
 

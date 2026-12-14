@@ -4565,7 +4565,7 @@ async fn team_audit_log_multi_member_verify_and_siem_export() {
     assert_eq!(second.actor_did, "did:plc:bob");
     assert_eq!(second.target.as_deref(), Some("prod-db"));
 
-    // Tampering an audit record on the untrusted PDS fails verification!
+    // A record tampered with on the untrusted PDS is rejected and reported.
     let orig_bob_entry = chain.entries()[1].clone();
     net.tamper(&team, "did:plc:bob", |recs| {
         let key = (
@@ -4574,7 +4574,9 @@ async fn team_audit_log_multi_member_verify_and_siem_export() {
         );
         recs.get_mut(&key).unwrap()["target"] = serde_json::json!("forged");
     });
-    assert!(alice.audit_log(&team).await.is_err());
+    let tampered = alice.audit_log(&team).await.unwrap();
+    assert_eq!(tampered.len(), 1);
+    assert!(tampered.warnings().iter().any(|w| w.contains("rejected")));
 
     // Moving a valid record to a mismatched rkey fails!
     net.tamper(&team, "did:plc:bob", |recs| {
@@ -4626,10 +4628,102 @@ async fn team_audit_log_multi_member_verify_and_siem_export() {
         .put_audit_entry(&team, &eve_chain.entries()[0])
         .await
         .unwrap();
-    assert!(matches!(
-        alice.audit_log(&team).await,
-        Err(Error::NotAuthorized(_))
-    ));
+    let with_outsider = alice.audit_log(&team).await.unwrap();
+    assert_eq!(with_outsider.len(), 2);
+    assert!(with_outsider.warnings()[0].contains("not a verified member"));
+}
+
+#[tokio::test]
+async fn audit_log_survives_duplicate_seq_and_deleted_entries() {
+    use crate::audit_log::{AuditAction, AuditEntry};
+    use crate::records::AuthorRef;
+
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    introduce(&alice, &bob).await;
+    let team = alice
+        .create_vault("AuditForks", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:plc:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    alice
+        .append_audit_event(&team, AuditAction::MemberAdded, None, BTreeMap::new())
+        .await
+        .unwrap();
+
+    // Alice and Bob both append seq 1 on the same head, as two members
+    // appending at the same moment would.
+    let head = alice.audit_log(&team).await.unwrap();
+    for (engine, did, handle) in [
+        (&alice, "did:plc:alice", "alice.test"),
+        (&bob, "did:plc:bob", "bob.test"),
+    ] {
+        let mut fork = head.clone();
+        fork.append(
+            AuditAction::ItemAccessed,
+            1_700_000_100,
+            &AuthorRef {
+                did: did.into(),
+                device: engine.identity().device.id(),
+            },
+            engine.identity().device.signer(),
+            Some(did),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        net.client(did, handle)
+            .put_audit_entry(&team, fork.head().unwrap())
+            .await
+            .unwrap();
+    }
+    let forked = alice.audit_log(&team).await.unwrap();
+    assert_eq!(forked.len(), 2);
+    assert_eq!(forked.warnings().len(), 1, "{:?}", forked.warnings());
+    assert_eq!(
+        bob.audit_log(&team).await.unwrap().entries(),
+        forked.entries(),
+        "every reader chooses the same branch"
+    );
+
+    // Appending, exporting and verifying keep working.
+    let appended = bob
+        .append_audit_event(&team, AuditAction::KeyRotated, None, BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(appended.seq, 2);
+    assert_eq!(
+        alice
+            .export_audit_jsonl(&team)
+            .await
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+
+    // Deleting a middle entry only drops what follows it.
+    let winner = &forked.entries()[1];
+    let winner_repo = winner.actor.did.clone();
+    net.tamper(&team, &winner_repo, |recs| {
+        recs.remove(&(nsid::AUDIT_LOG.to_owned(), AuditEntry::rkey_for(1)));
+    });
+    let gapped = alice.audit_log(&team).await.unwrap();
+    assert_eq!(gapped.len(), 2);
+    assert_ne!(&gapped.entries()[1], winner);
+    assert!(
+        gapped
+            .warnings()
+            .iter()
+            .any(|w| w.contains("seq 2") && w.contains("not on the verified chain"))
+    );
+    alice
+        .append_audit_event(&team, AuditAction::ItemExported, None, BTreeMap::new())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

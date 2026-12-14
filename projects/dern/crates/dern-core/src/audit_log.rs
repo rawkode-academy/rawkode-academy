@@ -4,8 +4,15 @@
 //! `prev_hash` chaining over the immediately preceding entry (absent at
 //! `seq == 0`), and an ML-DSA-65 signature produced by a certified device of the
 //! acting account over the entry's length-prefixed [`Transcript`].
+//!
+//! Entries live in each author's own repository, so nothing stops two members
+//! writing the same `seq`, or one deleting an entry of their own. When reading
+//! the log, [`AuditChain::verify_unordered`] follows the hash links from the
+//! genesis entry and picks one branch deterministically. Entries that fail
+//! verification, conflict with the chosen branch, or follow a missing entry
+//! are reported as warnings instead of rejecting the whole log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
@@ -211,6 +218,76 @@ pub struct SiemAuditRecord {
 pub struct AuditChain {
     vault: String,
     entries: Vec<AuditEntry>,
+    /// Listed entries left out of the chain, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+/// SHA-256 of an entry, as stored in the next entry's `prev_hash`.
+type EntryHash = [u8; 32];
+
+/// Checks everything about one entry that does not depend on its neighbours:
+/// type, vault, metadata size, the shape of `prev_hash`, and the signature by
+/// a certified, unrevoked device of the actor's account.
+fn check_entry(
+    vault: &str,
+    entry: &AuditEntry,
+    accounts: &BTreeMap<String, VerifiedAccount>,
+) -> Result<()> {
+    if entry.ty != nsid::AUDIT_LOG {
+        return Err(Error::Malformed {
+            what: "audit entry",
+            detail: format!(
+                "unexpected $type {:?}, expected {:?}",
+                entry.ty,
+                nsid::AUDIT_LOG
+            ),
+        });
+    }
+    if entry.vault != vault {
+        return Err(Error::Protocol(format!(
+            "audit entry {} belongs to vault {}, expected {vault}",
+            entry.seq, entry.vault
+        )));
+    }
+    if entry.metadata.len() > MAX_AUDIT_METADATA_ENTRIES {
+        return Err(Error::malformed(
+            "audit entry",
+            format!("metadata exceeds {MAX_AUDIT_METADATA_ENTRIES} entries"),
+        ));
+    }
+    match (entry.seq, &entry.prev_hash) {
+        (0, None) => {}
+        (0, Some(_)) => {
+            return Err(Error::Protocol(
+                "genesis audit entry (seq 0) must not carry prev_hash".into(),
+            ));
+        }
+        (seq, None) => {
+            return Err(Error::Protocol(format!(
+                "audit entry seq {seq} is missing prev_hash"
+            )));
+        }
+        (seq, Some(prev_hash)) => {
+            if prev_hash.as_slice().len() != 32 {
+                return Err(Error::Protocol(format!(
+                    "audit entry seq {seq} has a malformed prev_hash"
+                )));
+            }
+        }
+    }
+    let account = accounts.get(&entry.actor.did).ok_or_else(|| {
+        Error::NotAuthorized(format!("untrusted audit actor account {}", entry.actor.did))
+    })?;
+    let device = account.device(&entry.actor.device)?;
+    entry.verify_sig(&device.public.sign)
+}
+
+fn prev_hash_of(entry: &AuditEntry) -> Option<EntryHash> {
+    entry
+        .prev_hash
+        .as_ref()
+        .and_then(|h| EntryHash::try_from(h.as_slice()).ok())
 }
 
 impl AuditChain {
@@ -220,6 +297,7 @@ impl AuditChain {
         Self {
             vault: vault.into(),
             entries: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -251,6 +329,19 @@ impl AuditChain {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Listed entries that were left out of the chain, and why: entries that
+    /// failed verification, conflict with the chosen branch, or follow an
+    /// entry that is missing.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Adds warnings about listed entries rejected before verification.
+    pub fn add_warnings(&mut self, warnings: impl IntoIterator<Item = String>) {
+        self.warnings.extend(warnings);
     }
 
     /// Most recent entry in the chain, if non-empty.
@@ -332,76 +423,120 @@ impl AuditChain {
         for (idx, entry) in entries.iter().enumerate() {
             let expected_seq = u64::try_from(idx)
                 .map_err(|_| Error::Protocol("audit log sequence overflow".into()))?;
-            if entry.ty != nsid::AUDIT_LOG {
-                return Err(Error::Malformed {
-                    what: "audit entry",
-                    detail: format!(
-                        "unexpected $type {:?}, expected {:?}",
-                        entry.ty,
-                        nsid::AUDIT_LOG
-                    ),
-                });
-            }
-            if entry.vault != vault {
-                return Err(Error::Protocol(format!(
-                    "audit entry {} belongs to vault {}, expected {vault}",
-                    entry.seq, entry.vault
-                )));
-            }
             if entry.seq != expected_seq {
                 return Err(Error::Protocol(format!(
                     "audit sequence gap or reordering at index {expected_seq}: got seq {}",
                     entry.seq
                 )));
             }
-            if entry.metadata.len() > MAX_AUDIT_METADATA_ENTRIES {
-                return Err(Error::malformed(
-                    "audit entry",
-                    format!("metadata exceeds {MAX_AUDIT_METADATA_ENTRIES} entries"),
-                ));
+            check_entry(vault, entry, accounts)?;
+            if idx > 0 && prev_hash_of(entry) != Some(entries[idx - 1].entry_hash()) {
+                return Err(Error::Protocol(format!(
+                    "audit hash mismatch at seq {expected_seq}"
+                )));
             }
-            match (expected_seq, &entry.prev_hash) {
-                (0, None) => {}
-                (0, Some(_)) => {
-                    return Err(Error::Protocol(
-                        "genesis audit entry (seq 0) must not carry prev_hash".into(),
-                    ));
-                }
-                (_, None) => {
-                    return Err(Error::Protocol(format!(
-                        "audit entry seq {expected_seq} is missing prev_hash"
-                    )));
-                }
-                (_, Some(prev_hash)) => {
-                    let expected_prev = entries[idx - 1].entry_hash();
-                    if prev_hash.as_slice() != expected_prev.as_slice() {
-                        return Err(Error::Protocol(format!(
-                            "audit hash mismatch at seq {expected_seq}"
-                        )));
-                    }
-                }
-            }
-            let account = accounts.get(&entry.actor.did).ok_or_else(|| {
-                Error::NotAuthorized(format!("untrusted audit actor account {}", entry.actor.did))
-            })?;
-            let device = account.device(&entry.actor.device)?;
-            entry.verify_sig(&device.public.sign)?;
         }
         Ok(Self {
             vault: vault.to_owned(),
             entries: entries.to_vec(),
+            warnings: Vec::new(),
         })
     }
 
-    /// Sorts `entries` by `seq` (useful when records were listed across
-    /// multiple PDS repositories) and then runs full strict [`Self::verify`].
+    /// Rebuilds the chain from entries listed in any order, across every
+    /// member's repository.
+    ///
+    /// Entries that fail [`Self::verify`]'s per-entry checks are left out.
+    /// The rest form a tree through their `prev_hash` links. Starting at a
+    /// genesis entry, each step takes the next entry with the longest branch
+    /// below it, and the lowest entry hash on a tie, so every reader chooses
+    /// the same chain. A duplicate `seq` from two members appending at once,
+    /// or an entry whose predecessor was deleted, therefore costs only the
+    /// entries off the chosen chain, which are reported in
+    /// [`Self::warnings`].
     pub fn verify_unordered(
         vault: &str,
-        mut entries: Vec<AuditEntry>,
+        entries: Vec<AuditEntry>,
         accounts: &BTreeMap<String, VerifiedAccount>,
     ) -> Result<Self> {
-        entries.sort_by_key(|e| e.seq);
-        Self::verify(vault, &entries, accounts)
+        if vault.trim().is_empty() {
+            return Err(Error::malformed("audit chain", "vault must not be empty"));
+        }
+        let mut warnings = Vec::new();
+        let mut nodes: Vec<(AuditEntry, EntryHash)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for entry in entries {
+            let hash = entry.entry_hash();
+            if !seen.insert(hash) {
+                continue;
+            }
+            match check_entry(vault, &entry, accounts) {
+                Ok(()) => nodes.push((entry, hash)),
+                Err(e) => warnings.push(format!(
+                    "audit entry seq {} by {} was rejected: {e}",
+                    entry.seq, entry.actor.did
+                )),
+            }
+        }
+        let by_hash: BTreeMap<EntryHash, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (_, h))| (*h, i))
+            .collect();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        let mut roots = Vec::new();
+        for (i, (entry, _)) in nodes.iter().enumerate() {
+            match prev_hash_of(entry) {
+                None => roots.push(i),
+                Some(prev) => {
+                    if let Some(&parent) = by_hash.get(&prev)
+                        && nodes[parent].0.seq.checked_add(1) == Some(entry.seq)
+                    {
+                        children[parent].push(i);
+                    }
+                }
+            }
+        }
+        // Length of the longest branch from each entry, children first.
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(nodes[i].0.seq));
+        let mut depth = vec![0usize; nodes.len()];
+        for &i in &order {
+            depth[i] = 1 + children[i].iter().map(|&c| depth[c]).max().unwrap_or(0);
+        }
+        let best = |candidates: &[usize]| {
+            candidates.iter().copied().max_by(|&a, &b| {
+                depth[a]
+                    .cmp(&depth[b])
+                    .then_with(|| nodes[b].1.cmp(&nodes[a].1))
+            })
+        };
+        let mut path = Vec::new();
+        let mut next = best(&roots);
+        while let Some(i) = next {
+            path.push(i);
+            next = best(&children[i]);
+        }
+        let on_path: BTreeSet<usize> = path.iter().copied().collect();
+        for (i, (entry, hash)) in nodes.iter().enumerate() {
+            if !on_path.contains(&i) {
+                warnings.push(format!(
+                    "audit entry seq {} by {} ({}) is not on the verified chain: it \
+                     conflicts with another entry at that seq or follows a missing entry",
+                    entry.seq,
+                    entry.actor.did,
+                    &hex(hash)[..16],
+                ));
+            }
+        }
+        let mut nodes: Vec<Option<AuditEntry>> =
+            nodes.into_iter().map(|(entry, _)| Some(entry)).collect();
+        let entries = path.into_iter().filter_map(|i| nodes[i].take()).collect();
+        Ok(Self {
+            vault: vault.to_owned(),
+            entries,
+            warnings,
+        })
     }
 
     /// Exports the verified audit log in newline-delimited JSON (JSONL) format
@@ -662,5 +797,79 @@ mod tests {
                 .unwrap();
         let revoked_accounts = BTreeMap::from([(alice.did.clone(), alice_revoked)]);
         assert!(AuditChain::verify(VAULT, chain.entries(), &revoked_accounts).is_err());
+    }
+
+    fn append_on(chain: &AuditChain, actor: &Actor, timestamp: u64) -> AuditChain {
+        let mut next = chain.clone();
+        next.append(
+            AuditAction::ItemAccessed,
+            timestamp,
+            &actor.author(),
+            actor.dev.signer(),
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        next
+    }
+
+    #[test]
+    fn verify_unordered_resolves_forks_and_reports_orphans() {
+        let alice = Actor::new("did:plc:alice");
+        let bob = Actor::new("did:plc:bob");
+        let accounts = BTreeMap::from([
+            (alice.did.clone(), alice.verified.clone()),
+            (bob.did.clone(), bob.verified.clone()),
+        ]);
+        let genesis = append_on(&AuditChain::new(VAULT), &alice, 100);
+        let left = append_on(&genesis, &alice, 101);
+        let right = append_on(&genesis, &bob, 101);
+        let left_entry = left.entries()[1].clone();
+        let right_entry = right.entries()[1].clone();
+
+        // Two entries with the same seq: one wins, by the lower hash, in any
+        // listing order, and the other is reported.
+        let listed = vec![
+            right_entry.clone(),
+            genesis.entries()[0].clone(),
+            left_entry.clone(),
+        ];
+        let chain = AuditChain::verify_unordered(VAULT, listed.clone(), &accounts).unwrap();
+        let mut reversed = listed;
+        reversed.reverse();
+        assert_eq!(
+            AuditChain::verify_unordered(VAULT, reversed, &accounts).unwrap(),
+            chain
+        );
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.warnings().len(), 1);
+        let winner = if left_entry.entry_hash() < right_entry.entry_hash() {
+            &left_entry
+        } else {
+            &right_entry
+        };
+        assert_eq!(&chain.entries()[1], winner);
+
+        // The longer branch wins whatever the hashes.
+        let loser = if winner == &left_entry { &right } else { &left };
+        let extended = append_on(loser, &bob, 102);
+        let mut listed = extended.entries().to_vec();
+        listed.push(winner.clone());
+        let chain = AuditChain::verify_unordered(VAULT, listed, &accounts).unwrap();
+        assert_eq!(chain.entries(), extended.entries());
+        assert!(AuditChain::verify(VAULT, chain.entries(), &accounts).is_ok());
+
+        // A deleted middle entry drops only the entries after it.
+        let gapped = vec![extended.entries()[0].clone(), extended.entries()[2].clone()];
+        let chain = AuditChain::verify_unordered(VAULT, gapped, &accounts).unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain.warnings().len(), 1);
+
+        // An entry that fails verification is reported, not fatal.
+        let mut forged = extended.entries().to_vec();
+        forged[2].target = Some("forged".into());
+        let chain = AuditChain::verify_unordered(VAULT, forged, &accounts).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert!(chain.warnings()[0].contains("rejected"));
     }
 }
