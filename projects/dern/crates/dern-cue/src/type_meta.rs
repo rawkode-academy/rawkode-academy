@@ -632,8 +632,22 @@ fn find_line_end(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Deepest nesting of strings and `\(...)` interpolations the scanner
+/// follows. [`skip_string`] and [`skip_balanced`] call each other once per
+/// level, so without a bound a config could nest deeply enough to overflow
+/// the stack and abort the process. Past this depth the rest of the source
+/// is treated as opaque.
+const MAX_SCAN_NESTING: usize = 256;
+
 fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+    skip_balanced_at(bytes, start, open, close, 0)
+}
+
+fn skip_balanced_at(bytes: &[u8], start: usize, open: u8, close: u8, nesting: usize) -> usize {
     let len = bytes.len();
+    if nesting > MAX_SCAN_NESTING {
+        return len;
+    }
     let mut i = start;
     let mut depth: usize = 0;
 
@@ -644,7 +658,7 @@ fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
             continue;
         }
         if b == b'"' || b == b'\'' {
-            i = skip_string(bytes, i);
+            i = skip_string_at(bytes, i, nesting + 1);
             continue;
         }
         if b == open {
@@ -661,14 +675,21 @@ fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
 }
 
 fn skip_string(bytes: &[u8], start: usize) -> usize {
+    skip_string_at(bytes, start, 0)
+}
+
+fn skip_string_at(bytes: &[u8], start: usize, nesting: usize) -> usize {
     let len = bytes.len();
+    if nesting > MAX_SCAN_NESTING {
+        return len;
+    }
     let quote = bytes[start];
     if start + 2 < len && bytes[start + 1] == quote && bytes[start + 2] == quote {
         let mut i = start + 3;
         while i < len {
             if bytes[i] == b'\\' {
                 if i + 1 < len && bytes[i + 1] == b'(' {
-                    i = skip_balanced(bytes, i + 1, b'(', b')');
+                    i = skip_balanced_at(bytes, i + 1, b'(', b')', nesting + 1);
                     continue;
                 }
                 i = (i + 2).min(len);
@@ -686,7 +707,7 @@ fn skip_string(bytes: &[u8], start: usize) -> usize {
     while i < len {
         if bytes[i] == b'\\' {
             if i + 1 < len && bytes[i + 1] == b'(' {
-                i = skip_balanced(bytes, i + 1, b'(', b')');
+                i = skip_balanced_at(bytes, i + 1, b'(', b')', nesting + 1);
                 continue;
             }
             i = (i + 2).min(len);
@@ -858,5 +879,25 @@ package vault
         assert_eq!(parsed[0].fields[0].tier, FieldTier::Primary);
         assert_eq!(parsed[0].fields[1].key, "note");
         assert_eq!(parsed[0].fields[1].tier, FieldTier::Tertiary);
+    }
+
+    #[test]
+    fn deeply_nested_interpolations_do_not_overflow_the_stack() {
+        // Each level is a string holding an interpolation that opens the
+        // next string. Unbounded, the scanner recursed once per level and
+        // aborted the process on a small stack.
+        let levels = 100_000;
+        let cue = format!(
+            "#Deep: {{\n\tx: \"{}y{}\"\n}}\n#After: {{\n\ta: string\n}}\n",
+            "\\(\"".repeat(levels),
+            "\")".repeat(levels)
+        );
+        let parsed = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || parse_types([cue.as_str()]))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(parsed.iter().any(|t| t.name == "Deep"));
     }
 }
