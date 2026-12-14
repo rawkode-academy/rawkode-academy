@@ -26,6 +26,7 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-pairing` | Pairing tickets, `PairingChannel` (a mailbox on the PDS, or in memory) and the pairing drivers. |
 | `crates/dern-cue` | CUE `Evaluator` (`unsafe_code = "forbid"`) on [rscue](https://github.com/rawkode/rscue), a pure-Rust CUE evaluator pinned to a git rev. `src/backend.rs` feeds it a read-only, wiped-on-drop in-memory file system (no disk, no registry) and adds the timeout and output budgets rscue lacks. Also core types and the pull/push working copy. `src/golden_tests.rs` checks rscue against outputs captured from the Go evaluator it replaced (`tests/fixtures/bridge_golden.json`). |
 | `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with `dern-cue`, compiled in like any other Rust dependency. Allowed generated unsafe code only in UniFFI's scaffolding (`unsafe_code = "deny"`). |
+| `crates/dern-session` | Security policy every client shares, sans-IO: the boot clock, session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, secret-field, file-name, website-icon and autofill rules. `docs/client-conformance.md` lists the protections it backs. |
 | `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
 | `lexicons/` | atproto lexicons for `academy.rawkode.dern.*` records and the vault space type. Keep in sync with `dern-core` record types; republish with `scripts/publish-lexicons.sh` when they change. |
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
@@ -101,6 +102,9 @@ looks), else one from `npx playwright install chromium`. The devnet uses npm and
   `missing_docs` and `unsafe_code = "forbid"`, all warnings denied in CI.
   Every public item needs a doc comment. Don't add `#[allow]` without a
   comment saying why.
+- Security policy that clients share goes in `dern-session`, never only in
+  a client. A change to a protection updates `docs/client-conformance.md`;
+  removing or weakening one also updates `docs/security-design.md`.
 - Keep `dern-core` sans-IO. Network, disk and time go behind a trait in
   `ports.rs`, with an in-memory implementation for tests.
 - Multi-step protocols are pure `StateMachine`s that return effects for a
