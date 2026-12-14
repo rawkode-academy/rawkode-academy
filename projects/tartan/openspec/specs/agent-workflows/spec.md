@@ -1,0 +1,85 @@
+# Agent workflows
+
+## Purpose
+
+Developers, product teams and agents need to coordinate work in a monorepo without
+mixing installations or losing the relationship between decisions and commits.
+
+## Requirements
+
+### Requirement: Discovery and execution share the same boundary
+
+Tartan SHALL list tools from enabled installations in the requested repository or
+project, filtered by caller rights. Calls bound to a discovered installation and
+package digest MUST fail on replacement. Read-only calls MUST use at most read rights.
+
+#### Scenario: Upgrade between discovery and invocation
+
+- **WHEN** the component changes after discovery
+- **THEN** invoking with the old pin returns a conflict and cannot run the new component
+
+#### Scenario: Agent with a write credential
+
+- **GIVEN** a server started with a repository token and only Delivery's claim tool allowed for writes
+- **WHEN** the client lists or calls tools
+- **THEN** only reads and that exact mutation are available, subject to the token's rights
+- **AND** no RPC can change the forge, credentials, repository or project
+
+### Requirement: Event pages have a source and a cursor
+
+A reader SHALL be able to resume after a sequence on a specific actor log. An
+installation's feed MUST omit the event payload. The latest window SHALL explicitly
+signal omitted earlier events.
+
+#### Scenario: A repository path is reused
+
+- **WHEN** the next page is requested with a cursor from a previous actor at that path
+- **THEN** Tartan returns a conflict so the reader can start over
+
+### Requirement: Impact reflects applied project roots
+
+For a Git commit the forge SHALL compare paths against its first parent, or the empty
+tree for an initial commit, and attribute each path to its nearest project root in
+the applied configuration. Results SHALL identify the applied commit when known.
+
+#### Scenario: Moving a file between projects
+
+- **WHEN** the source and destination have different project roots
+- **THEN** both projects are touched
+- **AND** a query for the destination project omits paths in the source project
+
+### Requirement: Reviews follow observed branch heads
+
+A review SHALL identify one observed branch and commit. Only one active request may
+exist for a branch in a scope. A decision MUST come from a writer whose account differs
+from the requester's. Feedback SHALL require the expected version.
+
+#### Scenario: Token on the requester's account
+
+- **WHEN** the requester's agent tries to approve or request changes
+- **THEN** Reviews denies the decision and preserves the version
+
+#### Scenario: Branch reset
+
+- **WHEN** a branch moves or is deleted and later points at the same commit
+- **THEN** the original review remains superseded
+
+### Requirement: Plans and release history are scoped and replay-safe
+
+Delivery SHALL consume the newest version of issue and review snapshots in its
+installation scope. Each work item SHALL have at most one claimant. Every plan change,
+claim, release and new run report SHALL require the current work version and record
+the acting account and any agent. Closing an issue SHALL clear the claim.
+
+#### Scenario: Retry after rollback
+
+- **GIVEN** a successful production run followed by a rollback
+- **WHEN** the earlier report is retried with its original evidence
+- **THEN** no new event is emitted and the rollback remains current
+- **AND** conflicting evidence for the same issue, stage and run URL is rejected
+
+#### Scenario: Independent project queues
+
+- **GIVEN** a repository and one of its projects both have an issue numbered seven
+- **WHEN** a review in the project links to issue seven
+- **THEN** it appears only on the project's work item

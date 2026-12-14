@@ -1,0 +1,563 @@
+{
+	"schema": 1,
+	"id": "reviews.tartan.rawkode.academy",
+	"name": "Reviews",
+	"description": "Request review on an exact branch tip. Decisions follow the push log and expire when the branch moves.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"requires": [],
+	"storage": {
+		"scope": "repo",
+		"migrations": [
+			"migrations/0001_reviews.sql"
+		]
+	},
+	"subscribe": [
+		{
+			"event": "ref.updated"
+		}
+	],
+	"permissions": {
+		"calls": {
+			"issues.tartan.rawkode.academy": [
+				"get"
+			]
+		}
+	},
+	"contributes": {
+		"pages": [
+			{
+				"id": "reviews",
+				"route": "",
+				"title": "Reviews",
+				"render": "reviews"
+			},
+			{
+				"id": "review",
+				"route": ":id/:before?",
+				"title": "Review",
+				"render": "reviews"
+			}
+		],
+		"slots": [
+			{
+				"slot": "repo.tab",
+				"id": "reviews-tab",
+				"page": "reviews",
+				"icon": "eye",
+				"badge": "pending",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "review-page",
+				"page": "review",
+				"right": "read"
+			},
+			{
+				"slot": "change.panel",
+				"id": "change-reviews",
+				"render": "change",
+				"title": "Reviews",
+				"icon": "eye",
+				"right": "read"
+			},
+			{
+				"slot": "entity.panel:issue",
+				"id": "issue-reviews",
+				"render": "issue",
+				"title": "Linked reviews",
+				"icon": "eye",
+				"right": "read"
+			}
+		],
+		"actions": [
+			{
+				"id": "request",
+				"right": "write",
+				"description": "Request an independent review of a pushed branch tip. Optionally link an issue in this scope.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"ref_name": {
+							"type": "string",
+							"maxLength": 512
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+						},
+						"title": {
+							"type": "string",
+							"maxLength": 160
+						},
+						"issue": {
+							"type": "string",
+							"maxLength": 10
+						}
+					},
+					"required": [
+						"ref_name",
+						"sha",
+						"title"
+					]
+				},
+				"invalidates": [
+					"reviews",
+					"review",
+					"change-reviews",
+					"issue-reviews"
+				]
+			},
+			{
+				"id": "comment",
+				"right": "participate",
+				"description": "Comment on the current version of a review.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"id": {
+							"type": "string",
+							"maxLength": 40
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 2048
+						}
+					},
+					"required": [
+						"id",
+						"version",
+						"body"
+					]
+				},
+				"invalidates": [
+					"reviews",
+					"review",
+					"change-reviews",
+					"issue-reviews"
+				]
+			},
+			{
+				"id": "decide",
+				"right": "write",
+				"description": "Approve or request changes on the current version as an independent account. Explain requested changes.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"id": {
+							"type": "string",
+							"maxLength": 40
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"decision": {
+							"type": "string",
+							"enum": [
+								"approve",
+								"request_changes"
+							]
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 2048
+						}
+					},
+					"required": [
+						"id",
+						"version",
+						"decision"
+					]
+				},
+				"invalidates": [
+					"reviews",
+					"review",
+					"change-reviews",
+					"issue-reviews"
+				]
+			},
+			{
+				"id": "withdraw",
+				"right": "write",
+				"description": "Withdraw a review you requested.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"id": {
+							"type": "string",
+							"maxLength": 40
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"id",
+						"version"
+					]
+				},
+				"invalidates": [
+					"reviews",
+					"review",
+					"change-reviews",
+					"issue-reviews"
+				]
+			}
+		],
+		"tools": [
+			{
+				"name": "list",
+				"access": "read",
+				"description": "List twenty recent review snapshots, optionally for an issue or commit. Use before to page.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"sha": {
+							"type": "string",
+							"pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+						},
+						"issue": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"before": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"active": {
+							"type": "boolean"
+						}
+					}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"reviews": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"before": {
+							"type": [
+								"integer",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"reviews",
+						"before"
+					]
+				}
+			},
+			{
+				"name": "get",
+				"access": "read",
+				"description": "Get a review and its feedback, newest first. Use before for older feedback.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"id": {
+							"type": "string",
+							"maxLength": 40
+						},
+						"before": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"id"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"review": {
+							"type": "object"
+						},
+						"history": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"before": {
+							"type": [
+								"integer",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"review",
+						"history",
+						"before"
+					]
+				}
+			},
+			{
+				"name": "heads",
+				"access": "read",
+				"description": "List current branch tips in push order, most recent first. Use the exact ref_name and sha to request a review.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"before": {
+							"type": "integer",
+							"minimum": 1
+						}
+					}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"heads": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"ref_name": {
+										"type": "string"
+									},
+									"sha": {
+										"type": "string"
+									},
+									"seq": {
+										"type": "integer"
+									}
+								},
+								"required": [
+									"ref_name",
+									"sha",
+									"seq"
+								]
+							}
+						},
+						"before": {
+							"type": [
+								"integer",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"heads",
+						"before"
+					]
+				}
+			},
+			{
+				"name": "branches",
+				"access": "read",
+				"description": "List up to 50 pushed branch refs currently pointing at the given commit.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"sha": {
+							"type": "string",
+							"pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+						}
+					},
+					"required": [
+						"sha"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"branches": {
+							"type": "array",
+							"items": {
+								"type": "string",
+								"maxLength": 512
+							}
+						}
+					},
+					"required": [
+						"branches"
+					]
+				}
+			},
+			{
+				"name": "request",
+				"access": "write",
+				"description": "Request an independent review of a pushed branch tip. Optionally link an issue in this scope.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"ref_name": {
+							"type": "string",
+							"maxLength": 512
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+						},
+						"title": {
+							"type": "string",
+							"maxLength": 160
+						},
+						"issue": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"ref_name",
+						"sha",
+						"title"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"review": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"review"
+					]
+				}
+			},
+			{
+				"name": "comment",
+				"access": "participate",
+				"description": "Comment on the current version of a review.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"id": {
+							"type": "string",
+							"maxLength": 40
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 2048
+						}
+					},
+					"required": [
+						"id",
+						"version",
+						"body"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"review": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"review"
+					]
+				}
+			},
+			{
+				"name": "decide",
+				"access": "write",
+				"description": "Approve or request changes on the current version as an independent account. Explain requested changes.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"id": {
+							"type": "string",
+							"maxLength": 40
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"decision": {
+							"type": "string",
+							"enum": [
+								"approve",
+								"request_changes"
+							]
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 2048
+						}
+					},
+					"required": [
+						"id",
+						"version",
+						"decision"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"review": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"review"
+					]
+				}
+			},
+			{
+				"name": "withdraw",
+				"access": "write",
+				"description": "Withdraw a review you requested.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"id": {
+							"type": "string",
+							"maxLength": 40
+						},
+						"version": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"id",
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"review": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"review"
+					]
+				}
+			}
+		]
+	}
+}

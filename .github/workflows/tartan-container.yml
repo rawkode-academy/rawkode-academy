@@ -3,7 +3,7 @@
 # The image is built for linux/amd64 and linux/arm64 on native runners and, on main, published
 # as ghcr.io/rawkode-academy/tartan with the tags latest and the commit SHA. Pull requests build
 # it without publishing. On main, the first-party CUE modules (tartan.rawkode.academy/types,
-# Issues and Kanban, with their WebAssembly components) are published to
+# Issues, Kanban, OpenSpec, Reviews and Delivery, with their WebAssembly components) are published to
 # ghcr.io/rawkode-academy/tartan/modules, each version once. Each image published from main is
 # then deployed to Fly.io (projects/tartan/deploy/fly): first the Rivet engine cluster
 # (engine.toml, three instances keeping actor data in R2), then the forge as code.rawkode.academy
@@ -154,6 +154,9 @@ jobs:
           workspaces: |
             projects/tartan/extensions/issues
             projects/tartan/extensions/kanban
+            projects/tartan/extensions/openspec
+            projects/tartan/extensions/reviews
+            projects/tartan/extensions/delivery
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -171,7 +174,7 @@ jobs:
   gitops:
     name: publish gitops
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: publish
+    needs: [publish, modules]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -202,7 +205,7 @@ jobs:
   fly:
     name: deploy to Fly.io
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: publish
+    needs: [publish, modules]
     runs-on: ubuntu-24.04
     environment: production
     permissions:

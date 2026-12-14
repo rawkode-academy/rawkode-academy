@@ -76,6 +76,8 @@ describe("aliases", () => {
 			"kanban.tartan.rawkode.academy": "boards",
 			"openspec.tartan.rawkode.academy": "openspec",
 			"tartan.fixture": "fixture",
+			"reviews.tartan.rawkode.academy": "reviews",
+			"delivery.tartan.rawkode.academy": "delivery",
 		});
 	});
 });

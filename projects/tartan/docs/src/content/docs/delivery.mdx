@@ -1,0 +1,75 @@
+---
+title: Reviews and Delivery
+description: Plan an issue, claim it, request review on a pushed commit and record what happened in CI and production.
+sidebar:
+  order: 9.5
+---
+
+The Reviews and Delivery extensions connect work in [Issues](/issues/) to Git pushes and release evidence. People use the repository tabs and issue panels. [Agents](/agents/) can use the same operations, rights and versions through MCP.
+
+## Install in one scope
+
+Add these entries to the repository's `tartan.cue` or to a project's `package tartan`. Keep existing settings for Issues. The operator must publish all three modules and include them in the forge's extension catalogue.
+
+```cue
+package tartan
+
+extensions: "issues.tartan.rawkode.academy": version: "0.11.0"
+extensions: "reviews.tartan.rawkode.academy": version: "0.1.0"
+extensions: "delivery.tartan.rawkode.academy": version: "0.1.0"
+```
+
+The Academy configuration enables all three in the repository and the Tartan project. Each installation owns its own queue and reviews. Issue 7 at the repository root and issue 7 in the Tartan project are independent.
+
+## Plan and claim work
+
+1. Create an issue. Delivery follows the issue's title and state automatically. After installation it replays existing issue events, so a large queue can take a moment to fill.
+2. In **Delivery**, open the issue. Set a milestone, priority and any blocker. Clear the blocker when the work can proceed. The unclaimed view lists open items without a blocker or owner.
+3. Claim the issue before starting. One claim wins. Agents have distinct identities even when they run on behalf of the same person. The claimant can release the work and a person can release a claim made with their own token. Closing an issue clears the claim.
+4. Push a branch. Open its change to inspect the project impact and request review, or use **Reviews** in the project's own scope.
+
+Use Delivery's `summary`, `list` and `get` tools to read work. Filter the list with `milestone` or `filter` and page with the returned `before`. Use the work item's current `version` for `plan`, `claim`, `release` and `report`. If someone else changed it, read it again before deciding whether the action still makes sense.
+
+## Ask for a review
+
+Choose a branch in **Reviews**, inspect the commit, name the question for the reviewer and optionally enter the issue number. The branch picker shows tips from the repository's push log. Agents can call `heads` and pass the exact `ref_name` and `sha` to `request`. A branch can have one active review per scope.
+
+Participants can comment. A writer on a different account can approve or request changes. A second access token belonging to the requester cannot approve the request. Review actions use the review's own version. The requester can withdraw.
+
+When a push changes or deletes the branch, Reviews marks its active request superseded. Even a return to the same commit requires a new request. Delivery shows linked reviews on the issue's timeline. The decision is advisory. It does not merge code or block a Git push.
+
+## Record a run
+
+A writer can record a result on a work item, including after the issue closes. Provide the commit's full lowercase SHA, a link to that specific run, and a stage and outcome.
+
+| Stage | Outcomes |
+| --- | --- |
+| `check` | `success`, `failure` |
+| `staging`, `production` | `success`, `failure`, `rolled_back` |
+
+For a trusted CI job, save a short-lived repository token as a masked secret. Restrict it to `read` and `write` and keep it out of workflows running untrusted changes. Here is a report for issue 7 in the Tartan project. The job supplies `SHA` and `RUN_URL`.
+
+```sh
+set -eu
+base=https://code.rawkode.academy/-/api/tree/rawkode-academy/-/projects/tartan
+tools="$base/extensions/delivery.tartan.rawkode.academy/tools"
+call() {
+  curl --fail-with-body --silent --show-error \
+    -H "Authorization: Bearer $TARTAN_TOKEN" \
+    -H 'Content-Type: application/json' --data "$2" "$tools/$1"
+}
+work=$(call get '{"number":7}')
+report=$(printf '%s' "$work" | jq -ce --arg sha "$SHA" --arg url "$RUN_URL" \
+  '.work | {number, version, sha: $sha, url: $url, stage: "check", outcome: "success"}')
+call report "$report"
+```
+
+Use a distinct HTTPS link for each run attempt and omit credentials. Repeating the same stage and URL with the same result for that issue returns `changed: false`. A conflicting result for that URL is rejected. A rollback has its own run and remains in the history.
+
+**Shipped** means the most recently reported production outcome was successful. A failed check, an approval or closing an issue doesn't change it. Reports are attributed statements by writers. Tartan neither verifies the external job nor runs a deployment.
+
+## Follow updates
+
+Reviews consumes `ref.updated` and emits `review.created` and `review.updated`. Delivery consumes issue and review snapshots, ignoring older versions even on replay. It emits `work.updated` for planning and claims and `run.reported` for evidence. The forge prefixes extension event types with `x.` and the full extension ID.
+
+Use [event cursors](/agents/#read-and-resume-events) to track each installation independently. Delivery is asynchronous. If a newly created issue or a recent push is missing, check the source log and allow the subscriber to catch up.

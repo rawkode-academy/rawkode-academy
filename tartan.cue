@@ -53,3 +53,13 @@ extensions: "issues.tartan.rawkode.academy": {
 }
 
 projects: extensions: "issues.tartan.rawkode.academy": issues
+
+// Reviews follow branch tips. Delivery follows the Issues and Reviews installed here.
+extensions: "reviews.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: {}
+}
+extensions: "delivery.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: {}
+}

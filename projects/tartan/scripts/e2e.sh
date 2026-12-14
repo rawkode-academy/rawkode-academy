@@ -92,7 +92,7 @@ export CUE_REGISTRY="127.0.0.1:$(free_port)+insecure"
 export CUE_CACHE_DIR="$work/cue-cache"
 
 # Extensions: their own checks and tests, then their module directories for the host's tests.
-for extension in issues kanban openspec; do
+for extension in issues kanban openspec reviews delivery; do
 	(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
 done
 TARTAN_ISSUES_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/issues" "$root/.dev/packages/issues")"
@@ -101,6 +101,10 @@ TARTAN_KANBAN_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/ka
 export TARTAN_KANBAN_PACKAGE
 TARTAN_OPENSPEC_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/openspec" "$root/.dev/packages/openspec")"
 export TARTAN_OPENSPEC_PACKAGE
+TARTAN_REVIEWS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/reviews" "$root/.dev/packages/reviews")"
+export TARTAN_REVIEWS_PACKAGE
+TARTAN_DELIVERY_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/delivery" "$root/.dev/packages/delivery")"
+export TARTAN_DELIVERY_PACKAGE
 TARTAN_FIXTURE_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/fixture" "$root/.dev/packages/fixture")"
 export TARTAN_FIXTURE_PACKAGE
 
@@ -134,6 +138,7 @@ cargo test -p tartan --features dev-identity --test extensions -- --include-igno
 cargo test -p tartan --features dev-identity --test subscriptions -- --include-ignored
 cargo test -p tartan --features dev-identity --test kanban -- --include-ignored
 cargo test -p tartan --features dev-identity --test projects -- --include-ignored
+cargo test -p tartan --features dev-identity --test delivery -- --include-ignored
 
 # The full stack: RustFS, walgit, the git CLI and, for signing, `tt` against tartan-devnet.
 cargo test -p tartan --features dev-identity --test git -- --include-ignored

@@ -335,6 +335,8 @@ describe("against the sandbox gateway", () => {
 			[KANBAN, "Boards", undefined],
 			["openspec.tartan.rawkode.academy", "OpenSpec", undefined],
 			["tartan.fixture", "Fixture", 2],
+			["reviews.tartan.rawkode.academy", "Reviews", 0],
+			["delivery.tartan.rawkode.academy", "Delivery", 1],
 		]);
 		expect(contributions.find((c) => c.slot === "entity.panel:issue")).toMatchObject({
 			extension: "tartan.fixture",

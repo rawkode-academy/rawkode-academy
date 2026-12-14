@@ -685,6 +685,7 @@ export const sampleState = (): SandboxState => {
 	];
 	const issuesId = "issues.tartan.rawkode.academy";
 	const kanbanId = "kanban.tartan.rawkode.academy";
+	const deliveryId = "delivery.tartan.rawkode.academy";
 	const authors = [SAMPLE_ACCOUNTS.alice, SAMPLE_ACCOUNTS.bob];
 	const calls: SeedCall[] = seed.map(([title, project, values], index) => ({
 		extension: issuesId,
@@ -725,6 +726,13 @@ export const sampleState = (): SandboxState => {
 			calls.push({ extension: issuesId, tool: "close", args: { number: index + 1 }, as: SAMPLE_ACCOUNTS.alice, at: base + index * DAY + 7_200_000 });
 		}
 	});
+	calls.push({
+		extension: deliveryId,
+		tool: "plan",
+		args: { number: 2, version: 1, priority: "urgent", milestone: "Board launch", blocker: "Waiting for a migration plan" },
+		as: SAMPLE_ACCOUNTS.alice,
+		at: base + 7 * DAY,
+	});
 	// Issues' settings are its typed properties; Kanban's boards name them as Kanban's CUE
 	// module expands them (a property reference carries its definition).
 	const settings = Object.fromEntries(properties.map(({ name, ...def }) => [name, def]));
@@ -755,6 +763,8 @@ export const sampleState = (): SandboxState => {
 			{ extension: kanbanId, settings: { boards } },
 			{ extension: "openspec.tartan.rawkode.academy" },
 			{ extension: "tartan.fixture" },
+			{ extension: "reviews.tartan.rawkode.academy" },
+			{ extension: deliveryId },
 		],
 		seed: calls,
 		// The fixture records the repository's ref events: one per sample branch.

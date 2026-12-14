@@ -90,6 +90,8 @@ comment).
 | `extensions/issues` (`issues.tartan.rawkode.academy`) | a repository | numbered issues with typed properties from `tartan.rawkode.academy/types`; emits `x.issues.tartan.rawkode.academy.issue.created` and `.updated` snapshots |
 | `extensions/kanban` (`kanban.tartan.rawkode.academy`) | a repository | boards for the repository or a project, with columns, lanes and groups from Issues' properties; cards follow Issues' snapshots, and moving one calls Issues' `update`; requires Issues |
 | `extensions/openspec` (`openspec.tartan.rawkode.academy`) | a repository | [Browse specs, proposals and archived changes](docs/src/content/docs/openspec.mdx) on the default branch |
+| `extensions/reviews` (`reviews.tartan.rawkode.academy`) | a repository or project | request review of an observed branch tip, discuss it and record a decision that expires on a push |
+| `extensions/delivery` (`delivery.tartan.rawkode.academy`) | a repository or project with Issues | [plan and claim work](docs/src/content/docs/delivery.mdx), follow linked reviews and report checks, deployments and rollbacks |
 | `extensions/fixture` (`tartan.fixture`) | a repository | test extension for event delivery |
 
 ### Goal 3: the web frontend
@@ -97,6 +99,13 @@ comment).
 Astro, Vue single-file components and Panda CSS against the gateway's API (`web/`). **Done:** the tree of
 groups and repositories by path, with a sidebar, open-issue counts and a jump field, a repository's configuration steps, issues with every property type, and Kanban boards with drag and
 drop.
+
+### Working with agents
+
+[Connect a client](docs/src/content/docs/agents.mdx) using `tt mcp <repository> --forge <url>`.
+The server exposes repository context, cuenv project discovery, commit impact and resumable event
+pages alongside tools from the installed extensions. Use `--project <name>` to work in a single
+project. It starts with anonymous reads. Supplying a token and allowing mutations are separate choices.
 
 ## Layout
 
@@ -109,7 +118,7 @@ drop.
 | `tartan-atproto` | DID, handle and record-proof verification, and the Tartan signature formats |
 | `tartan-identity-api` | the identity actor's name and action types, shared by the forge and `tt` |
 | `tartan-devnet` | a local ATProto network (PLC directory, PDS, OAuth server, Jetstream) for development and tests |
-| `tt` | the command-line interface: sign-in, access tokens, and signing and verifying Git objects |
+| `tt` | sign-in, access tokens, Git signing and verification, MCP server and event reader |
 
 ## Demo
 
@@ -117,12 +126,12 @@ drop.
 WALGIT_BIN=/path/to/walgit REGISTRY_BIN=/path/to/registry CUE_BIN=/path/to/cue scripts/demo.sh
 ```
 
-Starts RustFS, walgit, a source CUE registry with the types, Issues, Kanban and Fixture modules, tartan-devnet (a local
+Starts RustFS, walgit, a source CUE registry with the types, Issues, Kanban, Reviews, Delivery and Fixture modules, tartan-devnet (a local
 ATProto network), the Rivet engine, the gateway and the web interface, then seeds a small tree (`handbook`,
 `acme/api` and `acme/platform/gateway`) and, in `acme/api`, a configuration pushed with `git` that installs Issues
-with typed properties, Kanban with two boards, Fixture (which fills every UI slot an extension can contribute to) and a
+with typed properties, Kanban with two boards, Reviews, Delivery, Fixture (which fills every UI slot an extension can contribute to) and a
 signing rule, commits signed with `tt` by the devnet's `@alice.test` (the owner) and `@bob.test`, and a dozen issues.
-`acme/platform/gateway` gets a small service whose configuration installs the three extensions too.
+`acme/platform/gateway` gets a small service that installs Issues, Kanban and Fixture.
 Open the printed address (`http://127.0.0.1:4321/acme/api` when that port is free) and sign in as `@alice.test`,
 as `@carol.test`, a participant who may open issues and comment, or as `@bob.test` for read-only access; the devnet approves at once. Nothing leaves the machine. Ctrl-C stops
 everything. State lives in `.dev/demo`; each run starts fresh, and `--keep` reuses the previous one.
