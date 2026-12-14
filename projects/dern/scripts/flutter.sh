@@ -68,6 +68,10 @@ run_web() {
 # The native libraries and bindings go to the shared :platform module in
 # apps/android, which the Flutter Android app builds.
 bundle_rust_android() {
+  # Earlier builds wrote libdern_mobile.so into the app module itself. A copy
+  # left there would be packaged beside the new one and could load against the
+  # wrong UniFFI bindings, so remove it.
+  rm -rf "$flutter_dir/android/app/src/main/jniLibs"
   local abis="${DERN_ANDROID_ABIS:-arm64-v8a}"
   abis="${abis// /,}"
   export DERN_ANDROID_ABIS="$abis"
