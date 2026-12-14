@@ -392,17 +392,35 @@ async fn fetch_asset_links_body(url: &str) -> std::result::Result<String, String
     {
         return Err("assetlinks.json exceeds size limit".into());
     }
-    let body = resp
-        .bytes()
+    // Read chunk by chunk so a body with no Content-Length is cut off at
+    // the limit rather than buffered whole.
+    let mut resp = resp;
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("reading {url}: {e}"))?;
-    if body.len() > ASSET_LINKS_MAX_BYTES {
-        return Err("assetlinks.json exceeds 512 KiB limit".into());
+        .map_err(|e| format!("reading {url}: {e}"))?
+    {
+        append_within_limit(&mut body, &chunk, ASSET_LINKS_MAX_BYTES)?;
     }
     let Ok(json_str) = std::str::from_utf8(&body) else {
         return Err("assetlinks.json is not valid UTF-8".into());
     };
     Ok(json_str.to_owned())
+}
+
+/// Appends `chunk` to `body`, or fails without copying it when `body` would
+/// grow past `limit` bytes.
+fn append_within_limit(
+    body: &mut Vec<u8>,
+    chunk: &[u8],
+    limit: usize,
+) -> std::result::Result<(), String> {
+    if body.len().saturating_add(chunk.len()) > limit {
+        return Err("assetlinks.json exceeds 512 KiB limit".into());
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 
 type AssetLinksCacheKey = (String, String, Vec<String>, bool);
@@ -1285,5 +1303,21 @@ mod tests {
         assert!(origin.starts_with("android:apk-key-hash:"));
         assert!(!origin.contains('='));
         dern_core::passkey::validate_rp_and_origin("example.com", &origin).unwrap();
+    }
+
+    #[test]
+    fn asset_links_body_stops_at_the_limit_while_streaming() {
+        let mut body = Vec::new();
+        let chunk = vec![b'x'; 200 * 1024];
+        append_within_limit(&mut body, &chunk, ASSET_LINKS_MAX_BYTES).unwrap();
+        append_within_limit(&mut body, &chunk, ASSET_LINKS_MAX_BYTES).unwrap();
+        assert!(append_within_limit(&mut body, &chunk, ASSET_LINKS_MAX_BYTES).is_err());
+        // The rejected chunk is never buffered.
+        assert_eq!(body.len(), 400 * 1024);
+        // A body of exactly the limit is accepted.
+        let mut exact = Vec::new();
+        let full = vec![b'x'; ASSET_LINKS_MAX_BYTES];
+        append_within_limit(&mut exact, &full, ASSET_LINKS_MAX_BYTES).unwrap();
+        assert!(append_within_limit(&mut exact, b"x", ASSET_LINKS_MAX_BYTES).is_err());
     }
 }
