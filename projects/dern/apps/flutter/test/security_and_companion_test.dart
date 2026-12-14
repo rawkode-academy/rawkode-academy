@@ -11,9 +11,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
-/// Answers `GET /v1/health` as a companion holding [token] would, or with no
+/// Answers `GET /v1/health` as a companion holding [token] and bound to
+/// [listener] (default: the address the request targeted) would, or with no
 /// proof when [token] is null (a process squatting the loopback port).
-http.Response _companionHealth(http.Request req, {required String? token}) {
+http.Response _companionHealth(
+  http.Request req, {
+  required String? token,
+  String? listener,
+}) {
   final body = <String, dynamic>{
     'ok': true,
     'protocol': 'dern-companion-v1',
@@ -23,6 +28,10 @@ http.Response _companionHealth(http.Request req, {required String? token}) {
   if (token != null && nonce != null) {
     body['proof'] = WebCompanionBridge.expectedServerProof(
       token,
+      listener ??
+          (req.url.host.contains(':')
+              ? '[${req.url.host}]:${req.url.port}'
+              : '${req.url.host}:${req.url.port}'),
       base64Url.decode(base64Url.normalize(nonce)),
     );
   }
@@ -136,7 +145,7 @@ void main() {
       );
       expect(
         WebCompanionBridge.validateLoopbackBaseUrl('http://localhost:4123'),
-        'http://localhost:4123',
+        'http://127.0.0.1:4123',
       );
     });
 
@@ -209,11 +218,58 @@ void main() {
     });
 
     test('server proof matches dern-agent', () {
-      // Same vector as `server_proof_binds_token_and_nonce` in dern-agent.
+      // Same vectors as `server_proof_binds_token_listener_and_nonce` in dern-agent.
       expect(
-        WebCompanionBridge.expectedServerProof('token-a', List<int>.filled(32, 7)),
-        'Ja6Oe5KmCiEfIygXfuuZNtEaJKvlKVIxKxNaW_bKJAY',
+        WebCompanionBridge.expectedServerProof(
+          'token-a',
+          '127.0.0.1:4100',
+          List<int>.filled(32, 7),
+        ),
+        'Ny8YY7lqdCPSEZeJ4uttZx7yPb8JpKKBrmNgMYq4Bvk',
       );
+      expect(
+        WebCompanionBridge.expectedServerProof(
+          'token-a',
+          '[::1]:4100',
+          List<int>.filled(32, 7),
+        ),
+        'wa6FSON81rbtPgVaYgeULi88EgtNjJxyg9E8H3IVqrg',
+      );
+    });
+
+    test('pins localhost to 127.0.0.1 and refuses a proof for another listener', () async {
+      expect(
+        WebCompanionBridge.validateLoopbackBaseUrl('http://localhost:4100'),
+        'http://127.0.0.1:4100',
+      );
+      expect(
+        WebCompanionBridge.validateLoopbackBaseUrl('http://[::1]:4100'),
+        'http://[::1]:4100',
+      );
+
+      // A process on [::1]:4100 relays the nonce to the real companion on
+      // 127.0.0.1:4100 and returns its genuine proof: it names the wrong listener.
+      final requestedHosts = <String>[];
+      var rpcCalls = 0;
+      final relay = MockClient((req) async {
+        requestedHosts.add(req.url.host);
+        if (req.url.path == '/v1/health') {
+          return _companionHealth(req, token: 'real-token', listener: '127.0.0.1:4100');
+        }
+        rpcCalls++;
+        return http.Response(jsonEncode(<String, dynamic>{'status': 'ok'}), 200);
+      });
+      final bridge = WebCompanionBridge(httpClient: relay);
+      await expectLater(
+        bridge.connect(baseUrl: 'http://[::1]:4100', bearerToken: 'real-token'),
+        throwsA(isA<DernBridgeException>()),
+      );
+      expect(rpcCalls, 0);
+      expect(bridge.isConnected, isFalse);
+
+      // localhost is sent to 127.0.0.1, where the proof matches.
+      await bridge.connect(baseUrl: 'http://localhost:4100', bearerToken: 'real-token');
+      expect(requestedHosts.last, '127.0.0.1');
     });
 
     test('never sends the token or passphrase to a listener that cannot prove the token', () async {

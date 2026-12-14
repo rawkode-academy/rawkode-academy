@@ -15,14 +15,19 @@ import 'models.dart';
 ///
 /// Enforces:
 /// - Strict loopback-only base URL validation (`http://127.0.0.1:<port>`,
-///   `http://localhost:<port>`, or `http://[::1]:<port>`).
+///   `http://localhost:<port>`, or `http://[::1]:<port>`). `localhost` is
+///   pinned to `127.0.0.1`, so requests always target one exact IP address
+///   and never whichever loopback family the browser resolves first.
 /// - In-memory-only bearer token (`Authorization: Bearer <token>`), NEVER written
 ///   to `localStorage`, `sessionStorage`, `IndexedDB`, or cookies.
 /// - `Cache-Control: no-store` on requests.
 /// - Server proof before secrets: before every request that carries the bearer
 ///   token (and so before `unlock` sends a passphrase), the companion must
-///   answer a fresh nonce with `HMAC-SHA256(token, context || nonce)`. A
-///   process that took over the loopback port cannot, so it never sees them.
+///   answer a fresh nonce with
+///   `HMAC-SHA256(token, context || listener || "\n" || nonce)`, where
+///   `listener` is the socket address it bound. The client checks it against
+///   the exact `ip:port` it targets, so a process that took over the port, or
+///   one relaying from the other loopback family, never sees them.
 class WebCompanionBridge implements DernBridge {
   WebCompanionBridge({
     http.Client? httpClient,
@@ -32,15 +37,30 @@ class WebCompanionBridge implements DernBridge {
 
   /// Domain-separation context of the companion's server proof; matches
   /// `COMPANION_PROOF_CONTEXT` in `dern-agent`.
-  static const String serverProofContext = 'dern-companion-proof-v1';
+  static const String serverProofContext = 'dern-companion-proof-v2';
 
-  /// The proof a companion holding [bearerToken] gives for [nonce]: unpadded
-  /// base64url of `HMAC-SHA256(key = token, serverProofContext || nonce)`.
-  static String expectedServerProof(String bearerToken, List<int> nonce) {
-    final mac = Hmac(sha256, utf8.encode(bearerToken))
-        .convert(<int>[...utf8.encode(serverProofContext), ...nonce]);
+  /// The proof a companion holding [bearerToken] and listening on [listener]
+  /// (`127.0.0.1:<port>` or `[::1]:<port>`) gives for [nonce]: unpadded
+  /// base64url of
+  /// `HMAC-SHA256(key = token, serverProofContext || listener || "\n" || nonce)`.
+  static String expectedServerProof(
+    String bearerToken,
+    String listener,
+    List<int> nonce,
+  ) {
+    final mac = Hmac(sha256, utf8.encode(bearerToken)).convert(<int>[
+      ...utf8.encode(serverProofContext),
+      ...utf8.encode(listener),
+      0x0a,
+      ...nonce,
+    ]);
     return _unpaddedBase64Url(mac.bytes);
   }
+
+  /// The `ip:port` a canonical base URL from [validateLoopbackBaseUrl]
+  /// targets, written as the companion writes its bound socket address.
+  static String listenerOf(String canonicalBaseUrl) =>
+      canonicalBaseUrl.substring('http://'.length);
 
   static String _unpaddedBase64Url(List<int> bytes) =>
       base64Url.encode(bytes).replaceAll('=', '');
@@ -69,7 +89,9 @@ class WebCompanionBridge implements DernBridge {
 
   /// Validates that [rawUrl] is an explicit loopback HTTP URL with a valid port
   /// (`1..65535`), no userinfo, no query, and no fragment, returning the canonical
-  /// base URL (`http://<host>:<port>`).
+  /// base URL (`http://<ip>:<port>`). `localhost` becomes `127.0.0.1`: the
+  /// client must target one exact address, because another local user can
+  /// listen on the same port of the loopback family the companion did not bind.
   static String validateLoopbackBaseUrl(String rawUrl) {
     final trimmed = rawUrl.trim();
     if (trimmed.isEmpty ||
@@ -109,7 +131,11 @@ class WebCompanionBridge implements DernBridge {
         code: 'invalidRequest',
       );
     }
-    final formattedHost = host == '::1' ? '[::1]' : host;
+    final formattedHost = switch (host) {
+      '::1' => '[::1]',
+      'localhost' => '127.0.0.1',
+      _ => host,
+    };
     return 'http://$formattedHost:${uri.port}';
   }
 
@@ -128,7 +154,7 @@ class WebCompanionBridge implements DernBridge {
       Uri.parse('$base/v1/health?nonce=${_unpaddedBase64Url(nonce)}'),
     );
     final proof = body['proof'];
-    final expected = expectedServerProof(bearerToken, nonce);
+    final expected = expectedServerProof(bearerToken, listenerOf(base), nonce);
     if (proof is! String ||
         !_constantTimeEquals(utf8.encode(proof), utf8.encode(expected))) {
       throw const DernBridgeException(

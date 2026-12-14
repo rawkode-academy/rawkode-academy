@@ -12,10 +12,13 @@
 //!   request in constant time via `HMAC-SHA256` (`hmac::Mac::verify_slice`)
 //!   keyed by an ephemeral per-server 256-bit key.
 //! * **Server proof before secrets:** `GET /v1/health?nonce=<base64url>`
-//!   answers with `proof = HMAC-SHA256(token, context || nonce)`
-//!   ([`companion_server_proof`]). The web client sends a fresh nonce and
-//!   checks the proof before it sends the bearer token or a passphrase, so a
-//!   process that takes over the loopback port cannot collect them.
+//!   answers with `proof = HMAC-SHA256(token, context || listener || "\n" || nonce)`
+//!   ([`companion_server_proof`]), where `listener` is the socket address the
+//!   server actually bound (`127.0.0.1:<port>` or `[::1]:<port>`). The web
+//!   client sends a fresh nonce and checks the proof against the exact IP
+//!   address and port it targets before it sends the bearer token, so neither
+//!   a process that took the port first nor one relaying from the other
+//!   loopback family (`[::1]:<port>` to `127.0.0.1:<port>`) can collect it.
 //! * **Strict CORS allowlist:** Wildcard `*`, `"null"`, and non-allowlisted
 //!   origins are rejected with `403 Forbidden` (without emitting
 //!   `Access-Control-Allow-Origin`). When `allowed_origins` is empty, only
@@ -60,7 +63,7 @@ use crate::server::AgentServer;
 pub const COMPANION_PROTOCOL_VERSION: &str = "dern-companion-v1";
 
 /// Domain-separation context for [`companion_server_proof`].
-pub const COMPANION_PROOF_CONTEXT: &[u8] = b"dern-companion-proof-v1";
+pub const COMPANION_PROOF_CONTEXT: &[u8] = b"dern-companion-proof-v2";
 
 /// Smallest client nonce accepted on `GET /v1/health?nonce=` (16 bytes).
 const MIN_COMPANION_NONCE_BYTES: usize = 16;
@@ -216,20 +219,26 @@ pub struct CompanionHealth {
     pub proof: Option<String>,
 }
 
-/// Computes the companion's proof that it holds `bearer_token`: base64url
-/// (no padding) of `HMAC-SHA256(key = bearer_token, COMPANION_PROOF_CONTEXT || nonce)`.
+/// Computes the companion's proof that it holds `bearer_token` and listens on
+/// `listener`: base64url (no padding) of
+/// `HMAC-SHA256(key = bearer_token, COMPANION_PROOF_CONTEXT || listener || "\n" || nonce)`,
+/// with `listener` written as `127.0.0.1:<port>` or `[::1]:<port>`.
 ///
 /// The web client sends a fresh random nonce and checks this in constant time
-/// before it sends the token or a passphrase to the loopback port.
+/// against the IP address and port it targets before it sends the token. A
+/// process on the other loopback family that relays the request to the real
+/// server gets back a proof for the real listener, which the client refuses.
 ///
 /// # Panics
 ///
 /// Never: HMAC accepts keys of any length.
 #[must_use]
-pub fn companion_server_proof(bearer_token: &str, nonce: &[u8]) -> String {
+pub fn companion_server_proof(bearer_token: &str, listener: SocketAddr, nonce: &[u8]) -> String {
     let mut mac = <Hmac<Sha256>>::new_from_slice(bearer_token.as_bytes())
         .expect("HMAC accepts keys of any length");
     mac.update(COMPANION_PROOF_CONTEXT);
+    mac.update(listener.to_string().as_bytes());
+    mac.update(b"\n");
     mac.update(nonce);
     BASE64_URL.encode(mac.finalize().into_bytes())
 }
@@ -402,6 +411,7 @@ impl CompanionBridgeServer {
         limits: CompanionLimits,
     ) -> Result<()> {
         let state = Arc::new(CompanionSharedState {
+            listener: self.addr,
             bearer_token: self.bearer_token,
             auth_hmac_key: Zeroizing::new(random::<32>()),
             cors: self.cors,
@@ -514,6 +524,8 @@ impl Drop for CompanionBridgeHandle {
 impl ZeroizeOnDrop for CompanionBridgeHandle {}
 
 struct CompanionSharedState {
+    /// The socket address actually bound, which the server proof commits to.
+    listener: SocketAddr,
     bearer_token: Zeroizing<String>,
     auth_hmac_key: Zeroizing<[u8; 32]>,
     cors: CompanionCorsPolicy,
@@ -1010,7 +1022,7 @@ async fn handle_connection(mut stream: TcpStream, state: &CompanionSharedState) 
             };
             let proof = nonce
                 .as_deref()
-                .map(|nonce| companion_server_proof(&state.bearer_token, nonce));
+                .map(|nonce| companion_server_proof(&state.bearer_token, state.listener, nonce));
             let (status_code, status_text, health) =
                 match state.backend.dispatch(AgentRequest::Status).await {
                     Ok(AgentResponse::Status(st)) => (
@@ -1488,15 +1500,27 @@ mod tests {
     }
 
     #[test]
-    fn server_proof_binds_token_and_nonce() {
+    fn server_proof_binds_token_listener_and_nonce() {
         let nonce = [7u8; 32];
-        let proof = companion_server_proof("token-a", &nonce);
-        assert_eq!(proof, companion_server_proof("token-a", &nonce));
-        assert_ne!(proof, companion_server_proof("token-b", &nonce));
-        assert_ne!(proof, companion_server_proof("token-a", &[8u8; 32]));
+        let v4: SocketAddr = "127.0.0.1:4100".parse().unwrap();
+        let v6: SocketAddr = "[::1]:4100".parse().unwrap();
+        let proof = companion_server_proof("token-a", v4, &nonce);
+        assert_eq!(proof, companion_server_proof("token-a", v4, &nonce));
+        assert_ne!(proof, companion_server_proof("token-b", v4, &nonce));
+        assert_ne!(proof, companion_server_proof("token-a", v4, &[8u8; 32]));
+        // A relay on the other loopback family or port cannot reuse it.
+        assert_ne!(proof, companion_server_proof("token-a", v6, &nonce));
+        assert_ne!(
+            proof,
+            companion_server_proof("token-a", "127.0.0.1:4101".parse().unwrap(), &nonce)
+        );
         assert_eq!(BASE64_URL.decode(&proof).unwrap().len(), 32);
         // Shared with the Flutter web client's test, so both sides agree.
-        assert_eq!(proof, "Ja6Oe5KmCiEfIygXfuuZNtEaJKvlKVIxKxNaW_bKJAY");
+        assert_eq!(proof, "Ny8YY7lqdCPSEZeJ4uttZx7yPb8JpKKBrmNgMYq4Bvk");
+        assert_eq!(
+            companion_server_proof("token-a", v6, &nonce),
+            "wa6FSON81rbtPgVaYgeULi88EgtNjJxyg9E8H3IVqrg"
+        );
     }
 
     #[test]

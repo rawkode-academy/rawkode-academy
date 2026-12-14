@@ -3883,10 +3883,13 @@ async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
     let (p_code, _, p_body) = raw_http_request(addr, proof_req.as_bytes()).await;
     assert_eq!(p_code, 200);
     let proved: CompanionHealth = serde_json::from_slice(&p_body).unwrap();
-    assert_eq!(proved.proof, Some(companion_server_proof(&token, &nonce)));
+    assert_eq!(
+        proved.proof,
+        Some(companion_server_proof(&token, addr, &nonce))
+    );
     assert_ne!(
         proved.proof,
-        Some(companion_server_proof("other-token", &nonce))
+        Some(companion_server_proof("other-token", addr, &nonce))
     );
 
     let bad_nonce_req = format!(
