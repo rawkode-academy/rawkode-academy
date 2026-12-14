@@ -42,9 +42,9 @@ concurrency:
 jobs:
   infrastructure-dns-pullRequest:
     permissions:
-      checks: write
+      checks: none
       contents: read
-      pull-requests: write
+      pull-requests: none
     name: infrastructure-dns-pullRequest
     runs-on: namespace-profile-linux-x86
     steps:
@@ -99,10 +99,6 @@ jobs:
         curl -fsSL -o /usr/local/bin/cuenv "$cuenv_url" && chmod +x /usr/local/bin/cuenv && /usr/local/bin/cuenv sync -A
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    - name: Install Bun dependencies
-      run: cuenv exec -- bun install --frozen-lockfile
-    - name: cuenv:contributor:bun.workspace.setup
-      run: 'true'
     - name: 'Run pipeline: pullRequest'
       run: cuenv ci --pipeline pullRequest --path infrastructure/dns
       env:

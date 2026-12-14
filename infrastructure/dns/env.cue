@@ -9,6 +9,11 @@ displayName: "DNS"
 
 _ciInfisicalInfrastructure: true
 
+// DNS is outside the Bun workspace and no task or plan uses Bun, so its jobs
+// skip the workspace's `bun install` and never run its packages' install
+// scripts beside the Cloudflare tokens.
+_ciSkipBunWorkspace: true
+
 // dern.test.mjs guards the Dern Digital Asset Links Worker and its pinned
 // signing certificate, so every pull request that changes them runs it. CUE
 // 0.18 (module.cue's language version) and Node come from a nixpkgs revision
@@ -17,8 +22,15 @@ let _testNixpkgs = "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692
 
 let _t = tasks
 
+// The test only reads the checkout, so the job's GITHUB_TOKEN can't write
+// checks or pull requests either; cuenv's check run and summary comment are
+// best effort and the job's own status reports the result.
 ci: pipelines: pullRequest: {
 	when: pullRequest: true
+	provider: github: permissions: {
+		checks:          "none"
+		"pull-requests": "none"
+	}
 	tasks: [_t.dernTest]
 }
 
