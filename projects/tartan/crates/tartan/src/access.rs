@@ -337,7 +337,7 @@ pub struct Rights {
     pub read: bool,
     /// Calls of the tools and actions extensions declare `participate`.
     pub participate: bool,
-    /// Extension `tool` and `act` calls.
+    /// Repository writes, including draft pulls and extension tool and action calls.
     pub write: bool,
     /// Creating groups and repositories, placements and subscribers.
     pub admin: bool,
@@ -475,7 +475,7 @@ pub enum RouteClass {
     Recheck,
     /// Reading.
     Read,
-    /// Extension `tool` and `act` calls.
+    /// Repository writes, including draft pulls and extension tool and action calls.
     Write,
     /// Forge administration.
     Admin,
@@ -514,7 +514,7 @@ pub fn tree_class(method: &Method, target: Option<&TreeTarget>, rights: Rights) 
     match target.map(|target| &target.resource) {
         Some(Resource::Recheck(_)) => RouteClass::Recheck,
         // Moving an issue closes it and opens another: a write, as Issues' own tools check.
-        Some(Resource::MoveIssue(_)) if !is_get => RouteClass::Write,
+        Some(Resource::MoveIssue(_) | Resource::Pulls) if !is_get => RouteClass::Write,
         Some(Resource::ExtensionCall { call, .. }) if !is_get => {
             let admitted = call == "render"
                 || (call == "tools" && limited)
@@ -772,6 +772,14 @@ mod tests {
         assert_eq!(class(&post, "/-/api/tree/acme/platform"), RouteClass::Admin);
         assert_eq!(
             class(&get, "/-/api/tree/acme/api/-/extensions"),
+            RouteClass::Read
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/acme/api/-/pulls"),
+            RouteClass::Write
+        );
+        assert_eq!(
+            class(&get, "/-/api/tree/acme/api/-/pulls/1"),
             RouteClass::Read
         );
         let tool = "/-/api/tree/acme/platform/api/-/extensions/issues/tools/create";

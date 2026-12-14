@@ -1157,6 +1157,16 @@ impl Forge {
         readers: Readers,
         identity_limits: tartan_forge::IdentityLimits,
     ) -> Self {
+        Self::start_with_host(name, readers, identity_limits, None).await
+    }
+
+    /// Optionally send Git operations through a test HTTP host instead of the in-memory fake.
+    pub async fn start_with_host(
+        name: &str,
+        readers: Readers,
+        identity_limits: tartan_forge::IdentityLimits,
+        host: Option<Arc<dyn GitHost>>,
+    ) -> Self {
         // Warnings show with a failing test's output.
         let _ = tracing_subscriber::fmt()
             .with_env_filter("warn")
@@ -1182,7 +1192,7 @@ impl Forge {
         let base = format!("http://{}", listener.local_addr().expect("address"));
         install_services(Services {
             forge_id: forge_id.clone(),
-            git_host: git.clone(),
+            git_host: host.unwrap_or_else(|| git.clone()),
             public_url: base.clone(),
             extensions: extensions.clone(),
             clock: clock.clone(),

@@ -5,6 +5,8 @@ are [walgit](https://github.com/tobi/walgit), which keeps repositories in an S3-
 ([RustFS](https://rustfs.com) in development). The web interface (`web/`) is Astro with Vue single-file components and
 Panda CSS.
 
+See [Tartan MCP](mcp/README.md) for Git clone instructions and same-repository draft pull requests.
+
 ## Architecture
 
 ```

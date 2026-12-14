@@ -1,0 +1,128 @@
+//! A draft is a snapshot. One branch pair can have only one open draft.
+use super::*;
+use crate::sql::integer;
+
+/// Immutable fields of a draft, including both tips as resolved by the gateway.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    /// Account that opened the draft.
+    pub author: String,
+    /// Summary.
+    pub title: String,
+    /// Plain description.
+    pub body: String,
+    /// Target branch.
+    pub base: String,
+    /// Proposed branch in this repository.
+    pub head: String,
+    /// Target tip.
+    pub base_sha: String,
+    /// Proposed tip.
+    pub head_sha: String,
+}
+
+/// Create or find a draft for these branches.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenDraft(pub Draft);
+
+impl Action for OpenDraft {
+    type Output = (i64, Draft, bool);
+    const NAME: &'static str = "openDraft";
+}
+
+impl Handler<OpenDraft> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        OpenDraft(draft): OpenDraft,
+    ) -> Result<(i64, Draft, bool)> {
+        let source = self.source();
+        let result = ctx
+            .sql()
+            .transaction(
+                move |tx| async move { insert(&tx, &source, draft).await },
+                SqliteTransactionOptions {
+                    name: Some("open_draft"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        if result.2 {
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        }
+        Ok(result)
+    }
+}
+
+async fn insert(
+    tx: &rivetkit::SqliteTransaction,
+    source: &str,
+    draft: Draft,
+) -> Result<(i64, Draft, bool)> {
+    let pair = vec![param_text(&draft.base), param_text(&draft.head)];
+    let mut values = pair.clone();
+    values.push(param_text(serde_json::to_string(&draft)?));
+    let inserted = tx
+        .execute(
+            "INSERT INTO draft_pulls(base,head,draft) VALUES (?,?,?)
+                 ON CONFLICT(base,head) DO NOTHING",
+            Some(values),
+        )
+        .await?
+        .changes
+        == 1;
+    let rows = tx
+        .execute(
+            "SELECT number,draft FROM draft_pulls WHERE base=? AND head=?",
+            Some(pair),
+        )
+        .await?;
+    let row = rows
+        .rows
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("draft missing after insert"))?;
+    let number = integer(row, 0)?;
+    if inserted {
+        let event = json!({
+            "number": number,
+            "author": draft.author,
+            "base": draft.base,
+            "head": draft.head,
+        });
+        append(tx, source, "pull.drafted", event).await?;
+    }
+    Ok((
+        number,
+        serde_json::from_str::<Draft>(&text(row, 1)?)?,
+        inserted,
+    ))
+}
+
+/// Look up a draft by its repository-local number.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReadDraft(pub i64);
+
+impl Action for ReadDraft {
+    type Output = Option<Draft>;
+    const NAME: &'static str = "readDraft";
+}
+
+impl Handler<ReadDraft> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        ReadDraft(number): ReadDraft,
+    ) -> Result<Option<Draft>> {
+        let rows = ctx
+            .sql()
+            .query(
+                "SELECT draft FROM draft_pulls WHERE number=?",
+                Some(vec![param_integer(number)]),
+            )
+            .await?;
+        rows.rows
+            .first()
+            .map(|row| Ok(serde_json::from_str(&text(row, 0)?)?))
+            .transpose()
+    }
+}

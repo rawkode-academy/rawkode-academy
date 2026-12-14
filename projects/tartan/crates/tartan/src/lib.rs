@@ -35,6 +35,7 @@ mod notification_routes;
 pub mod oidc;
 mod people_routes;
 mod project_routes;
+mod pull_routes;
 pub mod registry;
 pub mod settings;
 mod signature_routes;
