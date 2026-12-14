@@ -1,4 +1,5 @@
 import 'package:dern/bridge/preview_bridge.dart';
+import 'package:dern/screens/item_editor_screen.dart';
 import 'package:dern/screens/lock_screen.dart';
 import 'package:dern/state/dern_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -38,6 +39,40 @@ void main() {
       await tester.pump();
       expect(tester.widget<TextField>(field).obscureText, isFalse);
       expectNoTextAssist(tester, field);
+    });
+
+    testWidgets('#Env variable key and secret value', (tester) async {
+      final ctrl = DernController(bridge: PreviewBridge());
+      await ctrl.enterPreviewSandbox(unlockImmediately: true);
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        ctrl.dispose();
+      });
+      tester.view.physicalSize = const Size(420, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ItemEditorScreen(
+            controller: ctrl,
+            vault: ctrl.vaults.first,
+            initialKind: '#Env',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expectNoTextAssist(tester, find.byKey(const Key('item_env_key_0')));
+      final value = find.byKey(const Key('item_env_value_0'));
+      expectNoTextAssist(tester, value);
+      expect(tester.widget<TextField>(value).obscureText, isTrue);
+
+      await tester.tap(find.byKey(const Key('item_env_reveal_0')));
+      await tester.pump();
+      expect(tester.widget<TextField>(value).obscureText, isFalse);
+      expectNoTextAssist(tester, value);
     });
   });
 }

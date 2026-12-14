@@ -60,6 +60,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   final List<_EditableSection> _sections = <_EditableSection>[];
   final List<MapEntry<TextEditingController, TextEditingController>> _openFields =
       <MapEntry<TextEditingController, TextEditingController>>[];
+  final Set<TextEditingController> _revealedOpenValues = <TextEditingController>{};
 
   GeneratorSettings get _genSettings =>
       widget.generatorSettingsController?.settings ?? const GeneratorSettings();
@@ -555,6 +556,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                                     controller: _sections[sIdx].fields[fIdx].value,
                                     obscureText:
                                         _sections[sIdx].fields[fIdx].kind == 'concealed',
+                                    enableIMEPersonalizedLearning:
+                                        _sections[sIdx].fields[fIdx].kind != 'concealed',
                                     decoration: const InputDecoration(
                                       labelText: 'Value',
                                     ),
@@ -686,6 +689,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     setState(() {
       ctrl.text = gen.value;
       _revealedKeys.add(key);
+      if (key.startsWith('env_')) _revealedOpenValues.add(ctrl);
       if (key == 'privateKey' && _kind == '#SshKey') {
         final pubCtrl = _fieldCtrls.putIfAbsent(
           'publicKey',
@@ -773,16 +777,21 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
               children: <Widget>[
                 Expanded(
                   child: TextField(
+                    key: Key('item_env_key_$i'),
                     controller: _openFields[i].key,
+                    textCapitalization: TextCapitalization.none,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    enableIMEPersonalizedLearning: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
+                    spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                     decoration: const InputDecoration(labelText: 'Variable / Key'),
                   ),
                 ),
                 const SizedBox(width: DernSpacing.xs),
                 Expanded(
-                  child: TextField(
-                    controller: _openFields[i].value,
-                    decoration: const InputDecoration(labelText: 'Secret value'),
-                  ),
+                  child: _buildOpenSecretValueField(i),
                 ),
                 const SizedBox(width: DernSpacing.xxs),
                 IconButton.filledTonal(
@@ -799,6 +808,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                     onPressed: () {
                       setState(() {
                         final pair = _openFields.removeAt(i);
+                        _revealedOpenValues.remove(pair.value);
                         pair.key.dispose();
                         pair.value.dispose();
                       });
@@ -821,6 +831,42 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  /// The value of an open (#Env) variable is a secret: it is obscured until
+  /// revealed, and keyboard suggestions and learning are off so the IME does
+  /// not keep it outside the vault.
+  Widget _buildOpenSecretValueField(int index) {
+    final valueCtrl = _openFields[index].value;
+    final isRevealed = _revealedOpenValues.contains(valueCtrl);
+    return TextField(
+      key: Key('item_env_value_$index'),
+      controller: valueCtrl,
+      obscureText: !isRevealed,
+      keyboardType: TextInputType.visiblePassword,
+      textCapitalization: TextCapitalization.none,
+      autocorrect: false,
+      enableSuggestions: false,
+      enableIMEPersonalizedLearning: false,
+      smartDashesType: SmartDashesType.disabled,
+      smartQuotesType: SmartQuotesType.disabled,
+      spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
+      decoration: InputDecoration(
+        labelText: 'Secret value',
+        suffixIcon: IconButton(
+          key: Key('item_env_reveal_$index'),
+          tooltip: isRevealed ? 'Hide' : 'Reveal',
+          onPressed: () => setState(() {
+            if (!_revealedOpenValues.remove(valueCtrl)) {
+              _revealedOpenValues.add(valueCtrl);
+            }
+          }),
+          icon: Icon(
+            isRevealed ? Icons.visibility_off_outlined : Icons.visibility_outlined,
+          ),
+        ),
+      ),
     );
   }
 
@@ -876,6 +922,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             textCapitalization: TextCapitalization.none,
             autocorrect: !disableTextAssist,
             enableSuggestions: !disableTextAssist,
+            enableIMEPersonalizedLearning: !disableTextAssist,
             smartDashesType:
                 disableTextAssist ? SmartDashesType.disabled : null,
             smartQuotesType:
