@@ -51,7 +51,9 @@ class DernApiGuardDetector : Detector(), SourceCodeScanner, XmlScanner {
     override fun createUastHandler(context: JavaContext): UElementHandler {
         val module = DernModule.of(context)
         val rules = Rules.filter { it.appliesTo(module) }
-        val exemptFromNetwork = context.file.name == SIGN_IN_LAUNCHER_FILE
+        // Only the platform adapters' sign-in launcher may open the loopback
+        // probe; a file of that name in any other module gets no exemption.
+        val exemptFromNetwork = module.isApp && context.file.name == SIGN_IN_LAUNCHER_FILE
         return object : UElementHandler() {
             override fun visitImportStatement(node: UImportStatement) {
                 val resolved = node.resolve() as? PsiClass ?: return

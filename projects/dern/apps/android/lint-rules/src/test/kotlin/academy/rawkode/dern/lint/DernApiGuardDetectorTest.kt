@@ -387,6 +387,26 @@ class DernApiGuardDetectorTest : LintDetectorTest() {
         ).expectClean()
     }
 
+    fun testNetworkInASignInLauncherOutsideTheAppIsReported() {
+        for (module in listOf("feature-vaults", "core-data", "core-ui")) {
+            lintModule(
+                module,
+                kotlin(
+                    "src/main/kotlin/academy/rawkode/dern/SignInLauncher.kt",
+                    """
+                    package academy.rawkode.dern
+
+                    import java.net.URL
+
+                    fun probe(url: URL) {
+                        url.openConnection()
+                    }
+                    """,
+                ).indented(),
+            ).expectContains("[DernNetworkAccess]").expectErrorCount(1)
+        }
+    }
+
     fun testModulePathsAreClassified() {
         assertEquals(DernModule.Feature, DernModule.fromPath(":feature:vaults"))
         assertEquals(DernModule.Feature, DernModule.fromPath("feature-vaults"))
