@@ -11,13 +11,15 @@
 //! thread with a deadline, export goes through a writer that refuses to grow
 //! past the output budget, and the exported JSON is checked for depth and
 //! node count. A thread cannot be stopped, so one that outlives its deadline
-//! keeps running; while too many of those are still running, new evaluations
-//! are refused rather than piling up more of them.
+//! keeps running; while too many of those are still running for one config
+//! module, that module's evaluations are refused rather than piling up more of
+//! them, and a larger process-wide cap bounds them all.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasher;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
 use rscue_core::vfs::FileMetadata;
@@ -52,10 +54,16 @@ const MAX_VALUE_NODES: usize = 250_000;
 /// input is refused before an evaluation thread is started.
 const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Most evaluation threads that may still be running after their caller gave
-/// up at the deadline. While this many are left over, new evaluations are
-/// refused, so timed-out work cannot pile up in the process.
-const MAX_ABANDONED_EVALUATIONS: usize = 2;
+/// Most evaluation threads of one config module that may still be running
+/// after their caller gave up at the deadline. While this many are left over,
+/// that module's evaluations are refused, so one vault's timed-out work cannot
+/// pile up, while vaults with other configs carry on.
+const MAX_ABANDONED_EVALUATIONS_PER_MODULE: usize = 2;
+
+/// Most timed-out evaluation threads left running in the whole process, a
+/// backstop for an owner who keeps changing their config to dodge the
+/// per-module cap. Only past this are other modules' evaluations refused.
+const MAX_ABANDONED_EVALUATIONS: usize = 16;
 
 /// Most errors reported from one evaluation.
 const MAX_REPORTED_ERRORS: usize = 32;
@@ -783,26 +791,104 @@ fn evaluate_in(
     Ok(integral_floats_as_ints(value))
 }
 
-/// Counts evaluation threads still running after their caller timed out.
+/// Counts evaluation threads still running after their caller timed out,
+/// per config module and in total.
 struct AbandonedEvaluations {
-    running: AtomicUsize,
-    limit: usize,
+    counts: Mutex<AbandonedCounts>,
+    hasher: OnceLock<RandomState>,
+    per_module_limit: usize,
+    total_limit: usize,
 }
 
-/// The process-wide count used by [`evaluate_overlay`].
-static ABANDONED_EVALUATIONS: AbandonedEvaluations =
-    AbandonedEvaluations::new(MAX_ABANDONED_EVALUATIONS);
+struct AbandonedCounts {
+    total: usize,
+    /// Keyed by [`AbandonedEvaluations::module_key`]; entries at zero are
+    /// removed.
+    per_module: Option<HashMap<u64, usize>>,
+}
+
+/// The process-wide counts used by [`evaluate_overlay`].
+static ABANDONED_EVALUATIONS: AbandonedEvaluations = AbandonedEvaluations::new(
+    MAX_ABANDONED_EVALUATIONS_PER_MODULE,
+    MAX_ABANDONED_EVALUATIONS,
+);
 
 impl AbandonedEvaluations {
-    const fn new(limit: usize) -> Self {
+    const fn new(per_module_limit: usize, total_limit: usize) -> Self {
         Self {
-            running: AtomicUsize::new(0),
-            limit,
+            counts: Mutex::new(AbandonedCounts {
+                total: 0,
+                per_module: None,
+            }),
+            hasher: OnceLock::new(),
+            per_module_limit,
+            total_limit,
         }
     }
 
+    /// Identifies the vault config `module` is. Hashed with a per-process
+    /// random key, so a config cannot be crafted to share another's budget.
+    fn module_key(&self, module: &BTreeMap<String, String>) -> u64 {
+        self.hasher.get_or_init(RandomState::new).hash_one(module)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, AbandonedCounts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Refuses to start an evaluation of `key` while too many timed-out ones
+    /// still run, for that module or in the process.
+    fn admit(&self, key: u64) -> Result<(), BackendError> {
+        let counts = self.lock();
+        let for_module = counts
+            .per_module
+            .as_ref()
+            .and_then(|m| m.get(&key))
+            .copied()
+            .unwrap_or(0);
+        // An internal error, not a limit: callers that retry subsets of the
+        // items on evaluation failures must stop rather than start more work.
+        if for_module >= self.per_module_limit {
+            return Err(BackendError::Internal(
+                "earlier evaluations of this vault config timed out and are still running; try again later"
+                    .into(),
+            ));
+        }
+        if counts.total >= self.total_limit {
+            return Err(BackendError::Internal(
+                "too many earlier CUE evaluations timed out and are still running; try again later"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn abandon(&self, key: u64) {
+        let mut counts = self.lock();
+        counts.total += 1;
+        *counts
+            .per_module
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_insert(0) += 1;
+    }
+
+    fn release(&self, key: u64) {
+        let mut counts = self.lock();
+        counts.total = counts.total.saturating_sub(1);
+        if let Some(per_module) = counts.per_module.as_mut()
+            && let Some(count) = per_module.get_mut(&key)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                per_module.remove(&key);
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn running(&self) -> usize {
-        self.running.load(Ordering::Acquire)
+        self.lock().total
     }
 }
 
@@ -820,13 +906,14 @@ enum EvaluationState {
 struct EvaluationGuard<'a> {
     state: Arc<Mutex<EvaluationState>>,
     abandoned: &'a AbandonedEvaluations,
+    module_key: u64,
 }
 
 impl Drop for EvaluationGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if *state == EvaluationState::Abandoned {
-            self.abandoned.running.fetch_sub(1, Ordering::AcqRel);
+            self.abandoned.release(self.module_key);
         }
         *state = EvaluationState::Finished;
     }
@@ -863,13 +950,10 @@ fn evaluate_overlay_limited(
 ) -> Result<serde_json::Value, BackendError> {
     let timeout = options.timeout.clamp(Duration::from_millis(1), MAX_TIMEOUT);
     let max_output_bytes = options.max_output_bytes.clamp(1, MAX_ALLOWED_OUTPUT_BYTES);
-    if abandoned.running() >= abandoned.limit {
-        // An internal error, not a limit: callers that retry subsets of the
-        // items on evaluation failures must stop rather than start more work.
-        return Err(BackendError::Internal(
-            "earlier CUE evaluations that timed out are still running; try again later".into(),
-        ));
-    }
+    // Keyed by the owner-written module alone: the items differ between the
+    // subsets quarantine bisection retries, and must not reset the budget.
+    let module_key = abandoned.module_key(module);
+    abandoned.admit(module_key)?;
     let fs = build_overlay(root, module, generated)?;
 
     let (tx, rx) = mpsc::sync_channel(1);
@@ -879,6 +963,7 @@ fn evaluate_overlay_limited(
     let guard = EvaluationGuard {
         state: Arc::clone(&state),
         abandoned,
+        module_key,
     };
     std::thread::Builder::new()
         .name("dern-cue-eval".into())
@@ -896,7 +981,7 @@ fn evaluate_overlay_limited(
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             if *state == EvaluationState::Running {
                 *state = EvaluationState::Abandoned;
-                abandoned.running.fetch_add(1, Ordering::AcqRel);
+                abandoned.abandon(module_key);
             }
             Err(BackendError::Limit(format!(
                 "CUE evaluation timed out after {}ms",
@@ -1065,7 +1150,7 @@ mod tests {
 
     #[test]
     fn refuses_new_evaluations_while_timed_out_ones_still_run() {
-        static ABANDONED: AbandonedEvaluations = AbandonedEvaluations::new(1);
+        static ABANDONED: AbandonedEvaluations = AbandonedEvaluations::new(1, 2);
         let root = Path::new(OVERLAY_ROOT);
         let slow = module(&[(
             "vault.cue",
@@ -1081,12 +1166,20 @@ mod tests {
         ));
         assert_eq!(ABANDONED.running(), 1);
 
-        // The timed-out thread still runs, so nothing new is started.
-        let small = module(&[("vault.cue", "package vault\na: 1\n")]);
+        // The timed-out thread still runs, so nothing new is started for
+        // the same config, whatever items come with it.
+        let items = Zeroizing::new(String::from("package vault\ny: 1\n"));
         assert!(matches!(
-            evaluate_overlay_limited(root, &small, &[], &opts(), &ABANDONED),
+            evaluate_overlay_limited(root, &slow, &[("items.cue", &items)], &opts(), &ABANDONED),
             Err(BackendError::Internal(_))
         ));
+
+        // A vault with another config is not held up by it.
+        let small = module(&[("vault.cue", "package vault\na: 1\n")]);
+        assert_eq!(
+            evaluate_overlay_limited(root, &small, &[], &opts(), &ABANDONED).unwrap(),
+            serde_json::json!({"a": 1})
+        );
 
         // Once it finishes, its slot is released.
         let started = std::time::Instant::now();
@@ -1097,9 +1190,33 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(
-            evaluate_overlay_limited(root, &small, &[], &opts(), &ABANDONED).unwrap(),
-            serde_json::json!({"a": 1})
+        assert!(ABANDONED.admit(ABANDONED.module_key(&slow)).is_ok());
+    }
+
+    #[test]
+    fn caps_timed_out_evaluations_per_module_and_in_total() {
+        let abandoned = AbandonedEvaluations::new(2, 3);
+        let (first, second, third) = (1, 2, 3);
+        abandoned.abandon(first);
+        assert!(abandoned.admit(first).is_ok());
+        abandoned.abandon(first);
+        assert!(abandoned.admit(first).is_err());
+        assert!(abandoned.admit(second).is_ok());
+        abandoned.abandon(second);
+        // The process-wide cap is a backstop over every module.
+        assert!(abandoned.admit(third).is_err());
+        abandoned.release(first);
+        assert!(abandoned.admit(first).is_ok());
+        assert!(abandoned.admit(third).is_ok());
+        abandoned.release(first);
+        abandoned.release(second);
+        assert_eq!(abandoned.running(), 0);
+        assert!(
+            abandoned
+                .lock()
+                .per_module
+                .as_ref()
+                .is_none_or(HashMap::is_empty)
         );
     }
 
