@@ -668,10 +668,17 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun showManualFieldPicker(item: ItemDetail) {
+    /**
+     * Lists [item]'s fields for an unrecognised target field. A secret from an
+     * item saved elsewhere needs a confirmation, unless the user has just
+     * created the item in this sheet for this screen ([createdForTarget]),
+     * which is saved with no url when the app's certificate is unknown.
+     */
+    private fun showManualFieldPicker(item: ItemDetail, createdForTarget: Boolean = false) {
         val colors = scaffold.colors
         val choices = manualFieldChoices(item)
-        val matchesTarget = item.matchesFillTarget(form.webDomain, form.webScheme, form.packageName, certs)
+        val matchesTarget = createdForTarget ||
+            item.matchesFillTarget(form.webDomain, form.webScheme, form.packageName, certs)
         scaffold.setError(null)
         scaffold.showContent { container ->
             container.addView(titleText(this, colors, item.name))
@@ -698,7 +705,7 @@ class AutofillActivity : FragmentActivity() {
                                     fieldLabel = choice.label,
                                     target = targetDisplay.ifEmpty { form.packageName ?: "this screen" },
                                     onFill = { deliverManualField(item.name, choice) },
-                                    onBack = { showManualFieldPicker(item) },
+                                    onBack = { showManualFieldPicker(item, createdForTarget) },
                                 )
                             } else {
                                 deliverManualField(item.name, choice)
@@ -1167,7 +1174,10 @@ class AutofillActivity : FragmentActivity() {
                         passInput.editText.setText("")
                         if (form.hasManual) {
                             // Never guess which secret belongs in an unrecognised field.
-                            showManualFieldPicker(client.item(targetVault.reference, trimmedName))
+                            showManualFieldPicker(
+                                client.item(targetVault.reference, trimmedName),
+                                createdForTarget = true,
+                            )
                         } else {
                             deliverGenerated(trimmedName, username.ifEmpty { null }, password)
                         }
