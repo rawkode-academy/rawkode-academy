@@ -104,6 +104,9 @@ public enum CredentialServiceMatcher {
         mode.isEmpty || mode == "domain"
     }
 
+    /// Whether two URLs are equal or share a web origin, by the same rules as
+    /// Rust's `parse_saved_origin`: an omitted port is the scheme's default,
+    /// so `https://a.com` and `https://a.com:443` are one origin.
     private static func sameURLOrOrigin(_ lhs: String, _ rhs: String) -> Bool {
         if lhs == rhs { return true }
         guard let left = URLComponents(string: lhs),
@@ -114,7 +117,17 @@ public enum CredentialServiceMatcher {
               let rightScheme = right.scheme?.lowercased() else {
             return false
         }
-        return leftScheme == rightScheme && leftHost == rightHost && left.port == right.port
+        return leftScheme == rightScheme && leftHost == rightHost &&
+            effectivePort(left.port, scheme: leftScheme) == effectivePort(right.port, scheme: rightScheme)
+    }
+
+    private static func effectivePort(_ port: Int?, scheme: String) -> Int? {
+        if let port { return port }
+        switch scheme {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
     }
 
     /// Converts an `ASCredentialServiceIdentifier` string and type into `(domain, scheme)`.

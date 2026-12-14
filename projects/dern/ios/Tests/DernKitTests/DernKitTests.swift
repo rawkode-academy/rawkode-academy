@@ -89,6 +89,29 @@ final class DernKitTests: XCTestCase {
             ),
             ["https://corp.example.org"]
         )
+        // An explicit default port names the same origin as an omitted one.
+        XCTAssertEqual(
+            CredentialServiceMatcher.quickTypeURLs(
+                primaryURL: "https://a.example.com",
+                bindings: [(url: "https://a.example.com:443", mode: "host")]
+            ),
+            []
+        )
+        XCTAssertEqual(
+            CredentialServiceMatcher.quickTypeURLs(
+                primaryURL: "http://a.example.com:80/login",
+                bindings: [(url: "http://a.example.com", mode: "exact")]
+            ),
+            []
+        )
+        // A different port is a different origin.
+        XCTAssertEqual(
+            CredentialServiceMatcher.quickTypeURLs(
+                primaryURL: "https://a.example.com",
+                bindings: [(url: "https://a.example.com:8443", mode: "host")]
+            ),
+            ["https://a.example.com"]
+        )
         // A primary URL that no binding names is still registered.
         XCTAssertEqual(
             CredentialServiceMatcher.quickTypeURLs(
