@@ -468,26 +468,72 @@ fn integral_floats_as_ints(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Where [`source_nesting_depth`] is in the source.
+enum NestingContext {
+    /// Code; for an interpolation, the bracket depth that closes it.
+    Code(Option<usize>),
+    /// Single-line string: quote byte, number of `#`s.
+    Line(u8, usize),
+    /// Multi-line string: quote byte, number of `#`s, and whether only
+    /// spaces and tabs precede this point on its line, the one place rscue
+    /// accepts the closing delimiter.
+    Block(u8, usize, bool),
+}
+
+/// Whether `hashes` `#`s start at `k`.
+fn hashes_at(b: &[u8], k: usize, hashes: usize) -> bool {
+    (0..hashes).all(|h| b.get(k + h) == Some(&b'#'))
+}
+
+/// Scans a string opening at `i` (`#`s, then a quote) the way rscue's lexer
+/// does. Returns where scanning resumes and the string entered, if it does
+/// not end within the opening itself.
+fn open_string(b: &[u8], i: usize) -> (usize, Option<NestingContext>) {
+    let mut j = i;
+    while j < b.len() && b[j] == b'#' {
+        j += 1;
+    }
+    let hashes = j - i;
+    let Some(&q @ (b'"' | b'\'')) = b.get(j) else {
+        return (j.max(i + 1), None);
+    };
+    let quotes = (j..j + 3).take_while(|&k| b.get(k) == Some(&q)).count();
+    let after = j + quotes;
+    match quotes {
+        // `#"""#`: a whole string holding one quote.
+        3 if hashes > 0 && hashes_at(b, after, hashes) => (after + hashes, None),
+        3 if b.get(after) == Some(&b'\n') => {
+            (after + 1, Some(NestingContext::Block(q, hashes, true)))
+        }
+        3 if b.get(after) == Some(&b'\r') && b.get(after + 1) == Some(&b'\n') => {
+            (after + 2, Some(NestingContext::Block(q, hashes, true)))
+        }
+        // rscue requires a newline after the opening quotes and otherwise
+        // ends the string there.
+        3 => (after, None),
+        // `""` or `#""#`: an empty string.
+        2 if hashes_at(b, after, hashes) => (after + hashes, None),
+        _ => (j + 1, Some(NestingContext::Line(q, hashes))),
+    }
+}
+
 /// Deepest nesting of brackets and string interpolations in CUE `src`.
 ///
 /// A small lexer: it skips comments and string contents (including raw
 /// `#"..."#` and multi-line strings) but follows `\(...)` interpolations
-/// back into code, so nesting hidden inside strings still counts.
+/// back into code, so nesting hidden inside strings still counts. Where a
+/// string starts and ends follows rscue's lexer exactly, since any
+/// disagreement lets code the parser recurses on hide inside a "string".
 fn source_nesting_depth(src: &str) -> usize {
-    enum Ctx {
-        /// Code; for an interpolation, the bracket depth that closes it.
-        Code(Option<usize>),
-        /// String: quote byte, triple-quoted, number of `#`s.
-        Str(u8, bool, usize),
-    }
+    use NestingContext::{Block, Code, Line};
     let b = src.as_bytes();
-    let mut stack = vec![Ctx::Code(None)];
+    let mut stack = vec![Code(None)];
     let mut depth = 0usize;
     let mut max = 0usize;
     let mut i = 0;
     while i < b.len() {
-        match stack.last() {
-            Some(Ctx::Code(close_at)) => {
+        match stack.last_mut() {
+            Some(Code(close_at)) => {
                 let close_at = *close_at;
                 match b[i] {
                     b'/' if b.get(i + 1) == Some(&b'/') => {
@@ -508,41 +554,31 @@ fn source_nesting_depth(src: &str) -> usize {
                         depth = depth.saturating_sub(1);
                     }
                     b'#' | b'"' | b'\'' => {
-                        let mut j = i;
-                        while j < b.len() && b[j] == b'#' {
-                            j += 1;
-                        }
-                        let hashes = j - i;
-                        if let Some(&q @ (b'"' | b'\'')) = b.get(j) {
-                            let triple = b.get(j + 1) == Some(&q) && b.get(j + 2) == Some(&q);
-                            stack.push(Ctx::Str(q, triple, hashes));
-                            i = j + if triple { 3 } else { 1 };
-                        } else {
-                            i = j.max(i + 1);
-                        }
+                        let (next, string) = open_string(b, i);
+                        stack.extend(string);
+                        i = next;
                         continue;
                     }
                     _ => {}
                 }
                 i += 1;
             }
-            Some(Ctx::Str(q, triple, hashes)) => {
-                let (q, triple, hashes) = (*q, *triple, *hashes);
-                let hashes_at = |k: usize| (0..hashes).all(|h| b.get(k + h) == Some(&b'#'));
-                if !triple && b[i] == b'\n' {
+            Some(Line(q, hashes)) => {
+                let (q, hashes) = (*q, *hashes);
+                if b[i] == b'\n' {
                     // rscue's lexer ends an unterminated single-line string
                     // at the newline and parses on, so do the same here.
                     stack.pop();
                     continue;
                 }
-                if b[i] == b'\\' && hashes_at(i + 1) {
+                if b[i] == b'\\' && hashes_at(b, i + 1, hashes) {
                     let k = i + 1 + hashes;
                     if b.get(k) == Some(&b'(') {
                         // Interpolation: code until the matching `)`.
                         depth += 1;
                         max = max.max(depth);
-                        stack.push(Ctx::Code(Some(depth)));
-                    } else if !triple && b.get(k) == Some(&b'\n') {
+                        stack.push(Code(Some(depth)));
+                    } else if b.get(k) == Some(&b'\n') {
                         // A single-line string cannot escape its newline.
                         i = k;
                         continue;
@@ -550,10 +586,47 @@ fn source_nesting_depth(src: &str) -> usize {
                     i = k + 1;
                     continue;
                 }
-                let n = if triple { 3 } else { 1 };
-                if (0..n).all(|k| b.get(i + k) == Some(&q)) && hashes_at(i + n) {
+                if b[i] == q && hashes_at(b, i + 1, hashes) {
                     stack.pop();
-                    i += n + hashes;
+                    i += 1 + hashes;
+                    continue;
+                }
+                i += 1;
+            }
+            Some(Block(q, hashes, close_allowed)) => {
+                let (q, hashes) = (*q, *hashes);
+                if matches!(b[i], b'\r' | b' ' | b'\t' | b'\n') {
+                    *close_allowed |= b[i] == b'\n';
+                    i += 1;
+                    continue;
+                }
+                if *close_allowed
+                    && (i..i + 3).all(|k| b.get(k) == Some(&q))
+                    && hashes_at(b, i + 3, hashes)
+                {
+                    stack.pop();
+                    i += 3 + hashes;
+                    continue;
+                }
+                // Anything else on the line, NUL included, rules out a close
+                // until the next newline, as it does in rscue. So does
+                // resuming the string after an interpolation.
+                *close_allowed = false;
+                if b[i] == b'\\' && hashes_at(b, i + 1, hashes) {
+                    let k = i + 1 + hashes;
+                    let newline = match b.get(k..k + 2) {
+                        Some([b'\r', b'\n']) => 2,
+                        _ => usize::from(b.get(k) == Some(&b'\n')),
+                    };
+                    // An escaped newline starts a line the delimiter may end.
+                    *close_allowed = newline > 0;
+                    if b.get(k) == Some(&b'(') {
+                        // Interpolation: code until the matching `)`.
+                        depth += 1;
+                        max = max.max(depth);
+                        stack.push(Code(Some(depth)));
+                    }
+                    i = k + newline.max(1);
                     continue;
                 }
                 i += 1;
@@ -1047,6 +1120,33 @@ mod tests {
         assert_eq!(source_nesting_depth("a: #\"x\nb: [[[]]]\n"), 3);
         // Multi-line strings still span lines.
         assert_eq!(source_nesting_depth("a: \"\"\"\n[[[\n\"\"\"\n"), 0);
+        assert_eq!(
+            source_nesting_depth("a: \"\"\"\n[[[\n \t\"\"\"\nb: [[]]\n"),
+            2
+        );
+        // A multi-line string closes only where spaces and tabs alone
+        // precede the delimiter on its line, as in rscue's lexer, so a
+        // mid-line delimiter cannot shift the string over the code after it.
+        for (open, close) in [("\"\"\"", "\"\"\""), ("'''", "'''"), ("#\"\"\"", "\"\"\"#")] {
+            let src = format!("a: {open}\n  x {close}\n  {close}\nb: [[[]]]\n");
+            assert_eq!(source_nesting_depth(&src), 3, "{src}");
+        }
+        // Nor right after an interpolation that resumes the string mid-line.
+        assert_eq!(
+            source_nesting_depth("a: \"\"\"\n\\(1)\"\"\"\n\"\"\"\nb: [[[]]]\n"),
+            3
+        );
+        // An escaped newline starts a line where the delimiter may close.
+        assert_eq!(
+            source_nesting_depth("a: \"\"\"\n x\\\n\"\"\"\nb: [[[]]]\n"),
+            3
+        );
+        // Opening quotes not followed by a newline end the string at once.
+        assert_eq!(source_nesting_depth("a: \"\"\" [[[]]]\n"), 3);
+        assert_eq!(
+            source_nesting_depth("a: #\"\"\"# + \"\" + #\"\"# + [[[]]]\n"),
+            3
+        );
     }
 
     #[test]
@@ -1068,6 +1168,13 @@ mod tests {
                 "package vault\nd: \"{}x{}\"\n",
                 "\\(\"".repeat(300),
                 "\")".repeat(300)
+            ),
+            // A mid-line delimiter must not end a multi-line string early
+            // and open another that hides the nesting after it.
+            format!(
+                "package vault\na: \"\"\"\n  x \"\"\"\n  \"\"\"\nd: {}{}\n",
+                "[".repeat(100_000),
+                "]".repeat(100_000)
             ),
             // An unterminated string must not hide the nesting after it.
             format!(
