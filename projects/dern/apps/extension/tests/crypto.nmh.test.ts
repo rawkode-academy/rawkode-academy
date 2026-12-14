@@ -11,6 +11,7 @@ import {
   PendingNmhClientHandshake,
   base64StdDecode,
   base64StdEncode,
+  clientNonceCommitment,
   concatBytes,
   kemDemOpen,
   kemDemSeal,
@@ -47,7 +48,10 @@ class MockAgentNmhServer {
   readonly sessionId = "0123456789abcdef0123456789abcdef";
   c2sKey!: Uint8Array;
   s2cKey!: Uint8Array;
-  sasCode!: string;
+  sasCode: string | null = null;
+  private commitment!: Uint8Array;
+  private sessionSecret!: Uint8Array;
+  private serverNonce!: Uint8Array;
   paired: boolean;
   recvSeq = 1n;
   sendSeq = 1n;
@@ -58,16 +62,19 @@ class MockAgentNmhServer {
 
   acceptHello(hello: NmhWireMessage): NmhWireMessage {
     if (hello.type !== "hello") throw new Error("expected hello");
-    const clientNonce = base64StdDecode(hello.client_nonce_b64);
+    const commitment = base64StdDecode(hello.client_nonce_commitment_b64);
     const clientKemPub = base64StdDecode(hello.client_kem_pub_b64);
     const serverNonce = randomBytes(32);
     const sessionSecret = randomBytes(32);
+    this.commitment = commitment;
+    this.sessionSecret = sessionSecret;
+    this.serverNonce = serverNonce;
 
-    const aad = new DernTranscript("dern/v1/nmh-handshake-aad")
-      .appendU64("version", 1)
+    const aad = new DernTranscript("dern/v2/nmh-handshake-aad")
+      .appendU64("version", 2)
       .appendStr("origin", this.origin)
       .appendStr("session_id", this.sessionId)
-      .append("client_nonce", clientNonce)
+      .append("client_nonce_commitment", commitment)
       .append("server_nonce", serverNonce)
       .toBytes();
 
@@ -84,8 +91,25 @@ class MockAgentNmhServer {
       payload
     );
 
-    const salt = concatBytes(clientNonce, serverNonce);
-    const prk = hkdfExtract(sha256, sessionSecret, salt);
+    return {
+      type: "serverHello",
+      version: 2,
+      session_id: this.sessionId,
+      server_nonce_b64: base64StdEncode(serverNonce),
+      kem_enc_b64: base64StdEncode(enc),
+      kem_ct_b64: base64StdEncode(ct),
+      pairing_required: !this.paired
+    };
+  }
+
+  acceptReveal(reveal: NmhWireMessage): NmhWireMessage {
+    if (reveal.type !== "revealNonce") throw new Error("expected revealNonce");
+    const clientNonce = base64StdDecode(reveal.client_nonce_b64);
+    if (bytesToHex(clientNonceCommitment(clientNonce)) !== bytesToHex(this.commitment)) {
+      return { type: "error", code: "internal", message: "client nonce does not match its commitment" };
+    }
+    const salt = concatBytes(clientNonce, this.serverNonce);
+    const prk = hkdfExtract(sha256, this.sessionSecret, salt);
     const c2sInfo = new DernTranscript("dern/v1/nmh-c2s")
       .appendStr("session_id", this.sessionId)
       .appendStr("origin", this.origin)
@@ -104,23 +128,14 @@ class MockAgentNmhServer {
     const sasBytes = hkdfExpand(sha256, prk, sasInfo, 4);
     const sasNum = new DataView(sasBytes.buffer, sasBytes.byteOffset, 4).getUint32(0, false) % 1_000_000;
     this.sasCode = String(sasNum).padStart(6, "0");
-
-    return {
-      type: "serverHello",
-      version: 1,
-      session_id: this.sessionId,
-      server_nonce_b64: base64StdEncode(serverNonce),
-      kem_enc_b64: base64StdEncode(enc),
-      kem_ct_b64: base64StdEncode(ct),
-      pairing_required: !this.paired
-    };
+    return { type: "nonceAccepted", session_id: this.sessionId };
   }
 
   openRequest(msg: NmhWireMessage): AgentRequest {
     if (msg.type !== "encrypted") throw new Error("expected encrypted");
     if (BigInt(msg.seq) !== this.recvSeq) throw new Error("seq mismatch");
     const aad = new DernTranscript("dern/v1/nmh-frame")
-      .appendU64("version", 1)
+      .appendU64("version", 2)
       .appendStr("session_id", this.sessionId)
       .appendStr("origin", this.origin)
       .appendStr("dir", "c2s")
@@ -138,7 +153,7 @@ class MockAgentNmhServer {
   sealResponse(resp: AgentResponse): NmhWireMessage {
     const seq = this.sendSeq;
     const aad = new DernTranscript("dern/v1/nmh-frame")
-      .appendU64("version", 1)
+      .appendU64("version", 2)
       .appendStr("session_id", this.sessionId)
       .appendStr("origin", this.origin)
       .appendStr("dir", "s2c")
@@ -226,9 +241,9 @@ describe("NMH Crypto, X-Wing draft-06 KAT & Framing", () => {
   it("encodes and decodes 4-byte LE Native Messaging frames bounded to 1 MiB", () => {
     const msg: NmhWireMessage = {
       type: "hello",
-      version: 1,
+      version: 2,
       origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
-      client_nonce_b64: "AAAA",
+      client_nonce_commitment_b64: "AAAA",
       client_kem_pub_b64: "BBBB"
     };
     const frame = encodeNmhFrame(msg);
@@ -258,11 +273,16 @@ describe("NMH Crypto, X-Wing draft-06 KAT & Framing", () => {
     expect(hello.type).toBe("hello");
     if (hello.type === "hello") {
       expect(base64StdDecode(hello.client_kem_pub_b64).length).toBe(1216);
-      expect(base64StdDecode(hello.client_nonce_b64).length).toBe(32);
+      expect(base64StdDecode(hello.client_nonce_commitment_b64).length).toBe(32);
+      expect(hello).not.toHaveProperty("client_nonce_b64");
     }
 
     const serverHello = server.acceptHello(hello);
-    const session = pending.complete(serverHello);
+    // The agent has no SAS code until the client reveals its nonce.
+    expect(server.sasCode).toBeNull();
+    const { session, reveal } = pending.complete(serverHello);
+    expect(reveal.type).toBe("revealNonce");
+    session.acceptNonceAcknowledgement(server.acceptReveal(reveal));
     expect(session.sasCode).toMatch(/^\d{6}$/);
     expect(session.sasCode).toBe(server.sasCode);
     expect(session.pairingRequired).toBe(true);
@@ -292,6 +312,31 @@ describe("NMH Crypto, X-Wing draft-06 KAT & Framing", () => {
     expect(() => session.sealRequest({ op: "status" })).toThrow(/closed/i);
   });
 
+  it("commits to the client nonce so a relay cannot pick it after serverHello", () => {
+    const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+    const server = new MockAgentNmhServer(true);
+    const { pending, hello } = PendingNmhClientHandshake.initiate(origin);
+    const { session, reveal } = pending.complete(server.acceptHello(hello));
+    if (reveal.type !== "revealNonce" || hello.type !== "hello") throw new Error("unexpected messages");
+    expect(bytesToHex(clientNonceCommitment(base64StdDecode(reveal.client_nonce_b64)))).toBe(
+      bytesToHex(base64StdDecode(hello.client_nonce_commitment_b64))
+    );
+
+    // Same known answer as `client_nonce_commitment_known_answer` in nmh.rs.
+    expect(bytesToHex(clientNonceCommitment(new Uint8Array(32).fill(0x42)))).toBe(
+      "8d16bf6bdd01cf57cd5d75fb4fbaa6f6f66455b8dc93b88fa6b0b7922409a145"
+    );
+
+    const forged: NmhWireMessage = { ...reveal, client_nonce_b64: base64StdEncode(randomBytes(32)) };
+    const rejection = server.acceptReveal(forged);
+    expect(rejection.type).toBe("error");
+    expect(server.sasCode).toBeNull();
+    expect(() => session.acceptNonceAcknowledgement(rejection)).toThrow(AgentProtocolError);
+    expect(() =>
+      session.acceptNonceAcknowledgement({ type: "nonceAccepted", session_id: "someone-else" })
+    ).toThrow(/nonceAccepted/);
+  });
+
   it("serializes concurrent NmhClient requests cleanly without sequence desync and syncs lock state", async () => {
     const server = new MockAgentNmhServer(false);
     let unlocked = true;
@@ -306,6 +351,8 @@ describe("NMH Crypto, X-Wing draft-06 KAT & Framing", () => {
           let reply: NmhWireMessage;
           if (msg.type === "hello") {
             reply = server.acceptHello(msg);
+          } else if (msg.type === "revealNonce") {
+            reply = server.acceptReveal(msg);
           } else if (msg.type === "encrypted") {
             const req = server.openRequest(msg);
             if (req.op === "status") {

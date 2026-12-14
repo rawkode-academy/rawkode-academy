@@ -2295,15 +2295,19 @@ impl ServerConnHandles {
                 expire_unpaired_nmh_sessions(&mut guard.nmh_sessions, self.clock.unix_secs());
                 match action {
                     PairingCodeAction::ListPending => {
+                        // Sessions whose handshake is incomplete have no SAS
+                        // code yet and cannot be confirmed.
                         let pending = guard
                             .nmh_sessions
                             .values()
-                            .map(|s| PendingPairing {
-                                session_id: s.session_id().to_owned(),
-                                origin: s.origin().to_owned(),
-                                sas_code: s.sas_code().to_owned(),
-                                created_at: s.created_at(),
-                                confirmed: s.is_paired(),
+                            .filter_map(|s| {
+                                Some(PendingPairing {
+                                    session_id: s.session_id().to_owned(),
+                                    origin: s.origin().to_owned(),
+                                    sas_code: s.sas_code()?.to_owned(),
+                                    created_at: s.created_at(),
+                                    confirmed: s.is_paired(),
+                                })
                             })
                             .collect();
                         Ok(AgentResponse::Pairing {
@@ -2315,12 +2319,17 @@ impl ServerConnHandles {
                         let s = guard.nmh_sessions.get(&session_id).ok_or_else(|| {
                             AgentError::NotFound(format!("NMH session {session_id}"))
                         })?;
+                        let sas_code = s.sas_code().ok_or_else(|| {
+                            AgentError::PairingRequired(format!(
+                                "NMH session {session_id} has not finished its handshake"
+                            ))
+                        })?;
                         let confirmed = s.is_paired();
                         Ok(AgentResponse::Pairing {
                             pending: vec![PendingPairing {
                                 session_id: s.session_id().to_owned(),
                                 origin: s.origin().to_owned(),
-                                sas_code: s.sas_code().to_owned(),
+                                sas_code: sas_code.to_owned(),
                                 created_at: s.created_at(),
                                 confirmed,
                             }],
@@ -2335,7 +2344,7 @@ impl ServerConnHandles {
                         let entry = PendingPairing {
                             session_id: s.session_id().to_owned(),
                             origin: s.origin().to_owned(),
-                            sas_code: s.sas_code().to_owned(),
+                            sas_code: s.sas_code().unwrap_or_default().to_owned(),
                             created_at: s.created_at(),
                             confirmed: true,
                         };
@@ -2542,15 +2551,41 @@ impl ServerConnHandles {
                     sas_code,
                 }))
             }
+            NmhWireMessage::RevealNonce { ref session_id, .. } => {
+                self.handle_nmh_reveal(&canonical_origin, session_id, &message)
+                    .await
+            }
             NmhWireMessage::Encrypted { ref session_id, .. } => {
                 let sid = session_id.clone();
                 self.handle_nmh_encrypted(&canonical_origin, &sid, &message)
                     .await
             }
-            NmhWireMessage::ServerHello { .. } | NmhWireMessage::Error { .. } => Err(
-                AgentError::Protocol("unexpected server message sent to agent NMH endpoint".into()),
-            ),
+            NmhWireMessage::ServerHello { .. }
+            | NmhWireMessage::NonceAccepted { .. }
+            | NmhWireMessage::Error { .. } => Err(AgentError::Protocol(
+                "unexpected server message sent to agent NMH endpoint".into(),
+            )),
         }
+    }
+
+    async fn handle_nmh_reveal(
+        &self,
+        canonical_origin: &str,
+        session_id: &str,
+        message: &NmhWireMessage,
+    ) -> Result<AgentResponse> {
+        let mut guard = self.state.lock().await;
+        let sess = guard
+            .nmh_sessions
+            .get_mut(session_id)
+            .ok_or_else(|| AgentError::NotFound(format!("NMH session {session_id}")))?;
+        if sess.origin() != canonical_origin {
+            return Err(AgentError::Unauthorized(
+                "NMH session origin mismatch".into(),
+            ));
+        }
+        let acknowledgement = sess.accept_nonce_reveal(message)?;
+        Ok(AgentResponse::NmhExchange(acknowledgement))
     }
 
     async fn handle_nmh_encrypted(

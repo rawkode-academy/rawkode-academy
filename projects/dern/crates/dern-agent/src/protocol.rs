@@ -991,21 +991,23 @@ impl ZeroizeOnDrop for SshSignResult {}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum NmhWireMessage {
-    /// Browser extension handshake hello carrying an ephemeral X-Wing public key.
+    /// Browser extension handshake hello carrying an ephemeral X-Wing public key
+    /// and a commitment to the client nonce, which is revealed only after the
+    /// agent has sent its own values in [`Self::ServerHello`].
     Hello {
-        /// Protocol version (`1`).
+        /// Protocol version (`2`).
         version: u16,
         /// Caller origin (`chrome-extension://...` or `moz-extension://...`).
         origin: String,
-        /// Base64-encoded 32-byte client nonce.
-        client_nonce_b64: String,
+        /// Base64-encoded SHA-256 commitment to the 32-byte client nonce.
+        client_nonce_commitment_b64: String,
         /// Base64-encoded X-Wing encapsulation key (1216 bytes).
         client_kem_pub_b64: String,
     },
     /// Agent handshake reply sealing the shared session secret to the browser's
     /// ephemeral X-Wing key.
     ServerHello {
-        /// Protocol version (`1`).
+        /// Protocol version (`2`).
         version: u16,
         /// Unique session identifier.
         session_id: String,
@@ -1017,6 +1019,21 @@ pub enum NmhWireMessage {
         kem_ct_b64: String,
         /// Whether user confirmation of the 6-digit SAS code is required.
         pairing_required: bool,
+    },
+    /// Browser extension reveal of the client nonce committed to in
+    /// [`Self::Hello`]. Both sides derive the channel keys and the SAS code only
+    /// once it is revealed.
+    RevealNonce {
+        /// Session identifier.
+        session_id: String,
+        /// Base64-encoded 32-byte client nonce.
+        client_nonce_b64: String,
+    },
+    /// Agent acknowledgement that the revealed client nonce matched its
+    /// commitment and the session is established.
+    NonceAccepted {
+        /// Session identifier.
+        session_id: String,
     },
     /// User-confirmed 6-digit SAS pairing check sent inside or alongside handshake.
     ConfirmPairing {
@@ -1067,6 +1084,14 @@ impl std::fmt::Debug for NmhWireMessage {
                 .field("session_id", session_id)
                 .field("pairing_required", pairing_required)
                 .finish_non_exhaustive(),
+            Self::RevealNonce { session_id, .. } => f
+                .debug_struct("NmhWireMessage::RevealNonce")
+                .field("session_id", session_id)
+                .finish_non_exhaustive(),
+            Self::NonceAccepted { session_id } => f
+                .debug_struct("NmhWireMessage::NonceAccepted")
+                .field("session_id", session_id)
+                .finish(),
             Self::ConfirmPairing { session_id, .. } => f
                 .debug_struct("NmhWireMessage::ConfirmPairing")
                 .field("session_id", session_id)
@@ -1094,13 +1119,23 @@ impl Zeroize for NmhWireMessage {
             Self::Hello {
                 version,
                 origin,
-                client_nonce_b64,
+                client_nonce_commitment_b64,
                 client_kem_pub_b64,
             } => {
                 version.zeroize();
                 origin.zeroize();
-                client_nonce_b64.zeroize();
+                client_nonce_commitment_b64.zeroize();
                 client_kem_pub_b64.zeroize();
+            }
+            Self::RevealNonce {
+                session_id,
+                client_nonce_b64,
+            } => {
+                session_id.zeroize();
+                client_nonce_b64.zeroize();
+            }
+            Self::NonceAccepted { session_id } => {
+                session_id.zeroize();
             }
             Self::ServerHello {
                 version,

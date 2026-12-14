@@ -198,16 +198,30 @@ function handshakeAad(
   version: number,
   origin: string,
   sessionId: string,
-  clientNonce: Uint8Array,
+  clientNonceCommitment: Uint8Array,
   serverNonce: Uint8Array
 ): Uint8Array {
-  return new DernTranscript("dern/v1/nmh-handshake-aad")
+  return new DernTranscript("dern/v2/nmh-handshake-aad")
     .appendU64("version", version)
     .appendStr("origin", origin)
     .appendStr("session_id", sessionId)
-    .append("client_nonce", clientNonce)
+    .append("client_nonce_commitment", clientNonceCommitment)
     .append("server_nonce", serverNonce)
     .toBytes();
+}
+
+/**
+ * SHA-256 commitment to the client nonce, matching `client_nonce_commitment` in
+ * `crates/dern-agent/src/nmh.rs`. `hello` carries only this commitment; the
+ * nonce itself is revealed after `serverHello`, so the agent (or a relay in
+ * the middle) must fix its values before it can know the SAS code.
+ */
+export function clientNonceCommitment(clientNonce: Uint8Array): Uint8Array {
+  return sha256(
+    new DernTranscript("dern/v2/nmh-client-nonce-commitment")
+      .append("client_nonce", clientNonce)
+      .toBytes()
+  );
 }
 
 function frameAad(
@@ -304,13 +318,18 @@ export class PendingNmhClientHandshake {
       type: "hello",
       version: NMH_PROTOCOL_VERSION,
       origin,
-      client_nonce_b64: base64StdEncode(clientNonce),
+      client_nonce_commitment_b64: base64StdEncode(clientNonceCommitment(clientNonce)),
       client_kem_pub_b64: base64StdEncode(publicKey)
     };
     return { pending, hello };
   }
 
-  complete(msg: NmhWireMessage): NmhClientSession {
+  /**
+   * Completes the handshake with the agent's `serverHello`. Returns the
+   * session and the `revealNonce` message to send next; the agent answers it
+   * with `nonceAccepted` (see `NmhClientSession.acceptNonceAcknowledgement`).
+   */
+  complete(msg: NmhWireMessage): { session: NmhClientSession; reveal: NmhWireMessage } {
     if (this.completed) {
       throw new AgentProtocolError("protocol", "NMH handshake already completed");
     }
@@ -329,7 +348,13 @@ export class PendingNmhClientHandshake {
       const serverNonce = decodeExact32(msg.server_nonce_b64, "server_nonce");
       const enc = base64StdDecode(msg.kem_enc_b64);
       const ct = base64StdDecode(msg.kem_ct_b64);
-      const aad = handshakeAad(msg.version, this.origin, msg.session_id, this.clientNonce, serverNonce);
+      const aad = handshakeAad(
+        msg.version,
+        this.origin,
+        msg.session_id,
+        clientNonceCommitment(this.clientNonce),
+        serverNonce
+      );
       const plainBytes = kemDemOpen(
         this.kemSeed,
         textEncoder.encode("dern/v1/nmh-handshake"),
@@ -361,7 +386,7 @@ export class PendingNmhClientHandshake {
           msg.session_id,
           this.origin
         );
-        return new NmhClientSession(
+        const session = new NmhClientSession(
           msg.session_id,
           this.origin,
           c2sKey,
@@ -369,6 +394,12 @@ export class PendingNmhClientHandshake {
           sasCode,
           msg.pairing_required
         );
+        const reveal: NmhWireMessage = {
+          type: "revealNonce",
+          session_id: msg.session_id,
+          client_nonce_b64: base64StdEncode(this.clientNonce)
+        };
+        return { session, reveal };
       } finally {
         zeroizeBytes(sessionSecret);
         zeroizeBytes(serverNonce);
@@ -413,6 +444,16 @@ export class NmhClientSession {
 
   isClosed(): boolean {
     return this.closed;
+  }
+
+  /** Checks the agent's reply to `revealNonce`. */
+  acceptNonceAcknowledgement(msg: NmhWireMessage): void {
+    if (msg.type === "error") {
+      throw new AgentProtocolError(msg.code, msg.message);
+    }
+    if (msg.type !== "nonceAccepted" || msg.session_id !== this.sessionId) {
+      throw new AgentProtocolError("protocol", `expected nonceAccepted during NMH handshake, got ${msg.type}`);
+    }
   }
 
   sealRequest(req: AgentRequest): NmhWireMessage {

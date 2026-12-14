@@ -5,7 +5,7 @@
  */
 
 export const NMH_HOST_NAME = "academy.rawkode.dern";
-export const NMH_PROTOCOL_VERSION = 1;
+export const NMH_PROTOCOL_VERSION = 2;
 export const MAX_NMH_FRAME_BYTES = 1024 * 1024;
 
 export type AgentErrorCode =
@@ -194,7 +194,7 @@ export type NmhWireMessage =
       type: "hello";
       version: number;
       origin: string;
-      client_nonce_b64: string;
+      client_nonce_commitment_b64: string;
       client_kem_pub_b64: string;
     }
   | {
@@ -205,6 +205,15 @@ export type NmhWireMessage =
       kem_enc_b64: string;
       kem_ct_b64: string;
       pairing_required: boolean;
+    }
+  | {
+      type: "revealNonce";
+      session_id: string;
+      client_nonce_b64: string;
+    }
+  | {
+      type: "nonceAccepted";
+      session_id: string;
     }
   | {
       type: "confirmPairing";

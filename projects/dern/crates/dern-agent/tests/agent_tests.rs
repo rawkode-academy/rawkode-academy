@@ -16,9 +16,9 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as
 use dern_agent::clipboard::{ConcealedClipboard, MockClipboardBackend};
 use dern_agent::ipc::{IpcListener, PeerIdentity, PeerPolicy, connect_ipc};
 use dern_agent::nmh::{
-    ExtensionAllowlist, MAX_NMH_FRAME_BYTES, NmhChannel, PendingNmhClientHandshake,
-    read_nmh_frame_sync, resolve_caller_origin_from_args, validate_extension_origin,
-    write_nmh_frame_sync,
+    ExtensionAllowlist, MAX_NMH_FRAME_BYTES, NmhChannel, NmhClientSession,
+    PendingNmhClientHandshake, read_nmh_frame_sync, resolve_caller_origin_from_args,
+    validate_extension_origin, write_nmh_frame_sync,
 };
 use dern_agent::protectors::{
     AgentKeyringStore, BoundKeychain, CommandOutput, CommandRunner, Fido2HmacSecretProtector,
@@ -1911,6 +1911,18 @@ async fn nmh_exchange_via_server(
     wire
 }
 
+/// Runs the three-message handshake (Hello, `RevealNonce`) against `server`.
+async fn handshake_via_server(server: &AgentServer, origin: &str) -> NmhClientSession {
+    let (pending, hello) = PendingNmhClientHandshake::initiate(origin);
+    let server_hello = nmh_exchange_via_server(server, origin, hello).await;
+    let (session, reveal) = pending.complete(&server_hello).unwrap();
+    let acknowledgement = nmh_exchange_via_server(server, origin, reveal).await;
+    session
+        .accept_nonce_acknowledgement(&acknowledgement)
+        .unwrap();
+    session
+}
+
 #[tokio::test]
 async fn nmh_agent_server_e2e_relay_requires_pairing_and_blocks_replay() {
     let chrome_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/".to_owned();
@@ -1934,9 +1946,7 @@ async fn nmh_agent_server_e2e_relay_requires_pairing_and_blocks_replay() {
     ));
     unlock_for_lock_test(&server).await;
 
-    let (pending, hello) = PendingNmhClientHandshake::initiate(&chrome_origin);
-    let server_hello = nmh_exchange_via_server(&server, &chrome_origin, hello).await;
-    let mut nmh_client = pending.complete(&server_hello).unwrap();
+    let mut nmh_client = handshake_via_server(&server, &chrome_origin).await;
     let sas = nmh_client.sas_code().to_owned();
     let sid = nmh_client.session_id().to_owned();
 
@@ -2036,14 +2046,10 @@ async fn nmh_paired_session_cannot_reach_pairing_codes_or_approvals() {
     let (server, origin) = nmh_test_server(clock);
     unlock_for_lock_test(&server).await;
 
-    let (pending, hello) = PendingNmhClientHandshake::initiate(&origin);
-    let server_hello = nmh_exchange_via_server(&server, &origin, hello).await;
-    let mut paired = pending.complete(&server_hello).unwrap();
+    let mut paired = handshake_via_server(&server, &origin).await;
     confirm_pairing_locally(&server, paired.session_id(), paired.sas_code()).await;
 
-    let (other_pending, other_hello) = PendingNmhClientHandshake::initiate(&origin);
-    let other_server_hello = nmh_exchange_via_server(&server, &origin, other_hello).await;
-    let other = other_pending.complete(&other_server_hello).unwrap();
+    let other = handshake_via_server(&server, &origin).await;
 
     let forbidden = [
         AgentRequest::PairingCode {
@@ -2121,14 +2127,8 @@ async fn nmh_sessions_are_superseded_expired_capped_and_rate_limited() {
     let (server, origin) = nmh_test_server(Arc::clone(&clock));
 
     // A new handshake supersedes an unpaired session of the same origin.
-    let (first_pending, first_hello) = PendingNmhClientHandshake::initiate(&origin);
-    let first = first_pending
-        .complete(&nmh_exchange_via_server(&server, &origin, first_hello).await)
-        .unwrap();
-    let (second_pending, second_hello) = PendingNmhClientHandshake::initiate(&origin);
-    let second = second_pending
-        .complete(&nmh_exchange_via_server(&server, &origin, second_hello).await)
-        .unwrap();
+    let first = handshake_via_server(&server, &origin).await;
+    let second = handshake_via_server(&server, &origin).await;
     let pending = pending_pairings(&server).await;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].session_id, second.session_id());
@@ -2165,10 +2165,7 @@ async fn nmh_sessions_are_superseded_expired_capped_and_rate_limited() {
     let mut paired_ids = Vec::new();
     for _ in 0..33 {
         clock.advance(Duration::from_secs(6));
-        let (pending, hello) = PendingNmhClientHandshake::initiate(&origin);
-        let client = pending
-            .complete(&nmh_exchange_via_server(&server, &origin, hello).await)
-            .unwrap();
+        let client = handshake_via_server(&server, &origin).await;
         confirm_pairing_locally(&server, client.session_id(), client.sas_code()).await;
         paired_ids.push(client.session_id().to_owned());
     }
@@ -2260,7 +2257,34 @@ fn nmh_session_rejects_tampered_frames_and_locks_out_sas_brute_force() {
     let (mut server_sess, server_hello) =
         dern_agent::NmhServerSession::accept_hello(&hello, &allowlist, true, 1_700_000_000)
             .unwrap();
-    let client_sess = pending.complete(&server_hello).unwrap();
+    let (client_sess, reveal) = pending.complete(&server_hello).unwrap();
+    // No SAS code and no pairing before the client nonce is revealed.
+    assert!(server_sess.sas_code().is_none());
+    assert!(server_sess.confirm_pairing(client_sess.sas_code()).is_err());
+    let acknowledgement = server_sess.accept_nonce_reveal(&reveal).unwrap();
+    client_sess
+        .accept_nonce_acknowledgement(&acknowledgement)
+        .unwrap();
+    assert_eq!(server_sess.sas_code(), Some(client_sess.sas_code()));
+    // A session accepts one reveal only.
+    assert!(server_sess.accept_nonce_reveal(&reveal).is_err());
+
+    // A revealed nonce that does not match the Hello commitment is refused, so
+    // a relay cannot pick the nonce after seeing the agent's values.
+    let (pending3, hello3) = PendingNmhClientHandshake::initiate(origin);
+    let (mut server_sess3, server_hello3) =
+        dern_agent::NmhServerSession::accept_hello(&hello3, &allowlist, true, 1_700_000_000)
+            .unwrap();
+    let (client_sess3, _reveal3) = pending3.complete(&server_hello3).unwrap();
+    let forged_reveal = NmhWireMessage::RevealNonce {
+        session_id: client_sess3.session_id().to_owned(),
+        client_nonce_b64: BASE64_STD.encode([0x42u8; 32]),
+    };
+    assert!(matches!(
+        server_sess3.accept_nonce_reveal(&forged_reveal),
+        Err(AgentError::Crypto(_))
+    ));
+    assert!(server_sess3.sas_code().is_none());
 
     // 5 wrong SAS attempts trigger lockout even if 6th attempt uses the real SAS code.
     let bad = if client_sess.sas_code() == "000000" {
@@ -2284,7 +2308,8 @@ fn nmh_session_rejects_tampered_frames_and_locks_out_sas_brute_force() {
     let (mut server_sess2, server_hello2) =
         dern_agent::NmhServerSession::accept_hello(&hello2, &allowlist, false, 1_700_000_000)
             .unwrap();
-    let mut client_sess2 = pending2.complete(&server_hello2).unwrap();
+    let (mut client_sess2, reveal2) = pending2.complete(&server_hello2).unwrap();
+    server_sess2.accept_nonce_reveal(&reveal2).unwrap();
     let mut frame = client_sess2.seal_request(&AgentRequest::Status).unwrap();
     if let NmhWireMessage::Encrypted { ref mut ct_b64, .. } = frame {
         let mut bytes = base64::engine::general_purpose::STANDARD
