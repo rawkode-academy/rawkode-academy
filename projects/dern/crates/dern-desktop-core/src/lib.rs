@@ -13,6 +13,8 @@
 //! masked unless one is revealed on request.
 
 pub mod backend;
+pub mod clipboard;
+pub mod clock;
 pub mod commands;
 pub mod state;
 

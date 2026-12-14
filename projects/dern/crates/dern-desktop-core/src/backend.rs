@@ -20,9 +20,8 @@ use dern_agent::protectors::{
     LinuxSecretServiceProtector, MacOsKeychainProtector, WindowsDpapiProtector,
 };
 use dern_agent::{
-    AgentKeyringStore, AnyAgentProtector, ClipboardBackend, ClockSource, ConcealedClipboard,
-    DEFAULT_CLIPBOARD_TTL, DEFAULT_IDLE_TTL, LockReason, LockTrigger, SystemClipboardBackend,
-    SystemClockSource, socket_path_for_home,
+    AgentKeyringStore, AnyAgentProtector, ClipboardBackend, ClockSource, DEFAULT_IDLE_TTL,
+    LockReason, LockTrigger, SystemClipboardBackend, socket_path_for_home,
 };
 use dern_atproto::oauth::{
     self, GrantSink, Loopback, ManualCallback, OAuthGrant, validate_manual_callback_url,
@@ -78,6 +77,7 @@ use dern_import::{
 use dern_pairing::{
     JoinerHooks, MailboxChannel, PairingTicket, SponsorHooks, drive_joiner, drive_sponsor,
 };
+use dern_session::clipboard::{ClipboardKind, SENSITIVE_CLIPBOARD_TTL_SECS};
 use dern_session::fields::{self, FieldSpecification};
 use dern_session::files::attachment_file_name;
 use dern_store::{
@@ -96,6 +96,8 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, oneshot};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::clipboard::DesktopClipboard;
+use crate::clock::BootClockSource;
 use crate::state::{
     AccountCheckDto, ApprovalCoordinator, ApprovalKindDto, ApprovalRequestDto, AttachmentMetaDto,
     BackupExportSummaryDto, BackupHeaderDto, ClipboardStatusDto, ConfigFileDiffDto,
@@ -1737,7 +1739,7 @@ pub struct DesktopBackend {
     home: PathBuf,
     factory: Arc<dyn DesktopFactory>,
     clock: Arc<dyn ClockSource>,
-    clipboard: Arc<ConcealedClipboard>,
+    clipboard: Arc<DesktopClipboard>,
     approvals: Arc<ApprovalCoordinator>,
     session: Arc<Mutex<Option<UnlockedSession>>>,
     last_lock_reason: Arc<Mutex<Option<LockReasonDto>>>,
@@ -1749,7 +1751,6 @@ pub struct DesktopBackend {
     sign_in_sessions: Arc<Mutex<BTreeMap<String, PendingSignInHandle>>>,
     nmh_pairings: Mutex<BTreeMap<String, bool>>,
     breach_checker: Option<Arc<dyn BreachChecker>>,
-    clipboard_ttl: Duration,
     idle_ttl: Duration,
     on_lock: std::sync::Mutex<Option<LockHook>>,
 }
@@ -1760,15 +1761,15 @@ impl DesktopBackend {
     pub fn new(home: impl Into<PathBuf>) -> Self {
         let home = home.into();
         let factory = Arc::new(LiveDesktopFactory::new(&home));
-        let clipboard = Arc::new(ConcealedClipboard::system(DEFAULT_CLIPBOARD_TTL));
+        let clock: Arc<dyn ClockSource> = Arc::new(BootClockSource::default());
+        let clipboard = Arc::new(DesktopClipboard::system(Arc::clone(&clock)));
         Self::with_components(
             home,
             factory,
-            Arc::new(SystemClockSource::default()),
+            clock,
             clipboard,
             Arc::new(ApprovalCoordinator::new()),
             DEFAULT_IDLE_TTL,
-            DEFAULT_CLIPBOARD_TTL,
         )
     }
 
@@ -1779,10 +1780,9 @@ impl DesktopBackend {
         home: impl Into<PathBuf>,
         factory: Arc<dyn DesktopFactory>,
         clock: Arc<dyn ClockSource>,
-        clipboard: Arc<ConcealedClipboard>,
+        clipboard: Arc<DesktopClipboard>,
         approvals: Arc<ApprovalCoordinator>,
         idle_ttl: Duration,
-        clipboard_ttl: Duration,
     ) -> Self {
         Self {
             home: home.into(),
@@ -1800,7 +1800,6 @@ impl DesktopBackend {
             sign_in_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             nmh_pairings: Mutex::new(BTreeMap::new()),
             breach_checker: None,
-            clipboard_ttl,
             idle_ttl,
             on_lock: std::sync::Mutex::new(None),
         }
@@ -1889,7 +1888,7 @@ impl DesktopBackend {
     async fn clear_session(
         session_guard: &mut Option<UnlockedSession>,
         last_reason: &Mutex<Option<LockReasonDto>>,
-        clipboard: &ConcealedClipboard,
+        clipboard: &DesktopClipboard,
         reason: LockReasonDto,
     ) {
         if let Some(mut old) = session_guard.take() {
@@ -1956,7 +1955,7 @@ impl DesktopBackend {
             last_lock_reason,
             paired_nmh_sessions,
             available_protectors: self.factory.available_protectors(),
-            clipboard_clear_secs: self.clipboard_ttl.as_secs(),
+            clipboard_clear_secs: SENSITIVE_CLIPBOARD_TTL_SECS,
             pending_auth_count,
             socket_path: socket_path_for_home(&self.home).display().to_string(),
             keyring_exists,
@@ -2734,8 +2733,9 @@ impl DesktopBackend {
                 .ok_or_else(|| DesktopError::NotFound("TOTP secret".into()))?;
             let totp = totp_at(&secret, engine.now_secs())?;
             let code = Zeroizing::new(totp.code.clone());
-            self.clipboard.copy_secret(code.as_bytes(), None)?;
-            return Ok(self.clipboard_status());
+            return self
+                .clipboard
+                .copy(ClipboardKind::TotpCode, code.as_bytes());
         }
 
         let (val, is_secret) = if scope == "field" {
@@ -2778,12 +2778,12 @@ impl DesktopBackend {
             )));
         };
 
-        if is_secret {
-            self.clipboard.copy_secret(val.as_bytes(), None)?;
+        let kind = if is_secret {
+            ClipboardKind::SecretField
         } else {
-            self.clipboard.copy_text(val.as_bytes())?;
-        }
-        Ok(self.clipboard_status())
+            ClipboardKind::PublicField
+        };
+        self.clipboard.copy(kind, val.as_bytes())
     }
 
     /// Computes live TOTP code for an actively viewed item.
@@ -3139,23 +3139,15 @@ impl DesktopBackend {
 
     /// Copies a freshly generated password directly to concealed clipboard.
     pub fn copy_generated_password(&self, password: &str) -> Result<ClipboardStatusDto> {
-        self.clipboard.copy_secret(password.as_bytes(), None)?;
-        Ok(self.clipboard_status())
+        self.clipboard
+            .copy(ClipboardKind::GeneratedSecret, password.as_bytes())
     }
 
     /// Returns current concealed clipboard status.
     #[must_use]
     pub fn clipboard_status(&self) -> ClipboardStatusDto {
-        let active = self.clipboard.has_active_secret();
-        ClipboardStatusDto {
-            active,
-            remaining_secs: if active {
-                self.clipboard_ttl.as_secs()
-            } else {
-                0
-            },
-            generation: self.clipboard.generation(),
-        }
+        let _ = self.clipboard.expire();
+        self.clipboard.status()
     }
 
     /// Immediately wipes any concealed secret from the OS clipboard.
@@ -4023,16 +4015,18 @@ impl DesktopBackend {
             .into_iter()
             .find(|e| e.id == id)
             .ok_or_else(|| DesktopError::NotFound(format!("generator history entry {id}")))?;
-        self.clipboard.copy_secret(found.value.as_bytes(), None)?;
+        let status = self
+            .clipboard
+            .copy(ClipboardKind::GeneratedSecret, found.value.as_bytes())?;
         self.touch_activity().await;
-        Ok(self.clipboard_status())
+        Ok(status)
     }
 
     /// Copies a generated secret directly to concealed OS clipboard (30s TTL).
     pub fn copy_generated_secret(&self, secret: &str) -> Result<ClipboardStatusDto> {
         let buf = Zeroizing::new(secret.to_owned());
-        self.clipboard.copy_secret(buf.as_bytes(), None)?;
-        Ok(self.clipboard_status())
+        self.clipboard
+            .copy(ClipboardKind::GeneratedSecret, buf.as_bytes())
     }
 
     /// Permanently clears all locally recorded encrypted generator history.

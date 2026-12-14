@@ -11,9 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use dern_agent::{
-    ActionKind, ApprovalHandler, ClipboardBackend, ClockSource, ConcealedClipboard, LockReason,
-};
+use dern_agent::{ActionKind, ApprovalHandler, ClipboardBackend, ClockSource, LockReason};
 use dern_core::cert::{certify_device, sign_root, vouch_for_device};
 use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::encoding::Bytes;
@@ -32,6 +30,7 @@ use dern_desktop_core::backend::{
     AuthenticatedSignIn, DesktopBackend, DesktopFactory, EnginePort, InMemoryDesktopFactory,
     PendingSignInHandle, RootAuthInput, SampleCueItemInput, UnlockedSession, open_browser_url,
 };
+use dern_desktop_core::clipboard::DesktopClipboard;
 use dern_desktop_core::commands::validate_launch_url;
 use dern_desktop_core::state::{
     ApprovalKindDto, DesktopError, GeneratorInput, ImportConflictPolicyDto, ImportFormatDto,
@@ -389,9 +388,9 @@ async fn build_rig() -> TestRig {
 
     let clock = Arc::new(ManualClock::new());
     let clip_backend = Arc::new(MockClipboard::default());
-    let clipboard = Arc::new(ConcealedClipboard::new(
+    let clipboard = Arc::new(DesktopClipboard::new(
         Arc::clone(&clip_backend) as Arc<dyn ClipboardBackend>,
-        Duration::from_secs(30),
+        Arc::clone(&clock) as Arc<dyn ClockSource>,
     ));
     let approvals = Arc::new(dern_desktop_core::state::ApprovalCoordinator::new());
 
@@ -402,7 +401,6 @@ async fn build_rig() -> TestRig {
         clipboard,
         approvals,
         Duration::from_secs(600),
-        Duration::from_secs(30),
     );
 
     TestRig {
@@ -2177,13 +2175,12 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
         tmp.path(),
         factory,
         Arc::new(ManualClock::new()),
-        Arc::new(ConcealedClipboard::new(
+        Arc::new(DesktopClipboard::new(
             Arc::new(MockClipboard::default()),
-            Duration::from_secs(30),
+            Arc::new(ManualClock::new()),
         )),
         Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
         Duration::from_mins(15),
-        Duration::from_secs(30),
     );
 
     let initial_status = backend.status().await.expect("status");
@@ -2260,13 +2257,12 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
         tmp_rec.path(),
         rec_factory,
         Arc::new(ManualClock::new()),
-        Arc::new(ConcealedClipboard::new(
+        Arc::new(DesktopClipboard::new(
             Arc::new(MockClipboard::default()),
-            Duration::from_secs(30),
+            Arc::new(ManualClock::new()),
         )),
         Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
         Duration::from_mins(15),
-        Duration::from_secs(30),
     );
     let sr = rec_backend
         .start_oauth_sign_in("recover.test".into(), None, None)
@@ -2314,13 +2310,12 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
         tmp_pair.path(),
         pair_factory,
         Arc::new(ManualClock::new()),
-        Arc::new(ConcealedClipboard::new(
+        Arc::new(DesktopClipboard::new(
             Arc::new(MockClipboard::default()),
-            Duration::from_secs(30),
+            Arc::new(ManualClock::new()),
         )),
         Arc::new(dern_desktop_core::state::ApprovalCoordinator::new()),
         Duration::from_mins(15),
-        Duration::from_secs(30),
     );
     let sp = pair_backend
         .start_oauth_sign_in("recover.test".into(), None, None)
