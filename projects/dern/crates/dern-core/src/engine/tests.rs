@@ -4065,6 +4065,34 @@ async fn passkey_lifecycle_attach_assertion_shared_rotation_and_cxf_round_trip()
         2
     );
 
+    // A document that reuses a stored credential id for another relying
+    // party is refused, and nothing is written.
+    let mut hostile: serde_json::Value = serde_json::from_str(&cxf).unwrap();
+    let credential = hostile["accounts"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .flat_map(|i| i["credentials"].as_array_mut().unwrap().iter_mut())
+        .find(|c| c["type"] == "passkey")
+        .unwrap();
+    credential["rpId"] = "evil.example".into();
+    let before = alice
+        .list_passkeys(Some(&archive_vault), false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice
+            .import_passkeys_cxf(&archive_vault, &hostile.to_string())
+            .await,
+        Err(Error::Protocol(_))
+    ));
+    let after = alice
+        .list_passkeys(Some(&archive_vault), false)
+        .await
+        .unwrap();
+    assert_eq!(after.len(), before.len());
+    assert!(after.iter().all(|p| p.credential.rp_id != "evil.example"));
+
     // Detaching/deleting an attached passkey on #Login removes only the passkey section, preserving password.
     alice
         .delete_passkey(&personal_vault, "Linear", None)
