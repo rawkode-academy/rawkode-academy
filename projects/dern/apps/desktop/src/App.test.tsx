@@ -277,6 +277,10 @@ describe('Dern Desktop UI', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: /Export Encrypted Backup/i }));
     expect(await screen.findByText(/Encrypted Archive Ready/i)).toBeInTheDocument();
+    // The archive stays with the backend: the UI shows where it was saved and
+    // offers no in-WebView download of the archive bytes.
+    expect(screen.getByText(/Saved: .*\/backups\/dern-backup-/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Download `\.dern-backup`/i })).toBeNull();
 
     // Inspect & Restore .dern-backup
     const backupJson = JSON.stringify({

@@ -149,7 +149,7 @@ export interface DesktopApi {
   ): Promise<ImportApplyReport>;
   cancelImport(previewId: string): Promise<void>;
   inspectDernBackup(dataB64?: string, filePath?: string): Promise<BackupHeader>;
-  exportDernBackup(backupPassword: string, outputPath?: string): Promise<BackupExportSummary>;
+  exportDernBackup(backupPassword: string): Promise<BackupExportSummary>;
   restoreDernBackup(
     backupPassword: string,
     defaultPolicy: ImportConflictPolicy,
@@ -309,8 +309,7 @@ export function createTauriApi(): DesktopApi {
     cancelImport: (previewId) => tauriInvoke('cancel_import', { previewId }),
     inspectDernBackup: (dataB64, filePath) =>
       tauriInvoke('inspect_dern_backup', { dataB64, filePath }),
-    exportDernBackup: (backupPassword, outputPath) =>
-      tauriInvoke('export_dern_backup', { backupPassword, outputPath }),
+    exportDernBackup: (backupPassword) => tauriInvoke('export_dern_backup', { backupPassword }),
     restoreDernBackup: (backupPassword, defaultPolicy, newVaultPersonal, dataB64, filePath) =>
       tauriInvoke('restore_dern_backup', {
         dataB64,

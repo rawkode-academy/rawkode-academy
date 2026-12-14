@@ -4076,10 +4076,14 @@ impl DesktopBackend {
 
     /// Exports all readable vaults, CUE configs, rich items, passkeys, and
     /// attachments into an Argon2id + XChaCha20-Poly1305 `.dern-backup` archive.
+    ///
+    /// The archive goes into a new `0600` file in Dern's private backups
+    /// directory and never back to the `WebView`. The `WebView` also supplies
+    /// the password, so handing it the archive would hand it every secret,
+    /// passkey private keys included.
     pub async fn export_dern_backup(
         &self,
         backup_password: String,
-        output_path: Option<PathBuf>,
     ) -> Result<BackupExportSummaryDto> {
         let pw = Zeroizing::new(backup_password);
         if pw.is_empty() {
@@ -4103,20 +4107,20 @@ impl DesktopBackend {
                 argon2: Argon2Params::DEFAULT,
             },
         )?;
-        let target =
-            output_path.unwrap_or_else(|| self.home.join(format!("dern-backup-{now}.dern-backup")));
-        write_private_file(&target, &bytes)?;
-        let data_b64 = BASE64_STD.encode(&bytes);
+        let target = write_new_private_file(
+            &self.home.join(BACKUPS_DIRECTORY),
+            &format!("dern-backup-{now}.dern-backup"),
+            &bytes,
+        )?;
         self.touch_activity().await;
         Ok(BackupExportSummaryDto {
             did,
             created_at: now,
-            saved_path: Some(target.display().to_string()),
+            saved_path: target.display().to_string(),
             size_bytes: bytes.len(),
             vault_count,
             item_count,
             attachment_count,
-            data_b64,
         })
     }
 
@@ -4902,6 +4906,9 @@ fn render_qr_svg(text: &str) -> Result<String> {
 /// Directory under Dern's home that receives downloaded attachments.
 const DOWNLOADS_DIRECTORY: &str = "downloads";
 
+/// Directory under Dern's home that receives exported `.dern-backup` archives.
+const BACKUPS_DIRECTORY: &str = "backups";
+
 /// Reduces an attachment filename, which another vault member may have
 /// chosen, to one safe path component.
 fn attachment_file_name(stored: &str) -> String {
@@ -4967,36 +4974,6 @@ fn write_new_private_file(directory: &Path, file_name: &str, bytes: &[u8]) -> Re
         "no free file name for {file_name} in {}",
         directory.display()
     )))
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| DesktopError::Internal(format!("creating directory: {e}")))?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| DesktopError::Internal(format!("opening {}: {e}", path.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| DesktopError::Internal(format!("setting permissions: {e}")))?;
-    }
-    file.write_all(bytes)
-        .map_err(|e| DesktopError::Internal(format!("writing {}: {e}", path.display())))?;
-    file.flush()
-        .map_err(|e| DesktopError::Internal(format!("flushing {}: {e}", path.display())))?;
-    Ok(())
 }
 
 async fn activate_unlocked_session(

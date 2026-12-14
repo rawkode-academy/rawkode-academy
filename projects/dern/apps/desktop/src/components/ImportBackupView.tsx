@@ -33,7 +33,7 @@ interface ImportBackupViewProps {
   ) => Promise<ImportApplyReport>;
   onCancelImport: (previewId: string) => Promise<void>;
   onInspectBackup: (dataB64?: string, filePath?: string) => Promise<BackupHeader>;
-  onExportBackup: (backupPassword: string, outputPath?: string) => Promise<BackupExportSummary>;
+  onExportBackup: (backupPassword: string) => Promise<BackupExportSummary>;
   onRestoreBackup: (
     backupPassword: string,
     defaultPolicy: ImportConflictPolicy,
@@ -256,19 +256,6 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
     } finally {
       setBusy(false);
     }
-  }
-
-  function triggerDownloadEncryptedBackup(summary: BackupExportSummary) {
-    const bin = atob(summary.dataB64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const blob = new Blob([bytes], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dern-backup-${summary.createdAt}.dern-backup`;
-    a.click();
-    URL.revokeObjectURL(url);
   }
 
   const activeFormatSpec = IMPORT_FORMATS.find((f) => f.value === format);
@@ -688,20 +675,9 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                   <strong>{exportSummary.itemCount}</strong> · Attachments:{' '}
                   <strong>{exportSummary.attachmentCount}</strong>
                 </div>
-                {exportSummary.savedPath && (
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
-                    Saved: {exportSummary.savedPath}
-                  </div>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ marginTop: 8 }}
-                  onClick={() => triggerDownloadEncryptedBackup(exportSummary)}
-                >
-                  <Download size={12} />
-                  Download `.dern-backup`
-                </button>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  Saved: {exportSummary.savedPath}
+                </div>
               </div>
             )}
           </div>

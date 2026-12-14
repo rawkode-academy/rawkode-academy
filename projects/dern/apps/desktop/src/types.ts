@@ -654,12 +654,12 @@ export interface BackupHeader {
 export interface BackupExportSummary {
   did: string;
   createdAt: number;
-  savedPath: string | null;
+  /** Where the backend saved the archive; the archive itself never reaches the WebView. */
+  savedPath: string;
   sizeBytes: number;
   vaultCount: number;
   itemCount: number;
   attachmentCount: number;
-  dataB64: string;
 }
 
 export interface SignInSession {

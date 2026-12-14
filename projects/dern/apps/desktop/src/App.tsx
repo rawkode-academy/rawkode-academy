@@ -904,7 +904,7 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
             }
             onCancelImport={(id) => api.cancelImport(id)}
             onInspectBackup={(b64, path) => api.inspectDernBackup(b64, path)}
-            onExportBackup={(pw, out) => api.exportDernBackup(pw, out)}
+            onExportBackup={(pw) => api.exportDernBackup(pw)}
             onRestoreBackup={(pw, policy, personal, b64, path) =>
               api.restoreDernBackup(pw, policy, personal, b64, path)
             }

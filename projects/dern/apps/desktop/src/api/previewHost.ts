@@ -137,13 +137,6 @@ function decodeBase64ToText(b64: string): string {
   return new TextDecoder().decode(bytes);
 }
 
-function encodeTextToBase64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin);
-}
-
 interface InternalItem {
   vault: string;
   vaultName: string;
@@ -2731,7 +2724,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       };
     },
 
-    async exportDernBackup(backupPassword: string, outputPath?: string): Promise<BackupExportSummary> {
+    async exportDernBackup(backupPassword: string): Promise<BackupExportSummary> {
       requireUnlocked();
       if (!backupPassword) throw new Error('backup password must not be empty');
       const ts = Math.floor(Date.now() / 1000);
@@ -2761,17 +2754,15 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
         cipher: 'xchacha20-poly1305',
       };
       const payload = JSON.stringify({ header, vaults: exportVaults });
-      const dataB64 = encodeTextToBase64(payload);
       const count = items.filter((i) => vaultIds.has(i.vault) && !i.trashed).length;
       return {
         did: activeDid,
         createdAt: ts,
-        savedPath: outputPath || `/Users/alice/.dern/dern-backup-${ts}.dern-backup`,
+        savedPath: `/Users/alice/.dern/backups/dern-backup-${ts}.dern-backup`,
         sizeBytes: payload.length,
         vaultCount: activeVaults.length,
         itemCount: count,
         attachmentCount: 0,
-        dataB64,
       };
     },
 

@@ -1761,8 +1761,8 @@ pub struct BackupExportSummaryDto {
     pub did: String,
     /// Export timestamp in Unix seconds.
     pub created_at: u64,
-    /// Output path written on disk with `0600` permissions (if written).
-    pub saved_path: Option<String>,
+    /// Path of the new `0600` archive in Dern's private backups directory.
+    pub saved_path: String,
     /// Encrypted archive byte length.
     pub size_bytes: usize,
     /// Number of vaults included.
@@ -1771,8 +1771,6 @@ pub struct BackupExportSummaryDto {
     pub item_count: usize,
     /// Number of encrypted attachments included.
     pub attachment_count: usize,
-    /// Base64-encoded encrypted `.dern-backup` archive (ciphertext only).
-    pub data_b64: String,
 }
 
 /// Interactive `ATProto` OAuth loopback sign-in session state.

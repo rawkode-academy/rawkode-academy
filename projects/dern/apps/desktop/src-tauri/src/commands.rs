@@ -2,7 +2,6 @@
 //! Tauri v2 `#[tauri::command]` IPC handlers.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use dern_core::schema::ConfigModule;
@@ -697,13 +696,8 @@ pub fn dispatch_inspect_dern_backup(
 pub async fn dispatch_export_dern_backup(
     backend: &DesktopBackend,
     backup_password: String,
-    output_path: Option<String>,
 ) -> std::result::Result<BackupExportSummaryDto, String> {
-    map_err(
-        backend
-            .export_dern_backup(backup_password, output_path.map(PathBuf::from))
-            .await,
-    )
+    map_err(backend.export_dern_backup(backup_password).await)
 }
 
 /// Decrypts and restores a `.dern-backup` archive into the active account.
@@ -1396,9 +1390,8 @@ pub mod tauri_commands {
     pub async fn export_dern_backup(
         state: State<'_, AppState>,
         backup_password: String,
-        output_path: Option<String>,
     ) -> std::result::Result<BackupExportSummaryDto, String> {
-        dispatch_export_dern_backup(&state.backend, backup_password, output_path).await
+        dispatch_export_dern_backup(&state.backend, backup_password).await
     }
 
     #[tauri::command]

@@ -1651,14 +1651,26 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
     assert!(matches!(wiped, Err(DesktopError::NotFound(_))));
 
     // 5) Encrypted .dern-backup export, header inspect, wrong password rejection, and restore
-    let backup_path = rig.tmp.path().join("vault-snapshot.dern-backup");
     let exported = rig
         .backend
-        .export_dern_backup("BackupPassphrase!99".into(), Some(backup_path.clone()))
+        .export_dern_backup("BackupPassphrase!99".into())
         .await
         .expect("export backup");
     assert_eq!(exported.did, rig.personal_did);
     assert!(exported.item_count >= 5);
+    // The archive stays on disk in Dern's private backups directory; the
+    // summary that crosses IPC carries no archive bytes.
+    let backup_path = std::path::PathBuf::from(&exported.saved_path);
+    assert_eq!(
+        backup_path.parent(),
+        Some(rig.tmp.path().join("backups").as_path())
+    );
+    assert_eq!(
+        std::fs::metadata(&backup_path).unwrap().len(),
+        exported.size_bytes as u64
+    );
+    let summary_json = serde_json::to_value(&exported).unwrap();
+    assert!(summary_json.get("dataB64").is_none());
 
     let header = rig
         .backend
