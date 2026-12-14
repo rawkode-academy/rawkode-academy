@@ -543,6 +543,20 @@ pub fn json_value_to_string_opt(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Revokes a stored session's OAuth grant at its authorization server (RFC
+/// 7009), so a copy of the refresh token stops working once the profile that
+/// held it is gone. Returns `false`, without any request, for a password
+/// session, which keeps no token to revoke.
+pub async fn revoke_oauth_session(session: &SessionConfig) -> Result<bool> {
+    let Some(stored) = &session.oauth else {
+        return Ok(false);
+    };
+    let insecure_local = allow_insecure_local(Some(&session.pds), &session.plc);
+    let xrpc = Xrpc::new().with_insecure_local(insecure_local);
+    oauth::revoke(&xrpc, &to_grant(stored)).await?;
+    Ok(true)
+}
+
 fn to_grant(o: &OAuthSession) -> OAuthGrant {
     OAuthGrant {
         did: o.did.clone(),
@@ -912,11 +926,12 @@ mod tests {
     use dern_core::nsid;
     use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
     use dern_core::ports::{SpacePolicy, SystemClock};
+    use dern_store::{OAuthSession, SessionConfig};
     use proptest::prelude::*;
 
     use super::{
         allow_insecure_local, dns_anchor_handle, format_fingerprint, parse_duration, resolve_vault,
-        sanitize_terminal, sanitize_terminal_keep_newlines,
+        revoke_oauth_session, sanitize_terminal, sanitize_terminal_keep_newlines,
     };
 
     /// Only a handle the user typed is checked for a `_dern` TXT anchor.
@@ -1051,5 +1066,61 @@ mod tests {
             "the broken vault is named: {error:#}"
         );
         assert_eq!(resolve_vault(&engine, "Staging").await.unwrap(), staging);
+    }
+
+    /// Removing a profile revokes its OAuth refresh token at the
+    /// authorization server, and asks nothing of a password session.
+    #[tokio::test]
+    async fn removed_oauth_sessions_are_revoked() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !String::from_utf8_lossy(&request).contains("token_type_hint") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "request ended early");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let oauth_session = SessionConfig {
+            pds: base.clone(),
+            identifier: "did:plc:alice".into(),
+            password: String::new(),
+            plc: base.clone(),
+            oauth: Some(OAuthSession {
+                did: "did:plc:alice".into(),
+                pds: base.clone(),
+                issuer: base.clone(),
+                token_endpoint: format!("{base}/token"),
+                client_id: "http://localhost".into(),
+                dpop_key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc".into(),
+                refresh_token: "the-refresh-token".into(),
+                revocation_endpoint: Some(format!("{base}/revoke")),
+                access_token: None,
+                expires_at: None,
+            }),
+        };
+        assert!(revoke_oauth_session(&oauth_session).await.unwrap());
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /revoke "), "{request}");
+        assert!(request.contains("token=the-refresh-token"), "{request}");
+
+        let password_session = SessionConfig {
+            pds: "http://127.0.0.1:9".into(),
+            identifier: "alice.test".into(),
+            password: "pw".into(),
+            plc: "http://127.0.0.1:9".into(),
+            oauth: None,
+        };
+        assert!(!revoke_oauth_session(&password_session).await.unwrap());
     }
 }
