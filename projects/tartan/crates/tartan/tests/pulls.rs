@@ -1,0 +1,322 @@
+//! Exercise the MCP client through the real Tartan API, Git proxy and repository actor.
+mod common;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use common::Forge;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{process::Stdio, sync::Arc};
+use tartan_forge::WalgitClient;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+async fn login(forge: &Forge, origin: &str, session: &str, scope: &str) -> String {
+    let http = common::browser();
+    let url = format!("{}/-/oauth/authorize", forge.base);
+    let resource = format!("{origin}/mcp");
+    let verifier = "a".repeat(43);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let redirect = "https://client.example/callback";
+    let register = async |callback: &str| {
+        http.post(format!("{}/-/oauth/register", forge.base))
+            .json(&json!({"redirect_uris":[callback],"token_endpoint_auth_method":"none"}))
+            .send()
+            .await
+            .unwrap()
+    };
+    assert_eq!(register("https://wrong.example/").await.status(), 400);
+    let response = register(redirect).await;
+    assert_eq!(response.status(), 201);
+    let client = response.json::<serde_json::Value>().await.unwrap();
+    assert!(client.get("client_secret").is_none());
+    let client_id = client["client_id"].as_str().unwrap();
+    let params = [
+        ("client_id", client_id),
+        ("redirect_uri", redirect),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("scope", scope),
+        ("state", "example"),
+        ("resource", &resource),
+        ("response_type", "code"),
+    ];
+    let cookie = format!("__Host-tartan_session={session}");
+    let mut wrong = params;
+    wrong[1] = ("redirect_uri", "https://wrong.example/");
+    assert_eq!(
+        http.get(&url).query(&wrong).send().await.unwrap().status(),
+        400
+    );
+    assert_eq!(
+        http.get(&url).query(&params).send().await.unwrap().status(),
+        303
+    );
+    let consent = http
+        .get(&url)
+        .query(&params)
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("consent");
+    assert_eq!(consent.status(), 200);
+    let allow = async |source: &str| {
+        http.post(&url)
+            .query(&params)
+            .header("Cookie", &cookie)
+            .header("Origin", source)
+            .form(&[("decision", "allow")])
+            .send()
+            .await
+            .expect("approve")
+    };
+    assert_eq!(allow("https://wrong.example").await.status(), 403);
+    let code = async || {
+        let response = allow(origin).await;
+        assert_eq!(response.status(), 303);
+        let target = reqwest::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+        target
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned()
+    };
+    let redeem = async |value: &str, proof: &str| {
+        http.post(format!("{}/-/oauth/token", forge.base))
+            .form(&[
+                ("client_id", client_id),
+                ("redirect_uri", redirect),
+                ("resource", &resource),
+                ("grant_type", "authorization_code"),
+                ("code", value),
+                ("code_verifier", proof),
+            ])
+            .send()
+            .await
+            .expect("redeem")
+    };
+    assert_eq!(redeem(&code().await, &"b".repeat(43)).await.status(), 400);
+    let valid = code().await;
+    let response = redeem(&valid, &verifier).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(redeem(&valid, &verifier).await.status(), 400);
+    response.json::<serde_json::Value>().await.unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires node, npm ci in mcp, git http-backend and Rivet"]
+async fn clone_push_and_draft() {
+    let mut node = Command::new("node")
+        .arg("../../mcp/e2e.js")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("node");
+    let mut lines = BufReader::new(node.stdout.take().expect("stdout")).lines();
+    let port: u16 = lines
+        .next_line()
+        .await
+        .expect("port")
+        .expect("fixture ready")
+        .parse()
+        .expect("port number");
+    let origin = lines.next_line().await.unwrap().unwrap();
+    let host = WalgitClient::new(
+        &format!("http://127.0.0.1:{port}"),
+        Some("fixture-host".into()),
+    );
+    let forge = Forge::start_with_host(
+        "pulls",
+        Default::default(),
+        Default::default(),
+        Some(Arc::new(host)),
+        Some(&origin),
+    )
+    .await;
+    forge
+        .ok("/-/api/tree", json!({"kind":"group","slug":"acme"}))
+        .await;
+    forge
+        .ok("/-/api/tree/acme", json!({"kind":"repo","slug":"api"}))
+        .await;
+    forge
+        .ok("/-/api/tree/acme", json!({"kind":"repo","slug":"other"}))
+        .await;
+    let base = forge.gateway(Default::default(), vec![]).await;
+    let session = common::sign_in_oidc(&base, "alice", "/", None)
+        .await
+        .session();
+    let writer = login(&forge, &origin, &session, "repo:read repo:write").await;
+    let reader = login(&forge, &origin, &session, "repo:read").await;
+    let config = json!({"upstream":forge.base,"writer":writer,"reader":reader});
+    node.stdin
+        .take()
+        .expect("stdin")
+        .write_all(config.to_string().as_bytes())
+        .await
+        .expect("configure fixture");
+    let status = tokio::time::timeout(std::time::Duration::from_secs(60), node.wait())
+        .await
+        .expect("fixture timeout")
+        .expect("node status");
+    assert!(status.success());
+    let (status, draft) = forge.get("/-/api/tree/acme/api/-/pulls/1").await;
+    assert_eq!(status, 200);
+    assert_eq!(draft["draft"], true);
+    assert_eq!(draft["head"], "feature/test");
+    assert_eq!(forge.get("/-/api/tree/acme/api/-/pulls/2").await.0, 404);
+    let events = forge.get("/-/api/tree/acme/api/-/activity").await.1;
+    assert_eq!(
+        events["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter(|e| e["type"] == "pull.drafted")
+            .count(),
+        1
+    );
+    let author = lines.next_line().await.unwrap().unwrap();
+    assert_eq!(draft["author"], author);
+    eprintln!("Verified persisted draft, event count and account.");
+
+    check_grants(&forge, &origin, &reader).await;
+    eprintln!("Verified audience, scope, pairing replay and expiry.");
+    forge.clock.advance(std::time::Duration::from_secs(1801));
+    assert_eq!(exchange(&forge, &origin, &writer).await.status(), 400);
+    let fresh = login(&forge, &origin, &session, "repo:read").await;
+    let out = common::browser()
+        .post(format!("{base}/-/auth/logout"))
+        .header("origin", &base)
+        .header("cookie", format!("tartan_session={session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), 204);
+    assert_eq!(exchange(&forge, &origin, &fresh).await.status(), 400);
+    eprintln!("Verified logout and MCP expiry. Stopping fixture.");
+    forge.stop().await;
+}
+
+async fn exchange(forge: &Forge, origin: &str, writer: &str) -> reqwest::Response {
+    forge
+        .http
+        .post(format!("{}/-/oauth/token", forge.base))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            ("subject_token", writer),
+            ("resource", &format!("{origin}/-/oauth/api")),
+        ])
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
+    let api = exchange(forge, origin, reader)
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let url = format!("{}/-/oauth", forge.base);
+    let git = format!("{origin}/acme/api.git");
+    let request = forge
+        .http
+        .post(format!("{url}/device"))
+        .form(&[
+            ("client_id", "tartan-git"),
+            ("scope", "repo:read"),
+            ("resource", &git),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let poll = async || {
+        forge
+            .http
+            .post(format!("{url}/token"))
+            .form(&[
+                ("client_id", "tartan-git"),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", request["device_code"].as_str().unwrap()),
+                ("resource", &git),
+            ])
+            .send()
+            .await
+            .unwrap()
+    };
+    let pending = poll().await.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(pending["error"], "authorization_pending");
+    let api = api["access_token"].as_str().unwrap();
+    let approved = forge
+        .http
+        .post(format!("{url}/api/runner"))
+        .bearer_auth(api)
+        .json(&json!({"push":false,"user_code":request["user_code"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), 200);
+    let access = poll().await.json::<serde_json::Value>().await.unwrap();
+    let key = access["access_token"].as_str().unwrap();
+    assert_eq!(poll().await.status(), 400);
+    let status = async |secret: &str, repo: &str| {
+        forge
+            .http
+            .get(format!(
+                "{}/acme/{repo}.git/info/refs?service=git-receive-pack",
+                forge.base
+            ))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(status(reader, "api").await, 401);
+    assert_eq!(status(api, "api").await, 401);
+    assert_eq!(status(key, "api").await, 403);
+    let other = forge
+        .http
+        .get(format!(
+            "{}/acme/other.git/info/refs?service=git-upload-pack",
+            forge.base
+        ))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), 403);
+    let repo = async |secret: &str| {
+        forge
+            .http
+            .get(format!("{url}/api/repo"))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(repo(key).await, 401);
+    assert_eq!(repo(api).await, 200);
+    forge.clock.advance(std::time::Duration::from_secs(61));
+    assert_eq!(repo(api).await, 401);
+    forge.clock.advance(std::time::Duration::from_secs(240));
+    assert_eq!(status(key, "api").await, 401);
+}

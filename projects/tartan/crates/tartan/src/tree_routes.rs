@@ -71,6 +71,8 @@ pub enum Resource {
     Signatures,
     /// `-/config/status`.
     ConfigStatus,
+    /// Read a numbered draft.
+    Pull(i64),
     /// `-/activity`: the repository's event log, newest first.
     Activity,
     /// `-/code/<rest>`: Git browsing, read only.
@@ -208,6 +210,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["proofs", sha256] => Resource::Proof((*sha256).to_owned()),
         ["signatures"] => Resource::Signatures,
         ["config", "status"] => Resource::ConfigStatus,
+        ["pulls", number] => Resource::Pull(number.parse().ok().filter(|n| *n > 0)?),
         ["activity"] => Resource::Activity,
         ["issues", number, "move"] => Resource::MoveIssue(number.parse().ok().filter(|n| *n > 0)?),
         // Code browsing keeps its own path (refs and file paths have their own grammar).
@@ -561,6 +564,7 @@ async fn handle(
         (Resource::ConfigStatus, true) => crate::signature_routes::config_status(state, &repo)
             .await
             .map(IntoResponse::into_response),
+        (Resource::Pull(number), true) => crate::pull_routes::read(state, &repo, *number).await,
         (Resource::Activity, true) => {
             crate::activity_routes::activity(state, &repo, query.before, query.n)
                 .await

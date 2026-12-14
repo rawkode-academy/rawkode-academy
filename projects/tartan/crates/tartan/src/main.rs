@@ -187,17 +187,23 @@ async fn main() -> Result<()> {
 
     let state = GatewayState {
         client: client.clone(),
-        access: Arc::new(Access::new(AccessConfig {
-            public_url: settings.public_url.clone(),
-            client: settings.client.clone(),
-            oidc,
-            resolver,
-            owners: deployment.owners.clone(),
-            readers: deployment.readers.clone(),
-            participants: deployment.participants.clone(),
-            trusted_proxies: settings.trusted_proxies.clone(),
-            clock: Arc::new(SystemClock),
-        })),
+        access: Arc::new({
+            let mut access = Access::new(AccessConfig {
+                public_url: settings.public_url.clone(),
+                client: settings.client.clone(),
+                oidc,
+                resolver,
+                owners: deployment.owners.clone(),
+                readers: deployment.readers.clone(),
+                participants: deployment.participants.clone(),
+                trusted_proxies: settings.trusted_proxies.clone(),
+                clock: Arc::new(SystemClock),
+            });
+            if let Ok(repo) = std::env::var("TARTAN_MCP_REPO") {
+                access.enable_mcp(&repo, &std::env::var("TARTAN_MCP_REDIRECT_URI")?)?;
+            }
+            access
+        }),
         webhook_secret: Arc::from(webhook_secret.into_bytes()),
         registry: registry.clone(),
         tree: Arc::default(),

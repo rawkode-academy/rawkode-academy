@@ -62,6 +62,7 @@ pub(crate) type ManifestKey = (String, String, String);
 
 /// The gateway's sign-in and access state.
 pub struct Access {
+    pub(crate) mcp: Option<crate::mcp_oauth::Server>,
     pub(crate) config: AccessConfig,
     cache: Mutex<HashMap<String, (Option<Authenticated>, i64)>>,
     /// Starting sign-ins, per client address.
@@ -94,6 +95,7 @@ impl Access {
         let clock = config.clock.clone();
         Self {
             config,
+            mcp: None,
             cache: Mutex::new(HashMap::new()),
             sign_ins: RateLimiter::new(30, 6_000, clock.clone()),
             people_lookups: RateLimiter::new(200, 500, clock.clone()),

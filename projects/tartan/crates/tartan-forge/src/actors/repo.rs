@@ -3,6 +3,9 @@
 //!
 //! [`GitHost`]: crate::GitHost
 
+mod pulls;
+pub use pulls::{Draft, OpenDraft, ReadDraft};
+
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -57,6 +60,13 @@ const SCHEMA: &str = "
         path TEXT NOT NULL,
         git_owner TEXT NOT NULL,
         git_name TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS draft_pulls (
+        number INTEGER PRIMARY KEY,
+        base TEXT NOT NULL,
+        head TEXT NOT NULL,
+        draft TEXT NOT NULL,
+        UNIQUE(base, head)
     );
     CREATE TABLE IF NOT EXISTS host_pushes (
         seq INTEGER PRIMARY KEY
@@ -203,6 +213,8 @@ crate::actors::action_set!(
         Init,
         Adopt,
         RecordRefEvents,
+        OpenDraft,
+        ReadDraft,
         RepoStatusQuery,
         InstallationQuery,
         ListInstallations,

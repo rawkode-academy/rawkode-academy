@@ -1,0 +1,49 @@
+import { once } from "node:events";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { endpoint } from "./server.js";
+
+export const repository = "acme/api";
+export const fields = {
+	repository,
+	title: "Test change",
+	base: "main",
+	head: "feature/test",
+};
+
+export async function listen(server) {
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	return "http://127.0.0.1:" + server.address().port;
+}
+
+export async function connect(origin, token) {
+	const server = endpoint({ TARTAN_ORIGIN: origin, TARTAN_REPO: repository });
+	const url = new URL("/mcp", await listen(server));
+	const client = new Client({ name: "test", version: "1" });
+	await client.connect(
+		new StreamableHTTPClientTransport(url, {
+			requestInit: { headers: { Authorization: "Bearer " + token } },
+		}),
+	);
+	return {
+		client,
+		url,
+
+		authorize: (access, user_code) =>
+			client.callTool({
+				name: "authorize_git",
+				arguments: { repository, access, user_code },
+			}),
+		clone: () =>
+			client.callTool({ name: "get_clone_info", arguments: { repository } }),
+		open: (args = fields) =>
+			client.callTool({ name: "open_draft_pull_request", arguments: args }),
+		async close() {
+			await client.close();
+			server.close();
+			server.closeAllConnections();
+		},
+	};
+}
