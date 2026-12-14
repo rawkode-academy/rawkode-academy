@@ -65,60 +65,13 @@ run_web() {
   ls -lh "$flutter_dir/build/web/index.html" "$flutter_dir/build/web/flutter_bootstrap.js"
 }
 
+# The native libraries and bindings go to the shared :platform module in
+# apps/android, which the Flutter Android app builds.
 bundle_rust_android() {
-  local jni_root="$flutter_dir/android/app/src/main/jniLibs"
-  local bindings="$flutter_dir/android/app/build/generated/uniffi"
-  local api=28
   local abis="${DERN_ANDROID_ABIS:-arm64-v8a}"
   abis="${abis// /,}"
   export DERN_ANDROID_ABIS="$abis"
-
-  if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
-    local sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
-    ANDROID_NDK_HOME="$(ls -d "$sdk/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
-    export ANDROID_NDK_HOME
-  fi
-  if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
-    echo "ANDROID_NDK_HOME is not set and no NDK was found." >&2
-    exit 1
-  fi
-
-  rm -rf "$jni_root" "$bindings"
-  mkdir -p "$jni_root" "$bindings"
-
-  local first_target=""
-  IFS=',' read -r -a abi_list <<<"$abis"
-  for abi in "${abi_list[@]}"; do
-    abi="${abi// /}"
-    if [[ -z "$abi" ]]; then
-      continue
-    fi
-    local rust_target
-    case "$abi" in
-      arm64-v8a) rust_target="aarch64-linux-android" ;;
-      armeabi-v7a) rust_target="armv7-linux-androideabi" ;;
-      x86_64) rust_target="x86_64-linux-android" ;;
-      *)
-        echo "Unsupported ABI: $abi" >&2
-        exit 1
-        ;;
-    esac
-    if [[ -z "$first_target" ]]; then
-      first_target="$rust_target"
-    fi
-
-    (
-      cd "$repo_root"
-      cargo ndk -t "$abi" -P "$api" -o "$jni_root" build -p dern-mobile --release
-    )
-  done
-
-  (
-    cd "$repo_root"
-    cargo run -p dern-mobile --features bindgen --bin uniffi-bindgen -- \
-      generate --library "target/$first_target/release/libdern_mobile.so" \
-      --language kotlin --no-format --out-dir "$bindings"
-  )
+  "$repo_root/scripts/android.sh" --release --abis "$abis"
 }
 
 run_apk() {
