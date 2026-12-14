@@ -552,6 +552,7 @@ fn authenticate<'a>(
     log: &MembershipLog,
     accounts: &BTreeMap<String, VerifiedAccount>,
     mark: Option<&ItemMark>,
+    now: u64,
 ) -> Result<Authentic<'a>> {
     if rec.author.did != repo {
         return Err(Error::Protocol("stored outside its author's repo".into()));
@@ -581,6 +582,15 @@ fn authenticate<'a>(
     let digest = rec.digest();
     if let Some(exp) = log.expiry_during(&rec.author.did, rec.epoch) {
         let already_accepted = mark.is_some_and(|m| m.version == rec.version && m.digest == digest);
+        // The author signs createdAt, so an expired member can backdate it.
+        // Until a sweep rotates the key, refuse every current-epoch version
+        // of theirs that this device has not accepted before.
+        if !already_accepted && rec.epoch == log.epoch() && exp <= now {
+            return Err(Error::NotAuthorized(format!(
+                "{} wrote item {} under a grant that expired at {exp}",
+                rec.author.did, rec.item_id
+            )));
+        }
         if !already_accepted {
             match rec.created_at {
                 Some(ts) if ts >= exp => {
@@ -949,7 +959,7 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
     let mut by_item: BTreeMap<&str, Vec<Authentic<'_>>> = BTreeMap::new();
     for (repo, rec) in &items {
         let mark = ctx.item_high_water.get(rec.item_id.as_str());
-        match authenticate(repo, rec, &log, ctx.accounts, mark) {
+        match authenticate(repo, rec, &log, ctx.accounts, mark, ctx.now) {
             Ok(a) => by_item.entry(rec.item_id.as_str()).or_default().push(a),
             Err(e) => warnings.push(format!(
                 "item {} v{} from {repo}: {e}",

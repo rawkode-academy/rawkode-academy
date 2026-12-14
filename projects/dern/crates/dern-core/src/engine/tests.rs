@@ -2961,11 +2961,52 @@ async fn expires_at_enforced_against_signed_created_at_and_auto_sweep_detects_me
         .await
         .unwrap();
 
+    // A record backdated to before expiry is refused too: createdAt is
+    // Bob's to choose.
+    let backdated_id = item::new_item_id();
+    let backdated_rec = item::seal(
+        &SealItem {
+            vault: &team,
+            item_id: &backdated_id,
+            epoch: bob_view.epoch(),
+            key: bob_view.current_key().unwrap(),
+            version: 1,
+            prev: None,
+            created_at: Some(1_999),
+            author: &AuthorRef {
+                did: "did:plc:bob".into(),
+                device: bob.identity().device.id(),
+            },
+        },
+        bob.identity().device.signer(),
+        &{
+            let mut pt = ItemPlaintext::new("backdated", ItemType::parse("#Login").unwrap());
+            pt.fields = BTreeMap::from([("password".into(), "forged-backdated".into())]);
+            pt
+        },
+    )
+    .unwrap();
+    bob.network()
+        .put_record(
+            &team,
+            &RawRecord {
+                collection: nsid::ITEM.into(),
+                rkey: ItemRecord::rkey_for(&backdated_id, 1),
+                value: crate::records::to_value(&backdated_rec),
+            },
+        )
+        .await
+        .unwrap();
+
     let view_exp = alice.open_vault(&team).await.unwrap();
     assert_eq!(view_exp.expired_grants.get("did:plc:bob"), Some(&2_000));
     assert!(
         view_exp.item("late").is_err(),
         "post-expiry write must be rejected"
+    );
+    assert!(
+        view_exp.item("backdated").is_err(),
+        "a write backdated before expiry must be rejected"
     );
     assert!(view_exp.item("valid").is_ok());
 
