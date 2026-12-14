@@ -114,3 +114,57 @@ pub async fn enrolled(home: &Path) -> String {
 pub fn home_of(dir: &tempfile::TempDir) -> String {
     dir.path().to_string_lossy().into_owned()
 }
+
+/// The second account [`add_second_account`] adds.
+pub const SECOND_DID: &str = "did:plc:sessionbobbbbbbbbbbbbbbb";
+
+/// Adds a second, inactive account profile to the keyring in `home`
+/// (sealed with [`key`]), so a client there can switch to it offline.
+pub fn add_second_account(home: &Path) {
+    let ring = Keyring::new(home.join("keyring.json"), DeviceKeyProtector::new([7; 32]));
+    let mut contents = ring.load().unwrap();
+    let device = dern_core::keys::DeviceKeys::generate();
+    let state = dern_core::device::DeviceState::Fresh
+        .handle(dern_core::device::DeviceEvent::InitAccount {
+            did: SECOND_DID.into(),
+            device: device.id(),
+        })
+        .unwrap()
+        .0;
+    let identity = LocalIdentity {
+        did: SECOND_DID.into(),
+        device,
+        kind: dern_core::keys::DeviceKind::Full,
+        name: "bob-phone".into(),
+        account: None,
+    };
+    let pds = "https://pds.invalid";
+    let session = SessionConfig {
+        pds: pds.into(),
+        identifier: "bob.test".into(),
+        password: String::new(),
+        plc: "https://plc.invalid".into(),
+        oauth: Some(OAuthSession {
+            did: SECOND_DID.into(),
+            pds: pds.into(),
+            issuer: pds.into(),
+            token_endpoint: format!("{pds}/oauth/token"),
+            revocation_endpoint: None,
+            client_id: "http://localhost".into(),
+            dpop_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into(),
+            refresh_token: "rt-bob".into(),
+            access_token: None,
+            expires_at: None,
+        }),
+    };
+    contents
+        .add_profile(dern_store::AccountProfile::new(
+            "Work",
+            SECOND_DID,
+            Some(identity),
+            state,
+            Some(session),
+        ))
+        .unwrap();
+    ring.save(&contents).unwrap();
+}

@@ -7,15 +7,18 @@ use std::time::Duration;
 
 use dern_mobile::test_support;
 use dern_mobile::{
-    DernClient, DeviceStatus, GeneratorParams, LockListener, LockReason, SessionConfiguration,
-    SessionPolicy, SessionProcess, SetupListener, SponsorListener, UnlockOrigin,
+    AutofillTarget, DernClient, DeviceStatus, GeneratorParams, LockListener, LockReason,
+    OverrideConfirmation, SessionConfiguration, SessionPolicy, SessionProcess, SetupListener,
+    SponsorListener, UnlockOrigin,
 };
 use dern_session::ManualClock;
 use dern_store::{DeviceKeyProtector, Keyring};
 
 mod common;
 
-use common::{SECRET, START, app, enrolled, home_of, key, wrong_key};
+use common::{
+    DID, SECOND_DID, SECRET, START, add_second_account, app, enrolled, home_of, key, wrong_key,
+};
 
 /// Records every lock reason; optionally calls back into the client.
 #[derive(Default)]
@@ -906,4 +909,52 @@ async fn the_legacy_client_has_no_idle_task() {
     );
     client.lock().await;
     assert_eq!(recorder.reasons(), vec![LockReason::Explicit]);
+}
+
+/// A Chrome page at `domain`, as the autofill service reports it.
+fn chrome_page(domain: &str) -> AutofillTarget {
+    AutofillTarget {
+        web_domain: Some(domain.into()),
+        web_scheme: Some("https".into()),
+        app_package: Some("com.android.chrome".into()),
+        app_cert_sha256s: vec![
+            "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83".into(),
+        ],
+        android_build_type: Some("user".into()),
+        service_identifiers: vec![],
+    }
+}
+
+#[tokio::test]
+async fn override_records_stay_with_their_account_and_go_on_every_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = enrolled(dir.path()).await;
+    add_second_account(dir.path());
+    for client in [
+        DernClient::with_session(home_of(&dir), app()).await,
+        DernClient::new(home_of(&dir)),
+    ] {
+        client.unlock(key()).await.unwrap();
+        let fill = client
+            .autofill_fill(
+                vault.clone(),
+                "Bank".into(),
+                chrome_page("example.com"),
+                Some(OverrideConfirmation::ManualFill),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fill.confirmation, Some(OverrideConfirmation::ManualFill));
+        assert_eq!(client.autofill_overrides().await.unwrap().len(), 1);
+        // Another account never sees them; its own account does again.
+        client.switch_account(SECOND_DID.into()).await.unwrap();
+        assert_eq!(client.autofill_overrides().await.unwrap(), []);
+        client.switch_account(DID.into()).await.unwrap();
+        assert_eq!(client.autofill_overrides().await.unwrap().len(), 1);
+        // A lock drops them.
+        client.lock().await;
+        client.unlock(key()).await.unwrap();
+        assert_eq!(client.autofill_overrides().await.unwrap(), []);
+        client.lock().await;
+    }
 }

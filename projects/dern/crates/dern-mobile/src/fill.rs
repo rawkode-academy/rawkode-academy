@@ -227,18 +227,33 @@ pub struct AutofillOverride {
     pub at: u64,
 }
 
-/// The overrides this process recorded, newest last.
+/// The overrides this process recorded since the last lock, newest last,
+/// each with the DID of the account whose item it released.
 #[derive(Default)]
 pub(crate) struct OverrideLog {
-    entries: VecDeque<AutofillOverride>,
+    entries: VecDeque<(String, AutofillOverride)>,
 }
 
 impl OverrideLog {
-    fn push(&mut self, entry: AutofillOverride) {
+    fn push(&mut self, did: String, entry: AutofillOverride) {
         if self.entries.len() == MAX_OVERRIDE_RECORDS {
             self.entries.pop_front();
         }
-        self.entries.push_back(entry);
+        self.entries.push_back((did, entry));
+    }
+
+    /// The records of the account `did`.
+    fn of_account(&self, did: &str) -> Vec<AutofillOverride> {
+        self.entries
+            .iter()
+            .filter(|(owner, _)| owner == did)
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    }
+
+    /// Forgets every record; every lock and wipe does this.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -581,21 +596,22 @@ impl DernClient {
         self.release(started, value).await
     }
 
-    /// The releases this process made on the user's confirmation, newest
-    /// last. They name items and targets, so they are read only while
-    /// unlocked. Kept in memory; at most the last 100.
+    /// The releases this process made on the user's confirmation for the
+    /// active account since the last lock, newest last. They name items and
+    /// targets, so they are read only while unlocked, never for another
+    /// account, and dropped by every lock. Kept in memory; at most the last
+    /// 100.
     pub async fn autofill_overrides(&self) -> Result<Vec<AutofillOverride>> {
-        if self.unlocked_guard().await.is_none() {
-            return Err(crate::locked());
-        }
+        let did = {
+            let guard = self.unlocked_guard().await;
+            let unlocked = guard.as_ref().ok_or_else(crate::locked)?;
+            unlocked.engine.identity().did.clone()
+        };
         Ok(self
             .autofill_overrides
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .iter()
-            .cloned()
-            .collect())
+            .of_account(&did))
     }
 
     /// Pins the login `item` in `vault` to the app `package` signed by
@@ -687,7 +703,9 @@ impl DernClient {
         target: &AutofillTarget,
         confirmation: Option<OverrideConfirmation>,
     ) -> Result<FillCredential> {
-        let detail = self.item_detail(vault, item).await?;
+        let generation = self.lock_generation();
+        let engine = self.engine().await?;
+        let detail = Self::item_detail_in(&engine, vault, item).await?;
         let targets = target.targets();
         let relied = check_release(&targets, confirmation, |t, c| item_rule(&detail, t, c))?;
         let mut fill = FillCredential {
@@ -712,7 +730,13 @@ impl DernClient {
             }
         }
         if let Some(confirmation) = relied {
-            self.record_override(&detail, &targets, confirmation);
+            self.record_override(
+                &engine.identity().did,
+                generation,
+                &detail,
+                &targets,
+                confirmation,
+            );
         }
         Ok(fill)
     }
@@ -725,7 +749,9 @@ impl DernClient {
         target: Option<&AutofillTarget>,
         confirmation: Option<OverrideConfirmation>,
     ) -> Result<String> {
-        let detail = self.item_detail(vault, item).await?;
+        let generation = self.lock_generation();
+        let engine = self.engine().await?;
+        let detail = Self::item_detail_in(&engine, vault, item).await?;
         let picked = self
             .pickable_fields(&detail)
             .await
@@ -744,13 +770,25 @@ impl DernClient {
             (*picked.value).clone()
         };
         if let Some(confirmation) = relied {
-            self.record_override(&detail, &targets, confirmation);
+            self.record_override(
+                &engine.identity().did,
+                generation,
+                &detail,
+                &targets,
+                confirmation,
+            );
         }
         Ok(value)
     }
 
+    /// Records a release of `detail`, an item of the account `did`, unless
+    /// a lock ran since `generation`: the check runs under the log's mutex,
+    /// and a lock bumps the generation before it clears the log, so a fill
+    /// a lock overtook leaves no record behind it.
     fn record_override(
         &self,
+        did: &str,
+        generation: u64,
         detail: &ItemDetail,
         targets: &[Target],
         confirmation: OverrideConfirmation,
@@ -760,16 +798,23 @@ impl DernClient {
             .map(Target::display)
             .collect::<Vec<_>>()
             .join(", ");
-        self.autofill_overrides
+        let mut log = self
+            .autofill_overrides
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(AutofillOverride {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.unlocked_since(generation) {
+            return;
+        }
+        log.push(
+            did.to_owned(),
+            AutofillOverride {
                 vault: detail.vault.clone(),
                 item: detail.name.clone(),
                 target,
                 confirmation,
                 at: now_unix(),
-            });
+            },
+        );
     }
 
     /// The fields of `detail` the user can pick, with their values.

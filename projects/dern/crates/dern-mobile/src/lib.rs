@@ -1398,6 +1398,12 @@ impl DernClient {
     /// [`DernClient::item`] without the generation guard.
     async fn item_detail(&self, vault: &str, name: &str) -> Result<ItemDetail> {
         let engine = self.engine().await?;
+        Self::item_detail_in(&engine, vault, name).await
+    }
+
+    /// [`Self::item_detail`] read from `engine`, so a caller that needs
+    /// the account the item came from holds the same engine.
+    async fn item_detail_in(engine: &MobileEngine, vault: &str, name: &str) -> Result<ItemDetail> {
         let vref = VaultRef::parse(vault)?;
         if let Ok(item) = engine.local_item(&vref, name).await {
             let view = engine.local_items(&item.vault).await.ok();
@@ -1558,6 +1564,14 @@ impl DernClient {
         self.lock_generation.start().value()
     }
 
+    /// Forgets the autofill override records; every lock does this.
+    fn clear_autofill_overrides(&self) {
+        self.autofill_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// Whether no [`Self::lock`] has run since `generation` was read.
     pub(crate) fn unlocked_since(&self, generation: u64) -> bool {
         self.lock_generation() == generation
@@ -1643,8 +1657,10 @@ impl DernClient {
         }
         self.reauth_tickets().clear();
         // After the bump, so an icon fetch that started before it is not
-        // cached after it.
+        // cached after it, and a fill that started before it records no
+        // override after it.
         self.icon_cache().clear();
+        self.clear_autofill_overrides();
         if let Some(session) = &self.session {
             session.locked();
         }
@@ -1915,6 +1931,10 @@ impl DernClient {
                 self.lock_generation.bump();
                 *unlocked = None;
                 self.reauth_tickets().clear();
+                // The wiped account's site list and override records go
+                // with it, as on any lock.
+                self.icon_cache().clear();
+                self.clear_autofill_overrides();
             }
             self.wipe_clipboard_on_lock().await;
         }
