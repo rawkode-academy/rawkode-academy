@@ -422,6 +422,19 @@ async fn exec_with(conn: &turso::Connection, sql: &str, params: Vec<Value>) -> R
     conn.execute(sql, params).await.map(|_| ()).map_err(db_err)
 }
 
+/// Removes the content of deleted rows from the database files.
+///
+/// A plain `DELETE` only marks cells and pages free, and the write-ahead log
+/// keeps every frame it wrote, so purged vault data would stay readable to
+/// anyone holding the database key. Turso has no `secure_delete`, so this
+/// rebuilds the database with `VACUUM`, which writes only live rows, then
+/// checkpoints and truncates the log. Run it outside a transaction.
+async fn scrub_free_space(conn: &turso::Connection) -> Result<()> {
+    exec_with(conn, "VACUUM", vec![]).await?;
+    rows_with(conn, "PRAGMA wal_checkpoint(TRUNCATE)", vec![]).await?;
+    Ok(())
+}
+
 async fn create_v4_schema(conn: &turso::Connection) -> Result<()> {
     let tx = conn.unchecked_transaction().await.map_err(db_err)?;
     let res = async {
@@ -971,6 +984,8 @@ impl TursoTrustStore {
         let hexkey = Zeroizing::new(hex(key.expose()));
         let db = turso::Builder::new_local(path_str)
             .experimental_encryption(true)
+            // In-place `VACUUM` scrubs purged vault data; see `scrub_free_space`.
+            .experimental_vacuum(true)
             .with_encryption(turso::EncryptionOpts {
                 cipher: "aegis256".into(),
                 hexkey: (*hexkey).clone(),
@@ -2303,11 +2318,12 @@ impl TursoTrustStore {
         match res {
             Ok(()) => {
                 tx.commit().await.map_err(db_err)?;
-                harden_db_files(&self.path)?;
                 self.index_cache
                     .write()
                     .expect("item index cache lock")
                     .retain(|(v, _), _| v != vault_str);
+                scrub_free_space(&self.conn).await?;
+                harden_db_files(&self.path)?;
                 Ok(())
             }
             Err(e) => {
@@ -2379,11 +2395,12 @@ impl TursoTrustStore {
         match res {
             Ok(excluded_raw) => {
                 tx.commit().await.map_err(db_err)?;
-                harden_db_files(&self.path)?;
                 self.index_cache
                     .write()
                     .expect("item index cache lock")
                     .retain(|(v, _), _| safe_strs.contains(v.as_str()));
+                scrub_free_space(&self.conn).await?;
+                harden_db_files(&self.path)?;
                 let mut purged: Vec<VaultRef> = excluded_raw
                     .into_iter()
                     .filter_map(|s| VaultRef::parse(&s).ok())
@@ -5277,6 +5294,125 @@ mod tests {
             .await
             .unwrap();
         store.save_rotation_bytes(v, b"rot-secret").await.unwrap();
+    }
+
+    fn wal_len(path: &Path) -> u64 {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::metadata(&wal).map_or(0, |metadata| metadata.len())
+    }
+
+    fn files_hold(path: &Path, needle: &[u8]) -> bool {
+        ["", "-wal"].iter().any(|suffix| {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            std::fs::read(&file)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
+        })
+    }
+
+    #[tokio::test]
+    async fn scrub_free_space_removes_deleted_rows_from_the_files() {
+        // An unencrypted database, so the files can be searched for the
+        // deleted content; the store's own files are page-encrypted.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.db");
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_vacuum(true)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        exec_with(
+            &conn,
+            "CREATE TABLE cache (vault TEXT PRIMARY KEY, body BLOB)",
+            vec![],
+        )
+        .await
+        .unwrap();
+        let needle = b"dern-travel-residue-marker-0123456789".to_vec();
+        for (vault, fill) in [("keep", 1u8), ("purge", 2u8)] {
+            let mut body = vec![fill; 6000];
+            body.extend_from_slice(&needle);
+            body.push(fill);
+            exec_with(
+                &conn,
+                "INSERT INTO cache (vault, body) VALUES (?1, ?2)",
+                vec![text(vault), Value::Blob(body)],
+            )
+            .await
+            .unwrap();
+        }
+        exec_with(&conn, "PRAGMA wal_checkpoint(TRUNCATE)", vec![])
+            .await
+            .unwrap();
+        exec_with(
+            &conn,
+            "UPDATE cache SET body = zeroblob(10) WHERE vault = 'keep'",
+            vec![],
+        )
+        .await
+        .unwrap();
+        exec_with(&conn, "DELETE FROM cache WHERE vault = 'purge'", vec![])
+            .await
+            .unwrap();
+        assert!(
+            files_hold(&path, &needle),
+            "plain DELETE left no residue to scrub"
+        );
+
+        scrub_free_space(&conn).await.unwrap();
+        assert!(!files_hold(&path, &needle));
+        assert_eq!(wal_len(&path), 0);
+    }
+
+    #[tokio::test]
+    async fn purges_scrub_the_encrypted_store_and_keep_it_usable() {
+        use dern_core::travel::{TravelModePolicy, TravelModeState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scrub.db");
+        let key = SymmetricKey::generate();
+        let safe_v = test_vault("safe");
+        let work_v = test_vault("work");
+        let side_v = test_vault("side");
+
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        seed_vault_cache_for_travel(&store, &safe_v).await;
+        seed_vault_cache_for_travel(&store, &work_v).await;
+        seed_vault_cache_for_travel(&store, &side_v).await;
+        let work_snapshot = cell_blob(
+            &store.conn,
+            "SELECT body FROM snapshots WHERE vault = ?1",
+            work_v.as_str(),
+        )
+        .await;
+        let side_snapshot = cell_blob(
+            &store.conn,
+            "SELECT body FROM snapshots WHERE vault = ?1",
+            side_v.as_str(),
+        )
+        .await;
+        assert!(!work_snapshot.is_empty() && !side_snapshot.is_empty());
+
+        store.purge_vault_data(&side_v).await.unwrap();
+        assert_eq!(wal_len(&path), 0);
+
+        let state = TravelModeState {
+            enabled: true,
+            policy: TravelModePolicy::from_safe_vaults([safe_v.clone()]),
+            updated_at: 500,
+            enabled_at: Some(500),
+        };
+        let purged = store.enable_travel_mode_and_purge(&state).await.unwrap();
+        assert_eq!(purged, vec![work_v.clone()]);
+        assert_eq!(wal_len(&path), 0);
+        assert!(store.cached_snapshot(&safe_v).await.unwrap().is_some());
+
+        drop(store);
+        let reopened = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert!(reopened.cached_snapshot(&safe_v).await.unwrap().is_some());
+        assert!(reopened.cached_snapshot(&work_v).await.unwrap().is_none());
     }
 
     #[tokio::test]
