@@ -312,7 +312,7 @@ infrastructure: {
 		// Retention (errors 180 days, logs 7) is the telemetry collector's
 		// retention task, which deletes rows; this catalog's snapshot expiry then
 		// removes the files.
-		for t, sql in {errors: _telemetryErrorsSql, logs: _telemetryLogsSql} {
+		for t, _query in {errors: _telemetryErrorsSql, logs: _telemetryLogsSql} {
 			"telemetry_\(t)_stream": pipeline_stream.#Resource & {
 				configuration: {
 					account_id: _account
@@ -347,7 +347,7 @@ infrastructure: {
 				configuration: {
 					account_id: _account
 					name:       "telemetry_\(t)_pipeline"
-					sql:        sql
+					sql:        _query
 				}
 			}
 		}
