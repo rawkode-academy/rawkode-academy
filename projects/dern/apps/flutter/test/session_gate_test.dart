@@ -129,12 +129,18 @@ void main() {
       // The preview workspace has two profiles: purge the first so that
       // purging the last one resets the device to not set up.
       await ctrl.previewPurgePds();
-      await ctrl.purgePdsAndReset(ctrl.pdsPurgePlan!.did);
+      await ctrl.purgePdsAndReset(
+        ctrl.pdsPurgePlan!.did,
+        reauthPassphrase: 'preview-passphrase',
+      );
       expect(ctrl.status, DeviceStatus.unlocked);
       await tester.pumpAndSettle();
 
       await _openPurgeSheet(tester, ctrl);
-      await ctrl.purgePdsAndReset(ctrl.pdsPurgePlan!.did);
+      await ctrl.purgePdsAndReset(
+        ctrl.pdsPurgePlan!.did,
+        reauthPassphrase: 'preview-passphrase',
+      );
       await tester.pumpAndSettle();
 
       expect(ctrl.status, DeviceStatus.notSetUp);
