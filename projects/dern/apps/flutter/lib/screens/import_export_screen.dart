@@ -126,11 +126,17 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   Future<void> _runPreview(DernController ctrl) async {
     final bytes = _activeImportBytes;
     if (bytes == null) return;
-    final preview = await ctrl.bridge.previewImport(
-      data: bytes,
-      source: _format,
-      password: _importPasswordCtrl.text.isEmpty ? null : _importPasswordCtrl.text,
-    );
+    final ImportPreviewInfo preview;
+    try {
+      preview = await ctrl.bridge.previewImport(
+        data: bytes,
+        source: _format,
+        password: _importPasswordCtrl.text.isEmpty ? null : _importPasswordCtrl.text,
+      );
+    } on DernBridgeException catch (e) {
+      ctrl.setError(e.message);
+      return;
+    }
     if (mounted) {
       setState(() {
         _preview = preview;
@@ -142,12 +148,18 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   Future<void> _applyImport(DernController ctrl) async {
     final bytes = _activeImportBytes;
     if (bytes == null) return;
-    final res = await ctrl.bridge.applyImport(
-      data: bytes,
-      source: _format,
-      password: _importPasswordCtrl.text.isEmpty ? null : _importPasswordCtrl.text,
-      duplicatePolicy: _policy,
-    );
+    final ImportApplyResult res;
+    try {
+      res = await ctrl.bridge.applyImport(
+        data: bytes,
+        source: _format,
+        password: _importPasswordCtrl.text.isEmpty ? null : _importPasswordCtrl.text,
+        duplicatePolicy: _policy,
+      );
+    } on DernBridgeException catch (e) {
+      ctrl.setError(e.message);
+      return;
+    }
     await ctrl.refreshVaults();
     ctrl.setNotice(
       'Imported ${res.writtenItems} written, ${res.mergedItems} merged, ${res.skippedItems} skipped.',
@@ -510,11 +522,17 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
                   if (_lastBackupBytes != null)
                     OutlinedButton.icon(
                       onPressed: () async {
-                        final res = await ctrl.bridge.restoreDernBackup(
-                          backupBytes: _lastBackupBytes!,
-                          backupPassword: _backupPassCtrl.text,
-                          duplicatePolicy: _policy,
-                        );
+                        final ImportApplyResult res;
+                        try {
+                          res = await ctrl.bridge.restoreDernBackup(
+                            backupBytes: _lastBackupBytes!,
+                            backupPassword: _backupPassCtrl.text,
+                            duplicatePolicy: _policy,
+                          );
+                        } on DernBridgeException catch (e) {
+                          ctrl.setError(e.message);
+                          return;
+                        }
                         await ctrl.refreshVaults();
                         ctrl.setNotice(
                           'Restored .dern-backup (${res.writtenItems} written, ${res.mergedItems} merged).',

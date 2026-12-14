@@ -501,6 +501,48 @@ void main() {
       );
     });
 
+    testWidgets('ImportExportScreen shows an error instead of throwing for a .dern-backup in the Preview Sandbox',
+        (tester) async {
+      final ctrl = DernController(
+        bridge: PreviewBridge(),
+        importFilePicker: ({extensions = const <String>[]}) async => PickedImportFile(
+          filename: 'vault.dern-backup',
+          bytes: Uint8List.fromList(utf8.encode('{"format":"dern-backup"}')),
+        ),
+      );
+      await ctrl.enterPreviewSandbox(unlockImmediately: true);
+
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        ctrl.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: ImportExportScreen(controller: ctrl)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.byKey(const Key('import_pick_any_file_btn')));
+      await tester.tap(find.byKey(const Key('import_pick_any_file_btn')));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('Preview dry-run'));
+      await tester.tap(find.text('Preview dry-run'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(ctrl.error, contains('.dern-backup'));
+      expect(find.byKey(const Key('import_preview_card')), findsNothing);
+
+      ctrl.dismissError();
+      await tester.ensureVisible(find.byKey(const Key('import_apply_btn')));
+      await tester.tap(find.byKey(const Key('import_apply_btn')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(ctrl.error, contains('.dern-backup'));
+    });
+
     test('item header icons use only URL bindings, never host or adminUrl fields', () {
       const item = ItemDetail(
         itemId: 'item_database',
