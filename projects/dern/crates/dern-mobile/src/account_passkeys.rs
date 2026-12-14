@@ -439,6 +439,9 @@ impl DernClient {
                 .put_config(&personal, module, None)
                 .await?;
         }
+        // A fresh device's set-up survives a lock; adding an account to an
+        // unlocked device does not.
+        let generation = (!fresh).then_some(generation);
         let account = self.activate(contents, protection, generation).await?;
         Ok(PasskeySetupResult {
             account,

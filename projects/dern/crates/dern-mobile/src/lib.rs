@@ -658,7 +658,7 @@ impl DernClient {
                 "this device is not set up yet; pair it or recover it first",
             ));
         }
-        self.activate(contents, protection, generation).await
+        self.activate(contents, protection, Some(generation)).await
     }
 
     /// Re-authenticates the unlocked device's PDS OAuth session in the
@@ -918,6 +918,9 @@ impl DernClient {
                     tokio::task::spawn_blocking(move || Keyring::new(&path, protector).load())
                         .await
                         .map_err(|e| DernError::new(format!("keyring load task failed: {e}")))??;
+                // A fresh device's set-up survives a lock; adding an account
+                // to an unlocked device does not.
+                let generation = (!fresh_device).then_some(generation);
                 self.activate(loaded, protection, generation).await
             }
             Err(e) => {
@@ -1008,7 +1011,8 @@ impl DernClient {
         })
         .await
         .map_err(|e| DernError::new(format!("keyring update task failed: {e}")))??;
-        self.activate(updated, current_protection, generation).await
+        self.activate(updated, current_protection, Some(generation))
+            .await
     }
 
     /// Searches the encrypted local Turso item index across all synced vaults
@@ -1433,12 +1437,15 @@ impl DernClient {
     }
 
     /// Builds the engine for an enrolled keyring and keeps it, unless
-    /// [`Self::lock`] ran since the caller read `generation`.
+    /// [`Self::lock`] ran since the caller read `generation`. Setting up a
+    /// fresh device passes `None`: it had nothing unlocked to lock, so a lock
+    /// while it signs in (a screen turned off during the browser step) must
+    /// not undo the enrollment it just finished.
     async fn activate(
         &self,
         mut contents: KeyringContents,
         protection: Zeroizing<Protection>,
-        generation: u64,
+        generation: Option<u64>,
     ) -> Result<AccountInfo> {
         contents.sync_active_profile();
         contents.state.require_active()?;
@@ -1466,7 +1473,7 @@ impl DernClient {
         // the `unlocked` mutex from the generation check through the publish,
         // so a lock that ran while this flow worked is never undone.
         let mut unlocked = self.unlocked.lock().await;
-        if self.lock_generation() != generation {
+        if generation.is_some_and(|started| self.lock_generation() != started) {
             contents.zeroize();
             return Err(locked());
         }
@@ -2455,7 +2462,7 @@ mod tests {
                 .activate(
                     reloaded.clone(),
                     Zeroizing::new(new_key.clone()),
-                    started_before_lock,
+                    Some(started_before_lock),
                 )
                 .await
                 .is_err()
@@ -2466,8 +2473,18 @@ mod tests {
             .activate(
                 reloaded.clone(),
                 Zeroizing::new(new_key.clone()),
-                client.lock_generation(),
+                Some(client.lock_generation()),
             )
+            .await
+            .unwrap();
+        assert_eq!(client.status().await, DeviceStatus::Unlocked);
+        client.lock().await;
+
+        // Setting up a fresh device finishes even when a lock, such as the
+        // screen turning off during sign-in, ran while it worked.
+        client.lock().await;
+        client
+            .activate(reloaded.clone(), Zeroizing::new(new_key.clone()), None)
             .await
             .unwrap();
         assert_eq!(client.status().await, DeviceStatus::Unlocked);
@@ -2479,7 +2496,7 @@ mod tests {
             "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".into();
         assert!(
             client
-                .activate(bad, Zeroizing::new(new_key), client.lock_generation())
+                .activate(bad, Zeroizing::new(new_key), Some(client.lock_generation()))
                 .await
                 .is_err()
         );
