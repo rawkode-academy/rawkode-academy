@@ -107,7 +107,8 @@ pub use outbox::{
 };
 pub use qr::{QrMatrix, qr_matrix};
 pub use reauth::{
-    ReauthChallenge, ReauthProof, ReauthScope, ReauthTicket, passkey_user_verification_message,
+    ReauthChallenge, ReauthProof, ReauthScope, ReauthTicket,
+    passkey_registration_verification_message, passkey_user_verification_message,
 };
 pub use session::{
     LockListener, LockReason, SessionConfiguration, SessionPolicy, SessionPolicyLimits,

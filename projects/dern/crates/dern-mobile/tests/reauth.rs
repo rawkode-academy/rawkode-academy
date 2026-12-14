@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use dern_mobile::{
-    DernClient, PasskeyAssertionParams, Protection, ReauthChallenge, ReauthProof, ReauthScope,
-    ReauthTicket, SessionPolicy, SponsorListener, UnlockOrigin, passkey_user_verification_message,
+    CallerInfo, DernClient, PasskeyAssertionParams, PasskeyCreateParams, Protection,
+    ReauthChallenge, ReauthProof, ReauthScope, ReauthTicket, SessionPolicy, SponsorListener,
+    UnlockOrigin, passkey_registration_verification_message, passkey_user_verification_message,
 };
 use dern_session::ManualClock;
 use p256::ecdsa::signature::Signer as _;
@@ -757,6 +758,152 @@ async fn passkey_user_verification_comes_from_a_presence_signature() {
     // because this vault holds no passkey for the site.
     let error = client
         .assert_passkey_with_presence(params(Some(hash_b64)), Some(signer.sign(&message)))
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("verify"), "{error}");
+}
+
+#[tokio::test]
+async fn a_caller_bound_registration_takes_user_verification_from_a_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = PresenceSigner::new(3);
+    let (client, vault) = unlocked_with_presence(&dir, &signer).await;
+    let challenge_b64 = dern_core::encoding::b64(b"a registration challenge");
+    let create = || PasskeyCreateParams {
+        vault: vault.clone(),
+        rp_id: "example.com".into(),
+        rp_name: None,
+        origin: "https://evil.example".into(),
+        user_handle_b64: dern_core::encoding::b64(b"alice"),
+        user_name: "alice".into(),
+        user_display_name: None,
+        challenge_b64: challenge_b64.clone(),
+        pub_key_cred_params: vec![-7],
+        exclude_credentials_b64: Vec::new(),
+        item_name: Some("example".into()),
+        attach_to_login: None,
+        user_verified: true,
+    };
+    let registration = passkey_registration_verification_message(challenge_b64.clone()).unwrap();
+    assert!(registration.starts_with(b"dern-passkey-uv-create-v1"));
+    assert!(passkey_registration_verification_message(String::new()).is_err());
+    let hash = [8u8; 32];
+    let assertion_message = passkey_user_verification_message(hash.to_vec()).unwrap();
+    let challenge = client
+        .begin_reauth(ReauthScope::Export, false)
+        .await
+        .unwrap();
+
+    // A signature by another key, over another ceremony's message or over a
+    // re-authentication challenge creates nothing.
+    for wrong in [
+        PresenceSigner::new(4).sign(&registration),
+        signer.sign(&assertion_message),
+        signer.sign(
+            &passkey_registration_verification_message(dern_core::encoding::b64(b"other")).unwrap(),
+        ),
+        signer.sign(&challenge.signed_message),
+    ] {
+        let error = client
+            .create_passkey_for_caller_with_presence(create(), CallerInfo::InApp, Some(wrong))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("does not verify"), "{error}");
+    }
+    let stored = client
+        .list_passkeys(None, Some("example.com".into()))
+        .await
+        .unwrap();
+    assert_eq!(stored, Vec::new());
+    // A caller that may not act for the relying party is refused before the
+    // proof is looked at.
+    let error = client
+        .create_passkey_for_caller_with_presence(
+            create(),
+            CallerInfo::AndroidBrowser {
+                package: "com.example.untrusted".into(),
+                cert_sha256s: vec!["00".repeat(32)],
+                claimed_origin: "https://example.com".into(),
+                android_build_type: None,
+            },
+            Some(signer.sign(&registration)),
+        )
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("verify"), "{error}");
+    // The registration proof passes the check; creating then fails only
+    // because this test account has no reachable PDS.
+    let error = client
+        .create_passkey_for_caller_with_presence(
+            create(),
+            CallerInfo::InApp,
+            Some(signer.sign(&registration)),
+        )
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("verify"), "{error}");
+}
+
+#[tokio::test]
+async fn a_caller_bound_assertion_takes_user_verification_from_a_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = PresenceSigner::new(3);
+    let (client, _) = unlocked_with_presence(&dir, &signer).await;
+    let hash = [8u8; 32];
+    let assertion_message = passkey_user_verification_message(hash.to_vec()).unwrap();
+    let registration =
+        passkey_registration_verification_message(dern_core::encoding::b64(&hash)).unwrap();
+    let challenge = client
+        .begin_reauth(ReauthScope::Export, false)
+        .await
+        .unwrap();
+    let assertion = |client_data_hash_b64: Option<String>| PasskeyAssertionParams {
+        vault: None,
+        rp_id: "example.com".into(),
+        origin: "https://evil.example".into(),
+        challenge_b64: String::new(),
+        allow_credentials_b64: Vec::new(),
+        client_data_hash_b64,
+        item_name_or_id: None,
+        user_verified: true,
+    };
+    let hash_b64 = dern_core::encoding::b64(&hash);
+    for wrong in [
+        PresenceSigner::new(4).sign(&assertion_message),
+        signer.sign(&registration),
+        signer.sign(&challenge.signed_message),
+    ] {
+        let error = client
+            .assert_passkey_for_caller_with_presence(
+                assertion(Some(hash_b64.clone())),
+                CallerInfo::InApp,
+                Some(wrong),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("does not verify"), "{error}");
+    }
+    // Without a hash there is nothing to vouch for.
+    assert!(
+        client
+            .assert_passkey_for_caller_with_presence(
+                assertion(None),
+                CallerInfo::InApp,
+                Some(signer.sign(&assertion_message)),
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("client data hash")
+    );
+    // A valid proof passes the check; the assertion then fails only because
+    // this vault holds no passkey for the site.
+    let error = client
+        .assert_passkey_for_caller_with_presence(
+            assertion(Some(hash_b64)),
+            CallerInfo::InApp,
+            Some(signer.sign(&assertion_message)),
+        )
         .await
         .unwrap_err();
     assert!(!error.to_string().contains("verify"), "{error}");

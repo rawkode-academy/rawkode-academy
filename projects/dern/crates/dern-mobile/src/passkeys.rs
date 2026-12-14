@@ -290,25 +290,9 @@ impl DernClient {
         presence_signature: Option<Vec<u8>>,
     ) -> Result<PasskeyAssertionResult> {
         let mut params = params;
-        params.user_verified = match presence_signature {
-            None => false,
-            Some(signature) => {
-                let hash = params.client_data_hash_b64.as_deref().ok_or_else(|| {
-                    DernError::new("user verification needs the client data hash it vouches for")
-                })?;
-                let hash: [u8; 32] = decode_b64_any(hash, "client_data_hash_b64")?
-                    .try_into()
-                    .map_err(|_| {
-                        DernError::new("client_data_hash_b64 must decode to exactly 32 bytes")
-                    })?;
-                self.verify_presence(
-                    &dern_session::presence::user_verification_message(&hash),
-                    &signature,
-                )
-                .await?;
-                true
-            }
-        };
+        params.user_verified = self
+            .assertion_user_verified(params.client_data_hash_b64.as_deref(), presence_signature)
+            .await?;
         let engine = self.engine().await?;
         assert_passkey_with(engine.as_ref(), params, true).await
     }
@@ -359,6 +343,55 @@ impl DernClient {
             .await?;
         self.delete_passkey(vault, item_name_or_id, credential_id_b64)
             .await
+    }
+}
+
+impl DernClient {
+    /// Whether an assertion over `client_data_hash_b64` is user-verified:
+    /// not without `presence_signature`, yes with a valid one over
+    /// [`dern_session::presence::user_verification_message`] of the hash,
+    /// and an error for an invalid one or one without a hash.
+    async fn assertion_user_verified(
+        &self,
+        client_data_hash_b64: Option<&str>,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        let Some(signature) = presence_signature else {
+            return Ok(false);
+        };
+        let hash = client_data_hash_b64.ok_or_else(|| {
+            DernError::new("user verification needs the client data hash it vouches for")
+        })?;
+        let hash: [u8; 32] = decode_b64_any(hash, "client_data_hash_b64")?
+            .try_into()
+            .map_err(|_| DernError::new("client_data_hash_b64 must decode to exactly 32 bytes"))?;
+        self.verify_presence(
+            &dern_session::presence::user_verification_message(&hash),
+            &signature,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Whether a registration for `challenge_b64` is user-verified: not
+    /// without `presence_signature`, yes with a valid one over
+    /// [`dern_session::presence::registration_verification_message`] of the
+    /// challenge, and an error for an invalid one.
+    async fn registration_user_verified(
+        &self,
+        challenge_b64: &str,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        let Some(signature) = presence_signature else {
+            return Ok(false);
+        };
+        let challenge = decode_challenge_b64(challenge_b64)?;
+        self.verify_presence(
+            &dern_session::presence::registration_verification_message(&challenge),
+            &signature,
+        )
+        .await?;
+        Ok(true)
     }
 }
 
@@ -473,6 +506,44 @@ impl DernClient {
         caller: CallerInfo,
     ) -> Result<PasskeyAssertionResult> {
         params.origin = caller_origin(&params.rp_id, caller).await?;
+        self.assert_passkey(params).await
+    }
+
+    /// [`DernClient::create_passkey_for_caller`] with the user-verified flag
+    /// taken from a proof instead of `params.user_verified`:
+    /// `presence_signature` is the enrolled presence key's signature over
+    /// [`crate::passkey_registration_verification_message`] of
+    /// `params.challenge_b64`, made after a fresh biometric or
+    /// device-credential check. With a valid signature the registration is
+    /// user-verified; with none it is not; an invalid signature fails the
+    /// call before anything is created. The origin comes from `caller`.
+    pub async fn create_passkey_for_caller_with_presence(
+        &self,
+        mut params: PasskeyCreateParams,
+        caller: CallerInfo,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<PasskeyCreatedResult> {
+        params.origin = caller_origin(&params.rp_id, caller).await?;
+        params.user_verified = self
+            .registration_user_verified(&params.challenge_b64, presence_signature)
+            .await?;
+        self.create_passkey(params).await
+    }
+
+    /// [`DernClient::assert_passkey_for_caller`] with the user-verified flag
+    /// taken from a proof, as [`DernClient::assert_passkey_with_presence`]
+    /// takes it: the origin comes from `caller` and user verification from
+    /// `presence_signature`, so neither is the client's word.
+    pub async fn assert_passkey_for_caller_with_presence(
+        &self,
+        mut params: PasskeyAssertionParams,
+        caller: CallerInfo,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<PasskeyAssertionResult> {
+        params.origin = caller_origin(&params.rp_id, caller).await?;
+        params.user_verified = self
+            .assertion_user_verified(params.client_data_hash_b64.as_deref(), presence_signature)
+            .await?;
         self.assert_passkey(params).await
     }
 }
@@ -803,6 +874,18 @@ pub(crate) fn verify_asset_links_json(
         }
     }
     Ok(None)
+}
+
+/// A registration challenge as [`create_passkey_with`] decodes it, refused
+/// when empty: a user-verification proof must vouch for some challenge.
+pub(crate) fn decode_challenge_b64(challenge_b64: &str) -> Result<Vec<u8>> {
+    let challenge = decode_b64_any(challenge_b64, "challenge_b64")?;
+    if challenge.is_empty() {
+        return Err(DernError::new(
+            "user verification needs the challenge it vouches for",
+        ));
+    }
+    Ok(challenge)
 }
 
 fn decode_b64_any(raw: &str, what: &'static str) -> Result<Vec<u8>> {

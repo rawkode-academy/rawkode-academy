@@ -36,6 +36,26 @@ pub fn user_verification_message(client_data_hash: &[u8; 32]) -> Vec<u8> {
     message
 }
 
+/// The domain-separation prefix of the message a presence key signs to
+/// vouch for user verification when a passkey is created. It differs from
+/// [`USER_VERIFICATION_PREFIX`] and from the re-authentication prefix, so a
+/// registration proof is neither an assertion nor a re-authentication one.
+pub const REGISTRATION_VERIFICATION_PREFIX: &[u8] = b"dern-passkey-uv-create-v1";
+
+/// The message a presence key signs to set the `WebAuthn` user-verified
+/// flag on a passkey registration:
+/// `"dern-passkey-uv-create-v1" || SHA-256(challenge)`. A registration has
+/// no client-data hash before Rust builds `clientDataJSON`, so the proof
+/// binds the relying party's challenge instead.
+#[must_use]
+pub fn registration_verification_message(challenge: &[u8]) -> Vec<u8> {
+    use sha2::Digest as _;
+    let mut message = Vec::with_capacity(REGISTRATION_VERIFICATION_PREFIX.len() + 32);
+    message.extend_from_slice(REGISTRATION_VERIFICATION_PREFIX);
+    message.extend_from_slice(&sha2::Sha256::digest(challenge));
+    message
+}
+
 /// Why a presence key or a signature by it was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceError {
@@ -167,5 +187,16 @@ mod tests {
         assert!(message.starts_with(b"dern-passkey-uv-v1"));
         assert_eq!(&message[USER_VERIFICATION_PREFIX.len()..], &[3; 32]);
         assert!(!message.starts_with(crate::reauth::SIGNED_MESSAGE_PREFIX));
+    }
+
+    #[test]
+    fn the_registration_message_binds_the_challenge_and_no_other_proof() {
+        let message = registration_verification_message(b"challenge");
+        assert!(message.starts_with(REGISTRATION_VERIFICATION_PREFIX));
+        assert_eq!(message.len(), REGISTRATION_VERIFICATION_PREFIX.len() + 32);
+        assert_ne!(message, registration_verification_message(b"challenges"));
+        assert!(!message.starts_with(USER_VERIFICATION_PREFIX));
+        assert!(!message.starts_with(crate::reauth::SIGNED_MESSAGE_PREFIX));
+        assert!(!USER_VERIFICATION_PREFIX.starts_with(REGISTRATION_VERIFICATION_PREFIX));
     }
 }

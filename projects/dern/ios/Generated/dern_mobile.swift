@@ -1625,6 +1625,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func assertPasskeyForCaller(params: PasskeyAssertionParams, caller: CallerInfo) async throws  -> PasskeyAssertionResult
     
     /**
+     * [`DernClient::assert_passkey_for_caller`] with the user-verified flag
+     * taken from a proof, as [`DernClient::assert_passkey_with_presence`]
+     * takes it: the origin comes from `caller` and user verification from
+     * `presence_signature`, so neither is the client's word.
+     */
+    func assertPasskeyForCallerWithPresence(params: PasskeyAssertionParams, caller: CallerInfo, presenceSignature: Data?) async throws  -> PasskeyAssertionResult
+    
+    /**
      * [`Self::assert_passkey`] with the user-verified flag taken from a
      * proof instead of the caller's word: `presence_signature` is the
      * enrolled presence key's signature over
@@ -1650,6 +1658,18 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * anything is created.
      */
     func createPasskeyForCaller(params: PasskeyCreateParams, caller: CallerInfo) async throws  -> PasskeyCreatedResult
+    
+    /**
+     * [`DernClient::create_passkey_for_caller`] with the user-verified flag
+     * taken from a proof instead of `params.user_verified`:
+     * `presence_signature` is the enrolled presence key's signature over
+     * [`crate::passkey_registration_verification_message`] of
+     * `params.challenge_b64`, made after a fresh biometric or
+     * device-credential check. With a valid signature the registration is
+     * user-verified; with none it is not; an invalid signature fails the
+     * call before anything is created. The origin comes from `caller`.
+     */
+    func createPasskeyForCallerWithPresence(params: PasskeyCreateParams, caller: CallerInfo, presenceSignature: Data?) async throws  -> PasskeyCreatedResult
     
     /**
      * Deletes a standalone `#Passkey` item (or detaches an attached passkey
@@ -3954,6 +3974,28 @@ open func assertPasskeyForCaller(params: PasskeyAssertionParams, caller: CallerI
 }
     
     /**
+     * [`DernClient::assert_passkey_for_caller`] with the user-verified flag
+     * taken from a proof, as [`DernClient::assert_passkey_with_presence`]
+     * takes it: the origin comes from `caller` and user verification from
+     * `presence_signature`, so neither is the client's word.
+     */
+open func assertPasskeyForCallerWithPresence(params: PasskeyAssertionParams, caller: CallerInfo, presenceSignature: Data?)async throws  -> PasskeyAssertionResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_assert_passkey_for_caller_with_presence(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyAssertionParams_lower(params),FfiConverterTypeCallerInfo_lower(caller),FfiConverterOptionData.lower(presenceSignature)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyAssertionResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * [`Self::assert_passkey`] with the user-verified flag taken from a
      * proof instead of the caller's word: `presence_signature` is the
      * enrolled presence key's signature over
@@ -4012,6 +4054,32 @@ open func createPasskeyForCaller(params: PasskeyCreateParams, caller: CallerInfo
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_create_passkey_for_caller(
                         self.uniffiCloneHandle(),FfiConverterTypePasskeyCreateParams_lower(params),FfiConverterTypeCallerInfo_lower(caller)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyCreatedResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`DernClient::create_passkey_for_caller`] with the user-verified flag
+     * taken from a proof instead of `params.user_verified`:
+     * `presence_signature` is the enrolled presence key's signature over
+     * [`crate::passkey_registration_verification_message`] of
+     * `params.challenge_b64`, made after a fresh biometric or
+     * device-credential check. With a valid signature the registration is
+     * user-verified; with none it is not; an invalid signature fails the
+     * call before anything is created. The origin comes from `caller`.
+     */
+open func createPasskeyForCallerWithPresence(params: PasskeyCreateParams, caller: CallerInfo, presenceSignature: Data?)async throws  -> PasskeyCreatedResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_create_passkey_for_caller_with_presence(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyCreateParams_lower(params),FfiConverterTypeCallerInfo_lower(caller),FfiConverterOptionData.lower(presenceSignature)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -18950,6 +19018,22 @@ public func qrMatrix(text: String)throws  -> QrMatrix  {
 })
 }
 /**
+ * The message a presence key signs to vouch for user verification when a
+ * passkey is created: `"dern-passkey-uv-create-v1" || SHA-256(challenge)`,
+ * where the challenge is `challenge_b64` decoded as
+ * [`DernClient::create_passkey_for_caller_with_presence`] decodes it. Sign
+ * these bytes with the enrolled presence key, after a fresh biometric or
+ * device-credential check.
+ */
+public func passkeyRegistrationVerificationMessage(challengeB64: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeDernError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_passkey_registration_verification_message(
+        FfiConverterString.lower(challengeB64),uniffiCallStatus
+    )
+})
+}
+/**
  * The message a presence key signs to vouch for user verification in a
  * passkey ceremony: `"dern-passkey-uv-v1" || client_data_hash`. Sign these
  * bytes with the enrolled presence key, after a fresh biometric or
@@ -19042,6 +19126,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_qr_matrix() != 12552) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_passkey_registration_verification_message() != 61682) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_passkey_user_verification_message() != 37220) {
@@ -19332,6 +19419,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_for_caller() != 24110) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_for_caller_with_presence() != 45232) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_with_presence() != 36970) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -19339,6 +19429,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey_for_caller() != 57922) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey_for_caller_with_presence() != 54512) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_delete_passkey() != 40814) {

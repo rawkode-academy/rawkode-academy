@@ -422,3 +422,16 @@ pub fn passkey_user_verification_message(client_data_hash: Vec<u8>) -> Result<Ve
         .map_err(|_| DernError::new("the client data hash must be 32 bytes"))?;
     Ok(presence::user_verification_message(&hash))
 }
+
+/// The message a presence key signs to vouch for user verification when a
+/// passkey is created: `"dern-passkey-uv-create-v1" || SHA-256(challenge)`,
+/// where the challenge is `challenge_b64` decoded as
+/// [`DernClient::create_passkey_for_caller_with_presence`] decodes it. Sign
+/// these bytes with the enrolled presence key, after a fresh biometric or
+/// device-credential check.
+#[uniffi::export]
+#[allow(clippy::needless_pass_by_value)] // UniFFI passes String arguments by value.
+pub fn passkey_registration_verification_message(challenge_b64: String) -> Result<Vec<u8>> {
+    let challenge = crate::passkeys::decode_challenge_b64(&challenge_b64)?;
+    Ok(presence::registration_verification_message(&challenge))
+}
