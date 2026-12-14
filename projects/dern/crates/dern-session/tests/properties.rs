@@ -81,8 +81,21 @@ fn run(policy: SessionPolicy, events: &[Event], with_wall_jumps: bool) -> Vec<De
                 state.backgrounded(now)
             }
             Event::Foregrounded => {
+                let sheet_session = state.is_unlocked() && !app_session;
                 let decision = state.foregrounded(now);
                 background_since = None;
+                // The main app takes over a sheet's session only within the
+                // background grace counted from the sheet's unlock, so never
+                // under the default grace of 0.
+                if sheet_session {
+                    let unlocked_at = latest_anchor.expect("an unlocked session has an anchor");
+                    if boot >= unlocked_at + grace {
+                        assert!(
+                            matches!(decision, Decision::LockNow(_)),
+                            "a sheet's session reached the main app: {decision:?}"
+                        );
+                    }
+                }
                 if state.is_unlocked() {
                     app_session = true;
                 }
@@ -121,7 +134,10 @@ fn run(policy: SessionPolicy, events: &[Event], with_wall_jumps: bool) -> Vec<De
                 let anchor = latest_anchor.expect("an unlocked session has an anchor");
                 assert!(at <= anchor + ttl, "deadline {at} past {anchor} + {ttl}");
                 // Never later than the background moment plus the grace
-                // while the main app's session is in the background.
+                // while the main app's session is in the background. A
+                // sheet's session is bounded by the idle timeout from its
+                // unlock (above) and cannot reach the main app past the
+                // grace (checked on `Foregrounded`).
                 if let Some(since) = background_since
                     && app_session
                 {

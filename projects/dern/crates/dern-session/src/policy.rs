@@ -118,7 +118,11 @@ pub enum UnlockOrigin {
     App,
     /// An autofill sheet, a credential sheet, process-text or the iOS
     /// extension. It never extends the main app's deadline, and activity
-    /// does not count until the main app comes to the foreground.
+    /// does not count. The session lasts at most the idle timeout from the
+    /// unlock, so a fill can finish whatever the background grace. The main
+    /// app takes it over on coming to the foreground only as if the app had
+    /// gone to the background at that unlock: within the background grace,
+    /// so never under the default grace of 0.
     Extension,
 }
 
@@ -267,7 +271,10 @@ impl SessionState {
     }
 
     /// The main app came to the foreground. A deadline that passed in the
-    /// background locks first; coming back never extends it.
+    /// background locks first; coming back never extends it. A session a
+    /// sheet unlocked locks unless the background grace, counted from that
+    /// unlock, still covers it: with the default grace of 0 the main app
+    /// never shows the vault without its own unlock.
     pub fn foregrounded(&mut self, now: Moment) -> Decision {
         let Some(boot) = self.observe(now) else {
             self.background_since = None;
@@ -280,7 +287,17 @@ impl SessionState {
         if let Some(decision) = expired {
             return decision;
         }
-        if let Some(session) = &mut self.unlocked {
+        if let Some(session) = &mut self.unlocked
+            && session.origin == UnlockOrigin::Extension
+        {
+            // An extension session's anchor is its unlock: activity never
+            // moves it.
+            let grace_ends = session
+                .last_activity
+                .saturating_add(self.policy.background_grace_secs);
+            if boot >= grace_ends {
+                return self.lock_now(LockReason::Background);
+            }
             // From now on the main app's activity counts, but the deadline
             // still runs from the sheet's unlock.
             session.origin = UnlockOrigin::App;
@@ -537,9 +554,58 @@ mod tests {
     }
 
     #[test]
-    fn an_extension_session_ignores_activity_until_the_app_is_foregrounded() {
+    fn an_extension_session_never_reaches_the_main_app_by_default() {
         let clock = ManualClock::new();
         let mut state = SessionState::new(SessionPolicy::default());
+        state.backgrounded(clock.now());
+        // The sheet's session holds for the fill, whatever the grace.
+        assert_eq!(
+            state.unlocked(UnlockOrigin::Extension, clock.now()),
+            Decision::Deadline(ManualClock::START_BOOT + 300)
+        );
+        clock.advance(5);
+        assert_eq!(
+            state.foregrounded(clock.now()),
+            Decision::LockNow(LockReason::Background)
+        );
+        assert!(!state.is_unlocked());
+        assert!(!state.is_backgrounded());
+        // A process the autofill service started never saw the app go to
+        // the background; the main app still needs its own unlock.
+        let mut state = SessionState::new(SessionPolicy::default());
+        state.unlocked(UnlockOrigin::Extension, clock.now());
+        assert_eq!(
+            state.foregrounded(clock.now()),
+            Decision::LockNow(LockReason::Background)
+        );
+    }
+
+    #[test]
+    fn the_background_opt_in_lets_the_app_take_over_a_recent_extension_session() {
+        let clock = ManualClock::new();
+        let policy = SessionPolicy::new(300, 60);
+        let mut state = SessionState::new(policy);
+        state.backgrounded(clock.now());
+        state.unlocked(UnlockOrigin::Extension, clock.now());
+        clock.advance(60);
+        assert_eq!(
+            state.foregrounded(clock.now()),
+            Decision::LockNow(LockReason::Background)
+        );
+        let mut state = SessionState::new(policy);
+        state.backgrounded(clock.now());
+        state.unlocked(UnlockOrigin::Extension, clock.now());
+        clock.advance(59);
+        assert!(matches!(
+            state.foregrounded(clock.now()),
+            Decision::Deadline(_)
+        ));
+    }
+
+    #[test]
+    fn an_extension_session_ignores_activity_until_the_app_is_foregrounded() {
+        let clock = ManualClock::new();
+        let mut state = SessionState::new(SessionPolicy::keeping_unlocked_in_background(300));
         state.backgrounded(clock.now());
         let Decision::Deadline(deadline) = state.unlocked(UnlockOrigin::Extension, clock.now())
         else {
