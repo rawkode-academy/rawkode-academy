@@ -651,7 +651,7 @@ impl DernClient {
         let path = self.keyring_path();
         let protector = protection.protector()?;
         let contents = self
-            .check_unlock_secret(move || Keyring::new(&path, protector).load())
+            .check_unlock_secret(&protection, move || Keyring::new(&path, protector).load())
             .await?;
         if contents.identity.is_none() {
             return Err(DernError::new(
@@ -792,7 +792,7 @@ impl DernClient {
         }
         let current_protector = current.protector()?;
         let new_protector = protection.protector()?;
-        self.check_unlock_secret(move || {
+        self.check_unlock_secret(&current, move || {
             // Rekeying opens the keyring with the protector it was given, so
             // a wrong current secret fails here before anything is written.
             Keyring::new(&path, current_protector).rekey(&new_protector, |contents| {
@@ -1359,7 +1359,7 @@ impl DernClient {
         let path = self.keyring_path();
         let protector = protection.protector()?;
         let mut contents = self
-            .check_unlock_secret(move || Keyring::new(&path, protector).load())
+            .check_unlock_secret(protection, move || Keyring::new(&path, protector).load())
             .await?;
         contents.sync_active_profile();
         if contents.profiles().is_empty() && contents.identity.is_none() {
@@ -1377,17 +1377,29 @@ impl DernClient {
         Ok(TursoTrustStore::open(&self.home.join("dern.db"), &contents.db_key).await?)
     }
 
-    /// Runs `open`, which opens the keyring with a secret the user gave, under
-    /// the persisted wrong-attempt limit: it refuses while a wait from earlier
-    /// wrong secrets runs, counts a secret that fails to decrypt the keyring,
-    /// and clears the count when one succeeds.
+    /// Runs `open`, which opens the keyring with `secret`, a secret the user
+    /// gave, under the persisted wrong-attempt limit: it refuses while a wait
+    /// from earlier wrong passphrases runs, counts a passphrase that fails to
+    /// decrypt the keyring, and clears the count when a secret succeeds.
+    ///
+    /// A device key is neither held back nor counted. It is 32 random bytes
+    /// the platform releases only after its own biometric or screen-lock
+    /// check, which the platform limits, so it cannot be guessed; letting it
+    /// through means wrong passphrases typed by someone else never lock the
+    /// owner out of biometric unlock.
     async fn check_unlock_secret<T: Send + 'static>(
         &self,
+        secret: &Protection,
         open: impl FnOnce() -> dern_core::Result<T> + Send + 'static,
     ) -> Result<T> {
+        let counted = matches!(secret, Protection::Passphrase { .. });
         let _one_at_a_time = self.unlock_attempts.lock().await;
         let attempts = unlock_attempts::UnlockAttempts::new(&self.home);
-        let wait = attempts.wait_remaining(unlock_attempts::Moment::now(SystemClock.now()));
+        let wait = if counted {
+            attempts.wait_remaining(unlock_attempts::Moment::now(SystemClock.now()))
+        } else {
+            0
+        };
         if wait > 0 {
             return Err(DernError::new(format!(
                 "too many wrong attempts; try again in {wait} seconds"
@@ -1401,7 +1413,7 @@ impl DernClient {
                 attempts.reset();
                 Ok(value)
             }
-            Err(e @ dern_core::Error::Decrypt(_)) => {
+            Err(e @ dern_core::Error::Decrypt(_)) if counted => {
                 attempts.record_failure(unlock_attempts::Moment::now(SystemClock.now()));
                 Err(e.into())
             }
@@ -1511,7 +1523,7 @@ impl DernClient {
         }
         let protector = protection.protector()?;
         let mut contents = self
-            .check_unlock_secret(move || Keyring::new(&path, protector).load())
+            .check_unlock_secret(protection, move || Keyring::new(&path, protector).load())
             .await?;
         contents.sync_active_profile();
         let has_active_profile = has_identity_for(&contents, &active_did);
@@ -2196,6 +2208,35 @@ mod tests {
         let restarted = DernClient::new(dir.path().to_string_lossy().into_owned());
         let err = restarted.unlock(pass("pass")).await.unwrap_err();
         assert!(err.to_string().contains("too many wrong attempts"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn wrong_attempts_never_hold_back_a_device_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let key = Protection::DeviceKey { key: vec![9; 32] };
+        let ring = client.keyring(&key).unwrap();
+        ring.save(&ring.load().unwrap()).unwrap();
+        // Wrong device keys are not counted.
+        for _ in 0..=unlock_attempts::FREE_ATTEMPTS {
+            let wrong = Protection::DeviceKey { key: vec![8; 32] };
+            let err = client.unlock(wrong).await.unwrap_err();
+            assert!(
+                !err.to_string().contains("too many wrong attempts"),
+                "{err}"
+            );
+        }
+        // A wait left by wrong passphrases does not hold back the key the
+        // platform releases after its biometric check, which clears it.
+        let attempts = unlock_attempts::UnlockAttempts::new(dir.path());
+        let now = unlock_attempts::Moment::now(SystemClock.now());
+        for _ in 0..unlock_attempts::FREE_ATTEMPTS {
+            attempts.record_failure(now);
+        }
+        assert!(attempts.wait_remaining(now) > 0);
+        let err = client.unlock(key).await.unwrap_err();
+        assert!(err.to_string().contains("not set up"), "{err}");
+        assert_eq!(attempts.wait_remaining(now), 0);
     }
 
     #[tokio::test]
