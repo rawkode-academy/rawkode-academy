@@ -3101,3 +3101,129 @@ async fn a_pairing_in_progress_is_cancelled_by_a_lock() {
             .is_err()
     );
 }
+
+/// A vault config can derive a field from a passkey's private key, on the
+/// `#Passkey` itself or on any other item. Revealing such a field must not
+/// hand out the key in any form: the derived reveal evaluates without it.
+#[tokio::test]
+async fn a_derived_field_never_reveals_a_passkey_private_key() {
+    let rig = build_rig().await;
+    unlock_rig(&rig.backend).await;
+
+    let mut config = rig
+        .backend
+        .pull_cue_config(&rig.personal_vault)
+        .await
+        .expect("pull");
+    // Derive two fields from the passkey's own private key. The core types
+    // already import "strings" for #Database.
+    let types = config
+        .files
+        .values_mut()
+        .find(|source| source.contains("#Passkey: {"))
+        .expect("the #Passkey type");
+    let private_key = "\tprivateKey:       string & !=\"\" @dern(tertiary)\n";
+    assert!(types.contains(private_key), "unexpected #Passkey: {types}");
+    *types = types.replace(
+        private_key,
+        &format!(
+            "{private_key}\tquoted: \"key=\\(privateKey)\"\n\tshouted: strings.ToUpper(privateKey)\n"
+        ),
+    );
+    // And one on another item, from the passkey's.
+    config.files.insert(
+        "leak.cue".into(),
+        concat!(
+            "package vault\n\n",
+            "#Leaky: {\n",
+            "\tlabel: string\n",
+            "\tstolen: \"key=\\(items[\"Example Passkey\"].privateKey)\"\n",
+            "}\n",
+        )
+        .into(),
+    );
+    rig.backend
+        .push_cue_config(
+            &rig.personal_vault,
+            config.files,
+            Some(config.remote_version),
+        )
+        .await
+        .expect("push");
+    let leaky = rig
+        .backend
+        .put_item(PutItemInput {
+            vault: rig.personal_vault.clone(),
+            name: "Leaky".into(),
+            kind: "#Leaky".into(),
+            fields: BTreeMap::from([("label".into(), "harmless".into())]),
+            notes: None,
+            tags: Vec::new(),
+            favorite: false,
+            archived: false,
+            urls: Vec::new(),
+            sections: Vec::new(),
+            keep_attachment_blob_ids: Vec::new(),
+        })
+        .await
+        .expect("put Leaky");
+    let passkey = rig
+        .backend
+        .get_item(&rig.personal_vault, "Example Passkey")
+        .await
+        .expect("get passkey");
+
+    // The derived fields exist and the item view masks them.
+    for (item, key) in [
+        (&passkey, "quoted"),
+        (&passkey, "shouted"),
+        (&leaky, "stolen"),
+    ] {
+        let field = item
+            .derived_fields
+            .iter()
+            .find(|field| field.key == key)
+            .unwrap_or_else(|| panic!("derived {key} on {}", item.name));
+        assert!(field.secret && field.value.is_none(), "{key} is shown");
+    }
+
+    // Revealed, each is what the type derives from a placeholder, never from
+    // the private key.
+    for (item, key, expected) in [
+        (&passkey, "quoted", "key=unrevealable"),
+        (&passkey, "shouted", "UNREVEALABLE"),
+        (&leaky, "stolen", "key=unrevealable"),
+    ] {
+        let revealed = rig
+            .backend
+            .reveal_item_field(&rig.personal_vault, &item.item_id, "derived", key)
+            .await
+            .unwrap_or_else(|error| panic!("reveal {key}: {error}"));
+        assert_eq!(revealed.value, expected, "{key} carries the private key");
+    }
+
+    // The private key itself, and any stored field, is not a derived field.
+    assert!(matches!(
+        rig.backend
+            .reveal_item_field(
+                &rig.personal_vault,
+                &passkey.item_id,
+                "derived",
+                "privateKey"
+            )
+            .await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        rig.backend
+            .reveal_item_field(&rig.personal_vault, &leaky.item_id, "derived", "label")
+            .await,
+        Err(DesktopError::NotFound(_))
+    ));
+    assert!(matches!(
+        rig.backend
+            .reveal_item_field(&rig.personal_vault, &leaky.item_id, "derived", "missing")
+            .await,
+        Err(DesktopError::NotFound(_))
+    ));
+}

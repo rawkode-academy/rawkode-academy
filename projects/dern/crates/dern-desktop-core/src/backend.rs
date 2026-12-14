@@ -128,6 +128,9 @@ const DESKTOP_DEFAULT_IDLE_TTL: Duration = Duration::from_secs(DEFAULT_IDLE_TTL_
 /// How often the session timer checks the deadlines and the clipboard.
 pub const SESSION_TICK: Duration = Duration::from_secs(1);
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
+/// What an unrevealable field (a passkey private key) holds while a derived
+/// value is evaluated for reveal. Non-empty, as `#Passkey.privateKey` asks.
+const UNREVEALABLE_PLACEHOLDER: &str = "unrevealable";
 
 const LOWER: &str = "abcdefghijkmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -3048,12 +3051,8 @@ impl DesktopBackend {
         } else if scope == "derived" {
             // A value CUE derives, which the item view masks because it can
             // carry secrets.
-            let resolved = engine.read_item(&vref, &cur.plaintext.name).await?;
-            match resolved.value.get(key) {
-                Some(serde_json::Value::String(value)) => value.clone(),
-                Some(other) => other.to_string(),
-                None => return Err(DesktopError::NotFound(format!("derived field {key}"))),
-            }
+            self.reveal_derived_value(engine.as_ref(), &vref, cur, key)
+                .await?
         } else if let Some(section_title) = scope.strip_prefix("section:") {
             if section_title == dern_core::item::PASSKEY_SECTION_TITLE {
                 return Err(DesktopError::Unauthorized(
@@ -3083,6 +3082,96 @@ impl DesktopBackend {
             value,
         };
         self.release(guard, revealed).await
+    }
+
+    /// The value CUE derives for `key` on `item`, evaluated with every
+    /// unrevealable field in the vault replaced by a placeholder.
+    ///
+    /// A vault config can derive a field from any item's fields, in any
+    /// form (interpolated, sliced, re-encoded), so masking known substrings
+    /// cannot keep a passkey private key out of a derived value. Evaluating
+    /// without the private keys can. A link is followed as the item view
+    /// follows it, so a link to a `#Passkey` cannot reveal its private key
+    /// either.
+    async fn reveal_derived_value(
+        &self,
+        engine: &dyn EnginePort,
+        vault: &VaultRef,
+        item: &ViewItem,
+        key: &str,
+    ) -> Result<String> {
+        let not_found = || DesktopError::NotFound(format!("derived field {key}"));
+        // Only a field the item does not store is derived: the item view
+        // lists exactly those.
+        if item.plaintext.fields.contains_key(key) || !item.plaintext.is_active() {
+            return Err(not_found());
+        }
+        let resolved = engine.read_item(vault, &item.plaintext.name).await?;
+        if is_unrevealable_field(resolved.plaintext.kind.as_str(), key) {
+            return Err(DesktopError::Unauthorized(
+                "passkey private keys cannot cross the WebView IPC boundary".into(),
+            ));
+        }
+        let config = engine
+            .config(&resolved.vault)
+            .await?
+            .ok_or_else(not_found)?;
+        dern_core::schema::validate_module(&config.module)?;
+        let view = engine.read_vault(&resolved.vault).await?;
+
+        let mut unrevealable = Vec::new();
+        let mut items: BTreeMap<String, ItemData> = BTreeMap::new();
+        for (name, view_item) in view.items() {
+            if view_item.plaintext.kind.is_internal() {
+                continue;
+            }
+            let kind = view_item.plaintext.kind.as_str();
+            let mut fields = view_item.plaintext.fields.clone();
+            for (field, value) in &mut fields {
+                if is_unrevealable_field(kind, field) && !value.is_empty() {
+                    unrevealable.push(Zeroizing::new(std::mem::replace(
+                        value,
+                        UNREVEALABLE_PLACEHOLDER.to_owned(),
+                    )));
+                }
+            }
+            items.insert(
+                name.to_owned(),
+                ItemData {
+                    kind: view_item.plaintext.kind.clone(),
+                    fields,
+                },
+            );
+        }
+
+        let target = resolved.plaintext.name.clone();
+        let protected = BTreeSet::from([target.clone()]);
+        let (evaluated, _warnings) = Evaluator::evaluate_isolated(
+            self.evaluator.as_ref(),
+            &config.module,
+            &items,
+            &protected,
+        )?;
+        let value = match evaluated
+            .items
+            .get(&target)
+            .and_then(|value| value.get(key))
+        {
+            Some(serde_json::Value::String(value)) => value.clone(),
+            Some(other) => other.to_string(),
+            None => return Err(not_found()),
+        };
+        // The placeholder makes this unreachable; check anyway, so a change
+        // to how items are evaluated fails closed.
+        if unrevealable
+            .iter()
+            .any(|secret| value.contains(secret.as_str()))
+        {
+            return Err(DesktopError::Unauthorized(
+                "passkey private keys cannot cross the WebView IPC boundary".into(),
+            ));
+        }
+        Ok(value)
     }
 
     /// Copies a field or live TOTP code directly via [`ConcealedClipboard`] in
