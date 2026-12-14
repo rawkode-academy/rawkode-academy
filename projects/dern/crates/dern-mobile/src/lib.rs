@@ -54,6 +54,7 @@ pub use account_passkeys::{
     RecoveryProvider, RecoverySettings,
 };
 mod autofill;
+mod clipboard;
 mod import_export;
 mod items;
 mod outbox;
@@ -75,6 +76,9 @@ pub use passkeys::{
 pub use autofill::{
     CardEntry, IdentityEntry, LoginEntry, SaveTarget, TotpEntry, autofill_matches,
     autofill_save_target, autofill_unpinned_app_matches,
+};
+pub use clipboard::{
+    ClipboardOwnership, ClipboardSink, ClipboardSinkRecord, ClipboardStatus, SecretCopyKind,
 };
 pub use import_export::{
     DernBackupHeaderInfo, ImportApplyResult, ImportConflictInfo, ImportDuplicatePolicy,
@@ -569,6 +573,10 @@ pub struct DernClient {
     /// Woken by every lock, so a blocked set-up or sponsor approval
     /// resolves as refused at once.
     lock_signal: tokio::sync::Notify,
+    /// The platform clipboard the app registered.
+    clipboard_sink: std::sync::Mutex<Option<Arc<dyn ClipboardSink>>>,
+    /// The live secret clip and its wipe.
+    clipboard: Mutex<clipboard::ClipboardState>,
     /// Runs just before a secret result is checked against the lock
     /// generation, so tests can lock while the call is in flight.
     #[cfg(feature = "test-support")]
@@ -1445,6 +1453,8 @@ impl DernClient {
             session,
             lock_listener: std::sync::Mutex::new(None),
             lock_signal: tokio::sync::Notify::new(),
+            clipboard_sink: std::sync::Mutex::new(None),
+            clipboard: Mutex::new(clipboard::ClipboardState::new()),
             #[cfg(feature = "test-support")]
             release_hook: std::sync::Mutex::new(None),
         }
@@ -1519,7 +1529,8 @@ impl DernClient {
     /// 3. cancel a pending OAuth sign-in (only on a client made with
     ///    [`DernClient::with_session`]), revoke a pending PDS purge session,
     ///    and resolve every blocked set-up or sponsor approval as refused;
-    /// 4. (the clipboard wipe arrives with the clipboard sink);
+    /// 4. wipe a live secret clip, before the purge revoke's network
+    ///    round trip;
     /// 5. release every mutex, then call the lock listener.
     ///
     /// A legacy client keeps a pending sign-in across a lock: the Flutter
@@ -1546,6 +1557,8 @@ impl DernClient {
         }
         self.lock_signal.notify_waiters();
         let pending_purge = self.pending_purge.lock().await.take();
+        // Wipe a live secret clip before the network round trip below.
+        self.wipe_clipboard_on_lock().await;
         if let Some(pending) = pending_purge {
             let _ = pending.net.session().revoke().await;
         }
