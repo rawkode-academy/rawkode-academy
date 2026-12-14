@@ -4028,6 +4028,7 @@ impl DesktopBackend {
         }
         let options = ApplyOptions {
             destination: None,
+            destinations: BTreeMap::new(),
             allow_shared: false,
             duplicate_policy: map_conflict_policy(default_policy),
             per_item_overrides,
@@ -4130,6 +4131,7 @@ impl DesktopBackend {
         let engine = self.active_engine().await?;
         let options = ApplyOptions {
             destination: None,
+            destinations: BTreeMap::new(),
             allow_shared: false,
             duplicate_policy: map_conflict_policy(default_policy),
             per_item_overrides: BTreeMap::new(),
