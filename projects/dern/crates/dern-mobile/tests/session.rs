@@ -808,6 +808,36 @@ async fn loosening_the_policy_needs_reauthentication_and_the_policy_survives_a_l
     );
 }
 
+/// A known residual, not a protection: a binary older than the sealed
+/// policy drops it when it re-saves the keyring, and the client falls back
+/// to its default, which is looser than a policy tightened below it.
+#[tokio::test]
+async fn a_keyring_resaved_without_the_policy_falls_back_to_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    enrolled(dir.path()).await;
+    let client = DernClient::with_session(home_of(&dir), app()).await;
+    client.unlock(key()).await.unwrap();
+    let tighter = SessionPolicy {
+        idle_ttl_secs: 60,
+        background_grace_secs: 0,
+    };
+    client.set_session_policy(tighter, None).await.unwrap();
+    client.lock().await;
+    // What an older binary's re-save leaves behind.
+    Keyring::new(
+        dir.path().join("keyring.json"),
+        DeviceKeyProtector::new([7; 32]),
+    )
+    .update(|contents| {
+        contents.session_policy = None;
+        Ok(())
+    })
+    .unwrap();
+    let restarted = DernClient::with_session(home_of(&dir), app()).await;
+    restarted.unlock(key()).await.unwrap();
+    assert_eq!(restarted.session_policy().idle_ttl_secs, 300);
+}
+
 #[tokio::test]
 async fn every_lock_resets_the_screenshot_opt_in() {
     let dir = tempfile::tempdir().unwrap();

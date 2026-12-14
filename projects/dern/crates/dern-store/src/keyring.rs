@@ -617,6 +617,14 @@ pub struct KeyringContents {
     /// The device's session policy, sealed here so nobody can change it
     /// while the keyring is locked. `None` until a client sets one; a
     /// keyring written before the field existed opens with `None`.
+    ///
+    /// A binary older than this field does not know it, so if one re-saves
+    /// the keyring the policy is dropped and the client falls back to its
+    /// default (300 s idle unless the app passes another). That loosens a
+    /// policy the user had tightened below the default: it fails open, not
+    /// closed. It needs a downgrade to an older binary on the same home,
+    /// which app stores refuse; the policy is never looser than the
+    /// `dern-session` limits whatever happens.
     pub session_policy: Option<StoredSessionPolicy>,
     /// Last synchronized digests so direct field mutations and profile mutations
     /// stay consistent without breaking existing single-account callers.
