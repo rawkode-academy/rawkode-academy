@@ -18,8 +18,9 @@ const ITEMS_FILE: &str = "zz_dern_items.cue";
 /// Optional registry pin file.
 const SUM_FILE: &str = "cue.mod/sum.cue";
 
-/// Wall-clock time after which isolating a vault's failing items gives up,
-/// so a writer's items cannot stall every member's evaluation.
+/// Wall-clock time after which isolating a vault's failing items quarantines
+/// the ones it has not checked, so a writer's items cannot stall every
+/// member's evaluation.
 const ISOLATION_TIME_BUDGET: Duration = Duration::from_secs(60);
 
 /// Options for CUE evaluation.
@@ -365,9 +366,11 @@ impl CueEvaluator {
     ///
     /// If full evaluation fails, `protected` items are evaluated first; any
     /// unprotected item that fails validation is quarantined with a warning
-    /// instead of breaking the whole vault. The search runs at most
-    /// [`schema::MAX_ISOLATION_EVALUATIONS`] evaluations and for at most a
-    /// minute, failing closed either way.
+    /// instead of breaking the whole vault, including one that makes the
+    /// evaluator fail internally. The search runs at most
+    /// [`schema::MAX_ISOLATION_EVALUATIONS`] evaluations and for about a
+    /// minute; the unprotected items it has not checked by then are
+    /// quarantined unchecked.
     pub fn evaluate_isolated(
         &self,
         module: &ConfigModule,
@@ -377,18 +380,8 @@ impl CueEvaluator {
     ) -> Result<(Evaluated, Vec<String>)> {
         let started = Instant::now();
         schema::evaluate_isolated_with(
-            |trial| {
-                if started.elapsed() >= ISOLATION_TIME_BUDGET {
-                    return Err(Error::port(
-                        "cue evaluator",
-                        format!(
-                            "isolating failing items took longer than {}s",
-                            ISOLATION_TIME_BUDGET.as_secs()
-                        ),
-                    ));
-                }
-                self.evaluate_with_options(module, trial, options)
-            },
+            |trial| self.evaluate_with_options(module, trial, options),
+            || started.elapsed() >= ISOLATION_TIME_BUDGET,
             items,
             protected,
         )
