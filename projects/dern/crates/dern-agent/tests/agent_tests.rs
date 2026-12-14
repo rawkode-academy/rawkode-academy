@@ -1041,6 +1041,39 @@ async fn failed_unlock_attempts_back_off() {
     ));
 }
 
+/// Fails every unlock as a network or PDS sign-in failure would.
+struct UnreachableBackendFactory;
+
+#[async_trait]
+impl AgentBackendFactory for UnreachableBackendFactory {
+    async fn unlock(
+        &self,
+        _method: &UnlockMethod,
+        _profile_did: Option<&str>,
+    ) -> dern_agent::Result<Box<dyn AgentBackend>> {
+        Err(dern_agent::AgentError::Ipc("PDS unreachable".into()))
+    }
+}
+
+#[tokio::test]
+async fn unlock_failures_that_are_not_wrong_credentials_do_not_back_off() {
+    use dern_agent::AgentErrorCode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = AgentServer::with_clipboard_backend(
+        AgentConfig::for_home(dir.path()),
+        Arc::new(ManualClockSource::new(1_700_000_000)),
+        Arc::new(MockClipboardBackend::new()),
+        Arc::new(UnreachableBackendFactory),
+    );
+    for _ in 0..10 {
+        assert!(is_error(
+            &unlock_with(&server, "pw").await,
+            AgentErrorCode::Internal
+        ));
+    }
+}
+
 /// Delegates to [`TestBackendFactory`] but holds each unlock open until the
 /// test releases it, so a lock can arrive while the unlock is in flight.
 struct GatedBackendFactory {
@@ -2164,6 +2197,57 @@ async fn nmh_paired_session_cannot_reach_pairing_codes_or_approvals() {
         panic!("expected Pairing response");
     };
     assert!(!pending[0].confirmed);
+}
+
+#[tokio::test]
+async fn nmh_unlock_guesses_do_not_lock_out_local_unlock() {
+    use dern_agent::AgentErrorCode;
+
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (server, origin) = nmh_test_server(clock);
+    let mut paired = handshake_via_server(&server, &origin).await;
+    confirm_pairing_locally(&server, paired.session_id(), paired.sas_code()).await;
+
+    let mut unlock_over_nmh = async |passphrase: &str| {
+        let wire = paired
+            .seal_request(&AgentRequest::Unlock {
+                method: UnlockMethod::Passphrase {
+                    passphrase: passphrase.into(),
+                },
+                profile_did: None,
+                idle_ttl_secs: None,
+            })
+            .unwrap();
+        let AgentResponse::NmhExchange(reply) = server
+            .handle_request(
+                AgentRequest::NmhExchange {
+                    origin: origin.clone(),
+                    message: wire,
+                },
+                None,
+            )
+            .await
+        else {
+            panic!("expected NmhExchange");
+        };
+        paired.open_response(&reply).unwrap()
+    };
+    for _ in 0..5 {
+        assert!(is_error(
+            &unlock_over_nmh("guess").await,
+            AgentErrorCode::Unauthorized
+        ));
+    }
+    // The extension now has to wait ...
+    assert!(is_error(
+        &unlock_over_nmh("pw").await,
+        AgentErrorCode::ActionDenied
+    ));
+    // ... but the local user does not.
+    assert!(matches!(
+        unlock_with(&server, "pw").await,
+        AgentResponse::Status(status) if status.unlocked
+    ));
 }
 
 async fn pending_pairings(server: &AgentServer) -> Vec<dern_agent::PendingPairing> {

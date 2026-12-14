@@ -34,7 +34,7 @@ use tokio::sync::{Mutex, oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::clipboard::{ClipboardBackend, ConcealedClipboard, DEFAULT_CLIPBOARD_TTL};
-use crate::error::{AgentError, Result};
+use crate::error::{AgentError, AgentErrorCode, Result};
 use crate::ipc::{IpcListener, IpcStream, PeerIdentity, PeerPolicy, socket_path_for_home};
 use crate::nmh::{ExtensionAllowlist, NmhServerSession, validate_extension_origin};
 use crate::protectors::{AgentKeyringStore, AnyAgentProtector};
@@ -1402,6 +1402,25 @@ struct UnlockedRuntime {
     last_tick_wall: SystemTime,
 }
 
+/// Who sent an unlock request, for counting failed attempts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum UnlockCaller {
+    /// Direct local IPC (the CLI or the desktop app).
+    LocalIpc,
+    /// A paired Native Messaging session of this (allowlisted) origin.
+    NativeMessaging(String),
+}
+
+/// Failed unlock attempts from one kind of caller.
+#[derive(Debug, Default)]
+struct UnlockBackoff {
+    /// Attempts that are running or were refused for wrong credentials since
+    /// the last success.
+    attempts: u32,
+    /// Monotonic time before which a new attempt is refused.
+    retry_after: Option<Duration>,
+}
+
 #[derive(Default)]
 struct DaemonState {
     unlocked: Option<UnlockedRuntime>,
@@ -1410,10 +1429,9 @@ struct DaemonState {
     /// Counts every lock, including one that finds the daemon already locked,
     /// so an unlock in flight can tell that a lock arrived while it waited.
     lock_generation: u64,
-    /// Unlock attempts started since the last successful one, from any caller.
-    unlock_attempts: u32,
-    /// Monotonic time before which a new unlock attempt is refused.
-    unlock_retry_after: Option<Duration>,
+    /// Failed unlock attempts and pauses, kept apart for each kind of caller
+    /// so a paired extension that guesses cannot lock out the local user.
+    unlock_backoffs: BTreeMap<UnlockCaller, UnlockBackoff>,
     /// Monotonic times of recent Native Messaging handshakes.
     recent_nmh_hellos: VecDeque<Duration>,
     nmh_sessions: BTreeMap<String, NmhServerSession>,
@@ -1740,6 +1758,7 @@ impl AgentServer {
             ssh_sign_policy: Arc::clone(&self.ssh_sign_policy),
             lock_trigger: self.lock_trigger.clone(),
             state: Arc::clone(&self.state),
+            unlock_caller: UnlockCaller::LocalIpc,
         }
     }
 
@@ -1788,6 +1807,8 @@ struct ServerConnHandles {
     ssh_sign_policy: Arc<dyn SshSignPolicy>,
     lock_trigger: LockTrigger,
     state: Arc<Mutex<DaemonState>>,
+    /// Who the requests on these handles come from.
+    unlock_caller: UnlockCaller,
 }
 
 /// Who asked for an SSH signature: the verified peer, and the process a
@@ -2117,7 +2138,11 @@ impl ServerConnHandles {
                 let (lock_generation_at_start, started_mono, started_wall) = {
                     let mut guard = self.state.lock().await;
                     let now_mono = self.clock.now_mono();
-                    if let Some(retry_after) = guard.unlock_retry_after
+                    let backoff = guard
+                        .unlock_backoffs
+                        .entry(self.unlock_caller.clone())
+                        .or_default();
+                    if let Some(retry_after) = backoff.retry_after
                         && now_mono < retry_after
                     {
                         let wait = retry_after.saturating_sub(now_mono).as_secs().max(1);
@@ -2127,19 +2152,37 @@ impl ServerConnHandles {
                     }
                     // Count the attempt before the backend runs, so guesses
                     // sent in parallel are limited as well.
-                    guard.unlock_attempts = guard.unlock_attempts.saturating_add(1);
-                    guard.unlock_retry_after =
-                        unlock_backoff(guard.unlock_attempts).map(|pause| now_mono + pause);
+                    backoff.attempts = backoff.attempts.saturating_add(1);
+                    backoff.retry_after =
+                        unlock_backoff(backoff.attempts).map(|pause| now_mono + pause);
                     // Dispatch has already applied any pending lock trigger.
                     (guard.lock_generation, now_mono, self.clock.now_wall())
                 };
-                let mut backend = self.factory.unlock(&method, profile_did.as_deref()).await?;
+                let unlocked = self.factory.unlock(&method, profile_did.as_deref()).await;
+                let mut backend = match unlocked {
+                    Ok(backend) => backend,
+                    Err(error) => {
+                        // Only rejected credentials count. A network or PDS
+                        // failure, a missing keyring or a malformed request
+                        // gives back the attempt it took.
+                        if error.code() != AgentErrorCode::Unauthorized {
+                            let mut guard = self.state.lock().await;
+                            if let Some(backoff) =
+                                guard.unlock_backoffs.get_mut(&self.unlock_caller)
+                            {
+                                backoff.attempts = backoff.attempts.saturating_sub(1);
+                                backoff.retry_after = unlock_backoff(backoff.attempts)
+                                    .map(|pause| started_mono + pause);
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
                 let now_mono = self.clock.now_mono();
                 let now_wall = self.clock.now_wall();
                 let status = {
                     let mut guard = self.state.lock().await;
-                    guard.unlock_attempts = 0;
-                    guard.unlock_retry_after = None;
+                    guard.unlock_backoffs.remove(&self.unlock_caller);
                     // A lock trigger raised while the backend was opening may
                     // not have reached the state yet; apply it now.
                     let (trigger_seq, _) = *self.lock_trigger.tx.borrow();
@@ -2647,7 +2690,11 @@ impl ServerConnHandles {
                 "operation is not permitted over browser Native Messaging".into(),
             ));
         }
-        let inner_resp = self.handle_request(inner_req, None).await;
+        let session_handles = ServerConnHandles {
+            unlock_caller: UnlockCaller::NativeMessaging(canonical_origin.to_owned()),
+            ..self.clone()
+        };
+        let inner_resp = session_handles.handle_request(inner_req, None).await;
         let mut guard = self.state.lock().await;
         let sess = guard
             .nmh_sessions
