@@ -322,7 +322,12 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             case "purgePdsAndReset":
                 let confirmDid = args["confirmDid"] as? String ?? ""
                 let wipeLocal = args["wipeLocal"] as? Bool ?? true
-                let s = try await client.purgePdsAndReset(confirmDid: confirmDid, wipeLocal: wipeLocal)
+                let prot = try await buildProtectionFromReauth(args["auth"] as? [String: Any] ?? [:])
+                let s = try await client.purgePdsAndReset(
+                    confirmDid: confirmDid,
+                    protection: prot,
+                    wipeLocal: wipeLocal
+                )
                 if wipeLocal {
                     secureEnclave.deleteStoredKey()
                 }

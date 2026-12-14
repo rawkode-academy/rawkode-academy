@@ -75,7 +75,11 @@ abstract class DernBridge {
 
   // ── PDS purge (danger zone & onboarding reset) ────────────────────────────
   Future<PdsPurgePlan> previewPurgePds();
-  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid);
+  /// Purges the active account's Dern data from its PDS and resets this
+  /// device. The current unlock secret must open the keyring first:
+  /// [reauthPassphrase] for a passphrase-sealed keyring, or a biometric
+  /// unwrap of the device key.
+  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid, {String? reauthPassphrase});
   Future<PdsPurgePlan> previewPurgePdsWithSignIn(String handle);
   Future<PdsPurgeSummary> purgePdsWithSignIn({
     required String handle,

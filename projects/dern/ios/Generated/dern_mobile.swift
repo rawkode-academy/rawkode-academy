@@ -770,10 +770,12 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Permanently deletes all Dern public repo records, owned vault spaces,
      * pairing spaces, and own records in shared spaces for the active
      * account on its PDS after verifying `confirm_did` matches the account
-     * DID, revokes its OAuth session best-effort, and optionally clears the
-     * local keyring profile and Turso database (`wipe_local = true`).
+     * DID and that `protection` (the current passphrase or device key) opens
+     * the local keyring, revokes its OAuth session best-effort, and
+     * optionally clears the local keyring profile and Turso database
+     * (`wipe_local = true`).
      */
-    func purgePdsAndReset(confirmDid: String, wipeLocal: Bool) async throws  -> PdsPurgeSummary
+    func purgePdsAndReset(confirmDid: String, protection: Protection, wipeLocal: Bool) async throws  -> PdsPurgeSummary
     
     /**
      * Reuses a valid pending preview OAuth session for `confirm_did` (or runs
@@ -1575,15 +1577,17 @@ open func previewRevokeDevice(deviceId: String)async throws  -> RevokePreview  {
      * Permanently deletes all Dern public repo records, owned vault spaces,
      * pairing spaces, and own records in shared spaces for the active
      * account on its PDS after verifying `confirm_did` matches the account
-     * DID, revokes its OAuth session best-effort, and optionally clears the
-     * local keyring profile and Turso database (`wipe_local = true`).
+     * DID and that `protection` (the current passphrase or device key) opens
+     * the local keyring, revokes its OAuth session best-effort, and
+     * optionally clears the local keyring profile and Turso database
+     * (`wipe_local = true`).
      */
-open func purgePdsAndReset(confirmDid: String, wipeLocal: Bool)async throws  -> PdsPurgeSummary  {
+open func purgePdsAndReset(confirmDid: String, protection: Protection, wipeLocal: Bool)async throws  -> PdsPurgeSummary  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_purge_pds_and_reset(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(confirmDid),FfiConverterBool.lower(wipeLocal)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(confirmDid),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(wipeLocal)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -13588,7 +13592,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_preview_revoke_device() != 37282) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_and_reset() != 49687) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_and_reset() != 61068) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_with_sign_in() != 15676) {

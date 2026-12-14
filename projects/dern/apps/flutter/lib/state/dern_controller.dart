@@ -959,9 +959,9 @@ class DernController extends ChangeNotifier {
     });
   }
 
-  Future<void> purgePdsAndReset(String confirmDid) async {
+  Future<void> purgePdsAndReset(String confirmDid, {String? reauthPassphrase}) async {
     await _runGuarded(() async {
-      final summary = await _bridge.purgePdsAndReset(confirmDid);
+      final summary = await _bridge.purgePdsAndReset(confirmDid, reauthPassphrase: reauthPassphrase);
       _lastPdsPurge = summary;
       _pdsPurgePlan = null;
       _status = await _bridge.status();

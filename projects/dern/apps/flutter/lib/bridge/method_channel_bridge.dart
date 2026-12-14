@@ -296,9 +296,12 @@ class MethodChannelBridge implements DernBridge {
       PdsPurgePlan.fromJson(await _invokeMap('previewPurgePds'));
 
   @override
-  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid) async =>
+  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid, {String? reauthPassphrase}) async =>
       PdsPurgeSummary.fromJson(
-        await _invokeMap('purgePdsAndReset', <String, dynamic>{'confirmDid': confirmDid}),
+        await _invokeMap('purgePdsAndReset', <String, dynamic>{
+          'confirmDid': confirmDid,
+          'auth': <String, dynamic>{'reauthPassphrase': ?reauthPassphrase},
+        }),
       );
 
   @override

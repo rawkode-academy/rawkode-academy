@@ -756,8 +756,9 @@ class PreviewBridge implements DernBridge {
   }
 
   @override
-  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid) async {
+  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid, {String? reauthPassphrase}) async {
     _requireUnlocked();
+    _requireCurrentSecret(reauthPassphrase);
     if (confirmDid.trim() != _activeDid) {
       throw DernBridgeException(
         'Confirmation DID mismatch: type $_activeDid exactly to purge PDS data.',

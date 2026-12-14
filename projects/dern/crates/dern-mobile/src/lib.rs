@@ -1237,13 +1237,20 @@ impl DernClient {
     /// Permanently deletes all Dern public repo records, owned vault spaces,
     /// pairing spaces, and own records in shared spaces for the active
     /// account on its PDS after verifying `confirm_did` matches the account
-    /// DID, revokes its OAuth session best-effort, and optionally clears the
-    /// local keyring profile and Turso database (`wipe_local = true`).
+    /// DID and that `protection` (the current passphrase or device key) opens
+    /// the local keyring, revokes its OAuth session best-effort, and
+    /// optionally clears the local keyring profile and Turso database
+    /// (`wipe_local = true`).
     pub async fn purge_pds_and_reset(
         &self,
         confirm_did: String,
+        protection: Protection,
         wipe_local: bool,
     ) -> Result<PdsPurgeSummary> {
+        let protection = Zeroizing::new(protection);
+        // The purge cannot be undone, so the unlocked state alone is not
+        // enough: the holder must prove they know the unlock secret.
+        self.reauthenticate(&protection).await?;
         let engine = self.engine().await?;
         let me = engine.identity().did.clone();
         let summary = purge_pds_with_network(engine.network(), &confirm_did).await?;
@@ -3181,7 +3188,19 @@ mod tests {
         // Wrong confirmation DID fails without modifying PDS or local state.
         assert!(
             client
-                .purge_pds_and_reset("did:plc:wrongdid".into(), true)
+                .purge_pds_and_reset("did:plc:wrongdid".into(), prot.clone(), true)
+                .await
+                .is_err()
+        );
+        assert_eq!(client.status().await, DeviceStatus::Unlocked);
+        assert!(client.keyring_path().exists());
+        assert_eq!(state.lock().await.spaces.len(), 3);
+
+        // The right DID with a wrong unlock secret also fails: being unlocked
+        // is not enough for an irreversible purge.
+        assert!(
+            client
+                .purge_pds_and_reset(did_a.into(), pass("wrong"), true)
                 .await
                 .is_err()
         );
@@ -3191,7 +3210,7 @@ mod tests {
 
         // Exact confirmation DID (even with whitespace) purges PDS, revokes session, and wipes local files.
         let purged = client
-            .purge_pds_and_reset(format!("  {did_a}  "), true)
+            .purge_pds_and_reset(format!("  {did_a}  "), prot.clone(), true)
             .await
             .unwrap();
         assert_eq!(purged.did, did_a);

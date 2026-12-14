@@ -173,6 +173,14 @@ void main() {
       did,
     );
     await tester.pumpAndSettle();
+    // The right DID is not enough: the purge also needs the unlock secret.
+    expect(tester.widget<FilledButton>(purgeBtn).onPressed, isNull);
+
+    await tester.enterText(
+      find.byKey(const Key('pds_purge_reauth_field')),
+      'preview-passphrase',
+    );
+    await tester.pumpAndSettle();
     expect(tester.widget<FilledButton>(purgeBtn).onPressed, isNotNull);
 
     await tester.tap(purgeBtn);

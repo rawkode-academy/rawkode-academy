@@ -589,7 +589,7 @@ class WebCompanionBridge implements DernBridge {
   Future<PdsPurgePlan> previewPurgePds() async => throw _unsupported('PDS purge');
 
   @override
-  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid) async =>
+  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid, {String? reauthPassphrase}) async =>
       throw _unsupported('PDS purge');
 
   @override

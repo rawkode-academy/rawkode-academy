@@ -123,7 +123,10 @@ void main() {
       expect(plan.ownSpaceRecordCount, 12);
       expect(plan.isEmpty, isFalse);
 
-      final summary = await bridge.purgePdsAndReset('did:plc:alice1234567890abcdef');
+      final summary = await bridge.purgePdsAndReset(
+        'did:plc:alice1234567890abcdef',
+        reauthPassphrase: 'current passphrase',
+      );
       expect(summary.did, 'did:plc:alice1234567890abcdef');
       expect(summary.deletedPublicRecords, 4);
       expect(summary.deletedSpaceRecords, 12);
@@ -139,6 +142,7 @@ void main() {
       ]);
       expect(calls.last.arguments, <String, dynamic>{
         'confirmDid': 'did:plc:alice1234567890abcdef',
+        'auth': <String, dynamic>{'reauthPassphrase': 'current passphrase'},
       });
     });
 

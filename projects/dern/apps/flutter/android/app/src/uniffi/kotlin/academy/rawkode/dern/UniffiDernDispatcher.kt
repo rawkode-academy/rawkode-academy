@@ -328,7 +328,11 @@ private class UniffiDernDispatcher(
             "purgePdsAndReset" -> {
                 val confirmDid = call.argument<String>("confirmDid") ?: ""
                 val wipeLocal = call.argument<Boolean>("wipeLocal") ?: true
-                val summary = client.purgePdsAndReset(confirmDid, wipeLocal)
+                // Irreversible: the current passphrase or a biometric unwrap
+                // must open the keyring first, not just the unlocked state.
+                val summary = withReauthProtection(argMap(call, "auth")) { prot ->
+                    client.purgePdsAndReset(confirmDid, prot, wipeLocal)
+                }
                 if (wipeLocal) {
                     keystore.deleteStoredKey()
                     app.onAccountReset()

@@ -1424,8 +1424,9 @@ public final class DernAppModel {
     }
 
     /// Permanently deletes all Dern data on the active account's PDS after
-    /// verifying `confirmDid`, revokes its session, and resets local state.
-    public func purgePdsAndReset(confirmDid: String) async {
+    /// verifying `confirmDid` and a fresh Secure Enclave unwrap or
+    /// `passphrase`, revokes its session, and resets local state.
+    public func purgePdsAndReset(confirmDid: String, passphrase: String? = nil) async {
         let trimmed = confirmDid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             errorMessage = "Type your account DID to confirm PDS deletion."
@@ -1437,7 +1438,12 @@ public final class DernAppModel {
         busy = true
         defer { busy = false }
         do {
-            let summary = try await client.purgePdsAndReset(confirmDid: trimmed, wipeLocal: true)
+            let summary = try await withReauthorizedProtection(
+                passphrase: passphrase,
+                reason: "Confirm your identity before deleting your Dern data"
+            ) { protection in
+                try await client.purgePdsAndReset(confirmDid: trimmed, protection: protection, wipeLocal: true)
+            }
             await completeLocalResetAfterPurge(summary: summary)
         } catch is CancellationError {
             // Ignored cleanly.
