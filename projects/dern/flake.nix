@@ -49,7 +49,8 @@
           )
         );
 
-      # Keep in step with apps/flutter/android/app/build.gradle.kts.
+      # Keep in step with apps/android/gradle/libs.versions.toml and
+      # apps/flutter/android/app/build.gradle.kts.
       androidPlatform = "36";
       androidBuildTools = "36.0.0";
       androidNdk = "28.2.13676358";

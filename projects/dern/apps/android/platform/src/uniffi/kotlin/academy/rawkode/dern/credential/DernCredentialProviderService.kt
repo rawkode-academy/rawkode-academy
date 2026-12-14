@@ -31,7 +31,7 @@ import androidx.credentials.provider.PasswordCredentialEntry
 import androidx.credentials.provider.ProviderClearCredentialStateRequest
 import androidx.credentials.provider.PublicKeyCredentialEntry
 import academy.rawkode.dern.DernApplication
-import academy.rawkode.dern.R
+import academy.rawkode.dern.platform.R
 import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.autofill.TrustedBrowsers
 import academy.rawkode.dern.client

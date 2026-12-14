@@ -1,0 +1,13 @@
+/.gradle
+/.kotlin
+/local.properties
+/captures/
+build/
+.cxx/
+# Built by scripts/android.sh.
+/platform/src/main/jniLibs/
+
+# Never commit a signing key.
+key.properties
+**/*.keystore
+**/*.jks

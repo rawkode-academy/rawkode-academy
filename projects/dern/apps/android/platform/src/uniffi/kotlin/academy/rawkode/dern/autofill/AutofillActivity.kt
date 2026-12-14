@@ -22,7 +22,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.DernClipboard
-import academy.rawkode.dern.R
+import academy.rawkode.dern.platform.R
 import academy.rawkode.dern.client
 import academy.rawkode.dern.core.CardEntry
 import academy.rawkode.dern.core.DernClient

@@ -33,7 +33,7 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal class StagedKey(
+class StagedKey(
     val key: ByteArray,
     private val commitFn: () -> Unit,
     private val rollbackFn: () -> Unit,
@@ -60,7 +60,7 @@ internal class StagedKey(
  * helper reusable across [MainActivity], [AutofillActivity],
  * [AutofillSaveActivity], [CredentialCreateActivity], and [CredentialGetActivity].
  */
-internal class AndroidKeystoreWrapper(
+class AndroidKeystoreWrapper(
     private val activity: FragmentActivity,
     dir: File,
 ) {
@@ -799,4 +799,4 @@ internal class AndroidKeystoreWrapper(
 }
 
 /** Where the wrapped key lives, beside the keyring. */
-internal fun keyringDir(context: Context): File = File(context.filesDir, "dern")
+fun keyringDir(context: Context): File = File(context.filesDir, "dern")

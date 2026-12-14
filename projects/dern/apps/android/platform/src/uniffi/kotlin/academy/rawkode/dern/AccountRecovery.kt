@@ -40,7 +40,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Called from the Rust blocking worker. No PRF result enters the Flutter channel. */
-internal class AccountRecovery(private val activity: FragmentActivity) : RecoveryProvider {
+class AccountRecovery(private val activity: FragmentActivity) : RecoveryProvider {
     private val domain = "dern.rawkode.academy"
     private val manager = CredentialManager.create(activity)
     private fun random() = encode(ByteArray(32).also { SecureRandom().nextBytes(it) })

@@ -17,7 +17,7 @@ import java.io.File
 internal fun createNativeRuntime(dataDir: File): DernNativeRuntime =
     UniffiDernNativeRuntime(dataDir)
 
-internal val DernApplication.client: DernClient
+val DernApplication.client: DernClient
     get() = (runtime as UniffiDernNativeRuntime).client
 
 private class UniffiDernNativeRuntime(

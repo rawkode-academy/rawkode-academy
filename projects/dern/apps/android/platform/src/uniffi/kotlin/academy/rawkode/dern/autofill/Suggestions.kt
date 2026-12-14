@@ -23,8 +23,8 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.RequiresApi
 import androidx.autofill.inline.UiVersions
 import androidx.autofill.inline.v1.InlineSuggestionUi
-import academy.rawkode.dern.MainActivity
-import academy.rawkode.dern.R
+import academy.rawkode.dern.MAIN_ACTIVITY_CLASS
+import academy.rawkode.dern.platform.R
 import academy.rawkode.dern.core.CardEntry
 import academy.rawkode.dern.core.IdentityEntry
 import academy.rawkode.dern.core.LoginEntry
@@ -371,7 +371,7 @@ class Suggestions(
         PendingIntent.getActivity(
             context,
             ATTRIBUTION_REQUEST,
-            Intent(context, MainActivity::class.java),
+            Intent().setClassName(context, MAIN_ACTIVITY_CLASS),
             PendingIntent.FLAG_IMMUTABLE,
         )
 

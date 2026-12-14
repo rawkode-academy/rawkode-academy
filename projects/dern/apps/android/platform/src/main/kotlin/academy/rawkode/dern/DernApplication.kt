@@ -19,7 +19,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.File
 
-internal interface DernNativeRuntime {
+/**
+ * The app's launcher activity. Each app that uses this module declares an
+ * activity with this exact class name: the autofill and credential provider
+ * settings, the auto-lock and the notifications all point at it.
+ */
+internal const val MAIN_ACTIVITY_CLASS = "academy.rawkode.dern.MainActivity"
+
+interface DernNativeRuntime {
     fun scheduleSync() {}
     val syncChanges: kotlinx.coroutines.flow.Flow<Unit> get() = kotlinx.coroutines.flow.emptyFlow()
     fun clearAutofillCaches()
@@ -33,7 +40,7 @@ internal interface DernNativeRuntime {
  * Provider service, enforcing bounded auto-lock and instant cache wiping.
  */
 class DernApplication : Application() {
-    internal val runtime: DernNativeRuntime by lazy {
+    val runtime: DernNativeRuntime by lazy {
         createNativeRuntime(File(filesDir, "dern"))
     }
 
@@ -184,7 +191,7 @@ class DernApplication : Application() {
 
         override fun onActivityStarted(activity: Activity) {
             checkAutoLockDeadline()
-            if (activity is MainActivity) {
+            if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
                 mainForegroundCount += 1
                 if (mainForegroundCount == 1) {
                     cancelAutoLock()
@@ -206,7 +213,7 @@ class DernApplication : Application() {
         }
 
         override fun onActivityStopped(activity: Activity) {
-            if (activity is MainActivity) {
+            if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
                 mainForegroundCount = (mainForegroundCount - 1).coerceAtLeast(0)
                 if (mainForegroundCount == 0) {
                     scheduleAutoLock()

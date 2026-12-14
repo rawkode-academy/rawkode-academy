@@ -14,6 +14,7 @@ import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import academy.rawkode.dern.platform.R
 
 /**
  * Short-lived foreground service (`shortService`) active only while the user
@@ -80,7 +81,7 @@ class OAuthKeepAliveService : Service() {
 
     private fun promoteToForeground() {
         ensureNotificationChannel()
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
+        val launchIntent = Intent().setClassName(this, MAIN_ACTIVITY_CLASS).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         val contentIntent = PendingIntent.getActivity(

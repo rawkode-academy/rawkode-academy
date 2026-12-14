@@ -1,0 +1,40 @@
+# Exact versions for every Android module. The Flutter Android build
+# (apps/flutter/android) imports this catalog too, so the shared :platform
+# module builds with the same versions in both builds.
+# flake.nix pins the matching SDK platform: keep compileSdk in step with it.
+
+[versions]
+android-gradle-plugin = "9.3.1"
+kotlin = "2.4.20"
+android-compileSdk = "36"
+android-minSdk = "28"
+androidx-autofill = "1.3.0"
+androidx-biometric = "1.1.0"
+androidx-browser = "1.8.0"
+androidx-core = "1.16.0"
+androidx-credentials = "1.5.0"
+androidx-fragment = "1.8.5"
+androidx-lifecycle = "2.9.1"
+junit = "4.13.2"
+jna = "5.17.0"
+kotlinx-coroutines = "1.10.2"
+org-json = "20250517"
+
+[libraries]
+androidx-autofill = { module = "androidx.autofill:autofill", version.ref = "androidx-autofill" }
+androidx-biometric = { module = "androidx.biometric:biometric", version.ref = "androidx-biometric" }
+androidx-browser = { module = "androidx.browser:browser", version.ref = "androidx-browser" }
+androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "androidx-core" }
+androidx-credentials = { module = "androidx.credentials:credentials", version.ref = "androidx-credentials" }
+androidx-credentials-play-services-auth = { module = "androidx.credentials:credentials-play-services-auth", version.ref = "androidx-credentials" }
+androidx-fragment-ktx = { module = "androidx.fragment:fragment-ktx", version.ref = "androidx-fragment" }
+androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "androidx-lifecycle" }
+jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
+junit = { module = "junit:junit", version.ref = "junit" }
+kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "kotlinx-coroutines" }
+org-json = { module = "org.json:json", version.ref = "org-json" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "android-gradle-plugin" }
+android-library = { id = "com.android.library", version.ref = "android-gradle-plugin" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
