@@ -118,7 +118,7 @@ private class UniffiSoughDispatcher(
             "subscribeFeed" -> {
                 val feedUrl = call.argument<String>("feedUrl") ?: ""
                 val folderIds = call.argument<List<String>>("folderIds") ?: emptyList()
-                subscriptionMap(client.subscribeFeed(feedUrl, folderIds))
+                app.feedRefresh.serially { subscriptionMap(client.subscribeFeed(feedUrl, folderIds)) }
             }
             "updateSubscription" -> {
                 val feedId = call.argument<String>("feedId") ?: ""
@@ -153,14 +153,24 @@ private class UniffiSoughDispatcher(
             "importOpml" -> {
                 val xmlBytes = call.argument<ByteArray>("xmlBytes") ?: ByteArray(0)
                 val refreshAfter = call.argument<Boolean>("refreshAfter") ?: true
-                importResultMap(client.importOpml(xmlBytes, refreshAfter))
+                app.feedRefresh.serially { importResultMap(client.importOpml(xmlBytes, refreshAfter)) }
             }
             "exportOpml" -> client.exportOpml()
             "refreshFeed" -> {
                 val feedId = call.argument<String>("feedId") ?: ""
-                refreshMap(client.refreshFeed(feedId))
+                app.feedRefresh.serially { refreshMap(client.refreshFeed(feedId)) }
             }
-            "refreshAllFeeds" -> refreshMap(client.refreshAllFeeds())
+            "refreshAllFeeds" -> app.feedRefresh.serially {
+                refreshMap(refreshAllFeeds())
+            }
+            "refreshAllFeedsIfStale" -> app.feedRefresh.serially {
+                if (!app.feedRefresh.recentWithin(app.feedRefresh.minutes) ||
+                    client.listSubscriptions().any { it.lastFetchedAt == null }
+                ) {
+                    refreshAllFeeds()
+                }
+                null
+            }
             "listItems" -> {
                 val scope = parseScope(call.argument<String>("scope"))
                 val feedId = call.argument<String>("feedId")
@@ -365,6 +375,11 @@ private class UniffiSoughDispatcher(
         "folders" to p.folders,
         "warnings" to p.warnings,
     )
+
+    private suspend fun refreshAllFeeds(): RefreshSummaryInfo =
+        client.refreshAllFeeds().also {
+            if (it.errors.isEmpty()) app.feedRefresh.recordSuccess()
+        }
 
     private fun refreshMap(r: RefreshSummaryInfo): Map<String, Any?> = mapOf(
         "feedsChecked" to r.feedsChecked.toInt(),

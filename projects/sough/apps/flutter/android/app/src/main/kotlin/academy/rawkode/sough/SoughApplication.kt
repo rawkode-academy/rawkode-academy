@@ -5,6 +5,14 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import java.io.File
 
 class SoughApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        // Restore a chosen cadence if Android dropped the persisted job.
+        runCatching { feedRefresh.reconcile() }
+    }
+
+    internal val feedRefresh by lazy { FeedRefreshScheduler(this) }
+    internal val feedsRefreshed = MutableSharedFlow<Unit>()
     internal val briefings by lazy { AutoBriefings(this) }
     internal val playedEpisodes = MutableSharedFlow<String>()
 

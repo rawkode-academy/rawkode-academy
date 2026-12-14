@@ -21,6 +21,14 @@ class SoughBridgeException implements Exception {
   String toString() => message;
 }
 
+/// Optional Android-only, device-local scheduled feed refresh.
+abstract interface class BackgroundFeedRefreshBridge implements SoughBridge {
+  Future<int> backgroundFeedRefreshMinutes();
+  Future<void> setBackgroundFeedRefreshMinutes(int minutes);
+  Future<void> refreshAllFeedsIfStale();
+  void setBackgroundFeedRefreshListener(void Function()? listener);
+}
+
 /// Abstract bridge between the Sough Flutter UI and either the native Rust
 /// `SoughClient` + Android Media3 service or the local pure-Dart engine.
 abstract class SoughBridge {
