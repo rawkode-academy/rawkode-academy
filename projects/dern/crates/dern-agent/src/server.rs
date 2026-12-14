@@ -1472,7 +1472,7 @@ impl AgentServer {
     /// Signs `data` with the unlocked `#SshKey` matching `key_id` directly on the daemon.
     pub async fn sign_with_key(&self, key_id: &str, data: &[u8], flags: u32) -> Result<Vec<u8>> {
         self.clone_handles()
-            .sign_ssh_raw_by_selector(key_id, data, flags, None)
+            .sign_ssh_raw_by_selector(key_id, data, flags, SshRequester::default())
             .await
     }
 
@@ -1695,7 +1695,7 @@ impl SshAgentBackend for AgentServerSshBackend {
         peer: Option<&PeerIdentity>,
     ) -> Result<Vec<u8>> {
         self.0
-            .sign_ssh_raw_by_blob(public_blob, data, flags, peer)
+            .sign_ssh_raw_by_blob(public_blob, data, flags, SshRequester::direct(peer))
             .await
     }
 }
@@ -1710,6 +1710,23 @@ struct ServerConnHandles {
     ssh_sign_policy: Arc<dyn SshSignPolicy>,
     lock_trigger: LockTrigger,
     state: Arc<Mutex<DaemonState>>,
+}
+
+/// Who asked for an SSH signature: the process itself, or a process served
+/// by a verified relay (`relayed_by`).
+#[derive(Clone, Copy, Default)]
+struct SshRequester<'a> {
+    peer: Option<&'a PeerIdentity>,
+    relayed_by: Option<&'a PeerIdentity>,
+}
+
+impl<'a> SshRequester<'a> {
+    fn direct(peer: Option<&'a PeerIdentity>) -> Self {
+        Self {
+            peer,
+            relayed_by: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1842,10 +1859,15 @@ impl ServerConnHandles {
         selector: &str,
         data: &[u8],
         flags: u32,
-        peer: Option<&PeerIdentity>,
+        requester: SshRequester<'_>,
     ) -> Result<Vec<u8>> {
         let (_id, sig) = self
-            .sign_ssh_common(SshKeyLookup::Selector(selector), data, Some(flags), peer)
+            .sign_ssh_common(
+                SshKeyLookup::Selector(selector),
+                data,
+                Some(flags),
+                requester,
+            )
             .await?;
         Ok(sig)
     }
@@ -1855,14 +1877,14 @@ impl ServerConnHandles {
         public_blob: &[u8],
         data: &[u8],
         flags: u32,
-        peer: Option<&PeerIdentity>,
+        requester: SshRequester<'_>,
     ) -> Result<Vec<u8>> {
         let (_id, sig) = self
             .sign_ssh_common(
                 SshKeyLookup::PublicBlob(public_blob),
                 data,
                 Some(flags),
-                peer,
+                requester,
             )
             .await?;
         Ok(sig)
@@ -1873,7 +1895,7 @@ impl ServerConnHandles {
         lookup: SshKeyLookup<'_>,
         data: &[u8],
         explicit_flags: Option<u32>,
-        peer: Option<&PeerIdentity>,
+        requester: SshRequester<'_>,
     ) -> Result<(SshIdentity, Vec<u8>)> {
         let entries = {
             let mut guard = self.state.lock().await;
@@ -1902,7 +1924,8 @@ impl ServerConnHandles {
             sshsig_namespace: inspect_sshsig_namespace(data),
             flags: effective_flags,
             payload_len: data.len(),
-            peer: peer.cloned(),
+            peer: requester.peer.cloned(),
+            relayed_by: requester.relayed_by.cloned(),
         };
         if !self.ssh_sign_policy.authorize_ssh_sign(&policy_req).await? {
             return Err(AgentError::ActionDenied(
@@ -2240,7 +2263,7 @@ impl ServerConnHandles {
                             SshKeyLookup::Selector(&payload.key_id),
                             &signed_data,
                             None,
-                            peer,
+                            SshRequester::direct(peer),
                         )
                         .await?;
                     let armor = create_ssh_sig_armor(
@@ -2256,7 +2279,7 @@ impl ServerConnHandles {
                             SshKeyLookup::Selector(&payload.key_id),
                             &raw_data,
                             None,
-                            peer,
+                            SshRequester::direct(peer),
                         )
                         .await?;
                     Ok(AgentResponse::SshSign(SshSignResult {
@@ -2268,10 +2291,30 @@ impl ServerConnHandles {
                 key_id,
                 data_b64,
                 flags,
+                requested_by,
             } => {
                 let data = Zeroizing::new(decode_b64_any(&data_b64, "SSH raw sign data")?);
+                // A relay such as the standalone SSH agent proxy names the
+                // process it serves. Only a verified IPC peer may relay, the
+                // relayed process must pass the same peer policy, and both are
+                // shown to the approval policy.
+                let relayed = match (requested_by.as_ref(), peer) {
+                    (Some(forwarded), Some(_)) => {
+                        let requester = forwarded.to_peer_identity()?;
+                        self.config.peer_policy.check(&requester)?;
+                        Some(requester)
+                    }
+                    _ => None,
+                };
+                let requester = match relayed.as_ref() {
+                    Some(requester) => SshRequester {
+                        peer: Some(requester),
+                        relayed_by: peer,
+                    },
+                    None => SshRequester::direct(peer),
+                };
                 let sig = self
-                    .sign_ssh_raw_by_selector(&key_id, &data, flags, peer)
+                    .sign_ssh_raw_by_selector(&key_id, &data, flags, requester)
                     .await?;
                 Ok(AgentResponse::SshSignRaw {
                     signature_b64: BASE64_STD.encode(&sig),

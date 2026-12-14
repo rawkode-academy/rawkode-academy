@@ -11,8 +11,74 @@ use dern_core::ports::IndexedItemMeta;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::error::AgentErrorCode;
+use crate::error::{AgentError, AgentErrorCode};
+use crate::ipc::PeerIdentity;
 use crate::ssh::SshIdentity;
+
+/// Longest forwarded executable path the agent accepts, in bytes.
+const MAX_FORWARDED_EXECUTABLE_BYTES: usize = 4096;
+
+/// Longest forwarded process name the agent accepts, in bytes.
+const MAX_FORWARDED_PROCESS_NAME_BYTES: usize = 256;
+
+/// Process that asked a relay, such as the standalone SSH agent proxy, to
+/// make a request.
+///
+/// The relay reports it and the agent cannot verify it, so the agent checks
+/// it against its peer policy and shows it beside the verified relay.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForwardedPeer {
+    /// Process ID of the requester, if known.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Executable path of the requester, if known.
+    #[serde(default)]
+    pub executable: Option<String>,
+    /// Command name of the requester, if known.
+    #[serde(default)]
+    pub process_name: Option<String>,
+}
+
+impl ForwardedPeer {
+    /// Describes `peer` for forwarding to the agent.
+    #[must_use]
+    pub fn from_peer(peer: &PeerIdentity) -> Self {
+        Self {
+            pid: peer.pid,
+            executable: peer
+                .executable
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            process_name: peer.process_name.clone(),
+        }
+    }
+
+    /// Converts a forwarded requester into a [`PeerIdentity`], refusing
+    /// control characters (which could forge an approval prompt) and
+    /// oversized fields.
+    pub(crate) fn to_peer_identity(&self) -> crate::error::Result<PeerIdentity> {
+        fn checked(value: Option<&String>, limit: usize) -> crate::error::Result<Option<String>> {
+            match value {
+                Some(text) if text.is_empty() || text.len() > limit => Err(
+                    AgentError::InvalidRequest("forwarded requester field out of bounds".into()),
+                ),
+                Some(text) if text.chars().any(char::is_control) => Err(
+                    AgentError::InvalidRequest("forwarded requester has control characters".into()),
+                ),
+                other => Ok(other.cloned()),
+            }
+        }
+        Ok(PeerIdentity {
+            uid: None,
+            gid: None,
+            pid: self.pid,
+            executable: checked(self.executable.as_ref(), MAX_FORWARDED_EXECUTABLE_BYTES)?
+                .map(std::path::PathBuf::from),
+            process_name: checked(self.process_name.as_ref(), MAX_FORWARDED_PROCESS_NAME_BYTES)?,
+        })
+    }
+}
 
 /// Reason the agent daemon locked or cleared unlocked memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1148,6 +1214,10 @@ pub enum AgentRequest {
         /// `OpenSSH` wire signature flags.
         #[serde(default)]
         flags: u32,
+        /// Process a relay (the standalone SSH agent proxy) asks on behalf
+        /// of. Honoured only from a verified IPC peer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<ForwardedPeer>,
     },
     /// Relayed E2E-encrypted Native Messaging frame from `dern-nmh`.
     NmhExchange {
@@ -1322,6 +1392,7 @@ impl Zeroize for AgentRequest {
                 key_id,
                 data_b64,
                 flags,
+                requested_by: _,
             } => {
                 key_id.zeroize();
                 data_b64.zeroize();

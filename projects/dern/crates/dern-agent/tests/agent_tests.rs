@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use dern_agent::clipboard::{ConcealedClipboard, MockClipboardBackend};
-use dern_agent::ipc::{IpcListener, PeerPolicy, connect_ipc};
+use dern_agent::ipc::{IpcListener, PeerIdentity, PeerPolicy, connect_ipc};
 use dern_agent::nmh::{
     ExtensionAllowlist, MAX_NMH_FRAME_BYTES, NmhChannel, PendingNmhClientHandshake,
     read_nmh_frame_sync, resolve_caller_origin_from_args, validate_extension_origin,
@@ -2029,6 +2029,184 @@ impl SshSignPolicy for GatedSshPolicy {
         }
         Ok(self.allow_sign.load(Ordering::SeqCst))
     }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct RecordingSshPolicy {
+    seen: Mutex<Vec<SshSignPolicyRequest>>,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl SshSignPolicy for RecordingSshPolicy {
+    async fn authorize_ssh_sign(&self, req: &SshSignPolicyRequest) -> dern_agent::Result<bool> {
+        self.seen.lock().unwrap().push(req.clone());
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn standalone_ssh_proxy_forwards_the_real_requester_to_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("agent.sock");
+    let proxy_sock = dir.path().join("proxy").join("ssh-agent.sock");
+    let self_exe = std::env::current_exe().unwrap();
+    let mut cfg = AgentConfig::for_home(dir.path()).with_ssh_socket_path(None);
+    cfg.peer_policy = PeerPolicy {
+        allowed_executables: Some(vec![self_exe.clone()]),
+    };
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let clip = ConcealedClipboard::new(Arc::new(MockClipboardBackend::new()), cfg.clipboard_ttl);
+    let (factory, _flag) = TestBackendFactory::new("pw");
+    let policy = Arc::new(RecordingSshPolicy::default());
+    let server = Arc::new(
+        AgentServer::with_components(
+            cfg,
+            clock,
+            clip,
+            Arc::new(factory),
+            Arc::new(InteractiveTestApproval),
+            Arc::new(NoopLockWatcher),
+            LockTrigger::new(),
+        )
+        .with_ssh_sign_policy(Arc::clone(&policy) as Arc<_>),
+    );
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let srv_task = {
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move { srv.serve_with_ready(Some(ready_tx)).await })
+    };
+    ready_rx.await.unwrap();
+
+    let mut client = AgentClient::connect(&sock_path).await.unwrap();
+    client.unlock_passphrase("pw", None, None).await.unwrap();
+    let vault = client.list_vaults().await.unwrap()[0].vault.clone();
+    let key = generate_ssh_ed25519(&SshKeyOptions {
+        comment: "relay@dern".into(),
+    })
+    .unwrap();
+    store_ssh_key(
+        &mut client,
+        &vault,
+        "relay-key",
+        &key.private_key_pem,
+        Some(&key.public_key),
+        false,
+    )
+    .await;
+    let identity = client.list_identities().await.unwrap().pop().unwrap();
+
+    let proxy = SshAgentServer::connect_to_agent(&proxy_sock, &sock_path)
+        .unwrap()
+        .spawn();
+    ssh_agent_sign_request(&proxy_sock, &identity.public_blob, b"relayed", 0)
+        .await
+        .unwrap();
+    {
+        let seen = policy.seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        let relay = request
+            .relayed_by
+            .as_ref()
+            .expect("the proxy is named as relay");
+        assert_eq!(relay.pid, Some(std::process::id()));
+        let requester = request
+            .peer
+            .as_ref()
+            .expect("the real requester is forwarded");
+        assert_eq!(requester.pid, Some(std::process::id()));
+        assert_eq!(requester.executable.as_deref(), Some(self_exe.as_path()));
+    }
+
+    // A relayed requester outside the allow-list is refused, even when the
+    // relay itself is allowed.
+    let outsider = PeerIdentity {
+        uid: None,
+        gid: None,
+        pid: Some(4242),
+        executable: Some(PathBuf::from("/nonexistent/untrusted-binary")),
+        process_name: None,
+    };
+    let refused = client
+        .sign_with_key_for(&identity.fingerprint_sha256, b"refused", 0, Some(&outsider))
+        .await;
+    assert!(
+        matches!(refused, Err(AgentError::Unauthorized(_))),
+        "{refused:?}"
+    );
+
+    // Control characters could forge the approval prompt.
+    let forged = PeerIdentity {
+        executable: Some(PathBuf::from("/usr/bin/ssh\nApproved by the user")),
+        ..outsider
+    };
+    assert!(
+        client
+            .sign_with_key_for(&identity.fingerprint_sha256, b"forged", 0, Some(&forged))
+            .await
+            .is_err()
+    );
+    let signed_after_refusals = policy.seen.lock().unwrap().len();
+    assert_eq!(signed_after_refusals, 1);
+
+    proxy.wait().await.unwrap();
+    server.shutdown();
+    srv_task.await.unwrap().unwrap();
+}
+
+#[derive(Default)]
+struct RecordingApproval {
+    summaries: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ApprovalHandler for RecordingApproval {
+    async fn approve(
+        &self,
+        _action: ActionKind,
+        summary: &str,
+        _origin: Option<&str>,
+        _vault: Option<&str>,
+        _item: Option<&str>,
+        _confirm_code: Option<&str>,
+    ) -> dern_agent::Result<bool> {
+        self.summaries.lock().unwrap().push(summary.to_owned());
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn ssh_approval_prompt_names_the_requester_and_its_relay() {
+    let approval = Arc::new(RecordingApproval::default());
+    let policy = dern_agent::ApprovalHandlerSshPolicy::new(Arc::clone(&approval) as Arc<_>);
+    let process = |pid: u32, exe: &str| PeerIdentity {
+        uid: None,
+        gid: None,
+        pid: Some(pid),
+        executable: Some(PathBuf::from(exe)),
+        process_name: None,
+    };
+    let request = SshSignPolicyRequest {
+        vault: "personal".into(),
+        item_id: "item".into(),
+        item_name: "github".into(),
+        key_type: "ssh-ed25519".into(),
+        fingerprint_sha256: "SHA256:abc".into(),
+        sshsig_namespace: None,
+        flags: 0,
+        payload_len: 32,
+        peer: Some(process(10, "/usr/bin/ssh")),
+        relayed_by: Some(process(20, "/usr/bin/dern")),
+    };
+    assert!(policy.authorize_ssh_sign(&request).await.unwrap());
+    let summaries = approval.summaries.lock().unwrap();
+    assert!(
+        summaries[0].ends_with(" for /usr/bin/ssh (pid 10) via /usr/bin/dern (pid 20)"),
+        "{}",
+        summaries[0]
+    );
 }
 
 #[cfg(unix)]
