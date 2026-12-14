@@ -719,6 +719,7 @@ internal fun renderUnlockSheet(
     client: DernClient,
     scope: CoroutineScope,
     reason: String?,
+    promptAutomatically: Boolean = true,
     onUnlocked: () -> Unit,
 ) {
     val activity = scaffold.activity
@@ -774,7 +775,7 @@ internal fun renderUnlockSheet(
             }
             container.addView(errorLabel)
             container.addView(unlockBtn)
-            triggerBiometric()
+            if (promptAutomatically) triggerBiometric()
         } else {
             lateinit var passphraseInput: InputFieldHandle
             lateinit var submitBtn: Button
