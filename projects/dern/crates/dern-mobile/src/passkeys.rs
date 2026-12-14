@@ -238,11 +238,17 @@ impl DernClient {
         protection: Protection,
         acknowledged_risk: bool,
     ) -> Result<String> {
-        let (auth, _) = self
-            .authorize_export(ExportFormat::FidoCxf, protection, acknowledged_risk)
-            .await?;
-        let engine = self.engine().await?;
-        let json = export_passkeys_cxf_with(engine.as_ref(), vault.as_deref(), true, &auth).await?;
+        let started = self.lock_generation.start();
+        let json = async {
+            let (auth, _) = self
+                .authorize_export(ExportFormat::FidoCxf, protection, acknowledged_risk)
+                .await?;
+            let engine = self.engine().await?;
+            export_passkeys_cxf_with(engine.as_ref(), vault.as_deref(), true, &auth).await
+        }
+        .await;
+        // Copied out of its wiped buffer only once no lock ran meanwhile.
+        let json = self.release(started, json).await?;
         Ok((*json).clone())
     }
 

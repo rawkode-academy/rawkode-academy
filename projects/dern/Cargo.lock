@@ -1377,6 +1377,7 @@ dependencies = [
  "dern-core",
  "dern-cue",
  "dern-import",
+ "dern-mobile",
  "dern-pairing",
  "dern-session",
  "dern-store",

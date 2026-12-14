@@ -238,7 +238,7 @@ impl DernClient {
         include_archived: bool,
     ) -> Result<WatchtowerReportInfo> {
         let (engine, oauth_sessions) = {
-            let guard = self.unlocked.lock().await;
+            let guard = self.unlocked_guard().await;
             let unlocked = guard.as_ref().ok_or_else(crate::locked)?;
             let sessions = unlocked
                 .contents
@@ -327,9 +327,17 @@ impl DernClient {
         record_in_history: bool,
     ) -> Result<GeneratedSecretInfo> {
         let req = to_generator_request(params)?;
+        if record_in_history && self.session.is_some() {
+            // A client that owns its session says so rather than silently
+            // leaving the value out of the history the user asked for.
+            let guard = self.unlocked_guard().await;
+            if guard.is_none() {
+                return Err(crate::locked());
+            }
+        }
         let out = generate(&req)?;
         if record_in_history {
-            let guard = self.unlocked.lock().await;
+            let guard = self.unlocked_guard().await;
             if let Some(unlocked) = guard.as_ref() {
                 let id = hex(&random::<16>());
                 let entry = GeneratorHistoryEntry::new(
@@ -363,11 +371,17 @@ impl DernClient {
     /// Lists locally generated secrets from encrypted Turso history (newest
     /// first, auto-pruned past 30 days).
     pub async fn generator_history(&self, limit: Option<u32>) -> Result<Vec<GeneratorHistoryInfo>> {
-        let engine = self.engine().await?;
-        let rows = engine
-            .trust()
-            .generated_history(SystemClock.now(), limit.map(|l| l as usize))
-            .await?;
+        let started = self.lock_generation.start();
+        let rows = async {
+            let engine = self.engine().await?;
+            Ok(engine
+                .trust()
+                .generated_history(SystemClock.now(), limit.map(|l| l as usize))
+                .await?)
+        }
+        .await;
+        // Copied out of the stored rows only once no lock ran meanwhile.
+        let rows = self.release(started, rows).await?;
         Ok(rows
             .into_iter()
             .map(|r| GeneratorHistoryInfo {
