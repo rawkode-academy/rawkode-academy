@@ -135,7 +135,13 @@ class AndroidKeystoreWrapper(
         }
     }
 
-    suspend fun unwrap(): ByteArray {
+    /**
+     * Unwraps the stored device key after a fresh user verification. Both
+     * key kinds prompt on every call. [title] and [subtitle] tell the user
+     * what the prompt authorises (unlocking, or the operation a
+     * re-authentication is for).
+     */
+    suspend fun unwrap(title: String = UNLOCK_TITLE, subtitle: String? = null): ByteArray {
         if (!file.exists()) {
             throw IllegalStateException("Keystore key missing.")
         }
@@ -144,9 +150,9 @@ class AndroidKeystoreWrapper(
         val secretKey = keyStore().getKey(envelope.alias, null) as? SecretKey
             ?: throw IllegalStateException("Keystore key missing.")
         return if (envelope.timeBoundAuth) {
-            unwrapTimeBound(secretKey, envelope)
+            unwrapTimeBound(secretKey, envelope, title, subtitle)
         } else {
-            unwrapAuthPerOp(secretKey, envelope)
+            unwrapAuthPerOp(secretKey, envelope, title, subtitle)
         }
     }
 
@@ -333,10 +339,12 @@ class AndroidKeystoreWrapper(
     private suspend fun unwrapTimeBound(
         secretKey: SecretKey,
         envelope: WrappedEnvelope,
+        title: String,
+        subtitle: String?,
     ): ByteArray {
         authenticateWithoutCrypto(
-            title = "Unlock Dern",
-            subtitle = null,
+            title = title,
+            subtitle = subtitle,
             biometricOnly = envelope.biometricOnly,
         )
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -359,6 +367,8 @@ class AndroidKeystoreWrapper(
     private suspend fun unwrapAuthPerOp(
         secretKey: SecretKey,
         envelope: WrappedEnvelope,
+        title: String,
+        subtitle: String?,
     ): ByteArray {
         repeat(2) { attempt ->
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -367,13 +377,13 @@ class AndroidKeystoreWrapper(
             } catch (e: KeyPermanentlyInvalidatedException) {
                 throw IllegalStateException("Biometrics changed and invalidated this device key.", e)
             } catch (_: UserNotAuthenticatedException) {
-                return unwrapTimeBound(secretKey, envelope)
+                return unwrapTimeBound(secretKey, envelope, title, subtitle)
             }
             try {
                 return authenticate(
                     cipher = cipher,
-                    title = "Unlock Dern",
-                    subtitle = null,
+                    title = title,
+                    subtitle = subtitle,
                     biometricOnly = envelope.biometricOnly,
                 ).doFinal(envelope.sealed)
             } catch (e: CancellationException) {
@@ -766,6 +776,8 @@ class AndroidKeystoreWrapper(
     }
 
     companion object {
+        /** The prompt title of a plain unlock. */
+        const val UNLOCK_TITLE = "Unlock Dern"
         private const val KEYSTORE = "AndroidKeyStore"
         private const val LEGACY_ALIAS = "dern-keyring"
         private const val ALIAS_PREFIX = "dern-keyring-v2"
