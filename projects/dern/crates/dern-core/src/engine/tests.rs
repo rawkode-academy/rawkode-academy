@@ -5011,6 +5011,20 @@ async fn replacing_recovery_passkeys_survives_vaults_it_cannot_rotate() {
         vec![&team]
     );
     assert!(alice.open_vault(&personal).await.unwrap().epoch() > epoch);
+    // Only the new root's recovery envelopes are left, so the retired
+    // passkey cannot open the old root's seed either.
+    let root = alice.verified_account(did).await.unwrap().root;
+    let current = crate::recovery_prf::RecoverySet::rkey(&root);
+    let mut recovery_records = 0;
+    net.tamper_quietly(&personal, did, |records| {
+        for (collection, rkey) in records.keys() {
+            if collection == nsid::PASSKEY_RECOVERY {
+                assert_eq!(rkey, &current);
+                recovery_records += 1;
+            }
+        }
+    });
+    assert_eq!(recovery_records, 1);
     assert!(
         recover(0).await.is_err(),
         "the retired passkey no longer recovers the account"

@@ -335,12 +335,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             self.recovery_edit(rp).await?.check_revision(revision)?;
         }
         let record = self.rotate_root_key(old, &next).await?;
+        let mut rotated = Vec::new();
+        let mut failed = Vec::new();
+        if let Err(e) = self.delete_superseded_recovery(&personal, &root).await {
+            failed.push((
+                personal.clone(),
+                format!("superseded recovery envelopes were not deleted: {e}"),
+            ));
+        }
         let mut vaults = self.list_vaults().await?;
         if !vaults.contains(&personal) {
             vaults.push(personal);
         }
-        let mut rotated = Vec::new();
-        let mut failed = Vec::new();
         // Vaults another account owns are rotated by their owner; the new
         // account key was wrapped into them by `rotate_root_key`.
         for vault in vaults.into_iter().filter(|v| v.authority() == did) {
@@ -360,6 +366,37 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             rotated,
             failed,
         })
+    }
+
+    /// Deletes the recovery envelopes of every root but `root`. A retired
+    /// credential still opens the envelopes of the roots it protected, and
+    /// with them the old root's seed, which could sign a forked rotation for
+    /// peers that still pin that root.
+    async fn delete_superseded_recovery(
+        &self,
+        personal: &VaultRef,
+        root: &VerifyingKey,
+    ) -> Result<()> {
+        let current = RecoverySet::rkey(root);
+        let generations = format!("{current}.");
+        let snapshot = self.net.snapshot(personal, None).await?;
+        let superseded: Vec<String> = snapshot
+            .repos
+            .iter()
+            .filter(|repo| repo.did == self.me.did)
+            .flat_map(|repo| &repo.records)
+            .filter(|rec| {
+                rec.collection == nsid::PASSKEY_RECOVERY
+                    && rec.rkey != current
+                    && !rec.rkey.starts_with(&generations)
+            })
+            .map(|rec| rec.rkey.clone())
+            .collect();
+        for rkey in superseded {
+            self.delete_record(personal, nsid::PASSKEY_RECOVERY, &rkey)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn recover_with_account(
