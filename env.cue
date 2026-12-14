@@ -209,8 +209,14 @@ vcs: "cuenv-skills": {
 	path:      ".agents/skills/cuenv"
 }
 
-env: {
-	environment: production: {
+// A project that needs nothing from the repository's shared environment (the
+// Cloudflare account, the Terraform workspace and the projects/ 1Password
+// references) sets _ownEnvironment, so `-e production` resolves only what the
+// project declares itself.
+_ownEnvironment?: true
+
+if _ownEnvironment == _|_ {
+	env: environment: production: {
 		CLOUDFLARE_ACCOUNT_ID: "0aeb879de8e3cdde5fb3d413025222ce"
 		TF_WORKSPACE:          "production"
 	}
