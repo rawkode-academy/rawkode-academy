@@ -8,6 +8,11 @@ import 'privacy_shield_overlay.dart';
 /// Tracks the root navigator's routes so that locking can dismiss every
 /// screen pushed above the application shell.
 class SessionRouteObserver extends NavigatorObserver {
+  /// Route name for screens that hold no decrypted vault state and must
+  /// outlive a reset to not set up, such as the PDS purge sheet that shows
+  /// what the purge deleted. Locking still removes them.
+  static const String keptOnResetRouteName = 'dern/kept-on-reset';
+
   final List<Route<dynamic>> _routes = <Route<dynamic>>[];
 
   @override
@@ -39,11 +44,20 @@ class SessionRouteObserver extends NavigatorObserver {
 
   /// Removes, without a transition, every route above the first one. Pushed
   /// screens (item editors, settings pages, dialogs, sheets) hold decrypted
-  /// state and must not outlive the unlocked session.
-  void removeRoutesAboveFirst() {
+  /// state and must not outlive the unlocked session. With
+  /// [keepRoutesKeptOnReset], routes named [keptOnResetRouteName] stay.
+  void removeRoutesAboveFirst({bool keepRoutesKeptOnReset = false}) {
     final navigator = this.navigator;
     if (navigator == null) return;
-    final above = _routes.where((route) => !route.isFirst).toList().reversed;
+    final above = _routes
+        .where((route) => !route.isFirst)
+        .where(
+          (route) =>
+              !keepRoutesKeptOnReset ||
+              route.settings.name != keptOnResetRouteName,
+        )
+        .toList()
+        .reversed;
     for (final route in above) {
       if (route.navigator == navigator) {
         navigator.removeRoute(route);
@@ -106,10 +120,19 @@ class _SessionGateState extends State<SessionGate> {
     _wasUnlocked = unlocked;
   }
 
+  void _removeRoutesForCurrentStatus() {
+    // A reset to not set up (for example after a PDS purge) has already
+    // wiped every decrypted value, so screens that only report on the reset
+    // may stay. A lock removes everything.
+    widget.routes.removeRoutesAboveFirst(
+      keepRoutesKeptOnReset: widget.controller.status == DeviceStatus.notSetUp,
+    );
+  }
+
   void _dismissRoutesAboveShell() {
     final phase = SchedulerBinding.instance.schedulerPhase;
     if (phase != SchedulerPhase.persistentCallbacks) {
-      widget.routes.removeRoutesAboveFirst();
+      _removeRoutesForCurrentStatus();
       return;
     }
     // Navigator changes are not allowed mid-build: keep everything covered
@@ -118,7 +141,7 @@ class _SessionGateState extends State<SessionGate> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (widget.controller.status != DeviceStatus.unlocked) {
-        widget.routes.removeRoutesAboveFirst();
+        _removeRoutesForCurrentStatus();
       }
       setState(() => _dismissPending = false);
     });

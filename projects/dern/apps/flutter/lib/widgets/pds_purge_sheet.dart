@@ -6,6 +6,7 @@ import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
 import 'oauth_pending_card.dart';
+import 'session_gate.dart';
 
 /// Modal sheet guiding the user through inspecting a [PdsPurgePlan] and
 /// typing the exact target DID before deleting Dern records from the PDS.
@@ -28,6 +29,11 @@ class PdsPurgeSheet extends StatefulWidget {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
+      // The sheet holds no vault secrets and must stay open after a purge
+      // resets the device, so the user sees what was deleted.
+      routeSettings: const RouteSettings(
+        name: SessionRouteObserver.keptOnResetRouteName,
+      ),
       builder: (_) => PdsPurgeSheet(controller: controller, withSignIn: withSignIn),
     );
   }

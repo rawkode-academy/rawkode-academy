@@ -1,7 +1,11 @@
+import 'dart:async';
+
+import 'package:dern/bridge/models.dart';
 import 'package:dern/bridge/preview_bridge.dart';
 import 'package:dern/main.dart';
 import 'package:dern/screens/lock_screen.dart';
 import 'package:dern/state/dern_controller.dart';
+import 'package:dern/widgets/pds_purge_sheet.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -22,15 +26,28 @@ Future<DernController> _pumpUnlockedApp(WidgetTester tester) async {
   return ctrl;
 }
 
-Future<void> _pushDecryptedScreen(WidgetTester tester) async {
+Future<BuildContext> _pushDecryptedScreen(WidgetTester tester) async {
   final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+  late BuildContext pushedContext;
   navigator.push(
     MaterialPageRoute<void>(
-      builder: (_) => const Scaffold(body: Text('decrypted-secret-value')),
+      builder: (context) {
+        pushedContext = context;
+        return const Scaffold(body: Text('decrypted-secret-value'));
+      },
     ),
   );
   await tester.pumpAndSettle();
   expect(find.text('decrypted-secret-value'), findsOneWidget);
+  return pushedContext;
+}
+
+Future<void> _openPurgeSheet(WidgetTester tester, DernController ctrl) async {
+  final context = await _pushDecryptedScreen(tester);
+  unawaited(PdsPurgeSheet.show(context, controller: ctrl, withSignIn: false));
+  await tester.pumpAndSettle();
+  expect(find.byType(PdsPurgeSheet), findsOneWidget);
+  expect(ctrl.pdsPurgePlan, isNotNull);
 }
 
 void main() {
@@ -83,5 +100,36 @@ void main() {
       expect(find.text('decrypted-secret-value'), findsOneWidget);
       expect(find.byType(LockScreen), findsNothing);
     });
+    testWidgets('a purge that resets the device keeps its summary sheet open', (tester) async {
+      final ctrl = await _pumpUnlockedApp(tester);
+      // The preview workspace has two profiles: purge the first so that
+      // purging the last one resets the device to not set up.
+      await ctrl.previewPurgePds();
+      await ctrl.purgePdsAndReset(ctrl.pdsPurgePlan!.did);
+      expect(ctrl.status, DeviceStatus.unlocked);
+      await tester.pumpAndSettle();
+
+      await _openPurgeSheet(tester, ctrl);
+      await ctrl.purgePdsAndReset(ctrl.pdsPurgePlan!.did);
+      await tester.pumpAndSettle();
+
+      expect(ctrl.status, DeviceStatus.notSetUp);
+      expect(find.byType(PdsPurgeSheet), findsOneWidget);
+      expect(find.textContaining('Deleted '), findsOneWidget);
+      expect(find.text('decrypted-secret-value'), findsNothing);
+    });
+
+    testWidgets('locking still removes the purge sheet', (tester) async {
+      final ctrl = await _pumpUnlockedApp(tester);
+      await _openPurgeSheet(tester, ctrl);
+
+      await ctrl.lock();
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PdsPurgeSheet), findsNothing);
+      expect(find.text('decrypted-secret-value'), findsNothing);
+      expect(find.byType(LockScreen), findsOneWidget);
+    });
+
   });
 }
