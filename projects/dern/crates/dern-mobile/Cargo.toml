@@ -30,6 +30,7 @@ dern-core.workspace = true
 dern-cue.workspace = true
 dern-import.workspace = true
 dern-pairing.workspace = true
+dern-session.workspace = true
 dern-store.workspace = true
 dern-watchtower.workspace = true
 hmac.workspace = true

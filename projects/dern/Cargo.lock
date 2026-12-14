@@ -1377,6 +1377,7 @@ dependencies = [
  "dern-cue",
  "dern-import",
  "dern-pairing",
+ "dern-session",
  "dern-store",
  "dern-watchtower",
  "futures-util",

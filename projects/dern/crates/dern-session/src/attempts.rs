@@ -119,14 +119,31 @@ pub struct AttemptLimiter<S> {
     /// The highest count this limiter has seen, so deleting the store does
     /// not reset it while the limiter lives.
     floor: Mutex<Option<AttemptRecord>>,
+    /// Whether the floor is kept at all.
+    keeps_floor: bool,
 }
 
 impl<S: AttemptStore> AttemptLimiter<S> {
-    /// A limiter over `store`, with an empty in-memory floor.
+    /// A limiter over `store`, with an empty in-memory floor. A facade
+    /// keeps one for the life of the process, so deleting the store does
+    /// not reset the count.
     pub fn new(store: S) -> Self {
         Self {
             store,
             floor: Mutex::new(None),
+            keeps_floor: true,
+        }
+    }
+
+    /// A limiter that trusts `store` alone, for a facade that makes a new
+    /// limiter for every attempt and so could not keep a floor anyway. This
+    /// is how `dern-mobile` counted before it held one limiter for the
+    /// process; it is not weaker than that.
+    pub fn without_floor(store: S) -> Self {
+        Self {
+            store,
+            floor: Mutex::new(None),
+            keeps_floor: false,
         }
     }
 
@@ -190,7 +207,9 @@ impl<S: AttemptStore> AttemptLimiter<S> {
     }
 
     fn write(&self, record: AttemptRecord) {
-        *self.floor_guard() = Some(record);
+        if self.keeps_floor {
+            *self.floor_guard() = Some(record);
+        }
         self.store.save(&record);
     }
 
@@ -316,6 +335,21 @@ mod tests {
             attempts.store().load().map(|r| r.failures()),
             Some(FREE_ATTEMPTS + 2)
         );
+    }
+
+    #[test]
+    fn without_a_floor_the_store_alone_counts() {
+        let now = Moment {
+            wall: 1_700_000_000,
+            boot: Some(5_000),
+        };
+        let attempts = AttemptLimiter::without_floor(MemoryAttemptStore::default());
+        for _ in 0..FREE_ATTEMPTS {
+            attempts.record_failure(now);
+        }
+        assert_eq!(attempts.wait_remaining(now), FIRST_DELAY_SECS);
+        attempts.store().clear();
+        assert_eq!(attempts.wait_remaining(now), 0);
     }
 
     #[test]
