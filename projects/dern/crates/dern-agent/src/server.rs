@@ -1344,6 +1344,9 @@ struct DaemonState {
     unlocked: Option<UnlockedRuntime>,
     last_lock_reason: Option<LockReason>,
     last_trigger_seq: u64,
+    /// Counts every lock, including one that finds the daemon already locked,
+    /// so an unlock in flight can tell that a lock arrived while it waited.
+    lock_generation: u64,
     nmh_sessions: BTreeMap<String, NmhServerSession>,
     shutdown: bool,
 }
@@ -1508,6 +1511,7 @@ impl AgentServer {
         if let Some(mut rt) = guard.unlocked.take() {
             rt.backend.zeroize_and_clear();
         }
+        guard.lock_generation = guard.lock_generation.wrapping_add(1);
         guard.last_lock_reason = Some(reason);
         let _ = clipboard.wipe_now();
     }
@@ -2041,11 +2045,30 @@ impl ServerConnHandles {
                         Duration::from_secs(s)
                     }
                 });
-                let backend = self.factory.unlock(&method, profile_did.as_deref()).await?;
+                // Dispatch has already applied any pending lock trigger.
+                let lock_generation_at_start = self.state.lock().await.lock_generation;
+                let mut backend = self.factory.unlock(&method, profile_did.as_deref()).await?;
                 let now_mono = self.clock.now_mono();
                 let now_wall = self.clock.now_wall();
                 let status = {
                     let mut guard = self.state.lock().await;
+                    // A lock trigger raised while the backend was opening may
+                    // not have reached the state yet; apply it now.
+                    let (trigger_seq, _) = *self.lock_trigger.tx.borrow();
+                    if trigger_seq != guard.last_trigger_seq {
+                        AgentServer::check_auto_lock_state(
+                            &mut guard,
+                            self.clock.as_ref(),
+                            &self.clipboard,
+                            &self.lock_trigger,
+                        );
+                    }
+                    if guard.shutdown || guard.lock_generation != lock_generation_at_start {
+                        // The user (or the OS) locked while this unlock was
+                        // in flight. The lock wins: never install the backend.
+                        backend.zeroize_and_clear();
+                        return Err(AgentError::Locked);
+                    }
                     if let Some(mut old) = guard.unlocked.take() {
                         old.backend.zeroize_and_clear();
                     }

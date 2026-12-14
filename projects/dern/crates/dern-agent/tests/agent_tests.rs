@@ -968,6 +968,118 @@ async fn lock_trigger_and_logind_parsing_immediately_lock() {
     );
 }
 
+/// Delegates to [`TestBackendFactory`] but holds each unlock open until the
+/// test releases it, so a lock can arrive while the unlock is in flight.
+struct GatedBackendFactory {
+    inner: TestBackendFactory,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl AgentBackendFactory for GatedBackendFactory {
+    async fn unlock(
+        &self,
+        method: &UnlockMethod,
+        profile_did: Option<&str>,
+    ) -> dern_agent::Result<Box<dyn AgentBackend>> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.inner.unlock(method, profile_did).await
+    }
+}
+
+async fn lock_during_unlock_keeps_daemon_locked(lock: impl AsyncFnOnce(&AgentServer)) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AgentConfig::for_home(dir.path());
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (inner, zeroized_flag) = TestBackendFactory::new("pw");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let factory = GatedBackendFactory {
+        inner,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    };
+    let server = Arc::new(AgentServer::with_clipboard_backend(
+        cfg,
+        clock,
+        Arc::new(MockClipboardBackend::new()),
+        Arc::new(factory),
+    ));
+
+    let unlock_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            server
+                .handle_request(
+                    AgentRequest::Unlock {
+                        method: UnlockMethod::Passphrase {
+                            passphrase: "pw".into(),
+                        },
+                        profile_did: None,
+                        idle_ttl_secs: None,
+                    },
+                    None,
+                )
+                .await
+        })
+    };
+    entered.notified().await;
+    lock(&server).await;
+    release.notify_one();
+
+    assert!(matches!(
+        unlock_task.await.unwrap(),
+        AgentResponse::Error {
+            code: dern_agent::AgentErrorCode::Locked,
+            ..
+        }
+    ));
+    assert!(zeroized_flag.load(Ordering::SeqCst));
+    let AgentResponse::Status(status) = server.handle_request(AgentRequest::Status, None).await
+    else {
+        panic!("expected status");
+    };
+    assert!(!status.unlocked);
+    assert!(matches!(
+        server.handle_request(AgentRequest::ListVaults, None).await,
+        AgentResponse::Error {
+            code: dern_agent::AgentErrorCode::Locked,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn manual_lock_during_unlock_is_not_lost() {
+    lock_during_unlock_keeps_daemon_locked(async |server: &AgentServer| {
+        assert!(matches!(
+            server.handle_request(AgentRequest::Lock, None).await,
+            AgentResponse::Ok
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn os_lock_trigger_during_unlock_is_not_lost() {
+    lock_during_unlock_keeps_daemon_locked(async |server: &AgentServer| {
+        server.lock_trigger().trigger_lock(LockReason::OsScreenLock);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn os_lock_trigger_checked_during_unlock_is_not_lost() {
+    lock_during_unlock_keeps_daemon_locked(async |server: &AgentServer| {
+        server.lock_trigger().trigger_lock(LockReason::OsSleep);
+        // The serve loop consumes the trigger while the unlock is in flight.
+        assert_eq!(server.check_auto_lock().await, Some(LockReason::OsSleep));
+    })
+    .await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_peer_policy_rejects_disallowed_executable_and_accepts_self() {
