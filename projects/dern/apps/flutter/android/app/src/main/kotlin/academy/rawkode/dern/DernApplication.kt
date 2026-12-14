@@ -154,7 +154,8 @@ class DernApplication : Application() {
         )
     }
 
-    // Only resumed windows may opt out of capture protection for this unlock.
+    // Only the resumed main app window may opt out of capture protection for
+    // this unlock; autofill, credential and process-text sheets never do.
     @Volatile
     var screenshotsAllowed = false
         private set
@@ -163,8 +164,11 @@ class DernApplication : Application() {
 
     fun allowScreenCapture(allowed: Boolean) {
         screenshotsAllowed = allowed
-        mainHandler.post { resumed.forEach { protectWindow(it, !screenshotsAllowed) } }
+        mainHandler.post { resumed.forEach { protectWindow(it, !captureAllowed(it)) } }
     }
+
+    private fun captureAllowed(activity: Activity): Boolean =
+        screenCaptureAllowed(activity.javaClass.name, screenshotsAllowed)
 
     private fun protectWindow(activity: Activity, secure: Boolean) {
         val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE
@@ -191,7 +195,7 @@ class DernApplication : Application() {
         override fun onActivityResumed(activity: Activity) {
             checkAutoLockDeadline()
             resumed.add(activity)
-            protectWindow(activity, !screenshotsAllowed)
+            protectWindow(activity, !captureAllowed(activity))
         }
 
         override fun onActivityPaused(activity: Activity) {
