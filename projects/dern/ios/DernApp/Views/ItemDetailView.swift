@@ -14,6 +14,9 @@ struct ItemDetailView: View {
     @State private var showingAttachmentPicker = false
     @State private var previewedAttachment: (AttachmentSummary, Data)?
     @State private var exportAttachmentData: (String, Data)?
+    /// The item types of the item's own vault, not the selected vault's.
+    /// `nil` until loaded, so every field is masked by default meanwhile.
+    @State private var itemVaultTypes: [ItemTypeInfo]?
 
     private var canWrite: Bool {
         (vault.role == "owner" || vault.role == "writer") && !detail.trashed
@@ -305,6 +308,10 @@ struct ItemDetailView: View {
         }
         .navigationTitle(detail.name)
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: detail.vault) {
+            itemVaultTypes = nil
+            itemVaultTypes = await model.itemTypes(inVault: detail.vault)
+        }
         .toolbar {
             if canWrite {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -391,9 +398,12 @@ struct ItemDetailView: View {
 
     /// Default-deny: the item type's spec decides when it has one; derived
     /// fields and every field without a spec are secret unless their key is on
-    /// the `dern-mobile` allowlist (`FieldSecrecy`).
+    /// the `dern-mobile` allowlist (`FieldSecrecy`). The spec comes from the
+    /// item's own vault (`detail.vault`): an item opened from search or
+    /// through a shared link must never pick up a same-named type in the
+    /// selected vault that marks one of its keys public.
     private func isSecretField(_ field: ItemField) -> Bool {
-        let spec = model.itemTypes
+        let spec = itemVaultTypes?
             .first { $0.kind == detail.kind }?
             .fields
             .first { $0.key == field.key }

@@ -631,6 +631,14 @@ public final class DernAppModel {
         }
     }
 
+    /// The item types defined in `vaultRef`, or `nil` when they cannot be
+    /// read. The item detail view classifies fields with the types of the
+    /// item's own vault, never with `itemTypes`, which belong to the selected
+    /// vault and may differ for an item opened from search or a shared link.
+    public func itemTypes(inVault vaultRef: String) async -> [ItemTypeInfo]? {
+        try? await client.itemTypes(vault: vaultRef)
+    }
+
     public func searchAll(query: String) async {
         recordUserActivity()
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
