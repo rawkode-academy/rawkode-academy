@@ -1806,6 +1806,115 @@ async fn nmh_agent_server_e2e_relay_requires_pairing_and_blocks_replay() {
     assert!(matches!(replay_resp, AgentResponse::Error { .. }));
 }
 
+fn nmh_test_server(clock: Arc<ManualClockSource>) -> (AgentServer, String) {
+    let chrome_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/".to_owned();
+    let allowlist = ExtensionAllowlist::new([chrome_origin.as_str()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AgentConfig::for_home(dir.path());
+    cfg.allowed_nmh_origins = allowlist;
+    cfg.require_nmh_pairing = true;
+    let clip = ConcealedClipboard::new(Arc::new(MockClipboardBackend::new()), cfg.clipboard_ttl);
+    let (factory, _flag) = TestBackendFactory::new("pw");
+    let server = AgentServer::with_components(
+        cfg,
+        clock,
+        clip,
+        Arc::new(factory),
+        Arc::new(InteractiveTestApproval),
+        Arc::new(NoopLockWatcher),
+        LockTrigger::new(),
+    );
+    (server, chrome_origin)
+}
+
+async fn confirm_pairing_locally(server: &AgentServer, session_id: &str, code: &str) {
+    let AgentResponse::Pairing { confirmed, .. } = server
+        .handle_request(
+            AgentRequest::PairingCode {
+                action: PairingCodeAction::Confirm {
+                    session_id: session_id.to_owned(),
+                    code: code.to_owned(),
+                },
+            },
+            None,
+        )
+        .await
+    else {
+        panic!("expected Pairing response");
+    };
+    assert!(confirmed);
+}
+
+#[tokio::test]
+async fn nmh_paired_session_cannot_reach_pairing_codes_or_approvals() {
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (server, origin) = nmh_test_server(clock);
+    unlock_for_lock_test(&server).await;
+
+    let (pending, hello) = PendingNmhClientHandshake::initiate(&origin);
+    let server_hello = nmh_exchange_via_server(&server, &origin, hello).await;
+    let mut paired = pending.complete(&server_hello).unwrap();
+    confirm_pairing_locally(&server, paired.session_id(), paired.sas_code()).await;
+
+    let (other_pending, other_hello) = PendingNmhClientHandshake::initiate(&origin);
+    let other_server_hello = nmh_exchange_via_server(&server, &origin, other_hello).await;
+    let other = other_pending.complete(&other_server_hello).unwrap();
+
+    let forbidden = [
+        AgentRequest::PairingCode {
+            action: PairingCodeAction::ListPending,
+        },
+        AgentRequest::PairingCode {
+            action: PairingCodeAction::Confirm {
+                session_id: other.session_id().to_owned(),
+                code: other.sas_code().to_owned(),
+            },
+        },
+        AgentRequest::ApproveAction {
+            action: ActionKind::ReadSecret,
+            summary: "approve myself".into(),
+            origin: None,
+            vault: None,
+            item: None,
+            confirm_code: None,
+        },
+    ];
+    for request in forbidden {
+        let wire = paired.seal_request(&request).unwrap();
+        let response = server
+            .handle_request(
+                AgentRequest::NmhExchange {
+                    origin: origin.clone(),
+                    message: wire,
+                },
+                None,
+            )
+            .await;
+        assert!(matches!(
+            response,
+            AgentResponse::Error {
+                code: dern_agent::AgentErrorCode::Unauthorized,
+                ..
+            }
+        ));
+    }
+
+    let AgentResponse::Pairing { pending, .. } = server
+        .handle_request(
+            AgentRequest::PairingCode {
+                action: PairingCodeAction::Get {
+                    session_id: other.session_id().to_owned(),
+                },
+            },
+            None,
+        )
+        .await
+    else {
+        panic!("expected Pairing response");
+    };
+    assert!(!pending[0].confirmed);
+}
+
 #[test]
 fn secret_fields_and_zeroize_behavior_are_redacted() {
     let mut item = ItemPlaintext::new("gh", ItemType::parse("#Login").unwrap());

@@ -2454,9 +2454,14 @@ impl ServerConnHandles {
                 Err(e) => return Err(e),
             }
         };
+        // Pairing confirmation and action approval belong to the local user on
+        // direct IPC. A paired browser session must not read other sessions'
+        // SAS codes, confirm their pairing or approve actions for itself.
         if matches!(
             inner_req,
             AgentRequest::NmhExchange { .. }
+                | AgentRequest::PairingCode { .. }
+                | AgentRequest::ApproveAction { .. }
                 | AgentRequest::ListSshIdentities
                 | AgentRequest::SshSign(_)
                 | AgentRequest::SshSignRaw { .. }
