@@ -7,10 +7,11 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.test.captureToImage
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.unit.dp
 import java.io.File
 import org.junit.Rule
@@ -28,12 +29,30 @@ class ScreenshotTest {
     @get:Rule val rule = createComposeRule()
 
     private fun shot(name: String, dark: Boolean, content: @Composable () -> Unit) {
+        capture(name, dark) {
+            SoughTheme(palette("sough", "default", dark)) { Surface(Modifier.fillMaxSize()) { content() } }
+        }
+    }
+
+    private fun capture(name: String, dark: Boolean, content: @Composable () -> Unit) {
+        lateinit var host: View
         rule.mainClock.autoAdvance = false
-        rule.setContent { SoughTheme(palette("sough", "default", dark)) { Surface(Modifier.fillMaxSize()) { content() } } }
+        rule.setContent {
+            host = LocalView.current
+            content()
+        }
         rule.mainClock.advanceTimeBy(600)
+        // Robolectric has no hardware frame commit for captureToImage to await.
+        // Draw the laid-out Compose host on the UI thread using native graphics.
+        val image = rule.runOnIdle {
+            check(host.isLaidOut)
+            Bitmap.createBitmap(host.width, host.height, Bitmap.Config.ARGB_8888).also {
+                host.draw(Canvas(it))
+            }
+        }
         val out = File("build/test-results/screens").apply { mkdirs() }
         File(out, "$name-${if (dark) "dark" else "light"}.png").outputStream().use {
-            rule.onRoot().captureToImage().asAndroidBitmap().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            check(image.compress(Bitmap.CompressFormat.PNG, 100, it))
         }
     }
 
@@ -100,16 +119,8 @@ class ScreenshotTest {
         }
     }
 
-    private fun legacy(dark: Boolean) {
-        rule.mainClock.autoAdvance = false
-        rule.setContent {
-            MaterialTheme(colorScheme = palette("sough", "default", dark)) { Surface(Modifier.fillMaxSize()) { Before() } }
-        }
-        rule.mainClock.advanceTimeBy(600)
-        val out = File("build/test-results/screens").apply { mkdirs() }
-        File(out, "before-home-${if (dark) "dark" else "light"}.png").outputStream().use {
-            rule.onRoot().captureToImage().asAndroidBitmap().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-        }
+    private fun legacy(dark: Boolean) = capture("before-home", dark) {
+        MaterialTheme(colorScheme = palette("sough", "default", dark)) { Surface(Modifier.fillMaxSize()) { Before() } }
     }
 
     @Test fun beforeLight() = legacy(false)

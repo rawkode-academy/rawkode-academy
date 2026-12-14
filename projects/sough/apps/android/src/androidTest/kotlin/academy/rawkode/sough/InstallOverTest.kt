@@ -48,10 +48,7 @@ class InstallOverTest {
     @Test fun verifyAfterRestart() {
         verifyStorage()
         runBlocking { assertTrue(app.client.listQueue().first().positionMs.toLong() > 1500L) }
-        waitFor("Up Next (2)")
-        ui.onNodeWithText("Up Next (2)").performClick()
-        waitFor("Test tone")
-        waitFor("Second tone")
+        openQueue()
         ui.onNodeWithText("Library").performClick()
         waitFor("Sound check")
         ui.onNodeWithText("Sound check").performClick()
@@ -65,7 +62,7 @@ class InstallOverTest {
         ui.onNodeWithContentDescription("Back").performClick()
         ui.onNodeWithText("Settings").performClick()
         waitFor("Account and sync")
-        ui.onNodeWithText("Add feed").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Add feed").assertDoesNotExist()
         ui.onNodeWithText("Catch up").performScrollTo().performClick()
         ui.onNodeWithText("1 day").assertExists()
 
@@ -90,6 +87,31 @@ class InstallOverTest {
         ui.runOnIdle { assertEquals("name.example", submitted) }
     }
 
+    private fun openQueue() {
+        // The label and badge are separate children of the same tab.
+        val queue = hasClickAction() and hasAnyDescendant(hasText("Up Next")) and
+            hasAnyDescendant(hasText("2"))
+        ui.waitUntil(30_000) {
+            ui.onAllNodes(queue, useUnmergedTree = true).fetchSemanticsNodes().size == 1
+        }
+        ui.onNode(queue, useUnmergedTree = true).assertIsDisplayed().performClick()
+        waitFor("Test tone")
+        waitFor("Second tone")
+        ui.onNode(queue, useUnmergedTree = true).assertIsSelected()
+    }
+
+    private fun toggleFirstEpisode(action: String) {
+        // Match the queued row, excluding both the mini player and the second episode.
+        val row = hasClickAction() and hasAnyDescendant(hasText("Test tone")) and
+            hasAnyDescendant(hasText("Downloaded", substring = true))
+        val button = hasClickAction() and isEnabled() and hasAnyAncestor(row) and
+            hasAnyDescendant(hasContentDescription(action))
+        ui.waitUntil(30_000) {
+            ui.onAllNodes(button, useUnmergedTree = true).fetchSemanticsNodes().size == 1
+        }
+        ui.onNode(button, useUnmergedTree = true).assertIsDisplayed().performClick()
+    }
+
     private fun waitFor(text: String) {
         ui.waitUntil(180_000) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
     }
@@ -103,15 +125,13 @@ class InstallOverTest {
         ui.activityRule.scenario.recreate()
         waitFor("Read without a connection")
         ui.onNodeWithContentDescription("Back").performClick()
-        ui.onNodeWithText("Up Next (2)").performClick()
-        ui.waitUntil(180_000) {
-            ui.onAllNodes(hasText("Play") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        openQueue()
+        toggleFirstEpisode("Play")
+        ui.waitUntil(30_000) {
+            ui.onAllNodesWithContentDescription("Pause").fetchSemanticsNodes().isNotEmpty()
         }
-        waitFor("Test tone")
-        ui.onAllNodesWithText("Play").onFirst().performClick()
-        waitFor("Pause")
         Thread.sleep(1500)
-        ui.onAllNodesWithText("Pause").onFirst().performClick()
+        toggleFirstEpisode("Pause")
         ui.waitUntil(120_000) {
             runBlocking { app.client.listQueue().first().positionMs.toLong() > 1500L }
         }
