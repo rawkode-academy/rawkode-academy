@@ -200,6 +200,30 @@ public final class DernAppModel {
         lastActivityDate = Date()
     }
 
+    /// How often the foreground idle check runs.
+    private static let idleCheckIntervalNanoseconds: UInt64 = 15 * 1_000_000_000
+
+    /// Locks once the unlocked app has gone without user activity for the
+    /// auto-lock timeout. Unlike `checkAutoLockDeadline`, it never counts the
+    /// check itself as activity, so it can run on a timer.
+    public func checkIdleDeadline() {
+        guard screen == .unlocked else { return }
+        let idle = Date().timeIntervalSince(lastActivityDate)
+        if idle >= max(30, sessionPolicy.autoLockTimeoutSeconds) {
+            lockNow()
+        }
+    }
+
+    /// Re-checks the idle deadline while the app stays in the foreground, so
+    /// the vault locks after the timeout even when nothing backgrounds the
+    /// app. Runs until the calling task is cancelled.
+    public func runForegroundIdleLock() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: Self.idleCheckIntervalNanoseconds)
+            checkIdleDeadline()
+        }
+    }
+
     public func lockNow() {
         setupTask?.cancel()
         addDeviceTask?.cancel()

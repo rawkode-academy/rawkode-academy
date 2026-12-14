@@ -8,6 +8,9 @@ struct DernIOSApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(model: model)
+                // Taps anywhere count as activity for the idle auto-lock,
+                // without taking the gesture from the views underneath.
+                .simultaneousGesture(TapGesture().onEnded { model.recordUserActivity() })
                 .dernPrivacyShield(
                     isUnlocked: model.screen == .unlocked,
                     onAppBackgrounded: { model.onAppBackgrounded() },
@@ -16,6 +19,9 @@ struct DernIOSApp: App {
                 )
                 .task {
                     await model.bootstrap()
+                }
+                .task {
+                    await model.runForegroundIdleLock()
                 }
         }
     }
