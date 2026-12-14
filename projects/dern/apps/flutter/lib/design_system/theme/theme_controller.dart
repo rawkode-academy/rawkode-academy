@@ -17,7 +17,9 @@ class ThemeController extends ChangeNotifier {
     ThemePresetId? initialPreset,
     ThemeMode? initialThemeMode,
     MaterialYouPalette? initialDynamicPalette,
-    bool initialShowWebsiteIcons = true,
+    // Off until the user opts in: fetching icons sends each item's domain
+    // and the user's IP address to Google's favicon service.
+    bool initialShowWebsiteIcons = false,
   })  : _nativeBridge = nativeBridge ?? (kIsWeb ? null : MethodChannelBridge()),
         _preset = initialPreset ?? defaultPresetForPlatform(),
         _themeMode = initialThemeMode ?? ThemeMode.system,
@@ -134,7 +136,7 @@ class ThemeController extends ChangeNotifier {
       }
       final iconsRaw = prefs['showWebsiteIcons'];
       if (iconsRaw != null) {
-        _showWebsiteIcons = iconsRaw != 'false';
+        _showWebsiteIcons = iconsRaw == 'true';
       }
     }
 

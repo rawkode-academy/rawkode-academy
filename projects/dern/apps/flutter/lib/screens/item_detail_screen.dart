@@ -493,7 +493,7 @@ class _ItemDetailContentState extends State<ItemDetailContent> {
               kind: item.kind,
               name: item.name,
               urls: iconUrls,
-              showWebsiteIcons: widget.themeController?.showWebsiteIcons ?? true,
+              showWebsiteIcons: widget.themeController?.showWebsiteIcons ?? false,
               size: 44,
               borderRadius: DernRadius.md,
             ),

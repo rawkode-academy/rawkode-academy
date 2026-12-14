@@ -141,7 +141,7 @@ class AppearanceScreen extends StatelessWidget {
                 ),
                 title: const Text('Website favicon logos'),
                 subtitle: const Text(
-                  'Shows public website favicons on Android and iOS, or brand monograms on web.',
+                  'Off by default. On Android and iOS, each item\'s website domain is sent to Google\'s favicon service, which also sees your IP address. On web, only brand monograms are shown.',
                 ),
                 value: themeController.showWebsiteIcons,
                 onChanged: (enabled) =>

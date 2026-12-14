@@ -338,7 +338,22 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      // Off by default: no domain leaves the device until the user opts in.
+      expect(themeCtrl.showWebsiteIcons, isFalse);
+      expect(
+        find.byKey(const Key('dern_domain_monogram_example.org')),
+        findsNothing,
+      );
+
+      // Toggle on website favicons in AppearanceScreen.
+      await tester.ensureVisible(
+        find.byKey(const Key('appearance_website_icons_switch')),
+      );
+      await tester.tap(find.byKey(const Key('appearance_website_icons_switch')));
+      await tester.pumpAndSettle();
+
       // Enabled: shows deterministic domain monogram badge in tests (0 network I/O).
+      expect(themeCtrl.showWebsiteIcons, isTrue);
       expect(
         find.byKey(const Key('dern_domain_monogram_example.org')),
         findsOneWidget,

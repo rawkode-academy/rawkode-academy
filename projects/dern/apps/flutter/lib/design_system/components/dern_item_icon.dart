@@ -70,7 +70,7 @@ class DernItemIcon extends StatelessWidget {
     required this.kind,
     required this.name,
     this.urls = const <String>[],
-    this.showWebsiteIcons = true,
+    this.showWebsiteIcons = false,
     this.size = 40,
     this.borderRadius = 10,
     this.disableNetworkForTest,
