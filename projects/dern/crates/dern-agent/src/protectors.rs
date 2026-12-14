@@ -479,6 +479,41 @@ pub mod macos {
         }
     }
 
+    /// Keychains [`MacOsKeychainProtector`] may store its key in, best first.
+    ///
+    /// With user presence only the data protection keychain qualifies: a key
+    /// stored anywhere else would silently lose the user-presence check.
+    pub(crate) fn storage_keychains(require_user_presence: bool) -> &'static [BoundKeychain] {
+        if require_user_presence {
+            &[BoundKeychain::UserPresence]
+        } else {
+            &[BoundKeychain::Login]
+        }
+    }
+
+    /// Keychains [`MacOsKeychainProtector`] reads its key from, best first.
+    ///
+    /// With user presence the login keychain is read too, so a key an earlier
+    /// build left there moves behind user presence once it opens the keyring.
+    /// It is never used while the user-presence keychain is unavailable.
+    pub(crate) fn lookup_keychains(require_user_presence: bool) -> &'static [BoundKeychain] {
+        if require_user_presence {
+            &[BoundKeychain::UserPresence, BoundKeychain::Login]
+        } else {
+            &[BoundKeychain::Login]
+        }
+    }
+
+    /// The error for a protector configured with user presence when the
+    /// user-presence keychain cannot be used, with the reason macOS gave.
+    pub(crate) fn user_presence_unavailable(reason: &str) -> AgentError {
+        AgentError::Unsupported(format!(
+            "Touch ID (macOS Keychain user presence) is unavailable: {reason}. Dern refuses to \
+             store or use the keyring key without user presence; use a signed Dern build with a \
+             keychain entitlement, or choose another protector such as a passphrase"
+        ))
+    }
+
     /// Where [`MacOsKeychainProtector`] found its key.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum KeySource {
@@ -507,9 +542,11 @@ pub mod macos {
         /// With `require_user_presence`, the key lives in the data protection
         /// keychain and macOS asks for Touch ID or the login password every
         /// time it is read. That keychain needs a signed app with a keychain
-        /// entitlement; without one the key lives in the login keychain,
-        /// readable without a prompt only by this binary, and macOS does not
-        /// ask for user presence.
+        /// entitlement; without one the protector fails closed: sealing and
+        /// opening return [`AgentError::Unsupported`] saying why, and the key
+        /// is never stored or used without the user-presence check. Without
+        /// `require_user_presence` the key lives in the login keychain,
+        /// readable without a prompt only by this binary.
         pub fn new(
             service: impl Into<String>,
             account: impl Into<String>,
@@ -559,15 +596,6 @@ pub mod macos {
             format!("{}{BOUND_SERVICE_SUFFIX}", self.service)
         }
 
-        /// Keychains for the bound item, best first.
-        fn keychains(&self) -> &'static [BoundKeychain] {
-            if self.require_user_presence {
-                &[BoundKeychain::UserPresence, BoundKeychain::Login]
-            } else {
-                &[BoundKeychain::Login]
-            }
-        }
-
         fn cached(&self) -> Option<SymmetricKey> {
             self.cached_key.lock().ok().and_then(|guard| guard.clone())
         }
@@ -578,17 +606,24 @@ pub mod macos {
             }
         }
 
-        /// Reads the key from the first keychain that holds it, skipping one
-        /// this build cannot use, then from the item older versions left.
+        /// Reads the key from the first keychain that holds it, then from the
+        /// item older versions left. Fails closed when user presence is
+        /// required and its keychain is unavailable, rather than using a key
+        /// stored without it.
         fn find_key(&self) -> Result<Option<(SymmetricKey, KeySource)>> {
             let bound_service = self.bound_service();
-            for &keychain in self.keychains() {
+            for &keychain in lookup_keychains(self.require_user_presence) {
                 match self
                     .store
                     .read_bound(&bound_service, &self.account, keychain)
                 {
                     Ok(Some(raw)) => {
                         return Ok(Some((decode_hex_key_32(&raw)?, KeySource::Bound(keychain))));
+                    }
+                    Err(AgentError::Unsupported(reason))
+                        if keychain == BoundKeychain::UserPresence =>
+                    {
+                        return Err(user_presence_unavailable(&reason));
                     }
                     Ok(None) | Err(AgentError::Unsupported(_)) => {}
                     Err(error) => return Err(error),
@@ -609,13 +644,15 @@ pub mod macos {
                 .add_bound(&bound_service, &self.account, secret, keychain)
         }
 
-        /// Stores `key` in the best keychain this build can use. When the key
-        /// came from `source`, it stays there if nothing better is usable, and
-        /// is otherwise moved and the old item deleted.
+        /// Stores `key` in the best keychain allowed for this protector. When
+        /// the key came from `source`, it stays there if that keychain is
+        /// allowed, and is otherwise moved and the old item deleted. With
+        /// user presence, an unavailable user-presence keychain is an error:
+        /// the key is never stored without the presence requirement.
         fn store_key(&self, key: &SymmetricKey, source: Option<KeySource>) -> Result<()> {
             let hex_key = Zeroizing::new(hex(key.expose()));
             let mut unsupported = None;
-            for &keychain in self.keychains() {
+            for &keychain in storage_keychains(self.require_user_presence) {
                 if source == Some(KeySource::Bound(keychain)) {
                     return Ok(());
                 }
@@ -631,6 +668,11 @@ pub mod macos {
                             }
                             None => Ok(()),
                         };
+                    }
+                    Err(AgentError::Unsupported(reason))
+                        if keychain == BoundKeychain::UserPresence =>
+                    {
+                        return Err(user_presence_unavailable(&reason));
                     }
                     Err(AgentError::Unsupported(message)) => unsupported = Some(message),
                     Err(error) => return Err(error),
@@ -680,6 +722,40 @@ pub mod macos {
             self.store_key(&key, Some(source)).map_err(core_err)?;
             self.cache(&key);
             Ok(plaintext)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            AgentError, BoundKeychain, lookup_keychains, storage_keychains,
+            user_presence_unavailable,
+        };
+
+        #[test]
+        fn user_presence_stores_only_in_the_user_presence_keychain() {
+            assert_eq!(storage_keychains(true), [BoundKeychain::UserPresence]);
+            assert_eq!(storage_keychains(false), [BoundKeychain::Login]);
+        }
+
+        #[test]
+        fn user_presence_reads_the_user_presence_keychain_first() {
+            assert_eq!(
+                lookup_keychains(true),
+                [BoundKeychain::UserPresence, BoundKeychain::Login]
+            );
+            assert_eq!(lookup_keychains(false), [BoundKeychain::Login]);
+        }
+
+        #[test]
+        fn user_presence_unavailable_explains_the_reason_and_the_way_out() {
+            let AgentError::Unsupported(message) = user_presence_unavailable("missing entitlement")
+            else {
+                panic!("expected an unsupported error");
+            };
+            assert!(message.contains("missing entitlement"));
+            assert!(message.contains("refuses to store or use the keyring key"));
+            assert!(message.contains("passphrase"));
         }
     }
 }

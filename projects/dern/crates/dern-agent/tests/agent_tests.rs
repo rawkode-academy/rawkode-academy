@@ -1490,13 +1490,19 @@ fn macos_keychain_moves_a_legacy_security_cli_item_to_a_dern_bound_item() {
     );
 }
 
+/// Whether `error` is the protector refusing to work without user presence.
+fn is_user_presence_refusal(error: &impl std::fmt::Display) -> bool {
+    let message = error.to_string();
+    message.contains("Touch ID") && message.contains("refuses to store or use the keyring key")
+}
+
 #[test]
-fn macos_keychain_without_an_entitlement_still_opens_and_stores_keys() {
+fn macos_keychain_with_user_presence_fails_closed_without_an_entitlement() {
     let dir = tempfile::tempdir().unwrap();
     let contents = make_two_profile_contents();
 
-    // An existing keyring sealed with the legacy item opens, and its key
-    // moves to a Dern-bound item in the login keychain.
+    // A keyring sealed with the legacy item does not open: its key is never
+    // used, or moved to an item without user presence.
     let store = AgentKeyringStore::new(dir.path().join("legacy-keyring.json"));
     let keychain = Arc::new(MemoryKeychain::unsigned());
     let key_hex = seal_with_legacy_keychain_item(&keychain, &store, &contents);
@@ -1507,21 +1513,19 @@ fn macos_keychain_without_an_entitlement_still_opens_and_stores_keys() {
         Arc::clone(&keychain) as Arc<_>,
     )
     .unwrap();
+    let error = store.load(&protector).err().unwrap();
+    assert!(is_user_presence_refusal(&error), "{error}");
+    assert!(keychain.bound.lock().unwrap().is_empty());
     assert_eq!(
-        store.load(&protector).unwrap().db_key.expose(),
-        contents.db_key.expose()
-    );
-    assert!(keychain.legacy.lock().unwrap().is_empty());
-    assert_eq!(
-        keychain.bound_item(
-            "academy.rawkode.dern.bound",
-            "keyring",
-            BoundKeychain::Login
-        ),
-        Some(key_hex.clone())
+        keychain
+            .legacy
+            .lock()
+            .unwrap()
+            .get(&("academy.rawkode.dern".to_owned(), "keyring".to_owned())),
+        Some(&key_hex)
     );
 
-    // A new keyring stores its key there too.
+    // A new keyring is not sealed, and no key is stored without user presence.
     let fresh_store = AgentKeyringStore::new(dir.path().join("fresh-keyring.json"));
     let fresh_keychain = Arc::new(MemoryKeychain::unsigned());
     let fresh = MacOsKeychainProtector::with_store(
@@ -1531,16 +1535,56 @@ fn macos_keychain_without_an_entitlement_still_opens_and_stores_keys() {
         Arc::clone(&fresh_keychain) as Arc<_>,
     )
     .unwrap();
-    fresh_store.save(&fresh, &contents).unwrap();
-    fresh.clear_cached_key();
+    let error = fresh_store.save(&fresh, &contents).err().unwrap();
+    assert!(is_user_presence_refusal(&error), "{error}");
+    assert!(fresh_keychain.bound.lock().unwrap().is_empty());
+    assert!(fresh_keychain.legacy.lock().unwrap().is_empty());
+
+    // A login keychain item, which has no user-presence check, is not used
+    // either.
+    let login_store = AgentKeyringStore::new(dir.path().join("login-keyring.json"));
+    let login_keychain = Arc::new(MemoryKeychain::unsigned());
+    let without_presence = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        false,
+        Arc::clone(&login_keychain) as Arc<_>,
+    )
+    .unwrap();
+    login_store.save(&without_presence, &contents).unwrap();
+    let with_presence = MacOsKeychainProtector::with_store(
+        "academy.rawkode.dern",
+        "keyring",
+        true,
+        Arc::clone(&login_keychain) as Arc<_>,
+    )
+    .unwrap();
+    let error = login_store.load(&with_presence).err().unwrap();
+    assert!(is_user_presence_refusal(&error), "{error}");
+
+    // A protector that does not ask for user presence keeps working.
+    without_presence.clear_cached_key();
     assert_eq!(
-        fresh_store.load(&fresh).unwrap().db_key.expose(),
+        login_store.load(&without_presence).unwrap().db_key.expose(),
         contents.db_key.expose()
     );
+    assert_eq!(
+        login_keychain
+            .bound
+            .lock()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        [&(
+            "academy.rawkode.dern.bound".to_owned(),
+            "keyring".to_owned(),
+            BoundKeychain::Login
+        )]
+    );
 
-    // Once the app is signed, the key moves to the user-presence keychain.
+    // Once the app is signed, the login item moves behind user presence.
     let signed = Arc::new(MemoryKeychain::default());
-    *signed.bound.lock().unwrap() = keychain.bound.lock().unwrap().clone();
+    *signed.bound.lock().unwrap() = login_keychain.bound.lock().unwrap().clone();
     let protector = MacOsKeychainProtector::with_store(
         "academy.rawkode.dern",
         "keyring",
@@ -1549,7 +1593,7 @@ fn macos_keychain_without_an_entitlement_still_opens_and_stores_keys() {
     )
     .unwrap();
     assert_eq!(
-        store.load(&protector).unwrap().db_key.expose(),
+        login_store.load(&protector).unwrap().db_key.expose(),
         contents.db_key.expose()
     );
     assert_eq!(
@@ -1570,9 +1614,17 @@ fn macos_keychain_never_adopts_a_planted_item() {
     let planted = b"00".repeat(32);
 
     for require_user_presence in [false, true] {
-        // Another same-user process creates the bound item first, with an
-        // access list that lets it read the key back.
-        let keychain = Arc::new(MemoryKeychain::unsigned());
+        // Another same-user process creates the bound login item first,
+        // with an access list that lets it read the key back. User presence
+        // needs a signed build, which keeps its key in its own keychain.
+        let (keychain, own_keychain) = if require_user_presence {
+            (
+                Arc::new(MemoryKeychain::default()),
+                BoundKeychain::UserPresence,
+            )
+        } else {
+            (Arc::new(MemoryKeychain::unsigned()), BoundKeychain::Login)
+        };
         keychain.bound.lock().unwrap().insert(
             (
                 "academy.rawkode.dern.bound".to_owned(),
@@ -1593,11 +1645,7 @@ fn macos_keychain_never_adopts_a_planted_item() {
         // Dern replaced the item with its own key, so the planted key cannot
         // open the keyring.
         let stored = keychain
-            .bound_item(
-                "academy.rawkode.dern.bound",
-                "keyring",
-                BoundKeychain::Login,
-            )
+            .bound_item("academy.rawkode.dern.bound", "keyring", own_keychain)
             .unwrap();
         assert_ne!(stored, planted);
         let attacker = MacOsKeychainProtector::with_store(
