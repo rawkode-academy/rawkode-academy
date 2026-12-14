@@ -4,6 +4,7 @@ plugins {
 }
 
 val shared = file("../flutter/android/app/src")
+val abi = providers.gradleProperty("sough.abi").getOrElse("arm64-v8a")
 val engine = layout.buildDirectory.dir("engine")
 val sharedAndroid by tasks.registering(Sync::class) {
     from(shared.resolve("main/kotlin"), shared.resolve("uniffi/kotlin"))
@@ -18,6 +19,7 @@ android {
     compileSdk = 36
     defaultConfig {
         applicationId = "academy.rawkode.sough.compose"
+        ndk.abiFilters.add(abi)
         minSdk = 28
         targetSdk = 36
         versionCode = 1
@@ -64,7 +66,6 @@ dependencies {
 }
 
 val buildEngine by tasks.registering(Exec::class) {
-    val abi = providers.gradleProperty("sough.abi").getOrElse("arm64-v8a")
     inputs.property("abi", abi)
     inputs.files("../../Cargo.toml", "../../Cargo.lock", "../../scripts/android-engine.sh")
     inputs.dir("../../crates")

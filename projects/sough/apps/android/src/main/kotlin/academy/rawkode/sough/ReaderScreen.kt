@@ -59,7 +59,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    FilledTonalButton(onClick = { playback.toggle(activeId) }) {
+                    FilledTonalButton(onClick = { playback.toggle(activeId) }, enabled = playback.connected) {
                         Text(if (playback.playing && !playback.error) "Pause" else "Play")
                     }
                 }
@@ -88,6 +88,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                 TextButton(onClick = { model.refresh() }) { Text("Reload library") }
             }
             val list = key(filter.shelf, filter.source) { rememberLazyListState() }
+            val queuedIds = remember(library.queue) { library.queue.mapTo(mutableSetOf()) { it.id } }
             val story = state.story
             if (story != null) {
                 LazyColumn(contentPadding = PaddingValues(20.dp)) {
@@ -111,14 +112,14 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                         )
                     }
                     items(library.stories, key = { it.id }) { row ->
-                        val queued = library.queue.any { it.id == row.id }
+                        val queued = row.id in queuedIds
                         ListItem(
                             overlineContent = { Text(row.feed, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             headlineContent = { Text(row.title) },
                             modifier = Modifier.clickable { model.open(row) },
                             trailingContent = {
                                 if (queued) {
-                                    TextButton(onClick = { playback.toggle(row.id) }) {
+                                    TextButton(onClick = { playback.toggle(row.id) }, enabled = playback.connected) {
                                         val pause = playback.activeId == row.id && playback.playing && !playback.error
                                         Text(if (pause) "Pause" else "Play")
                                     }

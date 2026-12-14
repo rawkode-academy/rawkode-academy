@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -72,7 +73,7 @@ internal class ReaderModel(
             } catch (_: Exception) {
                 current.update { it.copy(error = "Could not read the local library.") }
             } finally {
-                current.update { it.copy(loading = false) }
+                if (isActive) current.update { it.copy(loading = false) }
             }
         }
     }

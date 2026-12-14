@@ -15,6 +15,8 @@ import kotlinx.coroutines.guava.await
 /** Main-thread controller. The service owns playback beyond the activity lifetime. */
 internal class Playback : Player.Listener {
     private var controller: MediaController? = null
+    var connected by mutableStateOf(false)
+        private set
     var activeId by mutableStateOf<String?>(null)
         private set
     var playing by mutableStateOf(false)
@@ -27,6 +29,7 @@ internal class Playback : Player.Listener {
         val future = MediaController.Builder(context, token).buildAsync()
         try {
             val player = future.await()
+            connected = true
             controller = player
             player.addListener(this)
             update(player)
@@ -64,6 +67,7 @@ internal class Playback : Player.Listener {
     fun disconnect() {
         controller?.removeListener(this)
         controller?.release()
+        connected = false
         controller = null
     }
 }

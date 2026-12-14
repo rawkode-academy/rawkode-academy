@@ -9,6 +9,8 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.*
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -23,9 +25,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as SoughApplication
-        val model = androidx.lifecycle.ViewModelProvider.create(
+        val model = ViewModelProvider.create(
             this,
-            androidx.lifecycle.viewmodel.viewModelFactory {
+            viewModelFactory {
                 addInitializer(ReaderModel::class) { ReaderModel(RustReader(app)) }
             },
         )[ReaderModel::class]

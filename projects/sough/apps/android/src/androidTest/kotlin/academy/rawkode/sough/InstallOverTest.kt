@@ -43,7 +43,9 @@ class InstallOverTest {
         waitFor("Read without a connection")
         ui.onNodeWithText("Back").performClick()
         ui.onNodeWithText("Up Next (1)").performClick()
-        waitFor("Play")
+        ui.waitUntil(60_000) {
+            ui.onAllNodes(hasText("Play") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
         ui.onNodeWithText("Play").performClick()
         waitFor("Pause")
         ui.onAllNodesWithText("Pause").onFirst().performClick()
