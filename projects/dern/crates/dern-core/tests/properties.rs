@@ -950,3 +950,44 @@ proptest! {
         prop_assert!(!matches_subject_pattern("*", ""));
     }
 }
+
+/// A Shamir split, with `threshold <= total <= 16`, a shuffled set of at
+/// least `threshold` share positions and a set of `threshold - 1` positions.
+fn shamir_selection() -> impl Strategy<Value = (u8, u8, Vec<usize>, Vec<usize>)> {
+    (2u8..=16)
+        .prop_flat_map(|total| (Just(total), 2u8..=total))
+        .prop_flat_map(|(total, threshold)| {
+            let positions: Vec<usize> = (0..usize::from(total)).collect();
+            (
+                Just(total),
+                Just(threshold),
+                prop::sample::subsequence(
+                    positions.clone(),
+                    usize::from(threshold)..=positions.len(),
+                )
+                .prop_shuffle(),
+                prop::sample::subsequence(positions, usize::from(threshold) - 1).prop_shuffle(),
+            )
+        })
+}
+
+proptest! {
+    #![proptest_config(config(64))]
+
+    /// Any `M` or more of the `N` shares, in any order, recover the secret;
+    /// any `M - 1` of them are refused.
+    #[test]
+    fn shamir_any_m_of_n_recover_and_m_minus_one_fail(
+        secret in prop::collection::vec(any::<u8>(), 1..96),
+        (total, threshold, enough, too_few) in shamir_selection(),
+    ) {
+        use dern_core::shamir::{combine_shares, split_secret};
+
+        let shares = split_secret(&secret, threshold, total).unwrap();
+        let pick = |positions: &[usize]| positions.iter().map(|&i| shares[i].clone()).collect::<Vec<_>>();
+
+        let recovered = combine_shares(&pick(&enough)).unwrap();
+        prop_assert_eq!(recovered.as_slice(), secret.as_slice());
+        prop_assert!(combine_shares(&pick(&too_few)).is_err());
+    }
+}

@@ -9,6 +9,11 @@ import 'csprng.dart';
 /// Pure-Dart M-of-N Shamir secret sharing over GF(256) with AES irreducible
 /// polynomial `0x11b` and salted SHA-256 integrity commitments, mirroring
 /// `crates/dern-core/src/shamir.rs`.
+///
+/// [combineShares] also accepts shares split by the Rust core, which hashes
+/// the commitment and the share digest as length-prefixed transcripts
+/// (`dern_core::encoding::Transcript`); the shares of one split must all be
+/// in one form.
 class ShamirSharing {
   ShamirSharing._();
 
@@ -132,6 +137,9 @@ class ShamirSharing {
 
     final first = parsed.first;
     for (final s in parsed.skip(1)) {
+      if (s.transcriptForm != first.transcriptForm) {
+        throw const FormatException('Shamir shares mix the Flutter and the Rust formats.');
+      }
       if (s.threshold != first.threshold || s.total != first.total) {
         throw const FormatException('Shamir shares have mismatched threshold or total count.');
       }
@@ -166,7 +174,9 @@ class ShamirSharing {
       );
     }
 
-    final expectedCommitment = _commitmentDigest(saltBytes, secretBytes);
+    final expectedCommitment = first.transcriptForm
+        ? _transcriptCommitmentDigest(saltBytes, secretBytes)
+        : _commitmentDigest(saltBytes, secretBytes);
     final verified = _ctEq(expectedCommitment, first.commitment);
     if (!verified) {
       Csprng.zeroize(secretBytes);
@@ -213,8 +223,19 @@ class ShamirSharing {
       saltShare: saltShare,
       data: data,
     );
-    if (!_ctEq(expected, digest)) {
-      throw const FormatException('Shamir share integrity digest mismatch.');
+    final transcriptForm = !_ctEq(expected, digest);
+    if (transcriptForm) {
+      final rustExpected = _transcriptShareDigest(
+        index: index,
+        threshold: threshold,
+        total: total,
+        commitment: commitment,
+        saltShare: saltShare,
+        data: data,
+      );
+      if (!_ctEq(rustExpected, digest)) {
+        throw const FormatException('Shamir share integrity digest mismatch.');
+      }
     }
     return _DecodedShare(
       index: index,
@@ -223,6 +244,7 @@ class ShamirSharing {
       data: data,
       saltShare: saltShare,
       commitment: commitment,
+      transcriptForm: transcriptForm,
     );
   }
 
@@ -306,6 +328,63 @@ class ShamirSharing {
     return Uint8List.fromList(sha256.convert(b.toBytes()).bytes);
   }
 
+  /// `Transcript::new(domain)` followed by `fields`, as in
+  /// `crates/dern-core/src/encoding.rs`: every label and value is prefixed
+  /// with its length as four big-endian bytes.
+  static Uint8List _transcriptDigest(String domain, List<(String, List<int>)> fields) {
+    final b = BytesBuilder(copy: false);
+    void append(List<int> part) {
+      b
+        ..add(_u32Be(part.length))
+        ..add(part);
+    }
+
+    for (final (label, value) in <(String, List<int>)>[
+      ('domain', utf8.encode(domain)),
+      ...fields,
+    ]) {
+      append(utf8.encode(label));
+      append(value);
+    }
+    final bytes = b.toBytes();
+    final digest = Uint8List.fromList(sha256.convert(bytes).bytes);
+    Csprng.zeroize(bytes);
+    return digest;
+  }
+
+  static Uint8List _transcriptCommitmentDigest(Uint8List salt, Uint8List secret) =>
+      _transcriptDigest('dern/v2/shamir-commit', <(String, List<int>)>[
+        ('salt', salt),
+        ('secretLen', _u64Be(secret.length)),
+        ('secret', secret),
+      ]);
+
+  static Uint8List _transcriptShareDigest({
+    required int index,
+    required int threshold,
+    required int total,
+    required Uint8List commitment,
+    required Uint8List saltShare,
+    required Uint8List data,
+  }) =>
+      _transcriptDigest('dern/v2/shamir-share', <(String, List<int>)>[
+        ('index', _u64Be(index)),
+        ('threshold', _u64Be(threshold)),
+        ('total', _u64Be(total)),
+        ('commitment', commitment),
+        ('saltShare', saltShare),
+        ('data', data),
+      ]);
+
+  static List<int> _u32Be(int v) => <int>[
+        (v >> 24) & 0xff,
+        (v >> 16) & 0xff,
+        (v >> 8) & 0xff,
+        v & 0xff,
+      ];
+
+  static List<int> _u64Be(int v) => <int>[0, 0, 0, 0, ..._u32Be(v)];
+
   static bool _ctEq(Uint8List a, Uint8List b) {
     if (a.length != b.length) return false;
     var diff = 0;
@@ -335,6 +414,7 @@ class _DecodedShare {
     required this.data,
     required this.saltShare,
     required this.commitment,
+    required this.transcriptForm,
   });
 
   final int index;
@@ -343,4 +423,8 @@ class _DecodedShare {
   final Uint8List data;
   final Uint8List saltShare;
   final Uint8List commitment;
+
+  /// Whether the share was split by the Rust core (transcript digests)
+  /// rather than by [ShamirSharing.splitSecret].
+  final bool transcriptForm;
 }
