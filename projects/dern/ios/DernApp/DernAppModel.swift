@@ -643,12 +643,24 @@ public final class DernAppModel {
 
     // MARK: - Item CRUD, History & Attachments
 
+    /// Counts `openItem` calls so a slow or failed load never leaves another
+    /// item on screen under this one's vault.
+    @ObservationIgnored private var openItemGeneration = 0
+
     public func openItem(vaultRef: String, name: String) async {
+        openItemGeneration += 1
+        let generation = openItemGeneration
+        // Loaders match the selection by name alone; clear it so a previous
+        // item (perhaps from another vault) is never shown, or edited and
+        // saved, under this vault while the load runs or after it fails.
+        selectedItem = nil
         await performBusyAction {
             if let v = vaults.first(where: { $0.reference == vaultRef }) {
                 selectedVault = v
             }
-            selectedItem = try await client.item(vault: vaultRef, name: name)
+            let detail = try await client.item(vault: vaultRef, name: name)
+            guard generation == openItemGeneration else { return }
+            selectedItem = detail
         }
     }
 
