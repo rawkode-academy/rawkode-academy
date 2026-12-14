@@ -2505,8 +2505,13 @@ fn spawn_configured_editor(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn resolve_edit_target(
-    engine: &crate::context::DernEngine,
+/// The item `args` names, following a shared item's link to its target.
+/// A link is followed only through [`Engine::get_item`], which checks that
+/// an owner of the link's vault wrote it and is the target vault's authority.
+/// Following any other link would let a writer redirect this edit into
+/// another vault the user can write.
+async fn resolve_edit_target<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
     args: &EditArgs,
 ) -> Result<(VaultRef, String, ItemPlaintext)> {
     let (resolved, _, _) = resolve_target_in_engine(
@@ -2518,18 +2523,9 @@ async fn resolve_edit_target(
     .await?;
 
     if resolved.plaintext.kind.as_str() == ItemType::LINK {
-        let link_v = resolved
-            .plaintext
-            .fields
-            .get("vault")
-            .context("malformed link missing target vault")?;
-        let link_i = resolved
-            .plaintext
-            .fields
-            .get("item")
-            .context("malformed link missing target item")?;
-        let tv = VaultRef::parse(link_v)?;
-        let got = engine.get_item(&tv, link_i).await?;
+        let got = engine
+            .get_item(&resolved.vault, &resolved.item_name)
+            .await?;
         Ok((got.vault, got.plaintext.name.clone(), got.plaintext))
     } else {
         Ok((resolved.vault, resolved.item_name, resolved.plaintext))
@@ -2641,11 +2637,15 @@ mod tests {
     use dern_core::engine::{Engine, PERSONAL_SKEY, RichItemInput};
     use dern_core::env_policy::is_forbidden;
     use dern_core::fsm::StateMachine as _;
-    use dern_core::item::{CustomField, CustomFieldKind, CustomSection, ItemType};
+    use dern_core::item::{
+        self, CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType, SealItem,
+    };
     use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
+    use dern_core::membership::Role;
     use dern_core::nsid;
-    use dern_core::ports::SystemClock;
     use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
+    use dern_core::ports::{Clock as _, SpacePolicy, SystemClock, VaultTransport as _};
+    use dern_core::records::{AuthorRef, ItemRecord, RawRecord};
     use dern_core::vault::VaultRef;
     use dern_store::{AccountProfile, Keyring, PassphraseProtector};
     use proptest::prelude::*;
@@ -2654,7 +2654,7 @@ mod tests {
     use super::{
         EditArgs, GenerateArgs, GenerateKindArg, PassphraseCaseArg, TokenFormatArg, WipedTempFile,
         apply_edited_json, apply_partial_edit, build_generator_request, edit_via_editor_with,
-        parse_fields_with, run_generate, serialize_editable_json,
+        parse_fields_with, resolve_edit_target, run_generate, serialize_editable_json,
     };
     use crate::context::Ctx;
     use crate::masking::prepare_command;
@@ -3191,5 +3191,151 @@ mod tests {
             }],
         }];
         assert!(super::validate_item_totp_fields(&mut BTreeMap::new(), &mut bad_sections).is_err());
+    }
+
+    fn edit_args(target: &str, vault: Option<&str>) -> EditArgs {
+        EditArgs {
+            target: target.into(),
+            item: None,
+            vault: vault.map(Into::into),
+            name: None,
+            fields: Vec::new(),
+            unset_fields: Vec::new(),
+            notes: None,
+            clear_notes: false,
+            tag: Vec::new(),
+            untag: Vec::new(),
+            favorite: None,
+            unfavorite: false,
+            archive: None,
+            unarchive: false,
+            url: Vec::new(),
+            remove_urls: Vec::new(),
+            section_fields: Vec::new(),
+            editor: false,
+        }
+    }
+
+    fn login_input(name: &str, password: &str) -> RichItemInput {
+        RichItemInput {
+            name: name.into(),
+            kind: ItemType::parse("#Login").unwrap(),
+            fields: BTreeMap::from([("password".into(), password.into())]),
+            notes: None,
+            tags: Vec::new(),
+            favorite: false,
+            archived: false,
+            urls: Vec::new(),
+            sections: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// A writer of a shared vault plants a link that names an item in the
+    /// victim's own vault. Editing the shared item by name must not follow
+    /// it, or the edit would land in a vault the writer cannot reach.
+    #[tokio::test]
+    async fn edit_refuses_a_link_planted_by_a_writer() {
+        let net = MemoryNetwork::new();
+        let (alice, _) = Engine::test_account(
+            net.client("did:plc:alice", "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "laptop",
+        )
+        .await
+        .unwrap();
+        let (bob, _) = Engine::test_account(
+            net.client("did:plc:bob", "bob.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "laptop",
+        )
+        .await
+        .unwrap();
+        alice
+            .confirm_account(&bob.trust_anchor().await.unwrap())
+            .await
+            .unwrap();
+        bob.confirm_account(&alice.trust_anchor().await.unwrap())
+            .await
+            .unwrap();
+        let personal = VaultRef::parse(&format!(
+            "at:space/did:plc:alice/{}/{}",
+            nsid::VAULT_SPACE,
+            PERSONAL_SKEY
+        ))
+        .unwrap();
+        alice
+            .put_rich_item(&personal, login_input("db", "private"))
+            .await
+            .unwrap();
+        alice
+            .put_rich_item(&personal, login_input("netflix", "pw"))
+            .await
+            .unwrap();
+        let team = alice
+            .create_vault("Team", SpacePolicy::Members, None)
+            .await
+            .unwrap();
+        alice
+            .share(&team, "did:plc:bob", Role::Writer, None)
+            .await
+            .unwrap();
+
+        // Bob signs a link into Alice's Personal vault with his own device.
+        let view = bob.open_vault(&team).await.unwrap();
+        let mut link = ItemPlaintext::new("db", ItemType::internal(ItemType::LINK));
+        link.fields = BTreeMap::from([
+            ("vault".to_owned(), personal.as_str().to_owned()),
+            ("item".to_owned(), "db".to_owned()),
+        ]);
+        let item_id = item::new_item_id();
+        let author = AuthorRef {
+            did: "did:plc:bob".into(),
+            device: bob.identity().device.id(),
+        };
+        let record = item::seal(
+            &SealItem {
+                vault: &view.vault,
+                item_id: &item_id,
+                epoch: view.epoch(),
+                key: view.current_key().unwrap(),
+                version: 1,
+                prev: None,
+                created_at: Some(SystemClock.now()),
+                author: &author,
+            },
+            bob.identity().device.signer(),
+            &link,
+        )
+        .unwrap();
+        bob.network()
+            .put_record(
+                &team,
+                &RawRecord {
+                    collection: nsid::ITEM.into(),
+                    rkey: ItemRecord::rkey_for(&item_id, 1),
+                    value: serde_json::to_value(&record).unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let refused = resolve_edit_target(&alice, &edit_args("db", Some("Team"))).await;
+        assert!(refused.is_err(), "a writer's link must not be followed");
+
+        // A link Alice made by sharing an item is still followed.
+        let share = alice
+            .share_item(&personal, "netflix", "did:plc:bob", Role::Writer, None)
+            .await
+            .unwrap();
+        let (vault, name, plaintext) =
+            resolve_edit_target(&alice, &edit_args("netflix", Some("Personal")))
+                .await
+                .unwrap();
+        assert_eq!(vault, share);
+        assert_eq!(name, "netflix");
+        assert_eq!(plaintext.fields["password"], "pw");
     }
 }
