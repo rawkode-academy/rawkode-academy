@@ -8,7 +8,6 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.text.Editable
-import android.text.InputType
 import android.text.TextWatcher
 import android.text.method.PasswordTransformationMethod
 import android.util.TypedValue
@@ -475,6 +474,25 @@ internal class InputFieldHandle(
     }
 }
 
+/**
+ * Applies [sheetInputConfiguration]: the IME options (with
+ * `IME_FLAG_NO_PERSONALIZED_LEARNING`) are set before the input type, because
+ * changing the input type restarts the keyboard connection with the current
+ * options; a password's transformation method follows its visibility.
+ */
+internal fun EditText.applySheetInputConfiguration(
+    isPassword: Boolean,
+    passwordVisible: Boolean,
+    submitsOnDone: Boolean,
+) {
+    val configuration = sheetInputConfiguration(isPassword, passwordVisible, submitsOnDone)
+    imeOptions = configuration.imeOptions
+    inputType = configuration.inputType
+    if (isPassword) {
+        transformationMethod = if (passwordVisible) null else PasswordTransformationMethod.getInstance()
+    }
+}
+
 internal fun labeledInput(
     context: Context,
     colors: SheetColors,
@@ -527,13 +545,7 @@ internal fun labeledInput(
         setBackgroundColor(Color.TRANSPARENT)
         isSingleLine = true
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        imeOptions = if (onDone != null) EditorInfo.IME_ACTION_DONE else EditorInfo.IME_ACTION_NEXT
-        if (isPassword) {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            transformationMethod = PasswordTransformationMethod.getInstance()
-        } else {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        }
+        applySheetInputConfiguration(isPassword, passwordVisible = false, submitsOnDone = onDone != null)
         setPadding(0, dp(context, 10), dp(context, 6), dp(context, 10))
         addTextChangedListener(
             object : TextWatcher {
@@ -567,15 +579,12 @@ internal fun labeledInput(
         toggle.setOnClickListener {
             passwordVisible = !passwordVisible
             val sel = edit.selectionEnd.coerceAtLeast(0)
-            if (passwordVisible) {
-                edit.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                edit.transformationMethod = null
-                toggle.text = "Hide"
-            } else {
-                edit.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                edit.transformationMethod = PasswordTransformationMethod.getInstance()
-                toggle.text = "Show"
-            }
+            edit.applySheetInputConfiguration(
+                isPassword = true,
+                passwordVisible = passwordVisible,
+                submitsOnDone = onDone != null,
+            )
+            toggle.text = if (passwordVisible) "Hide" else "Show"
             edit.setSelection(sel.coerceAtMost(edit.text?.length ?: 0))
         }
         row.addView(toggle)
