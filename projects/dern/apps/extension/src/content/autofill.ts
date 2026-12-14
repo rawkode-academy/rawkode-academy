@@ -185,21 +185,52 @@ function parseExpiry(expiry: string): { mm: string; yy: string; yyyy: string } |
   return { mm, yy, yyyy };
 }
 
+export interface AutofillControllerOptions {
+  /**
+   * Decides whether an input or submit event came from the user. Defaults to
+   * `event.isTrusted`; tests replace it because jsdom cannot make trusted events.
+   */
+  isUserEvent?: (event: Event) => boolean;
+}
+
 export class AutofillController {
   private readonly doc: Document;
   private readonly win: Window;
   private readonly ui: ClosedShadowUi;
   private readonly bridge: AutofillBridge;
+  private readonly isUserEvent: (event: Event) => boolean;
   private activeAnchor: FillableElement | null = null;
   private boundForms = new WeakSet<HTMLFormElement>();
   private boundInputs = new WeakSet<Element>();
   private lastEditedCredentials = new Map<Document | Element, { username: string; password: string }>();
+  /**
+   * The value each control last held because the user typed it or Dern filled
+   * it. A password is only offered for saving while the control still holds
+   * that value, so page script cannot choose what gets saved.
+   */
+  private userOrDernValues = new WeakMap<Element, string>();
 
-  constructor(doc: Document, win: Window, ui: ClosedShadowUi, bridge: AutofillBridge) {
+  constructor(
+    doc: Document,
+    win: Window,
+    ui: ClosedShadowUi,
+    bridge: AutofillBridge,
+    options?: AutofillControllerOptions
+  ) {
     this.doc = doc;
     this.win = win;
     this.ui = ui;
     this.bridge = bridge;
+    this.isUserEvent = options?.isUserEvent ?? ((event) => event.isTrusted === true);
+  }
+
+  private fillControl(el: FillableElement, value: string): void {
+    setControlValueSafely(el, value, this.win);
+    this.userOrDernValues.set(el, value);
+  }
+
+  private holdsUserOrDernValue(el: FillableElement): boolean {
+    return this.userOrDernValues.get(el) === el.value;
   }
 
   /**
@@ -246,7 +277,9 @@ export class AutofillController {
     el.addEventListener("focus", () => {
       void this.handleFieldFocus(el);
     });
-    el.addEventListener("input", () => {
+    el.addEventListener("input", (event) => {
+      if (!this.isUserEvent(event)) return;
+      this.userOrDernValues.set(el, el.value);
       this.trackCredentialInput(el);
     });
   }
@@ -262,7 +295,7 @@ export class AutofillController {
       if ((k === "username" || k === "idEmail") && !username && ctrl.value.trim()) {
         username = ctrl.value.trim();
       }
-      if ((k === "password" || k === "newPassword") && !password && ctrl.value) {
+      if ((k === "password" || k === "newPassword") && !password && ctrl.value && this.holdsUserOrDernValue(ctrl)) {
         password = ctrl.value;
       }
     }
@@ -276,7 +309,9 @@ export class AutofillController {
     if (this.boundForms.has(form)) return;
     this.boundForms.add(form);
 
-    form.addEventListener("submit", () => {
+    form.addEventListener("submit", (event) => {
+      // A script-dispatched submit is not the user signing in.
+      if (!this.isUserEvent(event)) return;
       void this.handleCredentialSubmission(form);
     });
   }
@@ -293,7 +328,9 @@ export class AutofillController {
       if ((k === "username" || k === "idEmail") && !username && ctrl.value.trim()) {
         username = ctrl.value.trim();
       }
-      if ((k === "password" || k === "newPassword") && !password && ctrl.value) {
+      // Only a password the user typed or Dern filled may be saved; a value the
+      // page wrote into the field is ignored.
+      if ((k === "password" || k === "newPassword") && !password && ctrl.value && this.holdsUserOrDernValue(ctrl)) {
         password = ctrl.value;
       }
     }
@@ -410,7 +447,7 @@ export class AutofillController {
         (!hasNewOrConfirm && k === "password") ||
         (includeAnchor && anchor !== null && ctrl === anchor);
       if (shouldFill && isElementFillableAndVisible(ctrl, this.win)) {
-        setControlValueSafely(ctrl, password, this.win);
+        this.fillControl(ctrl, password);
         filledCount += 1;
         if (!firstFilled) firstFilled = ctrl;
       }
@@ -534,40 +571,40 @@ export class AutofillController {
         if (k === "username" || k === "idEmail") {
           const val = item.fields.username ?? item.fields.email ?? "";
           if (val) {
-            setControlValueSafely(ctrl, val, this.win);
+            this.fillControl(ctrl, val);
             filledFields.push(k);
           }
         } else if (k === "password" || k === "newPassword") {
           const val = item.fields.password ?? "";
           if (val) {
-            setControlValueSafely(ctrl, val, this.win);
+            this.fillControl(ctrl, val);
             filledFields.push(k);
           }
         } else if (k === "totp" && liveTotp?.code) {
-          setControlValueSafely(ctrl, liveTotp.code, this.win);
+          this.fillControl(ctrl, liveTotp.code);
           filledFields.push("totp");
         }
       } else if (item.kind === "#CreditCard") {
         const exp = item.fields.expiry ? parseExpiry(item.fields.expiry) : null;
         if (k === "ccName" && item.fields.holder) {
-          setControlValueSafely(ctrl, item.fields.holder, this.win);
+          this.fillControl(ctrl, item.fields.holder);
           filledFields.push("ccName");
         } else if (k === "ccNumber" && item.fields.number) {
-          setControlValueSafely(ctrl, item.fields.number, this.win);
+          this.fillControl(ctrl, item.fields.number);
           filledFields.push("ccNumber");
         } else if (k === "ccCsc" && item.fields.cvc) {
-          setControlValueSafely(ctrl, item.fields.cvc, this.win);
+          this.fillControl(ctrl, item.fields.cvc);
           filledFields.push("ccCsc");
         } else if (k === "ccExp" && item.fields.expiry) {
-          setControlValueSafely(ctrl, item.fields.expiry, this.win);
+          this.fillControl(ctrl, item.fields.expiry);
           filledFields.push("ccExp");
         } else if (k === "ccExpMonth" && exp) {
-          setControlValueSafely(ctrl, exp.mm, this.win);
+          this.fillControl(ctrl, exp.mm);
           filledFields.push("ccExpMonth");
         } else if (k === "ccExpYear" && exp) {
           const maxLen = ctrl.getAttribute("maxlength");
           const yearVal = maxLen === "2" ? exp.yy : exp.yyyy;
-          setControlValueSafely(ctrl, yearVal, this.win);
+          this.fillControl(ctrl, yearVal);
           filledFields.push("ccExpYear");
         }
       } else if (item.kind === "#Identity") {
@@ -592,7 +629,7 @@ export class AutofillController {
         };
         const val = map[k];
         if (val) {
-          setControlValueSafely(ctrl, val, this.win);
+          this.fillControl(ctrl, val);
           filledFields.push(k);
         }
       }
