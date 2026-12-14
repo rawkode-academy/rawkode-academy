@@ -152,11 +152,11 @@ let _onPullRequestAndMain = {
 
 ci: pipelines: {
 	// The checks every change runs: formatting, lints, tests, the dependency
-	// audit, the Quint models, the Nix package build and the committed iOS
-	// bindings.
+	// audits, the Quint models, the Nix package build, the committed iOS
+	// bindings and the Tauri desktop backend, which sits outside the workspace.
 	pullRequest: {
 		when: pullRequest: true
-		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.quint, _t.build, _t.iosBindings]
+		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri]
 	}
 	default: {
 		when: {
@@ -164,7 +164,7 @@ ci: pipelines: {
 			defaultBranch: true
 			manual:        true
 		}
-		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.quint, _t.build, _t.iosBindings]
+		tasks: [_t.fmt, _t.clippy, _t.test, _t.deny, _t.desktopTauriDeny, _t.quint, _t.build, _t.iosBindings, _t.desktopTauri]
 	}
 
 	// Slower layers get their own jobs so they run alongside the checks.
@@ -205,13 +205,14 @@ ci: pipelines: {
 		tasks: [_t.playRelease]
 	}
 
-	// A new RustSec advisory against Cargo.lock fails without a code change.
+	// A new RustSec advisory against either lock file fails without a code
+	// change.
 	advisories: {
 		when: {
 			scheduled: "41 6 * * *"
 			manual:    true
 		}
-		tasks: [_t.deny]
+		tasks: [_t.deny, _t.desktopTauriDeny]
 	}
 }
 
@@ -246,6 +247,17 @@ tasks: {
 		inputs: list.Concat([_rust, ["deny.toml"]])
 	}
 
+	// apps/desktop/src-tauri is its own Cargo workspace with its own lock file.
+	// --all-features audits the Tauri shell's dependencies as well as the
+	// backend's. Give apps/desktop-gpui/Cargo.lock the same check when that
+	// workspace lands.
+	desktopTauriDeny: schema.#Task & {
+		description: "Audit the Tauri desktop app's dependencies for advisories, sources and licences"
+		command:     "cargo"
+		args: ["deny", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--all-features", "--locked", "--config", "deny.toml", "check", "advisories", "sources", "licenses"]
+		inputs: list.Concat([_rust, ["deny.toml", "apps/desktop/src-tauri/Cargo.toml", "apps/desktop/src-tauri/Cargo.lock"]])
+	}
+
 	// The iOS app compiles the committed Swift bindings in ios/Generated.
 	// Regenerate them from dern-mobile and fail when they differ, so a change
 	// to an export cannot leave the iOS app behind. Kotlin bindings are
@@ -261,6 +273,16 @@ tasks: {
 			fi
 			"""]
 		inputs: list.Concat([_rust, ["ios/Generated/**", "scripts/ios.sh"]])
+	}
+
+	// The Tauri backend links the workspace crates but is not a workspace
+	// member, so `cargo test --workspace` does not build it. Without the
+	// tauri-desktop feature it needs no WebKitGTK.
+	desktopTauri: schema.#Task & {
+		description: "Lint and test the Tauri desktop backend without the WebView shell"
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", "cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml"]
+		inputs: list.Concat([_rust, ["apps/desktop/src-tauri/**"]])
 	}
 
 	quint: schema.#Task & {

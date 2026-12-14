@@ -42,6 +42,12 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+# target-lexicon reaches the Tauri shell (apps/desktop/src-tauri, audited with
+# --all-features) through the GTK system-deps build scripts. The LLVM
+# exception only widens Apache-2.0, so allow it for that crate alone.
+exceptions = [
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+]
 
 # cfg_block ships the Apache-2.0 text as a licence file instead of declaring
 # an SPDX expression.
