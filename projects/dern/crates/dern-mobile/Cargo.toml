@@ -41,6 +41,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+rustix = { workspace = true, features = ["time"] }
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 thiserror.workspace = true
 url.workspace = true

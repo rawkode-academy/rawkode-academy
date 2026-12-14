@@ -849,7 +849,7 @@ impl DernClient {
         let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
         let ticket = ticket.as_deref().map(PairingTicket::decode).transpose()?;
-        let (_, mut contents) = self.fresh_keyring(&protection)?;
+        let (_, mut contents) = self.fresh_keyring(&protection).await?;
         let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
         let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
@@ -1348,13 +1348,19 @@ impl DernClient {
     /// The keyring for a device being set up. When no profile has been
     /// enrolled yet, resets an abandoned `Pairing` state to `Fresh` and
     /// discards any stale unkeyed store. When existing profiles are present,
-    /// preserves the shared database key and existing accounts.
-    fn fresh_keyring(
+    /// preserves the shared database key and existing accounts. Opening an
+    /// existing keyring with the secret the caller gave counts against the
+    /// same wrong-attempt limit as unlocking.
+    async fn fresh_keyring(
         &self,
         protection: &Protection,
     ) -> Result<(Keyring<AnyProtector>, KeyringContents)> {
         let ring = self.keyring(protection)?;
-        let mut contents = ring.load()?;
+        let path = self.keyring_path();
+        let protector = protection.protector()?;
+        let mut contents = self
+            .check_unlock_secret(move || Keyring::new(&path, protector).load())
+            .await?;
         contents.sync_active_profile();
         if contents.profiles().is_empty() && contents.identity.is_none() {
             if contents.state == DeviceState::Pairing {
@@ -1381,7 +1387,7 @@ impl DernClient {
     ) -> Result<T> {
         let _one_at_a_time = self.unlock_attempts.lock().await;
         let attempts = unlock_attempts::UnlockAttempts::new(&self.home);
-        let wait = attempts.wait_remaining(SystemClock.now());
+        let wait = attempts.wait_remaining(unlock_attempts::Moment::now(SystemClock.now()));
         if wait > 0 {
             return Err(DernError::new(format!(
                 "too many wrong attempts; try again in {wait} seconds"
@@ -1396,7 +1402,7 @@ impl DernClient {
                 Ok(value)
             }
             Err(e @ dern_core::Error::Decrypt(_)) => {
-                attempts.record_failure(SystemClock.now());
+                attempts.record_failure(unlock_attempts::Moment::now(SystemClock.now()));
                 Err(e.into())
             }
             Err(e) => Err(e.into()),
@@ -2193,6 +2199,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wrong_passphrases_at_set_up_count_like_unlocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let ring = client.keyring(&pass("pass")).unwrap();
+        ring.save(&ring.load().unwrap()).unwrap();
+        // Pairing and passkey set-up open the existing keyring with the
+        // secret they are given, before any network call: each wrong one
+        // counts, and once the limit is reached they wait like unlock does.
+        for _ in 0..unlock_attempts::FREE_ATTEMPTS {
+            let Err(err) = client.fresh_keyring(&pass("guess")).await else {
+                panic!("a wrong passphrase opened the keyring");
+            };
+            assert!(!err.to_string().contains("too many wrong attempts"));
+        }
+        let Err(err) = client.fresh_keyring(&pass("pass")).await else {
+            panic!("set-up skipped the wait");
+        };
+        assert!(err.to_string().contains("too many wrong attempts"), "{err}");
+        let err = client.unlock(pass("pass")).await.unwrap_err();
+        assert!(err.to_string().contains("too many wrong attempts"), "{err}");
+    }
+
+    #[tokio::test]
     async fn an_abandoned_pairing_is_reset() {
         let dir = tempfile::tempdir().unwrap();
         let client = DernClient::new(dir.path().to_string_lossy().into_owned());
@@ -2205,9 +2234,9 @@ mod tests {
             client.unlock_method().unwrap(),
             Some(UnlockMethod::Passphrase)
         );
-        let (_, contents) = client.fresh_keyring(&pass("pass")).unwrap();
+        let (_, contents) = client.fresh_keyring(&pass("pass")).await.unwrap();
         assert_eq!(contents.state, DeviceState::Fresh);
-        assert!(client.fresh_keyring(&pass("wrong")).is_err());
+        assert!(client.fresh_keyring(&pass("wrong")).await.is_err());
     }
 
     #[tokio::test]
@@ -2220,7 +2249,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let (_, contents) = client.fresh_keyring(&pass("pass")).unwrap();
+        let (_, contents) = client.fresh_keyring(&pass("pass")).await.unwrap();
         assert!(client.store(&contents).await.is_ok());
     }
 
@@ -2235,13 +2264,14 @@ mod tests {
             client.unlock_method().unwrap(),
             Some(UnlockMethod::DeviceKey)
         );
-        assert!(client.fresh_keyring(&key).is_ok());
+        assert!(client.fresh_keyring(&key).await.is_ok());
         assert!(
             client
                 .fresh_keyring(&Protection::DeviceKey { key: vec![8; 32] })
+                .await
                 .is_err()
         );
-        assert!(client.fresh_keyring(&pass("pass")).is_err());
+        assert!(client.fresh_keyring(&pass("pass")).await.is_err());
     }
 
     #[tokio::test]
@@ -3510,7 +3540,7 @@ mod tests {
         }
 
         // Immediate fresh account initialization succeeds cleanly against the purged PDS & home dir.
-        let (_, fresh_contents) = client.fresh_keyring(&prot).unwrap();
+        let (_, fresh_contents) = client.fresh_keyring(&prot).await.unwrap();
         let fresh_store = client.store(&fresh_contents).await.unwrap();
         let fresh_session = Session::login(xrpc, &base, "alice.test", "pw")
             .await

@@ -352,7 +352,7 @@ impl DernClient {
     ) -> Result<PasskeySetupResult> {
         let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
-        let (_, mut contents) = self.fresh_keyring(&protection)?;
+        let (_, mut contents) = self.fresh_keyring(&protection).await?;
         let fresh = contents.profiles().is_empty() && contents.identity.is_none();
         let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
