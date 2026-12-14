@@ -96,4 +96,73 @@ describe("Computed Visibility & Anti-Exfiltration Filtering", () => {
       expect(isElementFillableAndVisible(doc.getElementById(id)!, win)).toBe(false);
     }
   });
+
+  it("blocks near-invisible fields: faint, tiny, transformed or with transparent text", () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <input id="i-faint" type="tel" style="opacity: 0.01" />
+        <div style="opacity: 0.6"><div style="opacity: 0.6"><input id="i-faint-ancestors" type="tel" /></div></div>
+        <input id="i-tiny" type="tel" />
+        <input id="i-scaled" type="tel" style="transform: scale(0.01)" />
+        <input id="i-clear-text" type="tel" style="color: transparent" />
+        <input id="i-clear-rgba" type="tel" style="color: rgba(0, 0, 0, 0)" />
+        <input id="i-ok-faded" type="tel" style="opacity: 0.8" />
+      </body></html>`,
+      { url: "https://shop.example/checkout" }
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    for (const id of ["i-faint", "i-faint-ancestors", "i-clear-text", "i-clear-rgba", "i-ok-faded"]) {
+      makeVisibleRect(doc.getElementById(id)!, { left: 20, top: 20, width: 200, height: 30 });
+    }
+    makeVisibleRect(doc.getElementById("i-tiny")!, { left: 20, top: 20, width: 1, height: 1 });
+    // getBoundingClientRect reports the box after transforms.
+    makeVisibleRect(doc.getElementById("i-scaled")!, { left: 20, top: 20, width: 2, height: 0.3 });
+
+    for (const id of ["i-faint", "i-faint-ancestors", "i-tiny", "i-scaled", "i-clear-text", "i-clear-rgba"]) {
+      expect(isElementFillableAndVisible(doc.getElementById(id)!, win), id).toBe(false);
+    }
+    expect(isElementFillableAndVisible(doc.getElementById("i-ok-faded")!, win)).toBe(true);
+  });
+
+  it("blocks fields covered by another element and accepts the field, its label or Dern's icon", () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <label id="phone-label" for="phone">Phone</label>
+        <input id="phone" type="tel" />
+        <div id="cover"></div>
+        <dern-ui-portal id="dern"></dern-ui-portal>
+      </body></html>`,
+      { url: "https://shop.example/checkout" }
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const phone = doc.getElementById("phone")!;
+    makeVisibleRect(phone, { left: 20, top: 20, width: 200, height: 30 });
+
+    let painted: Element | null = phone;
+    const probes: Array<[number, number]> = [];
+    Object.defineProperty(doc, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) => {
+        probes.push([x, y]);
+        return painted;
+      }
+    });
+
+    expect(isElementFillableAndVisible(phone, win)).toBe(true);
+    expect(probes.at(-1)).toEqual([120, 35]);
+
+    painted = doc.getElementById("cover");
+    expect(isElementFillableAndVisible(phone, win)).toBe(false);
+
+    painted = null;
+    expect(isElementFillableAndVisible(phone, win)).toBe(false);
+
+    painted = doc.getElementById("phone-label");
+    expect(isElementFillableAndVisible(phone, win)).toBe(true);
+
+    painted = doc.getElementById("dern");
+    expect(isElementFillableAndVisible(phone, win)).toBe(true);
+  });
 });

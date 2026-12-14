@@ -21,6 +21,61 @@ export function isFillableControl(el: Element | null | undefined): el is Fillabl
   return true;
 }
 
+/**
+ * Smallest width and height, in CSS pixels after transforms, of a control Dern
+ * will fill. A 1x1 input or one shrunk with `transform: scale(0.01)` is not a
+ * field the user can see.
+ */
+export const MINIMUM_FILLABLE_SIDE_PX = 8;
+
+/**
+ * Smallest opacity, multiplied down the ancestor chain, of a control Dern will
+ * fill. An input at `opacity: 0.01` is as invisible as one at `opacity: 0`.
+ */
+export const MINIMUM_FILLABLE_OPACITY = 0.5;
+
+/** True when a computed CSS colour is fully transparent. */
+function isTransparentColour(colour: string | undefined): boolean {
+  if (!colour) return false;
+  const value = colour.trim().toLowerCase();
+  if (value === "transparent") return true;
+  const functional = /^(?:rgba?|hsla?)\((.*)\)$/.exec(value);
+  if (!functional?.[1]) return false;
+  const parts = functional[1].split(/\s*[,/]\s*|\s+/).filter(Boolean);
+  if (parts.length < 4) return false;
+  const alphaText = parts[3]!;
+  const alpha = alphaText.endsWith("%")
+    ? Number.parseFloat(alphaText) / 100
+    : Number.parseFloat(alphaText);
+  return !Number.isNaN(alpha) && alpha <= 0;
+}
+
+/**
+ * True when the element painted at the centre of the field's visible area is
+ * the field itself (or something standing for it, such as its label or the
+ * shadow host that contains it). A field covered by another element is not one
+ * the user can see. Skipped when the document has no hit testing (jsdom); every
+ * browser the extension runs in has it.
+ */
+function isUnobstructedAt(el: Element, doc: Document, x: number, y: number): boolean {
+  const hitTest = (doc as Partial<Pick<Document, "elementFromPoint">>).elementFromPoint;
+  if (typeof hitTest !== "function") return true;
+  const hit = hitTest.call(doc, x, y);
+  if (!hit) return false;
+  if (hit === el || el.contains(hit)) return true;
+  // Dern's own icon may sit over the edge of the field.
+  if (hit.tagName.toLowerCase() === "dern-ui-portal") return true;
+  if (hit.tagName.toUpperCase() === "LABEL" && (hit as HTMLLabelElement).control === el) return true;
+  // A field inside a web component's shadow root hit-tests as its host.
+  let root = el.getRootNode();
+  while (root && root !== doc && (root as ShadowRoot).host) {
+    const host: Element = (root as ShadowRoot).host;
+    if (host === hit) return true;
+    root = host.getRootNode();
+  }
+  return false;
+}
+
 function rectsIntersect(
   a: { left: number; top: number; right: number; bottom: number },
   b: { left: number; top: number; right: number; bottom: number }
@@ -40,6 +95,9 @@ function rectsIntersect(
  *    not CSS `clip-path: inset(50%)` or zero `clip: rect(0...)`).
  * 3. Non-zero bounding box and intersecting the active viewport (`innerWidth` x `innerHeight`)
  *    as well as any `overflow: hidden` / `clip` ancestor bounds.
+ * 4. Noticeable: at least `MINIMUM_FILLABLE_SIDE_PX` on each side after transforms,
+ *    at least `MINIMUM_FILLABLE_OPACITY` once ancestor opacities are multiplied,
+ *    with text that is not transparent, and not covered by another element.
  */
 export function isElementFillableAndVisible(el: Element | null | undefined, win?: Window): boolean {
   if (!isFillableControl(el)) return false;
@@ -53,6 +111,7 @@ export function isElementFillableAndVisible(el: Element | null | undefined, win?
     return false;
   }
 
+  let effectiveOpacity = 1;
   let cur: Element | null = el;
   while (cur) {
     const style = view.getComputedStyle(cur);
@@ -60,9 +119,13 @@ export function isElementFillableAndVisible(el: Element | null | undefined, win?
     if (style.visibility !== "visible") return false;
     const opacity = Number.parseFloat(style.opacity || "1");
     if (Number.isNaN(opacity) || opacity <= 0) return false;
+    effectiveOpacity *= opacity;
+    if (effectiveOpacity < MINIMUM_FILLABLE_OPACITY) return false;
 
     if (cur === el) {
       if (style.pointerEvents === "none") return false;
+      const textFill = style.getPropertyValue("-webkit-text-fill-color");
+      if (isTransparentColour(textFill || style.color)) return false;
       const clipPath = (style as unknown as { clipPath?: string }).clipPath;
       if (clipPath && /^inset\(\s*50%/i.test(clipPath)) return false;
       if (style.clip && /^rect\(\s*0(px)?\s*,\s*0(px)?\s*,\s*0(px)?\s*,\s*0(px)?\s*\)$/i.test(style.clip)) {
@@ -78,7 +141,7 @@ export function isElementFillableAndVisible(el: Element | null | undefined, win?
   }
 
   const rect = el.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) {
+  if (rect.width < MINIMUM_FILLABLE_SIDE_PX || rect.height < MINIMUM_FILLABLE_SIDE_PX) {
     return false;
   }
 
@@ -104,6 +167,14 @@ export function isElementFillableAndVisible(el: Element | null | undefined, win?
       }
     }
     parent = parent.parentElement;
+  }
+
+  const visibleLeft = Math.max(rect.left, 0);
+  const visibleTop = Math.max(rect.top, 0);
+  const visibleRight = Math.min(rect.right, vw);
+  const visibleBottom = Math.min(rect.bottom, vh);
+  if (!isUnobstructedAt(el, doc, (visibleLeft + visibleRight) / 2, (visibleTop + visibleBottom) / 2)) {
+    return false;
   }
 
   return true;
