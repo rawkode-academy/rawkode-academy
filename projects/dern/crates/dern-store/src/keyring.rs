@@ -626,6 +626,16 @@ pub struct KeyringContents {
     /// which app stores refuse; the policy is never looser than the
     /// `dern-session` limits whatever happens.
     pub session_policy: Option<StoredSessionPolicy>,
+    /// The public half of this device's presence key: an auth-bound P-256
+    /// key in the Android Keystore or the Secure Enclave, as an uncompressed
+    /// SEC1 point. A re-authentication proof is a signature by it, which the
+    /// platform releases only after a fresh biometric or device-credential
+    /// check. Sealed here, so enrolling or replacing it needs the unlock
+    /// secret. `None` until enrolled; a keyring written before the field
+    /// existed opens with `None`, and an older binary that re-saves the
+    /// keyring drops it, which fails closed: re-authentication then needs
+    /// the passphrase until the key is enrolled again.
+    pub presence_public_key: Option<Vec<u8>>,
     /// Last synchronized digests so direct field mutations and profile mutations
     /// stay consistent without breaking existing single-account callers.
     sync_state: SyncShadow,
@@ -668,6 +678,7 @@ impl Zeroize for KeyringContents {
         self.active_did.zeroize();
         self.active_did = None;
         self.session_policy = None;
+        self.presence_public_key = None;
         self.sync_state.zeroize();
     }
 }
@@ -686,6 +697,7 @@ impl KeyringContents {
             profiles: BTreeMap::new(),
             active_did: None,
             session_policy: None,
+            presence_public_key: None,
             sync_state,
         }
     }
@@ -1034,6 +1046,8 @@ struct ContentsWireV3 {
     unassigned_session: Option<SessionConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_policy: Option<StoredSessionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    presence_public_key: Option<Vec<u8>>,
 }
 
 impl Drop for ContentsWireV3 {
@@ -1235,6 +1249,7 @@ fn decode_v1_v2_contents(plain: &[u8]) -> Result<KeyringContents> {
         profiles,
         active_did,
         session_policy: None,
+        presence_public_key: None,
         sync_state,
     })
 }
@@ -1298,6 +1313,7 @@ fn decode_v3_contents(plain: &[u8]) -> Result<KeyringContents> {
         profiles,
         active_did: wire.active_did.clone(),
         session_policy: wire.session_policy,
+        presence_public_key: wire.presence_public_key.clone(),
         sync_state,
     })
 }
@@ -1392,6 +1408,7 @@ fn save_unlocked<P: KeyProtector>(
         unassigned_state,
         unassigned_session,
         session_policy: normalized.session_policy,
+        presence_public_key: normalized.presence_public_key.clone(),
     };
     normalized.zeroize();
     drop(normalized);
@@ -2011,5 +2028,32 @@ mod tests {
         ring.rekey(&rekeyed, |_| Ok(())).unwrap();
         let reopened = Keyring::new(&path, rekeyed).load().unwrap();
         assert_eq!(reopened.session_policy, Some(policy));
+    }
+
+    #[test]
+    fn the_presence_key_is_sealed_optional_and_survives_a_rekey() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let ring = Keyring::new(&path, PassphraseProtector::new("correct horse").unwrap());
+        // A keyring sealed before presence enrolment opens without a key.
+        let contents = ring.load().unwrap();
+        ring.save(&contents).unwrap();
+        assert_eq!(ring.load().unwrap().presence_public_key, None);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("presence_public_key"));
+
+        let key = vec![4u8; 65];
+        ring.update(|contents| {
+            contents.presence_public_key = Some(key.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ring.load().unwrap().presence_public_key, Some(key.clone()));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("presence_public_key"));
+        let rekeyed = PassphraseProtector::new("battery staple").unwrap();
+        ring.rekey(&rekeyed, |_| Ok(())).unwrap();
+        let reopened = Keyring::new(&path, rekeyed).load().unwrap();
+        assert_eq!(reopened.presence_public_key, Some(key));
     }
 }
