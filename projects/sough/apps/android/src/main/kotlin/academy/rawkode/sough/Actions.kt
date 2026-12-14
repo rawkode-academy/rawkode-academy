@@ -31,10 +31,10 @@ internal fun Confirm(label: String, detail: String, enabled: Boolean = true, act
 }
 
 @Composable
-internal fun <T> Choice(label: String, value: T, values: List<T>, update: (T) -> Unit) {
+internal fun <T> Choice(label: String, value: T, values: List<T>, showValue: Boolean = true, update: (T) -> Unit) {
     var show by remember { mutableStateOf(false) }
     Box {
-        AssistChip({ show = true }, { Text("$label · $value") },
+        AssistChip({ show = true }, { Text(if (showValue) "$label · $value" else label) },
             trailingIcon = { Icon(androidx.compose.material.icons.Icons.Default.ArrowDropDown, null) })
         DropdownMenu(show, { show = false }) {
             values.forEach { choice ->

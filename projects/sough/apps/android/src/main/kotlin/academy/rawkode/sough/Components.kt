@@ -115,7 +115,7 @@ internal fun ShelfNavigation(selected: Shelf, queueCount: Int, select: (Shelf) -
                     unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant),
                 icon = {
-                    if (shelf == Shelf.Queue && queueCount > 0) BadgedBox({ Badge { Text("$queueCount") } }) { Icon(image, null) }
+                    if (shelf == Shelf.Queue && queueCount > 0) BadgedBox({ Badge(Modifier.offset(x = 8.dp)) { Text("$queueCount") } }) { Icon(image, null) }
                     else Icon(image, null)
                 },
                 label = { Text(shelf.title, maxLines = 1) })

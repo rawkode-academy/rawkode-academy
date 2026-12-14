@@ -74,7 +74,7 @@ class ScreenshotTest {
             Strip {
                 FilterChip(true, {}, { Text("Unread only") })
                 AssistChip({}, { Text("Refresh") }, leadingIcon = { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Default.Refresh, null) })
-                Choice("Mark read", "Age", listOf("All", "1 day")) {}
+                Choice("Mark read", "Age", listOf("All", "1 day"), showValue = false) {}
             }
             ItemRow("The New Stack", "Kubernetes 1.36 finally ships in-place pod resize to everyone", "14 Dec 2026", true, note = "Worth reading", onClick = {})
             ItemRow("Rawkode Live", "Building a Cloudflare-native error collector with Besley and Figtree", "14 Dec 2026 · 12:04 in", true, onClick = {}) {
@@ -90,6 +90,30 @@ class ScreenshotTest {
         Text(List(6) { "Pods can now change their CPU and memory without a restart, which removes one of the oldest reasons teams over-provisioned. " }.joinToString(""),
             style = MaterialTheme.typography.bodyLarge)
     }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Composable private fun SettingsPage(error: String? = null) = Scaffold(
+        topBar = { TopAppBar({ Text("Settings") }) },
+        bottomBar = { ShelfNavigation(Shelf.Settings, 3) {} },
+    ) { padding ->
+        Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            AccountCard { SignInForm(true, false, error, {}, {}) }
+            SectionLabel("Preferences")
+            PreferenceGroup("Catch up", "Choose where new items begin") { Text("Caught up through 12 Dec 2026") }
+            PreferenceGroup("Playback", "Speed and skip intervals", startOpen = true) {
+                Choice("Speed", "1.25×", listOf("1×", "1.25×")) {}
+                Choice("Skip back seconds", 15, listOf(15, 30)) {}
+            }
+            PreferenceGroup("Appearance", "Theme and colour mode") {}
+            PreferenceGroup("Audio briefings", "Voices, providers and recordings") {}
+        }
+    }
+
+    @Test fun settingsLight() = shot("settings", false) { SettingsPage() }
+    @Test fun settingsDark() = shot("settings", true) { SettingsPage() }
+    @Test fun signInErrorLight() = shot("settings-error", false) { SettingsPage("Could not reach the sign-in service.") }
+    @Test fun signInErrorDark() = shot("settings-error", true) { SettingsPage("Could not reach the sign-in service.") }
 
     // The previous look, kept for before/after comparison only: stock M3 theme, ListItem rows and text buttons.
     @OptIn(ExperimentalMaterial3Api::class)

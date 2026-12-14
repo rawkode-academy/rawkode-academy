@@ -177,7 +177,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                 }
                                 if (rows.isNotEmpty() && filter.shelf !in listOf(Shelf.Saved, Shelf.Downloads)) {
                                     val label = if (show || filter.shelf == Shelf.Episodes) "Mark played" else "Mark read"
-                                    Choice(label, "Age", listOf("All", "1 day", "7 days", "30 days")) {
+                                    Choice(label, "Age", listOf("All", "1 day", "7 days", "30 days"), showValue = false) {
                                         if (!w.busy) w.previewBulk(filter, it.substringBefore(" ").toIntOrNull() ?: 0)
                                     }
                                 }

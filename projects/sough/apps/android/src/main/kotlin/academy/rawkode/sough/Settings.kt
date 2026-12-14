@@ -155,8 +155,8 @@ internal fun SignInForm(enabled: Boolean, working: Boolean, failure: String?, cl
 }
 
 @Composable
-private fun PreferenceGroup(title: String, detail: String, content: @Composable ColumnScope.() -> Unit) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
+internal fun PreferenceGroup(title: String, detail: String, startOpen: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(startOpen) }
     OutlinedCard(colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         ListItem(
@@ -175,20 +175,30 @@ private fun PreferenceGroup(title: String, detail: String, content: @Composable 
 }
 
 @Composable
+internal fun AccountCard(content: @Composable ColumnScope.() -> Unit) {
+    OutlinedCard(colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Account and sync", style = MaterialTheme.typography.titleLarge)
+            content()
+        }
+    }
+}
+
+@Composable
+internal fun SectionLabel(text: String) {
+    Text(text.uppercase(), Modifier.padding(top = 16.dp, bottom = 4.dp, start = 4.dp), style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary, letterSpacing = 1.2.sp)
+}
+
+@Composable
 internal fun Settings(w: WorkspaceModel, player: Playback) {
     val open = rememberLauncherForActivityResult(OpenDocument()) { it?.let(w::preview) }
     val save = rememberLauncherForActivityResult(CreateDocument("text/xml")) { it?.let(w::export) }
     Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedCard(colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
-            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Account and sync", style = MaterialTheme.typography.titleLarge)
-                Account(w)
-            }
-        }
-        Text("PREFERENCES", Modifier.padding(top = 16.dp, bottom = 4.dp, start = 4.dp), style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary, letterSpacing = 1.2.sp)
+        AccountCard { Account(w) }
+        SectionLabel("Preferences")
         PreferenceGroup("Catch up", "Choose where new items begin") {
             CatchUp(w)
         }
