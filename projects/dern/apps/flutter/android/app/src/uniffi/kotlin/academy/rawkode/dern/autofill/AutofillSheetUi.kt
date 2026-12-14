@@ -820,3 +820,35 @@ internal fun renderUnlockSheet(
         }
     }
 }
+
+/**
+ * Asks before a secret field of [itemName] goes to [target], a site or app the
+ * item is not saved for. Mirrors the login chooser's mismatch confirmation.
+ */
+internal fun renderSecretMismatchConfirm(
+    scaffold: SheetScaffold,
+    itemName: String,
+    fieldLabel: String,
+    target: String,
+    onFill: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val activity = scaffold.activity
+    val colors = scaffold.colors
+    scaffold.setError(null)
+    scaffold.showContent { container ->
+        container.addView(titleText(activity, colors, "Fill secret on another site or app?", errorColor = true))
+        val box = infoCard(activity, colors, isError = true)
+        box.addView(
+            TextView(activity).apply {
+                text = "\"$itemName\" is not saved for $target.\n\n" +
+                    "Giving its $fieldLabel to the wrong site or app can expose it."
+                setTextColor(colors.onErrorContainer)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            },
+        )
+        container.addView(box)
+        container.addView(primaryButton(activity, colors, "Back") { onBack() })
+        container.addView(outlinedButton(activity, colors, "Fill anyway") { onFill() })
+    }
+}

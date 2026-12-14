@@ -606,10 +606,14 @@ class AutofillActivity : FragmentActivity() {
     private fun showManualFieldPicker(item: ItemDetail) {
         val colors = scaffold.colors
         val choices = manualFieldChoices(item)
+        val matchesTarget = item.matchesFillTarget(form.webDomain, form.webScheme, form.packageName, certs)
         scaffold.setError(null)
         scaffold.showContent { container ->
             container.addView(titleText(this, colors, item.name))
             container.addView(subtitleText(this, colors, "Choose a field to fill (${item.kind.removePrefix("#")})"))
+            if (!matchesTarget) {
+                container.addView(subtitleText(this, colors, "Saved for a different site/app"))
+            }
             if (choices.isEmpty()) {
                 container.addView(subtitleText(this, colors, "This item has no text fields to fill."))
             } else {
@@ -622,7 +626,18 @@ class AutofillActivity : FragmentActivity() {
                             subtitle = choice.preview,
                             leading = null,
                         ) {
-                            deliverManualField(item.name, choice)
+                            if (choice.sensitive && !matchesTarget) {
+                                renderSecretMismatchConfirm(
+                                    scaffold = scaffold,
+                                    itemName = item.name,
+                                    fieldLabel = choice.label,
+                                    target = targetDisplay.ifEmpty { form.packageName ?: "this screen" },
+                                    onFill = { deliverManualField(item.name, choice) },
+                                    onBack = { showManualFieldPicker(item) },
+                                )
+                            } else {
+                                deliverManualField(item.name, choice)
+                            }
                         },
                     )
                 }

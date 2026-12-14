@@ -5,8 +5,10 @@ import academy.rawkode.dern.core.CardEntry
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.IdentityEntry
+import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.LoginEntry
 import academy.rawkode.dern.core.TotpEntry
+import academy.rawkode.dern.core.autofillMatches
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
@@ -23,6 +25,27 @@ data class ManualItemEntry(
     val subtitle: String? = null,
     val searchHint: String? = null,
 )
+
+/**
+ * Whether this item is saved for the web page or app that asks for it, by the
+ * same rules as the login chooser. Items with no url never match.
+ */
+fun ItemDetail.matchesFillTarget(
+    webDomain: String?,
+    webScheme: String?,
+    packageName: String?,
+    certs: List<String>,
+): Boolean {
+    val entry = LoginEntry(
+        vault = vault,
+        vaultName = "",
+        name = name,
+        username = null,
+        url = fields.firstOrNull { it.key == "url" }?.value,
+        urlBindings = urls,
+    )
+    return autofillMatches(listOf(entry), webDomain, webScheme, packageName, certs).isNotEmpty()
+}
 
 /** Converts a [TotpEntry] into a [LoginEntry] so existing URL/app matching applies identically. */
 fun TotpEntry.toLoginEntry(): LoginEntry = LoginEntry(
