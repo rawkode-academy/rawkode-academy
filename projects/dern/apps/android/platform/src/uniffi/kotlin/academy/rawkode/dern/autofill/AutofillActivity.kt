@@ -16,6 +16,7 @@ import android.view.inputmethod.InlineSuggestionsRequest
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -33,6 +34,7 @@ import academy.rawkode.dern.core.FillFieldChoice
 import academy.rawkode.dern.core.IdentityEntry
 import academy.rawkode.dern.core.LoginEntry
 import academy.rawkode.dern.core.OverrideConfirmation
+import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.core.TotpEntry
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.core.autofillMatches
@@ -306,11 +308,15 @@ class AutofillActivity : FragmentActivity() {
         }
         lifecycleScope.launch {
             try {
+                val epoch = app.lockEpoch.value
                 val fill = client.autofillFill(target.vault, target.name, fillTarget, confirmation)
+                // A lock that landed once Rust let go of the fill: the lock
+                // collector shows the unlock sheet, and nothing is filled.
+                if (app.lockEpoch.value != epoch) return@launch
                 when (target.kind) {
                     KIND_CARD -> handleCardDelivery(fill)
                     KIND_IDENTITY -> handleIdentityDelivery(fill)
-                    else -> handleLoginDelivery(target, fill, includeTotp = null)
+                    else -> handleLoginDelivery(target, fill, includeTotp = null, epoch = epoch)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -341,7 +347,12 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun handleLoginDelivery(target: PickedTarget, fill: FillCredential, includeTotp: Boolean?) {
+    /**
+     * Fills the login [fill] that Rust released while the lock epoch was
+     * [epoch]; nothing is filled or copied once a lock moved it.
+     */
+    private fun handleLoginDelivery(target: PickedTarget, fill: FillCredential, includeTotp: Boolean?, epoch: Long) {
+        if (app.lockEpoch.value != epoch) return
         val username = fill.username
         val password = fill.password
         val code = if (form.usernameOnly) null else fill.totp?.code
@@ -351,7 +362,7 @@ class AutofillActivity : FragmentActivity() {
             form.otpIds.isNotEmpty() &&
             code != null
         ) {
-            showConfirmTotp(target, fill)
+            showConfirmTotp(target, fill, epoch)
             return
         }
 
@@ -376,17 +387,61 @@ class AutofillActivity : FragmentActivity() {
             scaffold.setError(msg)
             return
         }
+        val dataset = Suggestions(this, form, keyboard).filled(fill.name, username, values)
         if (form.otpIds.isEmpty() && code != null) {
+            copyCodeAndFinish(fill.name, code, dataset, epoch)
+        } else {
+            finishWithDataset(dataset)
+        }
+    }
+
+    /**
+     * Copies the one-time [code] of [name], which this screen has no field
+     * for, and fills [dataset]. The native app copies through Rust
+     * (`copy_secret`), which sets the TTL and wipes the clip on lock; the
+     * Flutter app's legacy client has no clipboard sink and keeps its
+     * Kotlin copy until it is deleted. A lock since [epoch] stops both the
+     * copy and the fill, and wipes a code that reached the clipboard.
+     */
+    private fun copyCodeAndFinish(name: String, code: String, dataset: Dataset, epoch: Long) {
+        if (!app.rustOwnsSession) {
             DernClipboard.copy(
                 context = this,
                 value = code,
                 sensitive = true,
-                label = "${fill.name} one-time code",
+                label = "$name one-time code",
                 showPreTiramisuToast = true,
             )
+            finishWithDataset(dataset)
+            return
         }
-        val dataset = Suggestions(this, form, keyboard).filled(fill.name, username, values)
-        finishWithDataset(dataset)
+        lifecycleScope.launch {
+            if (app.lockEpoch.value != epoch) return@launch
+            val copied = try {
+                client.copySecret(SecretCopyKind.TOTP_CODE, code)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // The copy is a convenience: the fill goes on without it.
+                false
+            }
+            if (app.lockEpoch.value != epoch) {
+                // A lock overtook the copy: make sure its wipe saw the code.
+                try {
+                    client.clearClipboard()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Rust keeps the record; the alarm or next start wipes it.
+                }
+                return@launch
+            }
+            if (copied && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                Toast.makeText(this@AutofillActivity, "One-time code copied", Toast.LENGTH_SHORT).show()
+            }
+            finishWithDataset(dataset)
+        }
     }
 
     /**
@@ -414,7 +469,7 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun showConfirmTotp(target: PickedTarget, fill: FillCredential) {
+    private fun showConfirmTotp(target: PickedTarget, fill: FillCredential, epoch: Long) {
         val colors = scaffold.colors
         scaffold.setError(null)
         scaffold.showContent { container ->
@@ -429,21 +484,28 @@ class AutofillActivity : FragmentActivity() {
             )
             container.addView(
                 primaryButton(this, colors, "Fill password only") {
-                    handleLoginDelivery(target, fill, includeTotp = false)
+                    handleLoginDelivery(target, fill, includeTotp = false, epoch = epoch)
                 },
             )
             container.addView(
                 outlinedButton(this, colors, "Fill password and code") {
-                    // The code may have rolled over while the user read this.
+                    // The code may have rolled over while the user read this,
+                    // so Rust gives the current one. When it cannot (above
+                    // all when Dern locked meanwhile), nothing is filled:
+                    // the fill released before is never reused.
                     lifecycleScope.launch {
                         val current = try {
                             client.totpCode(target.vault, target.name)
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Exception) {
-                            fill.totp
+                        } catch (e: Exception) {
+                            if (app.lockEpoch.value == epoch) {
+                                scaffold.setQuiet(false)
+                                scaffold.setError(messageOf(e))
+                            }
+                            return@launch
                         }
-                        handleLoginDelivery(target, fill.copy(totp = current), includeTotp = true)
+                        handleLoginDelivery(target, fill.copy(totp = current), includeTotp = true, epoch = epoch)
                     }
                 },
             )
