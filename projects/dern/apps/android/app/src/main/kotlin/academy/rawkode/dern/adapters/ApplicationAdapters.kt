@@ -1,7 +1,9 @@
 package academy.rawkode.dern.adapters
 
 import academy.rawkode.dern.DernApplication
+import academy.rawkode.dern.LockStage
 import academy.rawkode.dern.client
+import academy.rawkode.dern.lockNow
 import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.UnlockOrigin
@@ -9,12 +11,8 @@ import academy.rawkode.dern.data.AutofillCaches
 import academy.rawkode.dern.data.ClientHandle
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.SyncScheduler
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 
 /** [ClientHandle] over the process's one client, which [DernApplication] owns. */
 class ApplicationClientHandle(private val application: DernApplication) : ClientHandle {
@@ -22,42 +20,32 @@ class ApplicationClientHandle(private val application: DernApplication) : Client
 }
 
 /**
- * [LockController] over [DernApplication]'s lock state: its `lockEpoch`,
- * which `lockNow` bumps before the rest of its fan-out, its screen-capture
- * opt-in and its unlock and reset hooks.
+ * [LockController] over [DernApplication], whose client Rust owns the
+ * session of: [lockNow] only asks Rust to lock, and Rust's lock listener
+ * bumps `lockEpoch` and then runs the hooks registered here, for every
+ * lock whatever its cause.
  */
-class ApplicationLockController(
-    private val application: DernApplication,
-    scope: CoroutineScope,
-) : LockController {
-    private val captureAllowed = MutableStateFlow(application.screenshotsAllowed)
-
-    init {
-        // Every lock resets the opt-in in DernApplication; follow it.
-        scope.launch {
-            application.lockEpoch.collect { captureAllowed.value = application.screenshotsAllowed }
-        }
-    }
-
+class ApplicationLockController(private val application: DernApplication) : LockController {
     override val lockEpoch: StateFlow<Long>
         get() = application.lockEpoch
 
-    override val screenCaptureAllowed: StateFlow<Boolean> = captureAllowed.asStateFlow()
+    override val screenCaptureAllowed: StateFlow<Boolean>
+        get() = application.screenCaptureAllowed
 
     override fun allowScreenCapture(allowed: Boolean) {
         application.allowScreenCapture(allowed)
-        captureAllowed.value = application.screenshotsAllowed
     }
 
     override fun lockNow(reason: LockReason) {
-        // DernApplication locks the legacy client for every reason; the
-        // reason reaches Rust once the app runs the session client.
-        application.lockNow()
+        application.lockNow(reason)
     }
 
+    override fun registerLockHook(stage: LockStage, name: String, hook: () -> Unit): AutoCloseable =
+        application.lockHooks.register(stage, name, hook)
+
     override fun onUnlocked(origin: UnlockOrigin) {
-        // Arms the background deadline when the main app is not in front,
-        // as for a sheet unlock, and schedules a sync.
+        // Schedules a sync and re-arms the wake-up alarm from Rust's
+        // deadline; Rust already knows the origin from the unlock call.
         application.onUnlocked()
     }
 

@@ -1,5 +1,6 @@
 package academy.rawkode.dern.data
 
+import academy.rawkode.dern.LockStage
 import android.os.Looper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
@@ -54,13 +55,18 @@ class PendingApproval internal constructor(val prompt: ApprovalPrompt) {
  * [timeout] passes and on every lock, so a pairing code can never be
  * accepted after a lock and a worker never waits forever with no UI. Rust
  * refuses an approval that resolves after a lock too; this is the client's
- * half.
+ * half: a [LockStage.Approvals] hook refuses whatever is pending, and the
+ * request also watches the epoch.
  */
 class PendingApprovals(
     private val lock: LockController,
     private val timeout: Duration = DEFAULT_TIMEOUT,
 ) {
     private val pending = MutableStateFlow<PendingApproval?>(null)
+
+    init {
+        lock.registerLockHook(LockStage.Approvals, "pending approvals") { rejectAll() }
+    }
 
     /** The question the UI should show, or `null`. */
     val current: StateFlow<PendingApproval?> = pending.asStateFlow()

@@ -1,5 +1,6 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.LockStage
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.LockReason
@@ -34,6 +35,9 @@ class FakeLockController : LockController {
         lockReasons += reason
         bump()
     }
+
+    override fun registerLockHook(stage: LockStage, name: String, hook: () -> Unit): AutoCloseable =
+        AutoCloseable {}
 
     override fun onUnlocked(origin: UnlockOrigin) {}
 

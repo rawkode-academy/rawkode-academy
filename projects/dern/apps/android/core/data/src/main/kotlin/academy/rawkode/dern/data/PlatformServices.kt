@@ -1,5 +1,6 @@
 package academy.rawkode.dern.data
 
+import academy.rawkode.dern.LockStage
 import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.RecoveryProvider
@@ -23,6 +24,9 @@ fun interface ClientHandle {
  * The app's lock state. [lockEpoch] is the lock signal every Kotlin
  * collector watches: the lock fan-out bumps it before anything else, so a
  * result that completes after a lock always sees a changed epoch.
+ *
+ * Every lock, whatever its cause, reaches Kotlin through Rust's lock
+ * listener: [lockNow] only asks Rust to lock.
  */
 interface LockController {
     /** Increments on every lock and account reset. */
@@ -34,13 +38,20 @@ interface LockController {
     /** Allows or forbids screenshots of the main window until the next lock. */
     fun allowScreenCapture(allowed: Boolean)
 
-    /** Locks now, for [reason]. Safe on any thread. */
+    /** Asks Rust to lock now, for [reason]. Safe on any thread; the fan-out follows from Rust. */
     fun lockNow(reason: LockReason)
 
-    /** Tells the app it unlocked from [origin] (sync, the background deadline). */
+    /**
+     * Runs [hook] on every lock at [stage], after the epoch moved. A hook
+     * that throws is logged by [name] and the rest still run. Closing the
+     * result removes it.
+     */
+    fun registerLockHook(stage: LockStage, name: String, hook: () -> Unit): AutoCloseable
+
+    /** Tells the app it unlocked from [origin]: a sync, and the wake-up alarm re-armed from Rust's deadline. */
     fun onUnlocked(origin: UnlockOrigin)
 
-    /** Tells the app the local account was wiped (caches, clipboard, epoch). */
+    /** Tells the app the local account was wiped: Rust locks for the reset, and the fan-out wipes caches and clipboard. */
     fun onAccountReset()
 }
 

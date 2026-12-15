@@ -26,28 +26,109 @@ import java.io.File
  */
 internal const val MAIN_ACTIVITY_CLASS = "academy.rawkode.dern.MainActivity"
 
+/**
+ * The process's native client and the work around it. The session calls
+ * are no-ops on a legacy client, whose deadline [DernApplication] keeps.
+ */
 interface DernNativeRuntime {
     fun scheduleSync() {}
     val syncChanges: kotlinx.coroutines.flow.Flow<Unit> get() = kotlinx.coroutines.flow.emptyFlow()
     fun clearAutofillCaches()
+
+    /**
+     * The lock work outside Rust: stops the sync and drops the autofill
+     * caches, pending saves and the sensitive clip. Never locks the client.
+     */
     fun onLock(context: Context)
+
+    /** The same wipe after a full local account reset. */
     fun onAccountReset(context: Context)
+
+    /**
+     * Locks the client explicitly. A session client then calls its lock
+     * listener, which runs the fan-out.
+     */
+    fun lockClient() {}
+
+    /** Locks a session client for an account reset; a legacy client was locked by the reset itself. */
+    fun lockClientForAccountReset() {}
+
+    /** The screen turned off: a session client locks. */
+    fun osLocked() {}
+
+    /** The main app went to the background. */
+    fun appBackgrounded() {}
+
+    /** The main app came to the foreground. */
+    fun appForegrounded() {}
+
+    /**
+     * Has a session client check its deadline (Rust locks when it passed),
+     * then hands [onChecked] the `elapsedRealtime` millisecond of the next
+     * wake-up, or `null` when nothing needs one. A legacy client answers
+     * `null` at once.
+     */
+    fun checkSession(onChecked: (Long?) -> Unit) {
+        onChecked(null)
+    }
+
+    /**
+     * Returns once every session event reported so far reached Rust, so a
+     * status read after it sees them: the main activity coming to the
+     * foreground after a sheet unlock locks before the root reads the
+     * status. Returns at once on a legacy client.
+     */
+    suspend fun awaitSessionEvents() {}
+}
+
+/** Told by a session client's lock listener about every lock, on any thread. */
+fun interface SessionLockSink {
+    /** The client locked, whatever the cause. */
+    fun onLocked()
 }
 
 /**
  * Holds the single shared [DernNativeRuntime] / native `DernClient` across
- * the Flutter activity, Android Autofill service, and Android 14+ Credential
- * Provider service, enforcing bounded auto-lock and instant cache wiping.
+ * the main activity, the Android Autofill service, and the Android 14+
+ * Credential Provider service, and runs the lock fan-out.
+ *
+ * Two modes, picked by [rustOwnsSession]:
+ * - **Rust owns the session** (the native app): the client is made with
+ *   `withSession`, Rust keeps the idle and background deadlines, and every
+ *   lock, whatever its cause, reaches Kotlin through the client's lock
+ *   listener ([SessionLockSink]). Kotlin reports lifecycle events, locks on
+ *   screen-off through `osLocked`, wakes the process for Rust's deadline
+ *   with an alarm, and [lockNow] only asks Rust to lock.
+ * - **Legacy** (the Flutter app, until it is deleted): the client is made
+ *   with `new`, Kotlin keeps the five-minute background deadline and runs
+ *   the fan-out before locking the client itself.
+ *
+ * Either way the fan-out bumps [lockEpoch] first and then runs [lockHooks].
  */
-class DernApplication : Application() {
+open class DernApplication : Application() {
+    /**
+     * Whether Rust owns the session. The native app's application turns it
+     * on; the Flutter app keeps the legacy client.
+     */
+    open val rustOwnsSession: Boolean
+        get() = false
+
     val runtime: DernNativeRuntime by lazy {
-        createNativeRuntime(File(filesDir, "dern"))
+        val sink = if (rustOwnsSession) SessionLockSink { onSessionLocked() } else null
+        createRuntime(File(filesDir, "dern"), sink)
     }
+
+    /** Builds the runtime; a session client calls [sink] on every lock. Tests replace it. */
+    protected open fun createRuntime(dataDir: File, sink: SessionLockSink?): DernNativeRuntime =
+        createNativeRuntime(dataDir, sink)
 
     private val _lockEpoch = MutableStateFlow(0L)
 
     /** Increments synchronously every time Dern locks so UI state wipes immediately. */
     val lockEpoch: StateFlow<Long> = _lockEpoch.asStateFlow()
+
+    /** What every lock runs after [lockEpoch] moved, in [LockStage] order. */
+    val lockHooks = LockHooks()
 
     @Volatile
     private var lockDeadlineMs: Long = 0L
@@ -58,7 +139,7 @@ class DernApplication : Application() {
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                lockNow()
+                if (rustOwnsSession) runtime.osLocked() else lockNow()
             }
         }
     }
@@ -76,6 +157,7 @@ class DernApplication : Application() {
             Os.setenv("CUE_CACHE_DIR", File(cacheDir, "cue").path, true)
         }
         File(filesDir, "dern").mkdirs()
+        registerBuiltInLockHooks()
         // Materialize the single shared native runtime now that app-private env vars are set.
         runtime.clearAutofillCaches()
 
@@ -88,12 +170,33 @@ class DernApplication : Application() {
         )
     }
 
+    private fun registerBuiltInLockHooks() {
+        if (rustOwnsSession) {
+            // Rust cancelled the pending sign-in; nothing is left to keep alive.
+            // A legacy client keeps a sign-in across a screen-off lock, so the
+            // Flutter app keeps its keep-alive too.
+            lockHooks.register(LockStage.SignIn, "sign-in keep-alive") { OAuthKeepAliveService.stop(this) }
+        }
+        lockHooks.register(LockStage.Caches, "runtime caches") { runtime.onLock(this) }
+        lockHooks.register(LockStage.Window, "screen capture and alarm") {
+            allowScreenCapture(false)
+            cancelAutoLock()
+        }
+    }
+
     /**
-     * Marks Dern unlocked. If the main app is in the background (e.g. unlocked
-     * inside autofill or credential provider), arms the bounded auto-lock deadline.
+     * Marks Dern unlocked and schedules a sync. With Rust owning the
+     * session, the wake-up alarm is re-armed from Rust's deadline (an
+     * extension unlock arms the background deadline in Rust). Otherwise, if
+     * the main app is in the background (e.g. unlocked inside autofill or
+     * credential provider), arms the bounded auto-lock deadline.
      */
     fun onUnlocked() {
         runtime.scheduleSync()
+        if (rustOwnsSession) {
+            checkSessionDeadline()
+            return
+        }
         if (mainForegroundCount == 0) {
             scheduleAutoLock()
         } else {
@@ -102,24 +205,32 @@ class DernApplication : Application() {
     }
 
     /**
-     * Bumps [lockEpoch] first, so every collector and the repository's
-     * lock-epoch guard see the lock before anything else happens, then
-     * synchronously wipes in-memory autofill caches, pending save tokens and
-     * sensitive clipboard entries, and locks the native client.
+     * Locks now. With Rust owning the session this only asks Rust to lock:
+     * Rust runs its fan-out and then the lock listener runs Kotlin's. A
+     * legacy lock bumps [lockEpoch] first, so every collector and the
+     * repository's lock-epoch guard see the lock before anything else
+     * happens, runs [lockHooks], and then locks the native client.
      */
     fun lockNow() {
-        _lockEpoch.update { it + 1 }
-        allowScreenCapture(false)
-        cancelAutoLock()
-        runtime.onLock(this)
+        if (rustOwnsSession) {
+            runtime.lockClient()
+            return
+        }
+        runLockFanOut()
+        runtime.lockClient()
     }
 
     /**
-     * Bumps [lockEpoch] first, then synchronously clears cached autofill,
-     * pending save and clipboard state after a full local account reset
-     * (e.g. PDS purge).
+     * The local account was reset (e.g. PDS purge). With Rust owning the
+     * session, Rust locks for the reset and the listener runs the fan-out.
+     * Otherwise this bumps [lockEpoch] first, then synchronously clears
+     * cached autofill, pending save and clipboard state.
      */
     fun onAccountReset() {
+        if (rustOwnsSession) {
+            runtime.lockClientForAccountReset()
+            return
+        }
         _lockEpoch.update { it + 1 }
         allowScreenCapture(false)
         cancelAutoLock()
@@ -127,16 +238,74 @@ class DernApplication : Application() {
     }
 
     /**
-     * Checks whether the background auto-lock deadline has elapsed and locks
-     * immediately if so. Returns `true` if a lock was triggered.
+     * Returns once the lifecycle and lock events reported so far reached
+     * Rust. The root reads the device status after it, so it never shows
+     * a session that a reported foreground or screen-off is about to lock.
+     */
+    suspend fun awaitSessionEvents() = runtime.awaitSessionEvents()
+
+    /** The session client's lock listener: Kotlin's half of every lock. */
+    private fun onSessionLocked() {
+        runLockFanOut()
+    }
+
+    /**
+     * Kotlin's lock fan-out. Idempotent: bumps [lockEpoch] first, on the
+     * calling thread, then runs every hook; [LockStage.Interface] hooks are
+     * posted to the main thread.
+     */
+    private fun runLockFanOut() {
+        _lockEpoch.update { it + 1 }
+        lockHooks.runAll { mainHandler.post(it) }
+    }
+
+    /**
+     * Checks whether the background auto-lock deadline has elapsed. A
+     * legacy client locks immediately if so and returns `true`. With Rust
+     * owning the session, Rust checks its own deadline (and locks through
+     * the listener) off this thread, and this returns `false`: the lock
+     * arrives through [lockEpoch].
      */
     fun checkAutoLockDeadline(): Boolean {
+        if (rustOwnsSession) {
+            checkSessionDeadline()
+            return false
+        }
         val deadline = lockDeadlineMs
         if (deadline > 0L && SystemClock.elapsedRealtime() >= deadline) {
             lockNow()
             return true
         }
         return false
+    }
+
+    /**
+     * Has Rust check its deadline (`sessionState`, which locks when it
+     * passed), re-arms the wake-up alarm for the next one, then runs
+     * [onDone]. Only for a client Rust owns the session of.
+     */
+    fun checkSessionDeadline(onDone: () -> Unit = {}) {
+        runtime.checkSession { nextWakeMs ->
+            try {
+                armWakeAlarm(nextWakeMs)
+            } finally {
+                onDone()
+            }
+        }
+    }
+
+    /**
+     * Wakes the process at [elapsedRealtimeMs] (Rust's boot clock) so the
+     * receiver can ask Rust to check its deadline even in Doze, where the
+     * process's own timer does not run; `null` cancels it.
+     */
+    private fun armWakeAlarm(elapsedRealtimeMs: Long?) {
+        val am = getSystemService(AlarmManager::class.java) ?: return
+        if (elapsedRealtimeMs == null) {
+            am.cancel(autoLockAlarmIntent())
+        } else {
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, elapsedRealtimeMs, autoLockAlarmIntent())
+        }
     }
 
     private fun scheduleAutoLock() {
@@ -166,14 +335,20 @@ class DernApplication : Application() {
 
     // Only the resumed main app window may opt out of capture protection for
     // this unlock; autofill, credential and process-text sheets never do.
-    @Volatile
-    var screenshotsAllowed = false
-        private set
+    private val _screenCaptureAllowed = MutableStateFlow(false)
+
+    /** Whether the user allowed screenshots of the main window until the next lock. */
+    val screenCaptureAllowed: StateFlow<Boolean> = _screenCaptureAllowed.asStateFlow()
+
+    /** [screenCaptureAllowed] now. */
+    val screenshotsAllowed: Boolean
+        get() = _screenCaptureAllowed.value
+
     private val resumed = mutableSetOf<Activity>()
     private val mainHandler by lazy { android.os.Handler(mainLooper) }
 
     fun allowScreenCapture(allowed: Boolean) {
-        screenshotsAllowed = allowed
+        _screenCaptureAllowed.value = allowed
         mainHandler.post { resumed.forEach { protectWindow(it, !captureAllowed(it)) } }
     }
 
@@ -185,14 +360,18 @@ class DernApplication : Application() {
         if (secure) activity.window.addFlags(flag) else activity.window.clearFlags(flag)
     }
 
-    // Internal so a Robolectric test can resume MainActivity, whose Flutter
-    // onCreate cannot run off device, through the same callbacks.
+    // Internal so a Robolectric test can drive a stand-in MainActivity,
+    // which this module does not define, through the same callbacks.
     internal val lifecycleCallbacks = object : ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
             if (Build.VERSION.SDK_INT >= 33) activity.setRecentsScreenshotEnabled(false)
         }
 
         override fun onActivityStarted(activity: Activity) {
+            if (rustOwnsSession) {
+                onSessionActivityStarted(activity)
+                return
+            }
             checkAutoLockDeadline()
             if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
                 mainForegroundCount += 1
@@ -216,6 +395,10 @@ class DernApplication : Application() {
         }
 
         override fun onActivityStopped(activity: Activity) {
+            if (rustOwnsSession) {
+                onSessionActivityStopped(activity)
+                return
+            }
             if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
                 mainForegroundCount = (mainForegroundCount - 1).coerceAtLeast(0)
                 if (mainForegroundCount == 0) {
@@ -238,6 +421,34 @@ class DernApplication : Application() {
 
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
         override fun onActivityDestroyed(activity: Activity) { resumed.remove(activity) }
+    }
+
+    /**
+     * The main activity coming to the foreground tells Rust, which locks
+     * when a deadline passed in the background and never extends one. Any
+     * other window (the sheets) only has Rust check its deadline: sheets
+     * never extend the main app's session.
+     */
+    private fun onSessionActivityStarted(activity: Activity) {
+        if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
+            mainForegroundCount += 1
+            if (mainForegroundCount == 1) runtime.appForegrounded()
+        }
+        checkSessionDeadline()
+    }
+
+    /**
+     * The last main activity stopping tells Rust the app went to the
+     * background; under the default grace of 0 Rust locks at once. A
+     * configuration change recreates the activity without leaving the
+     * foreground.
+     */
+    private fun onSessionActivityStopped(activity: Activity) {
+        if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
+            mainForegroundCount = (mainForegroundCount - 1).coerceAtLeast(0)
+            if (mainForegroundCount == 0 && !activity.isChangingConfigurations) runtime.appBackgrounded()
+        }
+        checkSessionDeadline()
     }
 
     private companion object {

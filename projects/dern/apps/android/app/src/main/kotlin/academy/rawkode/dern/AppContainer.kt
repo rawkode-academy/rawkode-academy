@@ -42,7 +42,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
     val clientHandle: ClientHandle = ApplicationClientHandle(application)
 
     /** Lock state; its epoch is the lock signal every screen watches. */
-    override val lockController: LockController = ApplicationLockController(application, scope)
+    override val lockController: LockController = ApplicationLockController(application)
 
     /** Moves the idle deadline on user activity. */
     override val sessionActivity: SessionActivity = ThrottledSessionActivity(clientHandle, scope, Dispatchers.IO)
@@ -56,6 +56,11 @@ class AppContainer(application: DernApplication) : RootDependencies {
     /** The Keystore device key, prompting on the attached activity. */
     private val deviceKeys = KeystoreDeviceKeyVault(application, activityHost)
 
+    /** Opens sign-in pages; every lock forgets the pending sign-in (Rust cancelled it). */
+    private val signIn = UnavailableSignInLauncher(clientHandle).also { launcher ->
+        lockController.registerLockHook(LockStage.SignIn, "sign-in state") { launcher.signInEnded() }
+    }
+
     /** The typed repository over the client. */
     val repository = DernRepository(
         handle = clientHandle,
@@ -63,7 +68,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
         autofillCaches = RuntimeAutofillCaches(application),
         sync = RuntimeSyncScheduler(application),
         deviceKeys = deviceKeys,
-        signIn = UnavailableSignInLauncher(clientHandle),
+        signIn = signIn,
         recovery = AccountRecoveryCeremonies(activityHost),
         approvals = approvals,
     )
@@ -72,7 +77,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
     val protection = ProtectionProvider(deviceKeys, repository)
 
     /** The device status and active account the root graph follows. */
-    override val rootSource: RootSource = RepositoryRootSource(repository)
+    override val rootSource: RootSource = RepositoryRootSource(repository) { application.awaitSessionEvents() }
 
     /** The deadline and clipboard checks the main activity runs on start and resume. */
     override val sessionUpkeep: SessionUpkeep = PlatformSessionUpkeep(application, repository, scope)

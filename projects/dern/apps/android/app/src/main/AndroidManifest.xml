@@ -3,7 +3,7 @@
          app this build replaces. The services, sheets, receiver and package
          queries merge in from :platform. -->
     <application
-        android:name="academy.rawkode.dern.DernApplication"
+        android:name="academy.rawkode.dern.NativeDernApplication"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"

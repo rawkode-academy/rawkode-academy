@@ -1,5 +1,7 @@
 package academy.rawkode.dern.data
 
+import academy.rawkode.dern.LockHooks
+import academy.rawkode.dern.LockStage
 import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.GeneratorParams
 import academy.rawkode.dern.core.LockReason
@@ -200,11 +202,16 @@ private fun respond(method: Method, args: Array<out Any?>?, override: ((Array<ou
     }
 }
 
-/** A lock controller whose epoch the test moves, recording the hooks it receives. */
+/**
+ * A lock controller whose epoch the test moves, recording the hooks it
+ * receives. A lock runs the fan-out as the app's listener does: the epoch
+ * first, then the registered lock hooks.
+ */
 class FakeLockController(private val recorder: Recorder) : LockController {
     val epoch = MutableStateFlow(0L)
     override val lockEpoch: StateFlow<Long> = epoch
     override val screenCaptureAllowed = MutableStateFlow(false)
+    val lockHooks = LockHooks()
 
     override fun allowScreenCapture(allowed: Boolean) {
         screenCaptureAllowed.value = allowed
@@ -213,7 +220,11 @@ class FakeLockController(private val recorder: Recorder) : LockController {
     override fun lockNow(reason: LockReason) {
         epoch.value += 1
         recorder.hooks += "lockNow"
+        lockHooks.runAll { it.run() }
     }
+
+    override fun registerLockHook(stage: LockStage, name: String, hook: () -> Unit): AutoCloseable =
+        lockHooks.register(stage, name, hook)
 
     override fun onUnlocked(origin: UnlockOrigin) {
         recorder.hooks += "onUnlocked:$origin"
@@ -222,6 +233,7 @@ class FakeLockController(private val recorder: Recorder) : LockController {
     override fun onAccountReset() {
         epoch.value += 1
         recorder.hooks += "onAccountReset"
+        lockHooks.runAll { it.run() }
     }
 }
 

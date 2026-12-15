@@ -1,5 +1,7 @@
 package academy.rawkode.dern.data
 
+import academy.rawkode.dern.LockHooks
+import academy.rawkode.dern.LockStage
 import academy.rawkode.dern.core.AttachmentSummary
 import academy.rawkode.dern.core.CustomSectionEntry
 import academy.rawkode.dern.core.DernClient
@@ -55,12 +57,17 @@ class RealCoreRepositoryTest {
         override val lockEpoch: StateFlow<Long> = epoch
         override val screenCaptureAllowed = MutableStateFlow(false)
         override fun allowScreenCapture(allowed: Boolean) {}
+        val hooks = LockHooks()
         override fun lockNow(reason: LockReason) = runBlocking { client.lockWithReason(reason) }
+        override fun registerLockHook(stage: LockStage, name: String, hook: () -> Unit) = hooks.register(stage, name, hook)
         override fun onUnlocked(origin: UnlockOrigin) {}
         override fun onAccountReset() {}
 
         fun onLocked(reason: LockReason) {
-            if (wired) epoch.value += 1
+            if (wired) {
+                epoch.value += 1
+                hooks.runAll { it.run() }
+            }
             listenerReasons += reason
         }
     }

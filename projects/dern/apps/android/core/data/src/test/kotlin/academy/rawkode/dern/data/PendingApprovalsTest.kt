@@ -62,6 +62,18 @@ class PendingApprovalsTest {
     }
 
     @Test
+    fun theApprovalsLockHookAloneRefuses() {
+        val approvals = PendingApprovals(lock, timeout = 10.seconds)
+        val answer = ask(approvals)
+        awaitPending(approvals)
+        // Only the hook, without the epoch moving: the lock fan-out's
+        // approvals stage refuses on its own.
+        lock.lockHooks.runAll { it.run() }
+        assertFalse(answer.get(5, TimeUnit.SECONDS))
+        assertEquals(0L, lock.epoch.value)
+    }
+
+    @Test
     fun theTimeoutRefuses() {
         val approvals = PendingApprovals(lock, timeout = 50.milliseconds)
         val answer = ask(approvals)

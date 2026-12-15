@@ -195,7 +195,11 @@ class DernRepository(
             it.unlockFrom(protection, UnlockOrigin.APP)
         }
 
-    /** Locks now. The lock fan-out bumps the epoch, then Rust drops the keys. */
+    /**
+     * Locks now: asks Rust to lock, and Rust's listener runs the fan-out
+     * (the epoch first, then the hooks, pending approvals among them). The
+     * approval is also refused here at once, before Rust answers.
+     */
     fun lock() {
         approvals.rejectAll()
         lock.lockNow(LockReason.EXPLICIT)

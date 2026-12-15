@@ -11,9 +11,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
-/** [RootSource] over the repository. */
-class RepositoryRootSource(private val repository: DernRepository) : RootSource {
-    override suspend fun status(): DeviceStatus = repository.status()
+/**
+ * [RootSource] over the repository. The status is read only after the
+ * lifecycle and lock events reported so far reached Rust
+ * ([sessionEventsApplied]): opening the app after a sheet unlock reports
+ * the foreground, which locks under the default policy, and the root must
+ * never show the unlocked graph in between.
+ */
+class RepositoryRootSource(
+    private val repository: DernRepository,
+    private val sessionEventsApplied: suspend () -> Unit,
+) : RootSource {
+    override suspend fun status(): DeviceStatus {
+        sessionEventsApplied()
+        return repository.status()
+    }
 
     override suspend fun activeAccountDid(): String = repository.account().did
 
