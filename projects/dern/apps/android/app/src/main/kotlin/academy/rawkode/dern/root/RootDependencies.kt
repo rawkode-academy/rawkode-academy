@@ -7,6 +7,7 @@ import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.SignInState
 import academy.rawkode.dern.onboarding.OnboardingService
 import academy.rawkode.dern.feature.lock.UnlockSource
+import academy.rawkode.dern.feature.vaults.VaultsDependencies
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.data.SessionActivity
 import android.content.Context
@@ -83,6 +84,10 @@ interface RootDependencies {
 
     /** What the onboarding graph needs; `null` shows a placeholder, as the root's tests do. */
     val onboarding: OnboardingDependencies?
+        get() = null
+
+    /** What the vaults screens read and change; `null` shows placeholders instead. */
+    val vaults: VaultsDependencies?
         get() = null
 
     /** An application that supplies its own dependencies, as tests do. */

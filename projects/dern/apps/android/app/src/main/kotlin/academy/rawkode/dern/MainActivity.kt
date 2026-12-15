@@ -6,6 +6,7 @@ import academy.rawkode.dern.feature.lock.LockRoute
 import academy.rawkode.dern.onboarding.OnboardingGraph
 import academy.rawkode.dern.onboarding.OnboardingViewModel
 import academy.rawkode.dern.root.DernRoot
+import academy.rawkode.dern.root.FeatureRouteScreen
 import academy.rawkode.dern.root.OnboardingDependencies
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootViewModel
@@ -103,6 +104,7 @@ class MainActivity : FragmentActivity() {
                 lockScreen = { modifier ->
                     LockRoute(source = unlock, onUnlocked = rootViewModel::refresh, modifier = modifier)
                 },
+                routeContent = { route, session -> FeatureRouteScreen(route, session, dependencies) },
             )
         }
         val content = findViewById<ViewGroup>(android.R.id.content)

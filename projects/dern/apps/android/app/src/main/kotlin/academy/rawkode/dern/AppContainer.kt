@@ -31,6 +31,9 @@ import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.RustSensitiveClipboard
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.WebsiteIcons
+import academy.rawkode.dern.feature.vaults.PreferencesContactCardLinkStore
+import academy.rawkode.dern.feature.vaults.RepositoryVaultsSource
+import academy.rawkode.dern.feature.vaults.VaultsDependencies
 import academy.rawkode.dern.adapters.BoundedIconDecoder
 import androidx.compose.ui.graphics.ImageBitmap
 import academy.rawkode.dern.data.SessionActivity
@@ -134,6 +137,15 @@ class AppContainer(application: DernApplication) : RootDependencies {
      */
     val websiteIcons: WebsiteIcons<ImageBitmap> =
         WebsiteIcons(repository, preferences, lockController, BoundedIconDecoder())
+
+    /** The vaults screens: the repository, the lock epoch, the contact card and website icons. */
+    override val vaults = VaultsDependencies(
+        source = RepositoryVaultsSource(repository),
+        lockEpoch = lockController.lockEpoch,
+        contactPicker = contactPicker,
+        contactCardLinks = PreferencesContactCardLinkStore(preferences),
+        websiteIcon = { vault, item -> websiteIcons.icon(vault, item) },
+    )
 
     /** The presence key whose signatures Rust turns into re-authentication tickets. */
     private val presence = KeystorePresenceSigner(application, activityHost)

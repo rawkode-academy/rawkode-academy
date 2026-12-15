@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
@@ -40,14 +41,17 @@ import androidx.compose.foundation.layout.Row
 /** The content description of the app bar's lock button. */
 const val LOCK_ACTION_LABEL = "Lock"
 
+/** The content description of the app bar's back button, shown above a tab's first screen. */
+const val BACK_ACTION_LABEL = "Back"
+
 /** The session-expired banner's text. */
 const val SESSION_EXPIRED_TEXT = "Your sign-in expired. Sign in again to sync."
 
 /**
  * The unlocked app's frame: the tabs (a bottom bar on phones, a rail on
- * wide screens), the app bar with Lock, the [banner] slot (the clipboard
- * countdown), the session-expired banner slot, the snackbar host, and the
- * session back stack.
+ * wide screens), the app bar with Back and Lock, the [banner] slot (the
+ * clipboard countdown), the session-expired banner slot, the snackbar host,
+ * and the session back stack, whose entries [routeContent] draws.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -56,6 +60,7 @@ internal fun UnlockedShell(
     onLock: () -> Unit,
     onSignInAgain: (() -> Unit)? = null,
     banner: @Composable () -> Unit = {},
+    routeContent: @Composable (DernRoute) -> Unit = { PlaceholderRouteScreen(it) },
 ) {
     val snackbars = remember(session) { SnackbarHostState() }
     val currentTab = DernTab.of(session.backStack.firstOrNull())
@@ -76,6 +81,13 @@ internal fun UnlockedShell(
             topBar = {
                 TopAppBar(
                     title = { Text(currentTab?.label ?: "Dern") },
+                    navigationIcon = {
+                        if (session.backStack.size > 1) {
+                            IconButton(onClick = { session.back() }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = BACK_ACTION_LABEL)
+                            }
+                        }
+                    },
                     actions = {
                         IconButton(onClick = onLock) {
                             Icon(Icons.Filled.Lock, contentDescription = LOCK_ACTION_LABEL)
@@ -95,7 +107,7 @@ internal fun UnlockedShell(
                         backStack = session.backStack,
                         onBack = { session.back() },
                         entryDecorators = listOf(rememberSessionEntryDecorator(session)),
-                        entryProvider = { route -> NavEntry(route) { RouteScreen(it) } },
+                        entryProvider = { route -> NavEntry(route) { routeContent(it) } },
                     )
                 }
             }
@@ -128,14 +140,18 @@ internal fun SessionExpiredBanner(onSignInAgain: (() -> Unit)?) {
     }
 }
 
-/** The screen for [route]. The feature screens replace these placeholders. */
+/** A placeholder for [route], until its feature screen is built. */
 @Composable
-private fun RouteScreen(route: DernRoute) {
+internal fun PlaceholderRouteScreen(route: DernRoute) {
     when (route) {
         DernRoute.Vaults -> RootPlaceholder("Vaults", "Your vaults appear here.")
         DernRoute.Watchtower -> RootPlaceholder("Watchtower", "Weak, reused and exposed passwords appear here.")
         DernRoute.Generator -> RootPlaceholder("Generator", "Generate passwords and passphrases here.")
         DernRoute.Settings -> RootPlaceholder("Settings", "Account, security and appearance settings appear here.")
+        is DernRoute.VaultItems -> RootPlaceholder("Items", "This vault's items appear here.")
+        is DernRoute.Item -> RootPlaceholder("Item", "The item's details appear here.")
+        is DernRoute.NewItem -> RootPlaceholder("New item", "The item editor appears here.")
+        DernRoute.Import -> RootPlaceholder("Import & Backup", "Import from 1Password and other managers here.")
     }
 }
 

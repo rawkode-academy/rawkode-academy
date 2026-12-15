@@ -20,6 +20,18 @@ sealed interface DernRoute {
 
     /** The settings hub. */
     data object Settings : DernRoute
+
+    /** The item list of [vault] (an `at:space/...` reference), or of every vault when `null`. */
+    data class VaultItems(val vault: String?) : DernRoute
+
+    /** One item's detail. */
+    data class Item(val vault: String, val itemId: String) : DernRoute
+
+    /** The editor for a new item in [vault]. */
+    data class NewItem(val vault: String) : DernRoute
+
+    /** Import & Backup. */
+    data object Import : DernRoute
 }
 
 /** The unlocked app's top-level destinations, in the order the navigation shows them. */
