@@ -20,8 +20,7 @@ import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.client
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DeviceStatus
-import academy.rawkode.dern.core.ItemDetail
-import academy.rawkode.dern.core.RichItemInput
+import academy.rawkode.dern.core.LoginEntry
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.core.autofillSaveTarget
 import kotlinx.coroutines.CancellationException
@@ -158,7 +157,7 @@ class AutofillSaveActivity : FragmentActivity() {
 
         var selectedVault = vaults.firstOrNull { it.name == "Personal" } ?: vaults.firstOrNull()
         var existingNames: Set<String> = emptySet()
-        var existingItem: ItemDetail? = null
+        var existingItem: LoginEntry? = null
         var confirmOverwrite = false
         var busy = false
 
@@ -240,16 +239,16 @@ class AutofillSaveActivity : FragmentActivity() {
                 confirmOverwrite = false
                 existingItem = null
                 lifecycleScope.launch {
-                    val item = if (v != null && trimmed in existingNames) {
-                        runCatching { client.item(v.reference, trimmed) }.getOrNull()
+                    // The login's summary is enough to offer an update; the
+                    // sheet never reads the login itself.
+                    val login = if (v != null && trimmed in existingNames && targetUrl.isNotBlank()) {
+                        runCatching { LoginIndex.get(client) }.getOrDefault(emptyList())
+                            .firstOrNull { it.vault == v.reference && it.name == trimmed && it.url == targetUrl }
                     } else {
                         null
                     }
                     if (request != revision) return@launch
-                    existingItem = item?.takeIf { detail ->
-                        detail.name == trimmed && detail.kind == "#Login" &&
-                            detail.fields.any { it.key == "url" && it.value == targetUrl && targetUrl.isNotBlank() }
-                    }
+                    existingItem = login
                     updateUiState()
                 }
             }
@@ -326,24 +325,23 @@ class AutofillSaveActivity : FragmentActivity() {
                 updateUiState()
                 lifecycleScope.launch {
                     try {
-                        val input = mergeLoginItem(
-                            existing = existing,
-                            name = trimmedName,
-                            username = username,
-                            password = password,
-                            url = targetUrl,
-                        )
                         if (existing == null) {
+                            val input = newLoginItem(
+                                name = trimmedName,
+                                username = username,
+                                password = password,
+                                url = targetUrl,
+                            )
                             client.createLogin(targetVault.reference, input)
                         } else {
-                            client.queueOfflineWrite(
-                                targetVault.reference, existing.itemId, "save",
-                                RichItemInput(
-                                    name = input.name, kind = input.kind, fields = input.fields,
-                                    notes = input.notes, tags = existing.tags, urls = existing.urls,
-                                    favorite = existing.favorite, archived = existing.archived,
-                                    sections = existing.sections,
-                                ),
+                            // Rust keeps the login's one-time code, notes and
+                            // other fields; the sheet never holds them.
+                            client.autofillUpdateLogin(
+                                existing.vault,
+                                existing.name,
+                                username.ifBlank { null },
+                                password,
+                                targetUrl.ifBlank { null },
                             )
                         }
                         app.runtime.scheduleSync()

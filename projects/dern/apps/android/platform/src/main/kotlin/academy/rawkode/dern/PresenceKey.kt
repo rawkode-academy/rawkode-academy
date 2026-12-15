@@ -178,6 +178,15 @@ class AndroidPresenceKey(private val activity: FragmentActivity) {
             return KeystorePresencePublicKey(pair.public.encoded, created = true)
         }
 
+        /**
+         * The public key of the presence key for [mode] when the device has
+         * one, without making one or touching keys of other modes: for a
+         * sheet that only uses a key the app already enrolled. Needs no
+         * activity.
+         */
+        fun existingPublicKey(mode: PresenceKeyMode): ByteArray? =
+            runCatching { keyStore().getCertificate(mode.alias)?.publicKey?.encoded }.getOrNull()
+
         private fun generate(mode: PresenceKeyMode, strongBox: Boolean): java.security.KeyPair? {
             val builder = KeyGenParameterSpec.Builder(mode.alias, KeyProperties.PURPOSE_SIGN)
                 .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))

@@ -33,7 +33,6 @@ import androidx.credentials.provider.PublicKeyCredentialEntry
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.platform.R
 import academy.rawkode.dern.autofill.LoginIndex
-import academy.rawkode.dern.autofill.TrustedBrowsers
 import academy.rawkode.dern.client
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.autofillMatches
@@ -268,7 +267,7 @@ class DernCredentialProviderService : CredentialProviderService() {
 
     private fun privilegedOriginOrNull(callingAppInfo: CallingAppInfo?): String? {
         if (callingAppInfo == null || !callingAppInfo.isOriginPopulated()) return null
-        return runCatching { callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson()) }.getOrNull()
+        return CredentialOriginVerifier.statedOrigin(callingAppInfo)
     }
 
     private fun createPendingIntent(intent: Intent): PendingIntent =
@@ -295,13 +294,7 @@ class DernCredentialProviderService : CredentialProviderService() {
             val icon = Icon.createWithResource(serviceContext, R.drawable.ic_autofill_key)
             val entries = mutableListOf<CredentialEntry>()
 
-            val privilegedOrigin = if (callingInfo != null && callingInfo.isOriginPopulated()) {
-                runCatching {
-                    callingInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
-                }.getOrNull()
-            } else {
-                null
-            }
+            val privilegedOrigin = CredentialOriginVerifier.statedOrigin(callingInfo)
 
             val untrustedOriginSpoof = callingInfo != null && callingInfo.isOriginPopulated() && privilegedOrigin == null
             if (untrustedOriginSpoof) {
@@ -357,7 +350,7 @@ class DernCredentialProviderService : CredentialProviderService() {
                     }
 
                     is BeginGetPasswordOption -> {
-                        val target = CredentialOriginVerifier.inspectPasswordCaller(serviceContext, callingInfo)
+                        val target = CredentialOriginVerifier.inspectPasswordCaller(callingInfo)
                         if (target.untrustedOriginSpoof) continue
                         val logins = runCatching { LoginIndex.get(client) }.getOrDefault(emptyList())
                         val matches = autofillMatches(

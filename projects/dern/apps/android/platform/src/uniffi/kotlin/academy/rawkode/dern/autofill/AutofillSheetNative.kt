@@ -14,7 +14,6 @@ import academy.rawkode.dern.core.AccountInfo
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.DernException
-import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemInput
 import academy.rawkode.dern.core.Protection
@@ -34,37 +33,19 @@ internal fun messageOf(e: Exception): String = when (e) {
     else -> e.message ?: e.toString()
 }
 
-/** Merges login credentials into an existing item (preserving TOTP, notes, and extra fields). */
-internal fun mergeLoginItem(
-    existing: ItemDetail?,
+/** A new login with [username] (when given), [password] and [url] (when given). */
+internal fun newLoginItem(
     name: String,
     username: String,
     password: String,
     url: String,
 ): ItemInput {
-    if (existing == null) {
-        val fields = buildList {
-            if (username.isNotBlank()) add(ItemField("username", username, false))
-            add(ItemField("password", password, false))
-            if (url.isNotBlank()) add(ItemField("url", url, false))
-        }
-        return ItemInput(name = name, kind = "#Login", fields = fields, notes = null)
+    val fields = buildList {
+        if (username.isNotBlank()) add(ItemField("username", username, false))
+        add(ItemField("password", password, false))
+        if (url.isNotBlank()) add(ItemField("url", url, false))
     }
-    val preserved = existing.fields.filter { !it.derived }.associate { it.key to it.value }.toMutableMap()
-    preserved["password"] = password
-    if (username.isNotBlank()) {
-        val userKey = listOf("username", "email", "user").firstOrNull { preserved.containsKey(it) } ?: "username"
-        preserved[userKey] = username
-    }
-    if (url.isNotBlank() && preserved["url"].isNullOrBlank()) {
-        preserved["url"] = url
-    }
-    return ItemInput(
-        name = name,
-        kind = existing.kind,
-        fields = preserved.map { (k, v) -> ItemField(k, v, false) },
-        notes = existing.notes,
-    )
+    return ItemInput(name = name, kind = "#Login", fields = fields, notes = null)
 }
 
 internal fun buildVaultPickerView(

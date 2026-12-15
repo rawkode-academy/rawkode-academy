@@ -24,17 +24,19 @@ import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.DernClipboard
 import academy.rawkode.dern.platform.R
 import academy.rawkode.dern.client
+import academy.rawkode.dern.core.AutofillTarget
 import academy.rawkode.dern.core.CardEntry
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DeviceStatus
+import academy.rawkode.dern.core.FillCredential
+import academy.rawkode.dern.core.FillFieldChoice
 import academy.rawkode.dern.core.IdentityEntry
-import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.LoginEntry
+import academy.rawkode.dern.core.OverrideConfirmation
 import academy.rawkode.dern.core.TotpEntry
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.core.autofillMatches
 import academy.rawkode.dern.core.autofillSaveTarget
-import academy.rawkode.dern.core.totpNow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -43,8 +45,10 @@ import kotlinx.coroutines.launch
  * manual cross-vault field picking, confirming TOTP or HTTP card fills, and
  * generating/saving strong passwords.
  *
- * Secrets, payment card numbers, and identity details are read only after the user
- * explicitly picks an item, and login/card/identity fields are strictly isolated.
+ * Secrets, payment card numbers, and identity details are released by Rust
+ * (`autofill_fill`, `autofill_fill_field`) only after the user explicitly picks an
+ * item, and only when it fits the caller or the user confirmed filling it anyway;
+ * login/card/identity fields are strictly isolated.
  */
 class AutofillActivity : FragmentActivity() {
     private lateinit var app: DernApplication
@@ -52,6 +56,9 @@ class AutofillActivity : FragmentActivity() {
     private lateinit var form: LoginForm
     private lateinit var scaffold: SheetScaffold
     private var certs: List<String> = emptyList()
+
+    /** The caller as Android reported it, which Rust binds every release to. */
+    private lateinit var fillTarget: AutofillTarget
     private var keyboard: InlineSuggestionsRequest? = null
     private var wholeResponse = false
     private var generateMode = false
@@ -82,6 +89,14 @@ class AutofillActivity : FragmentActivity() {
         val webDomain = intent.getStringExtra(EXTRA_WEB_DOMAIN)?.takeIf { trustedBrowser }
         val webScheme = intent.getStringExtra(EXTRA_WEB_SCHEME)?.takeIf { trustedBrowser && webDomain != null }
         certs = TrustedBrowsers.apkCertSha256s(this, pkg)
+        // Rust decides for itself whether the caller is a browser that may
+        // name a page, so it gets the page as the view structure named it.
+        fillTarget = fillTarget(
+            intent.getStringExtra(EXTRA_WEB_DOMAIN),
+            intent.getStringExtra(EXTRA_WEB_SCHEME),
+            pkg,
+            certs,
+        )
 
         val cardFields = CardFields(
             holderIds = ids(EXTRA_CC_HOLDER_IDS),
@@ -265,14 +280,37 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun openPicked(target: PickedTarget) {
+    /**
+     * Fills the item [target] picked from the chooser or a dataset. Rust
+     * releases it only when it fits the caller, or on the user's
+     * [confirmation], which it then records.
+     */
+    private fun openPicked(target: PickedTarget, confirmation: OverrideConfirmation? = null) {
+        when (target.kind) {
+            KIND_CARD -> {
+                if (!form.hasCard) {
+                    scaffold.setQuiet(false)
+                    scaffold.setError("No payment card fields detected on this screen.")
+                    return
+                }
+                if (confirmation == null && form.webScheme == "http") {
+                    showConfirmHttpCard(target)
+                    return
+                }
+            }
+            KIND_IDENTITY -> if (!form.hasIdentity) {
+                scaffold.setQuiet(false)
+                scaffold.setError("No identity or address fields detected on this screen.")
+                return
+            }
+        }
         lifecycleScope.launch {
             try {
-                val detail = client.item(target.vault, target.name)
+                val fill = client.autofillFill(target.vault, target.name, fillTarget, confirmation)
                 when (target.kind) {
-                    KIND_CARD -> handleCardDelivery(detail, allowHttp = false)
-                    KIND_IDENTITY -> handleIdentityDelivery(detail)
-                    else -> handleLoginDelivery(detail, includeTotp = null)
+                    KIND_CARD -> handleCardDelivery(fill)
+                    KIND_IDENTITY -> handleIdentityDelivery(fill)
+                    else -> handleLoginDelivery(target, fill, includeTotp = null)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -293,8 +331,7 @@ class AutofillActivity : FragmentActivity() {
         lifecycleScope.launch {
             try {
                 scaffold.setError(null)
-                val detail = client.item(entry.vault, entry.name)
-                showManualFieldPicker(detail)
+                showManualFieldPicker(ManualItem(entry.vault, entry.name, entry.kind))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -304,18 +341,17 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun handleLoginDelivery(item: ItemDetail, includeTotp: Boolean?) {
-        val fields = item.fields.associate { it.key to it.value }
-        val username = loginUsername(fields)
-        val password = fields["password"]
-        val code = if (form.usernameOnly) null else extractTotpSecret(item)?.let { secret -> runCatching { totpNow(secret).code }.getOrNull() }
+    private fun handleLoginDelivery(target: PickedTarget, fill: FillCredential, includeTotp: Boolean?) {
+        val username = fill.username
+        val password = fill.password
+        val code = if (form.usernameOnly) null else fill.totp?.code
 
         if (includeTotp == null &&
             form.passwordIds.isNotEmpty() &&
             form.otpIds.isNotEmpty() &&
             code != null
         ) {
-            showConfirmTotp(item)
+            showConfirmTotp(target, fill)
             return
         }
 
@@ -332,9 +368,9 @@ class AutofillActivity : FragmentActivity() {
         }
         if (values.isEmpty()) {
             val msg = if (form.otpIds.isNotEmpty() && form.passwordIds.isEmpty()) {
-                "${item.name} has no one-time code."
+                "${fill.name} has no one-time code."
             } else {
-                "${item.name} has nothing to fill here."
+                "${fill.name} has nothing to fill here."
             }
             scaffold.setQuiet(false)
             scaffold.setError(msg)
@@ -345,26 +381,40 @@ class AutofillActivity : FragmentActivity() {
                 context = this,
                 value = code,
                 sensitive = true,
-                label = "${item.name} one-time code",
+                label = "${fill.name} one-time code",
                 showPreTiramisuToast = true,
             )
         }
-        val dataset = Suggestions(this, form, keyboard).filled(item.name, username, values)
+        val dataset = Suggestions(this, form, keyboard).filled(fill.name, username, values)
         finishWithDataset(dataset)
     }
 
-    private fun deliverManualField(itemName: String, field: ManualFieldChoice) {
+    /**
+     * Fills the field [field] of [item], picked by hand. Rust releases a
+     * secret only when the item fits the caller, or on [confirmation].
+     */
+    private fun deliverManualField(item: ManualItem, field: FillFieldChoice, confirmation: OverrideConfirmation?) {
         if (form.manualIds.isEmpty()) {
             scaffold.setQuiet(false)
             scaffold.setError("No target text field found.")
             return
         }
-        val values = form.manualIds.associateWith { field.value }
-        val dataset = Suggestions(this, form, keyboard).filled(itemName, field.label, values)
-        finishWithDataset(dataset)
+        lifecycleScope.launch {
+            try {
+                val value = client.autofillFillField(item.vault, item.name, field.id, fillTarget, confirmation)
+                val values = form.manualIds.associateWith { value }
+                val dataset = Suggestions(this@AutofillActivity, form, keyboard).filled(item.name, field.label, values)
+                finishWithDataset(dataset)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                scaffold.setQuiet(false)
+                scaffold.setError(messageOf(e))
+            }
+        }
     }
 
-    private fun showConfirmTotp(item: ItemDetail) {
+    private fun showConfirmTotp(target: PickedTarget, fill: FillCredential) {
         val colors = scaffold.colors
         scaffold.setError(null)
         scaffold.showContent { container ->
@@ -373,38 +423,39 @@ class AutofillActivity : FragmentActivity() {
                 subtitleText(
                     this,
                     colors,
-                    "\"${item.name}\" has a one-time code, and this screen also asks for a code. " +
+                    "\"${fill.name}\" has a one-time code, and this screen also asks for a code. " +
                         "Only fill both if you expect this site to verify your password and 2FA code in one step.",
                 ),
             )
             container.addView(
                 primaryButton(this, colors, "Fill password only") {
-                    handleLoginDelivery(item, includeTotp = false)
+                    handleLoginDelivery(target, fill, includeTotp = false)
                 },
             )
             container.addView(
                 outlinedButton(this, colors, "Fill password and code") {
-                    handleLoginDelivery(item, includeTotp = true)
+                    // The code may have rolled over while the user read this.
+                    lifecycleScope.launch {
+                        val current = try {
+                            client.totpCode(target.vault, target.name)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            fill.totp
+                        }
+                        handleLoginDelivery(target, fill.copy(totp = current), includeTotp = true)
+                    }
                 },
             )
         }
     }
 
-    private fun handleCardDelivery(item: ItemDetail, allowHttp: Boolean) {
-        if (!form.hasCard) {
-            scaffold.setQuiet(false)
-            scaffold.setError("No payment card fields detected on this screen.")
-            return
-        }
-        if (!allowHttp && form.webScheme == "http") {
-            showConfirmHttpCard(item)
-            return
-        }
-        val fields = item.fields.associate { it.key to it.value }
-        val holder = fields["holder"]
-        val number = fields["number"]
-        val expiry = fields["expiry"]
-        val cvc = fields["cvc"]
+    private fun handleCardDelivery(fill: FillCredential) {
+        val card = fill.card
+        val holder = card?.holder
+        val number = card?.number
+        val expiry = card?.expiry
+        val cvc = card?.cvc
         val (expMonth, expYear) = splitExpiry(expiry)
 
         val values = buildMap {
@@ -417,14 +468,14 @@ class AutofillActivity : FragmentActivity() {
         }
         if (values.isEmpty()) {
             scaffold.setQuiet(false)
-            scaffold.setError("${item.name} has no card fields that match this form.")
+            scaffold.setError("${fill.name} has no card fields that match this form.")
             return
         }
-        val dataset = Suggestions(this, form, keyboard).filled(item.name, holder, values)
+        val dataset = Suggestions(this, form, keyboard).filled(fill.name, holder, values)
         finishWithDataset(dataset)
     }
 
-    private fun showConfirmHttpCard(item: ItemDetail) {
+    private fun showConfirmHttpCard(target: PickedTarget) {
         val colors = scaffold.colors
         scaffold.setError(null)
         scaffold.showContent { container ->
@@ -432,7 +483,7 @@ class AutofillActivity : FragmentActivity() {
             val box = infoCard(this, colors, isError = true)
             box.addView(
                 TextView(this).apply {
-                    text = "\"${item.name}\" is about to be filled into " +
+                    text = "\"${target.name}\" is about to be filled into " +
                         "${targetDisplay.ifEmpty { "an unencrypted page" }}, " +
                         "which uses http:// instead of https://. Payment card numbers sent over HTTP are not encrypted."
                     setTextColor(colors.onErrorContainer)
@@ -442,7 +493,7 @@ class AutofillActivity : FragmentActivity() {
             container.addView(box)
             container.addView(
                 primaryButton(this, colors, "Fill card anyway") {
-                    handleCardDelivery(item, allowHttp = true)
+                    openPicked(target, OverrideConfirmation.INSECURE_PAGE)
                 },
             )
             container.addView(
@@ -459,33 +510,22 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun handleIdentityDelivery(item: ItemDetail, reviewed: Boolean = false) {
-        if (!form.hasIdentity) {
-            scaffold.setQuiet(false)
-            scaffold.setError("No identity or address fields detected on this screen.")
-            return
-        }
-        val fields = item.fields.associate { it.key to it.value }
-        val firstName = fields["firstName"] ?: fields["givenNames"]
-        val lastName = fields["lastName"] ?: fields["surname"]
-        val fullName = listOfNotNull(firstName, lastName)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString(" ")
-            .takeIf { it.isNotEmpty() }
-            ?: fields["name"]
-        val email = fields["email"]
-        val phone = fields["phone"]
-        val street = fields["street"]
-        val city = fields["city"]
-        val region = fields["region"]
-        val postalCode = fields["postalCode"]
-        val country = fields["country"]
-        val bday = fields["birthDate"] ?: fields["dateOfBirth"]
-        val company = fields["company"]
-        val docNumber = fields["number"]
-        val docExpiry = fields["expires"]
-
+    private fun handleIdentityDelivery(fill: FillCredential, reviewed: Boolean = false) {
+        val identity = fill.identity
+        val firstName = identity?.firstName
+        val lastName = identity?.lastName
+        val fullName = identity?.fullName
+        val email = identity?.email
+        val phone = identity?.phone
+        val street = identity?.street
+        val city = identity?.city
+        val region = identity?.region
+        val postalCode = identity?.postalCode
+        val country = identity?.country
+        val bday = identity?.birthDate
+        val company = identity?.company
+        val docNumber = identity?.documentNumber
+        val docExpiry = identity?.documentExpiry
         val values = buildMap {
             if (!fullName.isNullOrBlank()) form.identity.fullNameIds.forEach { put(it, fullName) }
             if (!firstName.isNullOrBlank()) form.identity.firstNameIds.forEach { put(it, firstName) }
@@ -504,7 +544,7 @@ class AutofillActivity : FragmentActivity() {
         }
         if (values.isEmpty()) {
             scaffold.setQuiet(false)
-            scaffold.setError("${item.name} has no fields that match this form.")
+            scaffold.setError("${fill.name} has no fields that match this form.")
             return
         }
         // A page can hide inputs with stylesheet opacity or clipping, which
@@ -530,14 +570,14 @@ class AutofillActivity : FragmentActivity() {
                 "document number".takeIf { !docNumber.isNullOrBlank() && form.identity.docNumberIds.isNotEmpty() },
                 "document expiry".takeIf { !docExpiry.isNullOrBlank() && form.identity.docExpiryIds.isNotEmpty() },
             )
-            showConfirmIdentityFill(item, received)
+            showConfirmIdentityFill(fill, received)
             return
         }
-        val dataset = Suggestions(this, form, keyboard).filled(item.name, fullName ?: email, values)
+        val dataset = Suggestions(this, form, keyboard).filled(fill.name, fullName ?: email, values)
         finishWithDataset(dataset)
     }
 
-    private fun showConfirmIdentityFill(item: ItemDetail, received: List<String>) {
+    private fun showConfirmIdentityFill(fill: FillCredential, received: List<String>) {
         val colors = scaffold.colors
         scaffold.setError(null)
         scaffold.showContent { container ->
@@ -545,7 +585,7 @@ class AutofillActivity : FragmentActivity() {
             val box = infoCard(this, colors)
             box.addView(
                 TextView(this).apply {
-                    text = "${targetDisplay.ifEmpty { "This page" }} will receive from \"${item.name}\": " +
+                    text = "${targetDisplay.ifEmpty { "This page" }} will receive from \"${fill.name}\": " +
                         received.joinToString(", ") + ".\n\n" +
                         "Pages can include fields you cannot see. Fill only if the page asks for all of these."
                     setTextColor(colors.onSurface)
@@ -555,7 +595,7 @@ class AutofillActivity : FragmentActivity() {
             container.addView(box)
             container.addView(
                 primaryButton(this, colors, "Fill") {
-                    handleIdentityDelivery(item, reviewed = true)
+                    handleIdentityDelivery(fill, reviewed = true)
                 },
             )
             container.addView(
@@ -669,21 +709,31 @@ class AutofillActivity : FragmentActivity() {
     }
 
     /**
-     * Lists [item]'s fields for an unrecognised target field. A secret from an
-     * item saved elsewhere needs a confirmation, unless the user has just
-     * created the item in this sheet for this screen ([createdForTarget]),
-     * which is saved with no url when the app's certificate is unknown.
+     * Lists [item]'s fields, without their secret values, for an
+     * unrecognised target field. A secret from an item saved elsewhere needs
+     * a confirmation, which Rust records; so does one from an item the user
+     * has just created in this sheet for this screen ([createdForTarget]),
+     * which is saved with no url when the app's certificate is unknown, and
+     * whose creation is that confirmation.
      */
-    private fun showManualFieldPicker(item: ItemDetail, createdForTarget: Boolean = false) {
+    private suspend fun showManualFieldPicker(item: ManualItem, createdForTarget: Boolean = false) {
+        scaffold.showLoading()
+        val choices = client.autofillFields(item.vault, item.name)
+        val matchesTarget = !createdForTarget && fitsFillTarget(
+            client,
+            item.vault,
+            item.name,
+            form.webDomain,
+            form.webScheme,
+            form.packageName,
+            certs,
+        )
         val colors = scaffold.colors
-        val choices = manualFieldChoices(item)
-        val matchesTarget = createdForTarget ||
-            item.matchesFillTarget(form.webDomain, form.webScheme, form.packageName, certs)
         scaffold.setError(null)
         scaffold.showContent { container ->
             container.addView(titleText(this, colors, item.name))
             container.addView(subtitleText(this, colors, "Choose a field to fill (${item.kind.removePrefix("#")})"))
-            if (!matchesTarget) {
+            if (!matchesTarget && !createdForTarget) {
                 container.addView(subtitleText(this, colors, "Saved for a different site/app"))
             }
             if (choices.isEmpty()) {
@@ -698,17 +748,17 @@ class AutofillActivity : FragmentActivity() {
                             subtitle = choice.preview,
                             leading = null,
                         ) {
-                            if (choice.sensitive && !matchesTarget) {
-                                renderSecretMismatchConfirm(
+                            when {
+                                !choice.sensitive || matchesTarget -> deliverManualField(item, choice, null)
+                                createdForTarget -> deliverManualField(item, choice, OverrideConfirmation.MANUAL_FILL)
+                                else -> renderSecretMismatchConfirm(
                                     scaffold = scaffold,
                                     itemName = item.name,
                                     fieldLabel = choice.label,
                                     target = targetDisplay.ifEmpty { form.packageName ?: "this screen" },
-                                    onFill = { deliverManualField(item.name, choice) },
-                                    onBack = { showManualFieldPicker(item, createdForTarget) },
+                                    onFill = { deliverManualField(item, choice, OverrideConfirmation.MANUAL_FILL) },
+                                    onBack = { lifecycleScope.launch { reopenManualFieldPicker(item, createdForTarget) } },
                                 )
-                            } else {
-                                deliverManualField(item.name, choice)
                             }
                         },
                     )
@@ -719,6 +769,17 @@ class AutofillActivity : FragmentActivity() {
                     showManualChooser(manualItems.orEmpty())
                 },
             )
+        }
+    }
+
+    private suspend fun reopenManualFieldPicker(item: ManualItem, createdForTarget: Boolean) {
+        try {
+            showManualFieldPicker(item, createdForTarget)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            scaffold.setQuiet(false)
+            scaffold.setError(messageOf(e))
         }
     }
 
@@ -958,9 +1019,11 @@ class AutofillActivity : FragmentActivity() {
 
     private fun showConfirmMismatch(entry: LoginEntry, unverifiedApp: Boolean = false, onBack: () -> Unit) {
         val colors = scaffold.colors
-        // Remember an app only with its signing certificate: an unpinned
-        // binding would vouch for any app that reuses the package name.
-        val canRememberApp = !form.trustedBrowser && form.webDomain == null &&
+        val picked = PickedTarget(entry.vault, entry.name, KIND_LOGIN)
+        // Rust pins a login only to the app its unpinned binding names, and
+        // only with the app's signing certificate: an unpinned binding would
+        // vouch for any app that reuses the package name.
+        val canRememberApp = unverifiedApp && !form.trustedBrowser && form.webDomain == null &&
             !form.packageName.isNullOrBlank() && certs.isNotEmpty()
         var busy = false
         scaffold.setError(null)
@@ -1003,17 +1066,15 @@ class AutofillActivity : FragmentActivity() {
                 }
                 rememberBtn = primaryButton(this, colors, "Fill & remember for this app") {
                     if (busy) return@primaryButton
+                    val pkg = form.packageName ?: return@primaryButton
+                    val certSha256 = certs.firstOrNull() ?: return@primaryButton
                     scaffold.setError(null)
                     setButtonsBusy(true)
                     lifecycleScope.launch {
                         try {
-                            val detail = client.item(entry.vault, entry.name)
-                            val pkg = form.packageName
-                            val certSha256 = certs.firstOrNull()
-                            if (!form.trustedBrowser && !pkg.isNullOrBlank() && certSha256 != null) {
-                                rememberAppForLogin(app, client, detail, pkg, certSha256)
-                            }
-                            handleLoginDelivery(detail, includeTotp = null)
+                            client.pinAppBinding(entry.vault, entry.name, pkg, certSha256)
+                            app.runtime.scheduleSync()
+                            LoginIndex.clear()
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -1021,11 +1082,13 @@ class AutofillActivity : FragmentActivity() {
                                 "Could not save app link: ${messageOf(e)}. Tap 'Fill anyway' to fill without saving.",
                             )
                             setButtonsBusy(false)
+                            return@launch
                         }
+                        openPicked(picked, OverrideConfirmation.MANUAL_FILL)
                     }
                 }
                 fillAnywayBtn = outlinedButton(this, colors, "Fill anyway") {
-                    if (!busy) openPicked(PickedTarget(entry.vault, entry.name, KIND_LOGIN))
+                    if (!busy) openPicked(picked, OverrideConfirmation.MANUAL_FILL)
                 }
                 backBtn = outlinedButton(this, colors, "Back to list") {
                     if (!busy) onBack()
@@ -1036,7 +1099,7 @@ class AutofillActivity : FragmentActivity() {
             } else {
                 container.addView(
                     primaryButton(this, colors, "Fill anyway") {
-                        openPicked(PickedTarget(entry.vault, entry.name, KIND_LOGIN))
+                        openPicked(picked, OverrideConfirmation.MANUAL_FILL)
                     },
                 )
                 container.addView(
@@ -1161,8 +1224,7 @@ class AutofillActivity : FragmentActivity() {
                 syncButtonAndWarning()
                 lifecycleScope.launch {
                     try {
-                        val input = mergeLoginItem(
-                            existing = null,
+                        val input = newLoginItem(
                             name = trimmedName,
                             username = username,
                             password = password,
@@ -1175,7 +1237,7 @@ class AutofillActivity : FragmentActivity() {
                         if (form.hasManual) {
                             // Never guess which secret belongs in an unrecognised field.
                             showManualFieldPicker(
-                                client.item(targetVault.reference, trimmedName),
+                                ManualItem(targetVault.reference, trimmedName, "#Login"),
                                 createdForTarget = true,
                             )
                         } else {
@@ -1288,6 +1350,9 @@ class AutofillActivity : FragmentActivity() {
     }
 
     private data class PickedTarget(val vault: String, val name: String, val kind: String)
+
+    /** An item whose fields the user picks by hand. */
+    private data class ManualItem(val vault: String, val name: String, val kind: String)
 
     private fun buildTargetDisplay(form: LoginForm): String = when {
         !form.webDomain.isNullOrBlank() -> {
@@ -1411,105 +1476,5 @@ class AutofillActivity : FragmentActivity() {
             base(context, form).putExtra(EXTRA_GENERATE, true)
 
         fun chooseIntent(context: Context, form: LoginForm): Intent = base(context, form)
-    }
-}
-
-internal data class ManualFieldChoice(
-    val label: String,
-    val preview: String,
-    val value: String,
-    val sensitive: Boolean,
-)
-
-private fun extractTotpSecret(item: ItemDetail): String? =
-    item.fields.firstOrNull { it.key == "totp" && it.value.isNotBlank() }?.value
-        ?: item.sections.asSequence()
-            .flatMap { it.fields.asSequence() }
-            .firstOrNull { it.kind == "totp" && it.value.isNotBlank() }
-            ?.value
-
-private fun previewPlainValue(value: String): String {
-    val firstLine = value.lineSequence().firstOrNull()?.trim().orEmpty()
-    return if (firstLine.length > 60) firstLine.take(57) + "…" else firstLine
-}
-
-internal fun manualFieldChoices(item: ItemDetail): List<ManualFieldChoice> = buildList {
-    for (field in item.fields) {
-        val raw = field.value
-        if (raw.isBlank()) continue
-        if (field.key == "totp") {
-            val code = runCatching { totpNow(raw).code }.getOrNull() ?: continue
-            add(
-                ManualFieldChoice(
-                    label = "One-time code (TOTP)",
-                    preview = code,
-                    value = code,
-                    sensitive = true,
-                ),
-            )
-            continue
-        }
-        val secret = isSecretFieldKey(field.key)
-        add(
-            ManualFieldChoice(
-                label = field.key,
-                preview = if (secret) "••••••••" else previewPlainValue(raw),
-                value = raw,
-                sensitive = secret,
-            ),
-        )
-    }
-    for (section in item.sections) {
-        for (cf in section.fields) {
-            val raw = cf.value
-            if (raw.isBlank()) continue
-            val label = "${section.title} · ${cf.label}"
-            if (cf.kind == "totp") {
-                val code = runCatching { totpNow(raw).code }.getOrNull() ?: continue
-                add(
-                    ManualFieldChoice(
-                        label = label,
-                        preview = code,
-                        value = code,
-                        sensitive = true,
-                    ),
-                )
-                continue
-            }
-            val secret = cf.kind == "concealed" || isSecretFieldKey(cf.label)
-            add(
-                ManualFieldChoice(
-                    label = label,
-                    preview = if (secret) "••••••••" else previewPlainValue(raw),
-                    value = raw,
-                    sensitive = secret,
-                ),
-            )
-        }
-    }
-    val primaryUrl = item.fields.firstOrNull { it.key == "url" }?.value?.trim()
-    for (u in item.urls) {
-        val rawUrl = u.url.trim()
-        if (rawUrl.isEmpty() || rawUrl == primaryUrl) continue
-        val label = if (!u.label.isNullOrBlank()) "URL · ${u.label}" else "URL"
-        add(
-            ManualFieldChoice(
-                label = label,
-                preview = previewPlainValue(u.url),
-                value = u.url,
-                sensitive = false,
-            ),
-        )
-    }
-    val notes = item.notes
-    if (!notes.isNullOrBlank()) {
-        add(
-            ManualFieldChoice(
-                label = "Notes",
-                preview = previewPlainValue(notes),
-                value = notes,
-                sensitive = false,
-            ),
-        )
     }
 }

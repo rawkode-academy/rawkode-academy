@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
-import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
 import android.widget.Button
@@ -30,10 +29,9 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import academy.rawkode.dern.AndroidKeystoreWrapper
 import academy.rawkode.dern.DernApplication
+import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.autofill.SheetScaffold
-import academy.rawkode.dern.autofill.TrustedBrowsers
 import academy.rawkode.dern.autofill.dp
 import academy.rawkode.dern.autofill.hardenSheetWindow
 import academy.rawkode.dern.autofill.infoCard
@@ -41,21 +39,25 @@ import academy.rawkode.dern.autofill.itemAvatar
 import academy.rawkode.dern.autofill.messageOf
 import academy.rawkode.dern.autofill.outlinedButton
 import academy.rawkode.dern.autofill.primaryButton
-import academy.rawkode.dern.autofill.rememberAppForLogin
 import academy.rawkode.dern.autofill.renderUnlockSheet
 import academy.rawkode.dern.autofill.subtitleText
 import academy.rawkode.dern.autofill.titleText
 import academy.rawkode.dern.client
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DeviceStatus
+import academy.rawkode.dern.core.OverrideConfirmation
 import academy.rawkode.dern.core.PasskeyAssertionParams
-import academy.rawkode.dern.keyringDir
+import academy.rawkode.dern.core.passkeyUserVerificationMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
  * Native View-based Android 14+ Credential Manager sheet for passkey assertions,
- * password retrieval, and `AuthenticationAction` vault unlock.
+ * password retrieval, and `AuthenticationAction` vault unlock. Rust derives
+ * the passkey origin from the caller and takes user verification from the
+ * presence key's signature over the client data hash; a password is
+ * released by Rust only to a caller the login fits, or on the user's
+ * confirmation.
  */
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 class CredentialGetActivity : FragmentActivity() {
@@ -161,15 +163,15 @@ class CredentialGetActivity : FragmentActivity() {
         credentialIdB64: String?,
     ) {
         lifecycleScope.launch {
-            val originHint = if (getRequest.callingAppInfo.isOriginPopulated()) {
-                runCatching {
-                    getRequest.callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
-                }.getOrNull()
-            } else {
-                null
+            val passkeyCaller = CredentialOriginVerifier.passkeyCaller(getRequest.callingAppInfo)
+            val caller = passkeyCaller.callerInfo()
+            if (caller == null) {
+                val reason = (passkeyCaller as? PasskeyCaller.Refused)?.reason ?: "Unknown caller"
+                failAndFinish(GetPublicKeyCredentialDomException(SecurityError(), reason))
+                return@launch
             }
             val opts = try {
-                WebAuthnJson.parseGet(pkOption.requestJson, originHint)
+                WebAuthnJson.parseGet(pkOption.requestJson, (passkeyCaller as? PasskeyCaller.Browser)?.statedOrigin)
             } catch (e: Exception) {
                 failAndFinish(
                     GetPublicKeyCredentialDomException(
@@ -179,18 +181,90 @@ class CredentialGetActivity : FragmentActivity() {
                 )
                 return@launch
             }
-            val check = CredentialOriginVerifier.verifyPasskeyCaller(
-                this@CredentialGetActivity,
-                getRequest.callingAppInfo,
-                opts.rpId,
-            )
-            val origin = when (check) {
-                is VerifiedPasskeyCaller.PrivilegedWeb -> check.origin
-                is VerifiedPasskeyCaller.NativeApp -> check.origin
-                is VerifiedPasskeyCaller.Rejected -> {
-                    failAndFinish(GetPublicKeyCredentialDomException(SecurityError(), check.reason))
-                    return@launch
+            val browserHash = pkOption.clientDataHash
+            // Rust refuses a caller that may not act for the relying party
+            // before the sheet asks anything. For a caller that sent no
+            // client data hash, Rust also builds the client data the user
+            // verification signs and the caller receives.
+            val callerData = try {
+                callerClientData(opts.rpId, opts.challengeB64.ifEmpty { PREFLIGHT_CHALLENGE }, caller)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failAndFinish(GetPublicKeyCredentialDomException(SecurityError(), messageOf(e)))
+                return@launch
+            }
+            if (browserHash == null && opts.challengeB64.isEmpty()) {
+                failAndFinish(GetPublicKeyCredentialDomException(NotAllowedError(), "Missing WebAuthn challenge"))
+                return@launch
+            }
+            val clientDataHash = browserHash ?: callerData.clientDataHash
+            val clientDataJsonB64 = if (browserHash == null) callerData.clientDataJsonB64 else null
+
+            /** Verifies the user, asserts, and returns the response; `null` after failing the request. */
+            suspend fun assertion(): String? {
+                val verification = verifyPasskeyUser(
+                    activity = this@CredentialGetActivity,
+                    client = client,
+                    message = passkeyUserVerificationMessage(clientDataHash),
+                    title = "Sign in with passkey",
+                    subtitle = opts.rpId,
+                )
+                val verified = when (verification) {
+                    is UserVerification.Presence -> true
+                    is UserVerification.Unproven -> verification.verified
+                    null -> false
                 }
+                if (!verified && opts.userVerification == "required") {
+                    failAndFinish(
+                        GetPublicKeyCredentialDomException(
+                            NotAllowedError(),
+                            if (verification == null) {
+                                "Screen lock or biometrics required for passkey sign-in"
+                            } else {
+                                "User verification was not completed"
+                            },
+                        ),
+                    )
+                    return null
+                }
+                val allowList = if (!credentialIdB64.isNullOrBlank()) {
+                    listOf(credentialIdB64)
+                } else {
+                    opts.allowCredentialsB64
+                }
+                val params = PasskeyAssertionParams(
+                    vault = vault,
+                    rpId = opts.rpId,
+                    // Rust derives the origin from the caller.
+                    origin = "",
+                    challengeB64 = opts.challengeB64,
+                    allowCredentialsB64 = allowList,
+                    clientDataHashB64 = base64UrlEncode(clientDataHash),
+                    itemNameOrId = itemNameOrId,
+                    userVerified = false,
+                )
+                val result = when (verification) {
+                    is UserVerification.Presence -> try {
+                        client.assertPasskeyForCallerWithPresence(params, caller, verification.signature)
+                    } finally {
+                        verification.signature.fill(0)
+                    }
+                    is UserVerification.Unproven ->
+                        client.assertPasskeyForCaller(params.copy(userVerified = verification.verified), caller)
+                    null -> client.assertPasskeyForCallerWithPresence(params, caller, null)
+                }
+                return WebAuthnJson.assertionResponseJson(result, clientDataJsonB64)
+            }
+
+            fun deliver(responseJson: String) {
+                val out = Intent()
+                PendingIntentHandler.setGetCredentialResponse(
+                    out,
+                    GetCredentialResponse(PublicKeyCredential(responseJson)),
+                )
+                setResult(Activity.RESULT_OK, out)
+                finish()
             }
 
             fun showRetryAssertionSheet(errorMsg: String) {
@@ -225,67 +299,7 @@ class CredentialGetActivity : FragmentActivity() {
                         scaffold.setError(null)
                         lifecycleScope.launch {
                             try {
-                                val keys = AndroidKeystoreWrapper(
-                                    this@CredentialGetActivity,
-                                    keyringDir(this@CredentialGetActivity),
-                                )
-                                val userVerified = if (keys.available) {
-                                    keys.verifyUserWithCrypto(
-                                        title = "Sign in with passkey",
-                                        subtitle = opts.rpId,
-                                    )
-                                } else if (opts.userVerification == "required") {
-                                    failAndFinish(
-                                        GetPublicKeyCredentialDomException(
-                                            NotAllowedError(),
-                                            "Screen lock or biometrics required for passkey sign-in",
-                                        ),
-                                    )
-                                    return@launch
-                                } else {
-                                    false
-                                }
-                                if (!userVerified && opts.userVerification == "required") {
-                                    failAndFinish(
-                                        GetPublicKeyCredentialDomException(
-                                            NotAllowedError(),
-                                            "User verification was not completed",
-                                        ),
-                                    )
-                                    return@launch
-                                }
-                                val allowList = if (!credentialIdB64.isNullOrBlank()) {
-                                    listOf(credentialIdB64)
-                                } else {
-                                    opts.allowCredentialsB64
-                                }
-                                val hashB64 = pkOption.clientDataHash?.let {
-                                    Base64.encodeToString(
-                                        it,
-                                        Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
-                                    )
-                                }
-                                val assertion = client.assertPasskey(
-                                    PasskeyAssertionParams(
-                                        vault = vault,
-                                        rpId = opts.rpId,
-                                        origin = origin,
-                                        challengeB64 = opts.challengeB64,
-                                        allowCredentialsB64 = allowList,
-                                        clientDataHashB64 = hashB64,
-                                        itemNameOrId = itemNameOrId,
-                                        userVerified = userVerified,
-                                    ),
-                                )
-                                val out = Intent()
-                                PendingIntentHandler.setGetCredentialResponse(
-                                    out,
-                                    GetCredentialResponse(
-                                        PublicKeyCredential(WebAuthnJson.assertionResponseJson(assertion)),
-                                    ),
-                                )
-                                setResult(Activity.RESULT_OK, out)
-                                finish()
+                                assertion()?.let(::deliver)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
@@ -303,62 +317,7 @@ class CredentialGetActivity : FragmentActivity() {
             suspend fun performAssertion() {
                 scaffold.setQuiet(true)
                 try {
-                    val keys = AndroidKeystoreWrapper(
-                        this@CredentialGetActivity,
-                        keyringDir(this@CredentialGetActivity),
-                    )
-                    val userVerified = if (keys.available) {
-                        keys.verifyUserWithCrypto(
-                            title = "Sign in with passkey",
-                            subtitle = opts.rpId,
-                        )
-                    } else if (opts.userVerification == "required") {
-                        failAndFinish(
-                            GetPublicKeyCredentialDomException(
-                                NotAllowedError(),
-                                "Screen lock or biometrics required for passkey sign-in",
-                            ),
-                        )
-                        return
-                    } else {
-                        false
-                    }
-                    if (!userVerified && opts.userVerification == "required") {
-                        failAndFinish(
-                            GetPublicKeyCredentialDomException(
-                                NotAllowedError(),
-                                "User verification was not completed",
-                            ),
-                        )
-                        return
-                    }
-                    val allowList = if (!credentialIdB64.isNullOrBlank()) {
-                        listOf(credentialIdB64)
-                    } else {
-                        opts.allowCredentialsB64
-                    }
-                    val hashB64 = pkOption.clientDataHash?.let {
-                        Base64.encodeToString(it, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-                    }
-                    val assertion = client.assertPasskey(
-                        PasskeyAssertionParams(
-                            vault = vault,
-                            rpId = opts.rpId,
-                            origin = origin,
-                            challengeB64 = opts.challengeB64,
-                            allowCredentialsB64 = allowList,
-                            clientDataHashB64 = hashB64,
-                            itemNameOrId = itemNameOrId,
-                            userVerified = userVerified,
-                        ),
-                    )
-                    val out = Intent()
-                    PendingIntentHandler.setGetCredentialResponse(
-                        out,
-                        GetCredentialResponse(PublicKeyCredential(WebAuthnJson.assertionResponseJson(assertion))),
-                    )
-                    setResult(Activity.RESULT_OK, out)
-                    finish()
+                    assertion()?.let(::deliver)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -404,7 +363,7 @@ class CredentialGetActivity : FragmentActivity() {
         expectedUsername: String?,
         confirmApp: Boolean,
     ) {
-        val caller = CredentialOriginVerifier.inspectPasswordCaller(this, getRequest.callingAppInfo)
+        val caller = CredentialOriginVerifier.inspectPasswordCaller(getRequest.callingAppInfo)
         if (caller.untrustedOriginSpoof) {
             failAndFinish(GetCredentialUnknownException("Untrusted caller attempted to specify an origin"))
             return
@@ -415,39 +374,46 @@ class CredentialGetActivity : FragmentActivity() {
             failAndFinish(GetCredentialUnknownException("Cannot verify the calling app"))
             return
         }
+        val target = caller.autofillTarget()
         // The user confirms an unpinned app login once; it is pinned after.
         var appConfirmed = !confirmApp
 
         suspend fun deliverPassword() {
             scaffold.setQuiet(true)
             try {
-                val detail = client.item(vault, itemName)
                 if (!appConfirmed && callerPackage != null && callerCert != null) {
-                    showConfirmUnverifiedApp(detail.name, callerPackage) {
+                    showConfirmUnverifiedApp(itemName, callerPackage) {
                         appConfirmed = true
                         lifecycleScope.launch {
                             try {
-                                rememberAppForLogin(app, client, detail, callerPackage, callerCert)
+                                client.pinAppBinding(vault, itemName, callerPackage, callerCert)
+                                app.runtime.scheduleSync()
+                                LoginIndex.clear()
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                // Filling still goes ahead; the next fill asks again.
+                                // Filling still goes ahead on the user's
+                                // confirmation; the next fill asks again.
                             }
                             deliverPassword()
                         }
                     }
                     return
                 }
-                val fields = detail.fields.associate { it.key to it.value }
-                val username = listOf("username", "email", "user")
-                    .firstNotNullOfOrNull { fields[it] }
-                    ?: expectedUsername
-                    ?: detail.name
-                val password = fields["password"]
+                // Rust releases the login only to a caller it fits, or on
+                // the confirmation the user just gave for this app.
+                val fill = client.autofillFill(
+                    vault,
+                    itemName,
+                    target,
+                    if (confirmApp) OverrideConfirmation.MANUAL_FILL else null,
+                )
+                val password = fill.password
                 if (password == null) {
-                    failAndFinish(GetCredentialUnknownException("\"${detail.name}\" has no password"))
+                    failAndFinish(GetCredentialUnknownException("\"${fill.name}\" has no password"))
                     return
                 }
+                val username = fill.username ?: expectedUsername ?: fill.name
                 val out = Intent()
                 PendingIntentHandler.setGetCredentialResponse(
                     out,
@@ -541,6 +507,13 @@ class CredentialGetActivity : FragmentActivity() {
         private const val EXTRA_CRED_ID = "credId"
         private const val EXTRA_USERNAME = "username"
         private const val EXTRA_CONFIRM_APP = "confirmApp"
+
+        /**
+         * Stands in for the challenge when a browser sent only the client
+         * data hash, so Rust can still check the caller first; the
+         * assertion itself is made over the browser's hash.
+         */
+        private const val PREFLIGHT_CHALLENGE = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
         fun unlockIntent(context: Context): Intent =
             Intent(context, CredentialGetActivity::class.java)

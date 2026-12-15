@@ -1,18 +1,12 @@
 package academy.rawkode.dern.autofill
 
 import android.os.SystemClock
-import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.core.CardEntry
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.IdentityEntry
-import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.LoginEntry
-import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.TotpEntry
-import academy.rawkode.dern.core.UrlBindingEntry
-import academy.rawkode.dern.core.autofillMatches
-import academy.rawkode.dern.core.autofillSaveTarget
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
@@ -29,67 +23,6 @@ data class ManualItemEntry(
     val subtitle: String? = null,
     val searchHint: String? = null,
 )
-
-/**
- * Whether this item is saved for the web page or app that asks for it, by the
- * same rules as the login chooser. Items with no url never match.
- */
-fun ItemDetail.matchesFillTarget(
-    webDomain: String?,
-    webScheme: String?,
-    packageName: String?,
-    certs: List<String>,
-): Boolean {
-    val entry = LoginEntry(
-        vault = vault,
-        vaultName = "",
-        name = name,
-        username = null,
-        url = fields.firstOrNull { it.key == "url" }?.value,
-        urlBindings = urls,
-    )
-    return autofillMatches(listOf(entry), webDomain, webScheme, packageName, certs).isNotEmpty()
-}
-
-/**
- * Saves [detail] with an `androidapp://` binding for [packageName] pinned to
- * the signing certificate [certSha256], unless it already has that binding,
- * so the login matches this app (and only an app signed the same way) from
- * now on. Call it only after the user confirmed the app.
- */
-suspend fun rememberAppForLogin(
-    app: DernApplication,
-    client: DernClient,
-    detail: ItemDetail,
-    packageName: String,
-    certSha256: String,
-) {
-    val saveTarget = autofillSaveTarget(null, null, packageName, certSha256)
-    val primaryUrl = detail.fields.firstOrNull { it.key == "url" }?.value
-    val existingUrls = detail.urls.map { it.url to it.mode }
-    if (!mergeAppUrlBinding(primaryUrl, existingUrls, saveTarget.url)) return
-    val updatedUrls = detail.urls + UrlBindingEntry(
-        url = saveTarget.url,
-        mode = "exact",
-        label = packageName,
-    )
-    client.queueOfflineWrite(
-        detail.vault, null, "save",
-        RichItemInput(
-            name = detail.name,
-            kind = detail.kind,
-            fields = detail.fields.filterNot { it.derived },
-            notes = detail.notes,
-            tags = detail.tags,
-            favorite = detail.favorite,
-            archived = detail.archived,
-            urls = updatedUrls,
-            sections = detail.sections,
-        ),
-    )
-    app.runtime.scheduleSync()
-    LoginIndex.clear()
-}
 
 /** Converts a [TotpEntry] into a [LoginEntry] so existing URL/app matching applies identically. */
 fun TotpEntry.toLoginEntry(): LoginEntry = LoginEntry(
