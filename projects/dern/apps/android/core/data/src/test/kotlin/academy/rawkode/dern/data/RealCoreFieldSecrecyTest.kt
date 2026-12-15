@@ -1,0 +1,112 @@
+package academy.rawkode.dern.data
+
+import academy.rawkode.dern.core.ItemDetail
+import academy.rawkode.dern.core.ItemField
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+
+/**
+ * Field secrecy (S16) against the real core: [FieldSecrecy] asks the host
+ * build of dern-mobile's `is_secret_field` about every field, so an unknown
+ * key is secret, a card number is secret whatever the key list says, and a
+ * derived field such as `#Database.url` is secret even though `url` is a
+ * descriptive key.
+ */
+class RealCoreFieldSecrecyTest {
+    @Before
+    fun hostLibraryIsBuilt() {
+        val library = File(System.getProperty("uniffi.component.dern_mobile.libraryOverride").orEmpty())
+        assertTrue("build the host dern-mobile with scripts/android.sh: missing $library", library.isFile)
+    }
+
+    private fun item(kind: String, vararg fields: Pair<String, Boolean>) = ItemDetail(
+        itemId = "id",
+        name = "item",
+        kind = kind,
+        vault = "at:space/did:plc:owner/academy.rawkode.dern.vault/personal",
+        version = 1uL,
+        fields = fields.map { (key, derived) -> ItemField(key = key, value = "value of $key", derived = derived) },
+        notes = null,
+        needsRotation = false,
+        tags = emptyList(),
+        favorite = false,
+        archived = false,
+        trashed = false,
+        urls = emptyList(),
+        sections = emptyList(),
+        attachments = emptyList(),
+        createdAt = 0uL,
+        updatedAt = 0uL,
+        deletedAt = null,
+    )
+
+    /** Rust's rule, with a vault that declares nothing more. */
+    private val secrecy = FieldSecrecy(
+        declaredSecretFields = { _, _ -> emptyList() },
+        isSecretField = { kind, key -> BindingsFunctions.isSecretField(kind, key) },
+    )
+
+    @Test
+    fun anUnknownKeyIsSecret() {
+        val keys = runBlocking {
+            secrecy.secretKeys(item("#Login", "username" to false, "recoveryPhrase" to false, "password" to false))
+        }
+        assertEquals(setOf("recoveryPhrase", "password"), keys)
+    }
+
+    @Test
+    fun aCardNumberIsSecretAndItsHolderIsNot() {
+        val keys = runBlocking {
+            secrecy.secretKeys(item("#CreditCard", "holder" to false, "number" to false, "cvc" to false, "expiry" to false))
+        }
+        assertEquals(setOf("number", "cvc"), keys)
+    }
+
+    @Test
+    fun aDerivedDatabaseUrlIsSecret() {
+        val keys = runBlocking {
+            secrecy.secretKeys(item("#Database", "host" to false, "username" to false, "url" to true))
+        }
+        assertEquals(setOf("url"), keys)
+    }
+
+    @Test
+    fun everyEnvValueIsSecretWhateverItsKey() {
+        val keys = runBlocking { secrecy.secretKeys(item("#Env", "url" to false, "PATH" to false)) }
+        assertEquals(setOf("url", "PATH"), keys)
+    }
+
+    @Test
+    fun aKeyTheVaultDeclaresSecretIsSecret() {
+        val declaring = FieldSecrecy(
+            declaredSecretFields = { _, kind -> if (kind == "#Custom") listOf("username") else emptyList() },
+            isSecretField = { kind, key -> BindingsFunctions.isSecretField(kind, key) },
+        )
+        val keys = runBlocking { declaring.secretKeys(item("#Custom", "username" to false)) }
+        assertEquals(setOf("username"), keys)
+    }
+
+    @Test
+    fun withoutTheDeclarationsEveryFieldIsSecret() {
+        val unreadable = FieldSecrecy(
+            declaredSecretFields = { _, _ -> throw DernFailure.Failed("offline") },
+            isSecretField = { kind, key -> BindingsFunctions.isSecretField(kind, key) },
+        )
+        val keys = runBlocking { unreadable.secretKeys(item("#Login", "username" to false, "url" to false)) }
+        assertEquals(setOf("username", "url"), keys)
+    }
+
+    @Test
+    fun aKeyRustCannotAnswerForIsSecret() {
+        val failing = FieldSecrecy(
+            declaredSecretFields = { _, _ -> emptyList() },
+            isSecretField = { _, _ -> throw DernFailure.Failed("no") },
+        )
+        val keys = runBlocking { failing.secretKeys(item("#Login", "username" to false)) }
+        assertEquals(setOf("username"), keys)
+    }
+}

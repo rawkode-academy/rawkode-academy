@@ -43,6 +43,34 @@ class SensitiveClipboardTest {
     }
 
     @Test
+    fun aCustomFieldCopyGoesToRustByPositionWithoutTheValue() {
+        val fakes = Fakes(clientBehaviour = mapOf("copyItemSectionField" to { _ -> status(30) }))
+        val clipboard = clipboard(fakes)
+
+        runBlocking { clipboard.copySectionField("vault", "item", section = 1, field = 2) }
+
+        assertEquals(listOf("copyItemSectionField"), fakes.recorder.clientNames())
+        assertEquals(now + 30_000L, clipboard.expiry.value)
+    }
+
+    @Test
+    fun aClipboardWithoutCustomFieldCopiesRefusesInsteadOfCopyingInClear() {
+        val plain = object : SensitiveClipboard {
+            override val expiry = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+            override suspend fun copyField(vault: String, item: String, field: String) = fail("copied")
+            override suspend fun copySecret(kind: SecretCopyKind, value: String) = fail("copied")
+            override suspend fun copyPublic(value: String) = fail("copied in clear")
+            override suspend fun clearNow() {}
+            override suspend fun refresh() {}
+        }
+        try {
+            runBlocking { plain.copySectionField("vault", "item", 0, 0) }
+            fail("expected a refusal")
+        } catch (_: DernFailure.Failed) {
+        }
+    }
+
+    @Test
     fun aPublicCopyKeepsTheLiveSecretClipsCountdown() {
         val fakes = Fakes(clientBehaviour = mapOf("copyPublic" to { _ -> status(12) }))
         val clipboard = clipboard(fakes)

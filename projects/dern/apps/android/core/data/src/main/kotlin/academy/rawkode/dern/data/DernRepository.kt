@@ -993,6 +993,14 @@ class DernRepository(
     suspend fun copyItemField(vault: String, item: String, field: String): ClipboardStatus =
         call(CallKind.Read) { it.copyItemField(vault, item, field) }
 
+    /**
+     * Copies field [field] of custom section [section] (both counted from 0,
+     * in the order [item] returns them). Rust reads the value and copies it
+     * as a secret: every custom field is an open value.
+     */
+    suspend fun copyItemSectionField(vault: String, item: String, section: Int, field: Int): ClipboardStatus =
+        call(CallKind.Read) { it.copyItemSectionField(vault, item, section.toUInt(), field.toUInt()) }
+
     /** Copies a secret the app holds (a TOTP code, a generated value, a pairing ticket, a recovery share). */
     suspend fun copySecret(kind: SecretCopyKind, value: String): ClipboardStatus =
         call(CallKind.Read) { it.copySecret(kind, value) }
