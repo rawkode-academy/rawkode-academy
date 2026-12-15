@@ -790,6 +790,22 @@ class AndroidKeystoreWrapper(
         /** Whether a wrapped key is stored in [dir]. Needs no activity. */
         fun isStored(dir: File): Boolean = File(dir, WRAPPED_KEY_FILE).exists()
 
+        /**
+         * Whether the key stored in [dir] is bound to strong biometrics only,
+         * so the presence key must be too. Needs no activity; `false` when no
+         * readable key is stored.
+         */
+        fun isStoredBiometricOnly(dir: File): Boolean {
+            val raw = runCatching { File(dir, WRAPPED_KEY_FILE).readBytes() }.getOrNull() ?: return false
+            if (raw.size < MAGIC_V2.size + 4 || !raw.copyOfRange(0, MAGIC_V2.size).contentEquals(MAGIC_V2)) {
+                return false
+            }
+            val aliasLen = ((raw[MAGIC_V2.size].toUByte().toInt()) shl 8) or raw[MAGIC_V2.size + 1].toUByte().toInt()
+            val flagsOffset = MAGIC_V2.size + 2 + aliasLen
+            if (aliasLen !in 1..256 || flagsOffset >= raw.size) return false
+            return (raw[flagsOffset].toUByte().toInt() and FLAG_BIOMETRIC_ONLY) != 0
+        }
+
         /** Whether a screen lock or a strong biometric is enrolled. Any [context] will do. */
         fun isAvailable(context: Context): Boolean =
             BiometricManager.from(context).canAuthenticate(authenticators()) ==
@@ -801,7 +817,8 @@ class AndroidKeystoreWrapper(
                 BiometricManager.BIOMETRIC_SUCCESS
 
         /**
-         * Deletes the wrapped key in [dir] and every Dern Keystore entry.
+         * Deletes the wrapped key in [dir] and every Dern Keystore entry,
+         * the presence key included.
          * Needs no activity, so a post-operation hook can run it while none
          * is attached.
          */
@@ -828,6 +845,8 @@ class AndroidKeystoreWrapper(
                     }
                 }
             }
+            // The presence key vouches for this device key's user; it goes with it.
+            AndroidPresenceKey.deleteAll()
         }
     }
 }
