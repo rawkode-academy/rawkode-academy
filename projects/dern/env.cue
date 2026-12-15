@@ -93,6 +93,8 @@ let _nativeAndroidSources = [
 	"apps/android/feature/onboarding/src/**",
 	"apps/android/feature/lock/build.gradle.kts",
 	"apps/android/feature/lock/src/**",
+	"apps/android/feature/vaults/build.gradle.kts",
+	"apps/android/feature/vaults/src/**",
 	"apps/android/app/build.gradle.kts",
 	"apps/android/app/src/**",
 ]
