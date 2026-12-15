@@ -126,9 +126,14 @@ jobs:
           echo "$(dirname "$sdkmanager_bin")"
           echo "$sdk_root/platform-tools"
         } >> "$GITHUB_PATH"
+    - name: Cache Gradle on Namespace volume
+      uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9
+      with:
+        cache: gradle
     - name: Setup Gradle
       uses: gradle/actions/setup-gradle@v4
       with:
+        cache-disabled: true
         gradle-version: 9.5.0
     - name: composeDebug
       run: cuenv task composeDebug --skip-dependencies
