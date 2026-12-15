@@ -4,6 +4,8 @@ import academy.rawkode.dern.feature.generator.GeneratorRoute
 import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
 import academy.rawkode.dern.feature.vaults.VaultsNavigator
+import academy.rawkode.dern.transfer.TransferRoute
+import academy.rawkode.dern.transfer.isTransferRoute
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.watchtower.WatchtowerRoute
 import androidx.compose.runtime.Composable
@@ -25,6 +27,7 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
     val vaults = dependencies.vaults
     val watchtower = dependencies.watchtowerAudits
     val generator = dependencies.generator
+    val transfer = dependencies.transfer
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
         vaults != null && route == DernRoute.Vaults -> VaultsHomeRoute(vaults, navigator)
@@ -36,6 +39,7 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
         )
         generator != null && route == DernRoute.Generator -> GeneratorRoute(generator)
         route == DernRoute.Passkeys -> PasskeysRoute(dependencies.passkeys)
+        transfer != null && route.isTransferRoute -> TransferRoute(route, transfer, session::open)
         else -> PlaceholderRouteScreen(route)
     }
 }
@@ -71,6 +75,8 @@ internal fun PlaceholderRouteScreen(route: DernRoute) {
         DernRoute.AccountSecurity -> RootPlaceholder("Account & Security", "Lock timeout, autofill and account reset.")
         DernRoute.Passkeys -> RootPlaceholder("Passkeys", "Your passkeys appear here.")
         DernRoute.ImportBackup -> RootPlaceholder("Import & Backup", "Import from other password managers and back up.")
+        DernRoute.Backup -> RootPlaceholder("Backup", "Save an encrypted backup to a file, and restore one.")
+        DernRoute.PlaintextExport -> RootPlaceholder("Plaintext export", "Export every item, unencrypted, to a file.")
         DernRoute.DevicesSync -> RootPlaceholder("Devices & Sync", "Enrolled devices, pairing and the outbox.")
         DernRoute.PdsPurge -> RootPlaceholder("Delete all Dern data", "Delete this account's Dern records from its PDS.")
     }

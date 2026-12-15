@@ -14,6 +14,7 @@ import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.data.SessionActivity
+import academy.rawkode.dern.transfer.TransferDependencies
 import android.content.Context
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -141,6 +142,10 @@ interface RootDependencies {
 
     /** What the Passkeys screen calls; `null` shows a placeholder instead. */
     val passkeys: PasskeysService?
+        get() = null
+
+    /** What the import, backup and plaintext export screens need; `null` shows placeholders. */
+    val transfer: TransferDependencies?
         get() = null
 
     /** An application that supplies its own dependencies, as tests do. */

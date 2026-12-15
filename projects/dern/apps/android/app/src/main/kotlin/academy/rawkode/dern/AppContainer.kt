@@ -10,6 +10,8 @@ import academy.rawkode.dern.adapters.KeystoreDeviceKeyVault
 import academy.rawkode.dern.adapters.KeystorePresenceSigner
 import academy.rawkode.dern.adapters.PlatformSessionUpkeep
 import academy.rawkode.dern.adapters.ProtectionUnlockSource
+import academy.rawkode.dern.adapters.ProtectionReauthenticator
+import academy.rawkode.dern.adapters.RepositoryTransferOperations
 import academy.rawkode.dern.adapters.RepositoryRootSource
 import academy.rawkode.dern.adapters.RuntimeAutofillCaches
 import academy.rawkode.dern.adapters.RuntimeSyncScheduler
@@ -59,6 +61,7 @@ import academy.rawkode.dern.settings.RepositorySettingsHub
 import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.root.RootSource
 import academy.rawkode.dern.root.SessionUpkeep
+import academy.rawkode.dern.transfer.TransferDependencies
 import academy.rawkode.dern.adapters.toDernAppearance
 import academy.rawkode.dern.ui.theme.DernAppearance
 import android.content.Context
@@ -205,6 +208,14 @@ class AppContainer(application: DernApplication) : RootDependencies {
 
         override fun reopenSignIn() = signInLauncher.reopen()
     }
+
+    /** Import, backup and plaintext export, through the repository and fresh re-authentication. */
+    override val transfer = TransferDependencies(
+        operations = RepositoryTransferOperations(repository),
+        reauthenticator = ProtectionReauthenticator(protection),
+        documents = documentIo,
+        lock = lockController,
+    )
 
     /** The device status and active account the root graph follows. */
     override val rootSource: RootSource = RepositoryRootSource(
