@@ -144,6 +144,14 @@ for abi in "${abi_list[@]}"; do
   # aws-lc-sys link it into an Android library: build it from source instead.
   export "AWS_LC_SYS_USE_SYSTEM_${rust_target//-/_}=0"
 
+  # 16 KB pages: link every library (dern-mobile and the other cdylibs
+  # cargo-ndk copies, such as libturso_sdk_kit.so) with 16 KB LOAD segment
+  # alignment. The NDK does this by default for arm64-v8a only, and
+  # scripts/android-verify-bundle.sh refuses a release with any library below
+  # it.
+  rustflags_variable="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<<"$rust_target")_RUSTFLAGS"
+  export "$rustflags_variable=${!rustflags_variable:+${!rustflags_variable} }-C link-arg=-Wl,-z,max-page-size=16384"
+
   (
     cd "$repo_root"
     cargo ndk -t "$abi" -P "$api" -o "$jni_root" build -p dern-mobile "${cargo_profile[@]}"
