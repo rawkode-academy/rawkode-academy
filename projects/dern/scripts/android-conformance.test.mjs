@@ -100,3 +100,18 @@ test('every conformance suite test is mapped', () => {
     }
   }
 })
+
+test('the Android column of client-conformance.md is Done and names its SecurityConformanceTest', () => {
+  const evidence = conformance.slice(conformance.indexOf('## Evidence per client'), conformance.indexOf('## Feature parity'))
+  for (const id of clientRows) {
+    const line = evidence.split('\n').find(row => row.startsWith(`| ${id} |`))
+    assert.ok(line, `${id} has no evidence row in docs/client-conformance.md`)
+    const cell = line.split(' | ')[1]
+    assert.match(cell, /^Done \(\[map\]\(android-conformance\.md\)\)\. `android`: /, `${id}: the Android cell is not Done with its CI job`)
+    const suite = references(rows.get(id)).kotlin.find(({ name }) => name === 'SecurityConformanceTest')
+    assert.ok(cell.includes(`\`SecurityConformanceTest.${suite.method}\``), `${id}: the Android cell does not name SecurityConformanceTest.${suite.method}`)
+    for (const check of references(rows.get(id)).device) {
+      assert.ok(cell.includes(`**${check}**`), `${id}: the Android cell does not name device check ${check}`)
+    }
+  }
+})
