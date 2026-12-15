@@ -270,11 +270,11 @@ OS version, the build and the date in the evidence cell.
   (`DeviceSecurityTest`) on a phone with 16 KB pages enabled (developer
   options), and with `expectedPageSize=4096` on one with 4 KB pages, both
   API 34 or later and at least one with a class-3 biometric enrolled (the
-  per-use device key). This does not replace `androidDevices`: `playRelease`
-  publishes only a commit that pipeline passed on.
+  per-use device key). This does not replace the nightly
+  `androidDevices` run.
 - **A8** Before the first production release, and after any change to the
   R8 rules: `scripts/android-release-smoke.sh` with the bundle of a
-  validate-only `playRelease` run (the `dern-play-release-aab` artifact) on
+  `playRelease` run (the `dern-play-release-aab` artifact) on
   an arm64 phone without Dern installed. The shrunk release must start and
   reach its core.
 

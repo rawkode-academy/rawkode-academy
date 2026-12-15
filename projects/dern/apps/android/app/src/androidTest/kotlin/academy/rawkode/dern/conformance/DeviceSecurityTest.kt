@@ -39,8 +39,7 @@ import kotlin.concurrent.thread
  * The device half of the security conformance suite (Android design A24):
  * what Robolectric cannot show, run nightly on the Gradle managed devices
  * `pixelApi35` and `pixelApi35SixteenKilobytePages` (the androidDevices
- * pipeline, which a publish needs green on its commit), and on real
- * phones as device check A7. `SecurityConformanceTest` holds the JVM half.
+ * pipeline), and on real phones as device check A7. `SecurityConformanceTest` holds the JVM half.
  *
  * Every run states the page size it expects with the instrumentation
  * argument `expectedPageSize` (4096 or 16384): the androidDevices task

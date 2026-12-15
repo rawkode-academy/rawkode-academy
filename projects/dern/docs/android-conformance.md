@@ -28,9 +28,8 @@ How a row is proved:
   the Gradle managed devices `pixelApi35` and
   `pixelApi35SixteenKilobytePages` (API 35, x86_64, 4 KB and 16 KB pages),
   booted from `nix develop .#android-emulator`, each run told the page size
-  it must boot with. The `androidDevices` pipeline runs it nightly, and
-  `playRelease` publishes only a commit it passed on; device check **A7**
-  runs it on real phones too.
+  it must boot with. The `androidDevices` pipeline runs it nightly; device
+  check **A7** runs it on real phones too.
 - Device checks **A1** to **A8** are the manual items for what no test can
   drive (a real screen capture, the system's keyboards, other apps, real
   hardware, the shrunk release on an arm64 phone).
