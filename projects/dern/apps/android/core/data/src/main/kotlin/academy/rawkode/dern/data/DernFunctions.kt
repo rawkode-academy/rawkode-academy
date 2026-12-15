@@ -2,6 +2,7 @@ package academy.rawkode.dern.data
 
 import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.DernException
+import academy.rawkode.dern.core.QrMatrix
 import academy.rawkode.dern.core.SessionPolicyLimits
 import academy.rawkode.dern.core.TotpCode
 
@@ -28,6 +29,10 @@ interface DernFunctions {
 
     /** The range Rust clamps the session policy to. */
     fun sessionPolicyLimits(): SessionPolicyLimits
+
+    /** [text] (a pairing ticket or a Shamir share) encoded as a QR module matrix. */
+    @Throws(DernException::class)
+    fun qrMatrix(text: String): QrMatrix
 }
 
 /** [DernFunctions] over the generated bindings. */
@@ -45,4 +50,6 @@ object BindingsFunctions : DernFunctions {
 
     override fun sessionPolicyLimits(): SessionPolicyLimits =
         academy.rawkode.dern.core.sessionPolicyLimits()
+
+    override fun qrMatrix(text: String): QrMatrix = academy.rawkode.dern.core.qrMatrix(text)
 }

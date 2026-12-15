@@ -32,6 +32,7 @@ import academy.rawkode.dern.core.PasskeySetupResult
 import academy.rawkode.dern.core.PasskeySummary
 import academy.rawkode.dern.core.PdsPurgeSummary
 import academy.rawkode.dern.core.PendingWriteSummary
+import academy.rawkode.dern.core.QrMatrix
 import academy.rawkode.dern.core.PlaintextExportResult
 import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.RecoveryAction
@@ -362,6 +363,13 @@ class DernRepository(
         override fun showTicket(ticket: String) {}
         override fun approvePairingCode(code: String): Boolean = false
     }
+
+    /**
+     * [text], a pairing ticket or a Shamir share, as the QR module matrix
+     * `QrCode` draws: Rust encodes it, Kotlin never does. The matrix encodes
+     * the secret, so it is dropped when a lock lands while Rust encodes it.
+     */
+    suspend fun qrMatrix(text: String): QrMatrix = function(CallKind.Secret) { it.qrMatrix(text) }
 
     /** The account and device the app is unlocked as. */
     suspend fun account(): AccountInfo = call(CallKind.Read) { it.account() }

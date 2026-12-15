@@ -76,6 +76,7 @@ class RepositoryHooksTest {
         "copySecret", "copyPublic", "expireClipboard", "clearClipboard", "clipboardStatus",
         "exportPasskeysCxfWithReauth", "exportDernBackupWithReauth", "exportPlaintextWithReauth",
         "presenceKeyEnrolled", "presenceKeyEnrolledIs", "checkAccount", "websiteIconsEnabled", "websiteIcon",
+        "qrMatrix",
     )
 
     /** Client calls after which the autofill login index must be dropped. */
