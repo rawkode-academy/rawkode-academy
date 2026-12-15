@@ -314,7 +314,9 @@ class Fakes(
 }
 
 /** Public repository methods that are not client calls. */
-private val notClientCalls = setOf("call", "getSyncChanges", "getApprovals", "observeVaults", "lock", "scheduleSync")
+private val notClientCalls = setOf(
+    "call", "getSyncChanges", "getSessionExpiries", "getApprovals", "observeVaults", "lock", "scheduleSync",
+)
 
 /** Every public client-calling method of [DernRepository], in a stable order. */
 fun repositoryMethods(): List<Method> = DernRepository::class.java.declaredMethods

@@ -33,6 +33,9 @@ interface DernFunctions {
     /** [text] (a pairing ticket or a Shamir share) encoded as a QR module matrix. */
     @Throws(DernException::class)
     fun qrMatrix(text: String): QrMatrix
+
+    /** How long a secret copy stays on the clipboard, in seconds: `dern-session`'s one value. */
+    fun sensitiveClipboardTtlSeconds(): ULong
 }
 
 /** [DernFunctions] over the generated bindings. */
@@ -52,4 +55,7 @@ object BindingsFunctions : DernFunctions {
         academy.rawkode.dern.core.sessionPolicyLimits()
 
     override fun qrMatrix(text: String): QrMatrix = academy.rawkode.dern.core.qrMatrix(text)
+
+    override fun sensitiveClipboardTtlSeconds(): ULong =
+        academy.rawkode.dern.core.sensitiveClipboardTtlSecs()
 }

@@ -36,6 +36,26 @@ class SecretInputTest {
     }
 
     @Test
+    fun matchingComparesWithoutUsingEitherSecret() {
+        val first = SecretInput.adopt("correct horse".toCharArray())
+        val same = SecretInput.adopt("correct horse".toCharArray())
+        val other = SecretInput.adopt("correct horsf".toCharArray())
+        val shorter = SecretInput.adopt("correct".toCharArray())
+
+        assertTrue(first.sameCharactersAs(same))
+        assertFalse(first.sameCharactersAs(other))
+        assertFalse(first.sameCharactersAs(shorter))
+        assertFalse(first.isWiped)
+        assertFalse(same.isWiped)
+        assertEquals("correct horse", first.use { String(it) })
+
+        // A wiped secret matches nothing, not even another wiped one.
+        same.wipe()
+        assertFalse(first.sameCharactersAs(same))
+        assertFalse(same.sameCharactersAs(SecretInput.adopt(CharArray(0)).also { it.wipe() }))
+    }
+
+    @Test
     fun aSecretCannotBeUsedTwice() {
         val secret = SecretInput.adopt("once".toCharArray())
         secret.use { }

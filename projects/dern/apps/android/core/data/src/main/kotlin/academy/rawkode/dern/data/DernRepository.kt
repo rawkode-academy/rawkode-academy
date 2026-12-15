@@ -67,8 +67,11 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -107,10 +110,23 @@ class DernRepository(
     private val functions: DernFunctions = BindingsFunctions,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val random: SecureRandom = SecureRandom(),
-) : ReauthenticationAuthority, SessionPolicyStore, WatchtowerAudits {
+) : ReauthenticationAuthority, SessionPolicyStore, WatchtowerAudits, KeyringProtectionStore {
     /** Emits whenever a background sync changed what the vaults hold. */
     val syncChanges: Flow<Unit>
         get() = sync.syncChanges
+
+    private val expiredSignIns = MutableSharedFlow<Long>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /**
+     * Emits the lock epoch a call started in whenever it failed with
+     * [DernFailure.SessionExpired]: the stored sign-in expired while the
+     * app was unlocked. The unlocked shell offers to sign in again; the
+     * epoch lets it ignore a call from a session that has since locked.
+     */
+    val sessionExpiries: Flow<Long> = expiredSignIns.asSharedFlow()
 
     // ── The call wrapper ────────────────────────────────────────────────────
 
@@ -126,7 +142,9 @@ class DernRepository(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                throw e.toFailure(kind.redaction)
+                val failure = e.toFailure(kind.redaction)
+                if (failure is DernFailure.SessionExpired) expiredSignIns.tryEmit(epoch)
+                throw failure
             }
             runHooks(kind.after)
             value
@@ -241,6 +259,10 @@ class DernRepository(
     suspend fun sessionPolicyLimits(): SessionPolicyLimits =
         function(CallKind.Read) { it.sessionPolicyLimits() }
 
+    /** How long a secret copy stays on the clipboard before Rust wipes it, in seconds. */
+    suspend fun sensitiveClipboardTtlSeconds(): ULong =
+        function(CallKind.Read) { it.sensitiveClipboardTtlSeconds() }
+
     /**
      * Changes the session policy. Tightening needs nothing; loosening needs
      * [reauthentication], a [ReauthScope.LOOSEN_POLICY] ticket Rust redeems.
@@ -252,7 +274,7 @@ class DernRepository(
      * Re-seals the keyring with [protection], authorised by
      * [reauthentication], a [ReauthScope.CHANGE_PROTECTION] ticket.
      */
-    suspend fun changeProtection(reauthentication: ReauthTicket, protection: Protection) {
+    override suspend fun changeProtection(reauthentication: ReauthTicket, protection: Protection) {
         // A keyring that moves to a passphrase leaves no Keystore key behind.
         val kind = if (protection is Protection.Passphrase) {
             CallKind.change(PostOperation.DeleteStoredDeviceKey)

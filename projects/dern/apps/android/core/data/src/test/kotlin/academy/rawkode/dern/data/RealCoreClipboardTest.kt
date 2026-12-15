@@ -101,9 +101,9 @@ class RealCoreClipboardTest {
         client.close()
     }
 
-    private fun sensitiveClipboard(): RustSensitiveClipboard {
+    private fun repository(): DernRepository {
         val fakes = Fakes()
-        val repository = DernRepository(
+        return DernRepository(
             handle = { client },
             lock = lock,
             autofillCaches = fakes.autofill,
@@ -114,8 +114,9 @@ class RealCoreClipboardTest {
             approvals = PendingApprovals(lock),
             io = Dispatchers.IO,
         )
-        return RustSensitiveClipboard(repository, lock) { now }
     }
+
+    private fun sensitiveClipboard(): RustSensitiveClipboard = RustSensitiveClipboard(repository(), lock) { now }
 
     private fun clipText(): String? {
         val clip = clipboardManager.primaryClip ?: return null
@@ -136,6 +137,16 @@ class RealCoreClipboardTest {
         val remaining = clipboard.expiry.value!! - now
         assertTrue("remaining $remaining ms", remaining in 29_000L..30_000L)
         assertEquals(remaining / 1_000L, runBlocking { client.clipboardStatus() }.expiresInSecs!!.toLong())
+    }
+
+    @Test
+    fun theExpirySettingsShowIsRustsTtl() {
+        // The Account & Security screen shows this value; it never has its own.
+        val ttl = runBlocking { repository().sensitiveClipboardTtlSeconds() }
+        assertEquals(30uL, ttl)
+
+        runBlocking { client.copySecret(SecretCopyKind.GENERATED_SECRET, "correct horse battery") }
+        assertEquals(ttl, runBlocking { client.clipboardStatus() }.expiresInSecs)
     }
 
     @Test
