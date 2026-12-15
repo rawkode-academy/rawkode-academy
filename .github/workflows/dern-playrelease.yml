@@ -77,7 +77,7 @@ on:
       track:
         description: Google Play track
         required: false
-        default: internal
+        default: beta
         type: choice
         options:
         - internal
@@ -239,7 +239,7 @@ jobs:
         } >> "$GITHUB_ENV"
       env:
         INPUT_STATUS: ${{ inputs.status || 'auto' }}
-        INPUT_TRACK: ${{ inputs.track || 'internal' }}
+        INPUT_TRACK: ${{ inputs.track || 'beta' }}
     - name: playRelease
       run: cuenv task playRelease --skip-dependencies
       working-directory: projects/dern

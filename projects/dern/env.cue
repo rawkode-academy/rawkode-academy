@@ -136,7 +136,7 @@ let _androidSdkSetupStep = {
 let _playInputsStep = {
 	name: "Pass Play release inputs"
 	env: {
-		INPUT_TRACK:  "${{ inputs.track || 'internal' }}"
+		INPUT_TRACK:  "${{ inputs.track || 'beta' }}"
 		INPUT_STATUS: "${{ inputs.status || 'auto' }}"
 	}
 	run: """
@@ -242,7 +242,7 @@ ci: pipelines: {
 		tasks: [_t.android]
 	}
 
-	// Publishes to Google Play: the internal track on every change to main, any
+	// Publishes to Google Play: the beta track on every change to main, any
 	// track by hand. The pipeline sets no cuenv environment: the repository's
 	// `production` environment holds 1Password references and Cloudflare
 	// variables for other projects, and the release job beside the signing key
@@ -268,7 +268,7 @@ ci: pipelines: {
 			manual: {
 				track: {
 					description: "Google Play track"
-					default:     "internal"
+					default:     "beta"
 					type:        "choice"
 					options:     ["internal", "alpha", "beta", "production"]
 	}
