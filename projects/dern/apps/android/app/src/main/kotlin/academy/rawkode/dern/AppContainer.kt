@@ -24,12 +24,14 @@ import academy.rawkode.dern.adapters.ThrottledSessionActivity
 import academy.rawkode.dern.data.AutofillSettingsIntents
 import academy.rawkode.dern.data.ClientHandle
 import academy.rawkode.dern.data.ContactPicker
+import academy.rawkode.dern.data.DeviceKeyVault
 import academy.rawkode.dern.data.DeviceName
 import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PendingApprovals
 import academy.rawkode.dern.data.PreferencesStore
+import academy.rawkode.dern.data.PresenceSigner
 import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.RepositorySponsorBackend
 import academy.rawkode.dern.data.RustSensitiveClipboard
@@ -91,8 +93,23 @@ import kotlinx.coroutines.flow.stateIn
  * The native app's object graph, built by hand: the adapters over
  * [DernApplication] and the repository the screens call. One per process,
  * like the client it wraps.
+ *
+ * The Keystore's device key and presence key are the only parts a JVM test
+ * cannot run: the security conformance suite builds this same graph over
+ * the real core with stand-ins for those two ([deviceKeyVault] and
+ * [presenceSigner]); the app always uses the Keystore.
  */
-class AppContainer(application: DernApplication) : RootDependencies {
+class AppContainer internal constructor(
+    application: DernApplication,
+    deviceKeyVault: (ActivityHost) -> DeviceKeyVault,
+    presenceSigner: (ActivityHost) -> PresenceSigner,
+) : RootDependencies {
+    constructor(application: DernApplication) : this(
+        application,
+        deviceKeyVault = { host -> KeystoreDeviceKeyVault(application, host) },
+        presenceSigner = { host -> KeystorePresenceSigner(application, host) },
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /** The activity BiometricPrompt, Credential Manager and the pickers use. */
@@ -143,7 +160,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
     val autofillSettings: AutofillSettingsIntents = SystemAutofillSettingsIntents(application, activityHost)
 
     /** The Keystore device key, prompting on the attached activity. */
-    private val deviceKeys = KeystoreDeviceKeyVault(application, activityHost)
+    private val deviceKeys = deviceKeyVault(activityHost)
 
     /** The typed repository over the client. */
     val repository = DernRepository(
@@ -216,7 +233,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
     )
 
     /** The presence key whose signatures Rust turns into re-authentication tickets. */
-    private val presence = KeystorePresenceSigner(application, activityHost)
+    private val presence = presenceSigner(activityHost)
 
     /** New protections, unlock protections and re-authentication tickets, a fresh prompt every time. */
     val protection = ProtectionProvider(deviceKeys, presence, repository)

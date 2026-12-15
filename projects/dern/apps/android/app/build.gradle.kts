@@ -44,6 +44,33 @@ kotlin {
     }
 }
 
+// SecurityConformanceTest runs the app's own object graph over the real
+// core: the host build of dern-mobile through JNA and the enrolled_keyring
+// example, both of which scripts/android.sh leaves in the Cargo target
+// directory (as for :core:data's real-core tests).
+val dernTargetDirectory: File = providers.environmentVariable("CARGO_TARGET_DIR").orNull
+    ?.let(::File)
+    ?: rootDir.resolve("../../target")
+val hostLibraryName = if (System.getProperty("os.name").startsWith("Mac")) {
+    "libdern_mobile.dylib"
+} else {
+    "libdern_mobile.so"
+}
+
+tasks.withType<Test>().configureEach {
+    // The generated bindings pick Android's SystemCleaner on API 34+, which
+    // Robolectric backs with the JDK's internal cleaner factory.
+    jvmArgs("--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED")
+    systemProperty(
+        "uniffi.component.dern_mobile.libraryOverride",
+        dernTargetDirectory.resolve("debug/$hostLibraryName").canonicalPath,
+    )
+    systemProperty(
+        "dern.enrolledKeyring",
+        dernTargetDirectory.resolve("debug/examples/enrolled_keyring").canonicalPath,
+    )
+}
+
 dependencies {
     implementation(project(":platform"))
     implementation(project(":core:data"))
@@ -83,5 +110,8 @@ dependencies {
     testImplementation(libs.androidx.test.ext.junit)
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
+    // The desktop JNA jar carries libjnidispatch for Linux and macOS, which
+    // the conformance suite needs to load the host dern-mobile library.
+    testImplementation(libs.jna)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
