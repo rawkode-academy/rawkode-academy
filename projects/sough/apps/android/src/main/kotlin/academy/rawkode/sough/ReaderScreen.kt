@@ -262,7 +262,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                 if (filter.unread || filter.playedOnly || filter.query.isNotBlank()) {
                                     model.refresh(Filter(Shelf.Library, filter.source))
                                 } else w.refreshFeeds(requireNotNull(filter.source).id)
-                            }, Modifier.padding(horizontal = 24.dp), enabled = !w.busy) { Text("Browse episodes") }
+                            }, modifier = Modifier.padding(horizontal = 24.dp), enabled = !w.busy) { Text("Browse episodes") }
                         }
                     }
                 }
