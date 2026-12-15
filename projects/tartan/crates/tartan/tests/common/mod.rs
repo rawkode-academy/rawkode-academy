@@ -1219,7 +1219,10 @@ impl Forge {
                 if mcp_origin.is_some() {
                     Arc::get_mut(&mut access)
                         .expect("unique")
-                        .enable_mcp(None, "https://client.example/callback")
+                        .enable_mcp(
+                            None,
+                            "https://client.example/callback,https://other.example/cb",
+                        )
                         .expect("config");
                 }
                 access

@@ -32,27 +32,39 @@ const WRITE: &str = "repo:write";
 pub(crate) struct Server {
     repo: Option<NodePath>,
     adapter: reqwest::Client,
-    redirect: reqwest::Url,
+    redirects: Vec<reqwest::Url>,
     grants: Mutex<HashMap<String, Entry>>,
 }
 
 impl Access {
-    /// Enable MCP OAuth with an optional repository restriction and an exact, trusted public-client callback.
-    pub fn enable_mcp(&mut self, repo: Option<&str>, redirect: &str) -> anyhow::Result<()> {
+    /// Enable MCP OAuth with an optional repository restriction and the exact, trusted public-client
+    /// callbacks, separated by commas or whitespace.
+    pub fn enable_mcp(&mut self, repo: Option<&str>, redirects: &str) -> anyhow::Result<()> {
         let path = repo.map(str::parse).transpose()?;
-        let url = reqwest::Url::parse(redirect)?;
+        let urls = redirects
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|r| !r.is_empty())
+            .map(|redirect| {
+                let url = reqwest::Url::parse(redirect)?;
+                anyhow::ensure!(
+                    url.as_str() == redirect
+                        && url.has_host()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.fragment().is_none()
+                        && url.query().is_none()
+                        && (url.scheme() == "https"
+                            || (url.scheme() == "http"
+                                && url.host_str() == Some("127.0.0.1")
+                                && url.port().is_some())),
+                    "invalid MCP redirect URI"
+                );
+                Ok(url)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         anyhow::ensure!(
-            url.as_str() == redirect
-                && url.has_host()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none()
-                && url.query().is_none()
-                && (url.scheme() == "https"
-                    || (url.scheme() == "http"
-                        && url.host_str() == Some("127.0.0.1")
-                        && url.port().is_some())),
-            "invalid MCP redirect URI"
+            !urls.is_empty(),
+            "at least one MCP redirect URI is required"
         );
         self.mcp = Some(Server {
             repo: path,
@@ -61,7 +73,7 @@ impl Access {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(40))
                 .build()?,
-            redirect: url,
+            redirects: urls,
             grants: Mutex::default(),
         });
         Ok(())
@@ -84,7 +96,7 @@ enum Audience {
 
 #[derive(Clone)]
 enum Grant {
-    Code(User, String),
+    Code(User, String, String),
     Access(User, Audience),
 }
 struct Entry {
@@ -120,6 +132,10 @@ fn error(code: &str) -> Response {
 }
 
 impl Server {
+    fn allows(&self, redirect: &str) -> bool {
+        self.redirects.iter().any(|r| r.as_str() == redirect)
+    }
+
     fn live(&self, now: i64) -> MutexGuard<'_, HashMap<String, Entry>> {
         let mut map = self.grants.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, entry| entry.expires > now);
@@ -342,8 +358,14 @@ async fn register(
     State(state): State<GatewayState>,
     Json(req): Json<Registration>,
 ) -> Result<Response, ApiError> {
-    let callback = server(&state)?.redirect.as_str();
-    if req.redirect_uris != [callback] {
+    let allowed = &server(&state)?.redirects;
+    if req.redirect_uris.is_empty()
+        || req.redirect_uris.len() > 8
+        || !req
+            .redirect_uris
+            .iter()
+            .all(|uri| allowed.iter().any(|a| a.as_str() == uri))
+    {
         return Ok(error("invalid_redirect_uri"));
     }
     if req
@@ -361,7 +383,7 @@ async fn register(
         StatusCode::CREATED,
         Json(json!({
             "client_id":CLIENT,
-            "redirect_uris":[callback],
+            "redirect_uris":req.redirect_uris,
             "token_endpoint_auth_method":"none",
             "grant_types":["authorization_code"],
             "response_types":["code"],
@@ -386,7 +408,7 @@ impl Authorization {
     fn validate(&self, state: &GatewayState) -> Result<bool, ApiError> {
         let scope = self.scope.as_deref().unwrap_or(READ);
         if self.client_id != CLIENT
-            || self.redirect_uri != server(state)?.redirect.as_str()
+            || !server(state)?.allows(&self.redirect_uri)
             || self.resource != format!("{}/mcp", origin(state))
             || self.response_type != "code"
             || self.code_challenge_method != "S256"
@@ -475,7 +497,7 @@ async fn approve(
         return Ok(response);
     }
     let auth = server(&state)?;
-    let mut target = auth.redirect.clone();
+    let mut target = reqwest::Url::parse(&q.redirect_uri).map_err(|_| invalid())?;
     target
         .query_pairs_mut()
         .append_pair("state", &q.state)
@@ -508,7 +530,12 @@ async fn approve(
         write,
         until: at + 1800000,
     };
-    auth.insert(&code, Grant::Code(user, q.code_challenge), at + 60000, at)?;
+    auth.insert(
+        &code,
+        Grant::Code(user, q.code_challenge, q.redirect_uri.clone()),
+        at + 60000,
+        at,
+    )?;
     target.query_pairs_mut().append_pair("code", &code);
     Ok(Redirect::to(target.as_str()).into_response())
 }
@@ -533,7 +560,7 @@ async fn token(
     let (user, aud) = match req.grant_type.as_str() {
         "authorization_code" => {
             if req.client_id.as_deref() != Some(CLIENT)
-                || req.redirect_uri.as_deref() != Some(auth.redirect.as_str())
+                || !req.redirect_uri.as_deref().is_some_and(|r| auth.allows(r))
                 || req.resource != format!("{}/mcp", origin(&state))
             {
                 return Ok(error("invalid_grant"));
@@ -547,7 +574,7 @@ async fn token(
                 grants.remove(&key)
             };
             let Some(Entry {
-                grant: Grant::Code(user, challenge),
+                grant: Grant::Code(user, challenge, redirect),
                 ..
             }) = taken
             else {
@@ -559,6 +586,7 @@ async fn token(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
                 || URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != challenge
+                || req.redirect_uri.as_deref() != Some(redirect.as_str())
             {
                 return Ok(error("invalid_grant"));
             }
