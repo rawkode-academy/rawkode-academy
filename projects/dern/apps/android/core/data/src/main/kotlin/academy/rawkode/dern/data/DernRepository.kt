@@ -913,6 +913,23 @@ class DernRepository(
     /** The live secret clip, if any, and when it expires. */
     suspend fun clipboardStatus(): ClipboardStatus = call(CallKind.Read) { it.clipboardStatus() }
 
+    // ── Website icons (Rust owns the opt-in, the policy and the fetch) ──────
+
+    /** Whether the user opted in to website icons; sealed in the keyring, off by default. */
+    suspend fun websiteIconsEnabled(): Boolean = call(CallKind.Read) { it.websiteIconsEnabled() }
+
+    /** Turns website icons on or off; turning them off drops Rust's icon cache. */
+    suspend fun setWebsiteIconsEnabled(enabled: Boolean) =
+        call(CallKind.change()) { it.setWebsiteIconsEnabled(enabled) }
+
+    /**
+     * The item's website icon as image bytes, or `null`. Rust fetches
+     * nothing while icons are off. The icon set reveals the user's sites,
+     * so a result that completes after a lock is dropped.
+     */
+    suspend fun websiteIcon(vault: String, item: String): ByteArray? =
+        call(CallKind.Secret) { it.websiteIcon(vault, item) }
+
     companion object {
         private const val TAG = "DernRepository"
 

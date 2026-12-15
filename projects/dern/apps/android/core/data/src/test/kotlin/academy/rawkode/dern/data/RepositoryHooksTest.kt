@@ -56,7 +56,7 @@ class RepositoryHooksTest {
             name in listOf(
                 "setSessionPolicy", "reauthorize", "submitOauthCallback", "cancelPendingOauth",
                 "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice", "beginReauthentication",
-                "completeReauthentication", "enrolPresenceKey", "confirmAccount",
+                "completeReauthentication", "enrolPresenceKey", "confirmAccount", "setWebsiteIconsEnabled",
             )
         ) {
             put(name, emptyList())
@@ -75,7 +75,7 @@ class RepositoryHooksTest {
         "exportPlaintextReauth", "devices", "previewRevokeDevice", "recoveryPasskeys", "copyItemField",
         "copySecret", "copyPublic", "expireClipboard", "clearClipboard", "clipboardStatus",
         "exportPasskeysCxfWithReauth", "exportDernBackupWithReauth", "exportPlaintextWithReauth",
-        "presenceKeyEnrolled", "presenceKeyEnrolledIs", "checkAccount",
+        "presenceKeyEnrolled", "presenceKeyEnrolledIs", "checkAccount", "websiteIconsEnabled", "websiteIcon",
     )
 
     /** Client calls after which the autofill login index must be dropped. */

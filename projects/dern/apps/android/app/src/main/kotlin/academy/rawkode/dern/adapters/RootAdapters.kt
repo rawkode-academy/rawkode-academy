@@ -17,15 +17,28 @@ import kotlinx.coroutines.launch
  * lifecycle and lock events reported so far reached Rust
  * ([sessionEventsApplied]): opening the app after a sheet unlock reports
  * the foreground, which locks under the default policy, and the root must
- * never show the unlocked graph in between.
+ * never show the unlocked graph in between. An unlocked status runs
+ * [unlockedUpkeep] first (the one-time move of the icon opt-in into
+ * Rust); its failure never keeps the root from opening.
  */
 class RepositoryRootSource(
     private val repository: DernRepository,
     private val sessionEventsApplied: suspend () -> Unit,
+    private val unlockedUpkeep: suspend () -> Unit = {},
 ) : RootSource {
     override suspend fun status(): DeviceStatus {
         sessionEventsApplied()
-        return repository.status()
+        val status = repository.status()
+        if (status == DeviceStatus.UNLOCKED) {
+            try {
+                unlockedUpkeep()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Retried on the next unlocked status.
+            }
+        }
+        return status
     }
 
     override suspend fun activeAccountDid(): String = repository.account().did

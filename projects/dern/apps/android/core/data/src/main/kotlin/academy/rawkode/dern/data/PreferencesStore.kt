@@ -1,5 +1,6 @@
 package academy.rawkode.dern.data
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,7 +87,12 @@ class PreferencesStore(private val preferences: SharedPreferences) {
             false
         }
 
-    /** Deletes the legacy opt-in once Rust holds the choice. */
+    /**
+     * Deletes the legacy opt-in once Rust holds the choice. Written at
+     * once, not queued: a key left behind would be moved into Rust again
+     * after the user turned icons off.
+     */
+    @SuppressLint("ApplySharedPref")
     fun forgetLegacyWebsiteIconsOptIn() {
         preferences.edit().remove(SHOW_WEBSITE_ICONS_OPT_IN).commit()
     }

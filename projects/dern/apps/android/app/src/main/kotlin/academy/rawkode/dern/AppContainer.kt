@@ -29,6 +29,9 @@ import academy.rawkode.dern.data.PreferencesStore
 import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.RustSensitiveClipboard
 import academy.rawkode.dern.data.SensitiveClipboard
+import academy.rawkode.dern.data.WebsiteIcons
+import academy.rawkode.dern.adapters.BoundedIconDecoder
+import androidx.compose.ui.graphics.ImageBitmap
 import academy.rawkode.dern.data.SessionActivity
 import academy.rawkode.dern.data.SessionPolicySettings
 import academy.rawkode.dern.data.SignInState
@@ -121,6 +124,13 @@ class AppContainer(application: DernApplication) : RootDependencies {
     override val sensitiveClipboard: SensitiveClipboard =
         RustSensitiveClipboard(repository, lockController) { SystemClock.elapsedRealtime() }
 
+    /**
+     * Website icons from Rust, off unless the user opted in; decoded icons
+     * stay in memory and go on every lock.
+     */
+    val websiteIcons: WebsiteIcons<ImageBitmap> =
+        WebsiteIcons(repository, preferences, lockController, BoundedIconDecoder())
+
     /** The presence key whose signatures Rust turns into re-authentication tickets. */
     private val presence = KeystorePresenceSigner(application, activityHost)
 
@@ -131,7 +141,13 @@ class AppContainer(application: DernApplication) : RootDependencies {
     val sessionPolicySettings = SessionPolicySettings(repository, protection)
 
     /** The device status and active account the root graph follows. */
-    override val rootSource: RootSource = RepositoryRootSource(repository) { application.awaitSessionEvents() }
+    override val rootSource: RootSource = RepositoryRootSource(
+        repository = repository,
+        sessionEventsApplied = { application.awaitSessionEvents() },
+        // The first unlock after the upgrade moves the Flutter build's icon
+        // opt-in into the keyring; later unlocks find no key and do nothing.
+        unlockedUpkeep = { websiteIcons.migrateLegacyOptIn() },
+    )
 
     /** The deadline and clipboard checks the main activity runs on start and resume. */
     override val sessionUpkeep: SessionUpkeep =
