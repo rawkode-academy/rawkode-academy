@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use dern_core::encoding::{Bytes, b64, unb64};
+use dern_core::encoding::{Bytes, b64, sha256, unb64};
 use dern_core::engine::{Engine, PasskeyEntry};
 use dern_core::export_auth::{ExportAuthorization, ExportFormat};
 use dern_core::passkey::{
@@ -565,6 +565,41 @@ impl DernClient {
             .await?;
         self.assert_passkey(params).await
     }
+}
+
+/// The client data of an assertion a provider makes for a caller that gave
+/// no client data hash, such as a native Android app.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasskeyClientData {
+    /// The `clientDataJSON` to return to the caller, base64url.
+    pub client_data_json_b64: String,
+    /// Its SHA-256, base64url: the hash the presence key's user
+    /// verification signs and the assertion is made over.
+    pub client_data_hash_b64: String,
+}
+
+/// The `clientDataJSON` of an assertion for `rp_id` over `challenge_b64`
+/// from `caller`, with the origin derived in Rust from the caller as
+/// [`DernClient::assert_passkey_for_caller_with_presence`] derives it. A
+/// provider whose caller gave no client data hash calls this first, signs
+/// [`crate::passkey_user_verification_message`] of the hash with the
+/// presence key, then asserts with `client_data_hash_b64` set to the hash
+/// and returns this JSON to the caller. A caller that may not act for
+/// `rp_id` is refused.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn passkey_assertion_client_data(
+    rp_id: String,
+    challenge_b64: String,
+    caller: CallerInfo,
+) -> Result<PasskeyClientData> {
+    let origin = caller_origin(&rp_id, caller).await?;
+    let challenge = decode_b64_any(&challenge_b64, "challenge_b64")?;
+    let json = dern_core::passkey::assertion_client_data_json(&rp_id, &challenge, &origin)?;
+    let hash = sha256(json.as_bytes());
+    Ok(PasskeyClientData {
+        client_data_json_b64: b64(json.as_bytes()),
+        client_data_hash_b64: b64(&hash),
+    })
 }
 
 /// Rust's privileged-browser list in the JSON form `AndroidX`

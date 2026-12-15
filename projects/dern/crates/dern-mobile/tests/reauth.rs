@@ -7,7 +7,8 @@ use std::sync::Arc;
 use dern_mobile::{
     CallerInfo, DernClient, PasskeyAssertionParams, PasskeyCreateParams, Protection,
     ReauthChallenge, ReauthProof, ReauthScope, ReauthTicket, SessionPolicy, SponsorListener,
-    UnlockOrigin, passkey_registration_verification_message, passkey_user_verification_message,
+    UnlockOrigin, passkey_assertion_client_data, passkey_registration_verification_message,
+    passkey_user_verification_message,
 };
 use dern_session::ManualClock;
 use p256::ecdsa::signature::Signer as _;
@@ -936,6 +937,64 @@ async fn a_caller_bound_assertion_takes_user_verification_from_a_proof() {
             assertion(Some(hash_b64)),
             CallerInfo::InApp,
             Some(signer.sign(&assertion_message)),
+        )
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("verify"), "{error}");
+}
+
+#[tokio::test]
+async fn a_caller_without_a_hash_gets_rust_client_data_to_prove_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = PresenceSigner::new(3);
+    let (client, _) = unlocked_with_presence(&dir, &signer).await;
+    let challenge_b64 = dern_core::encoding::b64(b"an assertion challenge");
+    let data = passkey_assertion_client_data(
+        "example.com".into(),
+        challenge_b64.clone(),
+        CallerInfo::InApp,
+    )
+    .await
+    .unwrap();
+    let json = dern_core::encoding::unb64(&data.client_data_json_b64).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    // The origin is Rust's, from the caller; the client names none.
+    assert!(json.contains(r#""origin":"https://example.com""#), "{json}");
+    assert!(json.contains(r#""type":"webauthn.get""#), "{json}");
+    let hash = dern_core::encoding::sha256(json.as_bytes());
+    assert_eq!(data.client_data_hash_b64, dern_core::encoding::b64(&hash));
+
+    // A caller that states an origin it may not is refused.
+    let refused = passkey_assertion_client_data(
+        "example.com".into(),
+        challenge_b64.clone(),
+        CallerInfo::AndroidBrowser {
+            package: "com.example.untrusted".into(),
+            cert_sha256s: vec!["00".repeat(32)],
+            claimed_origin: "https://example.com".into(),
+            android_build_type: None,
+        },
+    )
+    .await;
+    assert!(refused.is_err());
+
+    // A presence proof over the hash passes; the assertion then fails only
+    // because this vault holds no passkey for the site.
+    let message = passkey_user_verification_message(hash.to_vec()).unwrap();
+    let error = client
+        .assert_passkey_for_caller_with_presence(
+            PasskeyAssertionParams {
+                vault: None,
+                rp_id: "example.com".into(),
+                origin: String::new(),
+                challenge_b64,
+                allow_credentials_b64: Vec::new(),
+                client_data_hash_b64: Some(data.client_data_hash_b64),
+                item_name_or_id: None,
+                user_verified: false,
+            },
+            CallerInfo::InApp,
+            Some(signer.sign(&message)),
         )
         .await
         .unwrap_err();

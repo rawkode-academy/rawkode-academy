@@ -23,7 +23,7 @@ use dern_session::fields::is_unrevealable;
 use zeroize::Zeroizing;
 
 use crate::items::{RichItemInput, UrlBindingEntry, parse_url_mode};
-use crate::{DernClient, DernError, ItemDetail, Result, TotpCode, totp_now};
+use crate::{DernClient, DernError, ItemDetail, ItemField, Result, TotpCode, totp_now};
 
 /// Fields that can hold a login's user name, in order of preference.
 const USERNAME_FIELDS: [&str; 3] = ["username", "email", "user"];
@@ -692,6 +692,84 @@ impl DernClient {
         }
         .await;
         self.release(started, code).await
+    }
+
+    /// Saves `password`, which the user typed into another app or page and
+    /// chose to keep, into the existing login `item` in `vault`, so the
+    /// save sheet never reads the item: its one-time code, notes, sections,
+    /// tags and addresses are kept. A non-blank `username` replaces the
+    /// login's user name (its `username`, `email` or `user` field, else a
+    /// new `username`), and a non-blank `url` fills the `url` field only
+    /// when the login has none. Only a `#Login` is updated. The write is
+    /// queued like any offline edit.
+    pub async fn autofill_update_login(
+        &self,
+        vault: String,
+        item: String,
+        username: Option<String>,
+        password: String,
+        url: Option<String>,
+    ) -> Result<()> {
+        let password = Zeroizing::new(password);
+        if password.is_empty() {
+            return Err(DernError::new("the password to save is empty"));
+        }
+        let detail = self.item_detail(&vault, &item).await?;
+        if detail.kind != "#Login" {
+            return Err(DernError::new(format!("{} is not a login", detail.name)));
+        }
+        let mut fields: Vec<ItemField> = detail
+            .fields
+            .iter()
+            .filter(|f| !f.derived)
+            .cloned()
+            .collect();
+        set_field(&mut fields, "password", &password);
+        if let Some(username) = username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            let key = USERNAME_FIELDS
+                .iter()
+                .find(|key| fields.iter().any(|f| f.key == **key))
+                .copied()
+                .unwrap_or(USERNAME_FIELDS[0]);
+            set_field(&mut fields, key, username);
+        }
+        if let Some(url) = url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+            && field(&detail, "url").is_none()
+        {
+            set_field(&mut fields, "url", url);
+        }
+        let input = RichItemInput {
+            name: detail.name.clone(),
+            kind: detail.kind.clone(),
+            fields,
+            notes: detail.notes.clone(),
+            tags: detail.tags.clone(),
+            favorite: detail.favorite,
+            archived: detail.archived,
+            urls: detail.urls.clone(),
+            sections: detail.sections.clone(),
+        };
+        self.queue_offline_write(
+            detail.vault.clone(),
+            Some(detail.item_id.clone()),
+            "save".into(),
+            Some(input),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// Sets the field `key` of `fields` to `value`, adding it when missing.
+fn set_field(fields: &mut Vec<ItemField>, key: &str, value: &str) {
+    if let Some(existing) = fields.iter_mut().find(|f| f.key == key) {
+        value.clone_into(&mut existing.value);
+    } else {
+        fields.push(ItemField {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            derived: false,
+        });
     }
 }
 

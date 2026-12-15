@@ -75,8 +75,9 @@ mod watchtower;
 
 pub use passkeys::{
     AssetLinksResult, CallerInfo, PasskeyAssertionParams, PasskeyAssertionResult,
-    PasskeyCreateParams, PasskeyCreatedResult, PasskeySummary, android_apk_key_hash_origin,
-    privileged_browser_allowlist_json, trusted_browsers_version, verify_android_asset_links,
+    PasskeyClientData, PasskeyCreateParams, PasskeyCreatedResult, PasskeySummary,
+    android_apk_key_hash_origin, passkey_assertion_client_data, privileged_browser_allowlist_json,
+    trusted_browsers_version, verify_android_asset_links,
 };
 
 pub use autofill::{

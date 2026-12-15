@@ -609,6 +609,73 @@ async fn totp_code_never_returns_the_secret() {
 }
 
 #[tokio::test]
+async fn a_saved_password_updates_a_login_and_keeps_the_rest() {
+    let (_dir, client, vault) = unlocked().await;
+    let github = page("github.com", "https");
+    let before = client
+        .autofill_fill(vault.clone(), "GitHub".into(), github.clone(), None)
+        .await
+        .unwrap();
+    client
+        .autofill_update_login(
+            vault.clone(),
+            "GitHub".into(),
+            Some("bob".into()),
+            "a new password".into(),
+            Some("https://elsewhere.example".into()),
+        )
+        .await
+        .unwrap();
+    let after = client
+        .autofill_fill(vault.clone(), "GitHub".into(), github.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(after.password.as_deref(), Some("a new password"));
+    assert_eq!(after.username.as_deref(), Some("bob"));
+    // The one-time code, the address it fits and the hand-pickable fields
+    // stay.
+    assert!(after.totp.is_some() && before.totp.is_some());
+    let labels: Vec<String> = client
+        .autofill_fields(vault.clone(), "GitHub".into())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.label)
+        .collect();
+    assert!(labels.iter().any(|l| l == "Notes"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "Security · PIN"), "{labels:?}");
+    // A blank user name leaves it; an empty password or another type is
+    // refused.
+    client
+        .autofill_update_login(
+            vault.clone(),
+            "GitHub".into(),
+            Some("  ".into()),
+            "third".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let third = client
+        .autofill_fill(vault.clone(), "GitHub".into(), github, None)
+        .await
+        .unwrap();
+    assert_eq!(third.username.as_deref(), Some("bob"));
+    assert!(
+        client
+            .autofill_update_login(vault.clone(), "GitHub".into(), None, String::new(), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .autofill_update_login(vault, "Visa".into(), None, "x".into(), None)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn a_fill_started_before_a_lock_is_refused() {
     let (_dir, client, vault) = unlocked().await;
     let weak = Arc::downgrade(&client);

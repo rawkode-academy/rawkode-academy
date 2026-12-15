@@ -2231,6 +2231,21 @@ impl BackupState {
     }
 }
 
+/// The `clientDataJSON` an assertion for `rp_id` from `origin` over
+/// `challenge` carries, exactly as [`get_assertion`] builds it when the
+/// request has no `client_data_hash` (same-origin). A provider that must
+/// prove user verification over the client data hash before it asserts
+/// builds the JSON with this, hashes it with SHA-256 and asserts with that
+/// hash, returning this JSON to the caller.
+///
+/// # Errors
+/// A relying party or origin [`validate_rp_and_origin`] refuses, or an
+/// empty challenge.
+pub fn assertion_client_data_json(rp_id: &str, challenge: &[u8], origin: &str) -> Result<String> {
+    validate_rp_and_origin(rp_id, origin)?;
+    serialize_client_data_json("webauthn.get", challenge, origin, false)
+}
+
 fn serialize_client_data_json(
     ty: &str,
     challenge: &[u8],
@@ -3460,6 +3475,35 @@ mod tests {
         for n in 0..raw.len() {
             assert!(registration_key(&raw[..n], &req.rp_id, id).is_err());
         }
+    }
+
+    #[test]
+    fn assertion_client_data_json_is_what_an_assertion_without_a_hash_signs() {
+        let created = create_credential(&sample_create_req(vec![-7]), 1_700_000_100).unwrap();
+        let challenge = Bytes(b"login-challenge-fresh-nonce".to_vec());
+        let origin = "android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let json = assertion_client_data_json("github.com", challenge.as_slice(), origin).unwrap();
+
+        let built = get_assertion(
+            &created.credential,
+            &PasskeyGetRequest::new("github.com", origin, challenge.clone()),
+        )
+        .unwrap();
+        assert_eq!(built.client_data_json, json);
+
+        // Asserting over the JSON's hash signs the same client data and
+        // leaves the JSON to the provider.
+        let mut hashed = PasskeyGetRequest::new("github.com", origin, Bytes(Vec::new()));
+        hashed.client_data_hash = Some(sha256(json.as_bytes()));
+        let signed = get_assertion(&created.credential, &hashed).unwrap();
+        assert_eq!(signed.client_data_hash, built.client_data_hash);
+        assert_eq!(signed.client_data_json, "");
+
+        assert!(assertion_client_data_json("github.com", &[], origin).is_err());
+        assert!(
+            assertion_client_data_json("github.com", challenge.as_slice(), "https://evil.example")
+                .is_err()
+        );
     }
 
     #[test]

@@ -1350,6 +1350,18 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func autofillOverrides() async throws  -> [AutofillOverride]
     
     /**
+     * Saves `password`, which the user typed into another app or page and
+     * chose to keep, into the existing login `item` in `vault`, so the
+     * save sheet never reads the item: its one-time code, notes, sections,
+     * tags and addresses are kept. A non-blank `username` replaces the
+     * login's user name (its `username`, `email` or `user` field, else a
+     * new `username`), and a non-blank `url` fills the `url` field only
+     * when the login has none. Only a `#Login` is updated. The write is
+     * queued like any offline edit.
+     */
+    func autofillUpdateLogin(vault: String, item: String, username: String?, password: String, url: String?) async throws 
+    
+    /**
      * Pins the login `item` in `vault` to the app `package` signed by
      * `cert_sha256`, after the user confirmed filling it there: adds an
      * `androidapp://<package>?sha256=<cert>` binding, so the login then
@@ -3094,6 +3106,32 @@ open func autofillOverrides()async throws  -> [AutofillOverride]  {
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeAutofillOverride.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Saves `password`, which the user typed into another app or page and
+     * chose to keep, into the existing login `item` in `vault`, so the
+     * save sheet never reads the item: its one-time code, notes, sections,
+     * tags and addresses are kept. A non-blank `username` replaces the
+     * login's user name (its `username`, `email` or `user` field, else a
+     * new `username`), and a non-blank `url` fills the `url` field only
+     * when the login has none. Only a `#Login` is updated. The write is
+     * queued like any offline edit.
+     */
+open func autofillUpdateLogin(vault: String, item: String, username: String?, password: String, url: String?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_update_login(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterOptionString.lower(username),FfiConverterString.lower(password),FfiConverterOptionString.lower(url)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -11152,6 +11190,78 @@ public func FfiConverterTypePasskeyAssertionResult_lift(_ buf: RustBuffer) throw
 
 
 /**
+ * The client data of an assertion a provider makes for a caller that gave
+ * no client data hash, such as a native Android app.
+ */
+public struct PasskeyClientData: Equatable, Hashable {
+    /**
+     * The `clientDataJSON` to return to the caller, base64url.
+     */
+    public var clientDataJsonB64: String
+    /**
+     * Its SHA-256, base64url: the hash the presence key's user
+     * verification signs and the assertion is made over.
+     */
+    public var clientDataHashB64: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The `clientDataJSON` to return to the caller, base64url.
+         */clientDataJsonB64: String, 
+        /**
+         * Its SHA-256, base64url: the hash the presence key's user
+         * verification signs and the assertion is made over.
+         */clientDataHashB64: String) {
+        self.clientDataJsonB64 = clientDataJsonB64
+        self.clientDataHashB64 = clientDataHashB64
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PasskeyClientData: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePasskeyClientData: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PasskeyClientData {
+        return
+            try PasskeyClientData(
+                clientDataJsonB64: FfiConverterString.read(from: &buf), 
+                clientDataHashB64: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PasskeyClientData, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.clientDataJsonB64, into: &buf)
+        FfiConverterString.write(value.clientDataHashB64, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePasskeyClientData_lift(_ buf: RustBuffer) throws -> PasskeyClientData {
+    return try FfiConverterTypePasskeyClientData.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePasskeyClientData_lower(_ value: PasskeyClientData) -> RustBuffer {
+    return FfiConverterTypePasskeyClientData.lower(value)
+}
+
+
+/**
  * Parameters for creating and vault-sealing a new `WebAuthn` passkey.
  */
 public struct PasskeyCreateParams: Equatable, Hashable {
@@ -19001,6 +19111,30 @@ public func androidApkKeyHashOrigin(certSha256Hex: String)throws  -> String  {
 })
 }
 /**
+ * The `clientDataJSON` of an assertion for `rp_id` over `challenge_b64`
+ * from `caller`, with the origin derived in Rust from the caller as
+ * [`DernClient::assert_passkey_for_caller_with_presence`] derives it. A
+ * provider whose caller gave no client data hash calls this first, signs
+ * [`crate::passkey_user_verification_message`] of the hash with the
+ * presence key, then asserts with `client_data_hash_b64` set to the hash
+ * and returns this JSON to the caller. A caller that may not act for
+ * `rp_id` is refused.
+ */
+public func passkeyAssertionClientData(rpId: String, challengeB64: String, caller: CallerInfo)async throws  -> PasskeyClientData  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_func_passkey_assertion_client_data(FfiConverterString.lower(rpId),FfiConverterString.lower(challengeB64),FfiConverterTypeCallerInfo_lower(caller)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyClientData_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+/**
  * Rust's privileged-browser list in the JSON form `AndroidX`
  * `CallingAppInfo.getOrigin(privilegedAllowlist)` reads, so the app reads
  * the browser's stated origin with the same list Rust checks it against.
@@ -19150,6 +19284,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_android_apk_key_hash_origin() != 54969) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_passkey_assertion_client_data() != 64721) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_privileged_browser_allowlist_json() != 58915) {
@@ -19321,6 +19458,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_autofill_overrides() != 50294) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_update_login() != 40126) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_pin_app_binding() != 31191) {
