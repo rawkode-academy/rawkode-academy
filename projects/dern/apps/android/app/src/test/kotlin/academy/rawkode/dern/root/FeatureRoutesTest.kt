@@ -27,6 +27,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.hasText
+import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -169,6 +172,52 @@ class FeatureRoutesTest {
         session.end()
         navigator.openImport()
         assertTrue(session.backStack.isEmpty())
+    }
+
+    /** Counts the reads [ItemDetailRoute][academy.rawkode.dern.feature.vaults.ItemDetailRoute] makes: one per `LaunchedEffect(viewModel)`. */
+    class ReadProbe : ViewModel() {
+        var reads = 0
+    }
+
+    @Test
+    fun anItemReadsAgainWhenTheUserComesBackFromTheEditor() {
+        val session = SessionHolder(0, "did:plc:me")
+        val item = DernRoute.Item(personal.reference, "id")
+        val probes = mutableListOf<ReadProbe>()
+        compose.setContent {
+            DernRoot(
+                state = RootUiState(Root.Unlocked(session), 0),
+                lockEpoch = 0,
+                windowShielded = false,
+                captureAllowed = false,
+                sessionActivity = SessionActivity.None,
+                onLock = {},
+                routeContent = { route, _ ->
+                    if (route == item) {
+                        // What ItemDetailRoute does: its ViewModel lives in
+                        // the entry's store, its read in a LaunchedEffect.
+                        val probe: ReadProbe = viewModel { ReadProbe() }
+                        LaunchedEffect(probe) {
+                            probe.reads += 1
+                            probes += probe
+                        }
+                    }
+                    Text(route.toString())
+                },
+            )
+        }
+        compose.runOnIdle { session.open(item) }
+        compose.waitForIdle()
+        compose.runOnIdle { session.open(DernRoute.EditItem(personal.reference, "id")) }
+        compose.waitForIdle()
+        compose.runOnIdle { session.back() }
+        compose.waitForIdle()
+
+        // NavDisplay draws only the top entry: coming back composes the
+        // item again, with the same ViewModel, and its read runs again.
+        assertEquals(2, probes.size)
+        assertTrue(probes[0] === probes[1])
+        assertEquals(2, probes[0].reads)
     }
 
     @Test
