@@ -1,6 +1,7 @@
 // The vaults feature: the home screen (favourites, contact card, vaults,
-// search), the item lists with their filters and Trash, and the create and
-// join vault dialogs. It reads the vaults through a narrow view of
+// search), the item lists with their filters and Trash, the create and
+// join vault dialogs, and the item detail with its history and
+// attachments. It reads the vaults through a narrow view of
 // :core:data's repository and draws only with :core:ui's protected
 // windows and text fields.
 plugins {
@@ -43,6 +44,7 @@ kotlin {
 dependencies {
     implementation(project(":core:data"))
     implementation(project(":core:ui"))
+    implementation(project(":core:security"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.compose.material.icons.core)
