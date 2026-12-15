@@ -5,6 +5,12 @@ import academy.rawkode.dern.clipboard.SensitiveClipboardBanner
 import academy.rawkode.dern.feature.lock.LockRoute
 import academy.rawkode.dern.onboarding.OnboardingGraph
 import academy.rawkode.dern.onboarding.OnboardingViewModel
+import academy.rawkode.dern.purge.PdsPurgeSheet
+import academy.rawkode.dern.purge.PurgeMode
+import academy.rawkode.dern.purge.PurgeService
+import academy.rawkode.dern.purge.PurgeSummaryHolder
+import academy.rawkode.dern.purge.PurgeSummaryOverlay
+import academy.rawkode.dern.purge.rememberPdsPurgeViewModel
 import academy.rawkode.dern.root.DernRoot
 import academy.rawkode.dern.root.FeatureRouteScreen
 import academy.rawkode.dern.root.OnboardingDependencies
@@ -59,6 +65,10 @@ class MainActivity : FragmentActivity() {
         OnboardingViewModel.factory(checkNotNull(dependencies.onboarding).service)
     }
 
+    // Activity-scoped, outside the session store: the PDS purge runs here
+    // and its summary (counts only) outlives the reset the purge causes.
+    private val purgeSummaryHolder: PurgeSummaryHolder by viewModels()
+
     /** Resumed: false shields the window. */
     private var isResumedForShield by mutableStateOf(false)
 
@@ -84,6 +94,7 @@ class MainActivity : FragmentActivity() {
         val unlock = dependencies.unlockSource
         val settings = dependencies.settings
         val pendingSignIn = dependencies.pendingSignIn
+        val purge = dependencies.purge
         setContent {
             // Collected whatever the lifecycle: the first frame after a
             // return to the foreground must already show a lock that
@@ -101,17 +112,22 @@ class MainActivity : FragmentActivity() {
                 onLock = { lock.lockNow(LockReason.EXPLICIT) },
                 clipboardBanner = { if (clipboard != null) SensitiveClipboardBanner(clipboard) },
                 appearance = appearance,
-                onboarding = onboarding?.let { { OnboardingRoot(it) } },
+                onboarding = onboarding?.let { { OnboardingRoot(it, purge) } },
                 // A successful unlock reads the status again, which starts
                 // a new session holder for the unlocked account.
                 lockScreen = { modifier ->
                     LockRoute(source = unlock, onUnlocked = rootViewModel::refresh, modifier = modifier)
                 },
-                routeContent = { route, session -> FeatureRouteScreen(route, session, dependencies) },
+                routeContent = { route, session ->
+                    FeatureRouteScreen(route, session, dependencies, purgeSummaryHolder)
+                },
                 onSignInAgain = rootViewModel::signInAgain,
                 onSwitchAccount = { did -> rootViewModel.switchAccount(did) },
                 settings = settings,
                 pendingSignIn = { if (pendingSignIn != null) ShellPendingSignInCard(pendingSignIn) },
+                purgeSummary = {
+                    PurgeSummaryOverlay(purgeSummaryHolder.summary, epoch, onDismiss = purgeSummaryHolder::dismiss)
+                },
             )
         }
         val content = findViewById<ViewGroup>(android.R.id.content)
@@ -127,19 +143,33 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    /** The onboarding graph, with the pending sign-in card; a set-up that ended makes the root read the status. */
+    /**
+     * The onboarding graph, with the pending sign-in card; a set-up that
+     * ended makes the root read the status. With [purge], "Reset existing
+     * Dern data on PDS" opens the signed-out purge sheet.
+     */
     @Composable
-    private fun OnboardingRoot(onboarding: OnboardingDependencies) {
+    private fun OnboardingRoot(onboarding: OnboardingDependencies, purge: PurgeService?) {
+        val signInCard: @Composable (() -> Unit, (String) -> Unit) -> Unit = { onCancel, onSubmitCallback ->
+            PendingSignInCard(
+                state = onboarding.signInState,
+                onReopen = onboarding::reopenSignIn,
+                onCancel = onCancel,
+                onSubmitCallback = onSubmitCallback,
+            )
+        }
         OnboardingGraph(
             viewModel = onboardingViewModel,
             onSetUpEnded = rootViewModel::refresh,
-            signInCard = { onCancel, onSubmitCallback ->
-                PendingSignInCard(
-                    state = onboarding.signInState,
-                    onReopen = onboarding::reopenSignIn,
-                    onCancel = onCancel,
-                    onSubmitCallback = onSubmitCallback,
-                )
+            signInCard = signInCard,
+            purgeSheet = purge?.let { service ->
+                { onClose ->
+                    PdsPurgeSheet(
+                        viewModel = rememberPdsPurgeViewModel(PurgeMode.SignedOut, service, purgeSummaryHolder),
+                        onClose = onClose,
+                        signInCard = signInCard,
+                    )
+                }
             },
         )
     }

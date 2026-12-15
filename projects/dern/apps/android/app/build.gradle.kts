@@ -58,6 +58,7 @@ dependencies {
     implementation(project(":feature:transfer"))
     implementation(project(":feature:devices"))
     implementation(project(":feature:recovery"))
+    implementation(project(":feature:purge"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     // The sign-in launcher's Custom Tabs.

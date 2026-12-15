@@ -14,6 +14,7 @@ import academy.rawkode.dern.feature.vaults.ItemDetailDependencies
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
 import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.settings.SettingsDependencies
+import academy.rawkode.dern.purge.PurgeService
 import academy.rawkode.dern.recovery.RecoveryShares
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.data.SessionActivity
@@ -161,6 +162,14 @@ interface RootDependencies {
 
     /** Splitting and recovering recovery shares in Rust; `null` keeps the screen's placeholder. */
     val recoveryShares: RecoveryShares?
+        get() = null
+
+    /**
+     * The PDS purge, signed in from the Danger Zone and signed out from the
+     * welcome screen; `null` leaves the welcome entry out and keeps the
+     * Danger Zone's placeholder.
+     */
+    val purge: PurgeService?
         get() = null
 
     /** An application that supplies its own dependencies, as tests do. */

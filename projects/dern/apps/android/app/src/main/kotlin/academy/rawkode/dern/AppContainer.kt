@@ -47,6 +47,8 @@ import academy.rawkode.dern.feature.passkeys.PasskeysService
 import academy.rawkode.dern.feature.passkeys.RepositoryPasskeysService
 import academy.rawkode.dern.feature.devices.DevicesDependencies
 import academy.rawkode.dern.feature.devices.RepositoryDevicesBackend
+import academy.rawkode.dern.purge.PurgeService
+import academy.rawkode.dern.purge.RepositoryPurgeService
 import academy.rawkode.dern.recovery.RecoveryShares
 import academy.rawkode.dern.recovery.RepositoryRecoveryShares
 import academy.rawkode.dern.adapters.BoundedIconDecoder
@@ -214,6 +216,13 @@ class AppContainer(application: DernApplication) : RootDependencies {
      */
     override val passkeys: PasskeysService =
         RepositoryPasskeysService(repository, protection, documentIo, lockController)
+
+    /**
+     * The PDS purge: signed in behind a fresh `Purge` ticket, signed out
+     * behind the PDS sign-in, both behind the typed DID. The repository
+     * deletes the Keystore key and resets the app after it.
+     */
+    override val purge: PurgeService = RepositoryPurgeService(repository, protection, lockController)
 
     /** The idle timeout: tightened at once, loosened only after re-authentication. */
     val sessionPolicySettings = SessionPolicySettings(repository, protection)

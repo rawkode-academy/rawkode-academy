@@ -7,6 +7,7 @@ import academy.rawkode.dern.feature.vaults.ItemDetailRoute
 import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
 import academy.rawkode.dern.feature.vaults.VaultsNavigator
+import academy.rawkode.dern.purge.PurgeRunner
 import academy.rawkode.dern.recovery.ShamirScreen
 import academy.rawkode.dern.transfer.TransferRoute
 import academy.rawkode.dern.transfer.isTransferRoute
@@ -24,10 +25,16 @@ typealias RouteContent = @Composable (route: DernRoute, session: SessionHolder) 
  *
  * Every screen runs inside the route's session-scoped ViewModel store, and
  * cross-feature navigation pushes a route key onto [SessionHolder.backStack]:
- * features never depend on each other.
+ * features never depend on each other. [purgeRunner] is the activity's
+ * purge summary holder, which runs the purge outside the session it ends.
  */
 @Composable
-internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, dependencies: RootDependencies) {
+internal fun FeatureRouteScreen(
+    route: DernRoute,
+    session: SessionHolder,
+    dependencies: RootDependencies,
+    purgeRunner: PurgeRunner? = null,
+) {
     val vaults = dependencies.vaults
     val watchtower = dependencies.watchtowerAudits
     val generator = dependencies.generator
@@ -36,6 +43,7 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
     val recoveryShares = dependencies.recoveryShares
     val clipboard = dependencies.sensitiveClipboard
     val itemDetail = dependencies.itemDetail
+    val purge = dependencies.purge
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
         vaults != null && route == DernRoute.Vaults -> VaultsHomeRoute(vaults, navigator)
@@ -57,6 +65,8 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
         devices != null && route == DernRoute.DevicesSync -> DevicesAndSyncScreen(devices)
         recoveryShares != null && clipboard != null && route == DernRoute.RecoveryShares ->
             ShamirScreen(recoveryShares, clipboard)
+        purge != null && purgeRunner != null && route == DernRoute.PdsPurge ->
+            PdsPurgeRoute(purge, purgeRunner, onClose = { session.back() })
         else -> PlaceholderRouteScreen(route)
     }
 }

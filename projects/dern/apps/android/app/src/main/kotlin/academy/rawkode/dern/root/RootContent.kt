@@ -48,6 +48,8 @@ object RootTags {
  *
  * [onboarding] is the graph a device that is not set up shows; `null`
  * shows a placeholder. [lockScreen] draws the locked root, with the modifier it is given.
+ * [purgeSummary] draws the last PDS purge's summary above whichever graph
+ * follows the reset, outside the session (§6.6).
  */
 @Composable
 fun DernRoot(
@@ -66,6 +68,7 @@ fun DernRoot(
     onSwitchAccount: (String) -> Unit = {},
     settings: SettingsDependencies? = null,
     pendingSignIn: @Composable () -> Unit = {},
+    purgeSummary: @Composable () -> Unit = {},
 ) {
     val shielded = windowShielded || state.epoch != lockEpoch || state.root is Root.Loading
     DernTheme(appearance) {
@@ -99,6 +102,7 @@ fun DernRoot(
                             )
                         }
                     }
+                    purgeSummary()
                 }
             }
         }
