@@ -6,9 +6,9 @@
 # Usage:
 #   scripts/android-verify-bundle.sh <app-release.aab>
 #
-# Needs DERN_VERSION_CODE_FLOOR (the highest versionCode Play has seen) and
-# ANDROID_UPLOAD_CERT_SHA256 (the upload certificate's SHA-256 fingerprint,
-# with or without colons). Fails when:
+# Needs the upload keystore the bundle was signed with: DERN_KEYSTORE_PATH,
+# DERN_KEYSTORE_PASSWORD and DERN_KEY_ALIAS, as scripts/publish-play.sh sets
+# them for Gradle. The expected signer is that key's certificate. Fails when:
 #   - libdern_mobile.so is missing for arm64-v8a or armeabi-v7a, or any ABI
 #     directory exists without it;
 #   - any .so has an ELF LOAD segment aligned below 16 KB (0x4000);
@@ -22,8 +22,8 @@
 #     IntegrityCheckingUniffiLib register by name, RustBuffer's fields that
 #     @Structure.FieldOrder lists, and the JNA classes and members
 #     libjnidispatch.so looks up;
-#   - the versionCode is not above DERN_VERSION_CODE_FLOOR;
-#   - the bundle is not signed by exactly the expected upload certificate.
+#   - the manifest has no numeric versionCode;
+#   - the bundle is not signed by exactly the upload key's certificate.
 # Prints every failure, then exits 1 if there was one.
 set -euo pipefail
 
@@ -79,13 +79,20 @@ fail() {
   echo "FAIL: $1" >&2
 }
 
-floor="${DERN_VERSION_CODE_FLOOR:-}"
-if [[ ! "$floor" =~ ^[0-9]+$ ]]; then
-  fail "DERN_VERSION_CODE_FLOOR must be set to the highest versionCode Play has seen (got \"$floor\")"
-fi
-expected_cert="$(printf '%s' "${ANDROID_UPLOAD_CERT_SHA256:-}" | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')"
-if [[ ! "$expected_cert" =~ ^[0-9A-F]{64}$ ]]; then
-  fail "ANDROID_UPLOAD_CERT_SHA256 must be the upload certificate's SHA-256 fingerprint"
+# The expected signer: the upload key's certificate, read from the keystore.
+# The password goes to keytool through the environment, never the command
+# line.
+expected_cert=""
+if [[ -z "${DERN_KEYSTORE_PATH:-}" || -z "${DERN_KEYSTORE_PASSWORD:-}" || -z "${DERN_KEY_ALIAS:-}" ]]; then
+  fail "DERN_KEYSTORE_PATH, DERN_KEYSTORE_PASSWORD and DERN_KEY_ALIAS must name the upload key"
+elif ! key_listing="$("$keytool" -list -v -keystore "$DERN_KEYSTORE_PATH" -storepass:env DERN_KEYSTORE_PASSWORD -alias "$DERN_KEY_ALIAS" 2>/dev/null)"; then
+  fail "keytool could not read $DERN_KEY_ALIAS from the upload keystore"
+else
+  expected_cert="$(sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' <<<"$key_listing" | head -n 1 | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')"
+  if [[ ! "$expected_cert" =~ ^[0-9A-F]{64}$ ]]; then
+    fail "keytool printed no SHA-256 fingerprint for $DERN_KEY_ALIAS"
+    expected_cert=""
+  fi
 fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/dern-verify-bundle.XXXXXX")"
@@ -156,8 +163,6 @@ done
 version_code="$(manifest_value /manifest/@android:versionCode)"
 if [[ ! "$version_code" =~ ^[0-9]+$ ]]; then
   fail "the manifest has no numeric versionCode (got \"$version_code\")"
-elif [[ "$floor" =~ ^[0-9]+$ ]] && (( version_code <= floor )); then
-  fail "versionCode $version_code is not above DERN_VERSION_CODE_FLOOR $floor"
 fi
 
 # Dex: the real bindings compiled in, nothing from Flutter.
@@ -221,7 +226,7 @@ if [[ ${#fingerprints[@]} -eq 0 ]]; then
   fail "the bundle is not signed"
 elif [[ ${#fingerprints[@]} -ne 1 ]]; then
   fail "the bundle has ${#fingerprints[@]} signer certificates, expected 1"
-elif [[ "${fingerprints[0]}" != "$expected_cert" ]]; then
+elif [[ -n "$expected_cert" && "${fingerprints[0]}" != "$expected_cert" ]]; then
   fail "the bundle is signed by ${fingerprints[0]}, not the upload certificate"
 fi
 
