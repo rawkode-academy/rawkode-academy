@@ -350,7 +350,8 @@ export async function createRealtimeKitMeeting(
 			title: input.title,
 			record_on_start: false,
 			recording_config: {
-				file_name_prefix: `studio/${input.sessionId}`,
+				// RealtimeKit rejects prefixes outside /^[-\w\s]+$/, so no slashes.
+				file_name_prefix: `studio-${input.sessionId}`,
 			},
 		}),
 	});
