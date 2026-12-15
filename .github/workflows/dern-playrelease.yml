@@ -101,7 +101,7 @@ on:
       track:
         description: 'Google Play track (cutover: the owner''s closed testing track for the upgrade test)'
         required: false
-        default: beta
+        default: internal
         type: choice
         options:
         - internal
@@ -238,7 +238,7 @@ jobs:
       env:
         INPUT_MODE: ${{ inputs.mode || 'publish' }}
         INPUT_STATUS: ${{ inputs.status || 'auto' }}
-        INPUT_TRACK: ${{ inputs.track || 'beta' }}
+        INPUT_TRACK: ${{ inputs.track || 'internal' }}
     - name: playRelease
       run: cuenv task playRelease --skip-dependencies
       working-directory: projects/dern

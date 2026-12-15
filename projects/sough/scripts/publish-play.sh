@@ -60,6 +60,6 @@ test -s "$aab_path"
 node "$repo_root/scripts/publish-play.mjs" \
   --package academy.rawkode.sough \
   --aab "$aab_path" \
-  --track "${PLAY_TRACK:-beta}" \
+  --track "${PLAY_TRACK:-internal}" \
   --status "${PLAY_RELEASE_STATUS:-auto}" \
   --release-name "$release_name"

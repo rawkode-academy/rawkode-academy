@@ -464,7 +464,7 @@ Without the generated bindings, `:platform` compiles its stub sources.
 
 Google Play gets the native app. The `playRelease` workflow runs
 `scripts/publish-play.sh` on every push to `main` that touches the app and
-publishes to the beta track; a manual run picks the track and status. It builds `dern-mobile` with the release profile
+publishes to the internal testing track; a manual run picks the track and status. It builds `dern-mobile` with the release profile
 for `arm64-v8a` and `armeabi-v7a` and runs `./gradlew :app:bundleRelease`. It
 checks the bundle with `scripts/android-verify-bundle.sh`: every ABI has
 `libdern_mobile.so`, every library uses 16 KB pages, the permissions and

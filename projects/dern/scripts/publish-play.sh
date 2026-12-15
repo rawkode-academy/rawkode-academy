@@ -4,7 +4,7 @@
 # scripts/android-verify-bundle.sh, and uploads it to Google Play via Android
 # Publisher API v3.
 #
-# PLAY_MODE=publish (the default) commits the release to PLAY_TRACK (beta by
+# PLAY_MODE=publish (the default) commits the release to PLAY_TRACK (internal by
 # default); PLAY_MODE=validate-only uploads into a Play edit, validates it and
 # deletes it without committing.
 set -euo pipefail
@@ -104,7 +104,7 @@ node "$repo_root/scripts/publish-play.mjs" \
   --package academy.rawkode.dern \
   --aab "$aab_path" \
   --version-code "$version_code" \
-  --track "${PLAY_TRACK:-beta}" \
+  --track "${PLAY_TRACK:-internal}" \
   --status "${PLAY_RELEASE_STATUS:-auto}" \
   --release-name "$release_name" \
   "${publish_args[@]}"
