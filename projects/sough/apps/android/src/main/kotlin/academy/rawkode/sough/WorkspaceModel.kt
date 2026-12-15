@@ -93,7 +93,7 @@ internal class WorkspaceModel(
         viewModelScope.launch { reload() }
     }
 
-    private fun canSync() = !BuildConfig.MIGRATION_TEST && account?.signedIn == true &&
+    private fun canSync() = account?.signedIn == true &&
         account?.remoteResetState == null
 
     private fun schedule(delayMs: Long = 2000) {

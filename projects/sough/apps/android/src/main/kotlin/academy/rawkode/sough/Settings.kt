@@ -93,7 +93,7 @@ private fun Account(w: WorkspaceModel) {
         status.lastSyncAt?.let { Text("Last sync ${java.util.Date(it * 1000)}") }
         Strip {
             Button({ w.sync() }, shape = MaterialTheme.shapes.small,
-                enabled = !w.busy && status.remoteResetState == null && !BuildConfig.MIGRATION_TEST) {
+                enabled = !w.busy && status.remoteResetState == null) {
                 Text("Sync now")
             }
             Confirm("Sign out", "Disconnect this device? Pending changes may not sync.", !w.busy) {
@@ -108,7 +108,7 @@ private fun Account(w: WorkspaceModel) {
             if (show) {
                 Text("Enter $did to confirm changes to remote Sough records.")
                 OutlinedTextField(typed, { typed = it }, label = { Text("Account DID") })
-                val allowed = typed == did && !w.busy && !BuildConfig.MIGRATION_TEST
+                val allowed = typed == did && !w.busy
                 Confirm("Clear remote records", "Delete Sough records from this account and pause sync?", allowed) {
                     w.accountChange(did)
                     typed = ""
@@ -121,7 +121,7 @@ private fun Account(w: WorkspaceModel) {
             }
         }
     } else {
-        SignInForm(!w.busy && !BuildConfig.MIGRATION_TEST, w.signingIn, w.accountError,
+        SignInForm(!w.busy, w.signingIn, w.accountError,
             { w.accountError = null }, { w.sync(it) })
     }
 }

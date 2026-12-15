@@ -52,7 +52,7 @@ internal fun Briefings(w: WorkspaceModel, player: Playback) {
     OutlinedTextField(first, { first = it }, label = { Text("Host A voice ID") })
     OutlinedTextField(second, { second = it }, label = { Text("Host B voice ID") })
     TextButton({ configure { setVoices(first.trim(), second.trim()) } }, enabled = ready) { Text("Save voices") }
-    val canGenerate = ready && !BuildConfig.MIGRATION_TEST && store.hasKey() && store.hasKey(BriefingStorage.Provider.GEMINI)
+    val canGenerate = ready && store.hasKey() && store.hasKey(BriefingStorage.Provider.GEMINI)
     if (store.autoEnabled()) {
         TextButton({ configure { setAutoEnabled(false) } }, enabled = !w.busy) { Text("Disable generation in Android Auto") }
     } else Confirm("Enable generation in Android Auto",

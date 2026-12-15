@@ -7,7 +7,7 @@ in `projects/sough` of the Rawkode Academy monorepo; the root `AGENTS.md` and
 
 ## What Sough is
 
-A local-first RSS reader and podcast listener built with Flutter, Rust (`UniFFI`),
+A local-first RSS reader and podcast listener built with Kotlin and Compose, Rust (`UniFFI`),
 Material You, Android Auto (`MediaLibraryService`), OPML import/export, and
 [atproto spaces](https://atproto.com/guides/spaces) for personal cross-device
 library sync.
@@ -22,11 +22,11 @@ sans-IO and the remaining crates are adapters for its ports.
 | `crates/sough-core` | Sans-IO domain model, deterministic IDs, OPML 1.0/2.0 parser & exporter, RSS/Atom/Podcast feed parser, HTML sanitiser, ports (`LocalStore`, `SpaceTransport`, `FeedFetcher`, `Clock`), and the `SoughEngine` sync & query logic. |
 | `crates/sough-atproto` | ATProto OAuth (PAR, PKCE S256, ES256 DPoP), DID/handle resolution, `AtprotoSpaceTransport` for the `academy.rawkode.sough.library` personal space, and SSRF-hardened `HttpFeedFetcher`. `tests/devnet.rs` runs only with `SOUGH_DEVNET`. |
 | `crates/sough-store` | Pure-Rust `TursoLibraryStore` (`sough.db`) and `0600` `SessionStore` for OAuth grants. |
-| `crates/sough-mobile` | `UniFFI` client (`SoughClient`) powering Android via `sough-android` / Flutter. `unsafe_code = "deny"` confines generated FFI scaffolding. |
-| `apps/flutter` | Flutter Android & Web app with Material You dynamic colours from the start, OPML import/export, podcast player, article reader, and native Android `MediaLibraryService` + ExoPlayer for Android Auto. |
+| `crates/sough-mobile` | `UniFFI` client (`SoughClient`) powering the Android app. `unsafe_code = "deny"` confines generated FFI scaffolding. |
+| `apps/android` | Native Kotlin and Compose Android app: reader, player, Media3 and Android Auto, sync. Ships to Google Play as `academy.rawkode.sough`. |
 | `lexicons/` | atproto lexicons for `academy.rawkode.sough.*` records and the personal `library` space type. |
 | `devnet/` | Local PLC plus two PDSes with spaces (`@atproto/dev-env`, Node 24+). |
-| `scripts/` | `flutter.sh`, `devnet.sh`, `publish-lexicons.sh`. |
+| `scripts/` | `android-engine.sh`, `check-compose.sh`, `publish-play.sh`, `devnet.sh`, `publish-lexicons.sh`. |
 | `env.cue` | cuenv tasks and CI pipelines (no `if` comprehensions in CUE). |
 
 ## Code conventions
@@ -39,4 +39,4 @@ sans-IO and the remaining crates are adapters for its ports.
 - Add workspace dependencies in `Cargo.toml` and use `foo.workspace = true` in crates.
 - Prose in docs and comments is plain British English in short sentences.
 - Conventional Commits with scope `sough` or `sough/<area>` (`sough/core`,
-  `sough/atproto`, `sough/store`, `sough/mobile`, `sough/flutter`, `sough/android`).
+  `sough/atproto`, `sough/store`, `sough/mobile`, `sough/android`).

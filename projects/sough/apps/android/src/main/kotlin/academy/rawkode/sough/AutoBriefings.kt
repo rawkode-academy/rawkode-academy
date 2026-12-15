@@ -75,7 +75,7 @@ internal class AutoBriefings(private val app: SoughApplication) {
         private set
 
     fun changed() = changes.update { it + 1 }
-    fun enabled() = !BuildConfig.MIGRATION_TEST && storage.autoEnabled()
+    fun enabled() = storage.autoEnabled()
     fun voices() = storage.voices().let {
         listOf(it["first"] ?: "6WwXjDDEMyNmFG95zycZ", it["second"] ?: "BFd5oBc2DDna33pSi4Gf")
     }
@@ -96,7 +96,7 @@ internal class AutoBriefings(private val app: SoughApplication) {
     fun cancel() { current?.cancel() }
 
     private fun launch(block: suspend () -> Unit): Boolean {
-        if (BuildConfig.MIGRATION_TEST || !active.compareAndSet(false, true)) return false
+        if (!active.compareAndSet(false, true)) return false
         status = BUSY
         changed()
         current = scope.launch(start = CoroutineStart.LAZY) {

@@ -50,15 +50,16 @@ export SOUGH_KEYSTORE_PATH="$keystore_file"
 export SOUGH_KEYSTORE_PASSWORD="$ANDROID_UPLOAD_KEYSTORE_PASSWORD"
 export SOUGH_KEY_ALIAS="$ANDROID_UPLOAD_KEY_ALIAS"
 export SOUGH_KEY_PASSWORD="$ANDROID_UPLOAD_KEY_PASSWORD"
-export SOUGH_ANDROID_ABIS="${SOUGH_ANDROID_ABIS:-arm64-v8a,armeabi-v7a}"
-export SOUGH_BUILD_NUMBER="$build_number"
 
-bash "$repo_root/scripts/flutter.sh" aab --with-rust-android
+# The Compose app is the Play app: the real application id, arm64-v8a and armeabi-v7a.
+gradle -p "$repo_root/apps/android" -Psough.release=true -Psough.versionCode="$build_number" \
+  ${SOUGH_NOTEBOOK_PROJECT:+-Psough.notebookProject="$SOUGH_NOTEBOOK_PROJECT"} bundleRelease
 
-aab_path="$repo_root/apps/flutter/build/app/outputs/bundle/release/app-release.aab"
+aab_path="$repo_root/apps/android/build/outputs/bundle/release/android-release.aab"
+test -s "$aab_path"
 node "$repo_root/scripts/publish-play.mjs" \
   --package academy.rawkode.sough \
   --aab "$aab_path" \
-  --track "${PLAY_TRACK:-internal}" \
+  --track "${PLAY_TRACK:-beta}" \
   --status "${PLAY_RELEASE_STATUS:-auto}" \
   --release-name "$release_name"
