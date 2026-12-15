@@ -322,6 +322,10 @@
                 pkgs.flutter
                 pkgs.jdk17
                 pkgs.cargo-ndk
+                # scripts/android-verify-bundle.sh reads the release bundle's
+                # manifest, and unpacks its libraries and dex files.
+                pkgs.bundletool
+                pkgs.unzip
               ]
               ++ lib.optionals androidSupported [ androidSdk ]
               # The GPUI desktop client (apps/desktop-gpui): headless window

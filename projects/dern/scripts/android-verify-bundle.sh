@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Checks a release Android App Bundle before it goes to Google Play. Offline:
+# bundletool, keytool, llvm-readelf (from the NDK) and dexdump (from the
+# build tools), all in the Nix dev shell.
+#
+# Usage:
+#   scripts/android-verify-bundle.sh <app-release.aab>
+#
+# Needs DERN_VERSION_CODE_FLOOR (the highest versionCode Play has seen) and
+# ANDROID_UPLOAD_CERT_SHA256 (the upload certificate's SHA-256 fingerprint,
+# with or without colons). Fails when:
+#   - libdern_mobile.so is missing for arm64-v8a or armeabi-v7a, or any ABI
+#     directory exists without it;
+#   - any .so has an ELF LOAD segment aligned below 16 KB (0x4000);
+#   - the manifest asks for CAMERA, READ_USER_DICTIONARY or READ_CONTACTS,
+#     carries flutterEmbedding, or allowBackup or usesCleartextTraffic is not
+#     false;
+#   - the dex files lack academy.rawkode.dern.core.DernClient (the real UniFFI
+#     bindings) or contain any io.flutter class;
+#   - the versionCode is not above DERN_VERSION_CODE_FLOOR;
+#   - the bundle is not signed by exactly the expected upload certificate.
+# Prints every failure, then exits 1 if there was one.
+set -euo pipefail
+
+if [[ $# -ne 1 || "$1" == -* ]]; then
+  sed -n '2,23p' "$0" >&2
+  exit 2
+fi
+aab="$1"
+if [[ ! -f "$aab" ]]; then
+  echo "No bundle at $aab" >&2
+  exit 2
+fi
+
+required_abis=(arm64-v8a armeabi-v7a)
+forbidden_permissions=(
+  android.permission.CAMERA
+  android.permission.READ_USER_DICTIONARY
+  android.permission.READ_CONTACTS
+)
+
+sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+ndk="${ANDROID_NDK_HOME:-}"
+if [[ -z "$ndk" && -n "$sdk" ]]; then
+  ndk="$(ls -d "$sdk/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+
+find_tool() {
+  local name="$1"
+  shift
+  local candidate
+  for candidate in "$@"; do
+    if [[ -x "$candidate" ]]; then
+      echo "$candidate"
+      return
+    fi
+  done
+  if command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"
+    return
+  fi
+  echo "$name not found: run inside the Nix dev shell (nix develop)." >&2
+  exit 2
+}
+
+bundletool="${BUNDLETOOL:-$(find_tool bundletool)}"
+keytool="$(find_tool keytool "${JAVA_HOME:-/nonexistent}/bin/keytool")"
+readelf="$(find_tool llvm-readelf "$ndk"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)"
+dexdump="$(find_tool dexdump $(ls -d "$sdk"/build-tools/* 2>/dev/null | sort -V -r | sed 's|$|/dexdump|'))"
+
+failures=()
+fail() {
+  failures+=("$1")
+  echo "FAIL: $1" >&2
+}
+
+floor="${DERN_VERSION_CODE_FLOOR:-}"
+if [[ ! "$floor" =~ ^[0-9]+$ ]]; then
+  fail "DERN_VERSION_CODE_FLOOR must be set to the highest versionCode Play has seen (got \"$floor\")"
+fi
+expected_cert="$(printf '%s' "${ANDROID_UPLOAD_CERT_SHA256:-}" | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')"
+if [[ ! "$expected_cert" =~ ^[0-9A-F]{64}$ ]]; then
+  fail "ANDROID_UPLOAD_CERT_SHA256 must be the upload certificate's SHA-256 fingerprint"
+fi
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/dern-verify-bundle.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+if ! unzip -qq -o "$aab" 'base/lib/*' 'base/dex/*' -d "$work" 2>/dev/null; then
+  # unzip exits non-zero when a pattern matches nothing; the checks below
+  # report what is missing.
+  true
+fi
+
+# Native libraries: every required ABI, and no ABI without dern-mobile.
+lib_root="$work/base/lib"
+for abi in "${required_abis[@]}"; do
+  if [[ ! -f "$lib_root/$abi/libdern_mobile.so" ]]; then
+    fail "base/lib/$abi/libdern_mobile.so is missing"
+  fi
+done
+if [[ -d "$lib_root" ]]; then
+  for dir in "$lib_root"/*/; do
+    abi="$(basename "$dir")"
+    if [[ ! -f "$dir/libdern_mobile.so" ]]; then
+      fail "base/lib/$abi has native libraries but no libdern_mobile.so"
+    fi
+  done
+fi
+
+# 16 KB pages: every LOAD segment of every library aligned to at least 0x4000.
+while IFS= read -r -d '' library; do
+  relative="${library#"$work/"}"
+  if ! headers="$("$readelf" --program-headers --wide "$library" 2>&1)"; then
+    fail "$relative is not a readable ELF file"
+    continue
+  fi
+  alignments="$(awk '$1 == "LOAD" { print $NF }' <<<"$headers")"
+  if [[ -z "$alignments" ]]; then
+    fail "$relative has no LOAD segment"
+    continue
+  fi
+  while IFS= read -r alignment; do
+    if (( alignment < 0x4000 )); then
+      fail "$relative has a LOAD segment aligned to $alignment, below 16 KB (0x4000)"
+    fi
+  done <<<"$alignments"
+done < <(find "$work/base" -name '*.so' -print0 2>/dev/null)
+
+# Manifest.
+if ! manifest="$("$bundletool" dump manifest --bundle="$aab" 2>&1)"; then
+  fail "bundletool could not read the manifest: $manifest"
+  manifest=""
+fi
+for permission in "${forbidden_permissions[@]}"; do
+  if grep -q "\"$permission\"" <<<"$manifest"; then
+    fail "the manifest asks for $permission"
+  fi
+done
+if grep -q 'flutterEmbedding' <<<"$manifest"; then
+  fail "the manifest carries flutterEmbedding"
+fi
+manifest_value() {
+  "$bundletool" dump manifest --bundle="$aab" --xpath="$1" 2>/dev/null | tr -d '[:space:]'
+}
+for attribute in allowBackup usesCleartextTraffic; do
+  value="$(manifest_value "/manifest/application/@android:$attribute")"
+  if [[ "$value" != "false" ]]; then
+    fail "android:$attribute is \"$value\", not false"
+  fi
+done
+version_code="$(manifest_value /manifest/@android:versionCode)"
+if [[ ! "$version_code" =~ ^[0-9]+$ ]]; then
+  fail "the manifest has no numeric versionCode (got \"$version_code\")"
+elif [[ "$floor" =~ ^[0-9]+$ ]] && (( version_code <= floor )); then
+  fail "versionCode $version_code is not above DERN_VERSION_CODE_FLOOR $floor"
+fi
+
+# Dex: the real bindings compiled in, nothing from Flutter.
+dex_files=()
+while IFS= read -r -d '' dex; do
+  dex_files+=("$dex")
+done < <(find "$work/base/dex" -name '*.dex' -print0 2>/dev/null)
+if [[ ${#dex_files[@]} -eq 0 ]]; then
+  fail "the bundle has no dex files"
+else
+  classes="$work/classes.txt"
+  for dex in "${dex_files[@]}"; do
+    if ! "$dexdump" "$dex" 2>/dev/null | sed -n "s/^ *Class descriptor *: '\(.*\)'$/\1/p" >>"$classes"; then
+      fail "dexdump could not read ${dex#"$work/"}"
+    fi
+  done
+  if ! grep -qxF 'Lacademy/rawkode/dern/core/DernClient;' "$classes"; then
+    fail "the dex files lack academy.rawkode.dern.core.DernClient: the UniFFI bindings are not compiled in"
+  fi
+  if grep -q '^Lio/flutter/' "$classes"; then
+    fail "the dex files contain io.flutter classes"
+  fi
+fi
+
+# Upload signature: exactly one signer, the expected certificate.
+signers="$("$keytool" -printcert -jarfile "$aab" 2>&1 || true)"
+mapfile -t fingerprints < <(sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' <<<"$signers" | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')
+if [[ ${#fingerprints[@]} -eq 0 ]]; then
+  fail "the bundle is not signed"
+elif [[ ${#fingerprints[@]} -ne 1 ]]; then
+  fail "the bundle has ${#fingerprints[@]} signer certificates, expected 1"
+elif [[ "${fingerprints[0]}" != "$expected_cert" ]]; then
+  fail "the bundle is signed by ${fingerprints[0]}, not the upload certificate"
+fi
+
+if [[ ${#failures[@]} -gt 0 ]]; then
+  echo "$aab failed ${#failures[@]} release check(s)." >&2
+  exit 1
+fi
+echo "$aab passed the release checks (versionCode $version_code)."
