@@ -170,7 +170,8 @@ class DernApiGuardDetector : Detector(), SourceCodeScanner, XmlScanner {
                 "ItemDetail", "ItemField", "ItemInput", "RichItemInput", "CustomFieldEntry",
                 "CustomSectionEntry", "ItemHistoryVersion", "ItemVersionDiffEntry", "TotpCode",
                 "TotpEntry", "LoginEntry", "CardEntry", "IdentityEntry", "GeneratedSecretInfo",
-                "GeneratorHistoryInfo", "ClipboardSinkRecord", "Protection",
+                "GeneratorHistoryInfo", "ClipboardSinkRecord", "Protection", "ShamirSecretInfo",
+                "ShamirSplitInfo", "ShamirShareInfo", "QrMatrix",
             ).forEach { add("$BINDINGS_PACKAGE.$it") }
         }
 

@@ -89,6 +89,8 @@ internal object Stubs {
 
             class ItemDetail
 
+            class ShamirSecretInfo
+
             fun generatePassword(length: UInt): String = ""
             """,
         ).indented(),

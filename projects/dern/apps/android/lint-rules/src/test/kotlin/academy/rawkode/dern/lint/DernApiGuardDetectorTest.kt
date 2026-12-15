@@ -250,6 +250,24 @@ class DernApiGuardDetectorTest : LintDetectorTest() {
         ).expectContains("[DernSavedSecret]").expectErrorCount(1)
     }
 
+    fun testRememberSaveableNextToARecoveredShamirSecretIsAnError() {
+        lintModule(
+            "feature-recovery",
+            kotlin(
+                """
+                package academy.rawkode.dern.recovery
+
+                import academy.rawkode.dern.core.ShamirSecretInfo
+                import androidx.compose.runtime.saveable.rememberSaveable
+
+                fun Recovered(secret: ShamirSecretInfo) {
+                    val revealed = rememberSaveable { false }
+                }
+                """,
+            ).indented(),
+        ).expectContains("[DernSavedSecret]").expectErrorCount(1)
+    }
+
     fun testRememberSaveableWithoutSecretsIsAllowed() {
         lintModule(
             "feature-settings",
