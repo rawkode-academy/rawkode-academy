@@ -27,9 +27,11 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
     val secondary = filter.shelf in listOf(Shelf.Articles, Shelf.Videos, Shelf.Downloads, Shelf.Saved)
     val nested = state.story != null || filter.source != null
     var adding by rememberSaveable { mutableStateOf(false) }
+    var discovering by rememberSaveable { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Source?>(null) }
     var folder by remember { mutableStateOf("") }
     BackHandler(nested || secondary) { model.back() }
+    if (discovering) DiscoverFeeds(w, { discovering = false; adding = true }) { discovering = false }
     if (adding || editing != null) SourceEditor(editing, w) { adding = false; editing = null }
     AccountPrompts(w)
     w.pending?.let { (ids, episodes) ->
@@ -64,6 +66,9 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                 actions = {
                     if (show && state.story == null) {
                         IconButton({ editing = filter.source }) { Icon(Icons.Default.Settings, "Show settings") }
+                    }
+                    if (!nested && filter.shelf in listOf(Shelf.Unread, Shelf.Episodes, Shelf.Library)) IconButton(onClick = { discovering = true }, enabled = !state.saving) {
+                        Icon(Icons.Default.Search, "Discover feeds")
                     }
                     if (!nested && filter.shelf in listOf(Shelf.Unread, Shelf.Episodes, Shelf.Library)) IconButton(onClick = { adding = true }, enabled = !state.saving) {
                         Icon(Icons.Default.Add, "Add feed")

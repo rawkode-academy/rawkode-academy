@@ -3,6 +3,7 @@
 //! [`SoughClient`] is the `UniFFI` facade called by the Android Flutter app and
 //! Android Auto [`SoughMediaLibraryService`](academy.rawkode.sough.SoughMediaLibraryService).
 
+use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -322,6 +323,17 @@ impl From<Chapter> for ChapterInfo {
             image_url: c.image_url,
         }
     }
+}
+
+/// Recent story in a feed preview. It has no library item or user state.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FeedPreviewStoryInfo {
+    /// Story title.
+    pub title: String,
+    /// Optional publisher link.
+    pub link: Option<String>,
+    /// Publication time in Unix seconds, or zero if unknown.
+    pub published_at: i64,
 }
 
 /// Summary of an article or podcast episode joined with user state.
@@ -906,6 +918,24 @@ impl SoughClient {
             .await?
             .into_iter()
             .map(Into::into)
+            .collect())
+    }
+
+    /// Previews up to six recent stories without subscribing or caching them.
+    #[allow(clippy::needless_pass_by_value)]
+    pub async fn preview_feed(&self, feed_url: String) -> Result<Vec<FeedPreviewStoryInfo>> {
+        let engine = self.engine().await?;
+        let mut feed = engine.preview_feed(&feed_url).await?;
+        feed.items.sort_by_key(|item| Reverse(item.published_at));
+        Ok(feed
+            .items
+            .into_iter()
+            .take(6)
+            .map(|item| FeedPreviewStoryInfo {
+                title: item.title,
+                link: item.link,
+                published_at: item.published_at,
+            })
             .collect())
     }
 

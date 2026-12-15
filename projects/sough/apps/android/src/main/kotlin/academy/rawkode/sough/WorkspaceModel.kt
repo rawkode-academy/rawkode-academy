@@ -246,6 +246,17 @@ internal class WorkspaceModel(
         if (seconds != null) edit { catchUpThrough(seconds) }
     }
 
+    /** Reads a feed's recent stories without subscribing to it or storing anything. */
+    suspend fun previewFeed(url: String): Result<List<FeedPreviewStoryInfo>> = withContext(Dispatchers.IO) {
+        try {
+            Result.success(client.previewFeed(url))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     fun subscribe(url: String, groups: List<String>, kind: FeedKindDto?) = edit {
         val resolved = resolveFeed(url.trim())
         val feed = app.feedRefresh.serially { subscribeFeed(resolved, groups) }
