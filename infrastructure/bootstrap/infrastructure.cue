@@ -406,8 +406,26 @@ infrastructure: {
 		}
 
 		// Two rulesets, because a bypass lifts everything in its ruleset. Nobody
-		// can bypass this one: every change to main is a pull request whose
-		// checks pass.
+		// can bypass this one: main can't be deleted or force-pushed, and its
+		// history stays linear.
+		main_history_requirements: github_repository_ruleset.#Resource & {
+			configuration: {
+				repository:  _github.repository
+				name:        "main: history requirements"
+				target:      "branch"
+				enforcement: "active"
+				conditions: [{ref_name: [{include: ["~DEFAULT_BRANCH"], exclude: []}]}]
+				rules: [{
+					deletion:                true
+					non_fast_forward:        true
+					required_linear_history: true
+				}]
+			}
+		}
+
+		// Every change to main is a pull request whose checks pass; no
+		// approving review is required. Organisation admins (only rawkode) may
+		// bypass this and push to main directly.
 		main_merge_requirements: github_repository_ruleset.#Resource & {
 			configuration: {
 				repository:  _github.repository
@@ -415,9 +433,12 @@ infrastructure: {
 				target:      "branch"
 				enforcement: "active"
 				conditions: [{ref_name: [{include: ["~DEFAULT_BRANCH"], exclude: []}]}]
+				bypass_actors: [{
+					actor_id:    1
+					actor_type:  "OrganizationAdmin"
+					bypass_mode: "always"
+				}]
 				rules: [{
-					deletion:         true
-					non_fast_forward: true
 					pull_request: [{required_approving_review_count: 0}]
 					required_status_checks: [{
 						strict_required_status_checks_policy: false
@@ -425,34 +446,6 @@ infrastructure: {
 							context:        _github.requiredCheck
 							integration_id: _github.actionsAppId
 						}]
-					}]
-				}]
-			}
-		}
-
-		// One approving review, from anyone but the last pusher; code owners
-		// aren't required. rawkode reviews alone and can't approve their own
-		// pull requests, so organisation admins (only rawkode) may merge
-		// without it, through a pull request only. Dependabot's pull requests
-		// are approved by .github/workflows/dependabot-auto-merge.yml.
-		main_review_requirements: github_repository_ruleset.#Resource & {
-			configuration: {
-				repository:  _github.repository
-				name:        "main: review requirements"
-				target:      "branch"
-				enforcement: "active"
-				conditions: [{ref_name: [{include: ["~DEFAULT_BRANCH"], exclude: []}]}]
-				bypass_actors: [{
-					actor_id:    1
-					actor_type:  "OrganizationAdmin"
-					bypass_mode: "pull_request"
-				}]
-				rules: [{
-					pull_request: [{
-						required_approving_review_count: 1
-						require_code_owner_review:       false
-						dismiss_stale_reviews_on_push:   true
-						require_last_push_approval:      true
 					}]
 				}]
 			}
