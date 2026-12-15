@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	addRealtimeKitParticipant,
+	createRealtimeKitMeeting,
 	createLegacyRealtimeKitCustomParticipantId,
 	createRealtimeKitCustomParticipantId,
 	findRealtimeKitParticipantByCustomId,
@@ -136,6 +137,41 @@ describe("RealtimeKit participant identity", () => {
 				role: "host",
 			}),
 		).toBe("studio:host:rawkode");
+	});
+});
+
+describe("RealtimeKit meeting provider operations", () => {
+	it("creates a meeting with a recording prefix RealtimeKit accepts", async () => {
+		const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			expect(String(input)).toBe(
+				"https://api.cloudflare.com/client/v4/accounts/account-1/realtime/kit/app-1/meetings",
+			);
+			const body = JSON.parse(String(init?.body));
+			expect(body).toEqual({
+				title: "Rawkode Live",
+				record_on_start: false,
+				recording_config: { file_name_prefix: "studio-rawkode-live-abc12345" },
+			});
+			expect(body.recording_config.file_name_prefix).toMatch(/^[-\w\s]+$/);
+			return new Response(
+				JSON.stringify({
+					data: { id: "meeting-1", record_on_start: false, title: "Rawkode Live" },
+					success: true,
+				}),
+			);
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		await expect(
+			createRealtimeKitMeeting(config, {
+				sessionId: "rawkode-live-abc12345",
+				title: "Rawkode Live",
+			}),
+		).resolves.toEqual({
+			id: "meeting-1",
+			recordOnStart: false,
+			title: "Rawkode Live",
+		});
 	});
 });
 
