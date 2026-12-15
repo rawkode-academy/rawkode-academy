@@ -599,6 +599,11 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_clipboard_status(uint64_t ptr
 uint64_t uniffi_dern_mobile_fn_method_dernclient_copy_item_field(uint64_t ptr, RustBuffer vault, RustBuffer item, RustBuffer field
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_ITEM_SECTION_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_ITEM_SECTION_FIELD
+uint64_t uniffi_dern_mobile_fn_method_dernclient_copy_item_section_field(uint64_t ptr, RustBuffer vault, RustBuffer item, uint32_t section, uint32_t field
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_PUBLIC
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_COPY_PUBLIC
 uint64_t uniffi_dern_mobile_fn_method_dernclient_copy_public(uint64_t ptr, RustBuffer value
@@ -1992,6 +1997,12 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_clipboard_status(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_ITEM_FIELD
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_ITEM_FIELD
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_copy_item_field(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_ITEM_SECTION_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_COPY_ITEM_SECTION_FIELD
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_copy_item_section_field(void
     
 );
 #endif
