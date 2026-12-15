@@ -68,6 +68,20 @@ export const delegatesToRust = (line, next = '') => {
   return bindingCall.test(body) && !/[;]/.test(body)
 }
 
+// Test fakes that override a client's one-time code call with a canned
+// answer and compute nothing. Each entry names one file and the exact
+// declaration line, so an edit to the line is checked again.
+const fakes = new Map([
+  [
+    'apps/android/platform/src/testUniffi/kotlin/academy/rawkode/dern/autofill/SheetReleaseTest.kt',
+    'override suspend fun totpCode(vault: String, item: String): TotpCode = onTotpCode()',
+  ],
+])
+const isFake = (path, finding) => {
+  const line = fakes.get(path.split(sep).join('/'))
+  return line !== undefined && finding.endsWith(`: a TOTP or HOTP function: ${line}`)
+}
+
 // Every forbidden line in `text`, with its line number.
 export const findings = text => {
   const lines = text.split('\n')
@@ -84,7 +98,9 @@ for (const [platform, spec] of Object.entries(platforms)) {
     const files = sources(spec)
     assert.ok(files.length > 0, `expected ${platform} sources`)
     const found = files.flatMap(path =>
-      findings(readFileSync(path, 'utf8')).map(finding => `${relative(root, path)}:${finding}`))
+      findings(readFileSync(path, 'utf8'))
+        .filter(finding => !isFake(relative(root, path), finding))
+        .map(finding => `${relative(root, path)}:${finding}`))
     assert.deepEqual(found, [], 'call the Rust export instead:\n' + found.join('\n'))
   })
 }

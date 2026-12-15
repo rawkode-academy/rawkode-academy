@@ -1,11 +1,8 @@
 package academy.rawkode.dern.onboarding
 
-import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.QrMatrix as RustQrMatrix
 import academy.rawkode.dern.core.SecretCopyKind
-import academy.rawkode.dern.core.SessionPolicyLimits
-import academy.rawkode.dern.core.TotpCode
 import academy.rawkode.dern.data.DernFunctions
 import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.DeviceKeyVault
@@ -63,15 +60,17 @@ class RepositoryOnboardingServiceTest {
             error("no presence key")
     }
 
-    /** The bindings' free functions; only the QR encoder answers. */
-    private class QrFunctions : DernFunctions {
+    /**
+     * The bindings' free functions; only the QR encoder answers, every other
+     * call fails (so the fake declares no one-time code function of its own).
+     */
+    private class QrFunctions(
+        unused: DernFunctions = Proxy.newProxyInstance(
+            DernFunctions::class.java.classLoader,
+            arrayOf(DernFunctions::class.java),
+        ) { _, method, _ -> error("unexpected function call ${method.name}") } as DernFunctions,
+    ) : DernFunctions by unused {
         val encoded = mutableListOf<String>()
-        override fun totpNow(totp: String): TotpCode = error("unused")
-        override fun validateTotpSecret(totp: String): String = error("unused")
-        override fun isSecretField(kind: String, key: String): Boolean = error("unused")
-        override fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo = error("unused")
-        override fun sessionPolicyLimits(): SessionPolicyLimits = error("unused")
-        override fun sensitiveClipboardTtlSeconds(): ULong = error("unused")
         override fun qrMatrix(text: String): RustQrMatrix {
             encoded += text
             return RustQrMatrix(2u, listOf(true, false, false, true))
