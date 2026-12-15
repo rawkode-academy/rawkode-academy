@@ -2,8 +2,11 @@ package academy.rawkode.dern.ui.secure
 
 import android.os.Build
 import android.view.View
+import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.platform.LocalView
@@ -31,12 +34,33 @@ fun hardenWindow(window: Window, captureAllowed: Boolean) {
  * (tapjacking), keeps the view tree out of autofill (Dern never fills
  * itself or offers its fields to another provider), and on API 34+ lets only
  * accessibility tools (TalkBack, Switch Access) read it.
+ *
+ * The view flag covers views and the events they send, but Compose sends
+ * its semantics nodes' events itself and overwrites their flag with the
+ * node's own `isSensitiveData`, which is false almost everywhere. A view
+ * group therefore also marks every event that passes up through it.
  */
 fun hardenView(view: View) {
     view.filterTouchesWhenObscured = true
     view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
         view.setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
+        // Never replaces a delegate the view already has (Compose's own).
+        if (view is ViewGroup && view.accessibilityDelegate == null) {
+            view.accessibilityDelegate = SensitiveAccessibilityEvents
+        }
+    }
+}
+
+/**
+ * Marks every accessibility event a descendant sends as data sensitive, so
+ * the system delivers it only to accessibility tools.
+ */
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+internal object SensitiveAccessibilityEvents : View.AccessibilityDelegate() {
+    override fun onRequestSendAccessibilityEvent(host: ViewGroup, child: View, event: AccessibilityEvent): Boolean {
+        event.setAccessibilityDataSensitive(true)
+        return super.onRequestSendAccessibilityEvent(host, child, event)
     }
 }
 

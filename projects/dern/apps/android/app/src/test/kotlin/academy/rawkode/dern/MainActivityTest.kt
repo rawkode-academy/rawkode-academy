@@ -12,6 +12,7 @@ import academy.rawkode.dern.root.TestRootApplication
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.secure.PRIVACY_SHIELD_LABEL
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
@@ -20,6 +21,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeProvider
+import android.view.accessibility.AccessibilityRecord
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
@@ -36,6 +41,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -129,16 +135,51 @@ class MainActivityTest {
         }
     }
 
+    /**
+     * Compose reports its semantics tree as virtual nodes of one host view.
+     * Their node infos carry only Compose's own `isSensitiveData` (the lock
+     * screen's comes back unflagged): the framework gates them by the host
+     * view's flag (a sensitive root is withheld from services that are not
+     * accessibility tools). Compose also sends their events itself and sets
+     * the event's flag from the node alone, so hardenView marks every event
+     * on its way up; without that, each of these events reached any service.
+     */
     @Test
     @Config(sdk = [34, 35])
     fun onlyAccessibilityToolsMayReadTheWindow() {
+        // Compose sends virtual-node events only while a service explores by touch.
+        val accessibility = application.getSystemService(AccessibilityManager::class.java)
+        shadowOf(accessibility).setEnabled(true)
+        shadowOf(accessibility).setTouchExplorationEnabled(true)
+        shadowOf(accessibility).setEnabledAccessibilityServiceList(listOf(AccessibilityServiceInfo()))
         val activity = launch(DeviceStatus.LOCKED).activity()
-        val composeView = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+        val composeView = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup
 
         assertTrue(activity.window.decorView.isAccessibilityDataSensitive)
         assertTrue(composeView.isAccessibilityDataSensitive)
-        // The Compose root's node, which its virtual nodes are reported under.
         assertTrue(composeView.createAccessibilityNodeInfo().isAccessibilityDataSensitive)
+
+        val host = composeView.getChildAt(0)
+        assertTrue("the virtual nodes' host", host.isAccessibilityDataSensitive)
+        val lockScreen = (host as RootForTest).semanticsOwner.getAllSemanticsNodes(mergingEnabled = false)
+            .single { it.config.getOrNull(SemanticsProperties.TestTag) == RootTags.LOCK_SCREEN }
+        assertNotNull(
+            "the lock screen is a virtual node of the host",
+            host.accessibilityNodeProvider?.createAccessibilityNodeInfo(lockScreen.id),
+        )
+
+        val events = shadowOf(accessibility).sentAccessibilityEvents
+        assertTrue("Compose sent events for its virtual nodes", events.any { virtualSourceOf(it) != null })
+        for (event in events) {
+            assertTrue("$event is for accessibility tools only", event.isAccessibilityDataSensitive)
+        }
+    }
+
+    /** The virtual descendant an event came from, or `null` when it came from a view itself. */
+    private fun virtualSourceOf(event: AccessibilityEvent): Int? {
+        val sourceNodeId = AccessibilityRecord::class.java.getMethod("getSourceNodeId").invoke(event) as Long
+        val virtualDescendant = (sourceNodeId ushr 32).toInt()
+        return virtualDescendant.takeIf { it != AccessibilityNodeProvider.HOST_VIEW_ID && it != -1 }
     }
 
     @Test
