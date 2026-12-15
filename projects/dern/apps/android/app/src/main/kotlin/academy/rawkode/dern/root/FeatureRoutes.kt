@@ -1,5 +1,6 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.feature.generator.GeneratorRoute
 import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
 import academy.rawkode.dern.feature.vaults.VaultsNavigator
@@ -23,6 +24,7 @@ typealias RouteContent = @Composable (route: DernRoute, session: SessionHolder) 
 internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, dependencies: RootDependencies) {
     val vaults = dependencies.vaults
     val watchtower = dependencies.watchtowerAudits
+    val generator = dependencies.generator
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
         vaults != null && route == DernRoute.Vaults -> VaultsHomeRoute(vaults, navigator)
@@ -32,6 +34,7 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
             lock = dependencies.lockController,
             onOpenItem = { vault, item -> session.open(DernRoute.Item(vault, item)) },
         )
+        generator != null && route == DernRoute.Generator -> GeneratorRoute(generator)
         else -> PlaceholderRouteScreen(route)
     }
 }

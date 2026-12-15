@@ -32,6 +32,9 @@ import academy.rawkode.dern.data.RustSensitiveClipboard
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.WatchtowerAudits
 import academy.rawkode.dern.data.WebsiteIcons
+import academy.rawkode.dern.feature.generator.GeneratorDependencies
+import academy.rawkode.dern.feature.generator.PreferencesGeneratorDefaults
+import academy.rawkode.dern.feature.generator.RepositoryGeneratorSource
 import academy.rawkode.dern.feature.vaults.PreferencesContactCardLinkStore
 import academy.rawkode.dern.feature.vaults.RepositoryVaultsSource
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
@@ -149,6 +152,14 @@ class AppContainer(application: DernApplication) : RootDependencies {
         contactPicker = contactPicker,
         contactCardLinks = PreferencesContactCardLinkStore(preferences),
         websiteIcon = { vault, item -> websiteIcons.icon(vault, item) },
+    )
+
+    /** The generator tab: Rust generates and measures, the defaults live in the preferences. */
+    override val generator = GeneratorDependencies(
+        source = RepositoryGeneratorSource(repository),
+        defaults = PreferencesGeneratorDefaults(preferences),
+        clipboard = sensitiveClipboard,
+        lockEpoch = lockController.lockEpoch,
     )
 
     /** The presence key whose signatures Rust turns into re-authentication tickets. */

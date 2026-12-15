@@ -1,5 +1,6 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
 import academy.rawkode.dern.ui.secure.SessionActivity

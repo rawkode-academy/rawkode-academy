@@ -52,6 +52,7 @@ dependencies {
     implementation(project(":feature:lock"))
     implementation(project(":feature:vaults"))
     implementation(project(":feature:watchtower"))
+    implementation(project(":feature:generator"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     // The sign-in launcher's Custom Tabs.

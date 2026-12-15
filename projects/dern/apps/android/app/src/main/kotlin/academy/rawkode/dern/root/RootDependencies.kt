@@ -9,6 +9,7 @@ import academy.rawkode.dern.data.WatchtowerAudits
 import academy.rawkode.dern.onboarding.OnboardingService
 import academy.rawkode.dern.feature.lock.UnlockSource
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
+import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.data.SessionActivity
 import android.content.Context
@@ -93,6 +94,10 @@ interface RootDependencies {
 
     /** The Watchtower audit for its screen; `null` shows the placeholder. */
     val watchtowerAudits: WatchtowerAudits?
+        get() = null
+
+    /** What the generator tab needs; `null` shows its placeholder. */
+    val generator: GeneratorDependencies?
         get() = null
 
     /** An application that supplies its own dependencies, as tests do. */
