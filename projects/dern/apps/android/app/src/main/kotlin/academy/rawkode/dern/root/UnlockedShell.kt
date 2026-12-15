@@ -60,7 +60,7 @@ internal fun UnlockedShell(
     onLock: () -> Unit,
     onSignInAgain: (() -> Unit)? = null,
     banner: @Composable () -> Unit = {},
-    routeContent: @Composable (DernRoute) -> Unit = { PlaceholderRouteScreen(it) },
+    routeContent: RouteContent = { route, _ -> PlaceholderRouteScreen(route) },
 ) {
     val snackbars = remember(session) { SnackbarHostState() }
     val currentTab = DernTab.of(session.backStack.firstOrNull())
@@ -107,7 +107,7 @@ internal fun UnlockedShell(
                         backStack = session.backStack,
                         onBack = { session.back() },
                         entryDecorators = listOf(rememberSessionEntryDecorator(session)),
-                        entryProvider = { route -> NavEntry(route) { routeContent(it) } },
+                        entryProvider = { route -> NavEntry(route) { routeContent(it, session) } },
                     )
                 }
             }
@@ -137,21 +137,6 @@ internal fun SessionExpiredBanner(onSignInAgain: (() -> Unit)?) {
                 TextButton(onClick = onSignInAgain) { Text("Sign in again") }
             }
         }
-    }
-}
-
-/** A placeholder for [route], until its feature screen is built. */
-@Composable
-internal fun PlaceholderRouteScreen(route: DernRoute) {
-    when (route) {
-        DernRoute.Vaults -> RootPlaceholder("Vaults", "Your vaults appear here.")
-        DernRoute.Watchtower -> RootPlaceholder("Watchtower", "Weak, reused and exposed passwords appear here.")
-        DernRoute.Generator -> RootPlaceholder("Generator", "Generate passwords and passphrases here.")
-        DernRoute.Settings -> RootPlaceholder("Settings", "Account, security and appearance settings appear here.")
-        is DernRoute.VaultItems -> RootPlaceholder("Items", "This vault's items appear here.")
-        is DernRoute.Item -> RootPlaceholder("Item", "The item's details appear here.")
-        is DernRoute.NewItem -> RootPlaceholder("New item", "The item editor appears here.")
-        DernRoute.Import -> RootPlaceholder("Import & Backup", "Import from 1Password and other managers here.")
     }
 }
 

@@ -5,6 +5,7 @@ import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.SignInState
+import academy.rawkode.dern.data.WatchtowerAudits
 import academy.rawkode.dern.onboarding.OnboardingService
 import academy.rawkode.dern.feature.lock.UnlockSource
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
@@ -88,6 +89,10 @@ interface RootDependencies {
 
     /** What the vaults screens read and change; `null` shows placeholders instead. */
     val vaults: VaultsDependencies?
+        get() = null
+
+    /** The Watchtower audit for its screen; `null` shows the placeholder. */
+    val watchtowerAudits: WatchtowerAudits?
         get() = null
 
     /** An application that supplies its own dependencies, as tests do. */

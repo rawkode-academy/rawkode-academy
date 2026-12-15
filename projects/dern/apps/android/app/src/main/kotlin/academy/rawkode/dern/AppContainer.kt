@@ -30,6 +30,7 @@ import academy.rawkode.dern.data.PreferencesStore
 import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.RustSensitiveClipboard
 import academy.rawkode.dern.data.SensitiveClipboard
+import academy.rawkode.dern.data.WatchtowerAudits
 import academy.rawkode.dern.data.WebsiteIcons
 import academy.rawkode.dern.feature.vaults.PreferencesContactCardLinkStore
 import academy.rawkode.dern.feature.vaults.RepositoryVaultsSource
@@ -126,6 +127,9 @@ class AppContainer(application: DernApplication) : RootDependencies {
         recovery = AccountRecoveryCeremonies(activityHost),
         approvals = approvals,
     )
+
+    /** The Watchtower audit; Rust keeps its breach check off until the user turns it on. */
+    override val watchtowerAudits: WatchtowerAudits = repository
 
     /** The only copy API: Rust decides what is a secret and when it is wiped. */
     override val sensitiveClipboard: SensitiveClipboard =

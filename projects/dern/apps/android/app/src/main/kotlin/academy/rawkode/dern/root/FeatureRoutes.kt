@@ -4,20 +4,34 @@ import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
 import academy.rawkode.dern.feature.vaults.VaultsNavigator
 import academy.rawkode.dern.ui.navigation.DernRoute
+import academy.rawkode.dern.watchtower.WatchtowerRoute
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+
+/** The screen the unlocked graph shows for a route of [session]'s back stack. */
+typealias RouteContent = @Composable (route: DernRoute, session: SessionHolder) -> Unit
 
 /**
  * Draws [route] with its feature's screen, or a placeholder while that
  * feature is not built or [dependencies] do not provide it (tests).
+ *
+ * Every screen runs inside the route's session-scoped ViewModel store, and
+ * cross-feature navigation pushes a route key onto [SessionHolder.backStack]:
+ * features never depend on each other.
  */
 @Composable
 internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, dependencies: RootDependencies) {
     val vaults = dependencies.vaults
+    val watchtower = dependencies.watchtowerAudits
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
         vaults != null && route == DernRoute.Vaults -> VaultsHomeRoute(vaults, navigator)
         vaults != null && route is DernRoute.VaultItems -> VaultItemsRoute(route.vault, vaults, navigator)
+        watchtower != null && route == DernRoute.Watchtower -> WatchtowerRoute(
+            audits = watchtower,
+            lock = dependencies.lockController,
+            onOpenItem = { vault, item -> session.open(DernRoute.Item(vault, item)) },
+        )
         else -> PlaceholderRouteScreen(route)
     }
 }
@@ -34,5 +48,20 @@ internal class SessionVaultsNavigator(private val session: SessionHolder) : Vaul
 
     override fun onSessionExpired() {
         if (session.isActive) session.sessionExpired = true
+    }
+}
+
+/** A placeholder for [route], until its feature screen is built. */
+@Composable
+internal fun PlaceholderRouteScreen(route: DernRoute) {
+    when (route) {
+        DernRoute.Vaults -> RootPlaceholder("Vaults", "Your vaults appear here.")
+        DernRoute.Watchtower -> RootPlaceholder("Watchtower", "Weak, reused and exposed passwords appear here.")
+        DernRoute.Generator -> RootPlaceholder("Generator", "Generate passwords and passphrases here.")
+        DernRoute.Settings -> RootPlaceholder("Settings", "Account, security and appearance settings appear here.")
+        is DernRoute.VaultItems -> RootPlaceholder("Items", "This vault's items appear here.")
+        is DernRoute.Item -> RootPlaceholder("Item", "The item's details appear here.")
+        is DernRoute.NewItem -> RootPlaceholder("New item", "The item editor appears here.")
+        DernRoute.Import -> RootPlaceholder("Import & Backup", "Import from 1Password and other managers here.")
     }
 }
