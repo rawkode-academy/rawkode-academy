@@ -1,6 +1,6 @@
 package academy.rawkode.dern.data
 
-import academy.rawkode.dern.core.Protection
+import academy.rawkode.dern.core.ReauthTicket
 import academy.rawkode.dern.core.SessionPolicy
 import academy.rawkode.dern.security.SecretInput
 
@@ -10,10 +10,11 @@ interface SessionPolicyStore {
     suspend fun sessionPolicy(): SessionPolicy
 
     /**
-     * Seals [policy]. Rust refuses a looser one without [reauthentication]
-     * and checks that proof itself; it returns the policy as clamped.
+     * Seals [policy]. Rust refuses a looser one without [reauthentication],
+     * a [academy.rawkode.dern.core.ReauthScope.LOOSEN_POLICY] ticket it
+     * redeems itself; it returns the policy as clamped.
      */
-    suspend fun setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?): SessionPolicy
+    suspend fun setSessionPolicy(policy: SessionPolicy, reauthentication: ReauthTicket?): SessionPolicy
 }
 
 /**
@@ -22,7 +23,7 @@ interface SessionPolicyStore {
  * - a shorter (or the same) idle timeout applies at once;
  * - a longer one runs [ProtectionProvider.withReauthentication] for
  *   [ReauthenticationScope.LoosenPolicy] first (D7) and hands Rust the
- *   proof, which Rust checks against the wrong-secret limit.
+ *   single-use ticket it issued for that scope.
  *
  * The background grace is kept as it is: raising the idle timeout never
  * lengthens how long the app stays unlocked in the background.
@@ -51,8 +52,8 @@ class SessionPolicySettings(
             passphrase?.wipe()
             return store.setSessionPolicy(requested, null)
         }
-        return protection.withReauthentication(ReauthenticationScope.LoosenPolicy, passphrase) { proof ->
-            store.setSessionPolicy(requested, proof)
+        return protection.withReauthentication(ReauthenticationScope.LoosenPolicy, passphrase) { ticket ->
+            store.setSessionPolicy(requested, ticket)
         }
     }
 

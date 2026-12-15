@@ -12,6 +12,9 @@ import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.LockListener
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.Protection
+import academy.rawkode.dern.core.ReauthProof
+import academy.rawkode.dern.core.ReauthScope
+import academy.rawkode.dern.core.ReauthTicket
 import academy.rawkode.dern.core.SessionConfiguration
 import academy.rawkode.dern.core.SessionProcess
 import academy.rawkode.dern.core.UnlockOrigin
@@ -201,30 +204,57 @@ class RealCoreRepositoryTest {
         assertEquals("Example", runBlocking { repository.item("at:space/vault", "Example") }.name)
     }
 
+    /** A device-key keyring whose key and presence key are always at hand: no prompt is ever refused. */
+    private class AlwaysPresent : DeviceKeyVault, PresenceSigner {
+        val signed = mutableListOf<ByteArray>()
+        override val stored = true
+        override val available = true
+        override val strongBiometricAvailable = true
+        override val biometricOnly = false
+        override suspend fun create(biometricOnly: Boolean): StagedDeviceKey = error("no new key expected")
+        override suspend fun unwrap(purpose: UnlockPurpose): ByteArray = ByteArray(32) { 1 }
+        override fun deleteStoredKey() {}
+        override suspend fun publicKey(biometricOnly: Boolean) = PresencePublicKey(ByteArray(65) { 4 }, created = false)
+        override suspend fun sign(biometricOnly: Boolean, purpose: UnlockPurpose, message: ByteArray): ByteArray =
+            message.copyOf().also { signed += it }
+    }
+
     @Test
-    fun rustChecksTheClientGatedPassphraseAndRefusesWithoutAnUnlockedKeyring() {
+    fun rustRefusesEveryGatedOperationWithoutAnUnlockedKeyring() {
         val (repository, _) = repository(client)
-        val vault = object : DeviceKeyVault {
-            override val stored = false
-            override val available = false
-            override val strongBiometricAvailable = false
-            override suspend fun create(biometricOnly: Boolean): StagedDeviceKey = error("no prompt expected")
-            override suspend fun unwrap(purpose: UnlockPurpose): ByteArray = error("no prompt expected")
-            override fun deleteStoredKey() {}
-        }
-        val protection = ProtectionProvider(vault, repository)
-        val characters = "correct horse battery".toCharArray()
-        var ran = false
-        try {
-            runBlocking {
-                protection.withReauthentication(ReauthenticationScope.DeletePasskey, SecretInput.adopt(characters)) {
-                    ran = true
+        val present = AlwaysPresent()
+        val protection = ProtectionProvider(present, present, repository)
+        for (scope in ReauthenticationScope.entries) {
+            val characters = "correct horse battery".toCharArray()
+            var ran = false
+            try {
+                runBlocking {
+                    protection.withReauthentication(scope, SecretInput.adopt(characters), acknowledgedRisk = true) {
+                        ran = true
+                    }
                 }
+                fail("expected Locked for $scope")
+            } catch (_: DernFailure.Locked) {
+                assertTrue("$scope never ran", !ran)
+                assertTrue("the passphrase was wiped", characters.all { it == '\u0000' })
             }
-            fail("expected Locked")
-        } catch (_: DernFailure.Locked) {
-            assertTrue("the gated operation never ran", !ran)
-            assertTrue("the passphrase was wiped", characters.all { it == '\u0000' })
+        }
+        assertTrue("nothing was signed: Rust issued no challenge", present.signed.isEmpty())
+    }
+
+    @Test
+    fun rustRefusesATicketItNeverIssued() {
+        val (repository, _) = repository(client)
+        val forged = ReauthTicket(ByteArray(32) { 7 }, ReauthScope.EXPORT)
+        try {
+            runBlocking { repository.exportPlaintext("csv", forged) }
+            fail("a forged ticket must be refused")
+        } catch (_: DernFailure) {
+        }
+        try {
+            runBlocking { repository.completeReauthentication(ByteArray(32) { 2 }, ReauthProof.PresenceSignature(ByteArray(64))) }
+            fail("a proof for a challenge Rust never issued must be refused")
+        } catch (_: DernFailure) {
         }
     }
 

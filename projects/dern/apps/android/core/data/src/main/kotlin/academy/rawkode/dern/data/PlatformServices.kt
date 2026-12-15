@@ -116,11 +116,44 @@ interface DeviceKeyVault : DeviceKeyStorage {
     /** Whether a class 3 biometric is enrolled, which a biometric-only key needs. */
     val strongBiometricAvailable: Boolean
 
+    /** Whether the stored key is bound to strong biometrics only; its presence key must be too. */
+    val biometricOnly: Boolean
+
     /** Creates and seals a new key; the prompt confirms the user. */
     suspend fun create(biometricOnly: Boolean): StagedDeviceKey
 
     /** Unwraps the stored key after a prompt that names [purpose]. */
     suspend fun unwrap(purpose: UnlockPurpose): ByteArray
+}
+
+/** The public half of this device's presence key. */
+class PresencePublicKey(
+    /** The X.509 `SubjectPublicKeyInfo` Rust seals in the keyring. */
+    val encoded: ByteArray,
+    /** True when the key was made by this call, so the keyring cannot hold it yet. */
+    val created: Boolean,
+)
+
+/** The presence key is gone or the platform invalidated it: it needs a new enrolment. */
+class PresenceKeyInvalidated(message: String) : Exception(message)
+
+/**
+ * The device's presence key (WP-C4): an auth-bound hardware key whose
+ * signature over a re-authentication challenge proves to Rust that a person
+ * was at the device just now. Every [sign] shows a fresh system prompt;
+ * nothing is cached. The key follows the device key's binding: strong
+ * biometrics only when the device key is [biometricOnly].
+ */
+interface PresenceSigner {
+    /** The presence key's public half, made without a prompt when none exists. */
+    suspend fun publicKey(biometricOnly: Boolean): PresencePublicKey
+
+    /**
+     * Signs [message], exactly the bytes Rust gave, after a prompt that
+     * names [purpose]. Throws [PresenceKeyInvalidated] when the key needs a
+     * new enrolment.
+     */
+    suspend fun sign(biometricOnly: Boolean, purpose: UnlockPurpose, message: ByteArray): ByteArray
 }
 
 /** One passkey ceremony with Credential Manager, bound to the current activity. */

@@ -31,6 +31,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -123,6 +127,7 @@ class RealCoreSessionTest {
         override val stored = true
         override val available = true
         override val strongBiometricAvailable = true
+        override val biometricOnly = false
         val prompts = mutableListOf<UnlockPurpose>()
 
         override suspend fun create(biometricOnly: Boolean): StagedDeviceKey = error("not used")
@@ -133,6 +138,35 @@ class RealCoreSessionTest {
         }
 
         override fun deleteStoredKey() {}
+    }
+
+    /** A software P-256 presence key, made on first use as the Keystore would make it. */
+    private class FixturePresenceSigner : PresenceSigner {
+        private val keyPair: KeyPair = KeyPairGenerator.getInstance("EC")
+            .apply { initialize(ECGenParameterSpec("secp256r1")) }
+            .generateKeyPair()
+        private var created = true
+        val prompts = mutableListOf<UnlockPurpose>()
+
+        override suspend fun publicKey(biometricOnly: Boolean): PresencePublicKey =
+            PresencePublicKey(keyPair.public.encoded, created).also { created = false }
+
+        override suspend fun sign(biometricOnly: Boolean, purpose: UnlockPurpose, message: ByteArray): ByteArray {
+            prompts += purpose
+            return Signature.getInstance("SHA256withECDSA").run {
+                initSign(keyPair.private)
+                update(message)
+                sign()
+            }
+        }
+    }
+
+    /** Sets [policy] with a fresh [ReauthenticationScope.LoosenPolicy] ticket from Rust. */
+    private fun loosen(repository: DernRepository, policy: SessionPolicy): SessionPolicy = runBlocking {
+        ProtectionProvider(FixtureVault(), FixturePresenceSigner(), repository)
+            .withReauthentication(ReauthenticationScope.LoosenPolicy, null) { ticket ->
+                repository.setSessionPolicy(policy, ticket)
+            }
     }
 
     private fun state() = runBlocking { client.sessionState() }
@@ -153,11 +187,11 @@ class RealCoreSessionTest {
     fun theBackgroundLockIsNeverLaterThanFiveMinutesEvenWithAHalfHourIdleTimeout() {
         val (repository, _) = repository()
         runBlocking { repository.unlock(deviceKey()) }
-        val vault = FixtureVault()
-        val settings = SessionPolicySettings(repository, ProtectionProvider(vault, repository))
+        val signer = FixturePresenceSigner()
+        val settings = SessionPolicySettings(repository, ProtectionProvider(FixtureVault(), signer, repository))
         runBlocking { settings.setIdleTimeout(1800uL, null) }
         assertEquals(SessionPolicy(1800uL, 0uL), runBlocking { repository.sessionPolicy() })
-        assertEquals(listOf<UnlockPurpose>(UnlockPurpose.Reauthenticate(ReauthenticationScope.LoosenPolicy)), vault.prompts)
+        assertEquals(listOf<UnlockPurpose>(UnlockPurpose.Reauthenticate(ReauthenticationScope.LoosenPolicy)), signer.prompts)
 
         runBlocking { client.appBackgrounded() }
 
@@ -171,7 +205,7 @@ class RealCoreSessionTest {
     fun theOptInGraceIsCountedFromBackgroundingAndCappedAtFiveMinutesHere() {
         val (repository, _) = repository()
         runBlocking { repository.unlock(deviceKey()) }
-        runBlocking { repository.setSessionPolicy(SessionPolicy(1800uL, 300uL), deviceKey()) }
+        loosen(repository, SessionPolicy(1800uL, 300uL))
 
         runBlocking { client.appBackgrounded() }
 
@@ -184,7 +218,7 @@ class RealCoreSessionTest {
     fun aBackgroundTripDoesNotExtendTheDeadline() {
         val (repository, _) = repository()
         runBlocking { repository.unlock(deviceKey()) }
-        runBlocking { repository.setSessionPolicy(SessionPolicy(300uL, 300uL), deviceKey()) }
+        loosen(repository, SessionPolicy(300uL, 300uL))
         val deadline = state().nextWakeBootSecs
         assertNotNull(deadline)
 

@@ -1,7 +1,11 @@
 package academy.rawkode.dern.data
 
+import academy.rawkode.dern.core.AccountInfo
 import academy.rawkode.dern.core.Protection
+import academy.rawkode.dern.core.ReauthChallenge
+import academy.rawkode.dern.core.ReauthProof
 import academy.rawkode.dern.core.ReauthScope
+import academy.rawkode.dern.core.ReauthTicket
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.CancellationException
@@ -26,20 +30,17 @@ sealed interface ProtectionChoice {
 
 /**
  * Operations that need a fresh proof that the user is present (§7 of the
- * Android design). [title] names the operation in the system prompt, so
- * the user sees what a biometric or screen-lock check authorises.
+ * Android design, S10). Each takes a Rust re-authentication ticket for
+ * [rustScope] (WP-C4): Rust checks the proof, so no operation is gated in
+ * Kotlin alone. [title] names the operation in the system prompt, so the
+ * user sees what a biometric or screen-lock check authorises.
  *
- * @property rustScope the scope of the Rust re-authentication ticket the
- *   operation will take (WP-C4 adoption).
- * @property clientGated true while Rust does not check this operation's
- *   proof itself (D7, S10): the proof is checked here before the call.
- * @property needsRiskAcknowledgement true when Rust also needs the user to
- *   acknowledge the export's risk (`acknowledgedRisk`).
+ * @property needsRiskAcknowledgement true when the user must acknowledge
+ *   the export's risk first; Rust binds it to the ticket's challenge.
  */
 enum class ReauthenticationScope(
     val title: String,
     val rustScope: ReauthScope,
-    val clientGated: Boolean = false,
     val needsRiskAcknowledgement: Boolean = false,
 ) {
     /** A plaintext export of every item. */
@@ -58,10 +59,16 @@ enum class ReauthenticationScope(
     ChangeProtection("Change how Dern unlocks", ReauthScope.CHANGE_PROTECTION),
 
     /** Sponsoring a new device into the account. */
-    AddDevice("Add a device", ReauthScope.ADD_DEVICE, clientGated = true),
+    AddDevice("Add a device", ReauthScope.ADD_DEVICE),
+
+    /** Granting someone the owner role of a vault or item. */
+    GrantOwner("Make someone an owner", ReauthScope.GRANT_OWNER),
+
+    /** Pinning another account's trust anchor. */
+    ConfirmAccount("Trust an account", ReauthScope.CONFIRM_ACCOUNT),
 
     /** Deleting a passkey. */
-    DeletePasskey("Delete a passkey", ReauthScope.DELETE_PASSKEY, clientGated = true),
+    DeletePasskey("Delete a passkey", ReauthScope.DELETE_PASSKEY),
 
     /** A longer idle timeout or a looser background lock. */
     LoosenPolicy("Keep Dern unlocked longer", ReauthScope.LOOSEN_POLICY),
@@ -123,19 +130,40 @@ interface ReauthenticationAuthority {
     suspend fun unlockMethod(): UnlockMethod?
 
     /**
-     * Has Rust check that [passphrase] opens the keyring of the active
-     * account, counted by the wrong-secret limiter, for [scope]. Throws a
-     * [DernFailure] when it does not.
+     * Opens the keyring with [protection]. With [presencePublicKey], Rust
+     * also seals it as this device's presence key unless it holds it already
+     * (the first unlock after the upgrade, or after the key changed).
      */
-    suspend fun provePassphrase(scope: ReauthScope, passphrase: String)
+    suspend fun unlock(protection: Protection, presencePublicKey: ByteArray? = null): AccountInfo
+
+    /** Asks Rust for a challenge for [scope] on the active account. */
+    suspend fun beginReauthentication(scope: ReauthScope, acknowledgedRisk: Boolean): ReauthChallenge
+
+    /** Answers the challenge [nonce] with [proof]; Rust checks it and returns a single-use ticket. */
+    suspend fun completeReauthentication(nonce: ByteArray, proof: ReauthProof): ReauthTicket
+
+    /** Whether the keyring holds a presence key. */
+    suspend fun presenceKeyEnrolled(): Boolean
+
+    /** Seals [publicKey] as the presence key; [current] must open the keyring. */
+    suspend fun enrolPresenceKey(current: Protection, publicKey: ByteArray)
 }
 
 /**
- * Turns the user's choice or proof into the [Protection] Rust takes, ported
- * from the Flutter dispatcher's `withNewProtection`, `withUnlockProtection`
- * and `withReauthProtection`:
+ * Turns the user's choice or proof into what Rust takes, ported from the
+ * Flutter dispatcher's `withNewProtection`, `withUnlockProtection` and
+ * `withReauthProtection`, and moved to Rust re-authentication tickets
+ * (WP-C4, A31):
+ * - a gated operation gets a single-use ticket Rust issued for its scope,
+ *   never the device key or the passphrase;
+ * - a device-key user proves presence by a new signature over Rust's
+ *   challenge from the auth-bound presence key, behind a prompt that names
+ *   the operation; a passphrase user's passphrase is checked by Rust and
+ *   counted by its wrong-secret limiter;
  * - a device key is unwrapped behind a fresh prompt on every call, never
- *   cached, and its bytes are zeroed when the call returns or throws;
+ *   cached, and its bytes are zeroed when the call returns or throws; it is
+ *   used only to unlock, to seal a new protection and to enrol the presence
+ *   key;
  * - a passphrase becomes a `String` only for the UniFFI call, and its
  *   characters are wiped whatever the result;
  * - a new device key is committed only when the call succeeded, and rolled
@@ -144,6 +172,7 @@ interface ReauthenticationAuthority {
  */
 class ProtectionProvider(
     private val deviceKeys: DeviceKeyVault,
+    private val presence: PresenceSigner,
     private val authority: ReauthenticationAuthority,
 ) {
     /**
@@ -151,7 +180,10 @@ class ProtectionProvider(
      * once [block] returns and rolled back if it throws, or the chosen
      * passphrase. With a device key, [block] is not cancellable: it runs to
      * completion even when the caller is cancelled, which then sees the
-     * cancellation only after the commit or rollback.
+     * cancellation only after the commit or rollback. After a successful
+     * [block] with a device key, the presence key for it is enrolled with
+     * the new key; a failure there is left to the next unlock or
+     * re-authentication, which enrol again.
      */
     suspend fun <T> withNewProtection(choice: ProtectionChoice, block: suspend (Protection) -> T): T =
         when (choice) {
@@ -173,6 +205,7 @@ class ProtectionProvider(
                 withContext(NonCancellable) {
                     try {
                         val result = block(Protection.DeviceKey(staged.key))
+                        enrolPresenceKeyQuietly(Protection.DeviceKey(staged.key), choice.biometricOnly)
                         staged.commit()
                         result
                     } catch (e: Throwable) {
@@ -202,6 +235,19 @@ class ProtectionProvider(
     }
 
     /**
+     * Unlocks the keyring sealed with [method]. A device-key unlock also
+     * enrols this device's presence key with the same prompt, so a keyring
+     * sealed before presence keys existed gets one on its first unlock. A
+     * presence key the Keystore cannot make never stops the unlock: the next
+     * re-authentication enrols one.
+     */
+    suspend fun unlock(method: UnlockMethod, passphrase: SecretInput?): AccountInfo =
+        withUnlockProtection(method, passphrase) { protection ->
+            val presenceKey = if (method == UnlockMethod.DEVICE_KEY) presencePublicKeyOrNull() else null
+            authority.unlock(protection, presenceKey)
+        }
+
+    /**
      * How [withReauthentication] will ask: the screen shows a passphrase
      * field only for [ReauthenticationMethod.Passphrase].
      */
@@ -209,37 +255,115 @@ class ProtectionProvider(
         chooseReauthenticationMethod(currentUnlockMethod(), deviceKeys.stored, passphraseGiven = false)
 
     /**
-     * Runs [block] with a fresh proof that the user is present, for
-     * [scope]: a device key behind a prompt that names the operation, or
-     * [passphrase]. Every call asks again. A [ReauthenticationScope.clientGated]
-     * scope has Rust check the passphrase before [block] runs, because Rust
-     * does not check that operation's proof itself yet.
+     * Runs [block] with a Rust re-authentication ticket for [scope], made
+     * from a fresh proof that the user is present: a presence-key signature
+     * behind a prompt that names the operation, or [passphrase]. Every call
+     * asks again. [acknowledgedRisk] is the user's acknowledgement of an
+     * export's risk, which Rust binds to the ticket; a scope that needs it
+     * is refused without it, before anything is asked. The ticket is good
+     * once, for 60 seconds and until the next lock; its bytes are zeroed
+     * when [block] returns or throws.
      */
     suspend fun <T> withReauthentication(
         scope: ReauthenticationScope,
         passphrase: SecretInput?,
-        block: suspend (Protection) -> T,
+        acknowledgedRisk: Boolean = false,
+        block: suspend (ReauthTicket) -> T,
     ): T {
         try {
+            if (scope.needsRiskAcknowledgement && !acknowledgedRisk) {
+                throw DernFailure.Failed(RISK_TEXT)
+            }
+            val acknowledged = scope.needsRiskAcknowledgement && acknowledgedRisk
             val method = chooseReauthenticationMethod(
                 currentUnlockMethod(),
                 deviceKeys.stored,
                 passphraseGiven = passphrase != null && !passphrase.isEmpty,
             )
-            return when (method) {
+            val ticket = when (method) {
                 ReauthenticationMethod.DeviceKey -> {
                     passphrase?.wipe()
-                    withDeviceKey(UnlockPurpose.Reauthenticate(scope), block)
+                    presenceTicket(scope, acknowledged)
                 }
                 ReauthenticationMethod.Passphrase -> {
                     val text = requirePassphrase(passphrase)
-                    if (scope.clientGated) authority.provePassphrase(scope.rustScope, text)
-                    block(Protection.Passphrase(text))
+                    val challenge = authority.beginReauthentication(scope.rustScope, acknowledged)
+                    authority.completeReauthentication(challenge.nonce, ReauthProof.Passphrase(text))
                 }
+            }
+            try {
+                return block(ticket)
+            } finally {
+                ticket.id.fill(0)
             }
         } finally {
             passphrase?.wipe()
         }
+    }
+
+    /**
+     * A ticket for [scope] from a presence-key signature over Rust's
+     * challenge. The key is enrolled first when the keyring has none or the
+     * Keystore made a new one, behind a device-key prompt (enrolling needs
+     * the unlock secret); a key the platform invalidated is enrolled again
+     * once, then signs a new challenge.
+     */
+    private suspend fun presenceTicket(scope: ReauthenticationScope, acknowledgedRisk: Boolean): ReauthTicket {
+        val biometricOnly = deviceKeys.biometricOnly
+        val purpose = UnlockPurpose.Reauthenticate(scope)
+        val key = deviceKey { presence.publicKey(biometricOnly) }
+        if (key.created || !authority.presenceKeyEnrolled()) enrolPresenceKey(purpose, key.encoded)
+        val signed = try {
+            signChallenge(scope, acknowledgedRisk, biometricOnly)
+        } catch (_: PresenceKeyInvalidated) {
+            val replacement = deviceKey { presence.publicKey(biometricOnly) }
+            enrolPresenceKey(purpose, replacement.encoded)
+            signChallenge(scope, acknowledgedRisk, biometricOnly)
+        }
+        val (challenge, signature) = signed
+        try {
+            return authority.completeReauthentication(challenge.nonce, ReauthProof.PresenceSignature(signature))
+        } finally {
+            signature.fill(0)
+        }
+    }
+
+    /** A new challenge for [scope] and the presence key's signature over exactly its signed message. */
+    private suspend fun signChallenge(
+        scope: ReauthenticationScope,
+        acknowledgedRisk: Boolean,
+        biometricOnly: Boolean,
+    ): Pair<ReauthChallenge, ByteArray> {
+        val challenge = authority.beginReauthentication(scope.rustScope, acknowledgedRisk)
+        val signature = deviceKey {
+            presence.sign(biometricOnly, UnlockPurpose.Reauthenticate(scope), challenge.signedMessage)
+        }
+        return challenge to signature
+    }
+
+    /** Seals [publicKey] as the presence key with the device key, behind a prompt for [purpose]. */
+    private suspend fun enrolPresenceKey(purpose: UnlockPurpose, publicKey: ByteArray) {
+        withDeviceKey(purpose) { protection -> authority.enrolPresenceKey(protection, publicKey) }
+    }
+
+    /** Enrols the presence key with a new device key [protection]; failures are left for later. */
+    private suspend fun enrolPresenceKeyQuietly(protection: Protection.DeviceKey, biometricOnly: Boolean) {
+        try {
+            authority.enrolPresenceKey(protection, presence.publicKey(biometricOnly).encoded)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The next unlock or re-authentication enrols it.
+        }
+    }
+
+    /** The presence key for the stored device key, or `null` when the Keystore cannot make one. */
+    private suspend fun presencePublicKeyOrNull(): ByteArray? = try {
+        presence.publicKey(deviceKeys.biometricOnly).encoded
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 
     private suspend fun currentUnlockMethod(): UnlockMethod? = try {
@@ -278,6 +402,8 @@ class ProtectionProvider(
         throw e
     } catch (e: DernFailure) {
         throw e
+    } catch (e: PresenceKeyInvalidated) {
+        throw e
     } catch (e: IllegalStateException) {
         // The Keystore wrapper's own messages and the system prompt's error
         // text are written for users.
@@ -290,5 +416,6 @@ class ProtectionProvider(
         const val EMPTY_PASSPHRASE_TEXT = "Enter your passphrase."
         const val SHORT_PASSPHRASE_TEXT = "Use a passphrase of at least 8 characters."
         const val DEVICE_KEY_TEXT = "This device could not confirm it is you. Try again."
+        const val RISK_TEXT = "Confirm that you understand the risk of this export first."
     }
 }

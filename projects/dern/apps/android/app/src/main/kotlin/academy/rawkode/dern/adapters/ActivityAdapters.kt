@@ -2,11 +2,16 @@ package academy.rawkode.dern.adapters
 
 import academy.rawkode.dern.AccountRecovery
 import academy.rawkode.dern.AndroidKeystoreWrapper
+import academy.rawkode.dern.AndroidPresenceKey
+import academy.rawkode.dern.PresenceKeyInvalidatedException
 import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DeviceKeyVault
 import academy.rawkode.dern.data.DeviceName
+import academy.rawkode.dern.data.PresenceKeyInvalidated
+import academy.rawkode.dern.data.PresencePublicKey
+import academy.rawkode.dern.data.PresenceSigner
 import academy.rawkode.dern.data.RecoveryCeremonies
 import academy.rawkode.dern.data.RecoveryCeremony
 import academy.rawkode.dern.data.StagedDeviceKey
@@ -16,6 +21,8 @@ import android.content.Context
 import android.os.Build
 import android.provider.Settings
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 
 /**
@@ -94,6 +101,9 @@ class KeystoreDeviceKeyVault(
     override val strongBiometricAvailable: Boolean
         get() = AndroidKeystoreWrapper.isStrongBiometricAvailable(application)
 
+    override val biometricOnly: Boolean
+        get() = AndroidKeystoreWrapper.isStoredBiometricOnly(keyringDir(application))
+
     override suspend fun create(biometricOnly: Boolean): StagedDeviceKey {
         val staged = wrapper().create(biometricOnly)
         return object : StagedDeviceKey {
@@ -108,6 +118,31 @@ class KeystoreDeviceKeyVault(
 
     override fun deleteStoredKey() {
         AndroidKeystoreWrapper.deleteStoredKey(keyringDir(application))
+    }
+}
+
+/**
+ * [PresenceSigner] over [AndroidPresenceKey]. Making the key needs no
+ * activity and runs off the main thread; only [sign] binds to the attached
+ * activity, for its BiometricPrompt, which names [UnlockPurpose]. The key's
+ * mode follows the device key's binding and what this device can do.
+ */
+class KeystorePresenceSigner(
+    private val application: Context,
+    private val host: ActivityHost,
+) : PresenceSigner {
+    override suspend fun publicKey(biometricOnly: Boolean): PresencePublicKey = withContext(Dispatchers.IO) {
+        val key = AndroidPresenceKey.publicKey(AndroidPresenceKey.mode(application, biometricOnly))
+        PresencePublicKey(key.encoded, key.created)
+    }
+
+    override suspend fun sign(biometricOnly: Boolean, purpose: UnlockPurpose, message: ByteArray): ByteArray {
+        val signer = AndroidPresenceKey(host.require())
+        return try {
+            signer.sign(AndroidPresenceKey.mode(application, biometricOnly), message, purpose.title, purpose.subtitle)
+        } catch (e: PresenceKeyInvalidatedException) {
+            throw PresenceKeyInvalidated(e.message ?: "The key that confirms it is you needs to be set up again.")
+        }
     }
 }
 

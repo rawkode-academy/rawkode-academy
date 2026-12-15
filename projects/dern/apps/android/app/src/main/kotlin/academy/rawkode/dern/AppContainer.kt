@@ -7,6 +7,7 @@ import academy.rawkode.dern.adapters.ApplicationLockController
 import academy.rawkode.dern.adapters.ContentResolverDocuments
 import academy.rawkode.dern.adapters.CustomTabsSignInLauncher
 import academy.rawkode.dern.adapters.KeystoreDeviceKeyVault
+import academy.rawkode.dern.adapters.KeystorePresenceSigner
 import academy.rawkode.dern.adapters.PlatformSessionUpkeep
 import academy.rawkode.dern.adapters.RepositoryRootSource
 import academy.rawkode.dern.adapters.RuntimeAutofillCaches
@@ -101,8 +102,11 @@ class AppContainer(application: DernApplication) : RootDependencies {
         approvals = approvals,
     )
 
-    /** New protections, unlock protections and re-authentication, a fresh prompt every time. */
-    val protection = ProtectionProvider(deviceKeys, repository)
+    /** The presence key whose signatures Rust turns into re-authentication tickets. */
+    private val presence = KeystorePresenceSigner(application, activityHost)
+
+    /** New protections, unlock protections and re-authentication tickets, a fresh prompt every time. */
+    val protection = ProtectionProvider(deviceKeys, presence, repository)
 
     /** The idle timeout: tightened at once, loosened only after re-authentication. */
     val sessionPolicySettings = SessionPolicySettings(repository, protection)

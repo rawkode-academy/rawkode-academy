@@ -8,6 +8,7 @@ import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.PasskeySetup
 import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.ReauthChallenge
+import academy.rawkode.dern.core.ReauthProof
 import academy.rawkode.dern.core.ReauthScope
 import academy.rawkode.dern.core.ReauthTicket
 import academy.rawkode.dern.core.RecoveryProvider
@@ -78,6 +79,7 @@ private fun sample(type: Class<*>): Any? = when (type) {
         expiresInSecs = 60u,
     )
     ReauthTicket::class.java -> ReauthTicket(ByteArray(16) { 1 }, ReauthScope.EXPORT)
+    ReauthProof::class.java -> ReauthProof.PresenceSignature(ByteArray(64) { 2 })
     RichItemInput::class.java -> RichItemInput(
         name = "Example",
         kind = "#Login",

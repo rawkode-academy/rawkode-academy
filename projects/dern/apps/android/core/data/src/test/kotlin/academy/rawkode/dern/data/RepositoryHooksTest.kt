@@ -37,7 +37,7 @@ class RepositoryHooksTest {
                 "setItemArchived", "restoreItemVersion", "uploadAttachment", "deleteAttachment",
                 "flushOutbox", "dropPendingWrite", "resolveOutboxConflict", "resolveVaultConflict",
                 "createPasskey", "deletePasskey", "importPasskeysCxf", "applyImport", "restoreDernBackup",
-                "revokeDeviceWithPasskey", "replacePasskeys",
+                "revokeDeviceWithPasskey", "replacePasskeys", "shareVault", "shareItem",
             )
         ) {
             put(name, listOf(clearLoginIndex))
@@ -55,7 +55,8 @@ class RepositoryHooksTest {
         for (
             name in listOf(
                 "setSessionPolicy", "reauthorize", "submitOauthCallback", "cancelPendingOauth",
-                "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice", "provePassphrase",
+                "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice", "beginReauthentication",
+                "completeReauthentication", "enrolPresenceKey", "confirmAccount",
             )
         ) {
             put(name, emptyList())
@@ -73,6 +74,8 @@ class RepositoryHooksTest {
         "totpNow", "validateTotpSecret", "previewImport", "inspectDernBackup", "exportDernBackup",
         "exportPlaintextReauth", "devices", "previewRevokeDevice", "recoveryPasskeys", "copyItemField",
         "copySecret", "copyPublic", "expireClipboard", "clearClipboard", "clipboardStatus",
+        "exportPasskeysCxfWithReauth", "exportDernBackupWithReauth", "exportPlaintextWithReauth",
+        "presenceKeyEnrolled", "checkAccount",
     )
 
     /** Client calls after which the autofill login index must be dropped. */
@@ -83,9 +86,12 @@ class RepositoryHooksTest {
         "uploadAttachment", "deleteAttachment", "queueOfflineWrite", "flushOutbox", "dropPendingWrite",
         "resolveOutboxConflict", "resolveVaultConflict", "createPasskey", "deletePasskey",
         "importPasskeysCxf", "applyImport", "restoreDernBackup", "revokeDeviceWithPasskey", "replacePasskeys",
+        "unlockEnrollingPresenceKey", "deletePasskeyWithReauth", "shareVaultWithReauth", "shareItemWithReauth",
     )
 
-    private val unlockingCalls = setOf("unlockFrom", "pair", "setupWithPasskeys", "switchAccount")
+    private val unlockingCalls = setOf(
+        "unlockFrom", "unlockEnrollingPresenceKey", "pair", "setupWithPasskeys", "switchAccount",
+    )
 
     private fun run(method: Method, overrides: Map<Class<*>, Any?> = emptyMap()): Recorder {
         val fakes = Fakes()
@@ -177,7 +183,9 @@ class RepositoryHooksTest {
     @Test
     fun aFailedCallRunsNoHooks() {
         val failing = { _: Array<out Any?> -> throw DernException.Failed("PDS unreachable") }
-        val behaviour = (loginIndexChanges + "purgePdsWithSignIn" + "purgePdsAndReset" + "changeProtection")
+        val behaviour = (
+            loginIndexChanges + "purgePdsWithSignIn" + "purgePdsAndResetWithReauth" + "changeProtectionWithReauth"
+            )
             .associateWith { failing }
         for (method in repositoryMethods().filter { it.kotlinName in expectedHooks }) {
             val fakes = Fakes(clientBehaviour = behaviour)

@@ -37,8 +37,10 @@ import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.RecoveryAction
 import academy.rawkode.dern.core.RecoveryPasskeyResult
 import academy.rawkode.dern.core.RecoveryPasskeys
+import academy.rawkode.dern.core.ReauthChallenge
 import academy.rawkode.dern.core.ReauthProof
 import academy.rawkode.dern.core.ReauthScope
+import academy.rawkode.dern.core.ReauthTicket
 import academy.rawkode.dern.core.RevokeDeviceResult
 import academy.rawkode.dern.core.RevokePreview
 import academy.rawkode.dern.core.RichItemInput
@@ -47,6 +49,7 @@ import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.core.SessionPolicy
 import academy.rawkode.dern.core.SessionPolicyLimits
 import academy.rawkode.dern.core.SessionState
+import academy.rawkode.dern.core.ShareInvite
 import academy.rawkode.dern.core.SetupListener
 import academy.rawkode.dern.core.SignInListener
 import academy.rawkode.dern.core.SponsorListener
@@ -176,24 +179,43 @@ class DernRepository(
     override suspend fun unlockMethod(): UnlockMethod? = call(CallKind.Read) { it.unlockMethod() }
 
     /**
-     * Has Rust check [passphrase] against the keyring for [scope], through a
-     * re-authentication challenge: the attempt counts against the
-     * wrong-secret limit. The ticket it yields is dropped; operations that
-     * take one adopt it with WP-C4 (A31).
+     * Opens the keyring from the main app. With [presencePublicKey], Rust
+     * also seals it as this device's presence key with the same secret,
+     * unless the keyring holds it already; if that fails, Rust locks again
+     * and the unlock fails.
      */
-    override suspend fun provePassphrase(scope: ReauthScope, passphrase: String) {
-        call(CallKind.change()) { client ->
-            val challenge = client.beginReauth(scope, false)
-            val ticket = client.completeReauth(challenge.nonce, ReauthProof.Passphrase(passphrase))
-            ticket.id.fill(0)
-        }
-    }
-
-    /** Opens the keyring from the main app. */
-    suspend fun unlock(protection: Protection): AccountInfo =
+    override suspend fun unlock(protection: Protection, presencePublicKey: ByteArray?): AccountInfo =
         call(CallKind.change(PostOperation.ClearLoginIndex, PostOperation.Unlocked)) {
-            it.unlockFrom(protection, UnlockOrigin.APP)
+            if (presencePublicKey == null) {
+                it.unlockFrom(protection, UnlockOrigin.APP)
+            } else {
+                it.unlockEnrollingPresenceKey(protection, UnlockOrigin.APP, presencePublicKey)
+            }
         }
+
+    // ── Re-authentication (WP-C4) ───────────────────────────────────────────
+
+    /**
+     * A challenge for [scope] on the active account. [acknowledgedRisk]
+     * records the user's acknowledgement of an export's risk in it.
+     */
+    override suspend fun beginReauthentication(scope: ReauthScope, acknowledgedRisk: Boolean): ReauthChallenge =
+        call(CallKind.change()) { it.beginReauth(scope, acknowledgedRisk) }
+
+    /**
+     * Answers the challenge [nonce] with [proof]. Rust checks it (a
+     * passphrase counts against the wrong-secret limit) and returns a
+     * single-use ticket; a failed proof spends the challenge.
+     */
+    override suspend fun completeReauthentication(nonce: ByteArray, proof: ReauthProof): ReauthTicket =
+        call(CallKind.change()) { it.completeReauth(nonce, proof) }
+
+    /** Whether the keyring holds a presence key. */
+    override suspend fun presenceKeyEnrolled(): Boolean = call(CallKind.Read) { it.presenceKeyEnrolled() }
+
+    /** Seals [publicKey] as this device's presence key; [current] must open the keyring. */
+    override suspend fun enrolPresenceKey(current: Protection, publicKey: ByteArray) =
+        call(CallKind.change()) { it.enrolPresenceKey(current, publicKey) }
 
     /**
      * Locks now: asks Rust to lock, and Rust's listener runs the fan-out
@@ -216,21 +238,24 @@ class DernRepository(
         function(CallKind.Read) { it.sessionPolicyLimits() }
 
     /**
-     * Changes the session policy. Loosening it needs [reauthentication]
-     * (Rust checks); the caller runs the client-side re-authentication first.
+     * Changes the session policy. Tightening needs nothing; loosening needs
+     * [reauthentication], a [ReauthScope.LOOSEN_POLICY] ticket Rust redeems.
      */
-    override suspend fun setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?): SessionPolicy =
-        call(CallKind.change()) { it.setSessionPolicy(policy, reauthentication) }
+    override suspend fun setSessionPolicy(policy: SessionPolicy, reauthentication: ReauthTicket?): SessionPolicy =
+        call(CallKind.change()) { it.setSessionPolicyWithReauth(policy, reauthentication) }
 
-    /** Re-seals the keyring with [protection], after opening it with [current]. */
-    suspend fun changeProtection(current: Protection, protection: Protection) {
+    /**
+     * Re-seals the keyring with [protection], authorised by
+     * [reauthentication], a [ReauthScope.CHANGE_PROTECTION] ticket.
+     */
+    suspend fun changeProtection(reauthentication: ReauthTicket, protection: Protection) {
         // A keyring that moves to a passphrase leaves no Keystore key behind.
         val kind = if (protection is Protection.Passphrase) {
             CallKind.change(PostOperation.DeleteStoredDeviceKey)
         } else {
             CallKind.change()
         }
-        call(kind) { it.changeProtection(current, protection) }
+        call(kind) { it.changeProtectionWithReauth(reauthentication, protection) }
     }
 
     // ── Sign-in ─────────────────────────────────────────────────────────────
@@ -361,12 +386,17 @@ class DernRepository(
     }
 
     /**
-     * Deletes the account's Dern data from its PDS after re-authentication
-     * and the typed DID. With [wipeLocal] this device is reset too.
+     * Deletes the account's Dern data from its PDS, authorised by
+     * [reauthentication] (a [ReauthScope.PURGE] ticket) and the typed DID.
+     * With [wipeLocal] this device is reset too.
      */
-    suspend fun purgePdsAndReset(confirmDid: String, protection: Protection, wipeLocal: Boolean): PdsPurgeSummary {
+    suspend fun purgePdsAndReset(
+        confirmDid: String,
+        reauthentication: ReauthTicket,
+        wipeLocal: Boolean,
+    ): PdsPurgeSummary {
         val kind = if (wipeLocal) CallKind.change(PostOperation.AccountReset) else CallKind.change()
-        return call(kind) { it.purgePdsAndReset(confirmDid, protection, wipeLocal) }
+        return call(kind) { it.purgePdsAndResetWithReauth(confirmDid, reauthentication, wipeLocal) }
     }
 
     /** Purges the account behind [handle] after signing in, and resets this device. */
@@ -421,6 +451,46 @@ class DernRepository(
     /** Joins a vault shared with this account. */
     suspend fun joinVault(reference: String, fingerprint: String?): VaultSummary =
         call(CallKind.change(PostOperation.ClearLoginIndex)) { it.joinVault(reference, fingerprint) }
+
+    /** Another account's root key fingerprint, to compare out of band before confirming it. */
+    suspend fun checkAccount(account: String): AccountCheck = call(CallKind.Read) { it.checkAccount(account) }
+
+    /**
+     * Pins [did]'s root key once the user compared [fingerprint], authorised
+     * by [reauthentication], a [ReauthScope.CONFIRM_ACCOUNT] ticket.
+     */
+    suspend fun confirmAccount(did: String, fingerprint: String, reauthentication: ReauthTicket) =
+        call(CallKind.change()) { it.confirmAccountWithReauth(did, fingerprint, reauthentication) }
+
+    /**
+     * Shares a vault with a confirmed account as [role] (`reader`, `writer`
+     * or `owner`). Granting `owner` needs [reauthentication], a
+     * [ReauthScope.GRANT_OWNER] ticket; other roles need none.
+     */
+    suspend fun shareVault(
+        vault: String,
+        did: String,
+        role: String,
+        expiresInSeconds: ULong?,
+        reauthentication: ReauthTicket?,
+    ): ShareInvite = call(CallKind.change(PostOperation.ClearLoginIndex)) {
+        it.shareVaultWithReauth(vault, did, role, expiresInSeconds, reauthentication)
+    }
+
+    /**
+     * Shares one item with a confirmed account; it moves into a vault of its
+     * own. Granting `owner` needs [reauthentication], as [shareVault] does.
+     */
+    suspend fun shareItem(
+        vault: String,
+        name: String,
+        did: String,
+        role: String,
+        expiresInSeconds: ULong?,
+        reauthentication: ReauthTicket?,
+    ): ShareInvite = call(CallKind.change(PostOperation.ClearLoginIndex)) {
+        it.shareItemWithReauth(vault, name, did, role, expiresInSeconds, reauthentication)
+    }
 
     /** A vault's members. */
     suspend fun members(vault: String): List<MemberInfo> = call(CallKind.Read) { it.members(vault) }
@@ -622,15 +692,23 @@ class DernRepository(
         return call(CallKind.change(PostOperation.ClearLoginIndex)) { it.createPasskey(params) }
     }
 
-    /** Deletes a passkey (the client re-authenticates first, D7). */
-    suspend fun deletePasskey(vault: String, itemNameOrId: String, credentialIdB64: String?) =
-        call(CallKind.change(PostOperation.ClearLoginIndex)) {
-            it.deletePasskey(vault, itemNameOrId, credentialIdB64)
-        }
+    /** Deletes a passkey, authorised by [reauthentication], a [ReauthScope.DELETE_PASSKEY] ticket. */
+    suspend fun deletePasskey(
+        vault: String,
+        itemNameOrId: String,
+        credentialIdB64: String?,
+        reauthentication: ReauthTicket,
+    ) = call(CallKind.change(PostOperation.ClearLoginIndex)) {
+        it.deletePasskeyWithReauth(vault, itemNameOrId, credentialIdB64, reauthentication)
+    }
 
-    /** Exports passkeys as CXF JSON after re-authentication; written straight to a file. */
-    suspend fun exportPasskeysCxf(vault: String?, protection: Protection, acknowledgedRisk: Boolean): String =
-        call(CallKind.Secret) { it.exportPasskeysCxf(vault, protection, acknowledgedRisk) }
+    /**
+     * Exports passkeys as CXF JSON, authorised by [reauthentication], an
+     * [ReauthScope.EXPORT] ticket whose challenge recorded the risk
+     * acknowledgement; written straight to a file.
+     */
+    suspend fun exportPasskeysCxf(vault: String?, reauthentication: ReauthTicket): String =
+        call(CallKind.Secret) { it.exportPasskeysCxfWithReauth(vault, reauthentication) }
 
     /** Imports passkeys from CXF JSON. Errors never quote the input. */
     suspend fun importPasskeysCxf(vault: String, cxfJson: String): List<PasskeySummary> =
@@ -711,9 +789,12 @@ class DernRepository(
         )
     }
 
-    /** An encrypted `.dern-backup`, after re-authentication; written straight to a file. */
-    suspend fun exportDernBackup(protection: Protection, backupPassword: String): ByteArray =
-        call(CallKind.Secret) { it.exportDernBackup(protection, backupPassword) }
+    /**
+     * An encrypted `.dern-backup`, authorised by [reauthentication], an
+     * [ReauthScope.EXPORT] ticket; written straight to a file.
+     */
+    suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): ByteArray =
+        call(CallKind.Secret) { it.exportDernBackupWithReauth(reauthentication, backupPassword) }
 
     /** A backup's unencrypted header. Errors never quote the input. */
     suspend fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo =
@@ -731,16 +812,16 @@ class DernRepository(
     }
 
     /**
-     * A plaintext export after re-authentication and the risk
+     * A plaintext export, authorised by [reauthentication], an
+     * [ReauthScope.EXPORT] ticket whose challenge recorded the risk
      * acknowledgement. CSV is spreadsheet-safe unless [exactCsv].
      */
     suspend fun exportPlaintext(
         format: String,
-        protection: Protection,
-        acknowledgedRisk: Boolean,
+        reauthentication: ReauthTicket,
         exactCsv: Boolean = false,
     ): PlaintextExportResult =
-        call(CallKind.Secret) { it.exportPlaintextReauth(format, protection, acknowledgedRisk, exactCsv) }
+        call(CallKind.Secret) { it.exportPlaintextWithReauth(format, reauthentication, exactCsv) }
 
     // ── Devices and recovery passkeys ───────────────────────────────────────
 
@@ -792,16 +873,21 @@ class DernRepository(
     /**
      * Enrols a new device as its sponsor. [onTicket] receives the ticket to
      * show when the user did not paste one; the pairing code goes to
-     * [approvals]. The client re-authenticates first (D7).
+     * [approvals]. Authorised by [reauthentication], a
+     * [ReauthScope.ADD_DEVICE] ticket Rust spends before any ticket is shown.
      */
-    suspend fun addDevice(ticket: String?, onTicket: (String) -> Unit): DeviceSummary {
+    suspend fun addDevice(
+        reauthentication: ReauthTicket,
+        ticket: String?,
+        onTicket: (String) -> Unit,
+    ): DeviceSummary {
         val listener = object : SponsorListener {
             override fun showTicket(ticket: String) = onTicket(ticket)
 
             override fun approve(name: String, kind: String, code: String): Boolean =
                 approvals.request(ApprovalPrompt(code, peerName = name, peerKind = kind))
         }
-        return call(CallKind.change()) { it.addDevice(ticket, listener) }
+        return call(CallKind.change()) { it.addDeviceWithReauth(reauthentication, ticket, listener) }
     }
 
     // ── Clipboard (Rust owns the policy and the deadline) ───────────────────
