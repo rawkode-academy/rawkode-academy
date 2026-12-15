@@ -26,6 +26,8 @@ import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PendingApprovals
 import academy.rawkode.dern.data.ProtectionProvider
+import academy.rawkode.dern.data.RustSensitiveClipboard
+import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.SessionActivity
 import academy.rawkode.dern.data.SessionPolicySettings
 import academy.rawkode.dern.data.SignInState
@@ -33,6 +35,7 @@ import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootSource
 import academy.rawkode.dern.root.SessionUpkeep
 import android.content.Context
+import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -99,6 +102,10 @@ class AppContainer(application: DernApplication) : RootDependencies {
         approvals = approvals,
     )
 
+    /** The only copy API: Rust decides what is a secret and when it is wiped. */
+    override val sensitiveClipboard: SensitiveClipboard =
+        RustSensitiveClipboard(repository, lockController) { SystemClock.elapsedRealtime() }
+
     /** The presence key whose signatures Rust turns into re-authentication tickets. */
     private val presence = KeystorePresenceSigner(application, activityHost)
 
@@ -112,7 +119,8 @@ class AppContainer(application: DernApplication) : RootDependencies {
     override val rootSource: RootSource = RepositoryRootSource(repository) { application.awaitSessionEvents() }
 
     /** The deadline and clipboard checks the main activity runs on start and resume. */
-    override val sessionUpkeep: SessionUpkeep = PlatformSessionUpkeep(application, repository, scope)
+    override val sessionUpkeep: SessionUpkeep =
+        PlatformSessionUpkeep(application, repository, sensitiveClipboard, scope)
 
     companion object {
         @Volatile

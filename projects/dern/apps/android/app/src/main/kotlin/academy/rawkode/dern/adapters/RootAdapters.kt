@@ -4,6 +4,7 @@ import academy.rawkode.dern.DernClipboard
 import academy.rawkode.dern.OAuthKeepAliveService
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.data.DernRepository
+import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.root.RootSource
 import academy.rawkode.dern.root.SessionUpkeep
 import android.content.Context
@@ -34,20 +35,23 @@ class RepositoryRootSource(
 
 /**
  * [SessionUpkeep] over the repository and the platform: Rust's lazy
- * deadline check and clipboard expiry, the platform clipboard's own expiry
- * check (defence in depth until the Rust clipboard sink replaces it), and
- * the sign-in keep-alive service.
+ * deadline check and clipboard expiry (which also refreshes the clipboard
+ * countdown), the sink's own overdue check, and the sign-in keep-alive
+ * service.
  */
 class PlatformSessionUpkeep(
     private val context: Context,
     private val repository: DernRepository,
+    private val clipboard: SensitiveClipboard,
     private val scope: CoroutineScope,
 ) : SessionUpkeep {
     override fun onForeground() {
+        // An overdue clip the sink wrote asks Rust to expire it; a clip
+        // DernClipboard.copy wrote (the autofill sheets) clears here.
         DernClipboard.clearIfExpired(context)
         scope.launch {
             ignoringFailures { repository.sessionState() }
-            ignoringFailures { repository.expireClipboard() }
+            ignoringFailures { clipboard.refresh() }
         }
     }
 

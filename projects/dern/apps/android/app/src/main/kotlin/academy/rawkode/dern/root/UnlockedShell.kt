@@ -45,8 +45,9 @@ const val SESSION_EXPIRED_TEXT = "Your sign-in expired. Sign in again to sync."
 
 /**
  * The unlocked app's frame: the tabs (a bottom bar on phones, a rail on
- * wide screens), the app bar with Lock, the session-expired banner slot,
- * the snackbar host, and the session back stack.
+ * wide screens), the app bar with Lock, the [banner] slot (the clipboard
+ * countdown), the session-expired banner slot, the snackbar host, and the
+ * session back stack.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,6 +55,7 @@ internal fun UnlockedShell(
     session: SessionHolder,
     onLock: () -> Unit,
     onSignInAgain: (() -> Unit)? = null,
+    banner: @Composable () -> Unit = {},
 ) {
     val snackbars = remember(session) { SnackbarHostState() }
     val currentTab = DernTab.of(session.backStack.firstOrNull())
@@ -84,6 +86,7 @@ internal fun UnlockedShell(
             snackbarHost = { SnackbarHost(snackbars) },
         ) { padding ->
             Column(Modifier.padding(padding).fillMaxSize()) {
+                banner()
                 if (session.sessionExpired) {
                     SessionExpiredBanner(onSignInAgain)
                 }

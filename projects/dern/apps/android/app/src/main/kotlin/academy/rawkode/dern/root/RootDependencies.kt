@@ -3,6 +3,7 @@ package academy.rawkode.dern.root
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.data.LockController
+import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.SessionActivity
 import android.content.Context
 
@@ -51,6 +52,10 @@ interface RootDependencies {
 
     /** The deadline and clipboard checks on start and resume, the keep-alive on destroy. */
     val sessionUpkeep: SessionUpkeep
+
+    /** The copy API, whose countdown the unlocked shell shows; `null` hides the banner. */
+    val sensitiveClipboard: SensitiveClipboard?
+        get() = null
 
     /** An application that supplies its own dependencies, as tests do. */
     interface Provider {

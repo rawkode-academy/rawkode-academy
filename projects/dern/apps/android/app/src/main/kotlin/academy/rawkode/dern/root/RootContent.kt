@@ -51,6 +51,7 @@ fun DernRoot(
     captureAllowed: Boolean,
     sessionActivity: SessionActivity,
     onLock: () -> Unit,
+    clipboardBanner: @Composable () -> Unit = {},
 ) {
     val shielded = windowShielded || state.epoch != lockEpoch || state.root is Root.Loading
     DernTheme {
@@ -69,7 +70,7 @@ fun DernRoot(
                         Root.NotSetUp -> OnboardingGraph()
                         Root.Locked -> LockScreen()
                         is Root.Unlocked -> SessionScope(root.session) {
-                            UnlockedShell(session = root.session, onLock = onLock)
+                            UnlockedShell(session = root.session, onLock = onLock, banner = clipboardBanner)
                         }
                     }
                 }

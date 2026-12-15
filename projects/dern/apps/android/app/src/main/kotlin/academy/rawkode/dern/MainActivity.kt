@@ -1,6 +1,7 @@
 package academy.rawkode.dern
 
 import academy.rawkode.dern.core.LockReason
+import academy.rawkode.dern.clipboard.SensitiveClipboardBanner
 import academy.rawkode.dern.root.DernRoot
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootViewModel
@@ -60,6 +61,7 @@ class MainActivity : FragmentActivity() {
         dependencies.activityHost.attach(this)
 
         val lock = dependencies.lockController
+        val clipboard = dependencies.sensitiveClipboard
         setContent {
             // Collected whatever the lifecycle: the first frame after a
             // return to the foreground must already show a lock that
@@ -74,6 +76,7 @@ class MainActivity : FragmentActivity() {
                 captureAllowed = captureAllowed,
                 sessionActivity = uiSessionActivity,
                 onLock = { lock.lockNow(LockReason.EXPLICIT) },
+                clipboardBanner = { if (clipboard != null) SensitiveClipboardBanner(clipboard) },
             )
         }
         val content = findViewById<ViewGroup>(android.R.id.content)
