@@ -40,23 +40,25 @@ cuenv sync -A
 
 ```bash
 cd projects/rawkode.academy/tasks/video-importer
-cuenv exec -e production uv run python youtube_to_r2.py <youtube-id> --show-state
+cuenv task import -e production -- <youtube-id> --show-state
 ```
 
 5. Run the importer:
 
 ```bash
-cuenv exec -e production uv run python youtube_to_r2.py <youtube-id>
+cuenv task import -e production -- <youtube-id>
 ```
 
 If the user already downloaded the video, find the file and pass it explicitly:
 
 ```bash
 find /Users/rawkode/Downloads -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.webm' \) -print
-cuenv exec -e production uv run python youtube_to_r2.py <youtube-id> --local-video /absolute/path/to/video.mp4
+cuenv task import -e production -- <youtube-id> --local-video /absolute/path/to/video.mp4
 ```
 
-The importer downloads or prepares the video, extracts MP3 audio, uploads `original.mkv`, `original.mp3`, and `thumbnail.webp` to `rawkode-academy-content`, queues a transcode on the `platform-video-processing` Cloudflare Queue (unless `--skip-transcode`), inserts the video row into the `platform-videos` D1 database, calls the website's cache invalidation endpoint for `videos:<cuid>`, and prints the CUID plus the SQL it wrote. The row holds `title`, `subtitle` (first description line), `slug` (from the title), `description` (plain text), `description_doc` (the same text as a TipTap document), `duration`, `publishedAt` (YouTube upload date, Unix seconds), `youtube_id` and `updated_at`. An existing row is never overwritten.
+The importer downloads or prepares the video, extracts MP3 audio, uploads `original.mkv`, `original.mp3`, and `thumbnail.webp` to `rawkode-academy-content`, queues a transcode on the `platform-video-processing` Cloudflare Queue (unless `--skip-transcode`), inserts the video row into the `platform-videos` D1 database, calls the website's cache invalidation endpoint for `videos:<cuid>`, and prints the CUID plus the SQL it wrote. The row holds `title`, `subtitle` (first description line), `slug` (from the title), `description` (plain text), `description_doc` (the same text as a TipTap document), `duration`, `publishedAt` (YouTube upload date, Unix seconds) and `updated_at`. An existing row is never overwritten. The YouTube id is recorded in `platform-video-channels`, not on the row.
+
+With `--local-video` the importer never calls YouTube (no yt-dlp). A live stream's row already exists from when it was scheduled (found through `video_channels`), so its title and description come from there and the duration from the file; for a video with no row pass `--title` and optionally `--description-file`. An existing `thumbnail.webp` is kept, otherwise a frame is used.
 
 D1 needs `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (provided by `cuenv exec -e production`). `CACHE_INVALIDATION_TOKEN` is optional: without it the importer warns, leaves `cache_invalidated` incomplete, and the website shows the video after its hourly change detection.
 

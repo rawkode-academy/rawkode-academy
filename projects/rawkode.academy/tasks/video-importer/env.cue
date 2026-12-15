@@ -32,10 +32,21 @@ env: {
 	}
 }
 
+// Tasks run in this directory's flake.nix dev shell (Python and ffmpeg from
+// Nix, deps synced by uv against that interpreter), pinned by flake.lock.
+// Arguments go after `--`, for example:
+//   cuenv task import -e production -- <youtube-id> --local-video ~/Downloads/stream.mp4
 tasks: {
-	run: schema.#Task & {
+	// Imports a YouTube video into R2 and platform-videos. With --local-video it never calls YouTube.
+	import: schema.#Task & {
 		hermetic: false
-		command:  "bun"
-		args: ["run", "start"]
+		command:  "python"
+		args: ["youtube_to_r2.py"]
+	}
+
+	test: schema.#Task & {
+		hermetic: false
+		command:  "python"
+		args: ["-I", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
 	}
 }
