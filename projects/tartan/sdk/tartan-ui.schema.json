@@ -827,6 +827,7 @@
 				},
 				"inputType": {
 					"enum": [
+						"account",
 						"text",
 						"number",
 						"date",
@@ -928,6 +929,40 @@
 				},
 				"value": {
 					"type": "boolean"
+				}
+			}
+		},
+		"markdownLibrary": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["t", "title", "collections"],
+			"properties": {
+				"t": { "const": "markdownLibrary" },
+				"title": { "type": "string" },
+				"collections": {
+					"type": "array",
+					"minItems": 1,
+					"items": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["label", "path", "index"],
+						"properties": {
+							"label": { "type": "string" },
+							"path": { "type": "string", "minLength": 1 },
+							"index": { "type": "string" },
+							"nested": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": ["path", "index"],
+								"properties": {
+									"path": { "type": "string" },
+									"index": { "type": "string" }
+								}
+							},
+							"exclude": { "type": "string" },
+							"newestFirst": { "type": "boolean" }
+						}
+					}
 				}
 			}
 		},
@@ -1757,6 +1792,9 @@
 				},
 				{
 					"$ref": "#/$defs/checkbox"
+				},
+				{
+					"$ref": "#/$defs/markdownLibrary"
 				},
 				{
 					"$ref": "#/$defs/board"

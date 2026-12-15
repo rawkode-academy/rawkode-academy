@@ -9,8 +9,17 @@ import { cueRegistry } from "./settings.ts";
 test("the module names the repository and pins the extension modules", () => {
 	const text = moduleCue("acme", "api");
 	expect(text).toContain('module: "tartan.example/acme/api"');
-	expect(text).toContain('"tartan.rawkode.academy/issues@v0": v: "v0.11.0"');
-	expect(text).toContain('"tartan.rawkode.academy/kanban@v0": v: "v0.4.2"');
+	expect(text).toContain('"tartan.rawkode.academy/issues@v0": v: "v0.11.1"');
+	expect(text).toContain('"tartan.rawkode.academy/kanban@v0": v: "v0.4.3"');
+});
+
+test("top-level repositories have a valid module path and can opt into delivery", () => {
+	expect(moduleCue("", "rawkode-academy")).toContain('module: "tartan.example/rawkode-academy"');
+	for (const name of ["reviews", "delivery"]) {
+		const extension = `"${name}.tartan.rawkode.academy"`;
+		expect(tartanCue()).not.toContain(extension);
+		expect(tartanCue(true)).toContain(extension);
+	}
 });
 
 test("the configuration binds Kanban to the repository's Issues entry", () => {
@@ -39,16 +48,19 @@ test("without a Git host token the push uses the person's own access token", () 
 
 // With CUE_BIN and CUE_REGISTRY pointing at a registry serving the types, Issues and Kanban
 // modules, the example must evaluate natively, exactly as the forge evaluates it.
-test.runIf(process.env.CUE_BIN && process.env.CUE_REGISTRY)("the example evaluates with cue", () => {
+test.runIf(process.env.CUE_BIN && process.env.CUE_REGISTRY).each([false, true])("the example evaluates with cue (delivery %s)", (includeDelivery) => {
 	const dir = mkdtempSync(join(tmpdir(), "tartan-onboarding-"));
 	try {
 		mkdirSync(join(dir, "cue.mod"));
-		writeFileSync(join(dir, "cue.mod", "module.cue"), moduleCue("acme", "api"));
-		writeFileSync(join(dir, "tartan.cue"), tartanCue());
+		writeFileSync(join(dir, "cue.mod", "module.cue"), moduleCue(includeDelivery ? "" : "acme", "api"));
+		writeFileSync(join(dir, "tartan.cue"), tartanCue(includeDelivery));
 		execFileSync(process.env.CUE_BIN!, ["fmt", "--check", ".", "cue.mod/module.cue"], { cwd: dir });
 		const out = JSON.parse(
 			execFileSync(process.env.CUE_BIN!, ["export", ".", "-e", "extensions"], { cwd: dir }).toString(),
 		) as Record<string, { id: string; settings: { boards?: Record<string, { columns: { name: string } }> } }>;
+		for (const name of ["reviews", "delivery"]) {
+			expect(out[`${name}.tartan.rawkode.academy`]).toEqual(includeDelivery ? { version: "0.1.0", settings: {} } : undefined);
+		}
 		expect(out["issues.tartan.rawkode.academy"]!.id).toBe("issues.tartan.rawkode.academy");
 		expect(out["kanban.tartan.rawkode.academy"]!.settings.boards!.triage!.columns.name).toBe("status");
 	} finally {

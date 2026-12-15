@@ -4,7 +4,7 @@
 #   RustFS        127.0.0.1:9100   object store for Git, the registry and extension packages
 #   walgit        127.0.0.1:9200   the Git host
 #   registry      127.0.0.1:9300   a source CUE registry (CNCF distribution) holding the
-#                                  tartan.rawkode.academy/types, Issues, Kanban and Fixture
+#                                  tartan.rawkode.academy/types, Issues, Kanban, Reviews, Delivery and Fixture
 #                                  modules
 #   tartan-devnet 127.0.0.1:9400   a local ATProto network: PLC directory, PDS, authorization
 #                                  server and Jetstream, with the people @alice.test,
@@ -238,9 +238,13 @@ devnet_bin="$root/target/debug/tartan-devnet"
 modules=()
 issues_dir="$("$root/scripts/build-extension.sh" "$root/extensions/issues" "$state/modules/issues")"
 kanban_dir="$("$root/scripts/build-extension.sh" "$root/extensions/kanban" "$state/modules/kanban")"
+reviews_dir="$("$root/scripts/build-extension.sh" "$root/extensions/reviews" "$state/modules/reviews")"
+delivery_dir="$("$root/scripts/build-extension.sh" "$root/extensions/delivery" "$state/modules/delivery")"
 fixture_dir="$("$root/scripts/build-extension.sh" "$root/extensions/fixture" "$state/modules/fixture")"
 issues_version="$(jq -r .version "$issues_dir/tartan.json")"
 kanban_version="$(jq -r .version "$kanban_dir/tartan.json")"
+reviews_version="$(jq -r .version "$reviews_dir/tartan.json")"
+delivery_version="$(jq -r .version "$delivery_dir/tartan.json")"
 fixture_version="$(jq -r .version "$fixture_dir/tartan.json")"
 
 # Sign-in: tartan-devnet's OpenID provider, in both modes. Its client secret is a development
@@ -348,9 +352,11 @@ publish() {
 	fi
 	echo "$path@$version"
 }
-modules+=("$(publish "$root/cue/types" v0.2.0)")
+modules+=("$(publish "$root/cue/types" v0.2.1)")
 modules+=("$(publish "$issues_dir" "v$issues_version")")
 modules+=("$(publish "$kanban_dir" "v$kanban_version")")
+modules+=("$(publish "$reviews_dir" "v$reviews_version")")
+modules+=("$(publish "$delivery_dir" "v$delivery_version")")
 modules+=("$(publish "$fixture_dir" "v$fixture_version")")
 {
 	echo "package forge"
@@ -528,9 +534,9 @@ seed() {
 		demo_git alice init --quiet
 		demo_git alice add .
 		if $devnet_mode; then
-			signed_commit alice "Install Issues, Kanban and Fixture, and require alice's signature"
+			signed_commit alice "Install Issues, Kanban, Reviews, Delivery and Fixture, and require alice's signature"
 		else
-			demo_git alice commit --quiet -m "Install Issues, Kanban and Fixture"
+			demo_git alice commit --quiet -m "Install Issues, Kanban, Reviews, Delivery and Fixture"
 		fi
 		demo_git alice push --quiet "$clone_url" main
 	)
@@ -538,7 +544,7 @@ seed() {
 	config_commit="$(demo_git alice -C "$work" rev-parse HEAD)"
 	installed() {
 		api GET /-/api/tree/acme/api/-/extensions |
-			jq -e '[.[].extension_id] | sort == ["issues.tartan.rawkode.academy", "kanban.tartan.rawkode.academy", "tartan.fixture"]'
+			jq -e '[.[].extension_id] | sort == ["delivery.tartan.rawkode.academy", "issues.tartan.rawkode.academy", "kanban.tartan.rawkode.academy", "reviews.tartan.rawkode.academy", "tartan.fixture"]'
 	}
 	wait_for "the installations from the pushed configuration" "$state/logs/tartan.log" installed
 	applied() {
@@ -620,7 +626,7 @@ seed_gateway() {
 module: "example.com/acme/platform/gateway"
 language: version: "v0.14.1"
 deps: {
-	"tartan.rawkode.academy/types@v0": v: "v0.2.0"
+	"tartan.rawkode.academy/types@v0": v: "v0.2.1"
 	"tartan.rawkode.academy/issues@v0": v: "v$issues_version"
 	"tartan.rawkode.academy/kanban@v0": v: "v$kanban_version"
 	"tartan.rawkode.academy/fixture@v0": v: "v$fixture_version"
@@ -703,9 +709,11 @@ write_configuration() {
 module: "example.com/acme/api"
 language: version: "v0.14.1"
 deps: {
-	"tartan.rawkode.academy/types@v0": v: "v0.2.0"
+	"tartan.rawkode.academy/types@v0": v: "v0.2.1"
 	"tartan.rawkode.academy/issues@v0": v: "v$issues_version"
 	"tartan.rawkode.academy/kanban@v0": v: "v$kanban_version"
+	"tartan.rawkode.academy/reviews@v0": v: "v$reviews_version"
+	"tartan.rawkode.academy/delivery@v0": v: "v$delivery_version"
 	"tartan.rawkode.academy/fixture@v0": v: "v$fixture_version"
 }
 CUE
@@ -716,6 +724,8 @@ import (
 	"tartan.rawkode.academy/types"
 	"tartan.rawkode.academy/issues"
 	"tartan.rawkode.academy/kanban"
+	"tartan.rawkode.academy/reviews"
+	"tartan.rawkode.academy/delivery"
 	"tartan.rawkode.academy/fixture"
 )
 
@@ -770,6 +780,10 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
 CUE
 	cat >>"$dir/tartan.cue" <<CUE
 
+// Review pushed branches and follow the delivery of each issue.
+extensions: "reviews.tartan.rawkode.academy": reviews.#Extension
+extensions: "delivery.tartan.rawkode.academy": delivery.#Extension
+
 // Fixture, which contributes to every UI slot an extension can fill: its own tab, a panel on
 // each issue, a view of *.toml files, a note beside each file, a panel on each change, a section
 // in the repository's settings and a "Ping the fixture" command.
@@ -788,7 +802,7 @@ CUE
 	cat >"$dir/README.md" <<'MD'
 # acme/api
 
-The demo repository. `tartan.cue` installs Issues, Kanban and Fixture; `cue export` with
+The demo repository. `tartan.cue` installs Issues, Kanban, Reviews, Delivery and Fixture. `cue export` with
 `CUE_REGISTRY=127.0.0.1:8080+insecure` shows exactly what the forge applies.
 MD
 	# A TOML file, which Fixture's file renderer shows in its own view.

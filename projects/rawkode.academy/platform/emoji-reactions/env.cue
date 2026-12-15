@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-platform-emoji-reactions"
+name:        "rawkode-academy-platform-emoji-reactions"
+displayName: "Emoji Reactions"
 
 ci:      _service.ci
 tasks:   _service.tasks

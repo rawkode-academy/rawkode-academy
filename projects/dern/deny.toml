@@ -10,6 +10,19 @@ ignore = [
     # not through Dern's own code, and turso offers no build without it yet.
     # Drop this once it moves to jiff or time.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono, transitive via turso; no fix upstream" },
+    # zip 2.x advisories. zip comes in only through rscue-loader, which builds
+    # with the deflate feature only (no aes-crypto), reads archives with
+    # ZipArchive, and writes files with its own extractor: it never calls
+    # zip's extract(), ZipStreamReader or the decrypting readers these
+    # advisories cover. Dern also rejects CUE module dependencies before
+    # rscue would fetch or unpack a module archive. Drop these once rscue
+    # moves to a fixed zip release.
+    { id = "RUSTSEC-2026-0367", reason = "SUID/SGID in zip extract(); rscue never calls it and Dern unpacks no module archives" },
+    { id = "RUSTSEC-2026-0368", reason = "symlinks in zip extract(); rscue never calls it and Dern unpacks no module archives" },
+    { id = "RUSTSEC-2026-0369", reason = "permissions through symlinks in zip extract(); rscue never calls it and Dern unpacks no module archives" },
+    { id = "RUSTSEC-2026-0429", reason = "symlink entry abort in zip extract(); rscue never calls it and Dern unpacks no module archives" },
+    { id = "RUSTSEC-2026-0545", reason = "AES entries; rscue builds zip without aes-crypto" },
+    { id = "RUSTSEC-2026-0548", reason = "ZipStreamReader only; rscue reads with ZipArchive and Dern unpacks no module archives" },
 ]
 
 [licenses]
@@ -29,6 +42,12 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+# target-lexicon reaches the Tauri shell (apps/desktop/src-tauri, audited with
+# --all-features) through the GTK system-deps build scripts. The LLVM
+# exception only widens Apache-2.0, so allow it for that crate alone.
+exceptions = [
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+]
 
 # cfg_block ships the Apache-2.0 text as a licence file instead of declaring
 # an SPDX expression.
@@ -41,4 +60,6 @@ license-files = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# rscue, the pure-Rust CUE evaluator dern-cue runs. It is not on crates.io;
+# Cargo.toml pins it to an exact commit.
+allow-git = ["https://github.com/rawkode/rscue"]

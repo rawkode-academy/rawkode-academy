@@ -26,13 +26,38 @@ The project's name is its identity: it addresses the project in URLs and the API
 
 Names are lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 100 characters. A directory whose `package cuenv` does not evaluate, or whose name is invalid or already taken by another directory, is left out and reported in `projects.changed` (see [Events](#events)); the other projects still apply.
 
+### Display names and groups
+
+Set `group: *"Rawkode Academy" | string` in a parent directory's `package cuenv` and
+`displayName: "Website"` in the website project. A child directory can choose another
+group by setting a concrete string. The project index groups the evaluated labels and
+lets you filter by group, display name, project name or path. Both labels are optional.
+Projects without a display name show their unique `name`.
+
 ## When projects are found
 
-The forge looks for projects each time it applies the repository's [configuration](/configuration/#when-it-applies), so on a push to `main`, and only when a `.cue` file or `cue.mod/` changed since the last time it looked. It reads every `.cue` file of the module, skipping directories that start with `.` or `_`, `testdata`, `node_modules` and nested modules, within 4,000 files, 2,000 directories and 32 MiB.
+The forge looks for projects each time it applies the repository's [configuration](/configuration/#when-it-applies), so on a push to `main`, and only when a `.cue` file or `cuenv.lock` or `cue.mod/` changed since the last time it looked. It reads every `.cue` file of the module, skipping directories that start with `.` or `_`, `testdata`, `node_modules` and nested modules, within 4,000 files, 2,000 directories and 32 MiB.
 
 The module is evaluated as `cue` evaluates it, so it must declare a language version the forge's evaluator knows: up to `v0.18.0`. A module that imports cuenv's schema depends on `github.com/cuenv/cuenv`, which the deployment must then list in `modules` (see [Deploying](/deploying/#cuenv)).
 
+The Academy image build runs `cuenv sync infrastructure` with the deployment's lockfile to generate provider schemas. On a push, Tartan reads the repository's `cuenv.lock` and restores the generated files for matching provider pins in the temporary CUE module before rscue evaluates it. Committed files take precedence. Providers with different pins need an updated image or committed types. Tartan never runs provider plugins from a pushed repository.
+
 A project removed from the module is gone: its installations are disabled, as a removed entry's are, and its pages answer 404. Its data is kept, and the project comes back with it when the same name does.
+
+### Reading discovery status
+
+Git can finish receiving a push before Tartan finishes indexing. The repository overview shows **Indexing cuenv projects** and checks for updates for up to two minutes. Choose **Refresh status** to check again. A successful check automatically refreshes the project list. The overview shows discovery errors even if Tartan found no projects.
+
+`GET …/-/config/status` includes a `projects` object once the forge has received a main branch event. Its `commit` is the head being checked. Its `mapCommit` is the source of the last completed map. A code-only push can advance the checked commit while keeping the same map. The response also includes the project count, total problem count and up to five example problems.
+
+| State | What happened |
+| --- | --- |
+| `pending` | Signature checks, configuration or project indexing are in progress. |
+| `ready` | Discovery and installation checks finished. Zero projects is a valid result. |
+| `partial` | Some directories or project configurations failed. See the examples and activity log. |
+| `refused` | The scanner could not process the module. The previous projects remain. |
+| `blocked` | The repository configuration prevented indexing this commit. |
+| `unknown` | This head has no recorded project check, as can happen after an upgrade. |
 
 ## Configuring a project
 
@@ -83,7 +108,7 @@ The API reaches a project below the repository's `/-/` with the same routes and 
 
 | Route | Does |
 | --- | --- |
-| `GET /-/api/tree/<repo>/-/projects` | the projects: `name`, `root`, the commit `sha` they were found at, and their `installations` |
+| `GET /-/api/tree/<repo>/-/projects` | each project's `name`, `root`, optional `displayName` and `group`, commit `sha` and `installations` |
 | `GET …/-/projects/<name>` | one project, or 404 |
 | `GET …/-/projects/<name>/extensions` | its installations |
 | `GET …/-/projects/<name>/contributions` | the UI they contribute |
@@ -114,12 +139,13 @@ The forge moves it with Issues' own tools, as the caller: it exports the issue, 
 
 ## Importing issues
 
-Import from GitHub (`/-/import` in the web) brings a repository's issues into the repository's own Issues, never into a project's: people move them to their projects afterwards. A source that is already a CUE module, with its own `cue.mod/`, is imported with a `tartan.cue` that imports nothing, and its module is left unchanged.
+Choose **Import issues** on the project page to bring GitHub issues directly into that project. The repository’s **GitHub** menu imports into the repository’s own Issues. Each installation has its own numbers. For source refresh, retry behavior and request examples, see [Importing from GitHub](/importing/).
 
 ## Events
 
 | Event | Source | When |
 | --- | --- | --- |
 | `projects.changed` | repo | the projects found changed: `data.added`, `data.removed`, `data.moved` (name, from, to) and `data.problems` |
+| `projects.indexed` | repo | discovery and installation checks finished after a change to the module, including label changes, with `sha`, `count` and `problemCount` |
 | `projects.refused` | repo | the module's projects could not be read: `data.problems` says why |
 | `config.applied`, `config.refused`, `extension.*` | repo | as for the repository, with `data.project` naming the project (`{name, root}`, or the name on a refusal) |

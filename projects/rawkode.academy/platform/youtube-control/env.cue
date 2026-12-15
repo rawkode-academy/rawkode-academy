@@ -8,7 +8,8 @@ import (
 
 schema.#Project
 
-name: "rawkode-academy-platform-youtube-control"
+name:        "rawkode-academy-platform-youtube-control"
+displayName: "YouTube Control"
 
 // Tasks run in this directory's flake.nix dev shell (Node, Python with
 // google-auth-oauthlib, gh), pinned by flake.lock, so nothing depends on

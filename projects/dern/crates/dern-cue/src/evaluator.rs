@@ -1,16 +1,16 @@
-//! [`Evaluator`] backed by `dern-cue-bridge` (pure in-memory `Config.Overlay`).
+//! [`Evaluator`] backed by rscue, evaluating purely in memory (see `backend`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dern_core::item::ItemPlaintext;
 use dern_core::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData};
 use dern_core::{Error, Result};
-use dern_cue_bridge::{BridgeError, OverlayOptions};
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::PACKAGE;
+use crate::backend::{self, BackendError, OverlayOptions};
 
 /// Name of the generated file that carries item values into the evaluation.
 const ITEMS_FILE: &str = "zz_dern_items.cue";
@@ -18,15 +18,22 @@ const ITEMS_FILE: &str = "zz_dern_items.cue";
 /// Optional registry pin file.
 const SUM_FILE: &str = "cue.mod/sum.cue";
 
+/// Wall-clock time after which isolating a vault's failing items quarantines
+/// the ones it has not checked, so a writer's items cannot stall every
+/// member's evaluation.
+const ISOLATION_TIME_BUDGET: Duration = Duration::from_secs(60);
+
 /// Options for CUE evaluation.
 #[derive(Debug, Clone)]
 pub struct EvaluateOptions {
-    /// Allow external CUE registry fetches. Disabled by default; when enabled,
-    /// `cue.mod/sum.cue` pinning is required.
+    /// Allow external CUE registry fetches. Disabled by default. The
+    /// in-process evaluator never contacts a registry, so enabling this only
+    /// changes validation (`cue.mod/sum.cue` must then be present); a module
+    /// that declares dependencies is still refused.
     pub allow_registry: bool,
     /// Maximum wall-clock duration allowed for one evaluation.
     pub timeout: Duration,
-    /// Maximum JSON output bytes accepted from the Go bridge.
+    /// Maximum JSON output bytes accepted from the evaluator.
     pub max_output_bytes: usize,
 }
 
@@ -34,17 +41,17 @@ impl Default for EvaluateOptions {
     fn default() -> Self {
         Self {
             allow_registry: false,
-            timeout: dern_cue_bridge::DEFAULT_TIMEOUT,
-            max_output_bytes: dern_cue_bridge::DEFAULT_MAX_OUTPUT_BYTES,
+            timeout: backend::DEFAULT_TIMEOUT,
+            max_output_bytes: backend::DEFAULT_MAX_OUTPUT_BYTES,
         }
     }
 }
 
 /// Evaluates vault config modules with CUE purely in memory.
 ///
-/// Modules and generated item values are passed to Go `cue/load`'s
-/// `Config.Overlay`; zero plaintext vault secrets ever touch disk, `/tmp`,
-/// `/dev/shm`, or any cache directory.
+/// Modules and generated item values are handed to rscue through an
+/// in-memory file system; zero plaintext vault secrets ever touch disk,
+/// `/tmp`, `/dev/shm`, or any cache directory.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CueEvaluator;
 
@@ -231,46 +238,30 @@ fn evaluate_overlay_sync(
 ) -> Result<Evaluated> {
     validate_module_files(module, options.allow_registry)?;
 
-    let mut files = module.clone();
     let items_cue = items_source(items)?;
-    files.insert(ITEMS_FILE.to_owned(), (*items_cue).clone());
-
-    let bridge_opts = OverlayOptions {
+    let overlay_opts = OverlayOptions {
         package_name: PACKAGE.to_owned(),
-        allow_registry: options.allow_registry,
         timeout: options.timeout,
         max_output_bytes: options.max_output_bytes,
     };
-
-    let result = dern_cue_bridge::evaluate_overlay(&files, &bridge_opts);
-
-    if let Some(mut s) = files.remove(ITEMS_FILE) {
-        s.zeroize();
-    }
+    let result = backend::evaluate_overlay(module, &[(ITEMS_FILE, &items_cue)], &overlay_opts);
     drop(items_cue);
-    drop(files);
 
-    let result = result.map_err(|e| {
+    let root = result.map_err(|e| {
         let detail = redact_secrets(&e.to_string(), items);
         match e {
-            BridgeError::InvalidInput(_) => Error::malformed("config", detail),
-            BridgeError::Registry(_) | BridgeError::Limit(_) | BridgeError::Evaluation(_) => {
+            BackendError::InvalidInput(_) => Error::malformed("config", detail),
+            BackendError::Registry(_) | BackendError::Limit(_) | BackendError::Evaluation(_) => {
                 Error::Protocol(format!("CUE: {detail}"))
             }
-            BridgeError::Ffi(_) => Error::port("cue bridge", detail),
+            BackendError::Internal(_) => Error::port("cue evaluator", detail),
         }
     })?;
 
-    let root = result
-        .instances
-        .get(".")
-        .or_else(|| result.instances.values().next())
-        .ok_or_else(|| Error::Protocol("CUE produced no instance".into()))?;
     let items_out: BTreeMap<String, serde_json::Value> = root
         .get("items")
         .and_then(|v| v.as_object())
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
+        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     for name in items.keys().filter(|n| !items[*n].kind.is_internal()) {
         let value = items_out
             .get(name)
@@ -338,7 +329,7 @@ impl CueEvaluator {
 
     /// Evaluates `module` and `items` purely in memory with explicit options.
     ///
-    /// Offloads the blocking Go bridge call off Tokio multi-thread worker
+    /// Offloads the blocking evaluation off Tokio multi-thread worker
     /// threads automatically when invoked inside a multi-thread Tokio runtime.
     pub fn evaluate_with_options(
         &self,
@@ -375,7 +366,11 @@ impl CueEvaluator {
     ///
     /// If full evaluation fails, `protected` items are evaluated first; any
     /// unprotected item that fails validation is quarantined with a warning
-    /// instead of breaking the whole vault.
+    /// instead of breaking the whole vault, including one that makes the
+    /// evaluator fail internally. The search runs at most
+    /// [`schema::MAX_ISOLATION_EVALUATIONS`] evaluations and for about a
+    /// minute; the unprotected items it has not checked by then are
+    /// quarantined unchecked.
     pub fn evaluate_isolated(
         &self,
         module: &ConfigModule,
@@ -383,99 +378,13 @@ impl CueEvaluator {
         protected: &BTreeSet<String>,
         options: &EvaluateOptions,
     ) -> Result<(Evaluated, Vec<String>)> {
-        match self.evaluate_with_options(module, items, options) {
-            Ok(eval) => Ok((eval, Vec::new())),
-            Err(full_err) => {
-                let candidates: Vec<String> = items
-                    .keys()
-                    .filter(|k| !items[*k].kind.is_internal() && !protected.contains(*k))
-                    .cloned()
-                    .collect();
-                if candidates.is_empty() {
-                    return Err(full_err);
-                }
-
-                let mut base: BTreeMap<String, ItemData> = items
-                    .iter()
-                    .filter(|(k, _)| protected.contains(*k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-
-                // If protected items + module alone fail, the module or a
-                // protected item is broken. However, `env` in `module` might
-                // reference a valid non-owner writer item, so only bail early
-                // if ALL items stripped down fails when there are no
-                // non-protected items needed by `env`. Still verify module +
-                // protected items if base is non-empty and candidates can't fix it.
-                let mut quarantined = Vec::new();
-                isolate_candidates(
-                    *self,
-                    module,
-                    items,
-                    &mut base,
-                    &candidates,
-                    options,
-                    &mut quarantined,
-                )?;
-                if quarantined.is_empty() {
-                    return Err(full_err);
-                }
-                let eval = self.evaluate_with_options(module, &base, options)?;
-                Ok((eval, quarantined))
-            }
-        }
-    }
-}
-
-fn isolate_candidates(
-    evaluator: CueEvaluator,
-    module: &ConfigModule,
-    all_items: &BTreeMap<String, ItemData>,
-    accepted: &mut BTreeMap<String, ItemData>,
-    candidates: &[String],
-    options: &EvaluateOptions,
-    quarantined: &mut Vec<String>,
-) -> Result<()> {
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let mut trial = accepted.clone();
-    for name in candidates {
-        if let Some(data) = all_items.get(name) {
-            trial.insert(name.clone(), data.clone());
-        }
-    }
-    match evaluator.evaluate_with_options(module, &trial, options) {
-        Ok(_) => {
-            *accepted = trial;
-            Ok(())
-        }
-        Err(err) => {
-            if candidates.len() == 1 {
-                let bad = &candidates[0];
-                quarantined.push(format!("quarantined malformed item {bad:?}: {err}"));
-                return Ok(());
-            }
-            let mid = candidates.len() / 2;
-            isolate_candidates(
-                evaluator,
-                module,
-                all_items,
-                accepted,
-                &candidates[..mid],
-                options,
-                quarantined,
-            )?;
-            isolate_candidates(
-                evaluator,
-                module,
-                all_items,
-                accepted,
-                &candidates[mid..],
-                options,
-                quarantined,
-            )
-        }
+        let started = Instant::now();
+        schema::evaluate_isolated_with(
+            |trial| self.evaluate_with_options(module, trial, options),
+            || started.elapsed() >= ISOLATION_TIME_BUDGET,
+            items,
+            protected,
+        )
     }
 }
 
@@ -486,6 +395,15 @@ impl Evaluator for CueEvaluator {
         items: &BTreeMap<String, ItemData>,
     ) -> Result<Evaluated> {
         self.evaluate_with_options(module, items, &EvaluateOptions::default())
+    }
+
+    fn evaluate_isolated(
+        &self,
+        module: &ConfigModule,
+        items: &BTreeMap<String, ItemData>,
+        protected: &BTreeSet<String>,
+    ) -> Result<(Evaluated, Vec<String>)> {
+        CueEvaluator::evaluate_isolated(self, module, items, protected, &EvaluateOptions::default())
     }
 }
 

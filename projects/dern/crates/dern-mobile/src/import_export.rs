@@ -3,23 +3,23 @@
 
 use std::collections::BTreeMap;
 
-use dern_core::export_auth::ExportFormat;
+use dern_core::export_auth::{ExportAuthorization, ExportFormat};
 use dern_core::passkey::item_passkeys;
 use dern_core::ports::{Clock as _, SpacePolicy, SystemClock};
 use dern_core::view::VaultView;
 use dern_import::{
     ApplyOptions, BackupOptions, DotEnvMode, DuplicatePolicy, ExistingItemSummary, ImportBatch,
     ImportLimits, ImportSource, ImportedAttachment, ImportedItem, ImportedVault, KdbxCredentials,
-    apply_import as apply_batch, build_preview, export_backup, export_plaintext_csv_authorized,
-    export_plaintext_json_authorized, import_1password_csv, import_1pux_with_limits,
-    import_apple_passwords_csv, import_backup_with_limits, import_bitwarden_csv,
-    import_bitwarden_json, import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv,
-    import_edge_csv, import_firefox_csv, import_json_secrets, import_kdbx_with_limits,
-    inspect_backup_header,
+    PlaintextCsvMode, apply_import as apply_batch, build_preview, export_backup,
+    export_plaintext_csv_authorized, export_plaintext_json_authorized, import_1password_csv,
+    import_1pux_with_limits, import_apple_passwords_csv, import_backup_with_limits,
+    import_bitwarden_csv, import_bitwarden_json, import_browser_csv, import_chrome_csv,
+    import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv, import_json_secrets,
+    import_kdbx_with_limits, inspect_backup_header,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::{DernClient, DernError, MobileEngine, Protection, Result};
+use crate::{DernClient, DernError, MobileEngine, Protection, ReauthTicket, Result};
 
 /// Supported migration and backup input formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -314,6 +314,7 @@ impl DernClient {
             parse_import_async(data, source, password, keyfile_bytes, default_vault_name).await?;
         let options = ApplyOptions {
             destination: None,
+            destinations: BTreeMap::new(),
             allow_shared: false,
             duplicate_policy: duplicate_policy.into(),
             per_item_overrides: BTreeMap::new(),
@@ -332,19 +333,32 @@ impl DernClient {
 
     /// Exports all readable vaults, configs, items, passkeys, and decrypted
     /// attachments into a password-encrypted `.dern-backup` byte archive.
-    pub async fn export_dern_backup(&self, backup_password: String) -> Result<Vec<u8>> {
-        let backup_password = Zeroizing::new(backup_password);
-        let engine = self.engine().await?;
-        let batch = collect_mobile_engine_batch(&engine).await?;
-        let options = BackupOptions {
-            account_did: Some(engine.identity().did.clone()),
-            created_at: SystemClock.now(),
-            ..BackupOptions::default()
-        };
-        tokio::task::spawn_blocking(move || export_backup(&batch, &backup_password, &options))
+    ///
+    /// Whoever asks for the backup also chooses its password, so it carries
+    /// the same secrets as a plaintext or CXF export. It needs the same fresh
+    /// re-authentication: `protection` must open the local keyring.
+    pub async fn export_dern_backup(
+        &self,
+        protection: Protection,
+        backup_password: String,
+    ) -> Result<Vec<u8>> {
+        let protection = Zeroizing::new(protection);
+        self.dern_backup_authorized_by(backup_password, self.reauthenticate(&protection))
             .await
-            .map_err(|e| DernError::new(format!("backup task failed: {e}")))?
-            .map_err(map_import_error)
+    }
+
+    /// [`Self::export_dern_backup`] authorised by `reauth`, an
+    /// [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
+    pub async fn export_dern_backup_with_reauth(
+        &self,
+        reauth: ReauthTicket,
+        backup_password: String,
+    ) -> Result<Vec<u8>> {
+        self.dern_backup_authorized_by(
+            backup_password,
+            self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::Export),
+        )
+        .await
     }
 
     /// Decrypts a `.dern-backup` archive and restores its vaults, configs,
@@ -373,33 +387,129 @@ impl DernClient {
     /// Exports all readable items as unencrypted `csv` or `json`, requiring
     /// fresh local keyring re-authentication (`protection`) and explicit
     /// plaintext risk acknowledgement.
+    ///
+    /// CSV cells that a spreadsheet would run as a formula get a leading
+    /// single quote unless `exact_csv` is set; pass `true` only when the
+    /// person asks for exact values to migrate to another password manager.
+    /// `exact_csv` is ignored for `json`.
+    #[uniffi::method(default(exact_csv = false))]
     pub async fn export_plaintext_reauth(
         &self,
         format: String,
         protection: Protection,
         acknowledged_risk: bool,
+        exact_csv: bool,
     ) -> Result<PlaintextExportResult> {
-        let export_format = match format.trim().to_ascii_lowercase().as_str() {
-            "csv" => ExportFormat::PlaintextCsv,
-            "json" => ExportFormat::PlaintextJson,
-            other => {
-                return Err(DernError::new(format!(
-                    "unsupported plaintext export format {other:?}: use csv or json"
-                )));
-            }
-        };
-        let (auth, now) = self
-            .authorize_export(export_format, protection, acknowledged_risk)
-            .await?;
-        let engine = self.engine().await?;
-        let mut batch = collect_mobile_engine_batch(&engine).await?;
-        let exported = match export_format {
-            ExportFormat::PlaintextCsv => export_plaintext_csv_authorized(&batch, &auth, now),
-            ExportFormat::PlaintextJson => export_plaintext_json_authorized(&batch, &auth, now),
-            _ => unreachable!(),
+        let export_format = plaintext_format(&format)?;
+        self.export_plaintext_authorized_by(
+            export_format,
+            exact_csv,
+            self.authorize_export(export_format, protection, acknowledged_risk),
+        )
+        .await
+    }
+
+    /// [`Self::export_plaintext_reauth`] authorised by `reauth`, an
+    /// [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+    /// user's risk acknowledgement ([`Self::begin_reauth`] with
+    /// `acknowledged_risk`), instead of the unlock secret and a separate
+    /// acknowledgement flag. A ticket without the acknowledgement is
+    /// refused and spent.
+    #[uniffi::method(default(exact_csv = false))]
+    pub async fn export_plaintext_with_reauth(
+        &self,
+        format: String,
+        reauth: ReauthTicket,
+        exact_csv: bool,
+    ) -> Result<PlaintextExportResult> {
+        let export_format = plaintext_format(&format)?;
+        self.export_plaintext_authorized_by(
+            export_format,
+            exact_csv,
+            self.authorize_export_with_reauth(export_format, &reauth),
+        )
+        .await
+    }
+}
+
+fn plaintext_format(format: &str) -> Result<ExportFormat> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "csv" => Ok(ExportFormat::PlaintextCsv),
+        "json" => Ok(ExportFormat::PlaintextJson),
+        other => Err(DernError::new(format!(
+            "unsupported plaintext export format {other:?}: use csv or json"
+        ))),
+    }
+}
+
+impl DernClient {
+    /// Builds a `.dern-backup` once `authorize` succeeds, under the lock
+    /// generation guard.
+    async fn dern_backup_authorized_by(
+        &self,
+        backup_password: String,
+        authorize: impl std::future::Future<Output = Result<std::sync::Arc<crate::MobileEngine>>>,
+    ) -> Result<Vec<u8>> {
+        let backup_password = Zeroizing::new(backup_password);
+        let started = self.lock_generation.start();
+        let backup = async {
+            let engine = authorize.await?;
+            let batch = collect_mobile_engine_batch(&engine).await?;
+            let options = BackupOptions {
+                account_did: Some(engine.identity().did.clone()),
+                created_at: SystemClock.now(),
+                ..BackupOptions::default()
+            };
+            tokio::task::spawn_blocking(move || {
+                let mut batch = batch;
+                let backup = export_backup(&batch, &backup_password, &options);
+                batch.zeroize();
+                backup
+            })
+            .await
+            .map_err(|e| DernError::new(format!("backup task failed: {e}")))?
+            .map_err(map_import_error)
         }
-        .map_err(map_import_error)?;
-        batch.zeroize();
+        .await;
+        self.release(started, backup).await
+    }
+
+    /// Exports every readable item as plaintext once `authorize` returns
+    /// the export authorisation, under the lock generation guard.
+    async fn export_plaintext_authorized_by(
+        &self,
+        export_format: ExportFormat,
+        exact_csv: bool,
+        authorize: impl std::future::Future<
+            Output = Result<(
+                ExportAuthorization,
+                u64,
+                std::sync::Arc<crate::MobileEngine>,
+            )>,
+        >,
+    ) -> Result<PlaintextExportResult> {
+        let started = self.lock_generation.start();
+        let exported = async {
+            let (auth, now, engine) = authorize.await?;
+            let mut batch = collect_mobile_engine_batch(&engine).await?;
+            let exported = match export_format {
+                // Spreadsheet-safe unless the caller explicitly asks for
+                // exact values; the warning says which and why.
+                ExportFormat::PlaintextCsv => export_plaintext_csv_authorized(
+                    &batch,
+                    &auth,
+                    now,
+                    PlaintextCsvMode::from_exact(exact_csv),
+                ),
+                ExportFormat::PlaintextJson => export_plaintext_json_authorized(&batch, &auth, now),
+                _ => unreachable!(),
+            };
+            batch.zeroize();
+            exported.map_err(map_import_error)
+        }
+        .await;
+        // Copied out of its wiped buffer only once no lock ran meanwhile.
+        let exported = self.release(started, exported).await?;
         Ok(PlaintextExportResult {
             format: match exported.format {
                 dern_import::PlaintextExportFormat::Csv => "csv".to_owned(),
@@ -482,7 +592,7 @@ fn parse_import_sync(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Personal");
-    let limits = ImportLimits::default();
+    let limits = ImportLimits::mobile();
     let utf8 = || -> Result<&str> {
         std::str::from_utf8(data)
             .map_err(|_| DernError::new("import file must be valid UTF-8 text"))
@@ -674,6 +784,22 @@ mod tests {
             )
             .await
             .unwrap();
+        // A vault member can plant a spreadsheet formula in any cell.
+        mem_engine
+            .put_item(
+                &personal,
+                ItemInput {
+                    name: "Planted Formula".into(),
+                    kind: ItemType::parse("#Login").unwrap(),
+                    fields: BTreeMap::from([
+                        ("username".into(), "@SUM(1+1)".into()),
+                        ("password".into(), "planted-password-value".into()),
+                    ]),
+                    notes: Some("=HYPERLINK(\"https://evil.example/\")".into()),
+                },
+            )
+            .await
+            .unwrap();
         let _ = mem_engine.open_vault(&personal).await.unwrap();
         let snap = mem
             .client(did, "alice.test")
@@ -763,9 +889,38 @@ mod tests {
         assert_eq!(preview.conflicts.len(), 1);
         assert_eq!(preview.conflicts[0].existing_name, "Existing Service");
 
+        // Exporting a backup needs the current unlock secret: the holder of
+        // an unlocked phone picks the backup password, so a wrong secret or
+        // a device key for a passphrase-sealed keyring is refused.
+        assert!(
+            client
+                .export_dern_backup(
+                    Protection::Passphrase {
+                        passphrase: "wrong-pass".into(),
+                    },
+                    "attacker-backup-pass".into(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .export_dern_backup(
+                    Protection::DeviceKey { key: vec![9; 32] },
+                    "attacker-backup-pass".into(),
+                )
+                .await
+                .is_err()
+        );
+
         // Export encrypted .dern-backup from cached Personal vault.
         let backup = client
-            .export_dern_backup("strong-backup-pass".into())
+            .export_dern_backup(
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                "strong-backup-pass".into(),
+            )
             .await
             .unwrap();
         let header = inspect_dern_backup(backup.clone()).unwrap();
@@ -781,6 +936,7 @@ mod tests {
                         passphrase: "wrong-pass".into(),
                     },
                     true,
+                    false,
                 )
                 .await
                 .is_err()
@@ -791,6 +947,7 @@ mod tests {
                     "csv".into(),
                     Protection::DeviceKey { key: vec![7; 32] },
                     true,
+                    false,
                 )
                 .await
                 .is_err()
@@ -803,6 +960,7 @@ mod tests {
                         passphrase: "pass".into(),
                     },
                     false,
+                    false,
                 )
                 .await
                 .is_err()
@@ -814,11 +972,41 @@ mod tests {
                     passphrase: "pass".into(),
                 },
                 true,
+                false,
             )
             .await
             .unwrap();
         assert!(csv_export.contents.contains("Existing Service"));
         assert!(csv_export.security_warning.contains("WARNING"));
+        // The default CSV neutralises formulas a vault member planted.
+        assert!(csv_export.contents.contains("'@SUM(1+1)"));
+        assert!(
+            csv_export
+                .contents
+                .contains("'=HYPERLINK(\"\"https://evil.example/\"\")")
+        );
+        assert!(csv_export.security_warning.contains("single quote"));
+
+        // Exact values only on explicit request, with a warning not to open
+        // the file in a spreadsheet.
+        let exact_export = client
+            .export_plaintext_reauth(
+                "csv".into(),
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(exact_export.contents.contains(",@SUM(1+1),"));
+        assert!(!exact_export.contents.contains("'@SUM(1+1)"));
+        assert!(
+            exact_export
+                .security_warning
+                .contains("Do not open it in a spreadsheet")
+        );
 
         let json_export = client
             .export_plaintext_reauth(
@@ -827,6 +1015,7 @@ mod tests {
                     passphrase: "pass".into(),
                 },
                 true,
+                false,
             )
             .await
             .unwrap();
@@ -835,13 +1024,22 @@ mod tests {
 
         // Rekey to DeviceKey and verify DeviceKey re-authentication gate.
         let device_key = Protection::DeviceKey { key: vec![9; 32] };
-        client.change_protection(device_key.clone()).await.unwrap();
+        client
+            .change_protection(
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                device_key.clone(),
+            )
+            .await
+            .unwrap();
         assert!(
             client
                 .export_plaintext_reauth(
                     "csv".into(),
                     Protection::DeviceKey { key: vec![8; 32] },
                     true,
+                    false,
                 )
                 .await
                 .is_err()
@@ -854,18 +1052,19 @@ mod tests {
                         passphrase: "pass".into(),
                     },
                     true,
+                    false,
                 )
                 .await
                 .is_err()
         );
         assert!(
             client
-                .export_plaintext_reauth("csv".into(), device_key.clone(), false)
+                .export_plaintext_reauth("csv".into(), device_key.clone(), false, false)
                 .await
                 .is_err()
         );
         let dk_export = client
-            .export_plaintext_reauth("csv".into(), device_key, true)
+            .export_plaintext_reauth("csv".into(), device_key, true, false)
             .await
             .unwrap();
         assert!(dk_export.contents.contains("Existing Service"));

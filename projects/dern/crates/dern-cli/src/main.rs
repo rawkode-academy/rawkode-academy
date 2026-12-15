@@ -560,6 +560,40 @@ mod tests {
                 .command,
             Command::Passkey(crate::commands::passkey::PasskeyCommand::ExportCxf { .. })
         ));
+        // Plaintext CSV export neutralises spreadsheet formulas unless the
+        // person opts out with --exact.
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "export", "--format", "plaintext-csv", "-o", "v.csv"])
+                .unwrap()
+                .command,
+            Command::Export(crate::commands::migrate::ExportArgs { exact: false, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "export",
+                "--format",
+                "plaintext-csv",
+                "-o",
+                "v.csv",
+                "--exact",
+            ])
+            .unwrap()
+            .command,
+            Command::Export(crate::commands::migrate::ExportArgs { exact: true, .. })
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "dern",
+                "export",
+                "--format",
+                "plaintext-csv",
+                "-o",
+                "v.csv",
+                "--spreadsheet-safe",
+            ])
+            .is_err()
+        );
         assert!(matches!(
             Cli::try_parse_from(["dern", "passkey", "import-cxf", "Personal", "p.cxf.json"])
                 .unwrap()
@@ -688,9 +722,40 @@ mod tests {
             .command,
             Command::Vault(VaultCommand::Join {
                 dns_trust: true,
+                handle: None,
                 ..
             })
         ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "vault",
+                "join",
+                "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
+                "--dns-trust",
+                "--handle",
+                "alice.example.com"
+            ])
+            .unwrap()
+            .command,
+            Command::Vault(VaultCommand::Join {
+                dns_trust: true,
+                handle: Some(ref h),
+                ..
+            }) if h == "alice.example.com"
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "dern",
+                "vault",
+                "join",
+                "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
+                "--handle",
+                "alice.example.com"
+            ])
+            .is_err(),
+            "--handle is only for --dns-trust"
+        );
         assert!(
             Cli::try_parse_from(["dern", "device", "add", "--yes"]).is_err(),
             "--yes auto-approval must not exist on device add"
@@ -723,6 +788,49 @@ mod tests {
                 ..
             })
         ));
+        let unchecked = Cli::try_parse_from([
+            "dern",
+            "machine",
+            "run",
+            "--key",
+            "machine.key",
+            "--bundle",
+            "bundle.json",
+            "--trust",
+            "did:plc:alice#0000",
+            "--no-revocation-check",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            unchecked.command,
+            Command::Machine(MachineCommand::Run {
+                crl: None,
+                no_revocation_check: true,
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "dern",
+                "machine",
+                "run",
+                "--key",
+                "machine.key",
+                "--bundle",
+                "bundle.json",
+                "--trust",
+                "did:plc:alice#0000",
+                "--crl",
+                "crl.json",
+                "--no-revocation-check",
+                "--",
+                "true",
+            ])
+            .is_err(),
+            "a list and --no-revocation-check conflict"
+        );
         assert!(matches!(
             Cli::try_parse_from(["dern", "machine", "crl", "--out", "crl.json"])
                 .unwrap()
@@ -1093,51 +1201,6 @@ mod tests {
             })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["dern", "agent", "start", "--web-bridge"])
-                .unwrap()
-                .command,
-            Command::Agent(crate::commands::agent::AgentCommand::Start {
-                web_bridge: Some(0),
-                ..
-            })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "dern",
-                "agent",
-                "start",
-                "--web-bridge",
-                "8787",
-                "--web-origin",
-                "http://localhost:8080",
-            ])
-            .unwrap()
-            .command,
-            Command::Agent(crate::commands::agent::AgentCommand::Start {
-                web_bridge: Some(8787),
-                ..
-            })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "dern",
-                "agent",
-                "start",
-                "--web-bridge",
-                "--foreground",
-                "--web-bridge-port",
-                "8788",
-            ])
-            .unwrap()
-            .command,
-            Command::Agent(crate::commands::agent::AgentCommand::Start {
-                foreground: true,
-                web_bridge: Some(0),
-                web_bridge_port: Some(8788),
-                ..
-            })
-        ));
-        assert!(matches!(
             Cli::try_parse_from([
                 "dern",
                 "passkey",
@@ -1209,7 +1272,6 @@ mod tests {
                 "rotate-root",
                 "verify-oidc",
                 "purge-pds",
-                "web-bridge",
             ] {
                 assert!(script.contains(kw), "{shell:?} script missing {kw}");
             }

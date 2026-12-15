@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- MainActivity's window until Compose draws: no action bar, the
+         app's background, so nothing flashes before the first frame. -->
+    <style name="Theme.Dern" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/dern_window</item>
+        <item name="android:colorAccent">@color/dern_accent</item>
+    </style>
+</resources>

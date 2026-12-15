@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { explain, repoOf, type Notification } from "./notifications.ts";
+import { explain, repoOf, reviewTarget, type Notification } from "./notifications.ts";
 
 const notification = (reason: string, type: string, data: Record<string, unknown>, repo_path: string | null = "acme/api"): Notification => ({
 	n: 1,
@@ -11,6 +11,21 @@ const notification = (reason: string, type: string, data: Record<string, unknown
 	repo_path,
 	read: false,
 	data,
+});
+
+test("review assignments link only to local review pages in the correct scope", () => {
+	const type = "x.reviews.tartan.rawkode.academy.review.created";
+	const id = "01jdzx3v6q8k9m2n4p5r7s8t9w";
+	const target = (path: string, project: string | null, event = type, key = id) =>
+		reviewTarget(notification("named", event, { extension: "reviews.tartan.rawkode.academy", project, id: key }, path));
+	expect(target("academy", null)).toBe(`/academy/-/x/reviews.tartan.rawkode.academy/${id}`);
+	expect(target("acme/mono", "website")).toBe(`/acme/mono/-/p/website/x/reviews.tartan.rawkode.academy/${id}`);
+	for (const path of ["/external", "acme/..", "acme?", "acme/%2e", "acme/-/settings"]) {
+		expect(target(path, null)).toBeUndefined();
+	}
+	expect(target("a", "../escape")).toBeUndefined();
+	expect(target("a", null, "x.other.review.created")).toBeUndefined();
+	expect(target("a", null, type, "../escape")).toBeUndefined();
 });
 
 test("each reason reads as a sentence to the recipient", () => {

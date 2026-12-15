@@ -25,7 +25,7 @@ use serde_json::Value;
 use crate::Envelope;
 use crate::actors::apply_schema;
 use crate::actors::subscriber::Deliver;
-use crate::sql::{integer, param_integer, param_text, text};
+use crate::sql::{integer, param_integer, param_optional_text, param_text, text};
 
 /// The inbox actor.
 #[derive(Debug)]
@@ -68,7 +68,7 @@ const SCHEMA: &str = "
 /// The most notifications one read returns.
 const PAGE_MAX: u32 = 100;
 /// The most recipients an event's `notify` names that are filed.
-const NOTIFY_MAX: usize = 50;
+pub(super) const NOTIFY_MAX: usize = 50;
 
 /// Why a notification was filed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,10 +144,19 @@ fn pusher_concern(event: &Envelope) -> Option<Concern> {
     }
 }
 
+/// An installation's raw event stays private. Only its host-created notice
+/// is eligible for delivery, with the recipient list removed before filing.
+fn notice(event: &Envelope) -> &Value {
+    if event.source.starts_with("extension:") {
+        &event.data["notice"]
+    } else {
+        &event.data
+    }
+}
+
 /// The accounts and DIDs an event's data names in `notify`, at most [`NOTIFY_MAX`].
 fn named(event: &Envelope) -> Vec<String> {
-    let mut out: Vec<String> = event
-        .data
+    let mut out: Vec<String> = notice(event)
         .get("notify")
         .and_then(Value::as_array)
         .map(|list| {
@@ -276,21 +285,30 @@ async fn file(
     recipient: &str,
     reason: Reason,
 ) -> Result<()> {
-    if event.data.get("actor").and_then(Value::as_str) == Some(recipient) {
+    let mut data = notice(event).clone();
+    if data.get("actor").and_then(Value::as_str) == Some(recipient) {
         return Ok(());
+    }
+    let mut repo_path = None;
+    if event.source.starts_with("extension:") {
+        if let Some(fields) = data.as_object_mut() {
+            fields.remove("notify");
+        }
+        repo_path = event.data["path"].as_str().map(str::to_owned);
     }
     tx.execute(
         "INSERT OR IGNORE INTO notifications
          (recipient, source, seq, type, at_ms, data, reason, repo_path)
-         VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT path FROM repos WHERE source = ?))",
+         VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, (SELECT path FROM repos WHERE source = ?)))",
         Some(vec![
             param_text(recipient),
             param_text(event.source.as_str()),
             param_integer(i64::try_from(event.seq)?),
             param_text(event.kind.as_str()),
             param_integer(event.at_ms),
-            param_text(event.data.to_string()),
+            param_text(data.to_string()),
             param_text(reason.as_str()),
+            param_optional_text(repo_path),
             param_text(event.source.as_str()),
         ]),
     )
@@ -547,6 +565,20 @@ mod tests {
             })
         );
         assert_eq!(pusher_concern(&event("ref.updated", json!({}))), None);
+    }
+
+    #[test]
+    fn extension_payloads_cannot_supply_inbox_routing_themselves() {
+        let mut assignment = event(
+            "x.reviews.created",
+            json!({
+                "data":{"notify":["acct_wrong"],"notice":{"notify":["acct_wrong"]}}
+            }),
+        );
+        assignment.source = "extension:installation".into();
+        assert!(named(&assignment).is_empty());
+        assignment.data["notice"] = json!({"notify":["acct_right"]});
+        assert_eq!(named(&assignment), ["acct_right"]);
     }
 
     #[test]

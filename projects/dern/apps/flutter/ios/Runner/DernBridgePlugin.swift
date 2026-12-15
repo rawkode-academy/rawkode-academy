@@ -22,7 +22,10 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
     private static let appearancePresetKey = "dern.appearance.themePreset"
     private static let appearanceFlavorKey = "dern.appearance.darkFlavor"
     private static let appearanceModeKey = "dern.appearance.themeMode"
-    private static let appearanceShowWebsiteIconsKey = "dern.appearance.showWebsiteIcons"
+    // Older builds wrote the legacy key as true with every appearance change,
+    // so only the opt-in key reflects a real choice to fetch website icons.
+    private static let appearanceShowWebsiteIconsOptInKey = "dern.appearance.showWebsiteIconsOptIn"
+    private static let legacyAppearanceShowWebsiteIconsKey = "dern.appearance.showWebsiteIcons"
     private static let generatorPrefsKey = "dern.generator.defaultPrefsJson"
     private static let contactCardPrefsKey = "dern.contactCard.linkJson"
 
@@ -81,7 +84,7 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             let preset = defaults.string(forKey: Self.appearancePresetKey)
             let flavor = defaults.string(forKey: Self.appearanceFlavorKey)
             let mode = defaults.string(forKey: Self.appearanceModeKey)
-            let showIcons = defaults.object(forKey: Self.appearanceShowWebsiteIconsKey) as? Bool
+            let showIcons = defaults.object(forKey: Self.appearanceShowWebsiteIconsOptInKey) as? Bool
             if preset == nil && flavor == nil && mode == nil && showIcons == nil {
                 result(nil)
             } else {
@@ -89,7 +92,7 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 if let preset { payload["themePreset"] = preset }
                 if let flavor { payload["darkFlavor"] = flavor }
                 if let mode { payload["themeMode"] = mode }
-                if let showIcons { payload["showWebsiteIcons"] = showIcons ? "true" : "false" }
+                if let showIcons { payload["showWebsiteIconsOptIn"] = showIcons ? "true" : "false" }
                 result(payload)
             }
 
@@ -110,8 +113,9 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             } else {
                 defaults.removeObject(forKey: Self.appearanceModeKey)
             }
-            if let showIcons = args["showWebsiteIcons"] as? Bool {
-                defaults.set(showIcons, forKey: Self.appearanceShowWebsiteIconsKey)
+            defaults.removeObject(forKey: Self.legacyAppearanceShowWebsiteIconsKey)
+            if let showIcons = args["showWebsiteIconsOptIn"] as? Bool {
+                defaults.set(showIcons, forKey: Self.appearanceShowWebsiteIconsOptInKey)
             }
             result(nil)
 
@@ -232,7 +236,11 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                     handle: args["handle"] as? String ?? "",
                     settings: AccountRecovery.settings(args["deviceName"] as? String ?? ""),
                     mode: mode, protection: protection,
-                    listener: BridgeSetupListener(channel: channel, allowPairingPrompts: false),
+                    listener: BridgeSetupListener(
+                        channel: channel,
+                        pasteboard: pasteboard,
+                        allowPairingPrompts: false
+                    ),
                     provider: AccountRecovery())
                 let acc = setup.account
                 result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName,
@@ -246,6 +254,7 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
                 let listener = BridgeSetupListener(
                     channel: channel,
+                    pasteboard: pasteboard,
                     allowPairingPrompts: true
                 )
                 let acc = try await client.pair(
@@ -257,10 +266,31 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 )
                 result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
 
+            case "recoveryPasskeys":
+                let state = try await client.recoveryPasskeys()
+                result(["revision": state.revision, "handles": state.handles])
+            case "manageRecoveryPasskey":
+                let action: RecoveryAction
+                switch args["action"] as? String {
+                case "test": action = .test
+                case "add": action = .add
+                case "remove": action = .remove
+                case "replace": action = .replace
+                default:
+                    result(FlutterError(code: "INVALID_ACTION", message: "Unknown recovery action.", details: nil))
+                    return
+                }
+                let outcome = try await client.manageRecoveryPasskey(
+                    action: action, revision: args["revision"] as? String ?? "",
+                    target: args["target"] as? String, settings: AccountRecovery.settings("Device"),
+                    provider: AccountRecovery())
+                var payload: [String: Any] = ["failedVaults": outcome.failedVaults]
+                if let handle = outcome.handle { payload["handle"] = handle }
+                result(payload)
             case "replacePasskeys":
-                try await client.replacePasskeys(count: UInt8(clamping: args["count"] as? Int ?? 0),
+                let failedVaults = try await client.replacePasskeys(count: UInt8(clamping: args["count"] as? Int ?? 0),
                     settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
-                result(nil)
+                result(["failedVaults": failedVaults])
             case "revokeDeviceWithPasskey":
                 let revoked = try await client.revokeDeviceWithPasskey(
                     deviceId: args["deviceId"] as? String ?? "", settings: AccountRecovery.settings("Device"),
@@ -301,7 +331,12 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             case "purgePdsAndReset":
                 let confirmDid = args["confirmDid"] as? String ?? ""
                 let wipeLocal = args["wipeLocal"] as? Bool ?? true
-                let s = try await client.purgePdsAndReset(confirmDid: confirmDid, wipeLocal: wipeLocal)
+                let prot = try await buildProtectionFromReauth(args["auth"] as? [String: Any] ?? [:])
+                let s = try await client.purgePdsAndReset(
+                    confirmDid: confirmDid,
+                    protection: prot,
+                    wipeLocal: wipeLocal
+                )
                 if wipeLocal {
                     secureEnclave.deleteStoredKey()
                 }
@@ -343,11 +378,14 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 let format = args["format"] as? String ?? "csv"
                 let auth = args["auth"] as? [String: Any] ?? [:]
                 let acknowledged = auth["acknowledgedRisk"] as? Bool ?? false
+                // Spreadsheet-safe CSV unless the caller explicitly asks for exact values.
+                let exactCsv = args["exactCsv"] as? Bool ?? false
                 let prot = try await buildProtectionFromReauth(auth)
                 let res = try await client.exportPlaintextReauth(
                     format: format,
                     protection: prot,
-                    acknowledgedRisk: acknowledged
+                    acknowledgedRisk: acknowledged,
+                    exactCsv: exactCsv
                 )
                 result([
                     "format": res.format,
@@ -514,13 +552,16 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
 
     private final class BridgeSetupListener: SetupListener, @unchecked Sendable {
         private weak var channel: FlutterMethodChannel?
+        private let pasteboard: SensitivePasteboard
         private let allowPairingPrompts: Bool
 
         init(
             channel: FlutterMethodChannel?,
+            pasteboard: SensitivePasteboard,
             allowPairingPrompts: Bool
         ) {
             self.channel = channel
+            self.pasteboard = pasteboard
             self.allowPairingPrompts = allowPairingPrompts
         }
 
@@ -546,8 +587,11 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                     message: "Paste or scan this ticket on your already enrolled device:\n\n\(ticket)",
                     preferredStyle: .alert
                 )
+                let pasteboard = self.pasteboard
                 alert.addAction(UIAlertAction(title: "Copy ticket", style: .default) { _ in
-                    UIPasteboard.general.string = ticket
+                    // The ticket holds the pairing secret: keep it on this
+                    // device, let it expire, and wipe it on lock.
+                    pasteboard.copy(ticket, sensitive: true, ttlSeconds: 60)
                 })
                 alert.addAction(UIAlertAction(title: "Hide", style: .cancel))
                 presenter.present(alert, animated: true)

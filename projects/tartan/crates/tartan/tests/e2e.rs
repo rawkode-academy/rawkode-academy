@@ -236,6 +236,8 @@ async fn sign_in_sign_push_and_protect_main() {
         Command::new("rustfs")
             .args(["server", "--address", &format!("127.0.0.1:{s3_port}")])
             .arg(dir.join("rustfs"))
+            .env("RUSTFS_CONSOLE_ENABLE", "false")
+            .env("RUSTFS_CONSOLE_ADDRESS", "127.0.0.1:0")
             .env("RUSTFS_ACCESS_KEY", S3_ACCESS_KEY)
             .env("RUSTFS_SECRET_KEY", S3_SECRET_KEY),
         &logs.join("rustfs.log"),
@@ -544,6 +546,14 @@ async fn sign_in_sign_push_and_protect_main() {
         )
         .await;
     assert_eq!(status["applied"]["commit"], protect.as_str(), "{status}");
+    assert_eq!(status["projects"]["commit"], unsigned, "{status}");
+    assert!(
+        matches!(
+            status["projects"]["state"].as_str(),
+            Some("blocked" | "pending")
+        ),
+        "{status}"
+    );
 
     actors.shutdown().await;
 }

@@ -333,7 +333,7 @@ const OUTSIDE_DIR: &str = "files";
 /// `*.cue` files in [`OUTSIDE_MODULE`].
 fn evaluate_directory(dir: &Path) -> Result<Value, String> {
     if dir.join("cue.mod/module.cue").is_file() {
-        return crate::evaluate_module_package(dir, None, PACKAGE, ".");
+        return crate::evaluate_module_package(dir, PACKAGE);
     }
     let outside = tempfile::tempdir().map_err(|error| error.to_string())?;
     let files = outside.path().join(OUTSIDE_DIR);
@@ -350,7 +350,7 @@ fn evaluate_directory(dir: &Path) -> Result<Value, String> {
             std::fs::copy(entry.path(), files.join(&name)).map_err(|e| e.to_string())?;
         }
     }
-    crate::evaluate_module_package(outside.path(), Some(&files), PACKAGE, OUTSIDE_DIR)
+    crate::evaluate_module_package(&files, PACKAGE)
 }
 
 /// Reads an exported deployment configuration.

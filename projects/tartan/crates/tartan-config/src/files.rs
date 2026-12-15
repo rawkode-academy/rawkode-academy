@@ -49,7 +49,8 @@ pub const LIMITS: Limits = Limits {
 /// The files of a configuration: path to contents.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConfigFiles {
-    files: BTreeMap<String, String>,
+    // Share generated provider schemas across all project evaluations at this commit.
+    files: std::sync::Arc<BTreeMap<String, String>>,
 }
 
 impl ConfigFiles {
@@ -92,7 +93,7 @@ impl ConfigFiles {
         use std::hash::{Hash, Hasher};
         // Not cryptographic: it only decides whether to evaluate again.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for (path, contents) in &self.files {
+        for (path, contents) in self.files.iter() {
             path.hash(&mut hasher);
             contents.hash(&mut hasher);
         }
@@ -111,7 +112,7 @@ impl ConfigFiles {
 impl FromIterator<(String, String)> for ConfigFiles {
     fn from_iter<I: IntoIterator<Item = (String, String)>>(files: I) -> Self {
         Self {
-            files: files.into_iter().collect(),
+            files: std::sync::Arc::new(files.into_iter().collect()),
         }
     }
 }
@@ -158,7 +159,7 @@ pub async fn load(source: &dyn ConfigSource, limits: Limits) -> Result<ConfigFil
     }
     loader.read_embedded().await?;
     Ok(ConfigFiles {
-        files: loader.files,
+        files: loader.files.into(),
     })
 }
 
@@ -169,10 +170,13 @@ pub const TREE_LIMITS: Limits = Limits {
     bytes: 32 << 20,
 };
 
-/// Whether discovery reads the file at `path`: a `*.cue` file outside directories CUE's `./...`
+/// Discovery reads the root cuenv.lock and `*.cue` files outside directories CUE's `./...`
 /// skips (names starting with `.` or `_`, `testdata`) and `node_modules`, or anything under the
 /// root's `cue.mod/` that is CUE.
 pub fn tree_wants(path: &str) -> bool {
+    if path == "cuenv.lock" {
+        return true;
+    }
     if !path.ends_with(".cue") {
         return false;
     }
@@ -194,9 +198,20 @@ pub fn tree_wants(path: &str) -> bool {
 /// them), and the files they embed, read from `source`, within `limits`.
 pub async fn load_tree(
     source: &dyn ConfigSource,
-    cue: BTreeMap<String, String>,
+    mut cue: BTreeMap<String, String>,
     limits: Limits,
 ) -> Result<ConfigFiles, ConfigError> {
+    if let Some(cache) = std::env::var_os("TARTAN_CUENV_CACHE")
+        && cue.contains_key("cuenv.lock")
+    {
+        cue = tokio::task::spawn_blocking(move || {
+            crate::providers::sync(&mut cue, std::path::Path::new(&cache))?;
+            Ok::<_, anyhow::Error>(cue)
+        })
+        .await
+        .map_err(|error| ConfigError::Evaluator(error.to_string()))?
+        .map_err(|error| ConfigError::Evaluator(error.to_string()))?;
+    }
     if cue.len() > limits.files {
         return Err(too_large(format!("{} files", limits.files)));
     }
@@ -213,7 +228,7 @@ pub async fn load_tree(
     };
     loader.read_embedded().await?;
     Ok(ConfigFiles {
-        files: loader.files,
+        files: loader.files.into(),
     })
 }
 

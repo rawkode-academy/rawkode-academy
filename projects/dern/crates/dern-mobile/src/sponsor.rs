@@ -9,7 +9,7 @@ use dern_core::ports::{Clock as _, Publisher as _, SystemClock};
 use dern_core::records::DeviceRecord;
 use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
 
-use crate::{DernClient, DernError, DeviceSummary, MobileEngine, Result};
+use crate::{DernClient, DernError, DeviceSummary, MobileEngine, ReauthTicket, Result};
 
 /// What the app shows while the phone adds another device. Called from
 /// Rust's threads.
@@ -24,30 +24,58 @@ pub trait SponsorListener: Send + Sync {
     fn approve(&self, name: String, kind: String, code: String) -> bool;
 }
 
-struct PhoneSponsor<'a> {
-    engine: &'a MobileEngine,
-    listener: Arc<dyn SponsorListener>,
+pub(crate) struct PhoneSponsor<'a> {
+    pub(crate) client: &'a DernClient,
+    /// The lock generation when the session started. The engine was taken
+    /// before any later lock, so every step checks the app is still unlocked.
+    pub(crate) generation: u64,
+    pub(crate) engine: &'a MobileEngine,
+    pub(crate) listener: Arc<dyn SponsorListener>,
+}
+
+impl PhoneSponsor<'_> {
+    /// Whether the app has stayed unlocked since the session started.
+    fn still_unlocked(&self) -> bool {
+        self.client.unlocked_since(self.generation)
+    }
+
+    fn require_unlocked(&self) -> dern_core::Result<()> {
+        if self.still_unlocked() {
+            Ok(())
+        } else {
+            Err(dern_core::Error::NotAuthorized(
+                "Dern locked while adding the device".into(),
+            ))
+        }
+    }
 }
 
 #[async_trait]
 impl SponsorHooks for PhoneSponsor<'_> {
     async fn approve(&self, device: &PendingDevice) -> bool {
+        if !self.still_unlocked() {
+            return false;
+        }
         let listener = Arc::clone(&self.listener);
         let (name, kind, code) = (
             device.name.clone(),
             device.kind.as_str().to_owned(),
             device.sas.clone(),
         );
-        tokio::task::spawn_blocking(move || listener.approve(name, kind, code))
+        // A lock while the code is on screen refuses it at once, and an
+        // approval tapped after the app locked does not count.
+        self.client
+            .wait_for_approval(self.generation, move || listener.approve(name, kind, code))
             .await
-            .unwrap_or(false)
     }
 
     async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {
+        self.require_unlocked()?;
         self.engine.network().publish_device(cert).await
     }
 
     async fn wrap_vault_keys(&self, device: &DevicePublic) -> dern_core::Result<()> {
+        self.require_unlocked()?;
         self.engine.wrap_for_new_device(device).await.map(|_| ())
     }
 }
@@ -64,7 +92,50 @@ impl DernClient {
         ticket: Option<String>,
         listener: Arc<dyn SponsorListener>,
     ) -> Result<DeviceSummary> {
+        self.sponsor_device(ticket, listener).await
+    }
+
+    /// [`Self::add_device`] that needs `reauth`, a
+    /// [`crate::ReauthScope::AddDevice`] ticket, spent before any ticket is
+    /// shown or the pairing mailbox is opened.
+    pub async fn add_device_with_reauth(
+        &self,
+        reauth: ReauthTicket,
+        ticket: Option<String>,
+        listener: Arc<dyn SponsorListener>,
+    ) -> Result<DeviceSummary> {
+        let generation = self.lock_generation();
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::AddDevice)
+            .await?;
+        self.sponsor_device_in(generation, engine, ticket, listener)
+            .await
+    }
+}
+
+impl DernClient {
+    /// Runs the sponsor side of adding a device; see
+    /// [`DernClient::add_device`].
+    async fn sponsor_device(
+        &self,
+        ticket: Option<String>,
+        listener: Arc<dyn SponsorListener>,
+    ) -> Result<DeviceSummary> {
+        let generation = self.lock_generation();
         let engine = self.engine().await?;
+        self.sponsor_device_in(generation, engine, ticket, listener)
+            .await
+    }
+
+    /// [`Self::sponsor_device`] for the account of `engine`, unless a lock
+    /// ran since `generation`.
+    async fn sponsor_device_in(
+        &self,
+        generation: u64,
+        engine: Arc<MobileEngine>,
+        ticket: Option<String>,
+        listener: Arc<dyn SponsorListener>,
+    ) -> Result<DeviceSummary> {
         let ticket = if let Some(t) = ticket {
             let decoded = PairingTicket::decode(&t)?;
             if let Some(hint) = &decoded.did_hint
@@ -96,6 +167,8 @@ impl DernClient {
             machine,
             &mut channel,
             &PhoneSponsor {
+                client: self,
+                generation,
                 engine: &engine,
                 listener,
             },

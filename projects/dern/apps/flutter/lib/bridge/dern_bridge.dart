@@ -1,6 +1,16 @@
 import 'dart:typed_data';
 import 'models.dart';
 
+/// Verified account recovery metadata. Never contains raw credential IDs.
+typedef RecoveryPasskeys = ({String revision, List<String> handles});
+
+/// What a recovery passkey change did: the verified handle for a test, and
+/// the owned vaults (`vault: reason`) a change that took effect could not
+/// rotate.
+typedef RecoveryPasskeyResult = ({String? handle, List<String> failedVaults});
+
+enum RecoveryAction { test, add, replace, remove }
+
 /// Error raised by any [DernBridge] backend.
 class DernBridgeException implements Exception {
   const DernBridgeException(
@@ -49,7 +59,10 @@ abstract class DernBridge {
   });
   Future<AccountInfo> unlock(KeyringProtection protection);
   Future<void> lock();
-  Future<void> changeProtection(KeyringProtection protection);
+  /// Reseals the keyring with [protection]. The current secret must open the
+  /// keyring first: [currentPassphrase] when it is passphrase-sealed, or a
+  /// biometric unwrap of the stored device key otherwise.
+  Future<void> changeProtection(KeyringProtection protection, {String? currentPassphrase});
   Future<void> reauthorize();
   void setPendingSignInListener(void Function(String? url)? listener);
   Future<void> submitOAuthCallback(String callbackUrl);
@@ -62,7 +75,11 @@ abstract class DernBridge {
 
   // ── PDS purge (danger zone & onboarding reset) ────────────────────────────
   Future<PdsPurgePlan> previewPurgePds();
-  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid);
+  /// Purges the active account's Dern data from its PDS and resets this
+  /// device. The current unlock secret must open the keyring first:
+  /// [reauthPassphrase] for a passphrase-sealed keyring, or a biometric
+  /// unwrap of the device key.
+  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid, {String? reauthPassphrase});
   Future<PdsPurgePlan> previewPurgePdsWithSignIn(String handle);
   Future<PdsPurgeSummary> purgePdsWithSignIn({
     required String handle,
@@ -157,7 +174,10 @@ abstract class DernBridge {
     bool sharedNewVaults = false,
     bool continueOnItemError = true,
   });
-  Future<Uint8List> exportDernBackup(String backupPassword);
+  /// Seals every readable vault under [backupPassword]. The current unlock
+  /// secret must open the keyring first: [reauthPassphrase] for a
+  /// passphrase-sealed keyring, or a biometric unwrap of the device key.
+  Future<Uint8List> exportDernBackup(String backupPassword, {String? reauthPassphrase});
   Future<DernBackupHeaderInfo> inspectDernBackup(Uint8List backupBytes);
   Future<ImportApplyResult> restoreDernBackup({
     required Uint8List backupBytes,
@@ -165,15 +185,25 @@ abstract class DernBridge {
     ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
   });
+  /// A CSV export neutralises spreadsheet formulas unless [exactCsv] is set,
+  /// which only a migration to another password manager should ask for.
   Future<PlaintextExportResult> exportPlaintextAuthorized({
     required ExportFormatKind format,
     required ExportAuthorization auth,
+    bool exactCsv = false,
   });
 
   // ── Devices, vouch cascade, QR pairing, & vault sharing ───────────────────
   Future<List<DeviceSummary>> devices();
   Future<RevokePreview> previewRevokeDevice(String deviceId);
-  Future<void> replacePasskeys(int count);
+  Future<RecoveryPasskeys> recoveryPasskeys();
+  Future<RecoveryPasskeyResult> manageRecoveryPasskey(
+    RecoveryAction action, String revision, {String? target}
+  );
+
+  /// Returns the owned vaults (`vault: reason`) that could not be rotated;
+  /// the replacement has taken effect either way.
+  Future<List<String>> replacePasskeys(int count);
   Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,
   });

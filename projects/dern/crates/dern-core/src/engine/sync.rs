@@ -55,6 +55,48 @@ pub struct VaultInvitation {
     pub link: String,
 }
 
+/// Vaults that a search by name could neither open nor rule out, gathered
+/// by [`Engine::note_unopened_vault`].
+///
+/// Passing over a vault that fails to open would let whoever breaks it (its
+/// host, or a writer's own repository) hand its name to another vault, or
+/// turn a tampered secret into one that is merely absent. The search instead
+/// asks [`UnopenedVaults::blocking`] whether its result still stands.
+#[derive(Debug, Default)]
+pub struct UnopenedVaults {
+    vaults: Vec<(VaultRef, Error)>,
+}
+
+impl UnopenedVaults {
+    /// The vault, and why it failed to open, that stops a search by name
+    /// settling on `matches`; `None` if the search may settle.
+    ///
+    /// A search may settle when nothing was left unopened, when it found
+    /// several matches (the caller reports those as ambiguous anyway), or
+    /// when its only match is a vault `me` is the authority of and every
+    /// vault left unopened belongs to someone else. Whoever broke those
+    /// (their owner, a writer or their host) cannot have handed the search
+    /// a vault of their own, and cannot stop `me` reaching `me`'s vaults by
+    /// name. A broken vault of `me`'s own still stops the search, since it
+    /// may share its name with the match.
+    #[must_use]
+    pub fn blocking(self, me: &str, matches: &[&VaultRef]) -> Option<(VaultRef, Error)> {
+        let only_others_unopened = self.vaults.iter().all(|(vault, _)| vault.authority() != me);
+        let first = self.vaults.into_iter().next()?;
+        match matches {
+            [only] if only.authority() == me && only_others_unopened => None,
+            [_, _, ..] => None,
+            _ => Some(first),
+        }
+    }
+
+    /// Whether no vault was left unopened.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.vaults.is_empty()
+    }
+}
+
 /// A shared vault discovered via [`Engine::discover_invites`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredInvite {
@@ -207,14 +249,22 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(vault)
     }
 
+    /// Lists every writer's repo, reusing unchanged ones from `cached`.
+    /// With `tolerate_others`, a repo other than this account's that cannot
+    /// be fetched does not fail the sync: its cached copy stands in, or it
+    /// is left out, and its account is returned in the set of unsynced
+    /// repos. A member who makes their own host fail must not be able to
+    /// stop the owner removing them.
     async fn sync_snapshot_incremental(
         &self,
         vault: &VaultRef,
         cached: Option<&VaultSnapshot>,
-    ) -> Result<(VaultSnapshot, Vec<SyncCursor>)> {
+        tolerate_others: bool,
+    ) -> Result<(VaultSnapshot, Vec<SyncCursor>, BTreeSet<String>)> {
         let writers = self.net.space_writers(vault).await?;
         let mut repos = Vec::with_capacity(writers.len());
         let mut new_cursors = Vec::new();
+        let mut unsynced = BTreeSet::new();
         for (did, remote_rev) in writers {
             let cached_repo = cached.and_then(|c| c.repos.iter().find(|r| r.did == did));
             let cursor = self.trust.sync_cursor(vault, &did).await?;
@@ -231,11 +281,22 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     .as_ref()
                     .filter(|c| prev.rev.is_some() && prev.rev == c.rev)
             });
-            match self
+            let delta = match self
                 .net
-                .list_space_records_since(vault, &did, effective_cursor)
-                .await?
+                .list_space_records_since(vault, &did, remote_rev.as_deref(), effective_cursor)
+                .await
             {
+                Ok(delta) => delta,
+                Err(_) if tolerate_others && did != self.me.did => {
+                    if let Some(prev_repo) = cached_repo {
+                        repos.push(prev_repo.clone());
+                    }
+                    unsynced.insert(did);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match delta {
                 RepoDelta::Unchanged { .. } => {
                     if let Some(prev_repo) = cached_repo {
                         repos.push(prev_repo.clone());
@@ -254,15 +315,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     mut cursor,
                 } => {
                     let mut map: BTreeMap<(String, String), RawRecord> = cached_repo
-                        .map(|r| {
+                        .map_or_default(|r| {
                             r.records
                                 .iter()
                                 .map(|rec| {
                                     ((rec.collection.clone(), rec.rkey.clone()), rec.clone())
                                 })
                                 .collect()
-                        })
-                        .unwrap_or_default();
+                        });
                     for (col, rkey) in deleted {
                         map.remove(&(col, rkey));
                     }
@@ -294,10 +354,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 repos,
             },
             new_cursors,
+            unsynced,
         ))
     }
 
-    async fn sync_item_index_from_view(&self, view: &VaultView) -> Result<()> {
+    pub(super) async fn sync_item_index_from_view(&self, view: &VaultView) -> Result<()> {
         let entries: Vec<IndexedItemMeta> = view
             .latest
             .values()
@@ -325,6 +386,70 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.sync_view(vault, false, true).await
     }
 
+    /// Opens a vault between the steps of a rotation already under way. A
+    /// repo another account's host will not serve does not stop the
+    /// rotation, so a member cannot block their own removal by making their
+    /// host fail; its cached copy stands in.
+    async fn open_while_rotating(&self, vault: &VaultRef) -> Result<VaultView> {
+        self.sync_view(vault, true, true).await
+    }
+
+    /// [`Self::open_while_rotating`] for a step of `machine` that collects
+    /// items. Refuses when a member the rotation keeps, other than one in
+    /// `departing`, has a repo that could not be fetched: the new epoch
+    /// would lose what that repo holds.
+    async fn open_rotation_source(
+        &self,
+        vault: &VaultRef,
+        machine: &Rotation,
+        departing: &[String],
+    ) -> Result<VaultView> {
+        let view = self.open_while_rotating(vault).await?;
+        if let Some(did) = view.unsynced.iter().find(|did| {
+            machine
+                .plan_ref()
+                .is_some_and(|plan| plan.members.contains_key(*did))
+                && !departing.contains(did)
+        }) {
+            return Err(Error::port(
+                "network",
+                format!("cannot fetch the repository of vault member {did}"),
+            ));
+        }
+        Ok(view)
+    }
+
+    /// Syncs `vault`'s snapshot. Offline, falls back to `cached` when
+    /// `allow_cached`. Returns the snapshot, whether it is fresh, the delta
+    /// cursors to save and the repos that could not be fetched.
+    async fn fetch_snapshot(
+        &self,
+        vault: &VaultRef,
+        cached: &mut Option<VaultSnapshot>,
+        allow_cached: bool,
+        rotating: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<(VaultSnapshot, bool, Vec<SyncCursor>, BTreeSet<String>)> {
+        let (snapshot, fresh, cursors, unsynced) = match self
+            .sync_snapshot_incremental(vault, cached.as_ref(), rotating)
+            .await
+        {
+            Ok((s, cursors, unsynced)) => (s, true, cursors, unsynced),
+            Err(e @ Error::Port { .. }) if allow_cached => {
+                warnings.push(format!("offline, using cached copy: {e}"));
+                (cached.take().ok_or(e)?, false, Vec::new(), BTreeSet::new())
+            }
+            Err(e) => return Err(e),
+        };
+        if snapshot.vault != *vault {
+            return Err(Error::Protocol("unexpected vault snapshot".into()));
+        }
+        for did in &unsynced {
+            warnings.push(format!("cannot fetch the repository of {did}"));
+        }
+        Ok((snapshot, fresh, cursors, unsynced))
+    }
+
     async fn sync_view(
         &self,
         vault: &VaultRef,
@@ -336,21 +461,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let generation = self.views.lock().expect("lock").generation;
         let mut warnings = Vec::new();
         // A cache that no longer parses is only a cache: list everything.
-        let cached = self.trust.cached_snapshot(vault).await.ok().flatten();
-        let (snapshot, fresh, pending_cursors) =
-            match self.sync_snapshot_incremental(vault, cached.as_ref()).await {
-                Ok((s, cursors)) => (s, true, cursors),
-                Err(e @ Error::Port { .. }) if allow_cached => {
-                    warnings.push(format!("offline, using cached copy: {e}"));
-                    (cached.ok_or(e)?, false, Vec::new())
-                }
-                Err(e) => return Err(e),
-            };
-        if snapshot.vault != *vault {
-            return Err(Error::Protocol("unexpected vault snapshot".into()));
-        }
+        let mut cached = self.trust.cached_snapshot(vault).await.ok().flatten();
+        let (snapshot, fresh, pending_cursors, unsynced) = self
+            .fetch_snapshot(vault, &mut cached, allow_cached, rotating, &mut warnings)
+            .await?;
         let mut accounts = self
-            .accounts_for_sync(&view::involved_dids(&snapshot), &mut warnings, allow_cached)
+            .accounts_for_sync(
+                &view::involved_dids(&snapshot),
+                &mut warnings,
+                allow_cached,
+                rotating,
+            )
             .await?;
         let (mut view, mut item_hw) = self.build_view(&snapshot, &accounts).await?;
         // Members without a repository in this snapshot can still hold an
@@ -378,6 +499,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             (view, item_hw) = self.build_view(&snapshot, &accounts).await?;
         }
         view.warnings.splice(0..0, warnings);
+        view.unsynced = unsynced;
         self.trust.remember_vault(vault).await?;
         self.trust
             .set_item_high_water(vault, &view.high_water(&item_hw))
@@ -414,7 +536,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         // the cache never holds a snapshot older than the marks. Also avoid
         // overwriting the pre-removal snapshot while a rotation is pending.
         if fresh {
-            if !rotation_pending {
+            if !rotation_pending
+                && view.unsynced.is_empty()
+                && (!pending_cursors.is_empty() || cached.as_ref() != Some(&snapshot))
+            {
                 persist_fresh_cache_in(&self.trust, &snapshot, &pending_cursors).await?;
             }
             if Self::personal_vault(&self.me.did).is_ok_and(|p| p == *vault) {
@@ -484,6 +609,37 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             Some(view) => Ok(view),
             None => self.open_vault(vault).await,
         }
+    }
+
+    /// Notes a vault that failed to open with `error` during a search by
+    /// name, unless it cannot be the vault the search is after: its
+    /// authority was never confirmed, so it was never usable here; Travel
+    /// Mode hides it; or the copy this device holds shows `could_match` is
+    /// false for it. A rollback or a changed root key is returned, since
+    /// either stops every search.
+    pub async fn note_unopened_vault(
+        &self,
+        unopened: &mut UnopenedVaults,
+        vault: &VaultRef,
+        error: Error,
+        could_match: impl Fn(&VaultView) -> bool,
+    ) -> Result<()> {
+        match error {
+            Error::Rollback(_) | Error::RootKeyChanged { .. } => return Err(error),
+            Error::TravelModeActive { .. } => return Ok(()),
+            _ => {}
+        }
+        let authority = vault.authority();
+        if authority != self.me.did && !self.is_confirmed(authority).await? {
+            return Ok(());
+        }
+        if let Ok(Some(cached)) = self.open_cached(vault).await
+            && !could_match(&cached)
+        {
+            return Ok(());
+        }
+        unopened.vaults.push((vault.clone(), error));
+        Ok(())
     }
 
     pub(super) async fn require_travel_accessible(&self, vault: &VaultRef) -> Result<()> {
@@ -903,7 +1059,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     invite.vault_name = Some(view.name.clone());
                     invite.role = view.log.members().get(&self.me.did).copied();
                     invite.expires_at = view.log.expiries().get(&self.me.did).copied();
-                    if let Some(key) = view.current_key().ok()
+                    // The invite may only supply a display name, and only
+                    // from an unrevoked device of the authority. The role
+                    // and expiry stay as the signed membership log has them.
+                    if view.revocation_alerts.is_empty()
+                        && let Some(key) = view.current_key().ok()
                         && let Some(raw_inv) = snapshot
                             .repos
                             .iter()
@@ -918,7 +1078,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         && inv_rec.vault == space.as_str()
                         && inv_rec.recipient_did == self.me.did
                         && let Some(acct) = accounts.get(&authority)
-                        && let Some(dev) = acct.any_device(&inv_rec.author.device)
+                        && let Ok(dev) = acct.device(&inv_rec.author.device)
                         && inv_rec.verify(&dev.public.sign).is_ok()
                     {
                         let aad = InviteRecord::name_aad(
@@ -936,8 +1096,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         ) && let Ok(name_str) = std::str::from_utf8(&pt_name)
                         {
                             invite.vault_name = Some(name_str.to_owned());
-                            invite.role = Some(inv_rec.role);
-                            invite.expires_at = inv_rec.expires_at;
                         }
                     }
                 }
@@ -1076,7 +1234,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// epoch.
     pub async fn unshare(&self, vault: &VaultRef, did: &str) -> Result<u64> {
         if let Some(saved) = load_pending_rotation_in(&self.trust, vault).await? {
-            let epoch = self.drive_rotation(vault, saved.clone(), None).await?;
+            // An interrupted rotation that keeps `did` is finished first,
+            // without waiting on `did`'s host or wrapping them its key, then
+            // `did` is removed by a rotation of its own.
+            let departing = [did.to_owned()];
+            let epoch = self
+                .drive_rotation(vault, saved.clone(), None, &departing)
+                .await?;
             if saved
                 .plan_ref()
                 .is_some_and(|p| p.removed.iter().any(|d| d == did))
@@ -1113,10 +1277,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             return Ok(None);
         };
         let cached_latest = self.cached_latest_items(vault).await;
-        let view = self.open_vault(vault).await?;
+        let view = self.open_while_rotating(vault).await?;
         self.require_authority_owner(&view)?;
         let merged = merge_latest_items(cached_latest.as_ref(), &view.latest);
-        let epoch = self.drive_rotation(vault, saved, Some(&merged)).await?;
+        let epoch = self
+            .drive_rotation(vault, saved, Some(&merged), &[])
+            .await?;
         Ok(Some(epoch))
     }
 
@@ -1149,8 +1315,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if let Some(saved) = load_pending_rotation_in(&self.trust, &view.vault).await? {
             let cached_latest = self.cached_latest_items(&view.vault).await;
             let base = merge_latest_items(cached_latest.as_ref(), &view.latest);
-            let done_epoch = self.drive_rotation(&view.vault, saved, Some(&base)).await?;
-            let refreshed = self.open_vault(&view.vault).await?;
+            let done_epoch = self
+                .drive_rotation(&view.vault, saved, Some(&base), &removed)
+                .await?;
+            let refreshed = self.open_while_rotating(&view.vault).await?;
             let cur_members = refreshed.log.members();
             let already_removed = removed.iter().all(|d| !cur_members.contains_key(d));
             if removed.is_empty()
@@ -1206,6 +1374,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         for did in members.keys().filter(|d| !removed.contains(d)) {
             self.confirmed_account(did).await?;
         }
+        // A repo that could not be fetched may hold items the new epoch
+        // would lose. Only a member being removed may be left behind.
+        if let Some(did) = view
+            .unsynced
+            .iter()
+            .find(|d| members.contains_key(*d) && !removed.contains(d))
+        {
+            return Err(Error::port(
+                "network",
+                format!("cannot fetch the repository of vault member {did}"),
+            ));
+        }
         let machine = Rotation::plan(
             view.vault.clone(),
             view.epoch(),
@@ -1214,7 +1394,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             removed,
             compromised,
         );
-        self.drive_rotation(&view.vault, machine, Some(&view.latest))
+        self.drive_rotation(&view.vault, machine, Some(&view.latest), &[])
             .await
     }
 
@@ -1230,11 +1410,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Some(view.latest)
     }
 
+    /// Runs `machine` to completion. `departing` are members the caller is
+    /// about to remove with a rotation of its own: a resumed rotation that
+    /// still keeps them neither waits on their host nor wraps them its key.
     async fn drive_rotation(
         &self,
         vault: &VaultRef,
         mut machine: Rotation,
         initial_latest: Option<&BTreeMap<String, ViewItem>>,
+        departing: &[String],
     ) -> Result<u64> {
         // Carry pre-removal items (including items authored by a just-removed
         // member whose repo is no longer served once RevokeSpaceAccess runs)
@@ -1252,7 +1436,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 return Ok(plan.new_epoch);
             }
             if let Some(plan) = machine.plan_ref() {
-                for did in plan.members.keys() {
+                for did in plan.members.keys().filter(|d| !departing.contains(d)) {
                     self.confirmed_account(did).await?;
                 }
             }
@@ -1261,6 +1445,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 effect,
                 &mut preserved_latest,
                 &mut sealed_sources,
+                departing,
             )
             .await?;
             RotationEvent::Applied
@@ -1287,6 +1472,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     effect,
                     &mut preserved_latest,
                     &mut sealed_sources,
+                    departing,
                 )
                 .await?;
             }
@@ -1295,53 +1481,150 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 
     async fn is_rotation_already_active(&self, vault: &VaultRef, plan: &Plan) -> Result<bool> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_while_rotating(vault).await?;
         Ok(view.epoch() >= plan.new_epoch)
     }
 
-    async fn reencrypt_delta_items(
+    /// Re-encrypts every item in `items` not yet sealed from its current
+    /// source into `epoch`. Each write is create-only, so a version another
+    /// device of this account wrote meanwhile is never replaced: the vault is
+    /// synced again and the item re-encrypted on top of it. A record that
+    /// already holds exactly this re-encryption (a resumed rotation) counts
+    /// as written. A version a non-owner wrote keeps that account in its
+    /// `origin`. Returns how many items were written, or stops early once
+    /// the vault is already in `epoch`.
+    pub(super) async fn reencrypt_delta_items(
         &self,
-        vault: &VaultRef,
-        items: &BTreeMap<String, ViewItem>,
+        source: &VaultView,
+        items: &mut BTreeMap<String, ViewItem>,
         epoch: u64,
         key: &VaultKey,
         flag_items: bool,
         sealed_sources: &mut BTreeMap<String, (u64, [u8; 32])>,
     ) -> Result<usize> {
+        // The log of any view of the vault says who could write each
+        // earlier epoch, which is all the source versions need.
+        let (vault, log) = (&source.vault, &source.log);
         let now = self.clock.now();
         let mut count = 0usize;
-        for (id, cur) in items {
-            let source = (cur.record.version, cur.record.digest());
-            if sealed_sources.get(id) == Some(&source) {
-                continue;
+        let ids: Vec<String> = items.keys().cloned().collect();
+        for id in ids {
+            let mut conflicts = 0usize;
+            loop {
+                let Some(cur) = items.get(&id).cloned() else {
+                    break;
+                };
+                let source = (cur.record.version, cur.record.digest());
+                if sealed_sources.get(&id) == Some(&source) {
+                    break;
+                }
+                let mut plaintext = cur.plaintext.clone();
+                // The new version is signed by this owner, but a non-owner
+                // chose its content: keep that, so owner-only rules (exported
+                // variables, links, name collisions) still refuse it.
+                if plaintext.origin.is_none()
+                    && log.role_during(&cur.record.author.did, cur.record.epoch)
+                        != Some(Role::Owner)
+                {
+                    plaintext.origin = Some(cur.record.author.did.clone());
+                }
+                plaintext.needs_rotation |=
+                    flag_items && !plaintext.deleted && !plaintext.kind.is_internal();
+                if flag_items {
+                    let _ = passkey::mark_passkey_needs_rotation(&mut plaintext);
+                }
+                let rec = item::seal(
+                    &SealItem {
+                        vault,
+                        item_id: &cur.record.item_id,
+                        epoch,
+                        key,
+                        version: next_version(cur.record.version)?,
+                        prev: Some(cur.record.digest()),
+                        created_at: Some(now),
+                        author: &self.author(),
+                    },
+                    self.me.device.signer(),
+                    &plaintext,
+                )?;
+                let rkey = crate::records::ItemRecord::rkey_for(&rec.item_id, rec.version);
+                let raw = Self::record(nsid::ITEM, rkey, &rec);
+                match self
+                    .put_record_if_match(vault, &raw, RecordPrecondition::MustNotExist)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(
+                        e @ Error::Port {
+                            port: "conflict", ..
+                        },
+                    ) => {
+                        if !self
+                            .holds_reencryption(vault, &raw.rkey, &rec, &cur, key, &plaintext)
+                            .await?
+                        {
+                            conflicts += 1;
+                            if conflicts > super::items::MAX_WRITE_CONFLICT_RETRIES {
+                                return Err(e);
+                            }
+                            let view = self.open_while_rotating(vault).await?;
+                            if view.epoch() >= epoch {
+                                return Ok(count);
+                            }
+                            *items = merge_latest_items(Some(items), &view.latest);
+                            continue;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+                sealed_sources.insert(id.clone(), source);
+                count += 1;
+                break;
             }
-            let mut plaintext = cur.plaintext.clone();
-            plaintext.needs_rotation |=
-                flag_items && !plaintext.deleted && !plaintext.kind.is_internal();
-            if flag_items {
-                let _ = passkey::mark_passkey_needs_rotation(&mut plaintext);
-            }
-            let rec = item::seal(
-                &SealItem {
-                    vault,
-                    item_id: &cur.record.item_id,
-                    epoch,
-                    key,
-                    version: next_version(cur.record.version)?,
-                    prev: Some(cur.record.digest()),
-                    created_at: Some(now),
-                    author: &self.author(),
-                },
-                self.me.device.signer(),
-                &plaintext,
-            )?;
-            let rkey = crate::records::ItemRecord::rkey_for(&rec.item_id, rec.version);
-            self.put_record(vault, &Self::record(nsid::ITEM, rkey, &rec))
-                .await?;
-            sealed_sources.insert(id.clone(), source);
-            count += 1;
         }
         Ok(count)
+    }
+
+    /// Whether this account's repo already holds, at `rkey`, the
+    /// re-encryption `rec` stands for: the same item, epoch, version and
+    /// predecessor, decrypting under the new `key` to the same plaintext.
+    /// The record is still verified in full when the next view is built.
+    async fn holds_reencryption(
+        &self,
+        vault: &VaultRef,
+        rkey: &str,
+        rec: &crate::records::ItemRecord,
+        source: &ViewItem,
+        key: &VaultKey,
+        plaintext: &item::ItemPlaintext,
+    ) -> Result<bool> {
+        let records = match self
+            .net
+            .list_space_records_since(vault, &self.me.did, None, None)
+            .await?
+        {
+            RepoDelta::Full { records, .. } => records,
+            RepoDelta::Incremental { upserted, .. } => upserted,
+            RepoDelta::Unchanged { .. } => return Ok(false),
+        };
+        let Some(existing) = records
+            .iter()
+            .find(|r| r.collection == nsid::ITEM && r.rkey == rkey)
+            .and_then(|r| r.parse::<crate::records::ItemRecord>().ok())
+        else {
+            return Ok(false);
+        };
+        let source_digest = source.record.digest();
+        Ok(existing.vault == rec.vault
+            && existing.item_id == rec.item_id
+            && existing.epoch == rec.epoch
+            && existing.version == rec.version
+            && existing.author.did == self.me.did
+            && existing
+                .prev
+                .as_ref()
+                .is_some_and(|p| p.as_slice() == source_digest.as_slice())
+            && item::open(&existing, key).is_ok_and(|opened| opened == *plaintext))
     }
 
     pub(super) async fn execute_rotation_step(
@@ -1350,6 +1633,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         effect: RotationEffect,
         preserved_latest: &mut BTreeMap<String, ViewItem>,
         sealed_sources: &mut BTreeMap<String, (u64, [u8; 32])>,
+        departing: &[String],
     ) -> Result<()> {
         match effect {
             RotationEffect::RevokeSpaceAccess { vault, dids } => {
@@ -1363,20 +1647,28 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 epoch,
                 key,
                 members,
-            } => self.wrap_to_members(&vault, epoch, &key, &members).await,
+            } => {
+                let members: Vec<String> = members
+                    .into_iter()
+                    .filter(|did| !departing.contains(did))
+                    .collect();
+                self.wrap_to_members(&vault, epoch, &key, &members).await
+            }
             RotationEffect::Reencrypt {
                 vault,
                 epoch,
                 key,
                 flag_items,
             } => {
-                let view = self.open_vault(&vault).await?;
+                let view = self
+                    .open_rotation_source(&vault, machine, departing)
+                    .await?;
                 if view.epoch() >= epoch {
                     return Ok(());
                 }
                 *preserved_latest = merge_latest_items(Some(preserved_latest), &view.latest);
                 self.reencrypt_delta_items(
-                    &vault,
+                    &view,
                     preserved_latest,
                     epoch,
                     &key,
@@ -1397,7 +1689,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 // Re-sync right before Activate so any concurrent writer updates
                 // written under the old epoch during Reencrypt are picked up and
                 // re-encrypted into `epoch` (zero lost writes).
-                let mut fresh_view = self.open_vault(&vault).await?;
+                let mut fresh_view = self
+                    .open_rotation_source(&vault, machine, departing)
+                    .await?;
                 if fresh_view.epoch() >= epoch {
                     return Ok(());
                 }
@@ -1406,7 +1700,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         merge_latest_items(Some(preserved_latest), &fresh_view.latest);
                     let delta = self
                         .reencrypt_delta_items(
-                            &vault,
+                            &fresh_view,
                             preserved_latest,
                             epoch,
                             &key,
@@ -1417,7 +1711,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     if delta == 0 {
                         break;
                     }
-                    fresh_view = self.open_vault(&vault).await?;
+                    fresh_view = self
+                        .open_rotation_source(&vault, machine, departing)
+                        .await?;
                     if fresh_view.epoch() >= epoch {
                         return Ok(());
                     }

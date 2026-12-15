@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../bridge/dern_bridge.dart';
 import '../bridge/item_templates.dart';
 import '../bridge/models.dart';
 import '../design_system/design_system.dart';
@@ -26,6 +27,7 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   final TextEditingController _importPayloadCtrl = TextEditingController();
   final TextEditingController _importPasswordCtrl = TextEditingController();
   final TextEditingController _backupPassCtrl = TextEditingController();
+  final TextEditingController _backupReauthCtrl = TextEditingController();
 
   PickedImportFile? _pickedFile;
   ImportPreviewInfo? _preview;
@@ -34,11 +36,15 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   DernBackupHeaderInfo? _backupHeader;
   PlaintextExportResult? _plaintextExport;
 
+  /// Off by default so a CSV export neutralises spreadsheet formulas.
+  bool _exactCsvExport = false;
+
   @override
   void dispose() {
     _importPayloadCtrl.dispose();
     _importPasswordCtrl.dispose();
     _backupPassCtrl.dispose();
+    _backupReauthCtrl.dispose();
     super.dispose();
   }
 
@@ -123,11 +129,17 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   Future<void> _runPreview(DernController ctrl) async {
     final bytes = _activeImportBytes;
     if (bytes == null) return;
-    final preview = await ctrl.bridge.previewImport(
-      data: bytes,
-      source: _format,
-      password: _importPasswordCtrl.text.isEmpty ? null : _importPasswordCtrl.text,
-    );
+    final ImportPreviewInfo preview;
+    try {
+      preview = await ctrl.bridge.previewImport(
+        data: bytes,
+        source: _format,
+        password: _importPasswordCtrl.text.isEmpty ? null : _importPasswordCtrl.text,
+      );
+    } on DernBridgeException catch (e) {
+      ctrl.setError(e.message);
+      return;
+    }
     if (mounted) {
       setState(() {
         _preview = preview;
@@ -139,12 +151,18 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   Future<void> _applyImport(DernController ctrl) async {
     final bytes = _activeImportBytes;
     if (bytes == null) return;
-    final res = await ctrl.bridge.applyImport(
-      data: bytes,
-      source: _format,
-      password: _importPasswordCtrl.text.isEmpty ? null : _importPasswordCtrl.text,
-      duplicatePolicy: _policy,
-    );
+    final ImportApplyResult res;
+    try {
+      res = await ctrl.bridge.applyImport(
+        data: bytes,
+        source: _format,
+        password: _importPasswordCtrl.text.isEmpty ? null : _importPasswordCtrl.text,
+        duplicatePolicy: _policy,
+      );
+    } on DernBridgeException catch (e) {
+      ctrl.setError(e.message);
+      return;
+    }
     await ctrl.refreshVaults();
     ctrl.setNotice(
       'Imported ${res.writtenItems} written, ${res.mergedItems} merged, ${res.skippedItems} skipped.',
@@ -159,6 +177,9 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
+    // The backup's password is chosen here, so creating one needs the
+    // current unlock secret: the passphrase, or a biometric prompt.
+    final backupNeedsPassphrase = ctrl.unlockMethod != UnlockMethod.deviceKey;
     final scheme = Theme.of(context).colorScheme;
     final canPreviewOrImport = _activeImportBytes != null;
 
@@ -288,6 +309,16 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
                 TextField(
                   controller: _importPasswordCtrl,
                   obscureText: true,
+                  // Secrets must never reach keyboard learning or suggestions,
+                  // even while they are shown.
+                  keyboardType: TextInputType.visiblePassword,
+                  textCapitalization: TextCapitalization.none,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
+                  smartDashesType: SmartDashesType.disabled,
+                  smartQuotesType: SmartQuotesType.disabled,
+                  spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                   decoration: const InputDecoration(
                     labelText: 'Archive / database password',
                   ),
@@ -433,30 +464,60 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
               TextField(
                 controller: _backupPassCtrl,
                 obscureText: true,
+                // Secrets must never reach keyboard learning or suggestions,
+                // even while they are shown.
+                keyboardType: TextInputType.visiblePassword,
+                textCapitalization: TextCapitalization.none,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                smartDashesType: SmartDashesType.disabled,
+                smartQuotesType: SmartQuotesType.disabled,
+                spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
                 onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(
                   labelText: 'Backup password (min 8 chars)',
                 ),
               ),
+              if (backupNeedsPassphrase) ...<Widget>[
+                const SizedBox(height: DernSpacing.sm),
+                TextField(
+                  key: const Key('backup_reauth_field'),
+                  controller: _backupReauthCtrl,
+                  obscureText: true,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(
+                    labelText: 'Current local passphrase',
+                  ),
+                ),
+              ],
               const SizedBox(height: DernSpacing.sm),
               Wrap(
                 spacing: DernSpacing.xs,
                 runSpacing: DernSpacing.xs,
                 children: <Widget>[
                   FilledButton.icon(
-                    onPressed: _backupPassCtrl.text.length < 8
+                    onPressed: _backupPassCtrl.text.length < 8 ||
+                            (backupNeedsPassphrase && _backupReauthCtrl.text.isEmpty)
                         ? null
                         : () async {
-                            final bytes = await ctrl.bridge.exportDernBackup(
-                              _backupPassCtrl.text,
-                            );
-                            final hdr = await ctrl.bridge.inspectDernBackup(
-                              bytes,
-                            );
-                            setState(() {
-                              _lastBackupBytes = bytes;
-                              _backupHeader = hdr;
-                            });
+                            final reauth = backupNeedsPassphrase ? _backupReauthCtrl.text : null;
+                            _backupReauthCtrl.clear();
+                            try {
+                              final bytes = await ctrl.bridge.exportDernBackup(
+                                _backupPassCtrl.text,
+                                reauthPassphrase: reauth,
+                              );
+                              final hdr = await ctrl.bridge.inspectDernBackup(
+                                bytes,
+                              );
+                              setState(() {
+                                _lastBackupBytes = bytes;
+                                _backupHeader = hdr;
+                              });
+                            } on DernBridgeException catch (e) {
+                              ctrl.setError(e.message);
+                            }
                           },
                     icon: const Icon(Icons.archive_outlined),
                     label: const Text('Create .dern-backup'),
@@ -464,11 +525,17 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
                   if (_lastBackupBytes != null)
                     OutlinedButton.icon(
                       onPressed: () async {
-                        final res = await ctrl.bridge.restoreDernBackup(
-                          backupBytes: _lastBackupBytes!,
-                          backupPassword: _backupPassCtrl.text,
-                          duplicatePolicy: _policy,
-                        );
+                        final ImportApplyResult res;
+                        try {
+                          res = await ctrl.bridge.restoreDernBackup(
+                            backupBytes: _lastBackupBytes!,
+                            backupPassword: _backupPassCtrl.text,
+                            duplicatePolicy: _policy,
+                          );
+                        } on DernBridgeException catch (e) {
+                          ctrl.setError(e.message);
+                          return;
+                        }
                         await ctrl.refreshVaults();
                         ctrl.setNotice(
                           'Restored .dern-backup (${res.writtenItems} written, ${res.mergedItems} merged).',
@@ -498,6 +565,17 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
+              SwitchListTile.adaptive(
+                key: const Key('export_plaintext_csv_exact_switch'),
+                contentPadding: EdgeInsets.zero,
+                value: _exactCsvExport,
+                onChanged: (v) => setState(() => _exactCsvExport = v),
+                title: const Text('Exact CSV values for another password manager'),
+                subtitle: const Text(
+                  'Off: cells that a spreadsheet would run as a formula start with a single quote. '
+                  'On: never open the CSV in a spreadsheet.',
+                ),
+              ),
               Wrap(
                 spacing: DernSpacing.xs,
                 runSpacing: DernSpacing.xs,
@@ -559,6 +637,7 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
     final res = await ctrl.bridge.exportPlaintextAuthorized(
       format: format,
       auth: auth,
+      exactCsv: format == ExportFormatKind.plaintextCsv && _exactCsvExport,
     );
     if (mounted) setState(() => _plaintextExport = res);
   }

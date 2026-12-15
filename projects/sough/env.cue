@@ -8,7 +8,9 @@ import (
 
 schema.#Project
 
-name: "sough"
+name:        "sough"
+displayName: "Sough"
+group:       "Applications"
 
 // playRelease reads Android signing and Play Developer credentials from
 // Infisical via GitHub OIDC (`labels: ["infisical"]`). Pull-request and non-deploy
@@ -30,26 +32,12 @@ let _rust = [
 	"env.cue",
 ]
 
-let _flutterInputs = [
-	"apps/flutter/analysis_options.yaml",
-	"apps/flutter/pubspec.yaml",
-	"apps/flutter/pubspec.lock",
-	"apps/flutter/lib/**",
-	"apps/flutter/test/**",
-	"apps/flutter/web/**",
-	"scripts/flutter.sh",
-	"env.cue",
-]
-
 let _androidInputs = list.Concat([
 	_rust,
 	[
 		"infrastructure.cue",
-		"apps/flutter/pubspec.yaml",
-		"apps/flutter/pubspec.lock",
-		"apps/flutter/lib/**",
-		"apps/flutter/android/**",
-		"scripts/flutter.sh",
+		"apps/android/**",
+		"scripts/android-engine.sh",
 	],
 ])
 
@@ -121,14 +109,29 @@ let _playInputsStep = {
 		"""
 }
 
-let _flutterSetupStep = {
-	name: "Setup Flutter"
-	uses: "subosito/flutter-action@v2"
+let _gradleSetupStep = {
+	name: "Setup Gradle"
+	uses: "gradle/actions/setup-gradle@v4"
+	with: "gradle-version": "9.5.0"
+}
+
+// Gradle's downloads (~/.gradle/caches and ~/.gradle/wrapper) on the Namespace
+// cache volume, so the compose job stops refetching every dependency from
+// Maven Central. setup-gradle's own Actions cache is off there, so the volume
+// is the job's only Gradle cache. The volume also keeps the android-all jars
+// Robolectric fetches at test time into ~/.m2, outside Gradle. Not added to
+// playRelease.
+let _gradleCacheStep = {
+	name: "Cache Gradle on Namespace volume"
+	uses: "namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9" // v1.7.0
 	with: {
-		"flutter-version": "3.50.0"
-		channel:           "stable"
-		cache:             true
+		cache: "gradle"
+		path:  "~/.m2/repository/org/robolectric"
 	}
+}
+
+let _gradleSetupWithoutCacheStep = _gradleSetupStep & {
+	with: "cache-disabled": true
 }
 
 let _javaSetupStep = {
@@ -145,7 +148,7 @@ let _rustCacheStep = {
 	uses: "Swatinem/rust-cache@v2"
 	with: {
 		workspaces: "projects/sough"
-		key:        "flutter-android"
+		key:        "android"
 	}
 }
 
@@ -180,9 +183,10 @@ ci: pipelines: {
 		tasks: [_t.deny]
 	}
 
-	flutter: _readOnly & _onPullRequestAndMain & {
-		mode:  "expanded"
-		tasks: [_t.flutterWebAndTests, _t.androidApk]
+	compose: _readOnly & {
+		when: pullRequest: true
+		mode: "expanded"
+		tasks: [_t.composeDebug]
 	}
 
 	playRelease: {
@@ -252,54 +256,38 @@ tasks: {
 		inputs: list.Concat([_rust, ["devnet/devnet.mjs", "devnet/package.json", "scripts/devnet.sh"]])
 	}
 
-	flutterWebAndTests: schema.#Task & {
-		description: "Analyze Flutter codebase, run unit/widget tests, and build Web bundle"
-		command:     "bash"
-		args: ["scripts/flutter.sh", "all"]
-		inputs: _flutterInputs
-		ci: github: steps: {
-			before: [_flutterSetupStep]
-			after: [{
-				name: "Upload Sough Web bundle"
-				uses: "actions/upload-artifact@v4"
-				with: {
-					name:                "sough-flutter-web"
-					path:                "projects/sough/apps/flutter/build/web"
-					"if-no-files-found": "error"
-				}
-			}]
-		}
-	}
-
-	androidApk: schema.#Task & {
-		description: "Build arm64-v8a release APK with bundled sough-mobile UniFFI library"
-		command:     "bash"
-		args: ["scripts/flutter.sh", "apk", "--with-rust-android"]
-		env: {
-			SOUGH_NOTEBOOK_PROJECT: _notebookBuildProject
-			SOUGH_BUILD_MODE:       "release"
-			SOUGH_ANDROID_ABIS:     "arm64-v8a"
-		}
-		inputs: _androidInputs
+	composeDebug: schema.#Task & {
+		description: "Test the native Android app, build a debug APK and the unsigned Play bundle"
+		command: "bash"
+		args: ["scripts/check-compose.sh"]
+		inputs: list.Concat([_rust, [
+			"apps/android/**",
+			"scripts/android-engine.sh",
+			"scripts/check-compose.sh",
+		]])
 		ci: github: steps: {
 			before: [
 				{
 					name: "Setup Rust Android target"
 					uses: "dtolnay/rust-toolchain@stable"
-					with: targets: "aarch64-linux-android"
+					with: targets: "aarch64-linux-android,armv7-linux-androideabi"
 				},
-				_rustCacheStep,
 				_cargoNdkStep,
 				_javaSetupStep,
 				_androidSdkSetupStep,
-				_flutterSetupStep,
+				_gradleCacheStep,
+				_gradleSetupWithoutCacheStep,
 			]
 			after: [{
-				name: "Upload arm64-v8a release APK"
+				name: "Archive debug APK and test results"
 				uses: "actions/upload-artifact@v4"
 				with: {
-					name:                "sough-android-arm64-apk"
-					path:                "projects/sough/apps/flutter/build/app/outputs/flutter-apk/app-release.apk"
+					name: "sough-compose-debug"
+					path: """
+						projects/sough/apps/android/build/outputs/apk/debug/*.apk
+						projects/sough/apps/android/build/test-results/testDebugUnitTest/*.xml
+						projects/sough/apps/android/build/test-results/screens/*.png
+						"""
 					"if-no-files-found": "error"
 				}
 			}]
@@ -307,7 +295,7 @@ tasks: {
 	}
 
 	playRelease: schema.#Task & {
-		description: "Build Play-signed AAB with Rust UniFFI and publish to Google Play"
+		description: "Build the Play-signed Compose AAB with Rust UniFFI and publish to Google Play"
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", "node --test scripts/publish-play.test.mjs && bash scripts/publish-play.sh"]
 		inputs: _playInputs
@@ -333,7 +321,7 @@ tasks: {
 					_cargoNdkStep,
 					_javaSetupStep,
 					_androidSdkSetupStep,
-					_flutterSetupStep,
+					_gradleSetupWithoutCacheStep,
 					_playInputsStep,
 				]
 				after: [{
@@ -342,7 +330,7 @@ tasks: {
 					uses: "actions/upload-artifact@v4"
 					with: {
 						name:                "sough-play-release-aab"
-						path:                "projects/sough/apps/flutter/build/app/outputs/bundle/release/app-release.aab"
+						path:                "projects/sough/apps/android/build/outputs/bundle/release/sough-native-release.aab"
 						"if-no-files-found": "warn"
 					}
 				}]

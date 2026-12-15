@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{Engine, INDEX_ITEM};
 use crate::audit_log::{AuditAction, AuditChain, AuditEntry};
-use crate::bundle::{self, Bundle, CrlSigner, IssueCrl, MachinePublic, SealBundle, SignedCrl};
+use crate::bundle::{self, Bundle, IssueCrl, MachinePublic, SealBundle, SignedCrl};
 use crate::crypto::KemKey;
 use crate::item::{self, ItemPlaintext, ItemType};
-use crate::keys::DeviceKind;
+use crate::keys::{AccountKeys, DeviceKind};
 use crate::ports::{Clock, Network, TravelStore, TrustStore};
 use crate::records::ItemRecord;
 use crate::shamir::{self, RecoveryShareRecord, SealRecoveryShare, ShamirShare};
@@ -94,8 +94,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             None => AccountIndex::default(),
         };
         if has_index && !travel.enabled {
+            // Vaults marked unsafe here whose mark never reached the index
+            // stay unsafe; the index is only a copy of the other devices'.
             let mut next_travel = travel.clone();
-            next_travel.policy = TravelModePolicy::from_account_index(&index);
+            next_travel.mark_synced(&index);
+            next_travel.adopt_synced_policy(TravelModePolicy::from_account_index(&index));
             next_travel.updated_at = self.clock.now();
             self.trust.save_travel_state(&next_travel).await?;
         }
@@ -129,11 +132,29 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     .or_insert_with(|| fp.clone());
             }
         }
+        let travel = read_travel_state(&self.trust).await?;
+        if !travel.enabled && !travel.unsynced_unsafe.is_empty() && self.me.kind == DeviceKind::Full
+        {
+            // Try to publish the unsafe marks made offline; they stay
+            // applied here either way.
+            for v in &travel.unsynced_unsafe {
+                index
+                    .vault_meta
+                    .entry(v.to_string())
+                    .or_default()
+                    .safe_for_travel = false;
+            }
+            match self.push_account_index(&index).await {
+                Ok(_) | Err(Error::Port { .. } | Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         Ok(index)
     }
 
     /// Writes `index` into the encrypted `dern.index` item in this account's
-    /// Personal vault and updates local `known_vaults`.
+    /// Personal vault and updates local `known_vaults`. Vaults this device
+    /// marked unsafe while the index was out of reach are written as unsafe.
     pub async fn push_account_index(&self, index: &AccountIndex) -> Result<ItemRecord> {
         if self.me.kind != DeviceKind::Full {
             return Err(Error::NotAuthorized(
@@ -146,14 +167,21 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let now = self.clock.now();
         let mut to_save = index.clone();
         to_save.updated_at = now;
+        for v in &travel.unsynced_unsafe {
+            to_save
+                .vault_meta
+                .entry(v.to_string())
+                .or_default()
+                .safe_for_travel = false;
+        }
         for v in &to_save.known_vaults {
             if travel.is_vault_accessible(v) {
                 self.trust.remember_vault(v).await?;
             }
         }
         if !travel.enabled {
-            let mut next_travel = travel;
-            next_travel.policy = TravelModePolicy::from_account_index(&to_save);
+            let mut next_travel = travel.clone();
+            next_travel.adopt_synced_policy(TravelModePolicy::from_account_index(&to_save));
             next_travel.updated_at = now;
             self.trust.save_travel_state(&next_travel).await?;
         }
@@ -171,7 +199,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
         });
         plaintext.updated_at = now;
-        self.write_version(&view, item_id, &plaintext).await
+        let record = self.write_version(&view, item_id, &plaintext).await?;
+        if !travel.unsynced_unsafe.is_empty() {
+            let mut after = read_travel_state(&self.trust).await?;
+            after.mark_synced(&to_save);
+            self.trust.save_travel_state(&after).await?;
+        }
+        Ok(record)
     }
 
     // ─── Machines ───────────────────────────────────────────────────────────
@@ -205,22 +239,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Issues a short-lived [`SignedCrl`] snapshot listing this account's
     /// verified revoked devices (published and locally remembered), signed by
-    /// this device.
-    pub async fn issue_crl(&self, ttl: u64) -> Result<SignedCrl> {
+    /// the account root key in `account`, which [`Self::authorise_passkey`]
+    /// unlocks. Machines accept only root-signed CRLs: a device could sign a
+    /// CRL that leaves itself out, or that revokes every other device.
+    pub async fn issue_crl(&self, account: &AccountKeys, ttl: u64) -> Result<SignedCrl> {
+        self.check_account_keys(account).await?;
         let verified = self.verified_account(&self.me.did).await?;
-        let (root, chain) = self.my_chain().await?;
-        let (cert, above) = chain
-            .split_first()
-            .ok_or_else(|| Error::NotFound("own device certificate".into()))?;
+        let (root, _) = self.my_chain().await?;
         bundle::issue_crl(&IssueCrl {
             issuer_did: &self.me.did,
             issuer_root: &root,
             revoked: &verified.revoked,
-            signer: CrlSigner::Device {
-                keys: &self.me,
-                cert,
-                chain: above,
-            },
+            root: account.root(),
             now: self.clock.now(),
             ttl,
         })
@@ -255,7 +285,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 vault: vault.to_string(),
             });
         }
-        state.policy.set_safe(vault, safe);
+        state.mark(vault, safe);
         state.updated_at = self.clock.now();
         self.trust.save_travel_state(&state).await?;
 
@@ -272,12 +302,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         },
                         None => AccountIndex::default(),
                     };
+                    // Only seed vaults the index has no entry for: this
+                    // device's other flags may be stale, and must not undo a
+                    // vault marked unsafe on another device.
                     for safe_v in state.policy.safe_vaults() {
                         index
                             .vault_meta
                             .entry(safe_v.to_string())
-                            .or_default()
-                            .safe_for_travel = true;
+                            .or_insert_with(|| VaultMetaEntry {
+                                safe_for_travel: true,
+                                ..Default::default()
+                            });
                     }
                     index
                         .vault_meta
@@ -308,7 +343,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         {
             let index = serde_json::from_str::<AccountIndex>(raw)
                 .map_err(|e| Error::malformed("account index", e))?;
-            state.policy = TravelModePolicy::from_account_index(&index);
+            // A vault stays only if both the index and this device's own
+            // policy mark it safe, so a vault marked unsafe here whose index
+            // update never landed is still purged.
+            let synced = TravelModePolicy::from_account_index(&index);
+            state.policy = TravelModePolicy::from_safe_vaults(
+                state
+                    .policy
+                    .safe_vaults()
+                    .iter()
+                    .filter(|v| synced.is_safe(v))
+                    .cloned(),
+            );
         }
 
         let mut all_vaults = self.trust.known_vaults().await?;
@@ -325,13 +371,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             state.enabled_at = Some(now);
         }
 
-        let mut purged_set: BTreeSet<VaultRef> = self
-            .trust
-            .enable_travel_mode_and_purge(&state)
-            .await?
-            .into_iter()
-            .collect();
+        let purge = self.trust.enable_travel_mode_and_purge(&state).await;
+        // The store can commit Travel Mode and its purge, then fail while it
+        // scrubs the deleted rows from its files. Drop the excluded vaults'
+        // in-memory views before reporting any error, so they never outlive a
+        // purge that already happened.
         self.forget_all_excluded(&state.policy);
+        let mut purged_set: BTreeSet<VaultRef> = purge?.into_iter().collect();
 
         let mut retained = Vec::new();
         for v in all_vaults {
@@ -386,6 +432,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Appends a hash-chained, ML-DSA-65 signed [`AuditEntry`] to `vault`'s
     /// audit log and publishes it via [`crate::ports::VaultTransport::put_audit_entry`].
+    ///
+    /// Each member writes to their own repository, so two members appending at
+    /// once can both write the same `seq`. Readers keep both entries and
+    /// report the fork, so the event is published once and never lost.
+    ///
+    /// If the entry this device verified as the head before has since been
+    /// deleted, the event is still recorded on what remains, but the verified
+    /// head does not move, so [`Self::audit_log`] keeps reporting the deletion
+    /// until [`Self::reset_audit_head`] accepts it.
     pub async fn append_audit_event(
         &self,
         vault: &VaultRef,
@@ -394,27 +449,72 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         metadata: BTreeMap<String, String>,
     ) -> Result<AuditEntry> {
         self.require_travel_accessible(vault).await?;
-        let mut chain = self.audit_log(vault).await?;
-        chain.append(
-            action,
-            self.clock.now(),
-            &self.author(),
-            self.me.device.signer(),
-            target,
-            metadata,
-        )?;
+        let pinned = self.trust.audit_high_water(vault).await?;
+        let (mut chain, intact) = match self.load_audit_log(vault, pinned).await {
+            Ok(chain) => (chain, true),
+            Err(Error::Rollback(_)) => (self.load_audit_log(vault, None).await?, false),
+            Err(e) => return Err(e),
+        };
         let entry = chain
-            .head()
-            .cloned()
-            .ok_or_else(|| Error::Protocol("missing newly appended audit entry".into()))?;
+            .append(
+                action,
+                self.clock.now(),
+                &self.author(),
+                self.me.device.signer(),
+                target,
+                metadata,
+            )?
+            .clone();
         self.net.put_audit_entry(vault, &entry).await?;
+        if intact {
+            self.trust
+                .set_audit_high_water(vault, (entry.seq, entry.entry_hash()))
+                .await?;
+        }
         Ok(entry)
     }
 
-    /// Fetches and strictly verifies `vault`'s signed, hash-chained audit log
-    /// against the vault's verified membership log and every actor's pinned
-    /// account and certified active device keys.
+    /// Forgets the audit head this device verified for `vault`, after an
+    /// [`Error::Rollback`] from [`Self::audit_log`] has been looked into, and
+    /// returns the log as it now stands, whose head becomes the new one.
+    /// Until then the deletion keeps being reported.
+    pub async fn reset_audit_head(&self, vault: &VaultRef) -> Result<AuditChain> {
+        self.require_travel_accessible(vault).await?;
+        let chain = self.load_audit_log(vault, None).await?;
+        self.trust
+            .replace_audit_high_water(vault, chain.head().map(|h| (h.seq, h.entry_hash())))
+            .await?;
+        Ok(chain)
+    }
+
+    /// Fetches and verifies `vault`'s signed, hash-chained audit log against
+    /// the vault's verified membership log and every actor's pinned account
+    /// and certified device keys. Entries from anyone who was never a member
+    /// are rejected; entries from former members or revoked devices count
+    /// only when a current member's later entry confirms them.
+    ///
+    /// The log is rebuilt with [`AuditChain::verify_unordered`], which keeps
+    /// every entry that verifies on any branch and reports forks, gaps and
+    /// entries that fail verification in [`AuditChain::warnings`] rather than
+    /// failing the whole log. The head is remembered in the [`TrustStore`],
+    /// and a later read that no longer lists it, because it was deleted,
+    /// fails with [`Error::Rollback`] until [`Self::reset_audit_head`].
     pub async fn audit_log(&self, vault: &VaultRef) -> Result<AuditChain> {
+        let pinned = self.trust.audit_high_water(vault).await?;
+        let chain = self.load_audit_log(vault, pinned).await?;
+        if let Some(head) = chain.head() {
+            self.trust
+                .set_audit_high_water(vault, (head.seq, head.entry_hash()))
+                .await?;
+        }
+        Ok(chain)
+    }
+
+    async fn load_audit_log(
+        &self,
+        vault: &VaultRef,
+        pinned: Option<(u64, [u8; 32])>,
+    ) -> Result<AuditChain> {
         self.require_travel_accessible(vault).await?;
         let view = self.open_vault(vault).await?;
         let allowed_actors: BTreeSet<&str> = view
@@ -426,18 +526,21 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let raw_entries = self.net.list_audit_entries(vault).await?;
         let mut entries = Vec::with_capacity(raw_entries.len());
         let mut dids = BTreeSet::new();
+        let mut rejected = Vec::new();
         for (repo_did, entry) in raw_entries {
             if entry.actor.did != repo_did {
-                return Err(Error::Protocol(format!(
-                    "audit entry seq {} stored outside its actor's repo {repo_did}",
+                rejected.push(format!(
+                    "audit entry seq {} was rejected: stored outside its actor's repo {repo_did}",
                     entry.seq
-                )));
+                ));
+                continue;
             }
             if !allowed_actors.contains(entry.actor.did.as_str()) {
-                return Err(Error::NotAuthorized(format!(
-                    "audit entry seq {} actor {} is not a verified member of {vault}",
+                rejected.push(format!(
+                    "audit entry seq {} was rejected: actor {} is not a verified member of {vault}",
                     entry.seq, entry.actor.did
-                )));
+                ));
+                continue;
             }
             dids.insert(entry.actor.did.clone());
             entries.push(entry);
@@ -445,7 +548,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let did_list: Vec<String> = dids.into_iter().collect();
         let mut warnings = Vec::new();
         let accounts = self.accounts(&did_list, &mut warnings).await?;
-        AuditChain::verify_unordered(vault.as_str(), entries, &accounts)
+        let members: BTreeSet<String> = view.log.members().into_keys().collect();
+        let mut chain =
+            AuditChain::verify_unordered(vault.as_str(), entries, &accounts, &members, pinned)?;
+        chain.add_warnings(rejected.into_iter().chain(warnings));
+        Ok(chain)
     }
 
     /// Fetches, verifies, and exports `vault`'s audit log as SIEM JSONL lines.

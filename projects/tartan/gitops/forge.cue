@@ -13,13 +13,20 @@ sources: {
 // Older versions stay listed while repositories still pin them in cue.mod/module.cue.
 modules: [
 	"tartan.rawkode.academy/types@v0.2.0",
+	"tartan.rawkode.academy/types@v0.2.1",
 	"tartan.rawkode.academy/issues@v0.9.0",
 	"tartan.rawkode.academy/issues@v0.10.0",
 	"tartan.rawkode.academy/issues@v0.11.0",
+	"tartan.rawkode.academy/issues@v0.11.1",
 	"tartan.rawkode.academy/kanban@v0.4.0",
 	"tartan.rawkode.academy/kanban@v0.4.1",
 	"tartan.rawkode.academy/kanban@v0.4.2",
+	"tartan.rawkode.academy/kanban@v0.4.3",
+	"tartan.rawkode.academy/openspec@v0.1.0",
+	"tartan.rawkode.academy/reviews@v0.1.0",
+	"tartan.rawkode.academy/delivery@v0.1.0",
 	"github.com/cuenv/cuenv@v0.86.0",
+	"github.com/cuenv/cuenv@v0.89.0",
 ]
 
 auth: oidc: "rawkode-academy": {

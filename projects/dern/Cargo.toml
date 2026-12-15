@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-rust-version = "1.91"
+rust-version = "1.100"
 repository = "https://github.com/rawkode-academy/rawkode-academy"
 
 [workspace.dependencies]
@@ -16,11 +16,18 @@ dern-atproto = { path = "crates/dern-atproto" }
 dern-store = { path = "crates/dern-store" }
 dern-pairing = { path = "crates/dern-pairing" }
 dern-cue = { path = "crates/dern-cue" }
-dern-cue-bridge = { path = "crates/dern-cue-bridge" }
 dern-mobile = { path = "crates/dern-mobile" }
 dern-agent = { path = "crates/dern-agent" }
 dern-watchtower = { path = "crates/dern-watchtower" }
 dern-import = { path = "crates/dern-import" }
+dern-session = { path = "crates/dern-session" }
+
+# rscue: pure-Rust CUE evaluator. Not on crates.io; pinned to an exact
+# commit so the evaluator dern-cue trusts with plaintext cannot change under it.
+rscue-core = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
+rscue-evaluator = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
+rscue-export = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
+rscue-loader = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
 
 aes = "0.8"
 anyhow = "1"
@@ -62,9 +69,13 @@ url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+# macOS Keychain items created in process, bound to Dern's code identity.
+security-framework = { version = "3.7", features = ["OSX_10_15"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Constant-time comparison of clipboard digests in dern-session.
+subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
@@ -87,6 +98,10 @@ spki = "0.8"
 sec1 = "0.8"
 vsss-rs = { version = "6", default-features = false, features = ["std", "zeroize"] }
 keepass = { version = "0.18", default-features = false }
+# The same Argon2 and Twofish implementations keepass uses, for the bounded
+# KDBX payload check in dern-import that runs before keepass opens a file.
+rust_argon2 = { package = "rust-argon2", version = "3.0" }
+twofish = "0.7"
 totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
 
 [workspace.lints.rust]

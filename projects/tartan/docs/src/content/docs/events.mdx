@@ -42,7 +42,11 @@ The forge's inbox receives every event, as a built-in subscriber, and files a no
 
 - the person who pushed a ref update whose signature check failed (`ref.signatures.checked` not compliant, or `ref.signature.violation`);
 - the person who pushed a configuration commit the forge applied or refused (`config.applied`, `config.refused`);
-- every account id (`acct_…`) or DID an event lists in its data's `notify`, at most 50, which is how an extension tells someone they were assigned or mentioned.
+- people named by a forge event in `notify`, up to 50 account IDs or DIDs.
+
+An extension can name up to 50 forge accounts in an event emitted by an authenticated tool or action. Include `notify` as an array of account IDs and `summary` as plain text. The host uses the signed-in account or the account behind a token as the actor. It supplies the repository, project and extension from the installation. The inbox includes the entity ID and up to 320 characters of the summary. Keep sensitive information out of that text. The rest of the event payload and the recipient list stay out of the inbox.
+
+[Reviews](/delivery/#ask-for-a-review) uses this for assignments, decisions and withdrawals. A recipient can open the review directly from the notification.
 
 The pusher is known when the push was made with a Tartan token (see [Git hosting](/git-hosting/)); a push with the Git host's own token concerns no one. Nobody is notified of their own action: an event whose data's `actor` is the recipient files nothing for them.
 

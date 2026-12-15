@@ -230,21 +230,29 @@ fn verify_rotation_chain(
         let Some(edges) = by_old.get(cur_vk.as_slice()) else {
             continue;
         };
-        for edge in edges {
+        let signed: Vec<&ParsedRotation<'_>> = edges
+            .iter()
+            .filter(|edge| {
+                cur_vk
+                    .verify(
+                        "root rotation",
+                        edge.rec.transcript(did).as_bytes(),
+                        &edge.rec.sig,
+                    )
+                    .is_ok()
+            })
+            .collect();
+        // A root is replaced once. Two signed successors mean someone else
+        // holds the old root's seed, for example through a retired recovery
+        // credential, so neither branch can be trusted.
+        if signed.iter().any(|edge| edge.new_vk != signed[0].new_vk) {
+            return None;
+        }
+        for edge in signed {
             if edge.rec.seq <= cur_seq || edge.rec.rotated_at < cur_time {
                 continue;
             }
             if edge.new_vk != *target_root && visited.contains(edge.new_vk.as_slice()) {
-                continue;
-            }
-            if cur_vk
-                .verify(
-                    "root rotation",
-                    edge.rec.transcript(did).as_bytes(),
-                    &edge.rec.sig,
-                )
-                .is_err()
-            {
                 continue;
             }
             let mut next_path = path.clone();
@@ -685,6 +693,22 @@ mod tests {
             .sign(mismatched_acct.root_rotations[1].transcript(did).as_bytes());
         assert!(matches!(
             VerifiedAccount::verify(did, &mismatched_acct, Some(&r0_pin), &BTreeSet::new()),
+            Err(Error::RootKeyChanged { .. })
+        ));
+
+        // A second successor of a superseded root, signed by whoever still
+        // holds its seed, makes the whole chain untrusted.
+        let mut two_successors = records.clone();
+        two_successors
+            .root_rotations
+            .push(sign_root_rotation(did, a0.root(), &evil, 3, 30));
+        assert!(matches!(
+            VerifiedAccount::verify(did, &two_successors, Some(&r0_pin), &BTreeSet::new()),
+            Err(Error::RootKeyChanged { .. })
+        ));
+        two_successors.root = Some(sign_root(did, &evil, 30));
+        assert!(matches!(
+            VerifiedAccount::verify(did, &two_successors, Some(&r0_pin), &BTreeSet::new()),
             Err(Error::RootKeyChanged { .. })
         ));
 

@@ -26,11 +26,11 @@
         "issuerDevice": {
           "type": "ref",
           "ref": "#device",
-          "description": "Issuing full device certificate, or absent when signed directly by the account root key."
+          "description": "Unused: CRLs are signed by the account root key, and machines refuse one that carries an issuing device."
         },
         "issuerChain": {
           "type": "array",
-          "description": "Certificates above the issuing device when vouched for by another device.",
+          "description": "Unused, like issuerDevice.",
           "items": {
             "type": "ref",
             "ref": "#device"
@@ -53,7 +53,7 @@
         },
         "sig": {
           "type": "string",
-          "description": "ML-DSA-65 signature by the root key or issuerDevice over the CRL transcript. Unpadded base64url."
+          "description": "ML-DSA-65 signature by the account root key over the CRL transcript. Unpadded base64url."
         }
       }
     },

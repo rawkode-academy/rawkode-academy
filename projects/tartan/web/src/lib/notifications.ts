@@ -5,6 +5,7 @@
  */
 
 import { reactive } from "vue";
+import { slugProblem } from "./slug.ts";
 import { describe, shortRef, type ActivityLine, type ActivityTone } from "./activity.ts";
 import type { IconName } from "../components/ui/Icon.vue";
 
@@ -103,6 +104,21 @@ export const explain = (notification: Notification): NotificationLine => {
 export const repoOf = (notification: Notification): { org: string; repo: string } | undefined => {
 	const parts = notification.repo_path?.split("/").filter(Boolean) ?? [];
 	return parts.length > 0 ? { org: parts.slice(0, -1).join("/"), repo: parts.at(-1)! } : undefined;
+};
+
+/** Restrict first-party review links to local, well-formed forge paths. An
+ * extension event must never provide a free-form URL for an inbox item. */
+export const reviewTarget = (item: Notification): string | undefined => {
+	if (item.reason !== "named" || !/^x\.reviews\.tartan\.rawkode\.academy\.review\.(created|updated)$/.test(item.type)) return;
+	if (item.data.extension !== "reviews.tartan.rawkode.academy") return;
+	const path = item.repo_path;
+	if (!path || path.split("/").some(slugProblem)) return;
+	const id = str(item.data.id);
+	if (!/^[0-7][0-9a-hjkmnp-tv-z]{25}$/i.test(id)) return;
+	const project = item.data.project;
+	if (project != null && (typeof project !== "string" || !/^[a-z0-9][a-z0-9._-]{0,99}$/.test(project))) return;
+	const scope = project ? `/p/${project}` : "";
+	return `/${path}/-${scope}/x/reviews.tartan.rawkode.academy/${id}`;
 };
 
 /** The unread count the header shows, kept fresh by the inbox and a slow poll. */

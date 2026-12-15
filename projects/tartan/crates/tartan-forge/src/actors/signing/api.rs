@@ -537,7 +537,9 @@ impl Handler<ConfigStatusQuery> for Repo {
             ),
             None => (Value::Null, Value::Null),
         };
+        let projects = crate::actors::projects::status(&ctx, applied.as_deref()).await?;
         Ok(json!({
+            "projects": projects,
             "applied": applied.map(|commit| json!({ "commit": commit })),
             "pending": pending,
             "rule": rule,

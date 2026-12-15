@@ -1,0 +1,247 @@
+package academy.rawkode.dern.recovery
+
+import academy.rawkode.dern.data.SensitiveClipboard
+import academy.rawkode.dern.ui.qr.QrCode
+import academy.rawkode.dern.ui.text.SecretTextField
+import academy.rawkode.dern.ui.text.SecretValueText
+import academy.rawkode.dern.ui.text.rememberSecretFieldState
+import academy.rawkode.dern.ui.window.DernAlertDialog
+import academy.rawkode.dern.ui.window.LocalSnackbarHostState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+
+/** The label of the field that takes the secret to split. */
+const val SECRET_TO_SPLIT_LABEL = "Secret to split"
+
+/** The label of the field that takes the pasted shares. */
+const val PASTED_SHARES_LABEL = "Shares, one per line"
+
+/** The label of the Recover button. */
+const val RECOVER_LABEL = "Recover secret"
+
+/**
+ * Recovery shares (Shamir M-of-N, §5 row 22 of the Android design): split
+ * a secret into shares for trusted contacts, and recover it from any
+ * threshold of them, including shares the Flutter app split.
+ *
+ * Both the typed secret and the pasted shares go through `SecretTextField`
+ * (no keyboard learning, wiped once read). Shares and the recovered secret
+ * are shown masked until revealed, never selectable, and copied only
+ * through Rust's sensitive clipboard. A share's QR code comes from Rust.
+ */
+@Composable
+fun ShamirScreen(
+    shares: RecoveryShares,
+    clipboard: SensitiveClipboard,
+    modifier: Modifier = Modifier,
+) {
+    val viewModel = viewModel { ShamirViewModel(shares, clipboard) }
+    ShamirScreen(viewModel, modifier)
+}
+
+/** [ShamirScreen] over an existing [viewModel]. */
+@Composable
+fun ShamirScreen(viewModel: ShamirViewModel, modifier: Modifier = Modifier) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val snackbars = LocalSnackbarHostState.current
+    LaunchedEffect(state.notice) {
+        val notice = state.notice ?: return@LaunchedEffect
+        viewModel.noticeShown()
+        snackbars?.showSnackbar(notice)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text("Recovery shares", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            "Split a secret into shares for people you trust. Any of them, up to the number you choose, " +
+                "recover it together; fewer learn nothing.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        SplitSection(state, viewModel)
+        HorizontalDivider()
+        RecoverSection(state, viewModel)
+        state.error?.let { error ->
+            Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+
+    state.qr?.let { qr ->
+        DernAlertDialog(
+            onDismissRequest = viewModel::closeQr,
+            title = { Text("Share ${qr.index}") },
+            text = {
+                QrCode(
+                    matrix = qr.matrix,
+                    contentDescription = "QR code of share ${qr.index}",
+                    modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth(),
+                )
+            },
+            confirmButton = { TextButton(onClick = viewModel::closeQr) { Text("Close") } },
+        )
+    }
+}
+
+@Composable
+private fun SplitSection(state: ShamirUiState, viewModel: ShamirViewModel) {
+    val secret = rememberSecretFieldState()
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Split a secret", style = MaterialTheme.typography.titleMedium)
+        SecretTextField(state = secret, label = SECRET_TO_SPLIT_LABEL, enabled = !state.busy)
+        Stepper(
+            label = "Shares needed",
+            value = state.threshold,
+            onChange = viewModel::setThreshold,
+            enabled = !state.busy,
+        )
+        Stepper(
+            label = "Shares in total",
+            value = state.total,
+            onChange = viewModel::setTotal,
+            enabled = !state.busy,
+        )
+        Button(
+            onClick = {
+                // Read once and empty the field at once: the typed secret
+                // never stays on screen after Split.
+                val typed = secret.read()
+                secret.clear()
+                viewModel.split(typed)
+            },
+            enabled = !state.busy && !secret.isEmpty,
+        ) { Text("Split into ${state.total} shares") }
+        state.split?.let { SplitShares(it, viewModel) }
+    }
+}
+
+@Composable
+private fun SplitShares(split: SplitShares, viewModel: ShamirViewModel) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "Any ${split.threshold} of these ${split.total} shares recover the secret. " +
+                "Give each to a different person.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Text(
+            "Split ${split.fingerprint}",
+            fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        for (share in split.shares) {
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Share ${share.index} of ${split.total}",
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = { viewModel.showQr(share.index) },
+                            modifier = Modifier.semantics { contentDescription = "Show QR code of share ${share.index}" },
+                        ) { Text("Show QR") }
+                    }
+                    SecretValueText(
+                        value = share.encoded,
+                        revealKey = split to share.index,
+                        onCopy = { viewModel.copyShare(share.index) },
+                    )
+                }
+            }
+        }
+        OutlinedButton(onClick = viewModel::clearSplit) { Text("Forget these shares") }
+    }
+}
+
+@Composable
+private fun RecoverSection(state: ShamirUiState, viewModel: ShamirViewModel) {
+    val pasted = rememberSecretFieldState()
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Recover a secret", style = MaterialTheme.typography.titleMedium)
+        SecretTextField(
+            state = pasted,
+            label = PASTED_SHARES_LABEL,
+            multiline = true,
+            enabled = !state.busy,
+            supportingText = "Paste at least as many shares as the split needs.",
+        )
+        Button(
+            onClick = {
+                val shares = pasted.read()
+                pasted.clear()
+                viewModel.recover(shares)
+            },
+            enabled = !state.busy && !pasted.isEmpty,
+        ) { Text(RECOVER_LABEL) }
+        state.recovered?.let { recovered ->
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Recovered from ${recovered.sharesUsed} shares, all checked " +
+                            "(the split needs ${recovered.threshold})",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    SecretValueText(
+                        value = recovered.secret,
+                        revealKey = recovered,
+                        onCopy = viewModel::copyRecoveredSecret,
+                    )
+                }
+            }
+            OutlinedButton(onClick = viewModel::clearRecovered) { Text("Forget the secret") }
+        }
+    }
+}
+
+/** A whole number with − and + buttons. */
+@Composable
+private fun Stepper(label: String, value: Int, onChange: (Int) -> Unit, enabled: Boolean) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        TextButton(
+            onClick = { onChange(value - 1) },
+            enabled = enabled && value > MINIMUM_SHARES,
+            modifier = Modifier.semantics { contentDescription = "Decrease $label" },
+        ) { Text("−") }
+        Text(
+            value.toString(),
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.semantics { contentDescription = "$label: $value" },
+        )
+        TextButton(
+            onClick = { onChange(value + 1) },
+            enabled = enabled && value < MAXIMUM_SHARES,
+            modifier = Modifier.semantics { contentDescription = "Increase $label" },
+        ) { Text("+") }
+    }
+}

@@ -6,6 +6,7 @@ import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
 import 'oauth_pending_card.dart';
+import 'session_gate.dart';
 
 /// Modal sheet guiding the user through inspecting a [PdsPurgePlan] and
 /// typing the exact target DID before deleting Dern records from the PDS.
@@ -28,6 +29,11 @@ class PdsPurgeSheet extends StatefulWidget {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
+      // The sheet holds no vault secrets and must stay open after a purge
+      // resets the device, so the user sees what was deleted.
+      routeSettings: const RouteSettings(
+        name: SessionRouteObserver.keptOnResetRouteName,
+      ),
       builder: (_) => PdsPurgeSheet(controller: controller, withSignIn: withSignIn),
     );
   }
@@ -39,6 +45,7 @@ class PdsPurgeSheet extends StatefulWidget {
 class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
   final TextEditingController _handleCtrl = TextEditingController();
   final TextEditingController _confirmDidCtrl = TextEditingController();
+  final TextEditingController _reauthCtrl = TextEditingController();
   bool _loadedInitial = false;
 
   @override
@@ -56,6 +63,7 @@ class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
   void dispose() {
     _handleCtrl.dispose();
     _confirmDidCtrl.dispose();
+    _reauthCtrl.dispose();
     super.dispose();
   }
 
@@ -70,6 +78,10 @@ class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
         final scheme = Theme.of(context).colorScheme;
         final typedDid = _confirmDidCtrl.text.trim();
         final matchesDid = plan != null && typedDid.isNotEmpty && typedDid == plan.did;
+        // Purging this device's account cannot be undone, so it needs the
+        // current unlock secret: the passphrase, or a biometric prompt.
+        final needsPassphrase = !widget.withSignIn && ctrl.unlockMethod != UnlockMethod.deviceKey;
+        final hasReauth = !needsPassphrase || _reauthCtrl.text.isNotEmpty;
 
         return PopScope(
           onPopInvokedWithResult: (didPop, _) {
@@ -219,6 +231,18 @@ class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
                       ),
                       onChanged: (_) => setState(() {}),
                     ),
+                    if (needsPassphrase) ...<Widget>[
+                      const SizedBox(height: DernSpacing.sm),
+                      TextField(
+                        key: const Key('pds_purge_reauth_field'),
+                        controller: _reauthCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Current local passphrase',
+                        ),
+                        onChanged: (_) => setState(() {}),
+                      ),
+                    ],
                     const SizedBox(height: DernSpacing.md),
                     FilledButton.icon(
                       key: const Key('pds_purge_execute_button'),
@@ -226,7 +250,7 @@ class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
                         backgroundColor: scheme.error,
                         foregroundColor: scheme.onError,
                       ),
-                      onPressed: ctrl.busy || !matchesDid
+                      onPressed: ctrl.busy || !matchesDid || !hasReauth
                           ? null
                           : () {
                               if (widget.withSignIn) {
@@ -235,7 +259,9 @@ class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
                                   confirmDid: typedDid,
                                 );
                               } else {
-                                ctrl.purgePdsAndReset(typedDid);
+                                final reauth = needsPassphrase ? _reauthCtrl.text : null;
+                                _reauthCtrl.clear();
+                                ctrl.purgePdsAndReset(typedDid, reauthPassphrase: reauth);
                               }
                             },
                       icon: const Icon(Icons.delete_sweep_outlined),

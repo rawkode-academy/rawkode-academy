@@ -18,6 +18,15 @@ export const githubRepository = (input: string): string | null => {
 	return `${owner}/${name}`;
 };
 
+/** One batch of issue numbers. Never treat an empty or invalid selection as "all". */
+export function githubIssueNumbers(input: string): number[] | null {
+	const parts = input.trim().split(/(?:\s*,\s*|\s+)/);
+	if (parts.length > 25 || !parts.every((part) => /^#?[1-9][0-9]{0,9}$/.test(part))) return null;
+	const numbers = parts.map((part) => Number(part.replace(/^#/, "")));
+	if (numbers.some((n) => n > 0xffffffff) || new Set(numbers).size !== numbers.length) return null;
+	return numbers;
+}
+
 /** The slug a repository's name becomes: lowercase, any run of other characters written `-`. */
 export const slugFromName = (name: string): string =>
 	name

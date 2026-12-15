@@ -41,7 +41,7 @@ class _VaultsScreenState extends State<VaultsScreen> {
   bool _wideAllItemsMode = false;
 
   bool get _showWebsiteIcons =>
-      widget.themeController?.showWebsiteIcons ?? true;
+      widget.themeController?.showWebsiteIcons ?? false;
 
   @override
   void dispose() {
@@ -1229,7 +1229,7 @@ class _VaultItemsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final apple = isApplePlatform(context);
-    final showIcons = themeController?.showWebsiteIcons ?? true;
+    final showIcons = themeController?.showWebsiteIcons ?? false;
 
     return AnimatedBuilder(
       animation: controller,

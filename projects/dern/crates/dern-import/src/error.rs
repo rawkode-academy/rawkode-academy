@@ -31,6 +31,14 @@ pub enum ImportError {
     /// A dangerous plaintext export was requested without explicit re-authentication.
     #[error("re-authentication confirmation required before {0}")]
     ReauthRequired(&'static str),
+    /// The destination vaults' CUE types would reject these items. Nothing was
+    /// written; each warning names the vault and item.
+    #[error(
+        "{} item(s) would be rejected by the destination vault's CUE types, so nothing was written: {}",
+        .0.len(),
+        describe_rejections(.0)
+    )]
+    SchemaRejected(Vec<crate::model::ImportWarning>),
     /// Error from `dern-core`.
     #[error("core error: {0}")]
     Core(#[from] dern_core::Error),
@@ -55,4 +63,18 @@ impl ImportError {
             detail: detail.to_string(),
         }
     }
+}
+
+fn describe_rejections(rejected: &[crate::model::ImportWarning]) -> String {
+    rejected
+        .iter()
+        .map(|w| {
+            format!(
+                "{}/{}",
+                w.vault_name.as_deref().unwrap_or("?"),
+                w.item_name.as_deref().unwrap_or("?")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }

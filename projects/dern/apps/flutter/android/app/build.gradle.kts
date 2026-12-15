@@ -57,12 +57,14 @@ android {
 
     sourceSets {
         getByName("main") {
-            val uniffiDir = file("build/generated/uniffi")
+            // :platform compiles the UniFFI bindings that scripts/android.sh
+            // generates; the dispatcher follows the same choice, so both
+            // modules are either bound or stubbed.
+            val uniffiDir = file("../../../android/platform/build/generated/uniffi")
             if (uniffiDir.exists() && uniffiDir.walkTopDown().any { it.isFile && it.extension == "kt" }) {
-                java.srcDir(uniffiDir)
-                java.srcDir("src/uniffi/kotlin")
+                kotlin.directories.add("src/uniffi/kotlin")
             } else {
-                java.srcDir("src/stub/kotlin")
+                kotlin.directories.add("src/stub/kotlin")
             }
         }
     }
@@ -111,8 +113,7 @@ kotlin {
 }
 
 dependencies {
-    testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20250517")
+    implementation(project(":platform"))
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.1")
     implementation("androidx.autofill:autofill:1.3.0")

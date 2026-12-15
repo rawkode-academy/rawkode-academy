@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use base64::Engine as _;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::Value;
 
 /// GitHub's REST API, unless `TARTAN_GITHUB_API_URL` names another (a GitHub Enterprise
@@ -59,6 +60,41 @@ pub(crate) struct GitHub {
     http: reqwest::Client,
 }
 
+/// One listing, following GitHub's cursor without retaining previous pages.
+pub(crate) struct Pages<'a> {
+    client: &'a GitHub,
+    what: &'a str,
+    next: Option<String>,
+    remaining: usize,
+}
+
+impl Pages<'_> {
+    async fn page(&mut self) -> Result<Option<Vec<Value>>, GitHubError> {
+        let Some(url) = self.next.take() else {
+            return Ok(None);
+        };
+        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
+            GitHubError::Other(format!("{} exceeded {MAX_PAGES} pages", self.what))
+        })?;
+        let (listed, next) = self.client.fetch(&url, self.what).await?;
+        let Value::Array(listed) = listed else {
+            return Err(GitHubError::Other(format!("{}: not a list", self.what)));
+        };
+        // Never forward the token to a different API.
+        self.next = next.filter(|url| url.starts_with(&format!("{}/", self.client.api)));
+        Ok(Some(listed))
+    }
+
+    /// Keep an empty page of pull requests distinct from the end of the listing.
+    pub(crate) async fn next_issues(&mut self) -> Result<Option<Vec<Value>>, GitHubError> {
+        let Some(mut issues) = self.page().await? else {
+            return Ok(None);
+        };
+        issues.retain(|issue| issue.get("pull_request").is_none());
+        Ok(Some(issues))
+    }
+}
+
 impl GitHub {
     /// The API at `api`, called with `token` when there is one.
     pub(crate) fn new(api: &str, token: Option<String>) -> Self {
@@ -80,6 +116,34 @@ impl GitHub {
             let basic =
                 base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
             format!("Authorization: Basic {basic}")
+        })
+    }
+
+    /// Only use the trusted GitHub host for code transfers. GitHub.com has a different API
+    /// hostname. Enterprise installations supply their own API origin.
+    pub(crate) fn remote(&self, meta: &RepoMeta) -> Result<super::git::Remote, GitHubError> {
+        let invalid = || GitHubError::Other("Unexpected GitHub clone URL".into());
+        let base = if self.api == DEFAULT_API {
+            "https://github.com"
+        } else {
+            &self.api
+        };
+        let origin = reqwest::Url::parse(base).map_err(|_| invalid())?;
+        let url = reqwest::Url::parse(&meta.clone_url).map_err(|_| invalid())?;
+        if !valid_repository(&meta.full_name)
+            || !matches!(origin.scheme(), "http" | "https")
+            || url.origin() != origin.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path() != format!("/{}.git", meta.full_name)
+        {
+            return Err(invalid());
+        }
+        Ok(super::git::Remote {
+            url: url.to_string(),
+            headers: self.git_header().into_iter().collect(),
         })
     }
 
@@ -137,23 +201,21 @@ impl GitHub {
         }
     }
 
-    /// Every item of a listing, following the `next` links GitHub sends: past a point GitHub
-    /// refuses `page=` numbers and pages only by cursor, which those links carry.
-    async fn all(&self, path: &str, what: &str) -> Result<Vec<Value>, GitHubError> {
+    fn pages<'a>(&'a self, path: &str, what: &'a str) -> Pages<'a> {
         let separator = if path.contains('?') { '&' } else { '?' };
-        let mut url = format!("{}{path}{separator}per_page={PER_PAGE}", self.api);
+        Pages {
+            client: self,
+            what,
+            next: Some(format!("{}{path}{separator}per_page={PER_PAGE}", self.api)),
+            remaining: MAX_PAGES,
+        }
+    }
+
+    async fn all(&self, path: &str, what: &str) -> Result<Vec<Value>, GitHubError> {
+        let mut pages = self.pages(path, what);
         let mut items = Vec::new();
-        for _ in 0..MAX_PAGES {
-            let (listed, next) = self.fetch(&url, what).await?;
-            let Value::Array(listed) = listed else {
-                return Err(GitHubError::Other(format!("{what}: not a list")));
-            };
-            items.extend(listed);
-            // The token goes only to the API it was given for.
-            match next {
-                Some(next) if next.starts_with(&format!("{}/", self.api)) => url = next,
-                _ => break,
-            }
+        while let Some(page) = pages.page().await? {
+            items.extend(page);
         }
         Ok(items)
     }
@@ -183,29 +245,79 @@ impl GitHub {
             .collect())
     }
 
-    /// Every issue, open and closed, oldest first; pull requests are left out.
-    pub(crate) async fn issues(&self, repository: &str) -> Result<Vec<Value>, GitHubError> {
-        let mut issues = self
-            .all(
-                &format!("/repos/{repository}/issues?state=all&sort=created&direction=asc"),
-                repository,
-            )
-            .await?;
-        issues.retain(|issue| issue.get("pull_request").is_none());
-        Ok(issues)
-    }
-
-    /// An issue's comments, oldest first.
-    pub(crate) async fn comments(
-        &self,
-        repository: &str,
-        number: u64,
-    ) -> Result<Vec<Value>, GitHubError> {
-        self.all(
-            &format!("/repos/{repository}/issues/{number}/comments"),
+    /// All issues, open and closed, oldest first.
+    pub(crate) fn issues<'a>(&'a self, repository: &'a str) -> Pages<'a> {
+        self.pages(
+            &format!("/repos/{repository}/issues?state=all&sort=created&direction=asc"),
             repository,
         )
-        .await
+    }
+
+    /// Fetch only requested issue numbers, in input order, without scanning the
+    /// repository backlog. GitHub also serves pull requests on this endpoint.
+    pub(crate) async fn selected_issues(
+        &self,
+        repository: &str,
+        numbers: Vec<u32>,
+    ) -> Result<Vec<Value>, GitHubError> {
+        stream::iter(numbers)
+            .map(|number| async move {
+                let path = format!("/repos/{repository}/issues/{number}");
+                let issue = self.get(&path, repository).await.map_err(|error| match error {
+                    GitHubError::NotFound(_) => GitHubError::Other(format!(
+                        "Cannot read {repository}#{number}. Check the number and token."
+                    )),
+                    other => other,
+                })?;
+                if issue.get("pull_request").is_some() {
+                    return Err(GitHubError::Other(format!(
+                        "{repository}#{number} is a pull request. Select issues only."
+                    )));
+                }
+                // A transferred issue can redirect to another repository or number.
+                if issue["number"] != number || issue["url"].as_str()
+                    .is_some_and(|url| !url.eq_ignore_ascii_case(&format!("{}{path}", self.api)))
+                {
+                    return Err(GitHubError::Other(format!(
+                        "{repository}#{number} no longer matches this issue. Check its current location."
+                    )));
+                }
+                Ok(issue)
+            })
+            .buffered(4)
+            .try_collect()
+            .await
+    }
+
+    /// Read independent comment threads concurrently, keeping the input order and
+    /// following each thread's cursor sequentially. Drop outstanding reads on error.
+    pub(crate) async fn comments_for(
+        &self,
+        repository: &str,
+        issues: &[Value],
+    ) -> Result<Vec<Vec<Value>>, GitHubError> {
+        let threads: Vec<_> = issues
+            .iter()
+            .map(|issue| {
+                issue["number"]
+                    .as_u64()
+                    .filter(|_| issue["comments"].as_u64().unwrap_or(0) > 0)
+            })
+            .collect();
+        stream::iter(threads)
+            .map(|number| async move {
+                let Some(number) = number else {
+                    return Ok(Vec::new());
+                };
+                self.all(
+                    &format!("/repos/{repository}/issues/{number}/comments"),
+                    repository,
+                )
+                .await
+            })
+            .buffered(4)
+            .try_collect()
+            .await
     }
 }
 
@@ -323,7 +435,13 @@ mod tests {
             let start: u64 = query.get("after").and_then(|a| a.parse().ok()).unwrap_or(0);
             let end = (start + 100).min(250);
             let page: Vec<Value> = (start..end)
-                .map(|n| serde_json::json!({"number": n + 1}))
+                .map(|n| {
+                    if n < 100 {
+                        serde_json::json!({"number": n + 1, "pull_request": {}})
+                    } else {
+                        serde_json::json!({"number": n + 1})
+                    }
+                })
                 .collect();
             let mut response = axum::Json(page).into_response();
             if end < 250 {
@@ -345,12 +463,56 @@ mod tests {
             .route("/repos/a/b/issues", axum::routing::get(issues))
             .with_state(base.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let listed = GitHub::new(&base, None)
-            .issues("a/b")
+        let github = GitHub::new(&base, None);
+        let mut pages = github.issues("a/b");
+        let mut listed = Vec::new();
+        while let Some(page) = pages.next_issues().await.expect("page") {
+            listed.extend(page);
+        }
+        assert_eq!(listed.len(), 150);
+        assert_eq!(listed[0]["number"], 101);
+        assert_eq!(listed[149]["number"], 250);
+    }
+
+    #[tokio::test]
+    async fn concurrent_comments_keep_their_issue_and_skip_empty_threads() {
+        use axum::extract::Path;
+        use serde_json::json;
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+        let gate = Arc::new(Barrier::new(2));
+        let app = axum::Router::new().route(
+            "/repos/a/b/issues/{number}/comments",
+            axum::routing::get(move |Path(n): Path<u64>| {
+                let gate = gate.clone();
+                async move {
+                    gate.wait().await;
+                    axum::Json(json!([{"issue": n}]))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("every page is read");
-        assert_eq!(listed.len(), 250);
-        assert_eq!(listed[249]["number"], 250);
+            .expect("bind");
+        let github = GitHub::new(
+            &format!("http://{}", listener.local_addr().expect("address")),
+            None,
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let issues = [
+            json!({"number":5,"comments":1}),
+            json!({"number":6,"comments":0}),
+            json!({"number":7,"comments":1}),
+        ];
+        let comments =
+            tokio::time::timeout(Duration::from_secs(5), github.comments_for("a/b", &issues))
+                .await
+                .expect("both requests in flight")
+                .expect("comments");
+        assert_eq!(
+            comments,
+            vec![vec![json!({"issue":5})], vec![], vec![json!({"issue":7})]]
+        );
     }
 
     #[test]
@@ -391,6 +553,40 @@ mod tests {
             Some(1_709_251_199_000)
         );
         assert_eq!(timestamp_ms("not a time"), None);
+    }
+
+    #[test]
+    fn refresh_credentials_only_go_to_the_configured_repository() {
+        let client = GitHub::new(DEFAULT_API, Some("sample".into()));
+        let mut meta = RepoMeta {
+            full_name: "acme/mono".into(),
+            clone_url: "https://github.com/acme/mono.git".into(),
+            default_branch: "main".into(),
+            html_url: String::new(),
+            has_issues: true,
+        };
+        assert_eq!(
+            client
+                .remote(&meta)
+                .expect("canonical GitHub URL")
+                .headers
+                .len(),
+            1
+        );
+        for url in [
+            "file:///acme/mono.git",
+            "https://github.com:1234/acme/mono.git",
+            "https://github.com/acme/other.git",
+            "https://github.com.example/acme/mono.git",
+            "https://user@github.com/acme/mono.git",
+            "https://github.com/acme/mono.git?token=bad",
+        ] {
+            meta.clone_url = url.into();
+            assert!(client.remote(&meta).is_err(), "{url}");
+        }
+        let enterprise = GitHub::new("https://git.example/api/v3", None);
+        meta.clone_url = "https://git.example/acme/mono.git".into();
+        assert!(enterprise.remote(&meta).is_ok());
     }
 
     #[test]

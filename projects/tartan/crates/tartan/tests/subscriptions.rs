@@ -178,6 +178,7 @@ async fn calls_stay_in_the_callers_repository(forge: &Forge) {
     let (status, own) = call_seen(forge, &api).await;
     assert_eq!(status, 200, "{own}");
     assert!(own["result"]["seen"].is_array(), "{own}");
+    a_single_tool_grant_is_not_delegated(forge, &api).await;
     // The fixture is installed on acme/other too, but an installation never calls into another
     // repository.
     let (status, denied) = call_seen(forge, &other).await;
@@ -185,6 +186,54 @@ async fn calls_stay_in_the_callers_repository(forge: &Forge) {
     assert!(
         denied.to_string().contains("its own repository"),
         "{denied}"
+    );
+}
+
+/// A grant for the listener's participate tool reaches the listener, but when
+/// that calls the second installation the host supplies only the token's read right.
+async fn a_single_tool_grant_is_not_delegated(forge: &Forge, repo: &str) {
+    let session = common::cli_session(forge, &forge.identity.owner).await;
+    let (_, tools) = forge.get("/-/api/tree/acme/api/-/tools").await;
+    let call = tools
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|t| t["extension"] == LISTENER && t["name"] == "call")
+        .expect("listener");
+    assert_eq!(call["access"], "participate");
+    let token: Value = forge
+        .http
+        .post(format!("{}/-/api/tokens", forge.base))
+        .bearer_auth(session)
+        .json(
+            &json!({"name":"listen","repos":["acme/api"],"scopes":["read"],"expires_in_days":1,
+            "tool_grant":{"extension":LISTENER,"tool":"call","pin":call["pin"]}}),
+        )
+        .send()
+        .await
+        .expect("mint")
+        .error_for_status()
+        .expect("grant")
+        .json()
+        .await
+        .expect("token");
+    let response = forge
+        .http
+        .post(format!(
+            "{}/-/api/tree/acme/api/-/extensions/{LISTENER}/tools/call",
+            forge.base
+        ))
+        .bearer_auth(token["secret"].as_str().expect("secret"))
+        .json(&json!({"extension":FIXTURE,"repo":repo,"tool":"seen","args":{}}))
+        .send()
+        .await
+        .expect("nested call");
+    let status = response.status();
+    let refusal = response.text().await.expect("refusal");
+    assert_eq!(status.as_u16(), 403, "{refusal}");
+    assert!(
+        refusal.contains("read-only") && refusal.contains("tartan.fixture seen"),
+        "{refusal}"
     );
 }
 

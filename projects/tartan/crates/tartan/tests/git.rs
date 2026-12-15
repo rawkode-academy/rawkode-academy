@@ -6,6 +6,8 @@
 //! and `git` on `PATH`; `scripts/e2e.sh` provides them.
 
 mod common;
+#[path = "git/imports.rs"]
+mod imports;
 
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
@@ -183,6 +185,103 @@ async fn api(http: &reqwest::Client, base: &str, path: &str, body: Value) -> Val
     body
 }
 
+/// The real CLI, Git storage and gateway must agree on the shapes of the context,
+/// event cursor, project index, tool catalogue and tree-only impact result.
+async fn agent_reads_private_repository(base: &str, sha: &str) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let home = tempfile::tempdir().expect("agent home");
+    let mut agent = Command::new(common::tt::tt_binary())
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TARTAN_TOKEN", token())
+        .args([
+            "mcp",
+            "acme/platform/api",
+            "--forge",
+            base,
+            "--token-env",
+            "TARTAN_TOKEN",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start MCP server");
+    let mut stdin = agent.stdin.take().expect("stdin");
+    let mut frames = vec![
+        ("initialize", json!({"protocolVersion":"2025-11-25"})),
+        ("tools/list", json!({})),
+    ];
+    for (name, arguments) in [
+        ("tartan_context", json!({})),
+        ("tartan_projects", json!({})),
+        ("tartan_impact", json!({"sha":sha})),
+        ("tartan_events", json!({"latest":true,"limit":3})),
+    ] {
+        frames.push(("tools/call", json!({"name":name,"arguments":arguments})));
+    }
+    for (id, (method, params)) in frames.into_iter().enumerate() {
+        let rpc = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        stdin
+            .write_all(format!("{rpc}\n").as_bytes())
+            .await
+            .expect("MCP request");
+    }
+    drop(stdin);
+    let output = tokio::time::timeout(DEADLINE, agent.wait_with_output())
+        .await
+        .expect("MCP response")
+        .expect("exit");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(!text.contains(token()));
+    let replies: Vec<Value> = text
+        .lines()
+        .map(|s| serde_json::from_str(s).expect("JSON-RPC"))
+        .collect();
+    assert_eq!(replies.len(), 6, "{text}");
+    for (id, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["id"], id);
+        assert!(
+            reply.get("error").is_none() && reply["result"]["isError"] != true,
+            "{reply}"
+        );
+    }
+    let catalogue = replies[1]["result"]["tools"].to_string();
+    assert!(
+        catalogue.contains("issues.tartan.rawkode.academy/list"),
+        "{catalogue}"
+    );
+    assert!(!catalogue.contains("issues.tartan.rawkode.academy/create"));
+    let answer = |index: usize| &replies[index]["result"]["structuredContent"];
+    assert_eq!(answer(2)["configurationAtHead"], true, "{}", answer(2));
+    assert_eq!(answer(2)["projectsAtHead"], true, "{}", answer(2));
+    assert_eq!(
+        answer(3)["projects"][0]["name"],
+        "web",
+        "projects: {}, impact: {}, events: {}",
+        answer(3),
+        answer(4),
+        answer(5)
+    );
+    assert_eq!(answer(4)["projectMapCommit"], sha);
+    assert_eq!(
+        answer(4)["projects"][0]["files"]["paths"],
+        json!(["web/env.cue"])
+    );
+    assert_eq!(
+        answer(4)["unassigned"]["paths"],
+        json!(["cue.mod/module.cue", "tartan.cue"])
+    );
+    assert!(
+        answer(5)["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("repo:"))
+    );
+    assert_eq!(answer(5)["events"].as_array().map(Vec::len), Some(3));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs WALGIT_BIN, rustfs, rclone and a Rivet engine; run scripts/e2e.sh"]
 async fn git_round_trips_through_walgit_and_emits_ref_events() {
@@ -198,6 +297,8 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         Command::new("rustfs")
             .args(["server", "--address", &format!("127.0.0.1:{s3_port}")])
             .arg(dir.join("rustfs"))
+            .env("RUSTFS_CONSOLE_ENABLE", "false")
+            .env("RUSTFS_CONSOLE_ADDRESS", "127.0.0.1:0")
             .env("RUSTFS_ACCESS_KEY", S3_ACCESS_KEY)
             .env("RUSTFS_SECRET_KEY", S3_SECRET_KEY),
         &logs.join("rustfs.log"),
@@ -279,9 +380,9 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         registry: registry.clone(),
         tree: Arc::default(),
         web_dir: None,
-        imports: Default::default(),
+        imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
     };
-    common::serve(listener, router(state));
+    common::serve(listener, imports::github(router(state), &base));
     let minted = common::admin_token(&client, &identity.owner, common::all_scopes()).await;
     TOKEN.set(minted).expect("minted once");
 
@@ -874,15 +975,22 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     assert_eq!(
         registered,
         vec![
-            "issues.tartan.rawkode.academy@0.11.0",
-            "kanban.tartan.rawkode.academy@0.4.2"
+            "issues.tartan.rawkode.academy@0.11.1",
+            "kanban.tartan.rawkode.academy@0.4.3"
         ],
         "{report:?}"
     );
     std::fs::create_dir_all(work.join("cue.mod")).expect("mkdir");
     std::fs::write(work.join("cue.mod/module.cue"), common::repository_module()).expect("write");
     std::fs::write(work.join("tartan.cue"), ISSUES_CONFIG).expect("write");
-    run(&work, "git", &["add", "cue.mod/module.cue", "tartan.cue"]).await;
+    std::fs::create_dir_all(work.join("web")).expect("web directory");
+    std::fs::write(work.join("web/env.cue"), "package cuenv\nname: \"web\"\n").expect("project");
+    run(
+        &work,
+        "git",
+        &["add", "cue.mod/module.cue", "tartan.cue", "web/env.cue"],
+    )
+    .await;
     run(&work, "git", &["commit", "--quiet", "-m", "Install Issues"]).await;
     push("main").await;
     let start = Instant::now();
@@ -905,11 +1013,16 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    let config_sha = run(&work, "git", &["rev-parse", "HEAD"]).await;
     // The same applied config hides the repository from discovery and direct reads.
     for path in [
         "acme/platform/api",
         "acme/platform/api/-/extensions",
         "acme/platform/api/-/code/refs",
+        "acme/platform/api/-/tools",
+        "acme/platform/api/-/events",
+        "acme/platform/api/-/extensions/issues.tartan.rawkode.academy/events",
+        &format!("acme/platform/api/-/commits/{second}/impact"),
     ] {
         let response = http
             .get(format!("{base}/-/api/tree/{path}"))
@@ -972,6 +1085,31 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     assert_eq!(applied["type"], "config.applied", "{inbox}");
     assert_eq!(applied["repo_path"], "acme/platform/api", "{inbox}");
     assert_eq!(applied["read"], false, "{inbox}");
+    // Repository configuration can apply before cuenv discovery finishes.
+    let started = Instant::now();
+    loop {
+        let listed: Value = http
+            .get(format!(
+                "{base}/-/api/tree/acme/platform/api/-/config/status"
+            ))
+            .bearer_auth(token())
+            .send()
+            .await
+            .expect("projects answer")
+            .json()
+            .await
+            .expect("projects");
+        if listed["projects"]["commit"] == config_sha && listed["projects"]["state"] == "ready" {
+            assert_eq!(listed["projects"]["count"], 1);
+            break;
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "web was not discovered: {listed}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    agent_reads_private_repository(&base, &config_sha).await;
     assert!(inbox["unread"].as_u64().unwrap_or_default() >= 1, "{inbox}");
     let marked: Value = http
         .post(format!("{base}/-/api/notifications/read"))
@@ -1078,5 +1216,6 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         "the new repository has none of the old history"
     );
 
+    imports::refresh(&http, &base, dir).await;
     actors.shutdown().await;
 }

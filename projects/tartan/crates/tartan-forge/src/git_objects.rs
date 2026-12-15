@@ -152,6 +152,12 @@ impl GitCache {
         Ok(path)
     }
 
+    /// Local objects for a disposable import to borrow read-only. A cache miss or
+    /// eviction must never authorize a push or affect the durable Git repository.
+    pub(crate) fn object_dir(&self, key: &str) -> Option<PathBuf> {
+        self.path(key).ok().map(|path| path.join("objects"))
+    }
+
     fn open(&self, path: &Path) -> Result<gix::Repository> {
         let repo = if path.join("HEAD").exists() {
             gix::open(path).with_context(|| format!("open {}", path.display()))?
@@ -854,6 +860,7 @@ impl MemoryObjects {
     }
 }
 
+mod impact;
 mod jj;
 pub use jj::{ConflictPath, ConflictTerm, Conflicts, JjCommit};
 

@@ -10,8 +10,8 @@ use zeroize::Zeroizing;
 use crate::error::{AgentError, Result};
 use crate::ipc::{IpcStream, PeerIdentity, connect_ipc, default_socket_path, socket_path_for_home};
 use crate::protocol::{
-    ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ItemDetail,
-    ItemSearchResult, NmhWireMessage, PairingCodeAction, PasskeyAssertionPayload,
+    ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ForwardedPeer,
+    ItemDetail, ItemSearchResult, NmhWireMessage, PairingCodeAction, PasskeyAssertionPayload,
     PasskeyAssertionResult, PasskeyCreatePayload, PasskeyCreatedResult, PendingPairing,
     ProfileInfo, PutItemPayload, SshSignPayload, SshSignResult, TotpResult, UnlockMethod,
     VaultSummary,
@@ -184,6 +184,24 @@ impl AgentClient {
             AgentResponse::Error { code, message } => Err(AgentError::from_wire(code, message)),
             other => Err(AgentError::Protocol(format!(
                 "unexpected response to ListVaults: {other:?}"
+            ))),
+        }
+    }
+
+    /// Resolves a vault name or `at:space/...` reference to one vault. Fails,
+    /// rather than passing over it, when a vault that may carry the name
+    /// cannot be opened.
+    pub async fn resolve_vault(&mut self, vault: impl Into<String>) -> Result<VaultSummary> {
+        match self
+            .request(AgentRequest::ResolveVault {
+                vault: vault.into(),
+            })
+            .await?
+        {
+            AgentResponse::Vaults { mut vaults } if vaults.len() == 1 => Ok(vaults.remove(0)),
+            AgentResponse::Error { code, message } => Err(AgentError::from_wire(code, message)),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected response to ResolveVault: {other:?}"
             ))),
         }
     }
@@ -410,11 +428,27 @@ impl AgentClient {
         data: &[u8],
         flags: u32,
     ) -> Result<Vec<u8>> {
+        self.sign_with_key_for(key_id, data, flags, None).await
+    }
+
+    /// Like [`Self::sign_with_key`], for a relay that signs on behalf of
+    /// `requested_by`. The agent believes the claim only when this relay runs
+    /// a trusted executable (by default the agent's own); it then checks that
+    /// process against its peer policy and names it, as unverified, after
+    /// this relay in the approval prompt.
+    pub async fn sign_with_key_for(
+        &mut self,
+        key_id: impl Into<String>,
+        data: &[u8],
+        flags: u32,
+        requested_by: Option<&PeerIdentity>,
+    ) -> Result<Vec<u8>> {
         let data_b64 = Zeroizing::new(BASE64_STD.encode(data));
         let req = AgentRequest::SshSignRaw {
             key_id: key_id.into(),
             data_b64: (*data_b64).clone(),
             flags,
+            requested_by: requested_by.map(ForwardedPeer::from_peer),
         };
         match self.request(req).await? {
             AgentResponse::SshSignRaw { signature_b64 } => BASE64_STD

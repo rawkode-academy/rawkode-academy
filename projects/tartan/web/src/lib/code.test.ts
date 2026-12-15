@@ -116,7 +116,7 @@ describe("the sandbox's sample code", () => {
 
 	it("lists directories first and finds the README", () => {
 		const listing = answerCode(["tree", "main"], q()) as { entries: { name: string }[]; readme?: { name: string } };
-		expect(listing.entries.map((e) => e.name)).toEqual(["docs", "src", "Cargo.toml", "README.md"]);
+		expect(listing.entries.map((e) => e.name)).toEqual(["docs", "openspec", "src", "Cargo.toml", "README.md"]);
 		expect(listing.readme?.name).toBe("README.md");
 	});
 

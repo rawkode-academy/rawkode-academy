@@ -5,11 +5,20 @@
 //!   so a second daemon never clobbers a live socket, verifying peer UID on
 //!   both client and server via `UnixStream::peer_cred()`, and inspecting peer
 //!   PID/executable.
-//! * **Windows:** Named Pipe listener/client with `reject_remote_clients(true)`,
-//!   per-user SID pipe naming, and user-ACL-protected session isolation.
+//! * **Windows:** Named Pipe listener/client with `reject_remote_clients(true)`
+//!   and per-user SID pipe naming. The pipe name is predictable and safe Rust
+//!   cannot set a pipe DACL or ask for the server's process token, so another
+//!   local account could create the pipe first. The agent therefore writes a
+//!   fresh random key to a file under `%LOCALAPPDATA%` (readable only by its
+//!   user) each time it binds, and both ends prove they know that key with an
+//!   HMAC challenge-response before the client sends any request. A client
+//!   refuses a pipe server that cannot prove it, so a squatted pipe never
+//!   sees a passphrase.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::time::Duration;
 
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -55,12 +64,7 @@ impl PeerPolicy {
                     "peer executable path could not be verified against allowlist".into(),
                 ));
             };
-            let canonical_exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
-            let matched = allowed.iter().any(|cand| {
-                let canonical_cand = std::fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
-                canonical_cand == canonical_exe
-            });
-            if !matched {
+            if !executable_matches(exe, allowed) {
                 return Err(AgentError::Unauthorized(format!(
                     "peer executable {} is not in the allowed list",
                     exe.display()
@@ -69,6 +73,15 @@ impl PeerPolicy {
         }
         Ok(())
     }
+}
+
+/// Whether `executable` is one of `allowed`, comparing canonical paths.
+pub(crate) fn executable_matches(executable: &Path, allowed: &[PathBuf]) -> bool {
+    let canonical_exe =
+        std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
+    allowed.iter().any(|candidate| {
+        std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone()) == canonical_exe
+    })
 }
 
 /// Returns the default OS-appropriate IPC socket path or Named Pipe address.
@@ -219,6 +232,9 @@ where
 pub struct IpcStream {
     inner: PlatformStream,
     peer: PeerIdentity,
+    /// Pipe key a Windows server stream must prove before its first message.
+    #[cfg(windows)]
+    pending_server_handshake: Option<Arc<Zeroizing<[u8; pipe_handshake::PIPE_KEY_BYTES]>>>,
 }
 
 impl IpcStream {
@@ -230,6 +246,8 @@ impl IpcStream {
 
     /// Sends one typed request/response message.
     pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<()> {
+        #[cfg(windows)]
+        self.complete_server_handshake().await?;
         match &mut self.inner {
             #[cfg(unix)]
             PlatformStream::Unix(stream) => write_ipc_frame(stream, msg).await,
@@ -242,6 +260,8 @@ impl IpcStream {
 
     /// Receives one typed request/response message, or `None` on clean EOF.
     pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
+        #[cfg(windows)]
+        self.complete_server_handshake().await?;
         match &mut self.inner {
             #[cfg(unix)]
             PlatformStream::Unix(stream) => read_ipc_frame(stream).await,
@@ -251,6 +271,273 @@ impl IpcStream {
             PlatformStream::WindowsClient(stream) => read_ipc_frame(stream).await,
         }
     }
+
+    /// Runs the server side of the pipe handshake once, before the first
+    /// message on an accepted Windows pipe. It runs here, on the connection's
+    /// own task, so a client that stalls cannot block the accept loop.
+    #[cfg(windows)]
+    async fn complete_server_handshake(&mut self) -> Result<()> {
+        let Some(key) = self.pending_server_handshake.take() else {
+            return Ok(());
+        };
+        let PlatformStream::WindowsServer(stream) = &mut self.inner else {
+            return Ok(());
+        };
+        tokio::time::timeout(PIPE_HANDSHAKE_TIMEOUT, pipe_handshake::server(stream, &key))
+            .await
+            .map_err(|_| AgentError::Unauthorized("named pipe handshake timed out".into()))?
+    }
+}
+
+/// Time allowed for the named pipe handshake on either side.
+#[cfg(windows)]
+const PIPE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// HMAC challenge-response that proves both ends of a Windows named pipe know
+/// the per-bind key in a file only the agent's user can read.
+///
+/// Only the Windows pipe uses it, but it is plain framed I/O that needs no
+/// real pipe, so it is compiled, linted and tested on every platform.
+// Unused outside Windows; compiled there anyway so every platform's lints
+// and tests cover it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pipe_handshake {
+    use std::path::{Path, PathBuf};
+
+    use dern_core::crypto::random;
+    use dern_core::encoding::{Bytes, Transcript, hex, sha256};
+    use hmac::{Hmac, Mac as _};
+    use serde::{Deserialize, Serialize};
+    use sha2::Sha256;
+    use tokio::io::{AsyncRead, AsyncWrite};
+    use zeroize::Zeroizing;
+
+    use super::{read_ipc_frame, write_ipc_frame};
+    use crate::error::{AgentError, AgentErrorCode, Result};
+    use crate::protocol::AgentResponse;
+
+    /// Length of the pipe key and of each nonce.
+    pub(crate) const PIPE_KEY_BYTES: usize = 32;
+
+    /// Names this handshake on the wire, so either end can tell a peer from
+    /// before it (or from a later version) and say so.
+    pub(crate) const PROTOCOL: &str = "dern-agent-pipe/1";
+
+    /// Shown to a client that sent a request without the handshake: one
+    /// built before the named pipe was authenticated.
+    pub(crate) const OLDER_CLIENT: &str = "this dern-agent authenticates its named pipe; \
+        update the program that connected, which is older than the agent";
+
+    /// Shown when the server does not answer the handshake: most likely an
+    /// agent built before the named pipe was authenticated.
+    pub(crate) const OLDER_AGENT: &str = "dern-agent did not prove itself on the named pipe; \
+        if it is an older version, restart it";
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ClientHello {
+        protocol: String,
+        client_nonce: Bytes,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ServerHello {
+        protocol: String,
+        server_nonce: Bytes,
+        server_proof: Bytes,
+    }
+
+    /// The first frame each end reads: the expected message, or anything
+    /// else, which is skipped without being kept.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Expected<T> {
+        Message(T),
+        Other(serde::de::IgnoredAny),
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ClientProof {
+        client_proof: Bytes,
+    }
+
+    fn proof(
+        key: &[u8; PIPE_KEY_BYTES],
+        role: &str,
+        client_nonce: &[u8],
+        server_nonce: &[u8],
+    ) -> Hmac<Sha256> {
+        let mut mac = <Hmac<Sha256> as hmac::Mac>::new_from_slice(key)
+            .expect("32-byte key valid for HMAC-SHA256");
+        let mut transcript = Transcript::new("dern/v1/agent-pipe-handshake");
+        transcript
+            .append_str("role", role)
+            .append("client_nonce", client_nonce)
+            .append("server_nonce", server_nonce);
+        mac.update(transcript.as_bytes());
+        mac
+    }
+
+    fn check_nonce(nonce: &Bytes) -> Result<()> {
+        if nonce.as_slice().len() == PIPE_KEY_BYTES {
+            Ok(())
+        } else {
+            Err(AgentError::Unauthorized(
+                "named pipe handshake nonce has the wrong length".into(),
+            ))
+        }
+    }
+
+    async fn expect_frame<S, T>(stream: &mut S) -> Result<T>
+    where
+        S: AsyncRead + Unpin,
+        T: serde::de::DeserializeOwned,
+    {
+        read_ipc_frame(stream).await?.ok_or_else(|| {
+            AgentError::Unauthorized("named pipe closed during the handshake".into())
+        })
+    }
+
+    /// Client side: refuses the server unless it proves it knows `key`. The
+    /// client sends nothing but a random nonce until the server has proved it.
+    pub(crate) async fn client<S>(stream: &mut S, key: &[u8; PIPE_KEY_BYTES]) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let client_nonce = random::<PIPE_KEY_BYTES>();
+        write_ipc_frame(
+            stream,
+            &ClientHello {
+                protocol: PROTOCOL.to_owned(),
+                client_nonce: Bytes::from(client_nonce),
+            },
+        )
+        .await?;
+        let reply = match read_ipc_frame::<_, Expected<ServerHello>>(stream).await {
+            Ok(Some(Expected::Message(reply))) if reply.protocol == PROTOCOL => reply,
+            Ok(_) | Err(AgentError::Json(_)) => {
+                return Err(AgentError::Unauthorized(OLDER_AGENT.into()));
+            }
+            Err(error) => return Err(error),
+        };
+        check_nonce(&reply.server_nonce)?;
+        proof(key, "server", &client_nonce, reply.server_nonce.as_slice())
+            .verify_slice(reply.server_proof.as_slice())
+            .map_err(|_| {
+                AgentError::Unauthorized(
+                    "named pipe server could not prove it is this user's dern-agent".into(),
+                )
+            })?;
+        let client_proof = proof(key, "client", &client_nonce, reply.server_nonce.as_slice())
+            .finalize()
+            .into_bytes();
+        write_ipc_frame(
+            stream,
+            &ClientProof {
+                client_proof: Bytes::from(client_proof.as_slice()),
+            },
+        )
+        .await
+    }
+
+    /// Server side: proves it knows `key`, then refuses the client unless it
+    /// proves the same.
+    pub(crate) async fn server<S>(stream: &mut S, key: &[u8; PIPE_KEY_BYTES]) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let hello = match expect_frame::<_, Expected<ClientHello>>(stream).await? {
+            Expected::Message(hello) if hello.protocol == PROTOCOL => hello,
+            _ => {
+                // An older client sends its request at once. Answer in the
+                // form it reads, so it can say what is wrong, then hang up.
+                let _ = write_ipc_frame(
+                    stream,
+                    &AgentResponse::Error {
+                        code: AgentErrorCode::Unauthorized,
+                        message: OLDER_CLIENT.into(),
+                    },
+                )
+                .await;
+                return Err(AgentError::Unauthorized(OLDER_CLIENT.into()));
+            }
+        };
+        check_nonce(&hello.client_nonce)?;
+        let server_nonce = random::<PIPE_KEY_BYTES>();
+        let server_proof = proof(key, "server", hello.client_nonce.as_slice(), &server_nonce)
+            .finalize()
+            .into_bytes();
+        write_ipc_frame(
+            stream,
+            &ServerHello {
+                protocol: PROTOCOL.to_owned(),
+                server_nonce: Bytes::from(server_nonce),
+                server_proof: Bytes::from(server_proof.as_slice()),
+            },
+        )
+        .await?;
+        let reply: ClientProof = expect_frame(stream).await?;
+        proof(key, "client", hello.client_nonce.as_slice(), &server_nonce)
+            .verify_slice(reply.client_proof.as_slice())
+            .map_err(|_| {
+                AgentError::Unauthorized(
+                    "named pipe client could not prove it belongs to this user".into(),
+                )
+            })
+    }
+
+    /// Path of the key file for `pipe_name` inside the user-private `directory`.
+    pub(crate) fn key_path(directory: &Path, pipe_name: &Path) -> PathBuf {
+        let digest = sha256(pipe_name.to_string_lossy().as_bytes());
+        directory.join(format!("{}.key", hex(&digest[..16])))
+    }
+
+    /// Writes a fresh random key to `path` and returns it.
+    pub(crate) fn write_fresh_key(path: &Path) -> Result<Zeroizing<[u8; PIPE_KEY_BYTES]>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                AgentError::Ipc(format!(
+                    "creating pipe key directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let key = Zeroizing::new(random::<PIPE_KEY_BYTES>());
+        std::fs::write(path, key.as_slice())
+            .map_err(|e| AgentError::Ipc(format!("writing pipe key {}: {e}", path.display())))?;
+        Ok(key)
+    }
+
+    /// Reads the key the agent wrote to `path`.
+    pub(crate) fn read_key(path: &Path) -> Result<Zeroizing<[u8; PIPE_KEY_BYTES]>> {
+        let raw = Zeroizing::new(std::fs::read(path).map_err(|e| {
+            AgentError::Ipc(format!(
+                "reading pipe key {} (is dern-agent running?): {e}",
+                path.display()
+            ))
+        })?);
+        let mut key = Zeroizing::new([0u8; PIPE_KEY_BYTES]);
+        if raw.len() != PIPE_KEY_BYTES {
+            return Err(AgentError::Unauthorized(format!(
+                "pipe key {} has the wrong length",
+                path.display()
+            )));
+        }
+        key.copy_from_slice(&raw);
+        Ok(key)
+    }
+}
+
+/// Directory that holds the per-bind pipe keys. `%LOCALAPPDATA%` is readable
+/// only by the user, SYSTEM and administrators.
+#[cfg(windows)]
+fn pipe_key_directory() -> Result<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| AgentError::Ipc("LOCALAPPDATA is not set for the pipe key".into()))?;
+    Ok(PathBuf::from(local).join("dern").join("agent-pipes"))
 }
 
 enum PlatformStream {
@@ -639,17 +926,23 @@ struct PlatformListener {
     pipe_name: PathBuf,
     next_server: tokio::net::windows::named_pipe::NamedPipeServer,
     expected_sid: String,
+    handshake_key: Arc<Zeroizing<[u8; pipe_handshake::PIPE_KEY_BYTES]>>,
 }
 
 #[cfg(windows)]
 impl PlatformListener {
     fn bind(pipe_name: &Path) -> Result<Self> {
         let expected_sid = windows_user_sid_tag()?;
+        // Create the pipe first: `first_pipe_instance` fails if anyone else
+        // holds the name, so a second agent never replaces a live agent's key.
         let next_server = create_windows_server_instance(pipe_name, true)?;
+        let key_path = pipe_handshake::key_path(&pipe_key_directory()?, pipe_name);
+        let handshake_key = Arc::new(pipe_handshake::write_fresh_key(&key_path)?);
         Ok(Self {
             pipe_name: pipe_name.to_path_buf(),
             next_server,
             expected_sid,
+            handshake_key,
         })
     }
 
@@ -673,6 +966,7 @@ impl PlatformListener {
         Ok(IpcStream {
             inner: PlatformStream::WindowsServer(connected),
             peer,
+            pending_server_handshake: Some(Arc::clone(&self.handshake_key)),
         })
     }
 }
@@ -686,13 +980,23 @@ impl PlatformClient {
         use tokio::net::windows::named_pipe::ClientOptions;
 
         let expected_sid = windows_user_sid_tag()?;
-        let client = ClientOptions::new()
+        let key =
+            pipe_handshake::read_key(&pipe_handshake::key_path(&pipe_key_directory()?, pipe_name))?;
+        let mut client = ClientOptions::new()
             .read(true)
             .write(true)
             .open(pipe_name)
             .map_err(|e| {
                 AgentError::Ipc(format!("opening named pipe {}: {e}", pipe_name.display()))
             })?;
+        // Anyone can create a pipe with this predictable name, so the server
+        // must prove it knows this user's key before any request is sent.
+        tokio::time::timeout(
+            PIPE_HANDSHAKE_TIMEOUT,
+            pipe_handshake::client(&mut client, &key),
+        )
+        .await
+        .map_err(|_| AgentError::Unauthorized("named pipe handshake timed out".into()))??;
         Ok(IpcStream {
             inner: PlatformStream::WindowsClient(client),
             peer: PeerIdentity {
@@ -702,6 +1006,168 @@ impl PlatformClient {
                 executable: None,
                 process_name: Some(expected_sid),
             },
+            pending_server_handshake: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pipe_handshake, read_ipc_frame, write_ipc_frame};
+    use crate::error::AgentError;
+
+    #[tokio::test]
+    async fn pipe_handshake_succeeds_when_both_ends_hold_the_key() {
+        let key = [7u8; pipe_handshake::PIPE_KEY_BYTES];
+        let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+        let (client, server) = tokio::join!(
+            pipe_handshake::client(&mut client_end, &key),
+            pipe_handshake::server(&mut server_end, &key),
+        );
+        client.unwrap();
+        server.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pipe_handshake_client_refuses_a_squatting_server() {
+        let user_key = [7u8; pipe_handshake::PIPE_KEY_BYTES];
+        let squatter_key = [9u8; pipe_handshake::PIPE_KEY_BYTES];
+        let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+        let (client, server) = tokio::join!(
+            async {
+                let result = pipe_handshake::client(&mut client_end, &user_key).await;
+                // Close the pipe as a real client does when it gives up.
+                drop(client_end);
+                result
+            },
+            pipe_handshake::server(&mut server_end, &squatter_key),
+        );
+        assert!(matches!(client, Err(AgentError::Unauthorized(_))));
+        // The squatter never receives a client proof, let alone a request.
+        assert!(matches!(server, Err(AgentError::Unauthorized(_))));
+    }
+
+    #[tokio::test]
+    async fn pipe_handshake_server_refuses_a_client_without_the_key() {
+        let user_key = [7u8; pipe_handshake::PIPE_KEY_BYTES];
+        let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+        // A client that skips the server check and guesses its own proof.
+        let forged_client = async {
+            let nonce = dern_core::encoding::Bytes::from([3u8; pipe_handshake::PIPE_KEY_BYTES]);
+            write_ipc_frame(
+                &mut client_end,
+                &serde_json::json!({
+                    "protocol": pipe_handshake::PROTOCOL,
+                    "clientNonce": nonce,
+                }),
+            )
+            .await
+            .unwrap();
+            let _: Option<serde_json::Value> = read_ipc_frame(&mut client_end).await.unwrap();
+            let guess = dern_core::encoding::Bytes::from([0u8; 32]);
+            write_ipc_frame(
+                &mut client_end,
+                &serde_json::json!({ "clientProof": guess }),
+            )
+            .await
+            .unwrap();
+        };
+        let ((), server) = tokio::join!(
+            forged_client,
+            pipe_handshake::server(&mut server_end, &user_key),
+        );
+        assert!(matches!(server, Err(AgentError::Unauthorized(_))));
+    }
+
+    #[tokio::test]
+    async fn pipe_handshake_tells_an_older_client_what_is_wrong() {
+        let user_key = [7u8; pipe_handshake::PIPE_KEY_BYTES];
+        let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+        // A client from before the handshake sends its request at once.
+        let older_client = async {
+            write_ipc_frame(&mut client_end, &crate::protocol::AgentRequest::Status)
+                .await
+                .unwrap();
+            read_ipc_frame::<_, crate::protocol::AgentResponse>(&mut client_end)
+                .await
+                .unwrap()
+        };
+        let (reply, server) = tokio::join!(
+            older_client,
+            pipe_handshake::server(&mut server_end, &user_key),
+        );
+        assert!(matches!(server, Err(AgentError::Unauthorized(_))));
+        match reply {
+            Some(crate::protocol::AgentResponse::Error { code, message }) => {
+                assert_eq!(code, crate::error::AgentErrorCode::Unauthorized);
+                assert_eq!(message, pipe_handshake::OLDER_CLIENT);
+            }
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pipe_handshake_tells_the_client_when_the_agent_is_older() {
+        let user_key = [7u8; pipe_handshake::PIPE_KEY_BYTES];
+        // An agent from before the handshake cannot parse the hello as a
+        // request: it answers with an error, or hangs up.
+        let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+        let older_agent = async {
+            let _: Option<serde_json::Value> = read_ipc_frame(&mut server_end).await.unwrap();
+            write_ipc_frame(
+                &mut server_end,
+                &crate::protocol::AgentResponse::Error {
+                    code: crate::error::AgentErrorCode::InvalidRequest,
+                    message: "invalid request".into(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (client, ()) = tokio::join!(
+            pipe_handshake::client(&mut client_end, &user_key),
+            older_agent,
+        );
+        match client {
+            Err(AgentError::Unauthorized(message)) => {
+                assert_eq!(message, pipe_handshake::OLDER_AGENT);
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
+
+        let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+        let hanging_up = async {
+            let _: Option<serde_json::Value> = read_ipc_frame(&mut server_end).await.unwrap();
+            drop(server_end);
+        };
+        let (client, ()) = tokio::join!(
+            pipe_handshake::client(&mut client_end, &user_key),
+            hanging_up,
+        );
+        match client {
+            Err(AgentError::Unauthorized(message)) => {
+                assert_eq!(message, pipe_handshake::OLDER_AGENT);
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipe_key_file_round_trips_and_is_fresh_per_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = std::path::Path::new(r"\\.\pipe\dern-agent-S-1-5-21-1");
+        let path = pipe_handshake::key_path(&dir.path().join("agent-pipes"), pipe);
+        assert!(pipe_handshake::read_key(&path).is_err());
+        let first = pipe_handshake::write_fresh_key(&path).unwrap();
+        assert_eq!(*pipe_handshake::read_key(&path).unwrap(), *first);
+        let second = pipe_handshake::write_fresh_key(&path).unwrap();
+        assert_ne!(*first, *second);
+        assert_eq!(*pipe_handshake::read_key(&path).unwrap(), *second);
+
+        std::fs::write(&path, b"short").unwrap();
+        assert!(matches!(
+            pipe_handshake::read_key(&path),
+            Err(AgentError::Unauthorized(_))
+        ));
     }
 }

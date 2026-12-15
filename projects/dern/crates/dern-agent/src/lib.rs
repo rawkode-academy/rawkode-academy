@@ -5,7 +5,7 @@
 //!   client with idle TTL, monotonic vs. wall-clock suspend/sleep-jump
 //!   detection, OS sleep/screen-lock watchers, and immediate secret zeroization
 //!   on lock.
-//! * [`protectors`]: Pure-Rust OS keychain (`MacOsKeychainProtector`), Linux
+//! * [`protectors`]: macOS Keychain (`MacOsKeychainProtector`), Linux
 //!   Secret Service / `keyctl` (`LinuxSecretServiceProtector`), Windows DPAPI
 //!   (`WindowsDpapiProtector`), FIDO2 `hmac-secret` (`Fido2HmacSecretProtector`),
 //!   and multi-account [`AgentKeyringStore`].
@@ -18,13 +18,13 @@
 //!   `Ed25519`, `ECDSA P-256`) backed by `ssh-key`, `OpenSSH` `SSH_AUTH_SOCK`
 //!   agent (`SshAgentServer`), [`SshSignPolicy`] authorization hook, and Git
 //!   `gpg.format = ssh` (`SSHSIG`) helpers.
-//! * [`companion`]: Authenticated loopback HTTP/1.1 companion bridge for
-//!   Flutter Web with constant-time 256-bit bearer auth and strict CORS
-//!   origin allowlisting.
+//!
+//! The agent opens no TCP listener. Clients reach it only over local,
+//! OS-authenticated IPC (its own socket and the `OpenSSH` agent socket), and
+//! the browser extension over Native Messaging on standard input and output.
 
 pub mod client;
 pub mod clipboard;
-pub mod companion;
 pub mod error;
 pub mod ipc;
 pub mod nmh;
@@ -38,10 +38,6 @@ pub use clipboard::{
     ClipboardBackend, ConcealedClipboard, DEFAULT_CLIPBOARD_TTL, MockClipboardBackend,
     SystemClipboardBackend,
 };
-pub use companion::{
-    COMPANION_PROTOCOL_VERSION, CompanionBridgeConfig, CompanionBridgeHandle,
-    CompanionBridgeServer, CompanionCorsPolicy, CompanionHealth, MAX_COMPANION_BODY_BYTES,
-};
 pub use error::{AgentError, AgentErrorCode, Result};
 pub use ipc::{
     AGENT_SOCKET_ENV, IpcListener, IpcStream, MAX_IPC_FRAME_BYTES, PeerIdentity, PeerPolicy,
@@ -54,17 +50,17 @@ pub use nmh::{
     write_nmh_frame_sync,
 };
 pub use protectors::{
-    AgentKeyringStore, AnyAgentProtector, CommandOutput, CommandRunner, Fido2Driver,
-    Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver, LinuxKeyringBackend,
-    LinuxSecretServiceProtector, MacOsKeychainProtector, SystemCommandRunner,
-    WindowsDpapiProtector,
+    AgentKeyringStore, AnyAgentProtector, BoundKeychain, CommandOutput, CommandRunner, Fido2Driver,
+    Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver, KeychainStore,
+    LinuxKeyringBackend, LinuxSecretServiceProtector, MacOsKeychainProtector, SystemCommandRunner,
+    SystemKeychain, WindowsDpapiProtector,
 };
 pub use protocol::{
-    ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ItemDetail,
-    ItemSearchResult, LockReason, NmhWireMessage, PairingCodeAction, PasskeyAssertionPayload,
-    PasskeyAssertionResult, PasskeyCreatePayload, PasskeyCreatedResult, PendingPairing,
-    ProfileInfo, PutItemPayload, SshSignPayload, SshSignResult, TotpResult, UnlockMethod,
-    VaultSummary,
+    ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ForwardedPeer,
+    ItemDetail, ItemSearchResult, LockReason, NmhWireMessage, PairingCodeAction,
+    PasskeyAssertionPayload, PasskeyAssertionResult, PasskeyCreatePayload, PasskeyCreatedResult,
+    PendingPairing, ProfileInfo, PutItemPayload, SshSignPayload, SshSignResult, TotpResult,
+    UnlockMethod, VaultSummary,
 };
 pub use server::{
     AgentBackend, AgentBackendFactory, AgentConfig, AgentServer, ApprovalHandler, ClockSource,

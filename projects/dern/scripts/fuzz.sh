@@ -9,7 +9,7 @@
 #
 # With `--asan` or `--ubsan` (requires a nightly rustup toolchain with sanitizer
 # runtimes), runs `cargo +nightly fuzz run --sanitizer address` (and enables
-# `-fsanitize=undefined` in CFLAGS/CGO_CFLAGS for C/Go FFI targets under `--ubsan`).
+# `-fsanitize=undefined` in CFLAGS for C dependencies under `--ubsan`).
 #
 # Usage:
 #   scripts/fuzz.sh [seconds per target] [target...]
@@ -58,7 +58,7 @@ SECONDS_PER_TARGET=${1:-120}
 shift || true
 TARGETS=("$@")
 if [ ${#TARGETS[@]} -eq 0 ]; then
-  TARGETS=(parsers pairing bundle view items cert store atproto)
+  TARGETS=(parsers pairing bundle view items cert store atproto session)
 fi
 
 if [ -n "$TOOLCHAIN" ]; then
@@ -69,8 +69,6 @@ fi
 
 if [ "$ENABLE_FFI_UBSAN" = "1" ]; then
   export CFLAGS="${CFLAGS:-} -fsanitize=undefined -fno-sanitize-recover=all"
-  export CGO_CFLAGS="${CGO_CFLAGS:-} -fsanitize=undefined -fno-sanitize-recover=all"
-  export CGO_LDFLAGS="${CGO_LDFLAGS:-} -fsanitize=undefined"
 fi
 
 for target in "${TARGETS[@]}"; do

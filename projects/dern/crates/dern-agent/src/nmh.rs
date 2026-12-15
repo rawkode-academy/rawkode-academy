@@ -11,10 +11,19 @@
 //! 1. The browser extension and `dern-agent` establish an ephemeral **X-Wing**
 //!    (`ML-KEM-768` + `X25519`) session key bound to the validated extension
 //!    origin and both nonces.
-//! 2. Both endpoints derive a matching **6-digit SAS pairing code**. Until the
+//! 2. The browser commits to its nonce in `Hello` and reveals it only after
+//!    the agent has sent its nonce and sealed session secret, so neither side
+//!    can choose its values after seeing the other's. The channel keys and the
+//!    SAS code are derived from a hash of the whole handshake transcript,
+//!    including the browser's X-Wing public key and the KEM ciphertext. A
+//!    relay in the middle that swaps the key ends up with a different
+//!    transcript on each side, so the two codes match only by chance (one in
+//!    a million), and it cannot search for a match because the nonce that
+//!    fixes both codes is revealed after both transcripts are fixed.
+//! 3. Both endpoints derive a matching **6-digit SAS pairing code**. Until the
 //!    user confirms the pairing on `dern-agent`, secret requests fail closed
 //!    with [`AgentError::PairingRequired`].
-//! 3. All subsequent [`AgentRequest`] / [`AgentResponse`] frames are encrypted
+//! 4. All subsequent [`AgentRequest`] / [`AgentResponse`] frames are encrypted
 //!    end-to-end with `XChaCha20-Poly1305` using directional keys and strict
 //!    monotonic sequence numbers bound into AEAD associated data.
 
@@ -27,7 +36,7 @@ use dern_core::crypto::{KemKey, KemPublicKey, Opener as _, Sealed, SymmetricKey,
 use dern_core::encoding::{Bytes, Transcript, hex};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -47,7 +56,7 @@ pub const DEFAULT_ALLOWED_ORIGINS: &[&str] = &[
     "dern@rawkode.academy",
 ];
 
-const NMH_PROTOCOL_VERSION: u16 = 1;
+const NMH_PROTOCOL_VERSION: u16 = 2;
 const MAX_SAS_FAILURES: u8 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,53 +367,89 @@ fn handshake_aad(
     version: u16,
     origin: &str,
     session_id: &str,
-    client_nonce: &[u8; 32],
+    client_nonce_commitment: &[u8; 32],
     server_nonce: &[u8; 32],
 ) -> Transcript {
-    let mut t = Transcript::new("dern/v1/nmh-handshake-aad");
+    let mut t = Transcript::new("dern/v2/nmh-handshake-aad");
     t.append_u64("version", u64::from(version))
         .append_str("origin", origin)
         .append_str("session_id", session_id)
-        .append("client_nonce", client_nonce)
+        .append("client_nonce_commitment", client_nonce_commitment)
         .append("server_nonce", server_nonce);
     t
+}
+
+/// SHA-256 commitment to the client nonce, sent in `Hello` before the agent
+/// picks its own values.
+fn client_nonce_commitment(client_nonce: &[u8; 32]) -> [u8; 32] {
+    let mut t = Transcript::new("dern/v2/nmh-client-nonce-commitment");
+    t.append("client_nonce", client_nonce);
+    Sha256::digest(t.as_bytes()).into()
+}
+
+/// Fields of `Hello` and `ServerHello` that the channel keys and SAS code are
+/// bound to. Each side builds it from the values it sent and received, so a
+/// relay that changes any of them leaves the two sides with different keys and
+/// different codes.
+struct HandshakeTranscript<'a> {
+    version: u16,
+    origin: &'a str,
+    client_nonce_commitment: &'a [u8; 32],
+    client_kem_public_key: &'a [u8],
+    session_id: &'a str,
+    server_nonce: &'a [u8; 32],
+    kem_encapsulation: &'a [u8],
+    kem_ciphertext: &'a [u8],
+    pairing_required: bool,
+}
+
+impl HandshakeTranscript<'_> {
+    /// SHA-256 hash of the transcript.
+    fn hash(&self) -> [u8; 32] {
+        let mut t = Transcript::new("dern/v2/nmh-handshake-transcript");
+        t.append_u64("version", u64::from(self.version))
+            .append_str("origin", self.origin)
+            .append("client_nonce_commitment", self.client_nonce_commitment)
+            .append("client_kem_pub", self.client_kem_public_key)
+            .append_str("session_id", self.session_id)
+            .append("server_nonce", self.server_nonce)
+            .append("kem_enc", self.kem_encapsulation)
+            .append("kem_ct", self.kem_ciphertext)
+            .append_u64("pairing_required", u64::from(self.pairing_required));
+        Sha256::digest(t.as_bytes()).into()
+    }
+}
+
+fn constant_time_equal(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = u8::from(a.len() != b.len());
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn derive_channel_keys(
     session_secret: &[u8; 32],
     client_nonce: &[u8; 32],
-    server_nonce: &[u8; 32],
-    session_id: &str,
-    origin: &str,
+    transcript_hash: &[u8; 32],
 ) -> DerivedChannelKeys {
     let mut salt = Zeroizing::new([0u8; 64]);
     salt[..32].copy_from_slice(client_nonce);
-    salt[32..].copy_from_slice(server_nonce);
+    salt[32..].copy_from_slice(transcript_hash);
     let hk = Hkdf::<Sha256>::new(Some(&*salt), session_secret);
 
-    let mut c2s_info = Transcript::new("dern/v1/nmh-c2s");
-    c2s_info
-        .append_str("session_id", session_id)
-        .append_str("origin", origin);
+    let expand = |label: &str, out: &mut [u8]| {
+        let mut info = Transcript::new(label);
+        info.append("transcript", transcript_hash);
+        hk.expand(info.as_bytes(), out).expect("valid HKDF length");
+    };
+
     let mut c2s = Zeroizing::new([0u8; 32]);
-    hk.expand(c2s_info.as_bytes(), c2s.as_mut())
-        .expect("32 bytes valid");
-
-    let mut s2c_info = Transcript::new("dern/v1/nmh-s2c");
-    s2c_info
-        .append_str("session_id", session_id)
-        .append_str("origin", origin);
+    expand("dern/v2/nmh-c2s", c2s.as_mut());
     let mut s2c = Zeroizing::new([0u8; 32]);
-    hk.expand(s2c_info.as_bytes(), s2c.as_mut())
-        .expect("32 bytes valid");
-
-    let mut sas_info = Transcript::new("dern/v1/nmh-sas");
-    sas_info
-        .append_str("session_id", session_id)
-        .append_str("origin", origin);
+    expand("dern/v2/nmh-s2c", s2c.as_mut());
     let mut sas_bytes = Zeroizing::new([0u8; 4]);
-    hk.expand(sas_info.as_bytes(), sas_bytes.as_mut())
-        .expect("4 bytes valid");
+    expand("dern/v2/nmh-sas", sas_bytes.as_mut());
     let sas_num = u32::from_be_bytes(*sas_bytes) % 1_000_000;
     let sas_code = Zeroizing::new(format!("{sas_num:06}"));
 
@@ -522,7 +567,7 @@ impl PendingNmhClientHandshake {
         let hello = NmhWireMessage::Hello {
             version: NMH_PROTOCOL_VERSION,
             origin: origin.clone(),
-            client_nonce_b64: BASE64_STD.encode(*client_nonce),
+            client_nonce_commitment_b64: BASE64_STD.encode(client_nonce_commitment(&client_nonce)),
             client_kem_pub_b64: BASE64_STD.encode(kem_key.public_key().as_slice()),
         };
         (
@@ -536,8 +581,11 @@ impl PendingNmhClientHandshake {
     }
 
     /// Completes the handshake with the agent's [`NmhWireMessage::ServerHello`]
-    /// and returns an established [`NmhClientSession`].
-    pub fn complete(self, msg: &NmhWireMessage) -> Result<NmhClientSession> {
+    /// and returns an established [`NmhClientSession`] together with the
+    /// [`NmhWireMessage::RevealNonce`] to send next. The agent answers it with
+    /// [`NmhWireMessage::NonceAccepted`] (see
+    /// [`NmhClientSession::accept_nonce_acknowledgement`]).
+    pub fn complete(self, msg: &NmhWireMessage) -> Result<(NmhClientSession, NmhWireMessage)> {
         let NmhWireMessage::ServerHello {
             version,
             session_id,
@@ -572,7 +620,7 @@ impl PendingNmhClientHandshake {
             *version,
             &self.origin,
             session_id,
-            &self.client_nonce,
+            &client_nonce_commitment(&self.client_nonce),
             &server_nonce,
         );
         let plain = self
@@ -582,8 +630,8 @@ impl PendingNmhClientHandshake {
                 b"dern/v1/nmh-handshake",
                 aad.as_bytes(),
                 &Sealed {
-                    enc: Bytes(enc_bytes),
-                    ct: Bytes(ct_bytes),
+                    enc: Bytes(enc_bytes.clone()),
+                    ct: Bytes(ct_bytes.clone()),
                 },
             )
             .map_err(|_| AgentError::Crypto("NMH X-Wing handshake decryption failed".into()))?;
@@ -595,14 +643,24 @@ impl PendingNmhClientHandshake {
             ));
         }
         let session_secret = decode_b64_32(&payload.session_secret_b64, "session_secret")?;
-        let keys = derive_channel_keys(
-            &session_secret,
-            &self.client_nonce,
-            &server_nonce,
+        let transcript_hash = HandshakeTranscript {
+            version: *version,
+            origin: &self.origin,
+            client_nonce_commitment: &client_nonce_commitment(&self.client_nonce),
+            client_kem_public_key: self.kem_key.public_key().as_slice(),
             session_id,
-            &self.origin,
-        );
-        Ok(NmhClientSession {
+            server_nonce: &server_nonce,
+            kem_encapsulation: &enc_bytes,
+            kem_ciphertext: &ct_bytes,
+            pairing_required: *pairing_required,
+        }
+        .hash();
+        let keys = derive_channel_keys(&session_secret, &self.client_nonce, &transcript_hash);
+        let reveal = NmhWireMessage::RevealNonce {
+            session_id: session_id.clone(),
+            client_nonce_b64: BASE64_STD.encode(*self.client_nonce),
+        };
+        let session = NmhClientSession {
             session_id: session_id.clone(),
             origin: self.origin.clone(),
             c2s_key: keys.c2s.clone(),
@@ -611,7 +669,8 @@ impl PendingNmhClientHandshake {
             pairing_required: *pairing_required,
             send_seq: 1,
             recv_seq: 1,
-        })
+        };
+        Ok((session, reveal))
     }
 }
 
@@ -652,6 +711,21 @@ impl NmhClientSession {
     #[must_use]
     pub fn pairing_required(&self) -> bool {
         self.pairing_required
+    }
+
+    /// Checks the agent's reply to [`NmhWireMessage::RevealNonce`].
+    pub fn accept_nonce_acknowledgement(&self, msg: &NmhWireMessage) -> Result<()> {
+        match msg {
+            NmhWireMessage::NonceAccepted { session_id } if *session_id == self.session_id => {
+                Ok(())
+            }
+            NmhWireMessage::Error { code, message } => {
+                Err(AgentError::from_wire(*code, message.clone()))
+            }
+            _ => Err(AgentError::Protocol(
+                "expected NonceAccepted during NMH handshake".into(),
+            )),
+        }
     }
 
     /// Encrypts an [`AgentRequest`] for transmission over Native Messaging.
@@ -714,14 +788,37 @@ impl Drop for NmhClientSession {
 
 impl ZeroizeOnDrop for NmhClientSession {}
 
-/// Established server-side E2E-encrypted Native Messaging session (`dern-agent`
-/// side).
-pub struct NmhServerSession {
-    session_id: String,
-    origin: String,
+/// Agent-side handshake values kept until the browser reveals its nonce.
+struct AwaitingNonceReveal {
+    session_secret: Zeroizing<[u8; 32]>,
+    client_nonce_commitment: [u8; 32],
+    /// Hash of `Hello` and `ServerHello` as the agent sent and received them.
+    transcript_hash: [u8; 32],
+}
+
+/// Channel keys and SAS code, derived once the client nonce is revealed.
+struct EstablishedChannel {
     c2s_key: SymmetricKey,
     s2c_key: SymmetricKey,
     sas_code: String,
+}
+
+impl Drop for EstablishedChannel {
+    fn drop(&mut self) {
+        self.c2s_key.zeroize();
+        self.s2c_key.zeroize();
+        self.sas_code.zeroize();
+    }
+}
+
+/// Server-side E2E-encrypted Native Messaging session (`dern-agent` side). It
+/// carries no keys and no SAS code until the browser has revealed the nonce
+/// it committed to in `Hello`.
+pub struct NmhServerSession {
+    session_id: String,
+    origin: String,
+    awaiting_reveal: Option<AwaitingNonceReveal>,
+    channel: Option<EstablishedChannel>,
     paired: bool,
     failed_sas_attempts: u8,
     created_at: u64,
@@ -732,7 +829,8 @@ pub struct NmhServerSession {
 impl NmhServerSession {
     /// Accepts a client [`NmhWireMessage::Hello`], validates the caller origin
     /// against `allowlist`, seals a fresh session secret to the browser's
-    /// ephemeral X-Wing key, and returns `(session, server_hello)`.
+    /// ephemeral X-Wing key, and returns `(session, server_hello)`. The session
+    /// is usable only after [`Self::accept_nonce_reveal`].
     pub fn accept_hello(
         hello: &NmhWireMessage,
         allowlist: &ExtensionAllowlist,
@@ -742,7 +840,7 @@ impl NmhServerSession {
         let NmhWireMessage::Hello {
             version,
             origin,
-            client_nonce_b64,
+            client_nonce_commitment_b64,
             client_kem_pub_b64,
         } = hello
         else {
@@ -752,11 +850,13 @@ impl NmhServerSession {
         };
         if *version != NMH_PROTOCOL_VERSION {
             return Err(AgentError::Protocol(format!(
-                "unsupported NMH version {version}"
+                "unsupported NMH version {version}: this dern-agent speaks version \
+                 {NMH_PROTOCOL_VERSION}; update the Dern browser extension and dern-agent together"
             )));
         }
         let canonical_origin = validate_extension_origin(origin, allowlist)?;
-        let client_nonce = decode_b64_32(client_nonce_b64, "client_nonce")?;
+        let client_nonce_commitment =
+            *decode_b64_32(client_nonce_commitment_b64, "client_nonce_commitment")?;
         let kem_pub_bytes = BASE64_STD
             .decode(client_kem_pub_b64.as_bytes())
             .map_err(|e| AgentError::Protocol(format!("invalid client_kem_pub base64: {e}")))?;
@@ -775,19 +875,24 @@ impl NmhServerSession {
             *version,
             &canonical_origin,
             &session_id,
-            &client_nonce,
+            &client_nonce_commitment,
             &server_nonce,
         );
         let sealed = client_kem_pub
             .seal(b"dern/v1/nmh-handshake", aad.as_bytes(), &payload_json)
             .map_err(|e| AgentError::Crypto(format!("X-Wing seal failed: {e}")))?;
-        let keys = derive_channel_keys(
-            &session_secret,
-            &client_nonce,
-            &server_nonce,
-            &session_id,
-            &canonical_origin,
-        );
+        let transcript_hash = HandshakeTranscript {
+            version: NMH_PROTOCOL_VERSION,
+            origin: &canonical_origin,
+            client_nonce_commitment: &client_nonce_commitment,
+            client_kem_public_key: client_kem_pub.as_slice(),
+            session_id: &session_id,
+            server_nonce: &server_nonce,
+            kem_encapsulation: sealed.enc.as_slice(),
+            kem_ciphertext: sealed.ct.as_slice(),
+            pairing_required: require_pairing,
+        }
+        .hash();
         let server_hello = NmhWireMessage::ServerHello {
             version: NMH_PROTOCOL_VERSION,
             session_id: session_id.clone(),
@@ -799,9 +904,12 @@ impl NmhServerSession {
         let session = Self {
             session_id,
             origin: canonical_origin,
-            c2s_key: keys.c2s.clone(),
-            s2c_key: keys.s2c.clone(),
-            sas_code: (*keys.sas_code).clone(),
+            awaiting_reveal: Some(AwaitingNonceReveal {
+                session_secret,
+                client_nonce_commitment,
+                transcript_hash,
+            }),
+            channel: None,
             paired: !require_pairing,
             failed_sas_attempts: 0,
             created_at: now_secs,
@@ -809,6 +917,60 @@ impl NmhServerSession {
             send_seq: 1,
         };
         Ok((session, server_hello))
+    }
+
+    /// Checks the browser's [`NmhWireMessage::RevealNonce`] against the
+    /// commitment from `Hello`, derives the channel keys and SAS code, and
+    /// returns the [`NmhWireMessage::NonceAccepted`] reply. A session accepts
+    /// one reveal only.
+    pub fn accept_nonce_reveal(&mut self, msg: &NmhWireMessage) -> Result<NmhWireMessage> {
+        let NmhWireMessage::RevealNonce {
+            session_id,
+            client_nonce_b64,
+        } = msg
+        else {
+            return Err(AgentError::Protocol(
+                "expected RevealNonce during NMH handshake".into(),
+            ));
+        };
+        if *session_id != self.session_id {
+            return Err(AgentError::Unauthorized(
+                "NMH reveal session_id mismatch".into(),
+            ));
+        }
+        let Some(awaiting) = self.awaiting_reveal.take() else {
+            return Err(AgentError::Protocol(
+                "NMH client nonce has already been revealed".into(),
+            ));
+        };
+        let client_nonce = decode_b64_32(client_nonce_b64, "client_nonce")?;
+        if !constant_time_equal(
+            &client_nonce_commitment(&client_nonce),
+            &awaiting.client_nonce_commitment,
+        ) {
+            return Err(AgentError::Crypto(
+                "NMH client nonce does not match its commitment".into(),
+            ));
+        }
+        let keys = derive_channel_keys(
+            &awaiting.session_secret,
+            &client_nonce,
+            &awaiting.transcript_hash,
+        );
+        self.channel = Some(EstablishedChannel {
+            c2s_key: keys.c2s.clone(),
+            s2c_key: keys.s2c.clone(),
+            sas_code: (*keys.sas_code).clone(),
+        });
+        Ok(NmhWireMessage::NonceAccepted {
+            session_id: self.session_id.clone(),
+        })
+    }
+
+    fn established(&self) -> Result<&EstablishedChannel> {
+        self.channel.as_ref().ok_or_else(|| {
+            AgentError::Protocol("NMH handshake incomplete: client nonce not revealed".into())
+        })
     }
 
     /// Unique session identifier.
@@ -823,10 +985,13 @@ impl NmhServerSession {
         &self.origin
     }
 
-    /// 6-digit Short Authentication String (SAS) code for user verification.
+    /// 6-digit Short Authentication String (SAS) code for user verification,
+    /// or `None` until the browser has revealed its nonce.
     #[must_use]
-    pub fn sas_code(&self) -> &str {
-        &self.sas_code
+    pub fn sas_code(&self) -> Option<&str> {
+        self.channel
+            .as_ref()
+            .map(|channel| channel.sas_code.as_str())
     }
 
     /// Creation time in Unix seconds.
@@ -835,15 +1000,17 @@ impl NmhServerSession {
         self.created_at
     }
 
-    /// Whether SAS pairing has been confirmed for this session.
+    /// Whether the handshake is complete and SAS pairing has been confirmed
+    /// (or was not required) for this session.
     #[must_use]
     pub fn is_paired(&self) -> bool {
-        self.paired
+        self.paired && self.channel.is_some()
     }
 
     /// Verifies and confirms the 6-digit SAS pairing code. Rejects after
     /// repeated failed attempts.
     pub fn confirm_pairing(&mut self, entered_code: &str) -> Result<()> {
+        let expected = Zeroizing::new(self.established()?.sas_code.as_bytes().to_vec());
         if self.paired {
             return Ok(());
         }
@@ -853,13 +1020,7 @@ impl NmhServerSession {
             ));
         }
         let cleaned = entered_code.trim();
-        let expected = self.sas_code.as_bytes();
-        let actual = cleaned.as_bytes();
-        let mut diff = u8::from(expected.len() != actual.len());
-        for (a, b) in expected.iter().zip(actual.iter()) {
-            diff |= a ^ b;
-        }
-        if diff != 0 {
+        if !constant_time_equal(&expected, cleaned.as_bytes()) {
             self.failed_sas_attempts = self.failed_sas_attempts.saturating_add(1);
             return Err(AgentError::Unauthorized(
                 "NMH pairing SAS code does not match".into(),
@@ -874,7 +1035,7 @@ impl NmhServerSession {
     /// [`AgentRequest::Status`] with [`AgentError::PairingRequired`].
     pub fn open_request(&mut self, msg: &NmhWireMessage) -> Result<AgentRequest> {
         let req: AgentRequest = open_wire_frame(
-            &self.c2s_key,
+            &self.established()?.c2s_key,
             &self.session_id,
             &self.origin,
             Direction::ClientToServer,
@@ -898,7 +1059,7 @@ impl NmhServerSession {
     pub fn seal_response(&mut self, resp: &AgentResponse) -> Result<NmhWireMessage> {
         let seq = self.send_seq;
         let frame = seal_wire_frame(
-            &self.s2c_key,
+            &self.established()?.s2c_key,
             &self.session_id,
             &self.origin,
             Direction::ServerToClient,
@@ -917,9 +1078,9 @@ impl Zeroize for NmhServerSession {
     fn zeroize(&mut self) {
         self.session_id.zeroize();
         self.origin.zeroize();
-        self.c2s_key.zeroize();
-        self.s2c_key.zeroize();
-        self.sas_code.zeroize();
+        // Dropping these zeroizes their secrets.
+        self.awaiting_reveal = None;
+        self.channel = None;
         self.paired.zeroize();
         self.failed_sas_attempts.zeroize();
         self.created_at.zeroize();
@@ -961,7 +1122,12 @@ where
         let reply: NmhWireMessage = read_nmh_frame(&mut reader)
             .await?
             .ok_or_else(|| AgentError::Protocol("EOF waiting for ServerHello".into()))?;
-        let session = pending.complete(&reply)?;
+        let (session, reveal) = pending.complete(&reply)?;
+        write_nmh_frame(&mut writer, &reveal).await?;
+        let acknowledgement: NmhWireMessage = read_nmh_frame(&mut reader)
+            .await?
+            .ok_or_else(|| AgentError::Protocol("EOF waiting for NonceAccepted".into()))?;
+        session.accept_nonce_acknowledgement(&acknowledgement)?;
         Ok(Self {
             reader,
             writer,
@@ -1010,7 +1176,7 @@ where
         let hello: NmhWireMessage = read_nmh_frame(&mut reader)
             .await?
             .ok_or_else(|| AgentError::Protocol("EOF waiting for Hello".into()))?;
-        let (session, server_hello) =
+        let (mut session, server_hello) =
             match NmhServerSession::accept_hello(&hello, allowlist, require_pairing, now_secs) {
                 Ok(ok) => ok,
                 Err(e) => {
@@ -1026,6 +1192,24 @@ where
                 }
             };
         write_nmh_frame(&mut writer, &server_hello).await?;
+        let reveal: NmhWireMessage = read_nmh_frame(&mut reader)
+            .await?
+            .ok_or_else(|| AgentError::Protocol("EOF waiting for RevealNonce".into()))?;
+        let acknowledgement = match session.accept_nonce_reveal(&reveal) {
+            Ok(acknowledgement) => acknowledgement,
+            Err(e) => {
+                let _ = write_nmh_frame(
+                    &mut writer,
+                    &NmhWireMessage::Error {
+                        code: e.code(),
+                        message: e.to_string(),
+                    },
+                )
+                .await;
+                return Err(e);
+            }
+        };
+        write_nmh_frame(&mut writer, &acknowledgement).await?;
         Ok(Self {
             reader,
             writer,
@@ -1036,7 +1220,7 @@ where
     /// Returns the 6-digit SAS code for this session.
     #[must_use]
     pub fn sas_code(&self) -> &str {
-        self.session.sas_code()
+        self.session.sas_code().unwrap_or_default()
     }
 
     /// Confirms the 6-digit SAS pairing code.
@@ -1068,5 +1252,147 @@ where
     pub async fn send_response(&mut self, resp: &AgentResponse) -> Result<()> {
         let wire_resp = self.session.seal_response(resp)?;
         write_nmh_frame(&mut self.writer, &wire_resp).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins the commitment bytes; `apps/extension/tests/crypto.nmh.test.ts`
+    /// checks the same answer so both sides stay compatible.
+    #[test]
+    fn client_nonce_commitment_known_answer() {
+        assert_eq!(
+            hex(&client_nonce_commitment(&[0x42; 32])),
+            "8d16bf6bdd01cf57cd5d75fb4fbaa6f6f66455b8dc93b88fa6b0b7922409a145"
+        );
+    }
+
+    /// Pins the transcript hash, channel key and SAS code for fixed inputs;
+    /// `apps/extension/tests/crypto.nmh.test.ts` checks the same answers.
+    #[test]
+    fn channel_key_derivation_known_answer() {
+        let transcript_hash = HandshakeTranscript {
+            version: 2,
+            origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+            client_nonce_commitment: &[0x01; 32],
+            client_kem_public_key: &[0x02; 8],
+            session_id: "0123456789abcdef0123456789abcdef",
+            server_nonce: &[0x03; 32],
+            kem_encapsulation: &[0x04; 8],
+            kem_ciphertext: &[0x05; 8],
+            pairing_required: true,
+        }
+        .hash();
+        let keys = derive_channel_keys(&[0x11; 32], &[0x22; 32], &transcript_hash);
+        assert_eq!(
+            hex(&transcript_hash),
+            "5a82da49d067a4e809062a2023ab3b370229db1cd7bab4cf263e6850d415ee56"
+        );
+        assert_eq!(
+            hex(keys.c2s.expose()),
+            "3a680afc4641283d8f6104517baa48188748d456d1cddd67756b5cf43345270f"
+        );
+        assert_eq!(&*keys.sas_code, "489693");
+    }
+
+    /// An extension that predates the nonce commitment gets a clear version
+    /// error rather than a JSON parse failure.
+    #[test]
+    fn version_one_hello_is_refused_with_an_update_hint() {
+        let origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+        let allowlist = ExtensionAllowlist::new([origin]).unwrap();
+        let hello: NmhWireMessage = serde_json::from_value(serde_json::json!({
+            "type": "hello",
+            "version": 1,
+            "origin": origin,
+            "client_nonce_b64": BASE64_STD.encode([0u8; 32]),
+            "client_kem_pub_b64": BASE64_STD.encode(KemKey::generate().public_key().as_slice()),
+        }))
+        .unwrap();
+        let Err(AgentError::Protocol(message)) =
+            NmhServerSession::accept_hello(&hello, &allowlist, true, 0)
+        else {
+            panic!("expected a protocol error");
+        };
+        assert!(message.contains("update the Dern browser extension"));
+    }
+
+    /// A relay that swaps the browser's X-Wing key, opens the session secret
+    /// with its own key and seals it again to the browser's key (with the same
+    /// AAD, which it can compute) leaves the two sides with different
+    /// transcripts, so their keys and SAS codes differ.
+    #[test]
+    fn relay_that_swaps_the_kem_key_gets_different_codes() {
+        let origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+        let allowlist = ExtensionAllowlist::new([origin]).unwrap();
+        let (pending, hello) = PendingNmhClientHandshake::initiate(origin);
+        let NmhWireMessage::Hello {
+            version,
+            origin: hello_origin,
+            client_nonce_commitment_b64,
+            client_kem_pub_b64,
+        } = hello
+        else {
+            panic!("expected Hello");
+        };
+
+        let relay_key = KemKey::generate();
+        let relayed_hello = NmhWireMessage::Hello {
+            version,
+            origin: hello_origin,
+            client_nonce_commitment_b64: client_nonce_commitment_b64.clone(),
+            client_kem_pub_b64: BASE64_STD.encode(relay_key.public_key().as_slice()),
+        };
+        let (mut server, server_hello) =
+            NmhServerSession::accept_hello(&relayed_hello, &allowlist, false, 0).unwrap();
+        let NmhWireMessage::ServerHello {
+            version,
+            session_id,
+            server_nonce_b64,
+            kem_enc_b64,
+            kem_ct_b64,
+            pairing_required,
+        } = server_hello
+        else {
+            panic!("expected ServerHello");
+        };
+
+        let commitment = decode_b64_32(&client_nonce_commitment_b64, "commitment").unwrap();
+        let server_nonce = decode_b64_32(&server_nonce_b64, "server_nonce").unwrap();
+        let aad = handshake_aad(version, origin, &session_id, &commitment, &server_nonce);
+        let payload = relay_key
+            .open(
+                "relay",
+                b"dern/v1/nmh-handshake",
+                aad.as_bytes(),
+                &Sealed {
+                    enc: Bytes(BASE64_STD.decode(kem_enc_b64).unwrap()),
+                    ct: Bytes(BASE64_STD.decode(kem_ct_b64).unwrap()),
+                },
+            )
+            .unwrap();
+        let client_key =
+            KemPublicKey::from_bytes(&Bytes(BASE64_STD.decode(client_kem_pub_b64).unwrap()))
+                .unwrap();
+        let resealed = client_key
+            .seal(b"dern/v1/nmh-handshake", aad.as_bytes(), &payload)
+            .unwrap();
+        let forged_server_hello = NmhWireMessage::ServerHello {
+            version,
+            session_id,
+            server_nonce_b64,
+            kem_enc_b64: BASE64_STD.encode(resealed.enc.as_slice()),
+            kem_ct_b64: BASE64_STD.encode(resealed.ct.as_slice()),
+            pairing_required,
+        };
+
+        // Before the fix both sides derived the same keys here.
+        let (mut client, reveal) = pending.complete(&forged_server_hello).unwrap();
+        server.accept_nonce_reveal(&reveal).unwrap();
+        assert_ne!(server.sas_code(), Some(client.sas_code()));
+        let request = client.seal_request(&AgentRequest::Status).unwrap();
+        assert!(server.open_request(&request).is_err());
     }
 }

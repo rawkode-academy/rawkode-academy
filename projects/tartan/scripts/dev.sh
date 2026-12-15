@@ -16,7 +16,7 @@
 # run the Astro dev server on exactly that port (`npm --prefix web run dev`); sign-in works only
 # through it. scripts/demo.sh starts everything, the web interface included.
 #
-# The extension modules (tartan.rawkode.academy/types, Issues and Kanban) are built and published
+# The extension modules (tartan.rawkode.academy/types, Issues, Kanban and OpenSpec) are built and published
 # to the source registry, and the forge's deployment configuration (.dev/forge.cue) lists them,
 # so the forge copies them into its registry at startup. A module version already in the source
 # registry is not published again: bump its version, or delete .dev, to pick up changes.
@@ -130,8 +130,8 @@ publish() {
 }
 
 modules=()
-modules+=("$(publish "$root/cue/types" v0.2.0)")
-for extension in issues kanban; do
+modules+=("$(publish "$root/cue/types" v0.2.1)")
+for extension in issues kanban openspec reviews delivery; do
 	dir="$("$root/scripts/build-extension.sh" "$root/extensions/$extension" "$state/modules/$extension")"
 	modules+=("$(publish "$dir" "v$(jq -r .version "$dir/tartan.json")")")
 done

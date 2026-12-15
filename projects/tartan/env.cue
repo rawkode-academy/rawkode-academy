@@ -11,7 +11,9 @@ schema.#Project
 // Tartan: a Git forge configured as code, extended with WebAssembly. Tasks run
 // in this directory's flake.nix dev shell (rustup, node, cue, wasm-tools,
 // protoc, rustfs, rclone and the CNCF registry).
-name: "tartan"
+name:        "tartan"
+displayName: "Tartan"
+group:       "Applications"
 
 let _t = tasks
 
@@ -65,11 +67,11 @@ tasks: {
 		env:         _env
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
-			for extension in issues kanban fixture; do
+			for extension in issues kanban openspec reviews delivery fixture; do
 			  (cd "extensions/$extension" && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
 			done
 			"""]
-		inputs: ["extensions/**", "rust-toolchain.toml"]
+		inputs: ["extensions/**", "sdk/**", "wit/**", "rust-toolchain.toml"]
 	}
 
 	web: schema.#Task & {
@@ -85,7 +87,7 @@ tasks: {
 			npm test
 			npm run build
 			"""]
-		inputs: ["web/**", "extensions/**", "scripts/**"]
+		inputs: ["web/**", "extensions/**", "sdk/**", "wit/**", "scripts/**"]
 	}
 
 	docs: schema.#Task & {
@@ -114,7 +116,7 @@ tasks: {
 			fi
 			WALGIT_BIN="$bin" scripts/e2e.sh || { \(_engineLogs); exit 1; }
 			"""]
-		inputs: list.Concat([_rust, ["extensions/**", "dev/**", "web/**"]])
+		inputs: list.Concat([_rust, ["extensions/**", "sdk/**", "wit/**", "dev/**", "web/**"]])
 	}
 
 }

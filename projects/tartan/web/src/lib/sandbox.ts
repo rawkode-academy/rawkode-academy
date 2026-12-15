@@ -483,6 +483,23 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		if (extSeg === "activity" && extension === undefined) return json(200, answerActivity(SAMPLE_ACCOUNTS.alice, url.searchParams));
 		if (extSeg === "signatures") return json(200, repoEntry.branches);
 		if (extSeg === "config" && extension === "status") return json(200, repoEntry.config);
+		if (extSeg === "commits" && extension && call === "impact" && method === "GET") {
+			const projects = [...(repoEntry.projects ?? [])].sort((a, b) => b.root.length - a.root.length);
+			const detail = answerCode(["commit", extension], url.searchParams) as import("./code.ts").CommitDetail;
+			const groups = new Map<string, string[]>();
+			for (const { path } of detail.stats) {
+				const owner = projects.find((p) => !p.root || path.startsWith(`${p.root}/`))?.name ?? "";
+				const files = groups.get(owner) ?? [];
+				files.push(path);
+				groups.set(owner, files);
+			}
+			const sample = (paths: string[] = []) => ({ count: paths.length, paths: paths.slice(0, 10) });
+			return json(200, {
+				sha: extension, projectMapCommit: projects[0]?.sha, changedPaths: detail.stats.length,
+				projects: projects.filter((p) => groups.has(p.name)).map((p) => ({ ...p, files: sample(groups.get(p.name)) })),
+				unassigned: sample(groups.get("")),
+			});
+		}
 		if (extSeg === "commits" && extension !== undefined && call === "signature") {
 			const result = repoEntry.commits.get(extension);
 			if (!result) throw notFound(`commit ${extension}`);
@@ -588,7 +605,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 
 const DAY = 86_400_000;
 
-/** An org `acme` with a repository `api` that installs Issues, Kanban and the fixture, and some issues. */
+/** An org `acme` with a repository `api` that installs Issues, Kanban, OpenSpec and the fixture, and some issues. */
 export const sampleState = (): SandboxState => {
 	const properties: (PropertyDef & { default?: PropertyValue })[] = [
 		{
@@ -668,6 +685,7 @@ export const sampleState = (): SandboxState => {
 	];
 	const issuesId = "issues.tartan.rawkode.academy";
 	const kanbanId = "kanban.tartan.rawkode.academy";
+	const deliveryId = "delivery.tartan.rawkode.academy";
 	const authors = [SAMPLE_ACCOUNTS.alice, SAMPLE_ACCOUNTS.bob];
 	const calls: SeedCall[] = seed.map(([title, project, values], index) => ({
 		extension: issuesId,
@@ -708,6 +726,13 @@ export const sampleState = (): SandboxState => {
 			calls.push({ extension: issuesId, tool: "close", args: { number: index + 1 }, as: SAMPLE_ACCOUNTS.alice, at: base + index * DAY + 7_200_000 });
 		}
 	});
+	calls.push({
+		extension: deliveryId,
+		tool: "plan",
+		args: { number: 2, version: 1, priority: "urgent", milestone: "Board launch", blocker: "Waiting for a migration plan" },
+		as: SAMPLE_ACCOUNTS.alice,
+		at: base + 7 * DAY,
+	});
 	// Issues' settings are its typed properties; Kanban's boards name them as Kanban's CUE
 	// module expands them (a property reference carries its definition).
 	const settings = Object.fromEntries(properties.map(({ name, ...def }) => [name, def]));
@@ -736,7 +761,10 @@ export const sampleState = (): SandboxState => {
 		installs: [
 			{ extension: issuesId, settings: { properties: settings } },
 			{ extension: kanbanId, settings: { boards } },
+			{ extension: "openspec.tartan.rawkode.academy" },
 			{ extension: "tartan.fixture" },
+			{ extension: "reviews.tartan.rawkode.academy" },
+			{ extension: deliveryId },
 		],
 		seed: calls,
 		// The fixture records the repository's ref events: one per sample branch.

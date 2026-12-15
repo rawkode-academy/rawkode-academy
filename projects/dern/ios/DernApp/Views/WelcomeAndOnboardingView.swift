@@ -384,7 +384,7 @@ private struct SetupProgressSheet: View {
                     if let signInURL = model.setupProgress.signInURL,
                        model.setupProgress.ticket == nil && model.setupProgress.pairingCode == nil {
                         Button("Open Sign-In Page Again") {
-                            model.oauthController.openAuthSession(urlString: signInURL)
+                            model.openSignInPage(signInURL)
                         }
                         .buttonStyle(.bordered)
                     }
@@ -396,7 +396,7 @@ private struct SetupProgressSheet: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         Button {
-                            ClipboardManager.shared.copy(ticket, sensitive: true)
+                            AppClipboard.manager.copy(ticket, sensitive: true)
                         } label: {
                             Label("Copy Pairing Ticket", systemImage: "doc.on.doc")
                         }
@@ -499,7 +499,7 @@ struct ResetPdsDataSheet: View {
                     summary: preview,
                     wipeLocal: false,
                     busy: model.busy,
-                    onConfirm: { did in
+                    onConfirm: { did, _ in
                         model.purgePdsWithSignIn(confirmDid: did)
                     },
                     onDismiss: {

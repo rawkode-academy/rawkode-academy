@@ -140,8 +140,7 @@ where
     let dismissals = engine
         .sync_account_index()
         .await
-        .map(|idx| idx.watchtower_dismissals)
-        .unwrap_or_default();
+        .map_or_default(|idx| idx.watchtower_dismissals);
 
     let input = WatchtowerInput {
         vaults: vault_inputs,

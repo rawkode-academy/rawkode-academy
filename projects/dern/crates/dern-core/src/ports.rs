@@ -64,8 +64,12 @@ pub trait Publisher: Send + Sync {
     fn did(&self) -> &str;
     /// Publishes the root record.
     async fn publish_root(&self, record: &RootRecord) -> Result<()>;
-    /// Publishes a signed root and account key rotation record.
+    /// Publishes a signed root and account key rotation record at
+    /// [`RootRotationRecord::rkey`], create-only: never replaces a record.
     async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()>;
+    /// Deletes a rotation record this account published that never took
+    /// effect, at its key and at the key older versions used.
+    async fn withdraw_root_rotation(&self, record: &RootRotationRecord) -> Result<()>;
     /// Publishes a device certificate.
     async fn publish_device(&self, record: &DeviceRecord) -> Result<()>;
     /// Publishes a revocation.
@@ -222,6 +226,7 @@ pub trait VaultTransport: Send + Sync {
         &self,
         vault: &VaultRef,
         repo_did: &str,
+        remote_rev: Option<&str>,
         cursor: Option<&SyncCursor>,
     ) -> Result<RepoDelta>;
     /// Fetches every writer's records. A repo whose host reports the same
@@ -590,6 +595,9 @@ pub trait PinStore: Send + Sync {
 /// Anti-rollback high-water marks and remembered device revocations.
 #[async_trait]
 pub trait RollbackStore: Send + Sync {
+    /// Accept only extensions of the last signed recovery set seen for this root.
+    /// Each digest covers an ordered prefix, including the new head.
+    async fn observe_recovery(&self, root: &str, prefixes: &[[u8; 32]]) -> Result<()>;
     /// Newest accepted version of each item of a vault.
     async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>>;
     /// Records the newest accepted versions of a vault's items.
@@ -602,6 +610,19 @@ pub trait RollbackStore: Send + Sync {
     async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>>;
     /// Records the accepted membership log head.
     async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()>;
+    /// Head of the audit log last verified for a vault: `seq` and entry hash.
+    async fn audit_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>>;
+    /// Records a verified audit log head. A lower `seq` than the one stored
+    /// is ignored; an equal one replaces it, since a fork at the head may
+    /// resolve the other way once both branches are seen.
+    async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()>;
+    /// Replaces the stored audit head, even with a lower `seq`, or forgets
+    /// it with `None`. Only for an operator accepting a reported deletion.
+    async fn replace_audit_high_water(
+        &self,
+        vault: &VaultRef,
+        head: Option<(u64, [u8; 32])>,
+    ) -> Result<()>;
     /// Device revocations seen for an account, kept even if the PDS later
     /// hides them.
     async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>>;
@@ -613,7 +634,9 @@ pub trait RollbackStore: Send + Sync {
 /// the encrypted local search/autofill item index.
 #[async_trait]
 pub trait VaultCacheStore: Send + Sync {
-    /// Stores a vault snapshot for offline use.
+    /// Stores a vault snapshot for offline use. Fails with
+    /// [`crate::Error::TravelModeActive`], writing nothing, when Travel Mode
+    /// as stored at the time of the write excludes the vault.
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()>;
     /// Loads the cached snapshot of a vault.
     async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>>;
@@ -630,6 +653,7 @@ pub trait VaultCacheStore: Send + Sync {
     async fn known_vaults(&self) -> Result<Vec<VaultRef>>;
     /// Reconciles the normalized search/autofill index for `vault`: upserts
     /// `items` and removes entries for `vault` that are no longer in `items`.
+    /// Fails, writing nothing, when Travel Mode excludes `vault`.
     async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()>;
     /// Removes a single item from `vault`'s normalized index.
     async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()>;
@@ -644,6 +668,7 @@ pub trait VaultCacheStore: Send + Sync {
         include_trashed: bool,
     ) -> Result<Vec<IndexedItemMeta>>;
     /// Saves the incremental delta sync cursor for `(cursor.vault, cursor.repo_did)`.
+    /// Fails, writing nothing, when Travel Mode excludes the vault.
     async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()>;
     /// Loads the saved incremental delta sync cursor for `(vault, repo_did)`.
     async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>>;
@@ -653,6 +678,7 @@ pub trait VaultCacheStore: Send + Sync {
 #[async_trait]
 pub trait OutboxStore: Send + Sync {
     /// Enqueues (or updates by `entry.id`) an offline item write in the outbox.
+    /// Fails, writing nothing, when Travel Mode excludes `entry.vault`.
     async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()>;
     /// Lists unsynced pending writes in FIFO order, optionally filtered by `vault`.
     async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>>;
@@ -666,6 +692,7 @@ pub trait OutboxStore: Send + Sync {
 #[async_trait]
 pub trait RotationStore: Send + Sync {
     /// Persists the current state of an in-progress key rotation for `vault`.
+    /// Fails, writing nothing, when Travel Mode excludes `vault`.
     async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()>;
     /// Loads an interrupted key rotation for `vault`, if any.
     async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>>;

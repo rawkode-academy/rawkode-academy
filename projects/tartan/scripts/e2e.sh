@@ -92,13 +92,19 @@ export CUE_REGISTRY="127.0.0.1:$(free_port)+insecure"
 export CUE_CACHE_DIR="$work/cue-cache"
 
 # Extensions: their own checks and tests, then their module directories for the host's tests.
-for extension in issues kanban; do
+for extension in issues kanban openspec reviews delivery; do
 	(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
 done
 TARTAN_ISSUES_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/issues" "$root/.dev/packages/issues")"
 export TARTAN_ISSUES_PACKAGE
 TARTAN_KANBAN_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/kanban" "$root/.dev/packages/kanban")"
 export TARTAN_KANBAN_PACKAGE
+TARTAN_OPENSPEC_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/openspec" "$root/.dev/packages/openspec")"
+export TARTAN_OPENSPEC_PACKAGE
+TARTAN_REVIEWS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/reviews" "$root/.dev/packages/reviews")"
+export TARTAN_REVIEWS_PACKAGE
+TARTAN_DELIVERY_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/delivery" "$root/.dev/packages/delivery")"
+export TARTAN_DELIVERY_PACKAGE
 TARTAN_FIXTURE_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/fixture" "$root/.dev/packages/fixture")"
 export TARTAN_FIXTURE_PACKAGE
 
@@ -111,12 +117,12 @@ publish_module() {
 	(cd "$dir" && CUE_REGISTRY="$TARTAN_MODULE_SOURCE+insecure" "$CUE_BIN" mod publish "$version" >/dev/null)
 	echo "$path@$version"
 }
-extension_modules=("$(publish_module "$root/cue/types" v0.2.0)")
+extension_modules=("$(publish_module "$root/cue/types" v0.2.1)")
 for dir in "$TARTAN_ISSUES_PACKAGE" "$TARTAN_KANBAN_PACKAGE"; do
 	extension_modules+=("$(publish_module "$dir" "v$(jq -r .version "$dir/tartan.json")")")
 done
 export TARTAN_EXTENSION_MODULES="${extension_modules[*]}"
-# The last v0.1.0 of the types module, kept as a fixture beside v0.2.0 so configurations written
+# The last v0.1.0 of the types module, kept as a fixture beside v0.2.1 so configurations written
 # for it stay testable; it is not in TARTAN_EXTENSION_MODULES, whose modules a test repository
 # depends on all at once.
 TARTAN_TYPES_V0_1_MODULE="$(publish_module "$root/cue/types/testdata/v0.1.0" v0.1.0)"
@@ -132,6 +138,7 @@ cargo test -p tartan --features dev-identity --test extensions -- --include-igno
 cargo test -p tartan --features dev-identity --test subscriptions -- --include-ignored
 cargo test -p tartan --features dev-identity --test kanban -- --include-ignored
 cargo test -p tartan --features dev-identity --test projects -- --include-ignored
+cargo test -p tartan --features dev-identity --test delivery -- --include-ignored
 
 # The full stack: RustFS, walgit, the git CLI and, for signing, `tt` against tartan-devnet.
 cargo test -p tartan --features dev-identity --test git -- --include-ignored

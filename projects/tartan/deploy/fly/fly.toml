@@ -22,6 +22,8 @@ strategy = "immediate"
 TARTAN_PUBLIC_URL = "https://code.rawkode.academy"
 TARTAN_CONFIG = "/etc/tartan/forge.cue"
 TARTAN_OAUTH_KEYS_FILE = "/var/lib/tartan/oauth-keys.json"
+# Stable callbacks of ChatGPT and Claude (claude.ai and claude.com) for OAuth servers that identify the issuer (RFC 9207).
+TARTAN_MCP_REDIRECT_URI = "https://chatgpt.com/connector_platform_oauth_redirect,https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback"
 # The engine cluster, over Fly's private network; any instance serves.
 RIVET_ENDPOINT = "http://rawkode-academy-tartan-engine.internal:6420"
 # Fly's proxy reaches the Machine from its private ranges.
@@ -35,7 +37,7 @@ WALGIT__CACHE__MAX_BYTES = "2GiB"
 # The deployment configuration (package forge), shared with the cluster deployment.
 [[files]]
 guest_path = "/etc/tartan/forge.cue"
-local_path = "../../gitops/forge.cue"
+local_path = "forge.cue"
 
 [http_service]
 internal_port = 8080
@@ -52,7 +54,6 @@ timeout = "5s"
 grace_period = "120s"
 
 [[vm]]
-size = "shared-cpu-1x"
-# walgit, the forge and an import's git push share the Machine: a 150 MB repository took more
-# than 1 GB between them.
-memory = "2gb"
+# Give the HTTP gateway and walgit dedicated CPU capacity while Git work is running.
+size = "performance-2x"
+memory = "4gb"

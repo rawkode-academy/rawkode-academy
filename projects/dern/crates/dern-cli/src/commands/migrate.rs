@@ -14,13 +14,13 @@ use dern_core::records::Argon2Params;
 use dern_core::vault::VaultRef;
 use dern_import::{
     ApplyOptions, BackupOptions, ConflictReason, DotEnvMode, DuplicatePolicy, ExistingItemSummary,
-    ImportBatch, ImportLimits, ImportPreview, ImportSource, ImportedVault, KdbxCredentials,
-    PLAINTEXT_EXPORT_WARNING, apply_import, build_preview, collect_engine_batch, export_backup,
-    export_plaintext_csv_authorized, export_plaintext_json_authorized, import_1password_csv,
-    import_1pux_with_limits, import_apple_passwords_csv, import_backup_with_limits,
-    import_bitwarden_csv, import_bitwarden_json, import_browser_csv, import_chrome_csv,
-    import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv, import_json_secrets,
-    import_kdbx_with_limits,
+    ImportBatch, ImportLimits, ImportPreview, ImportSource, ImportWarning, ImportedVault,
+    KdbxCredentials, PLAINTEXT_EXPORT_WARNING, PlaintextCsvMode, apply_import, build_preview,
+    collect_engine_batch, export_backup, export_plaintext_csv_authorized,
+    export_plaintext_json_authorized, import_1password_csv, import_1pux_with_limits,
+    import_apple_passwords_csv, import_backup_with_limits, import_bitwarden_csv,
+    import_bitwarden_json, import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv,
+    import_edge_csv, import_firefox_csv, import_json_secrets, import_kdbx_with_limits, plan_import,
 };
 use dern_store::sealed_scheme;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -134,9 +134,11 @@ pub struct ImportArgs {
     /// Override or target vault name for imported items.
     #[arg(long)]
     pub vault: Option<String>,
-    /// Approve one existing destination by exact at:space reference.
+    /// Approve an existing destination by exact at:space reference. Give
+    /// `REF` alone for a single-vault import, or `SOURCE=REF` (repeatable) to
+    /// send the source vault named `SOURCE` to `REF`.
     #[arg(long)]
-    pub destination: Option<String>,
+    pub destination: Vec<String>,
     /// Approve disclosure to other members of that exact destination.
     #[arg(long, requires = "destination", conflicts_with = "personal")]
     pub allow_shared: bool,
@@ -178,6 +180,13 @@ pub struct ExportArgs {
     /// Explicitly acknowledge the risk of unencrypted export (`plaintext-csv`, `plaintext-json`, or `cxf`).
     #[arg(long = "acknowledge-plaintext-risk", alias = "acknowledge-risk")]
     pub acknowledge_plaintext_risk: bool,
+    /// For `plaintext-csv`, write every cell exactly as stored so another
+    /// password manager re-imports the same values. By default every cell
+    /// (passwords included) that a spreadsheet would run as a formula gets a
+    /// leading single quote; with `--exact` the file must not be opened in a
+    /// spreadsheet.
+    #[arg(long)]
+    pub exact: bool,
 }
 
 fn read_file_bytes_bounded(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -433,6 +442,41 @@ pub fn parse_import_batch(
     Ok(batch)
 }
 
+/// Renames source vault `source` to `target_vault`, merging it into a vault
+/// already carrying that name.
+fn rename_batch_vault(batch: &mut ImportBatch, source: &str, target_vault: &str) -> Result<()> {
+    let pos = batch
+        .vaults
+        .iter()
+        .position(|v| v.name == source)
+        .or_else(|| {
+            batch
+                .vaults
+                .iter()
+                .position(|v| v.name.eq_ignore_ascii_case(source))
+        })
+        .with_context(|| {
+            format!(
+                "--destination names source vault {:?}, which is not in the import",
+                sanitize_terminal(source)
+            )
+        })?;
+    let mut moved = batch.vaults.remove(pos);
+    for item in &mut moved.items {
+        target_vault.clone_into(&mut item.vault_name);
+    }
+    if let Some(existing) = batch.vaults.iter_mut().find(|v| v.name == target_vault) {
+        if existing.config.is_none() {
+            existing.config = moved.config.take();
+        }
+        existing.items.append(&mut moved.items);
+    } else {
+        target_vault.clone_into(&mut moved.name);
+        batch.vaults.push(moved);
+    }
+    Ok(())
+}
+
 fn remap_batch_vault(batch: &mut ImportBatch, target_vault: &str) {
     let mut merged = ImportedVault::new(target_vault);
     for mut v in batch.vaults.drain(..) {
@@ -461,29 +505,85 @@ pub async fn collect_existing_summaries<N: Network, T: TrustStore, C: Clock>(
     Ok(existing)
 }
 
+/// Approved destinations: `REF` alone for a single source vault, or
+/// `SOURCE=REF` per source vault (keyed by the destination's name after the
+/// source vault is renamed to it).
+struct ApprovedDestinations {
+    single: Option<VaultRef>,
+    by_vault: BTreeMap<String, VaultRef>,
+}
+
+/// Splits a `--destination` value into an optional source vault name and a reference.
+fn parse_destination_spec(spec: &str) -> Result<(Option<&str>, VaultRef)> {
+    if let Ok(vref) = VaultRef::parse(spec.trim()) {
+        return Ok((None, vref));
+    }
+    let (source, reference) = spec
+        .rsplit_once('=')
+        .context("--destination expects REF or SOURCE=REF with an at:space reference")?;
+    let source = source.trim();
+    if source.is_empty() {
+        bail!("--destination SOURCE=REF needs a source vault name");
+    }
+    Ok((Some(source), VaultRef::parse(reference.trim())?))
+}
+
 async fn approve_destination<N: Network, T: TrustStore, C: Clock>(
     engine: &Engine<N, T, C>,
     args: &ImportArgs,
     batch: &mut ImportBatch,
-) -> Result<Option<VaultRef>> {
-    let destination = args
-        .destination
-        .as_deref()
-        .map(VaultRef::parse)
-        .transpose()?;
-    if let Some(target) = &destination {
-        if batch.vaults.len() != 1 {
-            bail!("--destination requires one source vault");
+) -> Result<ApprovedDestinations> {
+    let mut approved = ApprovedDestinations {
+        single: None,
+        by_vault: BTreeMap::new(),
+    };
+    for spec in &args.destination {
+        let (source, target) = parse_destination_spec(spec)?;
+        let view = engine.open_vault(&target).await?;
+        match source {
+            None => {
+                if batch.vaults.len() != 1 || args.destination.len() != 1 {
+                    bail!(
+                        "--destination REF requires one source vault; use --destination SOURCE=REF per vault"
+                    );
+                }
+                remap_batch_vault(batch, &view.name);
+                approved.single = Some(target.clone());
+            }
+            Some(source) => {
+                rename_batch_vault(batch, source, &view.name)?;
+                if let Some(previous) = approved.by_vault.insert(view.name.clone(), target.clone())
+                    && previous != target
+                {
+                    bail!(
+                        "two destinations share the name {:?}; rename one first",
+                        sanitize_terminal(&view.name)
+                    );
+                }
+            }
         }
-        let view = engine.open_vault(target).await?;
-        remap_batch_vault(batch, &view.name);
         eprintln!(
             "Destination {} ({} members)",
             target,
             view.log.members().len()
         );
     }
-    Ok(destination)
+    Ok(approved)
+}
+
+/// One warning for human output, naming the vault and item it concerns.
+fn describe_warning(w: &ImportWarning) -> String {
+    let place = match (w.vault_name.as_deref(), w.item_name.as_deref()) {
+        (Some(vault), Some(item)) => format!(
+            "{} / {}: ",
+            sanitize_terminal(vault),
+            sanitize_terminal(item)
+        ),
+        (Some(vault), None) => format!("{}: ", sanitize_terminal(vault)),
+        (None, Some(item)) => format!("{}: ", sanitize_terminal(item)),
+        (None, None) => String::new(),
+    };
+    format!("{place}{}", sanitize_terminal(&w.message))
 }
 
 /// Runs `dern import`.
@@ -521,25 +621,10 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
 
     let (engine, _) = ctx.engine().await?;
 
-    let destination = approve_destination(&engine, args, &mut batch).await?;
-    if args.dry_run {
-        let existing = if let Some(target) = &destination {
-            ExistingItemSummary::from_vault_view(&engine.open_vault(target).await?)
-        } else {
-            collect_existing_summaries(&engine).await?
-        };
-        let preview = build_preview(&batch, &existing);
-        batch.zeroize();
-        if ctx.is_json() {
-            print_json(&preview_to_json(&preview))?;
-        } else {
-            print_preview_human(&preview);
-        }
-        return Ok(0);
-    }
-
+    let approved = approve_destination(&engine, args, &mut batch).await?;
     let options = ApplyOptions {
-        destination,
+        destination: approved.single.clone(),
+        destinations: approved.by_vault.clone(),
         allow_shared: args.allow_shared,
         duplicate_policy: args.on_conflict.to_import(),
         per_item_overrides: BTreeMap::new(),
@@ -551,6 +636,33 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
         continue_on_item_error: args.continue_on_error,
     };
 
+    if args.dry_run {
+        let existing = if let Some(target) = &approved.single {
+            ExistingItemSummary::from_vault_view(&engine.open_vault(target).await?)
+        } else {
+            collect_existing_summaries(&engine).await?
+        };
+        let mut preview = build_preview(&batch, &existing);
+        // Report every item the destination vaults' CUE types would reject
+        // (and anything that would stop the import) before anything is written.
+        match plan_import(&engine, &batch, &options).await {
+            Ok(plan) => preview.warnings.extend(plan.rejected.iter().cloned()),
+            Err(e) => preview.warnings.push(ImportWarning::new(
+                None::<String>,
+                None::<String>,
+                dern_import::WarningCode::MalformedField,
+                format!("the import would fail: {e}"),
+            )),
+        }
+        batch.zeroize();
+        if ctx.is_json() {
+            print_json(&preview_to_json(&preview))?;
+        } else {
+            print_preview_human(&preview);
+        }
+        return Ok(0);
+    }
+
     let source = batch.source;
     let report = apply_import(&engine, &batch, &options).await?;
     batch.zeroize();
@@ -559,11 +671,12 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
         print_json(&apply_report_to_json(source, &report))?;
     } else {
         println!(
-            "Imported from {}: {} item(s) written, {} merged, {} skipped, {} attachment(s), {} passkey(s).",
+            "Imported from {}: {} item(s) written, {} merged, {} skipped, {} already imported, {} attachment(s), {} passkey(s).",
             source.label(),
             report.written_items,
             report.merged_items,
             report.skipped_items,
+            report.unchanged_items,
             report.uploaded_attachments,
             report.imported_passkeys,
         );
@@ -575,7 +688,7 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
             );
         }
         for w in &report.warnings {
-            eprintln!("warning: {}", sanitize_terminal(&w.message));
+            eprintln!("warning: {}", describe_warning(w));
         }
         if source.is_plaintext_file() {
             eprintln!("{}", dern_import::PLAINTEXT_CLEANUP_REMINDER);
@@ -586,6 +699,9 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
 
 /// Runs `dern export`.
 pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
+    if args.exact && !matches!(args.format, ExportFormatArg::PlaintextCsv) {
+        bail!("--exact applies only to --format plaintext-csv");
+    }
     let (engine, _) = ctx.engine().await?;
     let now = SystemClock.now();
     let vref: Option<VaultRef> = match args.vault.as_deref() {
@@ -683,7 +799,8 @@ async fn export_plaintext_to_file<N: Network, T: TrustStore, C: Clock>(
     let verify_now = SystemClock.now();
     let exported = match args.format {
         ExportFormatArg::PlaintextCsv => {
-            export_plaintext_csv_authorized(&batch, &auth, verify_now)?
+            let mode = PlaintextCsvMode::from_exact(args.exact);
+            export_plaintext_csv_authorized(&batch, &auth, verify_now, mode)?
         }
         ExportFormatArg::PlaintextJson => {
             export_plaintext_json_authorized(&batch, &auth, verify_now)?
@@ -711,6 +828,7 @@ async fn export_plaintext_to_file<N: Network, T: TrustStore, C: Clock>(
             "Exported {item_count} item(s) across {vault_count} vault(s) ({fmt_name}) to {} (0600).",
             args.out_file.display()
         );
+        eprintln!("{}", exported.security_warning);
     }
     Ok(())
 }
@@ -890,6 +1008,7 @@ fn preview_to_json(p: &ImportPreview) -> serde_json::Value {
         "totalPasskeys": p.total_passkeys,
         "typeBreakdown": p.type_breakdown,
         "conflicts": conflicts,
+        "previouslyImported": p.previously_imported,
         "warnings": warnings,
         "securityReminder": p.security_reminder,
     })
@@ -921,6 +1040,7 @@ fn apply_report_to_json(
         "writtenItems": report.written_items,
         "mergedItems": report.merged_items,
         "skippedItems": report.skipped_items,
+        "unchangedItems": report.unchanged_items,
         "uploadedAttachments": report.uploaded_attachments,
         "importedPasskeys": report.imported_passkeys,
         "warnings": warnings,
@@ -933,6 +1053,12 @@ fn print_preview_human(p: &ImportPreview) {
         "  Total: {} item(s), {} attachment(s) ({} bytes), {} passkey(s)",
         p.total_items, p.total_attachments, p.total_attachment_bytes, p.total_passkeys
     );
+    if p.previously_imported > 0 {
+        println!(
+            "  {} item(s) were written by an earlier run of this import",
+            p.previously_imported
+        );
+    }
     for pv in &p.planned_vaults {
         println!(
             "  vault {:<20} {} item(s), {} attachment(s), {} passkey(s)",
@@ -954,7 +1080,7 @@ fn print_preview_human(p: &ImportPreview) {
         }
     }
     for w in &p.warnings {
-        eprintln!("warning: {}", sanitize_terminal(&w.message));
+        eprintln!("warning: {}", describe_warning(w));
     }
     eprintln!("{}", p.security_reminder);
 }
@@ -973,17 +1099,68 @@ mod tests {
     use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
     use dern_core::vault::VaultRef;
     use dern_import::{
-        ApplyOptions, BackupOptions, DuplicatePolicy, apply_import, build_preview,
-        collect_engine_batch, export_backup, export_plaintext_csv_authorized,
+        ApplyOptions, BackupOptions, DuplicatePolicy, PlaintextCsvMode, apply_import,
+        build_preview, collect_engine_batch, export_backup, export_plaintext_csv_authorized,
         export_plaintext_json_authorized, import_backup,
     };
     use dern_store::{AccountProfile, Keyring, PassphraseProtector};
 
     use super::{
         ConflictPolicyArg, ImportArgs, ImportFormatArg, authorize_sensitive_export,
-        collect_existing_summaries, detect_import_format, parse_import_batch,
+        collect_existing_summaries, describe_warning, detect_import_format, parse_destination_spec,
+        parse_import_batch, rename_batch_vault,
     };
     use crate::context::Ctx;
+
+    #[test]
+    fn warnings_name_their_vault_and_item() {
+        let w = dern_import::ImportWarning::new(
+            Some("Personal"),
+            Some("Bank\x1b[31m"),
+            dern_import::WarningCode::MalformedField,
+            "attachment \"a.pdf\" is missing from the export archive",
+        );
+        let line = describe_warning(&w);
+        assert!(line.starts_with("Personal / Bank"));
+        assert!(line.contains("a.pdf"));
+        assert!(!line.contains('\x1b'));
+        let bare = dern_import::ImportWarning::new(
+            None::<String>,
+            None::<String>,
+            dern_import::WarningCode::FallbackType,
+            "message",
+        );
+        assert_eq!(describe_warning(&bare), "message");
+    }
+
+    #[test]
+    fn destinations_accept_a_reference_or_source_equals_reference() {
+        let reference = format!(
+            "at:space/did:plc:alice/{}/{}",
+            nsid::VAULT_SPACE,
+            PERSONAL_SKEY
+        );
+        let (source, vref) = parse_destination_spec(&reference).unwrap();
+        assert_eq!(source, None);
+        assert_eq!(vref.as_str(), reference);
+        let spec = format!("Private = {reference}");
+        let (source, vref) = parse_destination_spec(&spec).unwrap();
+        assert_eq!(source, Some("Private"));
+        assert_eq!(vref.as_str(), reference);
+        assert!(parse_destination_spec("Private=nope").is_err());
+        assert!(parse_destination_spec(&format!("={reference}")).is_err());
+
+        let mut batch = dern_import::import_1password_csv(
+            "Title,Password,Vault\nA,1,Private\nB,2,Shared\nC,3,Personal\n",
+        )
+        .unwrap();
+        rename_batch_vault(&mut batch, "private", "Personal").unwrap();
+        assert_eq!(batch.vaults.len(), 2);
+        let personal = batch.vaults.iter().find(|v| v.name == "Personal").unwrap();
+        assert_eq!(personal.items.len(), 2);
+        assert!(personal.items.iter().all(|i| i.vault_name == "Personal"));
+        assert!(rename_batch_vault(&mut batch, "Missing", "Personal").is_err());
+    }
 
     #[test]
     fn auto_detects_supported_import_formats() {
@@ -1052,7 +1229,7 @@ mod tests {
             vault: Some("Personal".into()),
             item_name: None,
             keyfile: None,
-            destination: None,
+            destination: Vec::new(),
             allow_shared: false,
             on_conflict: ConflictPolicyArg::Skip,
             dry_run: true,
@@ -1195,7 +1372,7 @@ mod tests {
                 vault: Some("Personal".into()),
                 item_name: Some("app".into()),
                 keyfile: None,
-                destination: None,
+                destination: Vec::new(),
                 allow_shared: false,
                 on_conflict: ConflictPolicyArg::Merge,
                 dry_run: false,
@@ -1208,13 +1385,14 @@ mod tests {
             None,
         )
         .unwrap();
-        let exp_csv = export_plaintext_csv_authorized(&batch, &csv_auth, 100).unwrap();
+        let exact = PlaintextCsvMode::Exact;
+        let exp_csv = export_plaintext_csv_authorized(&batch, &csv_auth, 100, exact).unwrap();
         assert!(exp_csv.security_warning.contains("WARNING"));
         assert!(exp_csv.contents.contains("API_KEY") || exp_csv.contents.contains("app"));
         assert!(export_plaintext_json_authorized(&batch, &json_auth, 100).is_ok());
 
         // Cross-format misuse is refused cleanly.
-        assert!(export_plaintext_csv_authorized(&batch, &cxf_auth, 100).is_err());
+        assert!(export_plaintext_csv_authorized(&batch, &cxf_auth, 100, exact).is_err());
         assert!(export_plaintext_json_authorized(&batch, &csv_auth, 100).is_err());
     }
 }

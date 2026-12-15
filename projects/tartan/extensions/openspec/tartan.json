@@ -1,0 +1,18 @@
+{
+	"schema": 1,
+	"id": "openspec.tartan.rawkode.academy",
+	"name": "OpenSpec",
+	"description": "Browse specifications, proposed changes and archived changes on the default branch.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"storage": { "scope": "repo", "migrations": [] },
+	"contributes": {
+		"pages": [
+			{ "id": "library", "route": "", "title": "OpenSpec", "render": "library" }
+		],
+		"slots": [
+			{ "slot": "repo.tab", "id": "specs", "page": "library", "icon": "file", "right": "read" }
+		]
+	}
+}

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Download,
   FileUp,
+  FolderOpen,
   Lock,
   RotateCcw,
   ShieldCheck,
@@ -19,6 +20,7 @@ import type {
   ImportOverrideInput,
   ImportPreview,
   ImportPreviewInput,
+  ReauthInput,
 } from '../types';
 import { formatBytes, formatRelativeTime } from '../utils/format';
 
@@ -32,14 +34,14 @@ interface ImportBackupViewProps {
     continueOnItemError: boolean,
   ) => Promise<ImportApplyReport>;
   onCancelImport: (previewId: string) => Promise<void>;
-  onInspectBackup: (dataB64?: string, filePath?: string) => Promise<BackupHeader>;
-  onExportBackup: (backupPassword: string, outputPath?: string) => Promise<BackupExportSummary>;
+  onInspectBackup: (dataB64: string) => Promise<BackupHeader>;
+  onExportBackup: (reauth: ReauthInput, backupPassword: string) => Promise<BackupExportSummary>;
+  onOpenBackupsFolder: () => Promise<void>;
   onRestoreBackup: (
     backupPassword: string,
     defaultPolicy: ImportConflictPolicy,
     newVaultPersonal: boolean,
-    dataB64?: string,
-    filePath?: string,
+    dataB64: string,
   ) => Promise<ImportApplyReport>;
   onWorkspaceChanged: () => Promise<void>;
 }
@@ -76,6 +78,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
   onCancelImport,
   onInspectBackup,
   onExportBackup,
+  onOpenBackupsFolder,
   onRestoreBackup,
   onWorkspaceChanged,
 }) => {
@@ -98,6 +101,10 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
   // Encrypted .dern-backup Export & Restore wizard state
   const [exportPassword, setExportPassword] = useState('');
   const [exportConfirm, setExportConfirm] = useState('');
+  // Whoever exports chooses the backup password, so Rust asks for fresh
+  // proof that it is the user: the keyring passphrase or the hardware key.
+  const [exportReauthKind, setExportReauthKind] = useState<ReauthInput['kind']>('passphrase');
+  const [exportReauthPassphrase, setExportReauthPassphrase] = useState('');
   const [exportSummary, setExportSummary] = useState<BackupExportSummary | null>(null);
 
   const [restoreB64, setRestoreB64] = useState<string | null>(null);
@@ -203,13 +210,22 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
       setError('Backup passwords do not match.');
       return;
     }
+    if (exportReauthKind === 'passphrase' && !exportReauthPassphrase) {
+      setError('Enter your keyring passphrase to confirm it is you.');
+      return;
+    }
     setBusy(true);
     setError(null);
     const pw = exportPassword;
+    const reauth: ReauthInput =
+      exportReauthKind === 'passphrase'
+        ? { kind: 'passphrase', passphrase: exportReauthPassphrase }
+        : { kind: 'hardwareKey' };
     setExportPassword('');
     setExportConfirm('');
+    setExportReauthPassphrase('');
     try {
-      const summary = await onExportBackup(pw);
+      const summary = await onExportBackup(reauth, pw);
       setExportSummary(summary);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -256,19 +272,6 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
     } finally {
       setBusy(false);
     }
-  }
-
-  function triggerDownloadEncryptedBackup(summary: BackupExportSummary) {
-    const bin = atob(summary.dataB64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const blob = new Blob([bytes], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dern-backup-${summary.createdAt}.dern-backup`;
-    a.click();
-    URL.revokeObjectURL(url);
   }
 
   const activeFormatSpec = IMPORT_FORMATS.find((f) => f.value === format);
@@ -658,6 +661,42 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                   placeholder="Re-enter backup password..."
                 />
               </div>
+              <div>
+                <label
+                  htmlFor="backup-export-reauth-kind"
+                  style={{ fontSize: 11, color: 'var(--text-secondary)', display: 'block', marginBottom: 4 }}
+                >
+                  Confirm it is you
+                </label>
+                <select
+                  id="backup-export-reauth-kind"
+                  className="input"
+                  value={exportReauthKind}
+                  onChange={(e) => setExportReauthKind(e.target.value as ReauthInput['kind'])}
+                >
+                  <option value="passphrase">Keyring passphrase</option>
+                  <option value="hardwareKey">Hardware security key</option>
+                </select>
+              </div>
+              {exportReauthKind === 'passphrase' && (
+                <div>
+                  <label
+                    htmlFor="backup-export-reauth"
+                    style={{ fontSize: 11, color: 'var(--text-secondary)', display: 'block', marginBottom: 4 }}
+                  >
+                    Keyring Passphrase
+                  </label>
+                  <input
+                    id="backup-export-reauth"
+                    type="password"
+                    className="input"
+                    autoComplete="current-password"
+                    value={exportReauthPassphrase}
+                    onChange={(e) => setExportReauthPassphrase(e.target.value)}
+                    placeholder="Enter your keyring passphrase..."
+                  />
+                </div>
+              )}
               <button type="submit" className="btn btn-primary" disabled={busy}>
                 <Download size={14} />
                 Export Encrypted Backup
@@ -688,19 +727,21 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                   <strong>{exportSummary.itemCount}</strong> · Attachments:{' '}
                   <strong>{exportSummary.attachmentCount}</strong>
                 </div>
-                {exportSummary.savedPath && (
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
-                    Saved: {exportSummary.savedPath}
-                  </div>
-                )}
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  Saved: {exportSummary.savedPath}
+                </div>
                 <button
                   type="button"
                   className="btn btn-sm"
                   style={{ marginTop: 8 }}
-                  onClick={() => triggerDownloadEncryptedBackup(exportSummary)}
+                  onClick={() => {
+                    onOpenBackupsFolder().catch((err: unknown) => {
+                      setError(err instanceof Error ? err.message : String(err));
+                    });
+                  }}
                 >
-                  <Download size={12} />
-                  Download `.dern-backup`
+                  <FolderOpen size={13} />
+                  Show in Folder
                 </button>
               </div>
             )}

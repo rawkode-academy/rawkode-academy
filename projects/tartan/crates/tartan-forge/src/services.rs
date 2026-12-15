@@ -32,6 +32,12 @@ pub trait GitHost: Send + Sync {
         None
     }
 
+    /// A server-selected object directory that a refresh may borrow for fetch negotiation.
+    /// Hosts without a local object cache fall back to a single-branch fetch.
+    fn local_objects(&self, _owner: &str, _name: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// The entries of directory `path` (`""` for the root) in commit `rev` of `owner/name`, or
     /// `None` if there is no such directory.
     async fn list_dir(
@@ -109,6 +115,12 @@ pub trait GitHost: Send + Sync {
         anyhow::bail!("this Git host cannot read commits")
     }
 
+    /// Paths changed since the first parent. A rename touches both paths.
+    async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
+        let _ = (owner, name, commit);
+        anyhow::bail!("this Git host cannot report changed paths")
+    }
+
     /// The paths of `commit` in `owner/name` containing `query`, and the lines of its text
     /// files that do, within the default [`SearchLimits`]. An empty query lists every path.
     async fn search(
@@ -175,6 +187,14 @@ pub trait GitHost: Send + Sync {
         }
         Ok(found)
     }
+}
+
+/// Changed files in a commit, without retrieving the patch.
+pub async fn git_host_changed_paths(owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
+    services()?
+        .git_host
+        .changed_paths(owner, name, commit)
+        .await
 }
 
 /// Searches `commit` of `owner/name` (see [`crate::git_objects::GitCache::search`]).
@@ -308,6 +328,11 @@ pub fn install_services(services: Services) -> Result<()> {
 /// to: `<TARTAN_GIT_HOST_URL>/<owner>/<name>.git`.
 pub fn git_host_url(owner: &str, name: &str) -> Result<String> {
     Ok(services()?.git_host.clone_url(owner, name))
+}
+
+/// A read-only Git alternate, always derived from the target's internal Git location.
+pub fn git_host_local_objects(owner: &str, name: &str) -> Option<PathBuf> {
+    services().ok()?.git_host.local_objects(owner, name)
 }
 
 /// The forge's own Git host credential (see [`GitHost::forwarding_token`]).

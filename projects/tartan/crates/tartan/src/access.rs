@@ -22,7 +22,7 @@ use tartan_config::deployment::{IdentityRef, Readers, matches_any};
 use tartan_forge::{Caller, Clock, identity_handle};
 use tartan_identity_api::{
     Authenticate, Authenticated, CLI_SESSION_PREFIX, Credential, CredentialKind, SessionKind,
-    TOKEN_PREFIX, TokenScope,
+    TOKEN_PREFIX, TokenScope, ToolGrant,
 };
 
 use crate::ApiError;
@@ -62,6 +62,7 @@ pub(crate) type ManifestKey = (String, String, String);
 
 /// The gateway's sign-in and access state.
 pub struct Access {
+    pub(crate) mcp: Option<crate::mcp_oauth::Server>,
     pub(crate) config: AccessConfig,
     cache: Mutex<HashMap<String, (Option<Authenticated>, i64)>>,
     /// Starting sign-ins, per client address.
@@ -94,6 +95,7 @@ impl Access {
         let clock = config.clock.clone();
         Self {
             config,
+            mcp: None,
             cache: Mutex::new(HashMap::new()),
             sign_ins: RateLimiter::new(30, 6_000, clock.clone()),
             people_lookups: RateLimiter::new(200, 500, clock.clone()),
@@ -186,10 +188,25 @@ impl Access {
             Credential::Session { id, kind } => {
                 (PrincipalKind::Session { id, kind }, account_rights)
             }
-            Credential::Token { id, scopes, repos } => (
-                PrincipalKind::Token { id, repos },
-                account_rights.within(&scopes),
-            ),
+            Credential::Token {
+                id,
+                scopes,
+                repos,
+                tool_grant,
+            } => {
+                // A grant never raises the credential's general access level. Verify
+                // current account rights again even for tokens minted by an owner.
+                let tool_grant =
+                    tool_grant.filter(|_| account_rights.write && scopes == [TokenScope::Read]);
+                (
+                    PrincipalKind::Token {
+                        id,
+                        repos,
+                        tool_grant,
+                    },
+                    account_rights.within(&scopes),
+                )
+            }
         };
         Principal {
             account: authenticated.account,
@@ -403,6 +420,8 @@ pub enum PrincipalKind {
         id: String,
         /// The repositories it is limited to, if any.
         repos: Option<Vec<String>>,
+        /// An additional pinned tool. Only extension tool dispatch can use it.
+        tool_grant: Option<ToolGrant>,
     },
 }
 

@@ -5,6 +5,8 @@ are [walgit](https://github.com/tobi/walgit), which keeps repositories in an S3-
 ([RustFS](https://rustfs.com) in development). The web interface (`web/`) is Astro with Vue single-file components and
 Panda CSS.
 
+See [Tartan MCP](mcp/README.md) for Git clone instructions and same-repository draft pull requests.
+
 ## Architecture
 
 ```
@@ -39,7 +41,7 @@ browser ──► tartan gateway ──► actors on Rivet, each with its own SQ
 - **Identity.** People sign in with an OpenID Connect provider that the deployment configuration lists, and each
   becomes a forge account (`acct_…`). They can link one ATProto account in Settings, which lets them sign commits with
   `tt` as its DID. The deployment configuration's `owners` administer the forge, `readers` decides who else may read,
-  and `participants` who may also open issues and comment. Scripts use access tokens (`tt token create`, or
+  and `participants` who may open issues, comment and decide reviews assigned to them. Scripts use access tokens (`tt token create`, or
   `tt admin token create` for an owner). Commits are signed with `tt` as records in the signer's own ATProto
   repository, and the forge verifies them against a repository's signing rule.
 - **Docs and specs.** `docs/` is the Nimbus documentation site; `openspec/` holds the specs and changes.
@@ -79,9 +81,10 @@ Extensions are WebAssembly components of the `tartan:ext@0.2.0` world (`wit/tart
    another installation's tool on the same repository as the same principal, if the manifest's
    `permissions.calls` names it. A manifest's `requires` names extensions the same configuration must install.
 
-Not yet: gates (walgit has no pre-receive hook to call them from), `notify` and why-notes (refused as
-`unavailable`), and group and repository membership (until then only owners make changes, and participants open issues and
-comment).
+Extensions can [notify people through events](docs/src/content/docs/events.mdx). For instance, Reviews
+sends a link to the assigned reviewer and lets the requester know when a decision arrives.
+The separate `notify` host import and why-notes still return `unavailable`. Gates need a pre-receive
+hook in walgit. Group and repository membership are still pending.
 
 ### First-party extensions
 
@@ -89,6 +92,9 @@ comment).
 | --- | --- | --- |
 | `extensions/issues` (`issues.tartan.rawkode.academy`) | a repository | numbered issues with typed properties from `tartan.rawkode.academy/types`; emits `x.issues.tartan.rawkode.academy.issue.created` and `.updated` snapshots |
 | `extensions/kanban` (`kanban.tartan.rawkode.academy`) | a repository | boards for the repository or a project, with columns, lanes and groups from Issues' properties; cards follow Issues' snapshots, and moving one calls Issues' `update`; requires Issues |
+| `extensions/openspec` (`openspec.tartan.rawkode.academy`) | a repository | [Browse specs, proposals and archived changes](docs/src/content/docs/openspec.mdx) on the default branch |
+| `extensions/reviews` (`reviews.tartan.rawkode.academy`) | a repository or project | assign a branch tip to a reviewer, discuss it and record a decision that expires on a push |
+| `extensions/delivery` (`delivery.tartan.rawkode.academy`) | a repository or project with Issues | [plan and claim work](docs/src/content/docs/delivery.mdx), follow linked reviews and report checks, deployments and rollbacks |
 | `extensions/fixture` (`tartan.fixture`) | a repository | test extension for event delivery |
 
 ### Goal 3: the web frontend
@@ -96,6 +102,15 @@ comment).
 Astro, Vue single-file components and Panda CSS against the gateway's API (`web/`). **Done:** the tree of
 groups and repositories by path, with a sidebar, open-issue counts and a jump field, a repository's configuration steps, issues with every property type, and Kanban boards with drag and
 drop.
+
+### Working with agents
+
+[Connect a client](docs/src/content/docs/agents.mdx) using `tt mcp <repository> --forge <url>`.
+The server exposes repository context, cuenv project discovery, commit impact and resumable event
+pages alongside tools from the installed extensions. Use `--project <name>` to work in a single
+project. It starts with anonymous reads. Use `tt token grant` to add one action to a repository
+read token, such as claiming a Tartan issue. The action is pinned to the installed extension and
+project. Enable that same action in the client with `--allow-write`. Other tools stay read-only.
 
 ## Layout
 
@@ -108,7 +123,7 @@ drop.
 | `tartan-atproto` | DID, handle and record-proof verification, and the Tartan signature formats |
 | `tartan-identity-api` | the identity actor's name and action types, shared by the forge and `tt` |
 | `tartan-devnet` | a local ATProto network (PLC directory, PDS, OAuth server, Jetstream) for development and tests |
-| `tt` | the command-line interface: sign-in, access tokens, and signing and verifying Git objects |
+| `tt` | sign-in, access tokens, Git signing and verification, MCP server and event reader |
 
 ## Demo
 
@@ -116,12 +131,12 @@ drop.
 WALGIT_BIN=/path/to/walgit REGISTRY_BIN=/path/to/registry CUE_BIN=/path/to/cue scripts/demo.sh
 ```
 
-Starts RustFS, walgit, a source CUE registry with the types, Issues, Kanban and Fixture modules, tartan-devnet (a local
+Starts RustFS, walgit, a source CUE registry with the types, Issues, Kanban, Reviews, Delivery and Fixture modules, tartan-devnet (a local
 ATProto network), the Rivet engine, the gateway and the web interface, then seeds a small tree (`handbook`,
 `acme/api` and `acme/platform/gateway`) and, in `acme/api`, a configuration pushed with `git` that installs Issues
-with typed properties, Kanban with two boards, Fixture (which fills every UI slot an extension can contribute to) and a
+with typed properties, Kanban with two boards, Reviews, Delivery, Fixture (which fills every UI slot an extension can contribute to) and a
 signing rule, commits signed with `tt` by the devnet's `@alice.test` (the owner) and `@bob.test`, and a dozen issues.
-`acme/platform/gateway` gets a small service whose configuration installs the three extensions too.
+`acme/platform/gateway` gets a small service that installs Issues, Kanban and Fixture.
 Open the printed address (`http://127.0.0.1:4321/acme/api` when that port is free) and sign in as `@alice.test`,
 as `@carol.test`, a participant who may open issues and comment, or as `@bob.test` for read-only access; the devnet approves at once. Nothing leaves the machine. Ctrl-C stops
 everything. State lives in `.dev/demo`; each run starts fresh, and `--keep` reuses the previous one.
@@ -152,8 +167,8 @@ migrations.
 
 ## License
 
-The forge (`crates/*`) is AGPL-3.0-or-later (`LICENSE`): it links [cuengine](https://crates.io/crates/cuengine), which
-is AGPL-licensed, to evaluate CUE. The extension SDK (`sdk/`) and the first-party extensions (`extensions/`) are MIT
+The forge (`crates/*`) is AGPL-3.0-or-later (`LICENSE`) and evaluates CUE with [rscue](https://github.com/rawkode/rscue).
+The extension SDK (`sdk/`) and the first-party extensions (`extensions/`) are MIT
 (`sdk/LICENSE`, `extensions/LICENSE`); they are separate WebAssembly components and do not link the forge.
 
 ## Style

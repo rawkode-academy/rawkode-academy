@@ -51,10 +51,34 @@ export interface AutofillBridge {
     idnWarning: string | null;
     matches: ExtensionMatchSummary[];
   }>;
-  getItemForFill(vault: string, itemId: string, pageUrl: string): Promise<ItemDetail>;
+  getItemForFill(
+    vault: string,
+    itemId: string,
+    pageUrl: string,
+    confirmationToken?: string
+  ): Promise<ItemDetail>;
+  /**
+   * Asks the user, in Dern's confirmation page, to approve filling a card or
+   * identity into the listed fields of this frame.
+   */
+  requestCardOrIdentityFill(
+    pageUrl: string,
+    vault: string,
+    itemId: string,
+    fields: string[]
+  ): Promise<{ token: string }>;
   getTotpForFill(vault: string, itemId: string, pageUrl: string): Promise<TotpResult>;
   getPrefs(): Promise<{ autoCopyTotp: boolean; showInlineIcons: boolean }>;
-  stageCredentialSave(pageUrl: string, username: string, password: string): Promise<void>;
+  /**
+   * `usernameFromUser` is true when the user typed the username or Dern filled
+   * it; a username the page set may not pick which saved login is updated.
+   */
+  stageCredentialSave(
+    pageUrl: string,
+    username: string,
+    password: string,
+    usernameFromUser: boolean
+  ): Promise<void>;
   getPendingSave(pageUrl: string): Promise<PendingSavePreview | null>;
   commitPendingSave(
     pageUrl: string,
@@ -64,6 +88,64 @@ export interface AutofillBridge {
   ): Promise<void>;
   dismissPendingSave(): Promise<void>;
   copyToClipboard?(text: string): Promise<void>;
+}
+
+/** Field kinds a card fills. */
+const CARD_FIELD_KINDS: ReadonlySet<ClassifiedFieldKind> = new Set<ClassifiedFieldKind>([
+  "ccName",
+  "ccNumber",
+  "ccExp",
+  "ccExpMonth",
+  "ccExpYear",
+  "ccCsc"
+]);
+/** Field kinds an identity fills. */
+const IDENTITY_FIELD_KINDS: ReadonlySet<ClassifiedFieldKind> = new Set<ClassifiedFieldKind>([
+  "idFirstName",
+  "idMiddleName",
+  "idLastName",
+  "idFullName",
+  "idEmail",
+  "username",
+  "idPhone",
+  "idStreet",
+  "idCity",
+  "idRegion",
+  "idPostalCode",
+  "idCountry",
+  "idCompany",
+  "idBirthDate"
+]);
+/** How each field is named to the user in the fill confirmation. */
+const FIELD_LABELS: Partial<Record<ClassifiedFieldKind, string>> = {
+  ccName: "Name on card",
+  ccNumber: "Card number",
+  ccExp: "Expiry date",
+  ccExpMonth: "Expiry month",
+  ccExpYear: "Expiry year",
+  ccCsc: "Security code",
+  idFirstName: "First name",
+  idMiddleName: "Middle name",
+  idLastName: "Last name",
+  idFullName: "Full name",
+  idEmail: "Email",
+  username: "Username or email",
+  idPhone: "Phone",
+  idStreet: "Street address",
+  idCity: "City",
+  idRegion: "State or region",
+  idPostalCode: "Postal code",
+  idCountry: "Country",
+  idCompany: "Company",
+  idBirthDate: "Birth date"
+};
+
+/** The controls a card or identity fill will write, fixed before the user confirms. */
+interface CardOrIdentityFillPlan {
+  anchor: FillableElement | null;
+  vault: string;
+  itemId: string;
+  controls: Set<Element>;
 }
 
 function getFieldHints(el: FillableElement): string {
@@ -185,21 +267,194 @@ function parseExpiry(expiry: string): { mm: string; yy: string; yyyy: string } |
   return { mm, yy, yyyy };
 }
 
+/** A user edit announced by `beforeinput`, checked when its `input` arrives. */
+interface PendingEdit {
+  before: string;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+  inputType: string;
+  data: string | null;
+}
+
+function selectionOf(el: HTMLInputElement | HTMLTextAreaElement): { start: number | null; end: number | null } {
+  try {
+    return { start: el.selectionStart, end: el.selectionEnd };
+  } catch {
+    // Inputs such as type="email" have no selection API.
+    return { start: null, end: null };
+  }
+}
+
+/** The text an edit inserts, as an `<input>` would store it. */
+function insertedText(event: InputEvent, el: Element): string | null {
+  let text = typeof event.data === "string" ? event.data : null;
+  if (text === null) {
+    try {
+      text = event.dataTransfer?.getData("text/plain") ?? null;
+    } catch {
+      text = null;
+    }
+  }
+  if (text !== null && el.tagName.toUpperCase() === "INPUT") {
+    text = text.replace(/[\r\n]/g, "");
+  }
+  return text;
+}
+
+/** True when `after` is `before` with one contiguous range replaced by `inserted`. */
+function isRangeReplacement(before: string, after: string, inserted: string): boolean {
+  const kept = after.length - inserted.length;
+  if (kept < 0 || kept > before.length) return false;
+  for (let at = 0; at <= kept; at += 1) {
+    if (after.slice(at, at + inserted.length) !== inserted) continue;
+    const head = after.slice(0, at);
+    const tail = after.slice(at + inserted.length);
+    if (before.startsWith(head) && before.endsWith(tail)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when `after` is what the edit announced by `beforeinput` produces, and
+ * so nothing else (such as a page listener that ran in between) changed the
+ * value. Edits whose result cannot be predicted, like undo, are not accepted.
+ */
+function isResultOfUserEdit(edit: PendingEdit, after: string): boolean {
+  const { before, selectionStart: start, selectionEnd: end, inputType } = edit;
+  const hasSelection = start !== null && end !== null && start <= end && end <= before.length;
+  if (inputType.startsWith("delete")) {
+    if (hasSelection && start !== end) {
+      return after === before.slice(0, start) + before.slice(end);
+    }
+    return isRangeReplacement(before, after, "");
+  }
+  if (inputType.startsWith("insert")) {
+    if (edit.data === null) return false;
+    if (inputType === "insertText" && hasSelection) {
+      return after === before.slice(0, start) + edit.data + before.slice(end);
+    }
+    return isRangeReplacement(before, after, edit.data);
+  }
+  return false;
+}
+
+/** The text control an input event is about, looking through open shadow roots. */
+function editedControl(event: Event): HTMLInputElement | HTMLTextAreaElement | null {
+  const target = (typeof event.composedPath === "function" ? event.composedPath()[0] : event.target) as
+    | Element
+    | null
+    | undefined;
+  const tag = target?.tagName?.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA") return target as HTMLInputElement | HTMLTextAreaElement;
+  return null;
+}
+
+export interface AutofillControllerOptions {
+  /**
+   * Decides whether an input or submit event came from the user. Defaults to
+   * `event.isTrusted`; tests replace it because jsdom cannot make trusted events.
+   */
+  isUserEvent?: (event: Event) => boolean;
+}
+
 export class AutofillController {
   private readonly doc: Document;
   private readonly win: Window;
   private readonly ui: ClosedShadowUi;
   private readonly bridge: AutofillBridge;
+  private readonly isUserEvent: (event: Event) => boolean;
   private activeAnchor: FillableElement | null = null;
   private boundForms = new WeakSet<HTMLFormElement>();
   private boundInputs = new WeakSet<Element>();
-  private lastEditedCredentials = new Map<Document | Element, { username: string; password: string }>();
+  private lastEditedCredentials = new Map<
+    Document | Element,
+    { username: string; usernameFromUser: boolean; password: string }
+  >();
+  /**
+   * The value each control last held because the user typed it or Dern filled
+   * it. A password is only offered for saving while the control still holds
+   * that value, so page script cannot choose what gets saved.
+   */
+  private userOrDernValues = new WeakMap<Element, string>();
+  private pendingEdits = new WeakMap<Element, PendingEdit>();
+  /** Card and identity fills waiting for the user's confirmation, by token. */
+  private confirmationPlans = new Map<string, CardOrIdentityFillPlan>();
 
-  constructor(doc: Document, win: Window, ui: ClosedShadowUi, bridge: AutofillBridge) {
+  constructor(
+    doc: Document,
+    win: Window,
+    ui: ClosedShadowUi,
+    bridge: AutofillBridge,
+    options?: AutofillControllerOptions
+  ) {
     this.doc = doc;
     this.win = win;
     this.ui = ui;
     this.bridge = bridge;
+    this.isUserEvent = options?.isUserEvent ?? ((event) => event.isTrusted === true);
+    this.listenForUserEdits();
+  }
+
+  /**
+   * Records what the user types, before any page script sees the edit.
+   *
+   * The content script runs at document_start, so these capturing listeners on
+   * the window are the first to run for every input event. A page listener that
+   * runs later on the user's real keystroke can still rewrite the field, so the
+   * value is only recorded when it is exactly what the edit announced by
+   * `beforeinput` produces from the value recorded before it. Values set by
+   * script (`el.value = ...`, `execCommand`, which fires no `beforeinput`) are
+   * never recorded.
+   */
+  private listenForUserEdits(): void {
+    this.win.addEventListener(
+      "beforeinput",
+      (event) => {
+        if (!this.isUserEvent(event)) return;
+        const el = editedControl(event);
+        if (!el) return;
+        const selection = selectionOf(el);
+        const edit: PendingEdit = {
+          before: el.value,
+          selectionStart: selection.start,
+          selectionEnd: selection.end,
+          inputType: (event as InputEvent).inputType ?? "",
+          data: insertedText(event as InputEvent, el)
+        };
+        this.pendingEdits.set(el, edit);
+        // The input event follows in the same task; a cancelled edit has none.
+        setTimeout(() => {
+          if (this.pendingEdits.get(el) === edit) this.pendingEdits.delete(el);
+        }, 0);
+      },
+      true
+    );
+    this.win.addEventListener(
+      "input",
+      (event) => {
+        const el = editedControl(event);
+        if (!el) return;
+        const edit = this.pendingEdits.get(el);
+        this.pendingEdits.delete(el);
+        if (!edit || !this.isUserEvent(event)) return;
+        const recorded = this.userOrDernValues.get(el) ?? "";
+        if (edit.before === recorded && isResultOfUserEdit(edit, el.value)) {
+          this.userOrDernValues.set(el, el.value);
+        } else {
+          this.userOrDernValues.delete(el);
+        }
+      },
+      true
+    );
+  }
+
+  private fillControl(el: FillableElement, value: string): void {
+    setControlValueSafely(el, value, this.win);
+    this.userOrDernValues.set(el, value);
+  }
+
+  private holdsUserOrDernValue(el: FillableElement): boolean {
+    return this.userOrDernValues.get(el) === el.value;
   }
 
   /**
@@ -246,7 +501,8 @@ export class AutofillController {
     el.addEventListener("focus", () => {
       void this.handleFieldFocus(el);
     });
-    el.addEventListener("input", () => {
+    el.addEventListener("input", (event) => {
+      if (!this.isUserEvent(event)) return;
       this.trackCredentialInput(el);
     });
   }
@@ -256,19 +512,21 @@ export class AutofillController {
     if (kind !== "password" && kind !== "newPassword" && kind !== "username") return;
     const scope = this.getScopeElements(el);
     let username = "";
+    let usernameFromUser = true;
     let password = "";
     for (const ctrl of scope) {
       const k = classifyField(ctrl);
       if ((k === "username" || k === "idEmail") && !username && ctrl.value.trim()) {
         username = ctrl.value.trim();
+        usernameFromUser = this.holdsUserOrDernValue(ctrl);
       }
-      if ((k === "password" || k === "newPassword") && !password && ctrl.value) {
+      if ((k === "password" || k === "newPassword") && !password && ctrl.value && this.holdsUserOrDernValue(ctrl)) {
         password = ctrl.value;
       }
     }
     if (password.length > 0) {
       const key = el.form ?? this.doc.body;
-      this.lastEditedCredentials.set(key, { username, password });
+      this.lastEditedCredentials.set(key, { username, usernameFromUser, password });
     }
   }
 
@@ -276,7 +534,9 @@ export class AutofillController {
     if (this.boundForms.has(form)) return;
     this.boundForms.add(form);
 
-    form.addEventListener("submit", () => {
+    form.addEventListener("submit", (event) => {
+      // A script-dispatched submit is not the user signing in.
+      if (!this.isUserEvent(event)) return;
       void this.handleCredentialSubmission(form);
     });
   }
@@ -287,26 +547,33 @@ export class AutofillController {
 
     const controls = Array.from(container.querySelectorAll("input")) as HTMLInputElement[];
     let username = "";
+    let usernameFromUser = true;
     let password = "";
     for (const ctrl of controls) {
       const k = classifyField(ctrl);
       if ((k === "username" || k === "idEmail") && !username && ctrl.value.trim()) {
         username = ctrl.value.trim();
+        usernameFromUser = this.holdsUserOrDernValue(ctrl);
       }
-      if ((k === "password" || k === "newPassword") && !password && ctrl.value) {
+      // Only a password the user typed or Dern filled may be saved; a value the
+      // page wrote into the field is ignored.
+      if ((k === "password" || k === "newPassword") && !password && ctrl.value && this.holdsUserOrDernValue(ctrl)) {
         password = ctrl.value;
       }
     }
     if (!password) {
       const tracked = this.lastEditedCredentials.get(container);
       if (tracked) {
-        username = username || tracked.username;
+        if (!username) {
+          username = tracked.username;
+          usernameFromUser = tracked.usernameFromUser;
+        }
         password = tracked.password;
       }
     }
     if (!password) return;
 
-    await this.bridge.stageCredentialSave(pageUrl, username, password);
+    await this.bridge.stageCredentialSave(pageUrl, username, password, usernameFromUser);
     const preview = await this.bridge.getPendingSave(pageUrl);
     if (preview) {
       this.ui.showSaveBanner({
@@ -410,7 +677,7 @@ export class AutofillController {
         (!hasNewOrConfirm && k === "password") ||
         (includeAnchor && anchor !== null && ctrl === anchor);
       if (shouldFill && isElementFillableAndVisible(ctrl, this.win)) {
-        setControlValueSafely(ctrl, password, this.win);
+        this.fillControl(ctrl, password);
         filledCount += 1;
         if (!firstFilled) firstFilled = ctrl;
       }
@@ -435,18 +702,22 @@ export class AutofillController {
     const filledCount = this.fillGeneratedPassword(anchor, password);
     const scope = this.getScopeElements(anchor);
     let username = "";
+    let usernameFromUser = true;
     for (const ctrl of scope) {
       const k = classifyField(ctrl);
       if ((k === "username" || k === "idEmail") && ctrl.value.trim()) {
         username = ctrl.value.trim();
+        usernameFromUser = this.holdsUserOrDernValue(ctrl);
         break;
       }
     }
     if (!username) {
-      username = this.lastEditedCredentials.get(anchor.form ?? this.doc.body)?.username ?? "";
+      const tracked = this.lastEditedCredentials.get(anchor.form ?? this.doc.body);
+      username = tracked?.username ?? "";
+      usernameFromUser = tracked?.usernameFromUser ?? true;
     }
 
-    await this.bridge.stageCredentialSave(pageUrl, username, password);
+    await this.bridge.stageCredentialSave(pageUrl, username, password, usernameFromUser);
     const preview = await this.bridge.getPendingSave(pageUrl).catch(() => null);
     if (!preview) {
       return { filledCount, bannerShown: false };
@@ -479,14 +750,77 @@ export class AutofillController {
     if (!parseStrictPageOrigin(pageUrl)) {
       throw new Error("Refused to autofill on non-HTTPS / invalid origin");
     }
+    if (summary.kind === "#CreditCard" || summary.kind === "#Identity") {
+      await this.requestCardOrIdentityFill(anchor, summary);
+      return { filledFields: [], totpCopied: false };
+    }
     const item = await this.bridge.getItemForFill(summary.vault, summary.itemId, pageUrl);
     return this.performFillWithItem(anchor, item);
   }
 
+  /**
+   * Starts filling a card or identity: works out which visible fields it would
+   * fill and asks the user to approve exactly those in Dern's confirmation page.
+   * Nothing is released or filled until `completeConfirmedFill`.
+   */
+  async requestCardOrIdentityFill(
+    anchor: FillableElement | null,
+    summary: Pick<ExtensionMatchSummary, "vault" | "itemId" | "kind">
+  ): Promise<string | null> {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) {
+      throw new Error("Refused to autofill on non-HTTPS / invalid origin");
+    }
+    const kinds = summary.kind === "#CreditCard" ? CARD_FIELD_KINDS : IDENTITY_FIELD_KINDS;
+    const scope =
+      anchor && anchor.isConnected
+        ? this.getScopeElements(anchor)
+        : (Array.from(this.doc.querySelectorAll("input, select, textarea")) as FillableElement[]);
+    const controls = new Set<Element>();
+    const labels: string[] = [];
+    for (const ctrl of scope) {
+      const kind = classifyField(ctrl);
+      if (!kind || !kinds.has(kind) || !isElementFillableAndVisible(ctrl, this.win)) continue;
+      controls.add(ctrl);
+      const label = FIELD_LABELS[kind];
+      if (label && !labels.includes(label)) labels.push(label);
+    }
+    if (controls.size === 0) {
+      this.ui.showToast("Dern found no fields to fill here");
+      return null;
+    }
+    const { token } = await this.bridge.requestCardOrIdentityFill(pageUrl, summary.vault, summary.itemId, labels);
+    this.confirmationPlans.clear();
+    this.confirmationPlans.set(token, { anchor, vault: summary.vault, itemId: summary.itemId, controls });
+    return token;
+  }
+
+  /**
+   * Finishes a card or identity fill the user approved: collects the item with
+   * the approval and fills only the fields that were listed to the user.
+   */
+  async completeConfirmedFill(token: string): Promise<{ filledFields: string[]; totpCopied: boolean }> {
+    const plan = this.confirmationPlans.get(token);
+    this.confirmationPlans.delete(token);
+    if (!plan) return { filledFields: [], totpCopied: false };
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) {
+      throw new Error("Refused to autofill on non-HTTPS / invalid origin");
+    }
+    const item = await this.bridge.getItemForFill(plan.vault, plan.itemId, pageUrl, token);
+    return this.performFillWithItem(plan.anchor, item, null, { controls: plan.controls });
+  }
+
+  /**
+   * Fills `item` into the anchor's form. A card or identity is only filled into
+   * `options.controls`, the fields the user approved; without them it fills
+   * nothing, so a page cannot receive fields the user was not shown.
+   */
   async performFillWithItem(
     anchor: FillableElement | null,
     item: ItemDetail,
-    preloadedTotp?: TotpResult | null
+    preloadedTotp?: TotpResult | null,
+    options?: { controls?: ReadonlySet<Element> }
   ): Promise<{ filledFields: string[]; totpCopied: boolean }> {
     const pageUrl = this.win.location?.href ?? "";
     if (!parseStrictPageOrigin(pageUrl)) {
@@ -522,9 +856,11 @@ export class AutofillController {
       }
     }
 
+    const isCardOrIdentity = item.kind === "#CreditCard" || item.kind === "#Identity";
     for (const ctrl of scope) {
       const k = classifyField(ctrl);
       if (!k) continue;
+      if (isCardOrIdentity && !options?.controls?.has(ctrl)) continue;
       // CRITICAL: Re-check computed visibility immediately before writing any value!
       if (!isElementFillableAndVisible(ctrl, this.win)) {
         continue;
@@ -534,40 +870,40 @@ export class AutofillController {
         if (k === "username" || k === "idEmail") {
           const val = item.fields.username ?? item.fields.email ?? "";
           if (val) {
-            setControlValueSafely(ctrl, val, this.win);
+            this.fillControl(ctrl, val);
             filledFields.push(k);
           }
         } else if (k === "password" || k === "newPassword") {
           const val = item.fields.password ?? "";
           if (val) {
-            setControlValueSafely(ctrl, val, this.win);
+            this.fillControl(ctrl, val);
             filledFields.push(k);
           }
         } else if (k === "totp" && liveTotp?.code) {
-          setControlValueSafely(ctrl, liveTotp.code, this.win);
+          this.fillControl(ctrl, liveTotp.code);
           filledFields.push("totp");
         }
       } else if (item.kind === "#CreditCard") {
         const exp = item.fields.expiry ? parseExpiry(item.fields.expiry) : null;
         if (k === "ccName" && item.fields.holder) {
-          setControlValueSafely(ctrl, item.fields.holder, this.win);
+          this.fillControl(ctrl, item.fields.holder);
           filledFields.push("ccName");
         } else if (k === "ccNumber" && item.fields.number) {
-          setControlValueSafely(ctrl, item.fields.number, this.win);
+          this.fillControl(ctrl, item.fields.number);
           filledFields.push("ccNumber");
         } else if (k === "ccCsc" && item.fields.cvc) {
-          setControlValueSafely(ctrl, item.fields.cvc, this.win);
+          this.fillControl(ctrl, item.fields.cvc);
           filledFields.push("ccCsc");
         } else if (k === "ccExp" && item.fields.expiry) {
-          setControlValueSafely(ctrl, item.fields.expiry, this.win);
+          this.fillControl(ctrl, item.fields.expiry);
           filledFields.push("ccExp");
         } else if (k === "ccExpMonth" && exp) {
-          setControlValueSafely(ctrl, exp.mm, this.win);
+          this.fillControl(ctrl, exp.mm);
           filledFields.push("ccExpMonth");
         } else if (k === "ccExpYear" && exp) {
           const maxLen = ctrl.getAttribute("maxlength");
           const yearVal = maxLen === "2" ? exp.yy : exp.yyyy;
-          setControlValueSafely(ctrl, yearVal, this.win);
+          this.fillControl(ctrl, yearVal);
           filledFields.push("ccExpYear");
         }
       } else if (item.kind === "#Identity") {
@@ -592,7 +928,7 @@ export class AutofillController {
         };
         const val = map[k];
         if (val) {
-          setControlValueSafely(ctrl, val, this.win);
+          this.fillControl(ctrl, val);
           filledFields.push(k);
         }
       }

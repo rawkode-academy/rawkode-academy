@@ -9,13 +9,13 @@ Dern lives in `projects/dern` of the Rawkode Academy monorepo; the root
 
 A prototype, post-quantum, end-to-end encrypted password and secrets manager
 that uses atproto spaces for identity, sharing and sync. Item types and
-environments are CUE, evaluated purely in memory via `dern-cue-bridge`. It is a security
+environments are CUE, evaluated purely in memory with rscue (pure Rust). It is a security
 product: treat every change to crypto, records, membership, rotation,
 pairing or `view::build` as security-sensitive.
 
 ## Layout
 
-A Cargo workspace (edition 2024, MSRV 1.91, resolver 3). Hexagonal: the core
+A Cargo workspace (edition 2024, MSRV 1.100, resolver 3). Hexagonal: the core
 is sans-IO and the other crates are adapters for its ports.
 
 | Path | What it holds |
@@ -24,10 +24,13 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-atproto` | PDS sessions (OAuth with DPoP in `oauth.rs`; account password for the devnet), DID resolution, spaces transport (`Directory`, `Publisher`, `VaultTransport`). `tests/devnet.rs` runs only with `DERN_DEVNET`. |
 | `crates/dern-store` | The keyring, sealed by a passphrase or a device key (the Android Keystore), and the Turso `TrustStore`. |
 | `crates/dern-pairing` | Pairing tickets, `PairingChannel` (a mailbox on the PDS, or in memory) and the pairing drivers. |
-| `crates/dern-cue-bridge` | Minimal audited C-ABI boundary (`unsafe_code = "deny"`) over Go's `cue/load` `Config.Overlay` evaluator. Evaluates modules purely in memory without touching disk. |
-| `crates/dern-cue` | CUE `Evaluator` (`unsafe_code = "forbid"`), core types, the pull/push working copy. |
-| `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with `dern-cue-bridge`, whose Go bridge it links as a shared library on Android (`build.rs`). Allowed generated unsafe code only in UniFFI's scaffolding (`unsafe_code = "deny"`). |
+| `crates/dern-cue` | CUE `Evaluator` (`unsafe_code = "forbid"`) on [rscue](https://github.com/rawkode/rscue), a pure-Rust CUE evaluator pinned to a git rev. `src/backend.rs` feeds it a read-only, wiped-on-drop in-memory file system (no disk, no registry) and adds the timeout and output budgets rscue lacks. Also core types and the pull/push working copy. `src/golden_tests.rs` checks rscue against outputs captured from the Go evaluator it replaced (`tests/fixtures/bridge_golden.json`). |
+| `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with `dern-cue`, compiled in like any other Rust dependency. Allowed generated unsafe code only in UniFFI's scaffolding (`unsafe_code = "deny"`). |
+| `crates/dern-session` | Security policy every client shares, sans-IO: the boot clock, session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, secret-field, file-name, website-icon and autofill rules, and the trusted browsers. `docs/client-conformance.md` lists the protections it backs. |
+| `crates/dern-desktop-core` | The desktop backend with no UI types: `DesktopBackend` (`backend.rs`), its DTOs (`state.rs`), the `dispatch_*` command functions (`commands.rs`), the session timer and OS lock watcher, the wrong-secret limiter (`attempts.rs`) and the sensitive clipboard (`clipboard.rs`), all on `dern-session`'s policy. `apps/desktop/src-tauri` only wraps it in Tauri commands; the agent hosts it for GPUI. Tests in `tests/desktop_backend.rs`. |
 | `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
+| `apps/android` | A plain Gradle build (wrapper committed). Its `:platform` library holds the reusable Android Kotlin: the application, auto-lock, clipboard, Keystore (the device key and the presence key), OAuth keep-alive, recovery, autofill and the credential provider, with their manifest entries, resources, ProGuard rules and JVM tests. `scripts/android.sh` builds `dern-mobile` and its Kotlin bindings into it, and the host library and `enrolled_keyring` example that `:core:data`'s Robolectric tests load and unlock offline (`--bindings-only` builds just those, without an NDK). `DernApplication` runs in one of two modes: the native app's `NativeDernApplication` lets Rust own the session (a `withSession` client; every lock reaches Kotlin through the `LockListener`, which bumps `lockEpoch` and then runs the `LockHooks` stages; Kotlin only reports lifecycle, screen-off and the `next_wake_boot_secs` alarm), while the Flutter app keeps the legacy client and its Kotlin deadline until it is deleted. `:core:data` is the native app's `DernRepository`: every call off the main thread, user-safe `DernFailure`s, the post-operation hooks and the lock-epoch guard, plus `ProtectionProvider` (new and unlock protections, and a Rust re-authentication ticket for every gated call, made from a presence-key signature behind a fresh prompt or a passphrase Rust checks: the device key never authorises a gated call, keys and tickets are zeroed and passphrases wiped after use) and `SessionPolicySettings` (the idle timeout and the opt-in "Keep unlocked briefly in background", Rust's background grace, off by default and never longer than the idle timeout: tightened at once, loosened only with a `LOOSEN_POLICY` ticket), `SensitiveClipboard` (the only copy API: Rust's WP-C3 copies through `DernClipboard`, which a session client registers as Rust's `ClipboardSink`; the countdown is Rust's TTL), `PreferencesStore` (`dern_appearance_prefs` under the Flutter build's keys; the Flutter build's `showWebsiteIconsOptIn` is not moved into the keyring, so icons start off after the upgrade, S17) and `WebsiteIcons` (Rust's `website_icon` only while the sealed opt-in is on, decoded icons in memory and dropped on every lock) and `SponsorSessions` (adding a device: an `AddDevice` ticket first, then Rust's `add_device`; cancelled by a lock hook, and an approval after the epoch moves is refused). `:app` is the native app, wiring the repository to `:platform` through the adapters in `academy.rawkode.dern.adapters` and `AppContainer`; its `MainActivity` hardens the window and hosts the Compose root in `academy.rawkode.dern.root`: `RootViewModel` picks the onboarding, lock or unlocked graph and owns the `SessionHolder` (the session's ViewModel store and back stack, cleared on every lock and account switch), behind the privacy shield. `:core:security` is plain Kotlin (secret input buffers); `:core:ui` is the Compose design system and its secure primitives (secret text fields, `SecretValueText`, the `Dern*` dialog, sheet and menu wrappers, the re-authentication and risk acknowledgement dialogs, `ItemIcon`); `:lint-rules` holds the custom Lint checks every Android module runs in `lintDebug`. The `:feature:*` modules are the app's screens, each depending only on the `:core:*` modules and drawn by `:app` (the unlocked ones through `FeatureRouteScreen`): `:feature:onboarding` is Welcome, Create, Pair and Recover (a passphrase or Keystore device key, the entry to the PDS purge sheet, the pairing ticket and SAS dialogs that only Reject or Codes match close; a pasted `dernpair:` ticket never prints); `:feature:lock` is the lock screen (passphrase or device-key unlock through `ProtectionProvider`, Rust's wrong-secret and backoff messages shown as Rust words them, no sign-in action), reached by `:app` through `ProtectionUnlockSource`; `:feature:vaults` is the vaults home (local-first vaults, favourites, the contact card, the outbox count (the "Sync N" badge and Refresh are the shell's, in the app bar on every top-level tab), the in-memory search over `searchItems("")`), the item lists with their filters and Trash, the create and join vault dialogs (join shows the owner's fingerprint before anything joins), and the item detail (field secrecy from Rust's `is_secret_field` through `:core:data`'s `FieldSecrecy`, an unknown key secret; tiered fields, the rotation warning, the warning on an `#SshKey` item that Rust's `check_ssh_key` finds is no keypair with a confirmed one-step "Generate a new key" saved through the outbox, live TOTP codes from `totp_now` on a 1 s ticker while started; every secret, custom field and TOTP copy sensitive, URL copies public; the history whose secret changes show only `[concealed value changed]` and whose restore asks first; attachments added from a picked file of at most 50 MB or secret text, and saved only after a confirmation to a local-only picked document; favourite, archive, trash and the contact card actions), and the item editor (CUE types from `item_types`, field secrecy asked of Rust before any value exists, every secret, `#Env` value, custom value and the notes in a `SecretTextField` held by the view model and never in saved state, "Generate" in Rust with the generator's saved options, the one-step `ssh-ed25519` or post-quantum `ssh-mldsa44-ed25519` keypair from `generate_ssh_key`, URL bindings with a match mode including `androidapp://`, custom sections, tags, favourite and archive; a save is `queueOfflineWrite`, so the repository schedules the sync and clears the login index, and the shell shows "Saved on this device. Sync pending"; leaving with changes, by back, Cancel, the app bar or a tab (`LeaveGuards` in `:core:ui`), asks first, a lock never does); its view models drop everything on the first lock epoch change; `:feature:watchtower` is the Watchtower audit (Rust's `run_watchtower_audit`, the sealed breach-check opt-in, off by default, severity filters and dismissals); `:feature:generator` is the generator tab, every value generated and measured in Rust (`generate_secret`, `generate_ssh_key` with the post-quantum `ssh-mldsa44-ed25519`, `measure_secret_strength`), with the Flutter build's saved defaults and the masked history; `:feature:settings` is the Settings hub, Appearance (the website-icons opt-in, off by default) and Account & Security (accounts, Rust's idle timeout, a longer one only after re-authentication, keyring protection changes, Rust's clipboard expiry, Lock now, the trust anchor, screenshots allowed until the next lock); `:feature:passkeys` is the Passkeys screen (list, create, delete with a `DELETE_PASSKEY` ticket, the CXF export written only to a picked document after the risk box and a ticket, and the CXF import); `:feature:transfer` is Import & Backup (imports from a picked file of at most 50 MB or pasted text with a dry run first, the `.dern-backup` saved to and restored from a file, and the plaintext export, all written to a document picked before re-authentication, deleted on a lock or failure, and never shown); `:feature:devices` is Devices & Sync (recovery passkeys, devices and revoke, add device with Rust's QR matrix, outbox, conflicts and members, every destructive action behind a confirmation); `:feature:recovery` is Recovery shares, opened from Settings (Shamir M-of-N split and combine in Rust, shares masked, shown as Rust QR codes and copied as secrets, everything dropped on lock); `:feature:purge` is the PDS purge, a sheet on the welcome screen (a PDS sign-in, closing it cancels the sign-in) and a page from the Danger Zone (a `PURGE` ticket), both disabled until the typed DID matches exactly; the purge runs in `MainActivity`'s `PurgeSummaryHolder`, outside the session it ends, and its counts-only summary shows above the next root until dismissed. |
+| `apps/flutter/android` | The Flutter Android shell: `MainActivity`, `DernBridgePlugin` and the dispatcher. It includes `apps/android/platform`; never copy Kotlin between the two. |
 | `lexicons/` | atproto lexicons for `academy.rawkode.dern.*` records and the vault space type. Keep in sync with `dern-core` record types; republish with `scripts/publish-lexicons.sh` when they change. |
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
 | `fuzz/` | `cargo-fuzz` targets: `parsers`, `pairing`, `bundle`, `view`, `items`. |
@@ -37,21 +40,53 @@ is sans-IO and the other crates are adapters for its ports.
 
 ## Build, test and check
 
-Building needs a Rust toolchain and Go, because `dern-cue-bridge` compiles CUE's Go
-evaluator. `flake.nix` gives a shell with both, built on the repository's
-shared `flakes/rust` and `flakes/node`, and `nix build .#dern` builds the
-`dern` binary. cuenv enters that shell for every task.
+Building needs only a Rust toolchain (1.100 or newer, which rscue requires).
+`flake.nix` gives a shell with fenix's stable Rust and Node, and
+`nix build .#dern` builds the `dern` binary with the same toolchain. cuenv
+enters that shell for every task.
 
-The flake builds `dern-cue-bridge`'s Go bridge as its own derivation (`.#cue-bridge`),
-because the Nix sandbox has no network for `go build`. Its `go.mod` and `go.sum`
-pin `cuelang.org/go`, so when Go dependencies are bumped, set
-`cueBridgeVendorHash` in `flake.nix` to `lib.fakeHash`, run
-`nix build .#cue-bridge` and copy in the hash Nix reports.
+rscue is a git dependency pinned by `rev` in `Cargo.toml`; `deny.toml` allows
+its repository. When that rev changes, set `cargoLock.outputHashes` in
+`flake.nix` to `lib.fakeHash`, run `nix build .#dern` and copy in the hash Nix
+reports.
 
 CI runs the cuenv pipelines in `env.cue`: `pullRequest` and `default` run
-`fmt`, `clippy`, `test`, `deny`, `quint` and `build`; `devnet` and `fuzz` run
-as their own jobs; `advisories` runs `deny` daily. Run the first three before
-every commit:
+`fmt`, `clippy`, `test`, `deny`, `desktopTauriDeny`, `quint`, `build`,
+`iosBindings`, `desktopTauri` and `desktopTauriShell`; `devnet`, `fuzz` and
+`android` run as their own jobs; `advisories` runs `deny` and
+`desktopTauriDeny` daily. `iosBindings` fails when `ios/Generated` differs
+from what `scripts/ios.sh --bindings-only` generates, so commit the
+regenerated bindings with any change to a `dern-mobile` export.
+`desktopTauri` lints and tests the Tauri command layer in
+`apps/desktop/src-tauri`, which is its own workspace, without the
+`tauri-desktop` feature; `desktopTauriShell` repeats it with the feature in
+the flake's Linux `tauri` shell, which adds WebKitGTK (`nix develop .#tauri`).
+The backend they wrap, `crates/dern-desktop-core`, is tested by `test`.
+`android` checks the Play signing pin, that no Kotlin is copied and that
+`docs/android-conformance.md` maps every conformance row to tests that exist
+(`scripts/android-conformance.test.mjs`), tests the release bundle check and
+the Play uploader, builds `dern-mobile` for `arm64-v8a` and runs `./gradlew
+testDebugUnitTest :core:security:test :lint-rules:test lintDebug` in
+`apps/android`, which includes `:app`'s `SecurityConformanceTest` (one test
+per S row, over the real core).
+`androidDevices` runs nightly: from the emulator shell
+(`nix develop .#android-emulator`, x86_64 only, with the API 35 4 KB and
+16 KB system images) it builds `dern-mobile` for `x86_64` and runs
+`DeviceSecurityTest` (`app/src/androidTest`) on each Gradle managed device
+by itself (`./gradlew pixelApi35DebugAndroidTest` and
+`pixelApi35SixteenKilobytePagesDebugAndroidTest`, each with
+`-Pandroid.testInstrumentationRunnerArguments.expectedPageSize=4096` or
+`16384`, which the test requires); a new protection that
+only a device can show gets a test there and a row in the conformance map.
+`playRelease` runs on every push to `main` that touches the app and by
+hand. It builds the native app with `:app:bundleRelease`, checks it with
+`scripts/android-verify-bundle.sh` (the expected signer comes from the upload
+keystore) and publishes it to the internal testing track; a manual run picks the track
+and status, or `mode: validate-only` to validate a Play edit without
+committing.
+The `android`, `androidDevices` and `playRelease` jobs first check the
+committed Gradle wrapper jar against Gradle's published checksums.
+Run the first three before every commit:
 
 ```sh
 cuenv task fmt        # cargo fmt --all --check
@@ -98,6 +133,9 @@ looks), else one from `npx playwright install chromium`. The devnet uses npm and
   `missing_docs` and `unsafe_code = "forbid"`, all warnings denied in CI.
   Every public item needs a doc comment. Don't add `#[allow]` without a
   comment saying why.
+- Security policy that clients share goes in `dern-session`, never only in
+  a client. A change to a protection updates `docs/client-conformance.md`;
+  removing or weakening one also updates `docs/security-design.md`.
 - Keep `dern-core` sans-IO. Network, disk and time go behind a trait in
   `ports.rs`, with an in-memory implementation for tests.
 - Multi-step protocols are pure `StateMachine`s that return effects for a

@@ -99,8 +99,37 @@ export interface IssueMove {
 	changed: boolean;
 }
 
+/** One tool installed in the chosen scope and permitted for the current caller. */
+export interface InstalledTool {
+	extension: string;
+	version: string;
+	pin: string;
+	name: string;
+	description: string | null;
+	access: "read" | "participate" | "write";
+	input: Record<string, unknown>;
+	output: unknown;
+}
+
+/** Direct path ownership using the currently applied project map, with up to ten examples. */
+export interface ProjectImpact {
+	sha: string;
+	projectMapCommit: string | null;
+	changedPaths: number;
+	projects: Array<Pick<ProjectInfo, "name" | "root"> & {
+		displayName: string | null;
+		group: string | null;
+		files: { count: number; paths: string[] };
+	}>;
+	unassigned: { count: number; paths: string[] };
+}
+
 /** A cuenv project of a repository (spec monorepo-projects). */
 export interface ProjectInfo {
+	/** Latest open count reported by the project's enabled installations. */
+	open_issues?: number;
+	displayName?: string;
+	group?: string;
 	/** Its cuenv name, which addresses it. */
 	name: string;
 	/** Its directory, relative to the repository root; empty for the root. */
@@ -245,7 +274,15 @@ export interface SessionInfo {
 }
 
 /** An access token as listed: never its secret. */
+export interface ToolGrant {
+	project: string;
+	extension: string;
+	tool: string;
+	pin: string;
+}
+
 export interface TokenInfo {
+	tool_grant?: ToolGrant;
 	id: string;
 	account: string;
 	name: string;
@@ -259,6 +296,7 @@ export interface TokenInfo {
 }
 
 export interface TokenRequest {
+	tool_grant?: ToolGrant;
 	name: string;
 	scopes: Right[];
 	repos: string[] | null;
@@ -349,8 +387,19 @@ export type RefSignature = CommitSignature & {
 	violations: SigningViolation[];
 };
 
+/** The head checked and the commit that produced the last completed cuenv map. */
+export interface ProjectStatus {
+	state: "pending" | "ready" | "partial" | "refused" | "blocked" | "unknown";
+	commit: string;
+	mapCommit: string | null;
+	count: number;
+	problemCount: number;
+	problems: string[];
+}
+
 /** `GET …/config/status`: the applied configuration commit and any pending one. */
 export interface ConfigStatus {
+	projects?: ProjectStatus | null;
 	applied: { commit: string } | null;
 	pending: { commit: string; waiting_on: "signature_check" | "signing_violation" | "evaluation" } | null;
 }
@@ -371,6 +420,8 @@ export interface ImportJob {
 	repository: string;
 	/** The repository's path in the tree. */
 	path: string;
+	project?: string;
+	issue_numbers?: number[];
 	code: boolean;
 	issues: boolean;
 	state: "running" | "done" | "failed";
@@ -378,6 +429,15 @@ export interface ImportJob {
 	error?: string;
 	started_at: number;
 	finished_at?: number;
+}
+
+/** `POST /-/api/imports/preview`. Echo this object unchanged to confirm a refresh. */
+export interface ImportPreview {
+	repository: string;
+	path: string;
+	repo_id: string;
+	from: string;
+	to: string;
 }
 
 /** `POST /-/api/imports`. */
@@ -388,6 +448,12 @@ export interface ImportRequest {
 	into: string;
 	/** The new repository's name; the GitHub name, lowercased, when left out. */
 	slug?: string;
+	/** Only for issue imports. */
+	project?: string;
+	/** One batch of 1–25 distinct numbers. Omit to import every issue. */
+	issue_numbers?: number[];
+	/** Only for an in-place, fast-forward-only update of main. */
+	refresh?: ImportPreview;
 	code: boolean;
 	issues: boolean;
 	/** A GitHub token, for a private repository or GitHub's higher rate limit. Used once, never stored. */

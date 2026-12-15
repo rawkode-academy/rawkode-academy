@@ -31,10 +31,13 @@ import type {
   OnboardingRecoverResult,
   PairingSession,
   PutItemInput,
+  ReauthInput,
   RevealedField,
   RevealedGeneratorEntry,
   RootAuthInput,
   SampleCueItemInput,
+  SavedAttachment,
+  SavedFilesFolder,
   SignInSession,
   TotpResult,
   UnlockInput,
@@ -48,6 +51,11 @@ export interface DesktopApi {
   status(): Promise<DesktopStatus>;
   unlock(input: UnlockInput, profileDid?: string, idleTtlSecs?: number): Promise<DesktopStatus>;
   lockNow(reason?: LockReason): Promise<DesktopStatus>;
+  /**
+   * Calls `handler` whenever the backend locks, including locks it starts
+   * itself (idle timeout, sleep, OS screen lock). Returns an unsubscribe.
+   */
+  onLocked(handler: (reason: LockReason) => void): () => void;
   touchActivity(): Promise<DesktopStatus>;
   switchProfile(did: string): Promise<DesktopStatus>;
 
@@ -80,12 +88,8 @@ export interface DesktopApi {
     mimeType: string,
     dataB64: string,
   ): Promise<AttachmentMeta>;
-  downloadAttachment(
-    vault: string,
-    itemNameOrId: string,
-    blobId: string,
-    outputPath: string,
-  ): Promise<AttachmentMeta>;
+  /** The backend chooses where the file is saved and returns that path. */
+  downloadAttachment(vault: string, itemNameOrId: string, blobId: string): Promise<SavedAttachment>;
   deleteAttachment(vault: string, itemNameOrId: string, blobId: string): Promise<ItemDetail>;
 
   generatePassword(length: number, symbols: boolean): Promise<string>;
@@ -151,14 +155,13 @@ export interface DesktopApi {
     continueOnItemError: boolean,
   ): Promise<ImportApplyReport>;
   cancelImport(previewId: string): Promise<void>;
-  inspectDernBackup(dataB64?: string, filePath?: string): Promise<BackupHeader>;
-  exportDernBackup(backupPassword: string, outputPath?: string): Promise<BackupExportSummary>;
+  inspectDernBackup(dataB64: string): Promise<BackupHeader>;
+  exportDernBackup(reauth: ReauthInput, backupPassword: string): Promise<BackupExportSummary>;
   restoreDernBackup(
     backupPassword: string,
     defaultPolicy: ImportConflictPolicy,
     newVaultPersonal: boolean,
-    dataB64?: string,
-    filePath?: string,
+    dataB64: string,
   ): Promise<ImportApplyReport>;
 
   startOauthSignIn(handle: string, plcUrl?: string, pdsUrl?: string): Promise<SignInSession>;
@@ -166,6 +169,8 @@ export interface DesktopApi {
   submitOauthCallback(sessionId: string, callbackUrl: string): Promise<SignInSession>;
   cancelOauthSignIn(sessionId: string): Promise<SignInSession>;
   openExternalUrl(url: string): Promise<void>;
+  /** Opens the backend's private downloads or backups folder; returns its path. */
+  openSavedFilesFolder(folder: SavedFilesFolder): Promise<string>;
   onboardingInitPasskey(input: OnboardingInitInput): Promise<OnboardingInitResult>;
   onboardingRecover(input: OnboardingRecoverInput): Promise<OnboardingRecoverResult>;
   onboardingStartPairing(input: OnboardingPairInput): Promise<PairingSession>;
@@ -173,6 +178,11 @@ export interface DesktopApi {
 
 interface TauriInternals {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  transformCallback?(callback: (message: unknown) => void, once?: boolean): number;
+}
+
+interface TauriEventPluginInternals {
+  unregisterListener?(event: string, eventId: number): void;
 }
 
 export function isTauriRuntime(): boolean {
@@ -192,12 +202,53 @@ async function tauriInvoke<T>(cmd: string, args: Record<string, unknown> = {}): 
   return internals.invoke<T>(cmd, args);
 }
 
+/**
+ * Subscribes to a Tauri event through the IPC runtime, as
+ * `@tauri-apps/api/event` does, and returns an unsubscribe function.
+ */
+function listenTauriEvent<T>(event: string, handler: (payload: T) => void): () => void {
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  if (!internals?.transformCallback) {
+    return () => {};
+  }
+  let disposed = false;
+  let eventId: number | null = null;
+  const unlisten = (id: number) => {
+    (
+      window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: TauriEventPluginInternals }
+    ).__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener?.(event, id);
+    void internals.invoke('plugin:event|unlisten', { event, eventId: id }).catch(() => {});
+  };
+  const callbackId = internals.transformCallback((message) => {
+    handler((message as { payload: T }).payload);
+  });
+  internals
+    .invoke<number>('plugin:event|listen', { event, target: { kind: 'Any' }, handler: callbackId })
+    .then((id) => {
+      if (disposed) {
+        unlisten(id);
+      } else {
+        eventId = id;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    if (eventId !== null) {
+      unlisten(eventId);
+      eventId = null;
+    }
+  };
+}
+
 export function createTauriApi(): DesktopApi {
   return {
     status: () => tauriInvoke('status'),
     unlock: (input, profileDid, idleTtlSecs) =>
       tauriInvoke('unlock', { input, profileDid, idleTtlSecs }),
     lockNow: (reason) => tauriInvoke('lock_now', { reason }),
+    onLocked: (handler) => listenTauriEvent<LockReason>('dern://locked', handler),
     touchActivity: () => tauriInvoke('touch_activity'),
     switchProfile: (did) => tauriInvoke('switch_profile', { did }),
 
@@ -241,13 +292,8 @@ export function createTauriApi(): DesktopApi {
         mimeType,
         dataB64,
       }),
-    downloadAttachment: (vault, itemNameOrId, blobId, outputPath) =>
-      tauriInvoke('download_attachment', {
-        vault,
-        itemNameOrId,
-        blobId,
-        outputPath,
-      }),
+    downloadAttachment: (vault, itemNameOrId, blobId) =>
+      tauriInvoke('download_attachment', { vault, itemNameOrId, blobId }),
     deleteAttachment: (vault, itemNameOrId, blobId) =>
       tauriInvoke('delete_attachment', { vault, itemNameOrId, blobId }),
 
@@ -315,14 +361,12 @@ export function createTauriApi(): DesktopApi {
         continueOnItemError,
       }),
     cancelImport: (previewId) => tauriInvoke('cancel_import', { previewId }),
-    inspectDernBackup: (dataB64, filePath) =>
-      tauriInvoke('inspect_dern_backup', { dataB64, filePath }),
-    exportDernBackup: (backupPassword, outputPath) =>
-      tauriInvoke('export_dern_backup', { backupPassword, outputPath }),
-    restoreDernBackup: (backupPassword, defaultPolicy, newVaultPersonal, dataB64, filePath) =>
+    inspectDernBackup: (dataB64) => tauriInvoke('inspect_dern_backup', { dataB64 }),
+    exportDernBackup: (reauth, backupPassword) =>
+      tauriInvoke('export_dern_backup', { reauth, backupPassword }),
+    restoreDernBackup: (backupPassword, defaultPolicy, newVaultPersonal, dataB64) =>
       tauriInvoke('restore_dern_backup', {
         dataB64,
-        filePath,
         backupPassword,
         defaultPolicy,
         newVaultPersonal,
@@ -335,6 +379,7 @@ export function createTauriApi(): DesktopApi {
       tauriInvoke('submit_oauth_callback', { sessionId, callbackUrl }),
     cancelOauthSignIn: (sessionId) => tauriInvoke('cancel_oauth_sign_in', { sessionId }),
     openExternalUrl: (url) => tauriInvoke('open_external_url', { url }),
+    openSavedFilesFolder: (folder) => tauriInvoke('open_saved_files_folder', { folder }),
     onboardingInitPasskey: (input) => tauriInvoke('onboarding_init_passkey', { input }),
     onboardingRecover: (input) => tauriInvoke('onboarding_recover', { input }),
     onboardingStartPairing: (input) => tauriInvoke('onboarding_start_pairing', { input }),

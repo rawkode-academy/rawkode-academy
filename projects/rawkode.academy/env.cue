@@ -4,6 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Base...
 
+group: *"Rawkode Academy" | string
+
 env: {
 	AUTH_SECRET:                "dummy-for-cli"
 	GITHUB_OAUTH_CLIENT_ID:     "dummy"

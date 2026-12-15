@@ -7,6 +7,7 @@
 
 mod account;
 mod admin;
+mod agent;
 mod cli;
 mod config;
 mod credentials;
@@ -15,6 +16,7 @@ mod forge;
 mod git;
 mod gpg;
 mod loopback;
+mod mcp;
 mod oauth;
 mod paths;
 mod pds;
@@ -76,6 +78,8 @@ async fn run(args: Vec<String>) -> i32 {
         Command::Status(status) => account::status(&ctx, status).await,
         Command::Token(token) => account::token(&ctx, token).await,
         Command::Repo(repo) => account::repo(&ctx, repo).await,
+        Command::Mcp(args) => mcp::serve(&ctx, args).await,
+        Command::Events(args) => agent::events(&ctx, args).await,
         Command::Identity(identity) => match identity.command {
             IdentityCommand::Resolve { who } => account::resolve(&ctx, &who).await,
         },

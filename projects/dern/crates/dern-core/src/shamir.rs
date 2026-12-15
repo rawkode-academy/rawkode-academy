@@ -8,6 +8,12 @@
 //! hiding when fewer than `M` shares are combined) and a per-share integrity
 //! digest, and can be sealed to each trusted contact's X-Wing key with
 //! context-bound associated data and an ML-DSA-65 signature.
+//!
+//! [`ShamirShare::decode`] and [`combine_shares`] also accept the shares the
+//! Flutter app split in Dart: the same polynomial, field, JSON and
+//! `dern-share:` text, with the commitment and the share digest hashed as
+//! plain prefixed concatenations instead of a [`Transcript`]. A split always
+//! produces the transcript form; shares of the two forms never combine.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -21,7 +27,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::cert::VerifiedAccount;
 use crate::crypto::{KemKey, KemPublicKey, Signer, VerifyingKey};
-use crate::encoding::{Bytes, Transcript, b64, hex, unb64};
+use crate::encoding::{Bytes, Transcript, b64, hex, sha256, unb64};
 use crate::keys::DeviceId;
 use crate::nsid;
 use crate::records::types;
@@ -36,6 +42,8 @@ pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 
 const SHARE_SALT_LEN: usize = 16;
 const SHARE_PREFIX: &str = "dern-share:";
+const FLUTTER_COMMITMENT_PREFIX: &[u8] = b"dern/v2/shamir-commit:";
+const FLUTTER_SHARE_DIGEST_PREFIX: &[u8] = b"dern/v2/shamir-share:";
 const RECOVERY_SHARE_KEM_INFO: &[u8] = b"dern/v2/recovery-share";
 
 type GfShare = DefaultShare<IdentifierGf256, IdentifierGf256>;
@@ -67,6 +75,53 @@ fn shamir_commitment(salt: &[u8], secret: &[u8]) -> [u8; 32] {
         .append_u64("secretLen", secret.len() as u64)
         .append("secret", secret);
     t.digest()
+}
+
+/// How a share's commitment and digest were hashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShareForm {
+    /// [`split_secret`]: [`Transcript`] digests.
+    Transcript,
+    /// The Flutter app's Dart split: `SHA-256` over a prefix and the fields
+    /// concatenated, the secret length as two big-endian bytes.
+    Flutter,
+}
+
+impl ShareForm {
+    /// The salted commitment to `secret`, or `None` when this form cannot
+    /// express its length.
+    fn commitment(self, salt: &[u8], secret: &[u8]) -> Option<[u8; 32]> {
+        match self {
+            Self::Transcript => Some(shamir_commitment(salt, secret)),
+            Self::Flutter => {
+                let length = u16::try_from(secret.len()).ok()?;
+                let mut input = Zeroizing::new(Vec::with_capacity(
+                    FLUTTER_COMMITMENT_PREFIX.len() + salt.len() + 2 + secret.len(),
+                ));
+                input.extend_from_slice(FLUTTER_COMMITMENT_PREFIX);
+                input.extend_from_slice(salt);
+                input.extend_from_slice(&length.to_be_bytes());
+                input.extend_from_slice(secret);
+                Some(sha256(&input))
+            }
+        }
+    }
+}
+
+/// The Flutter app's share digest. Every field before `data` has a fixed
+/// length, so the concatenation is unambiguous.
+fn flutter_share_digest(share: &ShamirShare) -> [u8; 32] {
+    let mut input = Vec::with_capacity(
+        FLUTTER_SHARE_DIGEST_PREFIX.len() + 3 + 32 + SHARE_SALT_LEN + share.data.as_slice().len(),
+    );
+    input.extend_from_slice(FLUTTER_SHARE_DIGEST_PREFIX);
+    input.extend_from_slice(&[share.index, share.threshold, share.total]);
+    input.extend_from_slice(share.commitment.as_slice());
+    input.extend_from_slice(share.salt_share.as_slice());
+    input.extend_from_slice(share.data.as_slice());
+    let digest = sha256(&input);
+    input.zeroize();
+    digest
 }
 
 fn compute_share_digest(
@@ -110,8 +165,14 @@ pub struct ShamirShare {
 }
 
 impl ShamirShare {
-    /// Validates parameters and verifies the share's own integrity digest.
+    /// Validates parameters and verifies the share's own integrity digest,
+    /// in either the [`split_secret`] form or the Flutter app's.
     pub fn verify(&self) -> Result<()> {
+        self.form().map(|_| ())
+    }
+
+    /// Validates the share and returns the form its digest was made in.
+    fn form(&self) -> Result<ShareForm> {
         if self.threshold < MIN_THRESHOLD
             || self.total > MAX_SHARES
             || self.threshold > self.total
@@ -149,10 +210,16 @@ impl ShamirShare {
             self.salt_share.as_slice(),
             self.data.as_slice(),
         );
-        if !ct_eq(self.share_digest.as_slice(), &expected) {
-            return Err(Error::Decrypt("shamir share digest mismatch"));
+        if ct_eq(self.share_digest.as_slice(), &expected) {
+            return Ok(ShareForm::Transcript);
         }
-        Ok(())
+        // The Flutter form only has two bytes for the secret length.
+        if u16::try_from(self.data.as_slice().len()).is_ok()
+            && ct_eq(self.share_digest.as_slice(), &flutter_share_digest(self))
+        {
+            return Ok(ShareForm::Flutter);
+        }
+        Err(Error::Decrypt("shamir share digest mismatch"))
     }
 
     /// Encodes this share as `dern-share:<base64url json>` inside a [`Zeroizing`] buffer.
@@ -306,7 +373,7 @@ pub fn combine_shares(shares: &[ShamirShare]) -> Result<Zeroizing<Vec<u8>>> {
     let first = shares
         .first()
         .ok_or_else(|| Error::Protocol("no shamir shares provided".into()))?;
-    first.verify()?;
+    let form = first.form()?;
 
     let threshold = first.threshold;
     let total = first.total;
@@ -315,7 +382,11 @@ pub fn combine_shares(shares: &[ShamirShare]) -> Result<Zeroizing<Vec<u8>>> {
 
     let mut seen_indices = BTreeSet::new();
     for share in shares {
-        share.verify()?;
+        if share.form()? != form {
+            return Err(Error::Protocol(
+                "shamir shares mix the Flutter and the current formats".into(),
+            ));
+        }
         if share.threshold != threshold || share.total != total {
             return Err(Error::Protocol(
                 "shamir shares have mismatched threshold or total count".into(),
@@ -364,7 +435,9 @@ pub fn combine_shares(shares: &[ShamirShare]) -> Result<Zeroizing<Vec<u8>>> {
     if recovered.len() != data_len + SHARE_SALT_LEN {
         return Err(Error::Protocol("vsss-rs combine length mismatch".into()));
     }
-    let expected_commit = shamir_commitment(&recovered[data_len..], &recovered[..data_len]);
+    let expected_commit = form
+        .commitment(&recovered[data_len..], &recovered[..data_len])
+        .ok_or(Error::Decrypt("shamir secret commitment mismatch"))?;
     if !ct_eq(&expected_commit, commitment) {
         return Err(Error::Decrypt("shamir secret commitment mismatch"));
     }

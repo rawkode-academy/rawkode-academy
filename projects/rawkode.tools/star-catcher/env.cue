@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-tools-star-catcher"
+name:        "rawkode-tools-star-catcher"
+displayName: "Star Catcher"
 
 let _t = tasks
 

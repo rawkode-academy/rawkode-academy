@@ -54,7 +54,9 @@ pub use crate::actors::installations::{
 #[cfg(feature = "legacy-org-seed")]
 pub use crate::actors::legacy::LegacySeed;
 pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
-pub use crate::actors::repo::{DeleteRepo, RecordRefEvents, Repo, RepoStatus, RepoStatusQuery};
+pub use crate::actors::repo::{
+    DeleteRepo, Draft, OpenDraft, ReadDraft, RecordRefEvents, Repo, RepoStatus, RepoStatusQuery,
+};
 pub use crate::actors::revisions::{ChangeRevisions, Revision, is_change_id};
 pub use crate::actors::signing::{
     BranchSignatures, ConfigStatus, ConfigStatusQuery, ProofReferenced, RecheckOutcome,
@@ -78,9 +80,9 @@ pub use crate::git_objects::{
 pub use crate::outbox::{Flush, FlushTree};
 pub use crate::rollup::{PushOpenIssues, ReportOpenIssues};
 pub use crate::services::{
-    BrowseReply, GitHost, IdentityLimits, Services, git_host_browse, git_host_conflicts,
-    git_host_forwarding_token, git_host_jj_commits, git_host_search, git_host_url,
-    install_services,
+    BrowseReply, GitHost, IdentityLimits, Services, git_host_browse, git_host_changed_paths,
+    git_host_conflicts, git_host_forwarding_token, git_host_jj_commits, git_host_local_objects,
+    git_host_search, git_host_url, install_services,
 };
 pub use crate::slug::{NodePath, NodePathError, PATH_MAX, Slug, SlugError};
 pub use crate::ui_check::{check_action_result, check_document, check_person_nodes, safe_link};

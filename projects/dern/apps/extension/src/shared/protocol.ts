@@ -5,7 +5,7 @@
  */
 
 export const NMH_HOST_NAME = "academy.rawkode.dern";
-export const NMH_PROTOCOL_VERSION = 1;
+export const NMH_PROTOCOL_VERSION = 2;
 export const MAX_NMH_FRAME_BYTES = 1024 * 1024;
 
 export type AgentErrorCode =
@@ -194,7 +194,7 @@ export type NmhWireMessage =
       type: "hello";
       version: number;
       origin: string;
-      client_nonce_b64: string;
+      client_nonce_commitment_b64: string;
       client_kem_pub_b64: string;
     }
   | {
@@ -205,6 +205,15 @@ export type NmhWireMessage =
       kem_enc_b64: string;
       kem_ct_b64: string;
       pairing_required: boolean;
+    }
+  | {
+      type: "revealNonce";
+      session_id: string;
+      client_nonce_b64: string;
+    }
+  | {
+      type: "nonceAccepted";
+      session_id: string;
     }
   | {
       type: "confirmPairing";
@@ -338,9 +347,33 @@ export type BgRequest =
   | { kind: "bg.getPrefs" }
   | { kind: "bg.setPrefs"; prefs: Partial<{ autoCopyTotp: boolean; showInlineIcons: boolean; defaultVault: string | null }> }
   | { kind: "bg.getFrameMatches"; pageUrl: string; includeCardsAndIdentities?: boolean }
-  | { kind: "bg.getItemForFill"; vault: string; itemId: string; pageUrl: string }
+  | {
+      kind: "bg.getItemForFill";
+      vault: string;
+      itemId: string;
+      pageUrl: string;
+      /** For a card or identity: the token of the user's approved confirmation. */
+      confirmationToken?: string;
+    }
+  | {
+      kind: "bg.requestCardOrIdentityFill";
+      pageUrl: string;
+      vault: string;
+      itemId: string;
+      /** Labels of the fields the frame will fill, shown to the user. */
+      fields: string[];
+    }
+  | { kind: "bg.getFillConfirmation"; token: string }
+  | { kind: "bg.answerFillConfirmation"; token: string; approved: boolean }
   | { kind: "bg.getTotpForFill"; vault: string; itemId: string; pageUrl: string }
-  | { kind: "bg.stageCredentialSave"; pageUrl: string; username: string; password: string }
+  | {
+      kind: "bg.stageCredentialSave";
+      pageUrl: string;
+      username: string;
+      password: string;
+      /** False when the page, not the user or Dern, put the username in the field. */
+      usernameFromUser?: boolean;
+    }
   | { kind: "bg.getPendingSave"; pageUrl: string }
   | { kind: "bg.commitPendingSave"; pageUrl: string; targetVault: string; mode: "update" | "create"; customName?: string }
   | { kind: "bg.dismissPendingSave" }
@@ -360,3 +393,11 @@ export type BgRequest =
   | { kind: "bg.triggerActiveTabFill"; vault: string; itemId: string }
   | { kind: "bg.fillGeneratedInActiveTab"; value: string }
   | { kind: "bg.getTabWatchtowerRisks"; pageUrl?: string };
+
+/** What the fill confirmation page shows the user. */
+export interface FillConfirmationDetails {
+  itemName: string;
+  itemKind: string;
+  origin: string;
+  fields: string[];
+}

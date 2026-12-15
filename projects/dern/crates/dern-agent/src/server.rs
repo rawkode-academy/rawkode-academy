@@ -14,7 +14,7 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as
 use dern_atproto::oauth::{GrantSink, OAuthGrant};
 use dern_atproto::{AtprotoNetwork, PlcResolver, Session, Xrpc, is_loopback_http};
 use dern_core::encoding::Bytes;
-use dern_core::engine::{Engine, RichItemInput};
+use dern_core::engine::{Engine, RichItemInput, UnopenedVaults};
 use dern_core::env_policy::{is_dern_var, validate_env};
 use dern_core::item::{CustomFieldKind, ItemType};
 use dern_core::passkey::{
@@ -34,7 +34,7 @@ use tokio::sync::{Mutex, oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::clipboard::{ClipboardBackend, ConcealedClipboard, DEFAULT_CLIPBOARD_TTL};
-use crate::error::{AgentError, Result};
+use crate::error::{AgentError, AgentErrorCode, Result};
 use crate::ipc::{IpcListener, IpcStream, PeerIdentity, PeerPolicy, socket_path_for_home};
 use crate::nmh::{ExtensionAllowlist, NmhServerSession, validate_extension_origin};
 use crate::protectors::{AgentKeyringStore, AnyAgentProtector};
@@ -57,6 +57,87 @@ pub const DEFAULT_IDLE_TTL: Duration = Duration::from_mins(15);
 
 /// Default interval between idle / sleep-jump checks.
 pub const DEFAULT_SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Unlock attempts allowed without a pause. Each attempt counts until one
+/// succeeds; from this attempt on, the next one must wait.
+const FREE_UNLOCK_ATTEMPTS: u32 = 5;
+
+/// Longest pause enforced between failed unlock attempts.
+const MAX_UNLOCK_BACKOFF: Duration = Duration::from_mins(5);
+
+/// Seconds an unpaired Native Messaging session waits for SAS confirmation
+/// before the daemon drops it.
+const UNPAIRED_NMH_SESSION_TTL_SECS: u64 = 300;
+
+/// Most Native Messaging sessions, paired or not, the daemon keeps at once.
+const MAX_NMH_SESSIONS: usize = 32;
+
+/// Most unpaired Native Messaging sessions one origin keeps at once, so two
+/// browser profiles of the same extension can pair at the same time.
+const MAX_UNPAIRED_NMH_SESSIONS_PER_ORIGIN: usize = 4;
+
+/// Drops unpaired sessions that have waited longer than
+/// [`UNPAIRED_NMH_SESSION_TTL_SECS`] for confirmation.
+fn expire_unpaired_nmh_sessions(sessions: &mut BTreeMap<String, NmhServerSession>, now_secs: u64) {
+    sessions.retain(|_, session| {
+        session.is_paired()
+            || now_secs.saturating_sub(session.created_at()) < UNPAIRED_NMH_SESSION_TTL_SECS
+    });
+}
+
+/// Removes the oldest session that `evictable` picks, if there is one.
+fn evict_oldest_nmh_session(
+    sessions: &mut BTreeMap<String, NmhServerSession>,
+    evictable: impl Fn(&NmhServerSession) -> bool,
+) -> bool {
+    let oldest = sessions
+        .values()
+        .filter(|existing| evictable(existing))
+        .min_by_key(|existing| (existing.is_paired(), existing.created_at()))
+        .map(|existing| existing.session_id().to_owned());
+    oldest.is_some_and(|session_id| sessions.remove(&session_id).is_some())
+}
+
+/// Stores a new session. An origin keeps at most
+/// [`MAX_UNPAIRED_NMH_SESSIONS_PER_ORIGIN`] unpaired sessions, and when the map
+/// is full the oldest session goes, unpaired first. Handshakes are not rate
+/// limited: the keys and SAS code are bound to the whole handshake transcript,
+/// so extra handshakes give a relay nothing, and a limit shared by every caller
+/// would let one caller keep the real extension from connecting.
+fn admit_nmh_session(
+    sessions: &mut BTreeMap<String, NmhServerSession>,
+    session: NmhServerSession,
+    now_secs: u64,
+) {
+    expire_unpaired_nmh_sessions(sessions, now_secs);
+    let same_origin_unpaired = |existing: &NmhServerSession| {
+        !existing.is_paired() && existing.origin() == session.origin()
+    };
+    while sessions
+        .values()
+        .filter(|existing| same_origin_unpaired(existing))
+        .count()
+        >= MAX_UNPAIRED_NMH_SESSIONS_PER_ORIGIN
+    {
+        if !evict_oldest_nmh_session(sessions, same_origin_unpaired) {
+            break;
+        }
+    }
+    while sessions.len() >= MAX_NMH_SESSIONS {
+        if !evict_oldest_nmh_session(sessions, |_| true) {
+            break;
+        }
+    }
+    sessions.insert(session.session_id().to_owned(), session);
+}
+
+/// Pause before the next unlock attempt after `attempts` unsuccessful ones:
+/// one second at [`FREE_UNLOCK_ATTEMPTS`], doubling up to [`MAX_UNLOCK_BACKOFF`].
+fn unlock_backoff(attempts: u32) -> Option<Duration> {
+    let over = attempts.checked_sub(FREE_UNLOCK_ATTEMPTS)?;
+    let seconds = 1u64.checked_shl(over).unwrap_or(u64::MAX);
+    Some(Duration::from_secs(seconds).min(MAX_UNLOCK_BACKOFF))
+}
 
 /// Monotonic + wall-clock source for idle TTL and suspend/sleep-jump detection.
 pub trait ClockSource: Send + Sync {
@@ -439,6 +520,13 @@ pub trait AgentBackend: Send + Sync {
     async fn switch_profile(&mut self, did: &str) -> Result<()>;
     /// Lists vaults visible to the active account.
     async fn list_vaults(&self) -> Result<Vec<VaultSummary>>;
+    /// Resolves a vault name or `at:space/...` reference to one vault. A
+    /// vault that fails to open and may carry the name is an error, not a
+    /// vault to pass over.
+    async fn resolve_vault(&self, vault: &str) -> Result<VaultSummary> {
+        let _ = vault;
+        Err(AgentError::Unsupported("resolving a vault by name".into()))
+    }
     /// Searches the encrypted local item index.
     async fn search_items(
         &self,
@@ -588,13 +676,39 @@ impl<N: Network, T: TrustStore, C: Clock> EngineBackend<N, T, C> {
             return Ok(VaultRef::parse(arg)?);
         }
         let engine = self.engine()?;
-        let mut found = Vec::new();
+        let mut exact = Vec::new();
+        let mut folded = Vec::new();
+        let mut unopened = UnopenedVaults::default();
         for vault in engine.list_vaults().await? {
-            if let Ok(view) = engine.read_vault(&vault).await
-                && view.name.eq_ignore_ascii_case(arg)
-            {
-                found.push(vault);
+            match engine.read_vault(&vault).await {
+                Ok(view) => {
+                    if view.name == arg {
+                        exact.push(vault.clone());
+                    }
+                    if view.name.eq_ignore_ascii_case(arg) {
+                        folded.push(vault);
+                    }
+                }
+                // A vault that fails to open is not absent: passing over it
+                // would let whoever broke it hand its name to another vault.
+                Err(e) => {
+                    engine
+                        .note_unopened_vault(&mut unopened, &vault, e, |view| {
+                            view.name.eq_ignore_ascii_case(arg)
+                        })
+                        .await?;
+                }
             }
+        }
+        let mut found = if exact.is_empty() { folded } else { exact };
+        if let Some((vault, error)) =
+            unopened.blocking(&engine.identity().did, &found.iter().collect::<Vec<_>>())
+        {
+            // Not `NotFound`: callers may treat that as an absent secret.
+            return Err(AgentError::Protocol(format!(
+                "vault {vault} could not be opened ({error}), so a search by name \
+                 cannot rule it out; pass its at:space/... reference instead"
+            )));
         }
         match found.len() {
             0 => Err(AgentError::NotFound(format!("vault {arg:?}"))),
@@ -664,21 +778,17 @@ where
         let mut out = Vec::new();
         for v in vaults {
             if let Ok(view) = engine.read_vault(&v).await {
-                let role = view
-                    .log
-                    .members()
-                    .get(my_did)
-                    .map(|r| r.as_str().to_owned());
-                out.push(VaultSummary {
-                    vault: v.as_str().to_owned(),
-                    name: view.name.clone(),
-                    epoch: view.epoch(),
-                    role,
-                    item_count: view.items().len(),
-                });
+                out.push(vault_summary(&v, &view, my_did));
             }
         }
         Ok(out)
+    }
+
+    async fn resolve_vault(&self, vault: &str) -> Result<VaultSummary> {
+        let engine = self.engine()?;
+        let vault = self.resolve_vault_ref(vault).await?;
+        let view = engine.read_vault(&vault).await?;
+        Ok(vault_summary(&vault, &view, &engine.identity().did))
     }
 
     async fn search_items(
@@ -1025,6 +1135,20 @@ where
     }
 }
 
+fn vault_summary(vault: &VaultRef, view: &VaultView, my_did: &str) -> VaultSummary {
+    VaultSummary {
+        vault: vault.as_str().to_owned(),
+        name: view.name.clone(),
+        epoch: view.epoch(),
+        role: view
+            .log
+            .members()
+            .get(my_did)
+            .map(|r| r.as_str().to_owned()),
+        item_count: view.items().len(),
+    }
+}
+
 fn decode_b64_any(s: &str, what: &'static str) -> Result<Vec<u8>> {
     BASE64_URL
         .decode(s.as_bytes())
@@ -1289,6 +1413,10 @@ pub struct AgentConfig {
     pub allowed_nmh_origins: ExtensionAllowlist,
     /// Optional peer executable allowlist on local IPC.
     pub peer_policy: PeerPolicy,
+    /// Executables trusted to sign SSH requests on behalf of another process
+    /// (the standalone SSH agent proxy). Defaults to the agent's own
+    /// executable, which is also what `dern ssh-agent` runs.
+    pub trusted_ssh_relays: Vec<PathBuf>,
     /// Whether Native Messaging sessions require 6-digit SAS pairing confirmation.
     pub require_nmh_pairing: bool,
 }
@@ -1312,6 +1440,7 @@ impl AgentConfig {
             clipboard_ttl: DEFAULT_CLIPBOARD_TTL,
             allowed_nmh_origins: ExtensionAllowlist::from_env_and_defaults(),
             peer_policy: PeerPolicy::default(),
+            trusted_ssh_relays: std::env::current_exe().ok().into_iter().collect(),
             require_nmh_pairing: true,
         }
     }
@@ -1334,11 +1463,36 @@ struct UnlockedRuntime {
     last_tick_wall: SystemTime,
 }
 
+/// Who sent an unlock request, for counting failed attempts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum UnlockCaller {
+    /// Direct local IPC (the CLI or the desktop app).
+    LocalIpc,
+    /// A paired Native Messaging session of this (allowlisted) origin.
+    NativeMessaging(String),
+}
+
+/// Failed unlock attempts from one kind of caller.
+#[derive(Debug, Default)]
+struct UnlockBackoff {
+    /// Attempts that are running or were refused for wrong credentials since
+    /// the last success.
+    attempts: u32,
+    /// Monotonic time before which a new attempt is refused.
+    retry_after: Option<Duration>,
+}
+
 #[derive(Default)]
 struct DaemonState {
     unlocked: Option<UnlockedRuntime>,
     last_lock_reason: Option<LockReason>,
     last_trigger_seq: u64,
+    /// Counts every lock, including one that finds the daemon already locked,
+    /// so an unlock in flight can tell that a lock arrived while it waited.
+    lock_generation: u64,
+    /// Failed unlock attempts and pauses, kept apart for each kind of caller
+    /// so a paired extension that guesses cannot lock out the local user.
+    unlock_backoffs: BTreeMap<UnlockCaller, UnlockBackoff>,
     nmh_sessions: BTreeMap<String, NmhServerSession>,
     shutdown: bool,
 }
@@ -1472,7 +1626,7 @@ impl AgentServer {
     /// Signs `data` with the unlocked `#SshKey` matching `key_id` directly on the daemon.
     pub async fn sign_with_key(&self, key_id: &str, data: &[u8], flags: u32) -> Result<Vec<u8>> {
         self.clone_handles()
-            .sign_ssh_raw_by_selector(key_id, data, flags, None)
+            .sign_ssh_raw_by_selector(key_id, data, flags, SshRequester::default())
             .await
     }
 
@@ -1503,6 +1657,7 @@ impl AgentServer {
         if let Some(mut rt) = guard.unlocked.take() {
             rt.backend.zeroize_and_clear();
         }
+        guard.lock_generation = guard.lock_generation.wrapping_add(1);
         guard.last_lock_reason = Some(reason);
         let _ = clipboard.wipe_now();
     }
@@ -1662,6 +1817,7 @@ impl AgentServer {
             ssh_sign_policy: Arc::clone(&self.ssh_sign_policy),
             lock_trigger: self.lock_trigger.clone(),
             state: Arc::clone(&self.state),
+            unlock_caller: UnlockCaller::LocalIpc,
         }
     }
 
@@ -1695,7 +1851,7 @@ impl SshAgentBackend for AgentServerSshBackend {
         peer: Option<&PeerIdentity>,
     ) -> Result<Vec<u8>> {
         self.0
-            .sign_ssh_raw_by_blob(public_blob, data, flags, peer)
+            .sign_ssh_raw_by_blob(public_blob, data, flags, SshRequester::direct(peer))
             .await
     }
 }
@@ -1710,6 +1866,25 @@ struct ServerConnHandles {
     ssh_sign_policy: Arc<dyn SshSignPolicy>,
     lock_trigger: LockTrigger,
     state: Arc<Mutex<DaemonState>>,
+    /// Who the requests on these handles come from.
+    unlock_caller: UnlockCaller,
+}
+
+/// Who asked for an SSH signature: the verified peer, and the process a
+/// trusted relay says it serves (`forwarded`), which the OS did not verify.
+#[derive(Clone, Copy, Default)]
+struct SshRequester<'a> {
+    peer: Option<&'a PeerIdentity>,
+    forwarded: Option<&'a PeerIdentity>,
+}
+
+impl<'a> SshRequester<'a> {
+    fn direct(peer: Option<&'a PeerIdentity>) -> Self {
+        Self {
+            peer,
+            forwarded: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1784,6 +1959,14 @@ fn resolve_ssh_signing_key(
 }
 
 impl ServerConnHandles {
+    /// Whether the OS-verified `relay` runs an executable trusted to forward
+    /// the process it serves.
+    fn is_trusted_ssh_relay(&self, relay: &PeerIdentity) -> bool {
+        relay.executable.as_deref().is_some_and(|executable| {
+            crate::ipc::executable_matches(executable, &self.config.trusted_ssh_relays)
+        })
+    }
+
     async fn serve_connection(self, mut stream: IpcStream) {
         let peer = stream.peer().clone();
         while let Ok(Some(req)) = stream.recv::<AgentRequest>().await {
@@ -1842,10 +2025,15 @@ impl ServerConnHandles {
         selector: &str,
         data: &[u8],
         flags: u32,
-        peer: Option<&PeerIdentity>,
+        requester: SshRequester<'_>,
     ) -> Result<Vec<u8>> {
         let (_id, sig) = self
-            .sign_ssh_common(SshKeyLookup::Selector(selector), data, Some(flags), peer)
+            .sign_ssh_common(
+                SshKeyLookup::Selector(selector),
+                data,
+                Some(flags),
+                requester,
+            )
             .await?;
         Ok(sig)
     }
@@ -1855,14 +2043,14 @@ impl ServerConnHandles {
         public_blob: &[u8],
         data: &[u8],
         flags: u32,
-        peer: Option<&PeerIdentity>,
+        requester: SshRequester<'_>,
     ) -> Result<Vec<u8>> {
         let (_id, sig) = self
             .sign_ssh_common(
                 SshKeyLookup::PublicBlob(public_blob),
                 data,
                 Some(flags),
-                peer,
+                requester,
             )
             .await?;
         Ok(sig)
@@ -1873,7 +2061,7 @@ impl ServerConnHandles {
         lookup: SshKeyLookup<'_>,
         data: &[u8],
         explicit_flags: Option<u32>,
-        peer: Option<&PeerIdentity>,
+        requester: SshRequester<'_>,
     ) -> Result<(SshIdentity, Vec<u8>)> {
         let entries = {
             let mut guard = self.state.lock().await;
@@ -1902,7 +2090,8 @@ impl ServerConnHandles {
             sshsig_namespace: inspect_sshsig_namespace(data),
             flags: effective_flags,
             payload_len: data.len(),
-            peer: peer.cloned(),
+            peer: requester.peer.cloned(),
+            forwarded_requester: requester.forwarded.cloned(),
         };
         if !self.ssh_sign_policy.authorize_ssh_sign(&policy_req).await? {
             return Err(AgentError::ActionDenied(
@@ -2005,11 +2194,84 @@ impl ServerConnHandles {
                         Duration::from_secs(s)
                     }
                 });
-                let backend = self.factory.unlock(&method, profile_did.as_deref()).await?;
+                let (lock_generation_at_start, started_mono, started_wall) = {
+                    let mut guard = self.state.lock().await;
+                    let now_mono = self.clock.now_mono();
+                    let backoff = guard
+                        .unlock_backoffs
+                        .entry(self.unlock_caller.clone())
+                        .or_default();
+                    if let Some(retry_after) = backoff.retry_after
+                        && now_mono < retry_after
+                    {
+                        let wait = retry_after.saturating_sub(now_mono).as_secs().max(1);
+                        return Err(AgentError::ActionDenied(format!(
+                            "too many unlock attempts; try again in {wait}s"
+                        )));
+                    }
+                    // Count the attempt before the backend runs, so guesses
+                    // sent in parallel are limited as well.
+                    backoff.attempts = backoff.attempts.saturating_add(1);
+                    backoff.retry_after =
+                        unlock_backoff(backoff.attempts).map(|pause| now_mono + pause);
+                    // Dispatch has already applied any pending lock trigger.
+                    (guard.lock_generation, now_mono, self.clock.now_wall())
+                };
+                let unlocked = self.factory.unlock(&method, profile_did.as_deref()).await;
+                let mut backend = match unlocked {
+                    Ok(backend) => backend,
+                    Err(error) => {
+                        // Only rejected credentials count. A network or PDS
+                        // failure, a missing keyring or a malformed request
+                        // gives back the attempt it took.
+                        if error.code() != AgentErrorCode::Unauthorized {
+                            let mut guard = self.state.lock().await;
+                            if let Some(backoff) =
+                                guard.unlock_backoffs.get_mut(&self.unlock_caller)
+                            {
+                                backoff.attempts = backoff.attempts.saturating_sub(1);
+                                backoff.retry_after = unlock_backoff(backoff.attempts)
+                                    .map(|pause| started_mono + pause);
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
                 let now_mono = self.clock.now_mono();
                 let now_wall = self.clock.now_wall();
                 let status = {
                     let mut guard = self.state.lock().await;
+                    guard.unlock_backoffs.remove(&self.unlock_caller);
+                    // A lock trigger raised while the backend was opening may
+                    // not have reached the state yet; apply it now.
+                    let (trigger_seq, _) = *self.lock_trigger.tx.borrow();
+                    if trigger_seq != guard.last_trigger_seq {
+                        AgentServer::check_auto_lock_state(
+                            &mut guard,
+                            self.clock.as_ref(),
+                            &self.clipboard,
+                            &self.lock_trigger,
+                        );
+                    }
+                    if guard.shutdown || guard.lock_generation != lock_generation_at_start {
+                        // The user (or the OS) locked while this unlock was
+                        // in flight. The lock wins: never install the backend.
+                        backend.zeroize_and_clear();
+                        return Err(AgentError::Locked);
+                    }
+                    // The machine may have slept while the backend was opening
+                    // (a slow PDS sign-in, say) on a system with no OS sleep
+                    // signal. Wall-clock time keeps running across a suspend
+                    // and monotonic time does not, as the idle ticker checks.
+                    let slept = now_wall
+                        .duration_since(started_wall)
+                        .unwrap_or(Duration::ZERO)
+                        .saturating_sub(now_mono.saturating_sub(started_mono));
+                    if slept > ttl {
+                        backend.zeroize_and_clear();
+                        AgentServer::lock_state(&mut guard, &self.clipboard, LockReason::SleepJump);
+                        return Err(AgentError::Locked);
+                    }
                     if let Some(mut old) = guard.unlocked.take() {
                         old.backend.zeroize_and_clear();
                     }
@@ -2079,6 +2341,15 @@ impl ServerConnHandles {
                 AgentServer::touch_activity_state(&mut guard, self.clock.as_ref());
                 Ok(AgentResponse::Vaults { vaults })
             }
+            AgentRequest::ResolveVault { vault } => {
+                let mut guard = self.state.lock().await;
+                let rt = guard.unlocked.as_mut().ok_or(AgentError::Locked)?;
+                let summary = rt.backend.resolve_vault(&vault).await?;
+                AgentServer::touch_activity_state(&mut guard, self.clock.as_ref());
+                Ok(AgentResponse::Vaults {
+                    vaults: vec![summary],
+                })
+            }
             AgentRequest::SearchItems {
                 vault,
                 query,
@@ -2145,17 +2416,22 @@ impl ServerConnHandles {
             }
             AgentRequest::PairingCode { action } => {
                 let mut guard = self.state.lock().await;
+                expire_unpaired_nmh_sessions(&mut guard.nmh_sessions, self.clock.unix_secs());
                 match action {
                     PairingCodeAction::ListPending => {
+                        // Sessions whose handshake is incomplete have no SAS
+                        // code yet and cannot be confirmed.
                         let pending = guard
                             .nmh_sessions
                             .values()
-                            .map(|s| PendingPairing {
-                                session_id: s.session_id().to_owned(),
-                                origin: s.origin().to_owned(),
-                                sas_code: s.sas_code().to_owned(),
-                                created_at: s.created_at(),
-                                confirmed: s.is_paired(),
+                            .filter_map(|s| {
+                                Some(PendingPairing {
+                                    session_id: s.session_id().to_owned(),
+                                    origin: s.origin().to_owned(),
+                                    sas_code: s.sas_code()?.to_owned(),
+                                    created_at: s.created_at(),
+                                    confirmed: s.is_paired(),
+                                })
                             })
                             .collect();
                         Ok(AgentResponse::Pairing {
@@ -2167,12 +2443,17 @@ impl ServerConnHandles {
                         let s = guard.nmh_sessions.get(&session_id).ok_or_else(|| {
                             AgentError::NotFound(format!("NMH session {session_id}"))
                         })?;
+                        let sas_code = s.sas_code().ok_or_else(|| {
+                            AgentError::PairingRequired(format!(
+                                "NMH session {session_id} has not finished its handshake"
+                            ))
+                        })?;
                         let confirmed = s.is_paired();
                         Ok(AgentResponse::Pairing {
                             pending: vec![PendingPairing {
                                 session_id: s.session_id().to_owned(),
                                 origin: s.origin().to_owned(),
-                                sas_code: s.sas_code().to_owned(),
+                                sas_code: sas_code.to_owned(),
                                 created_at: s.created_at(),
                                 confirmed,
                             }],
@@ -2187,7 +2468,7 @@ impl ServerConnHandles {
                         let entry = PendingPairing {
                             session_id: s.session_id().to_owned(),
                             origin: s.origin().to_owned(),
-                            sas_code: s.sas_code().to_owned(),
+                            sas_code: s.sas_code().unwrap_or_default().to_owned(),
                             created_at: s.created_at(),
                             confirmed: true,
                         };
@@ -2240,7 +2521,7 @@ impl ServerConnHandles {
                             SshKeyLookup::Selector(&payload.key_id),
                             &signed_data,
                             None,
-                            peer,
+                            SshRequester::direct(peer),
                         )
                         .await?;
                     let armor = create_ssh_sig_armor(
@@ -2256,7 +2537,7 @@ impl ServerConnHandles {
                             SshKeyLookup::Selector(&payload.key_id),
                             &raw_data,
                             None,
-                            peer,
+                            SshRequester::direct(peer),
                         )
                         .await?;
                     Ok(AgentResponse::SshSign(SshSignResult {
@@ -2268,10 +2549,40 @@ impl ServerConnHandles {
                 key_id,
                 data_b64,
                 flags,
+                requested_by,
             } => {
                 let data = Zeroizing::new(decode_b64_any(&data_b64, "SSH raw sign data")?);
+                // A relay such as the standalone SSH agent proxy names the
+                // process it serves. Only a relay running a trusted executable
+                // (by default the agent's own) is believed; the forwarded
+                // process must pass the same peer policy, and the approval
+                // policy sees it as unverified, beside the verified relay.
+                let forwarded = match (requested_by.as_ref(), peer) {
+                    (Some(forwarded), Some(relay)) if self.is_trusted_ssh_relay(relay) => {
+                        let requester = forwarded.to_peer_identity()?;
+                        self.config.peer_policy.check(&requester)?;
+                        Some(requester)
+                    }
+                    (Some(_), _) if self.config.peer_policy.allowed_executables.is_some() => {
+                        // With an executable allow-list, a request through an
+                        // untrusted relay could reach the agent for a process
+                        // the list refuses, so it is refused too.
+                        return Err(AgentError::Unauthorized(
+                            "only a trusted relay may sign on behalf of another process; \
+                             restart dern-agent if it was upgraded"
+                                .into(),
+                        ));
+                    }
+                    // Any other process may claim a requester, so the claim is
+                    // ignored and the verified peer alone is judged and shown.
+                    _ => None,
+                };
+                let requester = SshRequester {
+                    peer,
+                    forwarded: forwarded.as_ref(),
+                };
                 let sig = self
-                    .sign_ssh_raw_by_selector(&key_id, &data, flags, peer)
+                    .sign_ssh_raw_by_selector(&key_id, &data, flags, requester)
                     .await?;
                 Ok(AgentResponse::SshSignRaw {
                     signature_b64: BASE64_STD.encode(&sig),
@@ -2299,16 +2610,15 @@ impl ServerConnHandles {
                         "NMH Hello origin does not match Native Messaging caller origin".into(),
                     ));
                 }
+                let now_secs = self.clock.unix_secs();
                 let (session, server_hello) = NmhServerSession::accept_hello(
                     &message,
                     &self.config.allowed_nmh_origins,
                     self.config.require_nmh_pairing,
-                    self.clock.unix_secs(),
+                    now_secs,
                 )?;
                 let mut guard = self.state.lock().await;
-                guard
-                    .nmh_sessions
-                    .insert(session.session_id().to_owned(), session);
+                admit_nmh_session(&mut guard.nmh_sessions, session, now_secs);
                 Ok(AgentResponse::NmhExchange(server_hello))
             }
             NmhWireMessage::ConfirmPairing {
@@ -2332,6 +2642,7 @@ impl ServerConnHandles {
                     ));
                 }
                 let mut guard = self.state.lock().await;
+                expire_unpaired_nmh_sessions(&mut guard.nmh_sessions, self.clock.unix_secs());
                 let sess = guard
                     .nmh_sessions
                     .get_mut(&session_id)
@@ -2347,15 +2658,42 @@ impl ServerConnHandles {
                     sas_code,
                 }))
             }
+            NmhWireMessage::RevealNonce { ref session_id, .. } => {
+                self.handle_nmh_reveal(&canonical_origin, session_id, &message)
+                    .await
+            }
             NmhWireMessage::Encrypted { ref session_id, .. } => {
                 let sid = session_id.clone();
                 self.handle_nmh_encrypted(&canonical_origin, &sid, &message)
                     .await
             }
-            NmhWireMessage::ServerHello { .. } | NmhWireMessage::Error { .. } => Err(
-                AgentError::Protocol("unexpected server message sent to agent NMH endpoint".into()),
-            ),
+            NmhWireMessage::ServerHello { .. }
+            | NmhWireMessage::NonceAccepted { .. }
+            | NmhWireMessage::Error { .. } => Err(AgentError::Protocol(
+                "unexpected server message sent to agent NMH endpoint".into(),
+            )),
         }
+    }
+
+    async fn handle_nmh_reveal(
+        &self,
+        canonical_origin: &str,
+        session_id: &str,
+        message: &NmhWireMessage,
+    ) -> Result<AgentResponse> {
+        let mut guard = self.state.lock().await;
+        expire_unpaired_nmh_sessions(&mut guard.nmh_sessions, self.clock.unix_secs());
+        let sess = guard
+            .nmh_sessions
+            .get_mut(session_id)
+            .ok_or_else(|| AgentError::NotFound(format!("NMH session {session_id}")))?;
+        if sess.origin() != canonical_origin {
+            return Err(AgentError::Unauthorized(
+                "NMH session origin mismatch".into(),
+            ));
+        }
+        let acknowledgement = sess.accept_nonce_reveal(message)?;
+        Ok(AgentResponse::NmhExchange(acknowledgement))
     }
 
     async fn handle_nmh_encrypted(
@@ -2366,6 +2704,7 @@ impl ServerConnHandles {
     ) -> Result<AgentResponse> {
         let inner_req = {
             let mut guard = self.state.lock().await;
+            expire_unpaired_nmh_sessions(&mut guard.nmh_sessions, self.clock.unix_secs());
             let sess = guard
                 .nmh_sessions
                 .get_mut(sid)
@@ -2388,9 +2727,14 @@ impl ServerConnHandles {
                 Err(e) => return Err(e),
             }
         };
+        // Pairing confirmation and action approval belong to the local user on
+        // direct IPC. A paired browser session must not read other sessions'
+        // SAS codes, confirm their pairing or approve actions for itself.
         if matches!(
             inner_req,
             AgentRequest::NmhExchange { .. }
+                | AgentRequest::PairingCode { .. }
+                | AgentRequest::ApproveAction { .. }
                 | AgentRequest::ListSshIdentities
                 | AgentRequest::SshSign(_)
                 | AgentRequest::SshSignRaw { .. }
@@ -2399,7 +2743,11 @@ impl ServerConnHandles {
                 "operation is not permitted over browser Native Messaging".into(),
             ));
         }
-        let inner_resp = self.handle_request(inner_req, None).await;
+        let session_handles = ServerConnHandles {
+            unlock_caller: UnlockCaller::NativeMessaging(canonical_origin.to_owned()),
+            ..self.clone()
+        };
+        let inner_resp = session_handles.handle_request(inner_req, None).await;
         let mut guard = self.state.lock().await;
         let sess = guard
             .nmh_sessions

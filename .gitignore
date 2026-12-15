@@ -48,23 +48,6 @@ devenv.local.nix
 # Local Claude Code agent state
 **/.claude/scheduled_tasks.lock
 
-
-
-# BEGIN cuenv vcs
-.agents/skills/cuenv/
-.cuenv/vcs/cache/
-.cuenv/vcs/tmp/
-# END cuenv vcs
-
-# BEGIN cuenv infrastructure
-/cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/
-/cue.mod/gen/registry.terraform.io/dnsimple/dnsimple/
-/cue.mod/gen/registry.terraform.io/hashicorp/google/
-/cue.mod/gen/registry.terraform.io/hashicorp/random/
-/cue.mod/gen/registry.terraform.io/infisical/infisical/
-/cue.mod/gen/registry.terraform.io/integrations/github/
-# END cuenv infrastructure
-
 # swamp (kept by hand: cuenv rejects swamp's BEGIN/END markers, see gitignoreManaged in .swamp.yaml)
 
 # Runtime data (not needed in version control)
@@ -78,3 +61,15 @@ devenv.local.nix
 .claude/settings.local.json
 .claude/scheduled_tasks.lock
 .claude/scheduled_tasks.json
+
+# BEGIN cuenv
+.agents/skills/cuenv/
+.cuenv/vcs/cache/
+.cuenv/vcs/tmp/
+/cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/
+/cue.mod/gen/registry.terraform.io/dnsimple/dnsimple/
+/cue.mod/gen/registry.terraform.io/hashicorp/google/
+/cue.mod/gen/registry.terraform.io/hashicorp/random/
+/cue.mod/gen/registry.terraform.io/infisical/infisical/
+/cue.mod/gen/registry.terraform.io/integrations/github/
+# END cuenv

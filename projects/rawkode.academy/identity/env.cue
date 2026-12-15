@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-identity"
+name:        "rawkode-academy-identity"
+displayName: "Identity"
 
 let _t = tasks
 

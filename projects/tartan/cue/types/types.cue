@@ -32,15 +32,14 @@ import (
 // The largest amount of money in minor units: what a JSON number keeps exact.
 #MoneyMax: 9007199254740991
 
+// Give MaxRunes the declared limit when present. Otherwise the property keeps
+// its type-wide limit without adding a maxLength field to the exported value.
 // A one-line text of at most `maxLength` characters (200 at most).
 #ShortText: {
 	#Common
 	kind:       "shorttext"
 	maxLength?: int & >=1 & <=#ShortTextMax
-	default?:   string & !~"[\r\n]" & strings.MaxRunes(#ShortTextMax)
-	if maxLength != _|_ if default != _|_ {
-		default: strings.MaxRunes(maxLength)
-	}
+	default?:   string & !~"[\r\n]" & strings.MaxRunes(*maxLength | #ShortTextMax)
 }
 
 // Markdown of at most `maxLength` characters (20000 at most).
@@ -48,10 +47,7 @@ import (
 	#Common
 	kind:       "longtext"
 	maxLength?: int & >=1 & <=#LongTextMax
-	default?:   string & strings.MaxRunes(#LongTextMax)
-	if maxLength != _|_ if default != _|_ {
-		default: strings.MaxRunes(maxLength)
-	}
+	default?:   string & strings.MaxRunes(*maxLength | #LongTextMax)
 }
 
 // A number between optional bounds.

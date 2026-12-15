@@ -273,6 +273,10 @@ mod tests {
                 include_str!("../../../extensions/kanban/tartan.json"),
             ),
             (
+                "openspec",
+                include_str!("../../../extensions/openspec/tartan.json"),
+            ),
+            (
                 "fixture",
                 include_str!("../../../extensions/fixture/tartan.json"),
             ),

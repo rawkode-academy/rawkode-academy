@@ -1,0 +1,32 @@
+---
+title: OpenSpec
+description: Browse specifications and changes from the repository's default branch.
+sidebar:
+  order: 11
+---
+
+Open the **OpenSpec** tab on a repository or project to read specifications. Filter the folder list by name and use **Jump to heading** to move between requirements and scenarios. The file path opens the source at the exact commit shown in the header.
+
+| View | Files |
+| --- | --- |
+| Specs | `openspec/specs/<capability>/spec.md` |
+| Changes | `openspec/changes/<change>/`, excluding the archive |
+| Archive | `openspec/changes/archive/<change>/`, newest date prefix first |
+
+Paths are relative to the installation. On the Academy monorepo's Tartan project the reader looks under `projects/tartan/openspec/`. A repository installation reads `openspec/` at the repository root.
+
+A change opens its proposal when present. Select a Markdown file such as `design.md` or `tasks.md`, or a delta under `specs/<capability>/spec.md`. Copy the page URL to share a selection. The tab reads one default-branch commit at a time. Reopen it to pick up new commits. A shared selection opens against the latest default branch.
+
+## Install
+
+The forge and web client must support the `markdownLibrary` UI node. The local development script publishes the module. For other deployments, [build and publish the extension](/extensions/#building-and-publishing) from `extensions/openspec` and include `tartan.rawkode.academy/openspec@v0.1.0` in the deployment's modules.
+
+Add this entry to the repository's [configuration](/configuration/) or the [project configuration](/projects/#configuring-a-project) in the directory that contains `openspec/`.
+
+```cue
+package tartan
+
+extensions: "openspec.tartan.rawkode.academy": {version: "0.1.0", settings: {}}
+```
+
+Anyone with repository read access can use the tab. The reader uses the same Git API and Markdown sanitization as the code browser. It makes no edits and requires no OpenSpec CLI or background indexing.

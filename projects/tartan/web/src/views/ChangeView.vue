@@ -12,6 +12,7 @@ import { RouterLink, useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import { card, segmented } from "styled-system/recipes";
 import { Avatar, Badge, Button } from "../components/ds/index.ts";
+import ProjectImpact from "../components/projects/ProjectImpact.vue";
 import CodeDiff from "../components/code/CodeDiff.vue";
 import ConflictView from "../components/code/ConflictView.vue";
 import RefLabels from "../components/code/RefLabels.vue";
@@ -34,7 +35,7 @@ import { absoluteTime, relativeTime } from "../lib/time.ts";
 import { repoParams } from "../lib/paths.ts";
 
 const props = defineProps<{ sha: string }>();
-const { org, repo } = useRepo();
+const { org, repo, projects } = useRepo();
 const labelsAt = useRefLabels(org, repo);
 
 const detail = useResource(
@@ -116,8 +117,8 @@ const compareLink = (sha: string) => ({ ...revisionLink(props.sha), query: { sin
 const parentLink = computed(() => revisionLink(props.sha));
 /** What a `change.panel` contribution is told: the commit, and the change (its change id, else the commit). */
 const changeView = computed(() => ({
-	ref: props.sha,
-	entity: { kind: "change", id: changeId.value ?? props.sha },
+	ref: detail.data.value?.commit.sha ?? props.sha,
+	entity: { kind: "change", id: changeId.value ?? detail.data.value?.commit.sha ?? props.sha },
 }));
 const paths = computed(() => files.value.map((file) => file.name));
 const status = computed(() => files.value.map((file) => ({ path: file.name, status: statusOf(file.type) })));
@@ -316,6 +317,7 @@ const styles = {
 			</div>
 		</section>
 
+		<ProjectImpact v-if="!since && projects.data.value?.length" :org="org" :repo="repo" :sha="detail.data.value.commit.sha" />
 		<template v-if="!since && detail.data.value.commit.conflicted">
 			<ProblemAlert v-if="conflicts.error.value" :error="conflicts.error.value" compact @retry="conflicts.reload()" />
 			<Skeleton v-else-if="!conflicts.data.value" :rows="3" />

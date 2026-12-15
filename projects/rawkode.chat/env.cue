@@ -7,7 +7,9 @@ schema.#Project
 // rawkode.chat: the Waddle chat embedded in a static shell, deployed from the
 // library build Waddle's CI publishes (ghcr.io/waddle-social/waddle/chat-lib:main) and pointed at the
 // hosted Waddle tenant at waddle.rawkode.chat.
-name: "rawkode-chat"
+name:        "rawkode-chat"
+displayName: "Rawkode Chat"
+group:       "Sites"
 
 let _t = tasks
 

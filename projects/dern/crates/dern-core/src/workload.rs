@@ -947,6 +947,9 @@ fn validate_provider_url(raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// The ESO template for the requested key, encoded as a JSON string.
+const REMOTE_KEY_TEMPLATE: &str = "{{ .remoteRef.key | toJson }}";
+
 fn yaml_quote(s: &str) -> String {
     serde_json::to_string(s).expect("string serializes as JSON/YAML double-quoted scalar")
 }
@@ -994,11 +997,13 @@ pub fn render_k8s_secret_store_yaml(config: &K8sExternalSecretConfig) -> Result<
         out,
         "        Authorization: \"Bearer {{{{ .oidcToken }}}}\""
     );
-    let body_json = serde_json::json!({
-        "vault": config.vault.as_str(),
-        "key": "{{ .remoteRef.key }}",
-    })
-    .to_string();
+    // ESO fills the body with Go templates and does not escape what it puts
+    // in. `toJson` makes the key a JSON string, quotes included, so a key
+    // cannot close it and add its own `vault` or other fields.
+    let body_json = format!(
+        "{{\"vault\":{},\"key\":{REMOTE_KEY_TEMPLATE}}}",
+        yaml_quote(config.vault.as_str())
+    );
     let _ = writeln!(out, "      body: {}", yaml_quote(&body_json));
     let _ = writeln!(out, "      result:");
     let _ = writeln!(out, "        jsonPath: \"$.data\"");
@@ -1495,6 +1500,30 @@ mod tests {
         assert!(yaml.contains("kind: SecretStore"));
         assert!(yaml.contains("kind: ExternalSecret"));
         assert!(yaml.contains("secretKey: \"DATABASE_URL\""));
+
+        // A key chosen by whoever writes the ExternalSecret stays inside its
+        // JSON string once ESO renders the template, so it cannot replace the
+        // pinned vault.
+        let store = render_k8s_secret_store_yaml(&k8s_cfg).unwrap();
+        let body_line = store
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("body: "))
+            .unwrap();
+        let template: String = serde_json::from_str(body_line).unwrap();
+        assert!(template.contains(REMOTE_KEY_TEMPLATE));
+        let evil_key = r#"x","vault":"at:space/did:plc:mallory/academy.rawkode.dern.vault/other"#;
+        let rendered = template.replace(
+            REMOTE_KEY_TEMPLATE,
+            &serde_json::to_string(evil_key).unwrap(),
+        );
+        let body: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "vault": "at:space/did:plc:alice/academy.rawkode.dern.vault/prod",
+                "key": evil_key,
+            })
+        );
 
         let mut bad_url = k8s_cfg.clone();
         bad_url.provider_url = "http://evil.example/secrets".into();

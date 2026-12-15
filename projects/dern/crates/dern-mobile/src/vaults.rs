@@ -11,7 +11,7 @@ use dern_core::membership::Role;
 use dern_core::ports::{Clock as _, Directory as _, SpacePolicy, SystemClock};
 use dern_core::vault::VaultRef;
 
-use crate::{DernClient, DernError, MobileEngine, Result, VaultSummary};
+use crate::{DernClient, DernError, MobileEngine, ReauthTicket, Result, VaultSummary};
 
 /// An account the user is about to share with, or whose vault they are
 /// about to join.
@@ -109,6 +109,71 @@ impl DernClient {
         let engine = self.engine().await?;
         engine.confirm_account(&anchor(&did, &fingerprint)?).await?;
         Ok(())
+    }
+
+    /// [`Self::confirm_account`] that needs `reauth`, a
+    /// [`crate::ReauthScope::ConfirmAccount`] ticket, spent before anything
+    /// is pinned.
+    pub async fn confirm_account_with_reauth(
+        &self,
+        did: String,
+        fingerprint: String,
+        reauth: ReauthTicket,
+    ) -> Result<()> {
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::ConfirmAccount)
+            .await?;
+        engine.confirm_account(&anchor(&did, &fingerprint)?).await?;
+        Ok(())
+    }
+
+    /// [`Self::share_vault`] that needs `reauth`, a
+    /// [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+    /// role; other roles need none, and a ticket passed with one is left
+    /// unspent.
+    pub async fn share_vault_with_reauth(
+        &self,
+        vault: String,
+        did: String,
+        role: String,
+        expires_in: Option<u64>,
+        reauth: Option<ReauthTicket>,
+    ) -> Result<ShareInvite> {
+        let parsed = Role::parse(&role)?;
+        let engine = self.engine().await?;
+        self.require_owner_grant_reauth(&engine, parsed, reauth.as_ref())?;
+        let vault = VaultRef::parse(&vault)?;
+        engine
+            .share(&vault, &did, parsed, expiry(expires_in)?)
+            .await?;
+        invite(&engine, &vault).await
+    }
+
+    /// [`Self::share_item`] that needs `reauth`, a
+    /// [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+    /// role, as [`Self::share_vault_with_reauth`] does.
+    pub async fn share_item_with_reauth(
+        &self,
+        vault: String,
+        name: String,
+        did: String,
+        role: String,
+        expires_in: Option<u64>,
+        reauth: Option<ReauthTicket>,
+    ) -> Result<ShareInvite> {
+        let parsed = Role::parse(&role)?;
+        let engine = self.engine().await?;
+        self.require_owner_grant_reauth(&engine, parsed, reauth.as_ref())?;
+        let shared = engine
+            .share_item(
+                &VaultRef::parse(&vault)?,
+                &name,
+                &did,
+                parsed,
+                expiry(expires_in)?,
+            )
+            .await?;
+        invite(&engine, &shared).await
     }
 
     /// Shares a vault with a confirmed account as `role` (`reader`,
@@ -265,6 +330,29 @@ pub(crate) fn my_role(engine: &MobileEngine, view: &dern_core::view::VaultView) 
         .members()
         .get(&engine.identity().did)
         .map_or_else(String::new, |r| r.as_str().to_owned())
+}
+
+impl DernClient {
+    /// Spends `reauth` on a grant of the owner role by the account of
+    /// `engine`, which then makes the grant; any other role needs no
+    /// ticket.
+    fn require_owner_grant_reauth(
+        &self,
+        engine: &MobileEngine,
+        role: Role,
+        reauth: Option<&ReauthTicket>,
+    ) -> Result<()> {
+        if role != Role::Owner {
+            return Ok(());
+        }
+        let reauth = reauth
+            .ok_or_else(|| DernError::new("granting the owner role needs re-authentication"))?;
+        self.redeem_reauth_in(
+            engine,
+            reauth,
+            dern_session::reauth::ReauthScope::GrantOwner,
+        )
+    }
 }
 
 #[cfg(test)]

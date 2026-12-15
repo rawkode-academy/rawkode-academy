@@ -81,7 +81,7 @@ export interface InputNode extends FieldBase {
 	t: "input";
 	value?: string;
 	placeholder?: string;
-	inputType?: "text" | "number" | "date" | "url";
+	inputType?: "text" | "number" | "date" | "url" | "account";
 }
 export interface TextareaNode extends FieldBase { t: "textarea"; value?: string; placeholder?: string }
 export interface SelectNode extends FieldBase {
@@ -91,6 +91,15 @@ export interface SelectNode extends FieldBase {
 	options: Option[];
 }
 export interface CheckboxNode { t: "checkbox"; name: string; label?: string; value?: boolean }
+
+export interface MarkdownCollection {
+	label: string;
+	path: string;
+	index: string;
+	nested?: { path: string; index: string };
+	exclude?: string;
+	newestFirst?: boolean;
+}
 
 export interface BoardColumn { id: string; title: string; tone?: Tone }
 export interface BoardLane { id: string; title: string; header?: UiNode }
@@ -256,6 +265,7 @@ export type UiNode =
 	| TextareaNode
 	| SelectNode
 	| CheckboxNode
+	| { t: "markdownLibrary"; title: string; collections: MarkdownCollection[] }
 	| BoardNode
 	| PropertyEditorNode
 	| MarkdownEditorNode
@@ -301,6 +311,7 @@ const NODE_TYPE_SET = {
 	textarea: 1,
 	select: 1,
 	checkbox: 1,
+	markdownLibrary: 1,
 	board: 1,
 	propertyEditor: 1,
 	markdownEditor: 1,

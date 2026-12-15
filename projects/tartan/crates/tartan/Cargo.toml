@@ -42,6 +42,7 @@ tartan-config.workspace = true
 tartan-extensions.workspace = true
 tartan-forge.workspace = true
 tartan-identity-api = { workspace = true, features = ["rivetkit"] }
+tempfile = "3"
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-tungstenite.workspace = true
@@ -59,7 +60,6 @@ async-trait.workspace = true
 tartan-atproto = { workspace = true, features = ["dev-identity"] }
 hmac.workspace = true
 tartan-devnet = { path = "../tartan-devnet" }
-tempfile = "3"
 
 [lints]
 workspace = true

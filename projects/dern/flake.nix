@@ -49,54 +49,105 @@
           )
         );
 
-      # Keep in step with apps/flutter/android/app/build.gradle.kts.
+      # Keep in step with apps/android/gradle/libs.versions.toml and
+      # apps/flutter/android/app/build.gradle.kts.
       androidPlatform = "36";
       androidBuildTools = "36.0.0";
       androidNdk = "28.2.13676358";
+      # The managed devices' system image (A24): API 35, x86_64.
+      androidDevicePlatform = "35";
 
       workspaceToml = lib.importTOML ./Cargo.toml;
       cliToml = lib.importTOML ./crates/dern-cli/Cargo.toml;
+      gpuiToml = lib.importTOML ./apps/desktop-gpui/Cargo.toml;
 
-      # dern-cue-bridge's build script compiles CUE's Go evaluator with `go build`,
-      # which needs the network. Nix builds are sandboxed, so the Go bridge is
-      # built here as its own derivation and handed to the build script
-      # through CUE_BRIDGE_PATH. go.mod/go.sum stay pinned to cuelang.org/go;
-      # any Go dependency bump only needs `cueBridgeVendorHash` updating: set it
-      # to lib.fakeHash, run `nix build .#cue-bridge` and copy the hash Nix
-      # reports.
-      cueBridgeVendorHash = "sha256-b/4EOmN24w2w8OZd/xk/VcscvbF//Y0nBniR2JHBrH4=";
+      # What the GPUI desktop client (apps/desktop-gpui) links against or loads
+      # at run time on Linux, checked against the resolved gpui 0.3.0 tree.
+      # The dern-gpui package and the Linux dev shell use them (design-gpui
+      # section 9.2); the root workspace never links them.
+      gpuiBuildLibraries =
+        pkgs: with pkgs; [
+          fontconfig
+          freetype
+          libxkbcommon
+        ];
+      gpuiRuntimeLibraries =
+        pkgs: with pkgs; [
+          libGL
+          libxkbcommon
+          vulkan-loader
+          wayland
+          libx11
+          libxcb
+        ];
+
+      # The GPUI spike, built for `pkgs`' host platform. When that differs
+      # from the build platform (a cross build) Nix skips the check phase, so
+      # the tests run after the build under qemu-user instead.
+      gpuiPackage =
+        { pkgs, rustPlatform }:
+        let
+          inherit (pkgs.stdenv) buildPlatform hostPlatform;
+          cross = !(buildPlatform.canExecute hostPlatform);
+          rustTarget = hostPlatform.rust.rustcTarget;
+          runnerVariable = "CARGO_TARGET_${
+            lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] rustTarget)
+          }_RUNNER";
+        in
+        rustPlatform.buildRustPackage {
+          pname = gpuiToml.package.name;
+          inherit (gpuiToml.package) version;
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [ ./apps/desktop-gpui ];
+          };
+          cargoRoot = "apps/desktop-gpui";
+          buildAndTestSubdir = "apps/desktop-gpui";
+          cargoLock.lockFile = ./apps/desktop-gpui/Cargo.lock;
+          nativeBuildInputs = [
+            pkgs.buildPackages.pkg-config
+            pkgs.buildPackages.makeWrapper
+          ]
+          ++ lib.optionals cross [ pkgs.buildPackages.qemu-user ];
+          buildInputs = lib.unique (gpuiBuildLibraries pkgs ++ gpuiRuntimeLibraries pkgs);
+          # Headless TestAppContext tests; no display needed. Debug, because
+          # release builds do not record the debug selectors the tests read.
+          doCheck = true;
+          checkType = "debug";
+          postBuild = lib.optionalString cross ''
+            (
+              cd apps/desktop-gpui
+              export ${runnerVariable}=qemu-${hostPlatform.qemuArch}
+              cargo test --locked --offline --target ${rustTarget}
+            )
+          '';
+          # The renderer and the Wayland and X11 clients load these with dlopen.
+          postFixup = ''
+            wrapProgram $out/bin/dern-gpui \
+              --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath (gpuiRuntimeLibraries pkgs)}
+          '';
+
+          meta = {
+            description = "Dern desktop client on GPUI (build spike)";
+            homepage = "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/dern";
+            license = lib.licenses.agpl3Plus;
+            mainProgram = "dern-gpui";
+            platforms = lib.platforms.linux;
+          };
+        };
 
       packagesFor =
         pkgs:
         let
-          cueBridge = pkgs.buildGoModule {
-            pname = "cue-bridge";
-            inherit (workspaceToml.workspace.package) version;
-            src = lib.fileset.toSource {
-              root = ./crates/dern-cue-bridge;
-              fileset = lib.fileset.unions [
-                ./crates/dern-cue-bridge/go.mod
-                ./crates/dern-cue-bridge/go.sum
-                ./crates/dern-cue-bridge/bridge.go
-                ./crates/dern-cue-bridge/bridge_test.go
-              ];
-            };
-            vendorHash = cueBridgeVendorHash;
-            env.CGO_ENABLED = "1";
-            buildPhase = ''
-              runHook preBuild
-              go build -buildmode=c-archive -o libcue_bridge.a bridge.go
-              runHook postBuild
-            '';
-            doCheck = false;
-            installPhase = ''
-              runHook preInstall
-              install -Dm644 -t $out/release libcue_bridge.a libcue_bridge.h
-              runHook postInstall
-            '';
+          # rscue needs Rust 1.100, newer than nixpkgs' rustc, so the
+          # package builds with the same fenix stable toolchain as the shell.
+          fenixToolchain = fenix.packages.${pkgs.stdenv.hostPlatform.system}.stable.minimalToolchain;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = fenixToolchain;
+            rustc = fenixToolchain;
           };
 
-          dern = pkgs.rustPlatform.buildRustPackage {
+          dern = rustPlatform.buildRustPackage {
             pname = cliToml.package.name;
             inherit (workspaceToml.workspace.package) version;
             src = lib.fileset.toSource {
@@ -107,21 +158,23 @@
                 ./crates
               ];
             };
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              # rscue is a git dependency pinned by rev in Cargo.toml. When
+              # that rev changes, set this to lib.fakeHash, run
+              # `nix build .#dern` and copy the hash Nix reports.
+              outputHashes."rscue-core-0.18.0" = "sha256-vuNfFcEg+HW86OqET8ipkOrJndfbLWi8KmcsggrYlNM=";
+            };
+            # rscue's loader links ureq with rustls' aws-lc-rs provider (never
+            # used: dern-cue keeps rscue offline). nixpkgs' cargo hook makes
+            # aws-lc-sys link a system AWS-LC, found through pkg-config.
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.aws-lc ];
             DERN_FIDO_PYTHON = "${pkgs.python3.withPackages (ps: [ ps.fido2 ])}/bin/python3";
             cargoBuildFlags = [
               "--package"
               cliToml.package.name
             ];
-
-            # The build script skips a prebuilt bridge that looks older than
-            # its Go sources, and store paths all carry the epoch as their
-            # mtime, so hand it a freshly touched copy.
-            preBuild = ''
-              export CUE_BRIDGE_PATH=$TMPDIR/cue-bridge
-              install -Dm644 -t $CUE_BRIDGE_PATH/release ${cueBridge}/release/*
-              touch $CUE_BRIDGE_PATH/release/*
-            '';
 
             # CI runs the full suite with `cargo test --workspace`; the package
             # build only proves the binary compiles and links.
@@ -134,19 +187,58 @@
               mainProgram = "dern";
             };
           };
+
+          # WP-0 build spike of the GPUI desktop client: a hello-world window,
+          # no Dern code yet. Its own Cargo workspace and lock file.
+          dern-gpui = gpuiPackage {
+            inherit pkgs rustPlatform;
+          };
+
+          # The same spike cross-built for aarch64-linux on an x86_64-linux
+          # host, with its tests run under qemu-user, for hosts that have no
+          # aarch64 builder. It links aarch64 libraries from nixpkgs' cross
+          # package set, so it also proves the system library list there.
+          dern-gpui-aarch64-linux =
+            let
+              crossPkgs = pkgs.pkgsCross.aarch64-multiplatform;
+              crossToolchain = fenix.packages.${pkgs.stdenv.buildPlatform.system}.combine [
+                fenixToolchain
+                fenix.packages.${pkgs.stdenv.buildPlatform.system}.targets.aarch64-unknown-linux-gnu.stable.rust-std
+              ];
+            in
+            gpuiPackage {
+              pkgs = crossPkgs;
+              rustPlatform = crossPkgs.makeRustPlatform {
+                cargo = crossToolchain;
+                rustc = crossToolchain;
+              };
+            };
         in
         {
           inherit dern;
-          cue-bridge = cueBridge;
           default = dern;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit dern-gpui; }
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          inherit dern-gpui-aarch64-linux;
         };
     in
     {
       packages = forAllSystems packagesFor;
 
-      checks = forAllSystems (pkgs: {
-        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) dern;
-      });
+      checks = forAllSystems (
+        pkgs:
+        let
+          packages = self.packages.${pkgs.stdenv.hostPlatform.system};
+        in
+        {
+          inherit (packages) dern;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit (packages) dern-gpui; }
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          inherit (packages) dern-gpui-aarch64-linux;
+        }
+      );
 
       devShells = forAllSystemsWithAndroid (
         pkgs:
@@ -165,53 +257,145 @@
 
           # The Android NDK is not published for aarch64-linux hosts.
           androidSupported = system != "aarch64-linux";
-          androidSdk =
-            (pkgs.androidenv.composeAndroidPackages {
-              platformVersions = [ androidPlatform ];
-              buildToolsVersions = [ androidBuildTools ];
-              platformToolsVersion = "latest";
-              includeNDK = true;
-              ndkVersions = [ androidNdk ];
-              cmakeVersions = [ "3.22.1" ];
-              includeEmulator = false;
-              includeSystemImages = false;
-            }).androidsdk;
-          sdkRoot = "${androidSdk}/libexec/android-sdk";
-        in
-        {
-          default = pkgs.mkShell (
+          androidSdkWith =
+            {
+              emulator ? false,
+            }:
+            (pkgs.androidenv.composeAndroidPackages (
+              {
+                platformVersions = [ androidPlatform ];
+                buildToolsVersions = [ androidBuildTools ];
+                platformToolsVersion = "latest";
+                includeNDK = true;
+                ndkVersions = [ androidNdk ];
+                cmakeVersions = [ "3.22.1" ];
+                includeEmulator = false;
+                includeSystemImages = false;
+              }
+              # The managed devices of apps/android/app (A24): the emulator and
+              # the API 35 x86_64 Google APIs images, 4 KB and 16 KB pages. The
+              # Nix SDK is read-only, so Gradle finds them here and downloads
+              # nothing.
+              // lib.optionalAttrs emulator {
+                platformVersions = [
+                  androidDevicePlatform
+                  androidPlatform
+                ];
+                includeEmulator = true;
+                includeSystemImages = true;
+                systemImageTypes = [
+                  "google_apis"
+                  "google_apis_ps16k"
+                ];
+                abiVersions = [ "x86_64" ];
+              }
+            )).androidsdk;
+          androidSdk = androidSdkWith { };
+          androidEnvironment =
+            sdk:
+            let
+              root = "${sdk}/libexec/android-sdk";
+            in
+            {
+              ANDROID_HOME = root;
+              ANDROID_SDK_ROOT = root;
+              ANDROID_NDK_HOME = "${root}/ndk/${androidNdk}";
+              # Gradle's Maven aapt2 is dynamically linked and will not run on NixOS.
+              GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${root}/build-tools/${androidBuildTools}/aapt2";
+            };
+          isLinux = pkgs.stdenv.hostPlatform.isLinux;
+          defaultShell = pkgs.mkShell (
             {
               inputsFrom = [
                 node.devShells.${system}.default
                 self.packages.${system}.dern
               ];
-              packages =
-                [
-                  rustToolchain
-                  pkgs.pkg-config
-                  # dern-cue-bridge compiles CUE's Go evaluator.
-                  pkgs.go
-                  pkgs.cargo-deny
-                  # Fuzzing runs on the stable toolchain; see scripts/fuzz.sh.
-                  pkgs.cargo-fuzz
-                  # scripts/e2e.sh reads devnet.json.
-                  pkgs.jq
-                  # apps/flutter, and its Android build.
-                  pkgs.flutter
-                  pkgs.jdk17
-                  pkgs.cargo-ndk
-                ]
-                ++ lib.optionals androidSupported [ androidSdk ];
+              packages = [
+                rustToolchain
+                pkgs.pkg-config
+                pkgs.cargo-deny
+                # Fuzzing runs on the stable toolchain; see scripts/fuzz.sh.
+                pkgs.cargo-fuzz
+                # scripts/e2e.sh reads devnet.json.
+                pkgs.jq
+                # apps/flutter, and its Android build.
+                pkgs.flutter
+                pkgs.jdk17
+                pkgs.cargo-ndk
+                # scripts/android-verify-bundle.sh reads the release bundle's
+                # manifest, and unpacks its libraries and dex files.
+                pkgs.bundletool
+                pkgs.unzip
+              ]
+              ++ lib.optionals androidSupported [ androidSdk ]
+              # The GPUI desktop client (apps/desktop-gpui): headless window
+              # checks with weston --backend=headless or xvfb-run, on Mesa's
+              # lavapipe (Vulkan) and llvmpipe (GLES), and its packaging tools.
+              ++ lib.optionals isLinux [
+                pkgs.weston
+                pkgs.xvfb-run
+                pkgs.mesa
+                pkgs.wl-clipboard
+                pkgs.desktop-file-utils
+                pkgs.appstream
+              ];
+              buildInputs = lib.optionals isLinux (
+                lib.unique (gpuiBuildLibraries pkgs ++ gpuiRuntimeLibraries pkgs)
+              );
               JAVA_HOME = "${pkgs.jdk17}";
             }
-            // lib.optionalAttrs androidSupported {
-              ANDROID_HOME = sdkRoot;
-              ANDROID_SDK_ROOT = sdkRoot;
-              ANDROID_NDK_HOME = "${sdkRoot}/ndk/${androidNdk}";
-              # Gradle's Maven aapt2 is dynamically linked and will not run on NixOS.
-              GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${sdkRoot}/build-tools/${androidBuildTools}/aapt2";
+            // lib.optionalAttrs isLinux {
+              LD_LIBRARY_PATH = lib.makeLibraryPath (gpuiRuntimeLibraries pkgs);
+              # scripts/desktop-window-smoke.sh takes lavapipe and llvmpipe from
+              # here, not from the host's drivers.
+              GPUI_SMOKE_MESA = "${pkgs.mesa}";
             }
+            // lib.optionalAttrs androidSupported (androidEnvironment androidSdk)
           );
+        in
+        {
+          default = defaultShell;
+        }
+        # The managed-device shell (A24): the default shell's Rust and JDK with
+        # an Android SDK that adds the emulator and the system images. Kept
+        # apart so the default shell stays small. Only x86_64 Linux runs the
+        # x86_64 images under KVM, which the nightly androidDevices job needs.
+        // lib.optionalAttrs (system == "x86_64-linux") {
+          android-emulator =
+            let
+              emulatorSdk = androidSdkWith { emulator = true; };
+            in
+            pkgs.mkShell (
+              {
+                packages = [
+                  rustToolchain
+                  pkgs.jdk17
+                  pkgs.cargo-ndk
+                  pkgs.nodejs_24
+                  # Gradle marks the managed devices' AVD folders no-copy-on-write.
+                  pkgs.e2fsprogs
+                  emulatorSdk
+                ];
+                JAVA_HOME = "${pkgs.jdk17}";
+              }
+              // androidEnvironment emulatorSdk
+            );
+        }
+        # The Tauri shell (apps/desktop/src-tauri with the tauri-desktop
+        # feature) links WebKitGTK, which the default shell leaves out. CI's
+        # desktopTauriShell task lints and tests it here.
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          tauri = pkgs.mkShell {
+            packages = [
+              rustToolchain
+              pkgs.pkg-config
+              pkgs.webkitgtk_4_1
+              pkgs.gtk3
+              pkgs.libsoup_3
+              pkgs.openssl
+              pkgs.glib
+            ];
+          };
         }
       );
 

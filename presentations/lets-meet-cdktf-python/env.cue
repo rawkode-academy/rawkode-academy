@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "presentation-lets-meet-cdktf-python"
+name:        "presentation-lets-meet-cdktf-python"
+displayName: "Let’s Meet CDKTF with Python"
 
 // Uses its own Cloudflare token, not the ones the root env.cue chooses.
 _ownCloudflareToken: true

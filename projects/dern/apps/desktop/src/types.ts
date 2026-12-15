@@ -9,7 +9,7 @@ export type LockReason =
 export type ProtectorKind =
   | 'passphrase'
   | 'touchId'
-  | 'windowsHello'
+  | 'windowsDpapi'
   | 'secretService'
   | 'fido2';
 
@@ -151,6 +151,15 @@ export interface AttachmentMeta {
   sizeBytes: number;
   sha256Prefix: string;
 }
+
+/** An attachment the backend saved into Dern's private downloads directory. */
+export interface SavedAttachment {
+  attachment: AttachmentMeta;
+  savedPath: string;
+}
+
+/** A Dern-owned folder where the backend saves files for the user. */
+export type SavedFilesFolder = 'downloads' | 'backups';
 
 export interface TotpResult {
   code: string;
@@ -344,6 +353,13 @@ export interface DeviceTree {
 }
 
 export type RootAuthInput = {kind: 'passkey'};
+
+/**
+ * Fresh proof that the user is present. An OS protector (Secret Service,
+ * DPAPI, Keychain) is never one: type the keyring passphrase or verify with
+ * the account's hardware security key.
+ */
+export type ReauthInput = {kind: 'passphrase'; passphrase: string} | {kind: 'hardwareKey'};
 
 export interface PairingSession {
   sessionId: string;
@@ -555,10 +571,8 @@ export type ImportConflictPolicy = 'skip' | 'merge' | 'rename' | 'overwrite';
 export interface ImportPreviewInput {
   format: ImportFormat;
   dataB64?: string | null;
-  filePath?: string | null;
   password?: string | null;
   keyfileB64?: string | null;
-  keyfilePath?: string | null;
   vaultName?: string | null;
   itemName?: string | null;
   smartSplit?: boolean | null;
@@ -648,12 +662,12 @@ export interface BackupHeader {
 export interface BackupExportSummary {
   did: string;
   createdAt: number;
-  savedPath: string | null;
+  /** Where the backend saved the archive; the archive itself never reaches the WebView. */
+  savedPath: string;
   sizeBytes: number;
   vaultCount: number;
   itemCount: number;
   attachmentCount: number;
-  dataB64: string;
 }
 
 export interface SignInSession {

@@ -1,6 +1,6 @@
 # Dern for iOS
 
-Native SwiftUI client and AutoFill Credential Provider extension backed by `dern-mobile` (`UniFFI`) and `dern-cue-bridge`.
+Native SwiftUI client and AutoFill Credential Provider extension backed by `dern-mobile` (`UniFFI`), which evaluates CUE in memory with rscue.
 
 ## Targets
 

@@ -4,11 +4,39 @@ import 'package:dern/bridge/preview_bridge.dart';
 import 'package:dern/main.dart';
 import 'package:dern/screens/devices_screen.dart';
 import 'package:dern/screens/item_detail_screen.dart';
+import 'package:dern/security/security_controller.dart';
 import 'package:dern/state/dern_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
+  testWidgets('Locking pops screens pushed above the shell, such as the Devices pane',
+      (tester) async {
+    final ctrl = DernController(bridge: PreviewBridge());
+    await ctrl.enterPreviewSandbox(unlockImmediately: true);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      ctrl.dispose();
+    });
+
+    await tester.pumpWidget(DernFlutterApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    final shellContext = tester.element(find.byType(Scaffold).first);
+    Navigator.of(shellContext).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const Scaffold(body: Text('pushed above the shell')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('pushed above the shell'), findsOneWidget);
+
+    await ctrl.lock();
+    await tester.pumpAndSettle();
+    expect(find.text('pushed above the shell'), findsNothing);
+    expect(ctrl.status, DeviceStatus.locked);
+  });
+
   testWidgets(
       'Adaptive navigation renders NavigationRail on wide screens and NavigationBar on narrow phones',
       (tester) async {
@@ -173,6 +201,14 @@ void main() {
       did,
     );
     await tester.pumpAndSettle();
+    // The right DID is not enough: the purge also needs the unlock secret.
+    expect(tester.widget<FilledButton>(purgeBtn).onPressed, isNull);
+
+    await tester.enterText(
+      find.byKey(const Key('pds_purge_reauth_field')),
+      'preview-passphrase',
+    );
+    await tester.pumpAndSettle();
     expect(tester.widget<FilledButton>(purgeBtn).onPressed, isNotNull);
 
     await tester.tap(purgeBtn);
@@ -281,6 +317,21 @@ void main() {
     await tester.tap(find.text('Pair with ticket'));
     await tester.pumpAndSettle();
     expect(find.text('dernpair:test-ticket-789'), findsOneWidget);
+
+    // The ticket holds the pairing secret, so copying it is sensitive and
+    // schedules the clipboard wipe.
+    final clipboard = _RecordingClipboard();
+    ctrl.security.attachClipboardPort(clipboard);
+    await tester.ensureVisible(find.text('Copy ticket'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Copy ticket'));
+    await tester.pumpAndSettle();
+    expect(clipboard.currentText, 'dernpair:test-ticket-789');
+    expect(clipboard.lastSensitive, isTrue);
+    expect(ctrl.security.hasPendingClipboardSecret, isTrue);
+    await ctrl.security.clearClipboardIfSensitive();
+    expect(clipboard.currentText, isNull);
+
     await tester.ensureVisible(find.text('Codes match — approve'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Codes match — approve'));
@@ -315,5 +366,24 @@ class _FailingAddDeviceBridge extends PreviewBridge {
   @override
   Future<PairingSessionInfo> startAddDevice({String? ticket}) async {
     throw const DernBridgeException('pairing channel unavailable');
+  }
+}
+
+class _RecordingClipboard implements ClipboardPort {
+  String? currentText;
+  bool? lastSensitive;
+
+  @override
+  Future<void> copy(String text, {required bool sensitive, required int ttlSeconds}) async {
+    currentText = text;
+    lastSensitive = sensitive;
+  }
+
+  @override
+  Future<String?> readPlainText() async => currentText;
+
+  @override
+  Future<void> clear() async {
+    currentText = null;
   }
 }

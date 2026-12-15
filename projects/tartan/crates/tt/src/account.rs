@@ -545,6 +545,57 @@ pub async fn token(ctx: &Ctx, args: TokenArgs) -> Result<i32> {
                 .await?;
             print_token(&created);
         }
+        TokenCommand::Grant {
+            repo,
+            tool,
+            project,
+            name,
+            pin,
+            expires_in_days,
+        } => {
+            crate::agent::validate(&repo, project.as_deref())?;
+            let (extension, operation) = tool
+                .split_once('/')
+                .filter(|(e, t)| crate::agent::segment(e) && crate::agent::segment(t))
+                .context("expected the full extension id and tool name, separated by /")?;
+            let scope = project
+                .as_ref()
+                .map_or_else(String::new, |id| format!("projects/{id}/"));
+            let path = format!("/-/api/tree/{repo}/-/{scope}tools");
+            let tools = client
+                .send_bounded(Method::GET, &path, None, 4 * 1024 * 1024)
+                .await?;
+            let entry = tools
+                .as_array()
+                .context("expected a tool catalogue")?
+                .iter()
+                .find(|entry| entry["extension"] == extension && entry["name"] == operation)
+                .context("tool unavailable in this repository or project")?;
+            if !matches!(entry["access"].as_str(), Some("participate" | "write")) {
+                bail!("only a mutation needs an additional grant");
+            }
+            let current = entry["pin"]
+                .as_str()
+                .filter(|p| crate::agent::segment(p))
+                .context("expected an installation pin")?;
+            if pin.as_deref().is_some_and(|old| old != current) {
+                bail!("the extension changed, review its current tools before granting access");
+            }
+            let grant = json!({"project":project.unwrap_or_default(), "extension":extension, "tool":operation, "pin":current});
+            let request = json!({"name":name, "scopes":["read"], "repos":[repo], "expires_in_days":expires_in_days, "tool_grant":grant});
+            let created = client
+                .send(Method::POST, "/-/api/tokens", Some(&request))
+                .await?;
+            if created["token"]["tool_grant"] != grant
+                || created["token"]["scopes"] != request["scopes"]
+                || created["token"]["repos"] != request["repos"]
+            {
+                bail!(
+                    "the forge did not confirm the exact grant. Check your tokens with tt token list"
+                );
+            }
+            print_token(&created);
+        }
         TokenCommand::List => {
             let tokens = client.send(Method::GET, "/-/api/tokens", None).await?;
             print_tokens(&tokens);
@@ -620,15 +671,30 @@ pub fn token_request(create: &TokenCreateArgs) -> Value {
     })
 }
 
+fn grant_summary(token: &Value) -> String {
+    let grant = &token["tool_grant"];
+    let Some(tool) = grant["tool"].as_str() else {
+        return String::new();
+    };
+    let extension = grant["extension"].as_str().unwrap_or_default();
+    let repo = token["repos"][0].as_str().unwrap_or_default();
+    let project = grant["project"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map_or_else(String::new, |s| format!(" (project {s})"));
+    format!(" + {extension}/{tool} on {repo}{project}")
+}
+
 /// Prints a new token, its secret once.
 pub fn print_token(created: &Value) {
     let token = &created["token"];
     println!(
-        "Created token {} ({}) for {}, scopes {}, expires {}.",
+        "Created token {} ({}) for {}, scopes {}{}, expires {}.",
         token["id"].as_str().unwrap_or_default(),
         token["name"].as_str().unwrap_or_default(),
         token["account"].as_str().unwrap_or_default(),
         token["scopes"],
+        grant_summary(token),
         token["expires_at"]
             .as_i64()
             .map(format_time)
@@ -661,10 +727,11 @@ pub fn print_tokens(tokens: &Value) {
             )
         };
         println!(
-            "{}  {}  {}  {}",
+            "{}  {}  {}{}  {}",
             token["id"].as_str().unwrap_or_default(),
             token["name"].as_str().unwrap_or_default(),
             token["scopes"],
+            grant_summary(token),
             state
         );
     }

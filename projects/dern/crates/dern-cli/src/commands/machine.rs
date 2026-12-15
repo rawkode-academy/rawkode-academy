@@ -34,15 +34,17 @@ pub enum MachineCommand {
         /// The machine's `dern-machine:` public key.
         #[arg(long)]
         to: String,
-        /// Lifetime (`90s`, `30m`, `12h`, up to `7d`). Machines cannot see
-        /// revocations, so keep it short.
+        /// Lifetime (`90s`, `30m`, `12h`, up to `7d`). A short lifetime
+        /// limits replay of old bundles; only a CRL stops a revoked device
+        /// from issuing new ones.
         #[arg(long)]
         ttl: Option<String>,
         /// Output file.
         #[arg(long)]
         out: PathBuf,
     },
-    /// Issue a short-lived signed revocation list (CRL) for offline machines.
+    /// Issue a short-lived revocation list (CRL) for offline machines,
+    /// signed by the account root key after verifying a recovery credential.
     Crl {
         /// Lifetime (`90s`, `30m`, `12h`, up to `7d`).
         #[arg(long)]
@@ -62,9 +64,15 @@ pub enum MachineCommand {
         /// Accepted issuer, `<did>#<fingerprint>` from `dern anchor`.
         #[arg(long, env = "DERN_TRUST_ANCHOR")]
         trust: String,
-        /// Optional signed revocation list JSON file from `dern machine crl`.
+        /// Signed revocation list JSON file from `dern machine crl`.
+        /// Required unless `--no-revocation-check` is given: without it,
+        /// nothing stops a revoked device from issuing new bundles.
         #[arg(long, env = "DERN_CRL")]
         crl: Option<PathBuf>,
+        /// Run without a revocation list. Revocations from lists applied
+        /// on earlier runs still hold.
+        #[arg(long, conflicts_with = "crl")]
+        no_revocation_check: bool,
         /// Optional issuer device ID allowlist (repeatable).
         #[arg(long = "allow-issuer")]
         allowed_issuers: Vec<String>,
@@ -212,13 +220,22 @@ fn open_bundle_locked(
     let _guard = lock
         .write()
         .with_context(|| format!("locking {}", state.display()))?;
-    let guard: ReplayGuard = match std::fs::read(state) {
+    let mut guard: ReplayGuard = match std::fs::read(state) {
         Ok(raw) => {
             serde_json::from_slice(&raw).with_context(|| format!("reading {}", state.display()))?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ReplayGuard::default(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", state.display())),
     };
+    if let Some(crl) = crl {
+        // Remember the list's revocations even if the bundle is then refused,
+        // so a later run cannot be handed an older or self-serving list.
+        let applied = bundle::apply_crl(crl, trust, &guard, now)?;
+        if applied != guard {
+            write_state_atomic(state, &applied)?;
+            guard = applied;
+        }
+    }
     let mut check_guard = guard.clone();
     if let Some(expected) = expected_vault {
         if let Some(existing) = &guard.vault
@@ -234,6 +251,25 @@ fn open_bundle_locked(
         write_state_atomic(state, &next)?;
     }
     Ok(env)
+}
+
+/// Reads the revocation list for `machine run`. Without one, nothing stops a
+/// revoked device from issuing new bundles, so it is required unless the
+/// operator opts out with `--no-revocation-check`.
+fn read_crl(path: Option<&Path>, no_revocation_check: bool) -> Result<Option<SignedCrl>> {
+    let Some(path) = path else {
+        if no_revocation_check {
+            return Ok(None);
+        }
+        bail!(
+            "no revocation list: pass --crl (or DERN_CRL) with a fresh list from \
+             `dern machine crl`, or --no-revocation-check to run without one"
+        );
+    };
+    let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let crl =
+        serde_json::from_slice(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(crl))
 }
 
 /// Runs a machine subcommand.
@@ -273,7 +309,9 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             let (engine, contents) = ctx.engine().await?;
             drop(ctx);
             let ttl = ttl.map_or(Ok(DEFAULT_TTL), |t| parse_duration(&t))?;
-            let crl = engine.issue_crl(ttl).await?;
+            let account = crate::security_key::authorise(&engine).await?;
+            let crl = engine.issue_crl(&account, ttl).await?;
+            drop(account);
             drop(contents);
             drop(engine);
             std::fs::write(&out, serde_json::to_vec_pretty(&crl)?)?;
@@ -284,6 +322,7 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             bundle: path,
             trust,
             crl,
+            no_revocation_check,
             allowed_issuers,
             vault,
             state,
@@ -291,6 +330,7 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             command,
         } => {
             drop(ctx);
+            let parsed_crl = read_crl(crl.as_deref(), no_revocation_check)?;
             let keys = read_key(&key)?;
             let state = state.unwrap_or_else(|| {
                 let mut p = key.clone().into_os_string();
@@ -303,17 +343,6 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             let b: Bundle = serde_json::from_slice(&raw_bundle)
                 .with_context(|| format!("parsing {}", path.display()))?;
             drop(raw_bundle);
-            let parsed_crl: Option<SignedCrl> = match crl {
-                Some(crl_path) => {
-                    let raw = std::fs::read(&crl_path)
-                        .with_context(|| format!("reading {}", crl_path.display()))?;
-                    Some(
-                        serde_json::from_slice(&raw)
-                            .with_context(|| format!("parsing {}", crl_path.display()))?,
-                    )
-                }
-                None => None,
-            };
             let allowed: Option<BTreeSet<DeviceId>> = if allowed_issuers.is_empty() {
                 None
             } else {
@@ -363,7 +392,13 @@ mod tests {
     use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind, LocalIdentity};
     use dern_core::vault::VaultRef;
 
-    use super::{open_bundle_locked, read_key, write_private};
+    use super::{open_bundle_locked, read_crl, read_key, write_private};
+
+    #[test]
+    fn run_requires_a_revocation_list_unless_opted_out() {
+        assert!(read_crl(None, false).is_err());
+        assert!(read_crl(None, true).unwrap().is_none());
+    }
 
     #[test]
     fn private_files_are_new_and_owner_only() {
@@ -576,7 +611,7 @@ mod tests {
 
     #[test]
     fn open_bundle_locked_enforces_crl_and_issuer_allowlist() {
-        use dern_core::bundle::{CrlSigner, IssueCrl, issue_crl};
+        use dern_core::bundle::{IssueCrl, issue_crl};
         use dern_core::keys::DeviceId;
         use std::collections::BTreeSet;
 
@@ -613,7 +648,7 @@ mod tests {
             issuer_did: ti.did,
             issuer_root: &ti.root,
             revoked: &BTreeSet::from([ti.issuer.device.id()]),
-            signer: CrlSigner::Root(ti.account.root()),
+            root: ti.account.root(),
             now: 105,
             ttl: 60,
         })
@@ -624,6 +659,47 @@ mod tests {
                 &bundle,
                 &ti.anchor,
                 Some(&crl),
+                None,
+                Some(&vault),
+                &state,
+                110
+            )
+            .is_err()
+        );
+
+        // The refused run still remembered the revocation, so a later run
+        // without a list, or with an older one, still refuses the issuer.
+        let saved: ReplayGuard = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert!(saved.revoked.contains(&ti.issuer.device.id()));
+        assert_eq!(saved.crl_issued_at, 105);
+        assert!(
+            open_bundle_locked(
+                &machine,
+                &bundle,
+                &ti.anchor,
+                None,
+                None,
+                Some(&vault),
+                &state,
+                110
+            )
+            .is_err()
+        );
+        let older = issue_crl(&IssueCrl {
+            issuer_did: ti.did,
+            issuer_root: &ti.root,
+            revoked: &BTreeSet::new(),
+            root: ti.account.root(),
+            now: 100,
+            ttl: 60,
+        })
+        .unwrap();
+        assert!(
+            open_bundle_locked(
+                &machine,
+                &bundle,
+                &ti.anchor,
+                Some(&older),
                 None,
                 Some(&vault),
                 &state,

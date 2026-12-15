@@ -16,12 +16,48 @@ on:
     - projects/dern/Cargo.lock/**
     - projects/dern/Cargo.toml
     - projects/dern/Cargo.toml/**
-    - projects/dern/apps/flutter/android/**
-    - projects/dern/apps/flutter/lib/**
-    - projects/dern/apps/flutter/pubspec.lock
-    - projects/dern/apps/flutter/pubspec.lock/**
-    - projects/dern/apps/flutter/pubspec.yaml
-    - projects/dern/apps/flutter/pubspec.yaml/**
+    - projects/dern/apps/android/app/build.gradle.kts
+    - projects/dern/apps/android/app/build.gradle.kts/**
+    - projects/dern/apps/android/app/proguard-rules.pro
+    - projects/dern/apps/android/app/proguard-rules.pro/**
+    - projects/dern/apps/android/app/src/**
+    - projects/dern/apps/android/build.gradle.kts
+    - projects/dern/apps/android/build.gradle.kts/**
+    - projects/dern/apps/android/core/data/build.gradle.kts
+    - projects/dern/apps/android/core/data/build.gradle.kts/**
+    - projects/dern/apps/android/core/data/src/**
+    - projects/dern/apps/android/core/security/build.gradle.kts
+    - projects/dern/apps/android/core/security/build.gradle.kts/**
+    - projects/dern/apps/android/core/security/src/**
+    - projects/dern/apps/android/core/ui/build.gradle.kts
+    - projects/dern/apps/android/core/ui/build.gradle.kts/**
+    - projects/dern/apps/android/core/ui/src/**
+    - projects/dern/apps/android/feature/**
+    - projects/dern/apps/android/gradle.properties
+    - projects/dern/apps/android/gradle.properties/**
+    - projects/dern/apps/android/gradle/**
+    - projects/dern/apps/android/gradlew
+    - projects/dern/apps/android/gradlew.bat
+    - projects/dern/apps/android/gradlew.bat/**
+    - projects/dern/apps/android/gradlew/**
+    - projects/dern/apps/android/lint-rules/build.gradle.kts
+    - projects/dern/apps/android/lint-rules/build.gradle.kts/**
+    - projects/dern/apps/android/lint-rules/src/**
+    - projects/dern/apps/android/lint.xml
+    - projects/dern/apps/android/lint.xml/**
+    - projects/dern/apps/android/platform/build.gradle.kts
+    - projects/dern/apps/android/platform/build.gradle.kts/**
+    - projects/dern/apps/android/platform/proguard-rules.pro
+    - projects/dern/apps/android/platform/proguard-rules.pro/**
+    - projects/dern/apps/android/platform/src/main/AndroidManifest.xml
+    - projects/dern/apps/android/platform/src/main/AndroidManifest.xml/**
+    - projects/dern/apps/android/platform/src/main/kotlin/**
+    - projects/dern/apps/android/platform/src/main/res/**
+    - projects/dern/apps/android/platform/src/stub/**
+    - projects/dern/apps/android/platform/src/test/**
+    - projects/dern/apps/android/platform/src/uniffi/**
+    - projects/dern/apps/android/settings.gradle.kts
+    - projects/dern/apps/android/settings.gradle.kts/**
     - projects/dern/crates/**
     - projects/dern/env.cue
     - projects/dern/env.cue/**
@@ -31,8 +67,12 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
-    - projects/dern/scripts/flutter.sh
-    - projects/dern/scripts/flutter.sh/**
+    - projects/dern/scripts/android-verify-bundle.sh
+    - projects/dern/scripts/android-verify-bundle.sh/**
+    - projects/dern/scripts/android-verify-bundle.test.mjs
+    - projects/dern/scripts/android-verify-bundle.test.mjs/**
+    - projects/dern/scripts/android.sh
+    - projects/dern/scripts/android.sh/**
     - projects/dern/scripts/publish-play.mjs
     - projects/dern/scripts/publish-play.mjs/**
     - projects/dern/scripts/publish-play.sh
@@ -41,6 +81,14 @@ on:
     - projects/dern/scripts/publish-play.test.mjs/**
   workflow_dispatch:
     inputs:
+      mode:
+        description: publish commits the release; validate-only uploads into a Play edit, validates it and deletes it
+        required: false
+        default: publish
+        type: choice
+        options:
+        - publish
+        - validate-only
       status:
         description: Release status (auto falls back to draft on draft Play apps)
         required: false
@@ -51,7 +99,7 @@ on:
         - completed
         - draft
       track:
-        description: Google Play track
+        description: 'Google Play track (cutover: the owner''s closed testing track for the upgrade test)'
         required: false
         default: internal
         type: choice
@@ -60,6 +108,7 @@ on:
         - alpha
         - beta
         - production
+        - cutover
 concurrency:
   group: dern-play-release
   cancel-in-progress: false
@@ -73,13 +122,9 @@ jobs:
     environment: production
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 2
-    - name: Cache /nix on Namespace volume
-      uses: namespacelabs/nscloud-cache-action@v1
-      with:
-        cache: nix
     - name: Prepare Determinate receipt
       run: |-
         if [ -e /nix/receipt.json ]; then
@@ -90,7 +135,7 @@ jobs:
           fi
         fi
     - name: Install Determinate Nix
-      uses: DeterminateSystems/determinate-nix-action@v3
+      uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f
       with:
         extra-conf: accept-flake-config = true
     - name: Prune Determinate Nix receipt
@@ -111,7 +156,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.86.0"
+        cuenv_version="0.89.0"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi
@@ -164,14 +209,6 @@ jobs:
         } >> "$GITHUB_ENV"
       env:
         INFISICAL_MACHINE_IDENTITY_ID: ${{ endsWith(github.workflow, '-infrastructure-apply') && vars.INFISICAL_READ_WRITE_IDENTITY_ID || endsWith(github.workflow, '-infrastructure-plan') && vars.INFISICAL_READ_ONLY_IDENTITY_ID || vars.INFISICAL_MACHINE_IDENTITY_ID }}
-    - name: Install Bun dependencies
-      run: cuenv exec -- bun install --frozen-lockfile
-    - name: cuenv:contributor:bun.workspace.setup
-      run: 'true'
-    - name: Setup 1Password
-      run: cuenv secrets setup onepassword
-      env:
-        OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
     - name: Setup Infisical
       run: cuenv exec -- cuenv secrets setup infisical
       env:
@@ -179,59 +216,31 @@ jobs:
         INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
         INFISICAL_ORGANIZATION_SLUG: ${{ secrets.INFISICAL_ORGANIZATION_SLUG }}
         INFISICAL_TOKEN: ${{ secrets.INFISICAL_TOKEN }}
-    - name: Setup Rust Android targets
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: aarch64-linux-android,armv7-linux-androideabi
-    - name: Cache Rust Android targets
-      uses: Swatinem/rust-cache@v2
-      with:
-        key: flutter-android
-        workspaces: projects/dern
-    - name: Install cargo-ndk
-      run: PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" cargo install cargo-ndk --locked --version 4.1.2
-    - name: Setup Java 17
-      uses: actions/setup-java@v5
-      with:
-        distribution: temurin
-        java-version: '17'
-    - name: Install Android SDK 36 & NDK 28
-      run: |-
-        set -euo pipefail
-        sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-        sdkmanager_bin="$(ls -1 "$sdk_root"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
-        if [ -z "$sdkmanager_bin" ]; then
-          echo "::error::sdkmanager not found under $sdk_root/cmdline-tools" >&2
-          exit 1
-        fi
-        { yes || true; } | "$sdkmanager_bin" --sdk_root="$sdk_root" --licenses >/dev/null || true
-        "$sdkmanager_bin" --sdk_root="$sdk_root" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
-        {
-          echo "ANDROID_HOME=$sdk_root"
-          echo "ANDROID_SDK_ROOT=$sdk_root"
-          echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358"
-        } >> "$GITHUB_ENV"
-        {
-          echo "$(dirname "$sdkmanager_bin")"
-          echo "$sdk_root/platform-tools"
-        } >> "$GITHUB_PATH"
-    - name: Setup Flutter
-      uses: subosito/flutter-action@v2
-      with:
-        cache: true
-        channel: stable
-        flutter-version: 3.50.0
+    - name: Validate Gradle wrapper
+      uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c
     - name: Pass Play release inputs
       run: |-
+        set -euo pipefail
+        check() {
+          if [[ ! "$2" =~ $3 ]]; then
+            echo "::error::$1 is not set or malformed" >&2
+            exit 1
+          fi
+        }
+        check track "$INPUT_TRACK" '^(internal|alpha|beta|production|cutover)$'
+        check status "$INPUT_STATUS" '^(auto|completed|draft)$'
+        check mode "$INPUT_MODE" '^(validate-only|publish)$'
         {
           echo "PLAY_TRACK=$INPUT_TRACK"
           echo "PLAY_RELEASE_STATUS=$INPUT_STATUS"
+          echo "PLAY_MODE=$INPUT_MODE"
         } >> "$GITHUB_ENV"
       env:
+        INPUT_MODE: ${{ inputs.mode || 'publish' }}
         INPUT_STATUS: ${{ inputs.status || 'auto' }}
         INPUT_TRACK: ${{ inputs.track || 'internal' }}
     - name: playRelease
-      run: cuenv task playRelease -e production --skip-dependencies
+      run: cuenv task playRelease --skip-dependencies
       working-directory: projects/dern
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -239,15 +248,14 @@ jobs:
         GITHUB_REF_TYPE: ${{ github.ref_type }}
         GITHUB_REF_NAME: ${{ github.ref_name }}
         INFISICAL_MACHINE_IDENTITY_ID: ${{ endsWith(github.workflow, '-infrastructure-apply') && vars.INFISICAL_READ_WRITE_IDENTITY_ID || endsWith(github.workflow, '-infrastructure-plan') && vars.INFISICAL_READ_ONLY_IDENTITY_ID || vars.INFISICAL_MACHINE_IDENTITY_ID }}
-        OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
         INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
         INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
         INFISICAL_ORGANIZATION_SLUG: ${{ secrets.INFISICAL_ORGANIZATION_SLUG }}
         INFISICAL_TOKEN: ${{ secrets.INFISICAL_TOKEN }}
     - name: Upload signed Android App Bundle
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         if-no-files-found: warn
         name: dern-play-release-aab
-        path: projects/dern/apps/flutter/build/app/outputs/bundle/release/app-release.aab
+        path: projects/dern/apps/android/app/build/outputs/bundle/release/app-release.aab

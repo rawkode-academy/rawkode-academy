@@ -1,26 +1,22 @@
 //! The Git side of an import, with the `git` command (`TARTAN_GIT_BIN`, else `git` on
-//! `PATH`): a bare clone of the source, a commit adding Tartan's configuration, and one push of
-//! every branch and tag to the Git host.
+//! `PATH`). Initial imports push all branches and tags together. Refreshes update only main.
 //!
 //! Credentials reach Git as `http.extraHeader` through `GIT_CONFIG_*` environment variables,
 //! never on the command line or in the clone's configuration, and Git never prompts.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// A bare clone in a directory of its own, removed when dropped.
 pub(crate) struct Clone {
     bin: String,
-    dir: PathBuf,
-}
-
-impl Drop for Clone {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    dir: tempfile::TempDir,
+    // Never written to the repository. Only a refresh can use a read-only alternate.
+    alternate: Option<std::ffi::OsString>,
 }
 
 fn git_bin() -> String {
@@ -32,6 +28,17 @@ fn git_bin() -> String {
 fn command(bin: &str, headers: &[String]) -> Command {
     let mut command = Command::new(bin);
     command
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "http.followRedirects=false",
+        ])
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -60,29 +67,103 @@ async fn run(mut command: Command, what: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+// Git rewrites the current line with CR. Only expose known local counters to the UI,
+// never arbitrary remote output, URLs or credentials.
+fn progress(line: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(line).ok()?;
+    let (stage, rest) = line.split_once(':')?;
+    match stage {
+        "Receiving objects"
+        | "Resolving deltas"
+        | "Counting objects"
+        | "Compressing objects"
+        | "Writing objects" => {}
+        _ => return None,
+    }
+    let (percent, _) = rest.split_once('%')?;
+    let percent = percent.trim().parse::<u8>().ok().filter(|n| *n <= 100)?;
+    if stage == "Writing objects" && percent == 100 && line.trim_end().ends_with("done.") {
+        return Some("Waiting for Tartan to confirm the push".to_owned());
+    }
+    Some(format!("{stage} {percent}%"))
+}
+
+async fn transfer(mut command: Command, what: &str, mut report: impl FnMut(String)) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut child = command
+        .env("LC_ALL", "C")
+        .stdout(Stdio::null())
+        .spawn()
+        .with_context(|| format!("run git to {what}"))?;
+    let mut stderr = child.stderr.take().context("read Git progress")?;
+    let mut buf = [0u8; 8192];
+    let mut line = Vec::new();
+    let mut errors = Vec::new();
+    loop {
+        let n = stderr.read(&mut buf).await?;
+        for &byte in &buf[..n] {
+            if matches!(byte, b'\r' | b'\n') {
+                if let Some(detail) = progress(&line) {
+                    report(detail);
+                } else if byte == b'\n' && errors.len() < 16384 {
+                    errors.extend_from_slice(&line);
+                    errors.push(b'\n');
+                }
+                line.clear();
+            } else if line.len() < buf.len() {
+                line.push(byte);
+            }
+        }
+        if n == 0 {
+            break;
+        }
+    }
+    let status = child.wait().await?;
+    tracing::info!(phase = what, elapsed_ms = started.elapsed().as_millis() as u64, %status, "Git import transfer finished");
+    if !status.success() {
+        errors.extend_from_slice(&line);
+        bail!("git could not {what}: {}", reason(&errors));
+    }
+    Ok(())
+}
+
 impl Clone {
-    /// Clones `url` bare into a new directory under `parent`: its branches and tags, without
+    fn empty(parent: &Path) -> Result<Self> {
+        Ok(Self {
+            bin: git_bin(),
+            dir: tempfile::Builder::new()
+                .prefix("tartan-import-")
+                .tempdir_in(parent)?,
+            alternate: None,
+        })
+    }
+
+    /// Clones `source` bare into a new directory under `parent`: its branches and tags, without
     /// GitHub's pull request refs.
-    pub(crate) async fn bare(url: &str, header: Option<String>, parent: &Path) -> Result<Self> {
-        let bin = git_bin();
-        let dir = parent.join(format!("tartan-import-{}", random_suffix()));
-        let headers: Vec<String> = header.into_iter().collect();
-        let mut clone = command(&bin, &headers);
+    pub(crate) async fn bare(
+        source: &Remote,
+        parent: &Path,
+        report: impl FnMut(String),
+    ) -> Result<Self> {
+        let made = Self::empty(parent)?;
+        let mut clone = command(&made.bin, &source.headers);
         clone
             .arg("clone")
             .arg("--bare")
-            .arg("--quiet")
+            .arg("--progress")
             .arg("--")
-            .arg(url)
-            .arg(&dir);
-        let made = Self { bin, dir };
-        run(clone, "clone the repository").await?;
+            .arg(&source.url)
+            .arg(made.dir.path());
+        transfer(clone, "clone the repository", report).await?;
         Ok(made)
     }
 
     fn git(&self, headers: &[String]) -> Command {
         let mut command = command(&self.bin, headers);
-        command.env("GIT_DIR", &self.dir);
+        command.env("GIT_DIR", self.dir.path());
+        if let Some(objects) = &self.alternate {
+            command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
+        }
         command
     }
 
@@ -108,15 +189,25 @@ impl Clone {
         url: &str,
         headers: &[String],
         refspecs: &[String],
+        report: impl FnMut(String),
     ) -> Result<()> {
         if refspecs.is_empty() {
             return Ok(());
         }
         let mut push = self.git(headers);
-        push.args(["push", "--quiet", "--atomic", "--", url]);
+        // The initial push sends the whole freshly packed clone to an empty repository.
+        // Reuse its deltas without another search for delta candidates.
+        push.args([
+            "-c",
+            "pack.window=0",
+            "push",
+            "--progress",
+            "--atomic",
+            "--",
+            url,
+        ]);
         push.args(refspecs);
-        run(push, "push to the Git host").await?;
-        Ok(())
+        transfer(push, "push to the Git host", report).await
     }
 }
 
@@ -130,11 +221,8 @@ fn reason(stderr: &[u8]) -> String {
         .join("; ")
 }
 
-fn random_suffix() -> String {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).unwrap_or_default();
-    hex::encode(bytes)
-}
+mod refresh;
+pub(crate) use refresh::{Preview, Remote, refresh_main};
 
 /// The refspecs that push every branch and tag of `refs` under the same name, except the
 /// branch `renamed.0`, which is pushed as `renamed.1`.
@@ -152,6 +240,20 @@ pub(crate) fn refspecs(refs: &[String], renamed: Option<(&str, &str)>) -> Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_local_git_counters_reach_the_import_page() {
+        assert_eq!(
+            progress(b"Receiving objects:  45% (9/20), 1 MiB").as_deref(),
+            Some("Receiving objects 45%")
+        );
+        assert_eq!(
+            progress(b"Writing objects: 100% (2/2), done.").as_deref(),
+            Some("Waiting for Tartan to confirm the push")
+        );
+        assert_eq!(progress(b"remote: Counting objects: 10%"), None);
+        assert_eq!(progress(b"Resolving deltas: 101%"), None);
+    }
 
     #[test]
     fn git_errors_keep_the_reason_only() {
@@ -207,7 +309,11 @@ mod tests {
         sh(&["commit", "-q", "-m", "first"], &source);
         sh(&["tag", "v1"], &source);
 
-        let clone = Clone::bare(source.to_str().expect("succeeds"), None, dir.path())
+        let origin = Remote {
+            url: source.to_str().expect("succeeds").into(),
+            headers: vec![],
+        };
+        let clone = Clone::bare(&origin, dir.path(), |_| {})
             .await
             .expect("succeeds");
         let refs = clone.refs().await.expect("succeeds");
@@ -217,14 +323,21 @@ mod tests {
             &["init", "-q", "--bare", target.to_str().expect("succeeds")],
             dir.path(),
         );
+        let mut updates = Vec::new();
         clone
             .push(
                 target.to_str().expect("succeeds"),
                 &[],
                 &refspecs(&refs, Some(("master", "main"))),
+                |detail| updates.push(detail),
             )
             .await
             .expect("succeeds");
+        assert!(
+            updates
+                .iter()
+                .any(|line| line.starts_with("Writing objects"))
+        );
         let pushed = std::process::Command::new("git")
             .args([
                 "--git-dir",
@@ -238,7 +351,7 @@ mod tests {
             String::from_utf8_lossy(&pushed.stdout),
             "refs/heads/main\nrefs/tags/v1\n"
         );
-        let kept = clone.dir.clone();
+        let kept = clone.dir.path().to_owned();
         drop(clone);
         assert!(!kept.exists(), "the clone is removed");
     }

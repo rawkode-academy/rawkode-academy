@@ -35,6 +35,92 @@ const MAX_PAGES: usize = 1_000;
 const MAX_RECORDS: usize = 100_000;
 const MAX_SNAPSHOT_CONCURRENCY: usize = 8;
 
+// TIDs sort in their base32 alphabet. listRepoOps.since is exclusive.
+fn preceding_tid(rev: &str) -> Option<String> {
+    const DIGITS: &[u8] = b"234567abcdefghijklmnopqrstuvwxyz";
+    let mut bytes = rev.as_bytes().to_vec();
+    if bytes.len() != 13 || !bytes.iter().all(|b| DIGITS.contains(b)) {
+        return None;
+    }
+    for b in bytes.iter_mut().rev() {
+        let index = DIGITS.iter().position(|x| x == b)?;
+        if index != 0 {
+            *b = DIGITS[index - 1];
+            return String::from_utf8(bytes).ok();
+        }
+        *b = b'z';
+    }
+    None
+}
+
+#[derive(Default)]
+struct SpaceOps {
+    last: String,
+    count: usize,
+    changes: BTreeMap<(String, String), Option<Value>>,
+}
+
+impl SpaceOps {
+    fn extend(&mut self, ops: &[Value], start: &str, head: &str) -> Option<()> {
+        for op in ops {
+            let rev = op["rev"].as_str()?;
+            if self.count >= MAX_RECORDS
+                || (self.count == 0 && rev != start)
+                || rev < self.last.as_str()
+                || rev > head
+            {
+                return None;
+            }
+            self.count += 1;
+            rev.clone_into(&mut self.last);
+            if rev == start {
+                continue;
+            }
+            let key = (
+                op["collection"].as_str()?.to_owned(),
+                op["rkey"].as_str()?.to_owned(),
+            );
+            // The host omits superseded values. Only the final operation
+            // for each path must contain the current value (or a deletion).
+            let value = match op.get("cid")? {
+                Value::Null if op.get("value").is_none() => None,
+                Value::String(cid) if !cid.is_empty() => Some(op["value"].clone()),
+                _ => return None,
+            };
+            self.changes.insert(key, value);
+        }
+        Some(())
+    }
+
+    fn finish(self, base: &SyncCursor, head: &str) -> Option<RepoDelta> {
+        if self.last != head || self.changes.is_empty() {
+            return None;
+        }
+        let mut cursor = base.clone();
+        cursor.rev = Some(head.to_owned());
+        cursor.last_rkeys.clear();
+        let mut upserted = Vec::new();
+        let mut deleted = Vec::new();
+        for ((collection, rkey), value) in self.changes {
+            match value {
+                None => deleted.push((collection, rkey)),
+                Some(value) if value.is_object() => upserted.push(RawRecord {
+                    collection,
+                    rkey,
+                    value,
+                }),
+                _ => return None,
+            }
+        }
+        Some(RepoDelta::Incremental {
+            upserted,
+            deleted,
+            rev: cursor.rev.clone(),
+            cursor,
+        })
+    }
+}
+
 const PUBLIC_DERN_COLLECTIONS: [&str; 4] = [
     nsid::ROOT,
     nsid::ROOT_ROTATION,
@@ -654,6 +740,56 @@ impl AtprotoNetwork {
         res["commit"]["rev"].as_str().map(str::to_owned)
     }
 
+    // Include the checkpoint commit itself so a truncated operation log
+    // cannot silently discard changes. Fall back to the normal listing on
+    // missing checkpoints, unsupported hosts or inconsistent pagination.
+    async fn own_delta(
+        &self,
+        vault: &VaultRef,
+        base: &SyncCursor,
+        head: &str,
+    ) -> Option<RepoDelta> {
+        let repo = self.session.did();
+        let start = base.rev.as_deref()?;
+        if base.vault != *vault || base.repo_did != repo || start >= head {
+            return None;
+        }
+        let since = preceding_tid(start)?;
+        let mut page = String::new();
+        let mut seen = HashSet::new();
+        let mut ops = SpaceOps::default();
+        for _ in 0..MAX_PAGES {
+            let mut params = vec![
+                ("space", vault.as_str()),
+                ("repo", repo),
+                ("since", &since),
+                ("limit", "1000"),
+            ];
+            if !page.is_empty() {
+                params.push(("cursor", &page));
+            }
+            let res = self
+                .session
+                .query("com.atproto.space.listRepoOps", &params)
+                .await
+                .ok()?;
+            let commit = &res["commit"];
+            if commit["space"] != vault.as_str() || commit["repo"] != repo || commit["rev"] != head
+            {
+                return None;
+            }
+            ops.extend(res["ops"].as_array()?, start, head)?;
+            match res.get("cursor") {
+                None | Some(Value::Null) => return ops.finish(base, head),
+                Some(Value::String(c)) if !c.is_empty() && seen.insert(c.clone()) => {
+                    page.clone_from(c);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// One repo of a snapshot: reused from `previous` if its revision is
     /// unchanged, or else listed.
     async fn repo_snapshot(
@@ -740,12 +876,28 @@ impl Publisher for AtprotoNetwork {
     }
 
     async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
-        self.put_public(
-            nsid::ROOT_ROTATION,
-            &RootRotationRecord::rkey_for(record.seq),
-            to_value(record),
-        )
-        .await
+        // createRecord, unlike putRecord, never replaces an existing record.
+        self.session
+            .procedure(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": self.session.did(),
+                    "collection": nsid::ROOT_ROTATION,
+                    "rkey": record.rkey(self.session.did()),
+                    "record": to_value(record),
+                    "validate": false,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn withdraw_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
+        for rkey in [record.rkey(self.session.did()), record.legacy_rkey()] {
+            self.delete_public_record(nsid::ROOT_ROTATION, &rkey)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn publish_device(&self, record: &DeviceRecord) -> Result<()> {
@@ -880,25 +1032,27 @@ impl VaultTransport for AtprotoNetwork {
         record: &RawRecord,
         precondition: RecordPrecondition<'_>,
     ) -> Result<Option<String>> {
-        let swap = match precondition {
-            RecordPrecondition::MustNotExist => Value::Null,
-            RecordPrecondition::Cid(c) => json!(c),
+        let mut body = json!({
+            "space": vault.as_str(),
+            "repo": self.session.did(),
+            "collection": record.collection,
+            "rkey": record.rkey,
+            "record": record.value,
+            "validate": false,
+        });
+        // Spaces putRecord can update an existing path even with a null
+        // swapRecord. createRecord enforces nonexistence in the transaction.
+        let method = match precondition {
+            RecordPrecondition::MustNotExist => "com.atproto.space.createRecord",
+            RecordPrecondition::Cid(c) => {
+                if record.collection == nsid::PASSKEY_RECOVERY {
+                    return Err(Error::Protocol("recovery generations are immutable".into()));
+                }
+                body["swapRecord"] = json!(c);
+                "com.atproto.space.putRecord"
+            }
         };
-        let res = self
-            .session
-            .procedure(
-                "com.atproto.space.putRecord",
-                &json!({
-                    "space": vault.as_str(),
-                    "repo": self.session.did(),
-                    "collection": record.collection,
-                    "rkey": record.rkey,
-                    "record": record.value,
-                    "swapRecord": swap,
-                    "validate": false,
-                }),
-            )
-            .await?;
+        let res = self.session.procedure(method, &body).await?;
         Ok(res["cid"].as_str().map(str::to_owned))
     }
 
@@ -1042,21 +1196,19 @@ impl VaultTransport for AtprotoNetwork {
         &self,
         vault: &VaultRef,
         repo_did: &str,
+        remote_rev: Option<&str>,
         cursor: Option<&SyncCursor>,
     ) -> Result<RepoDelta> {
         let own = repo_did == self.session.did();
         let personal = self.is_personal_vault(vault).await;
-        let rev = if own {
-            self.own_rev(vault).await
-        } else {
-            self.writers(vault).await?.get(repo_did).cloned().flatten()
-        };
-        if rev.is_some()
-            && cursor
-                .and_then(|c| c.rev.as_ref())
-                .is_some_and(|prev| Some(prev) == rev.as_ref())
+        let rev = remote_rev.map(str::to_owned);
+        // Credential-authenticated remote ops require a commit MAC. Only
+        // use the session endpoint for our own repo, never for other writers.
+        if own
+            && let (Some(base), Some(head)) = (cursor, remote_rev)
+            && let Some(delta) = self.own_delta(vault, base, head).await
         {
-            return Ok(RepoDelta::Unchanged { rev });
+            return Ok(delta);
         }
         let records = match self
             .list_space_records(Some(vault), vault.as_str(), repo_did, !personal && !own)
@@ -1769,6 +1921,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_uses_create_only_space_writes() {
+        let (net, _) = mock_session(|req| {
+            if req.contains("createSession") {
+                (
+                    200,
+                    json!({"did": DID_A, "accessJwt":"at", "refreshJwt":"rt"}).to_string(),
+                )
+            } else if req.contains("com.atproto.space.createRecord") && req.contains("example.2") {
+                (200, json!({"cid":"created"}).to_string())
+            } else {
+                (400, "{}".into())
+            }
+        })
+        .await;
+        let vault =
+            VaultRef::parse(&format!("at:space/{DID_A}/{}/personal", nsid::VAULT_SPACE)).unwrap();
+        let rec = RawRecord {
+            collection: nsid::PASSKEY_RECOVERY.into(),
+            rkey: "example.2".into(),
+            value: json!({}),
+        };
+        assert_eq!(
+            net.put_record_if_match(&vault, &rec, RecordPrecondition::MustNotExist)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("created")
+        );
+        assert!(
+            net.put_record_if_match(&vault, &rec, RecordPrecondition::Cid("old"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn open_session_handles_http_409_conflict() {
         let (net, _) = mock_session(|req| {
             if req.contains("createSession") {
@@ -2095,11 +2283,11 @@ mod tests {
                         );
                         let _ = s.write_all(resp_hdr.as_bytes()).await;
                         let _ = s.write_all(&bytes).await;
-                    } else if head.contains("com.atproto.space.putRecord") {
+                    } else if head.contains("com.atproto.space.createRecord") {
                         let req_json: Value = serde_json::from_slice(body).unwrap();
                         if req_json["rkey"] == "conflict-rkey" {
                             let resp_body = json!({
-                                "error": "InvalidSwap",
+                                "error": "RecordAlreadyExists",
                                 "message": "record already exists"
                             })
                             .to_string();
@@ -2161,7 +2349,7 @@ mod tests {
             Err(Error::Decrypt("blob sha256 mismatch"))
         ));
 
-        // InvalidSwap maps to Error::Port { port: "conflict", .. }.
+        // RecordAlreadyExists maps to Error::Port { port: "conflict", .. }.
         let conflict_rec = RawRecord {
             collection: nsid::ITEM.into(),
             rkey: "conflict-rkey".into(),
@@ -2227,10 +2415,11 @@ mod tests {
                     let body = &buf[head_end..];
                     let resp_body = if head.contains("createSession") {
                         json!({ "did": DID_A, "accessJwt": "tok", "refreshJwt": "ref" })
-                    } else if head.contains("com.atproto.space.putRecord") {
+                    } else if head.contains("com.atproto.space.createRecord") || head.contains("com.atproto.space.putRecord") {
                         let req: Value = serde_json::from_slice(body).unwrap();
                         if req["collection"] == nsid::AUDIT_LOG {
-                            assert!(req.get("swapRecord").is_some_and(Value::is_null));
+                            assert!(head.contains("com.atproto.space.createRecord"));
+                            assert!(req.get("swapRecord").is_none());
                         }
                         records.lock().await.push(json!({
                             "collection": req["collection"],
@@ -2238,6 +2427,16 @@ mod tests {
                             "value": req["record"]
                         }));
                         json!({ "cid": "bafyauditcid" })
+                    } else if head.contains("com.atproto.space.listRepoOps") {
+                        assert!(head.contains("since=3aaaaaaaaaa22"));
+                        let commit = json!({"space":format!("at:space/{DID_A}/{}/personal",nsid::VAULT_SPACE),
+                            "repo":DID_A,"rev":"3aaaaaaaaaa25"});
+                        if head.contains("cursor=next") {
+                            json!({"commit":commit,"ops":[{"rev":"3aaaaaaaaaa25","collection":nsid::ITEM,"rkey":"gone","cid":null}]})
+                        } else {
+                            json!({"commit":commit,"cursor":"next","ops":[{"rev":"3aaaaaaaaaa23"},
+                                {"rev":"3aaaaaaaaaa24","collection":nsid::ITEM,"rkey":"new","cid":"new","value":{"version":1}}]})
+                        }
                     } else if head.contains("com.atproto.space.listRecords") {
                         json!({ "records": *records.lock().await })
                     } else if head.contains("com.atproto.space.getLatestCommit") {
@@ -2258,6 +2457,46 @@ mod tests {
             }
         });
         base
+    }
+
+    #[tokio::test]
+    async fn pds_delta_pages_resume_from_verified_revision() {
+        let base = spawn_audit_mock_server().await;
+        let vault =
+            VaultRef::parse(&format!("at:space/{DID_A}/{}/personal", nsid::VAULT_SPACE)).unwrap();
+        let session = Session::login(
+            Xrpc::new().with_insecure_local(true),
+            &base,
+            "alice.test",
+            "pw",
+        )
+        .await
+        .unwrap();
+        let net = AtprotoNetwork::new(session, Arc::new(StaticResolver(base)));
+        let cursor = SyncCursor {
+            vault: vault.clone(),
+            repo_did: DID_A.into(),
+            rev: Some("3aaaaaaaaaa23".into()),
+            last_rkeys: BTreeMap::new(),
+            updated_at: 0,
+        };
+        let delta = net
+            .list_space_records_since(&vault, DID_A, Some("3aaaaaaaaaa25"), Some(&cursor))
+            .await
+            .unwrap();
+        let RepoDelta::Incremental {
+            upserted, deleted, ..
+        } = delta
+        else {
+            panic!("expected delta")
+        };
+        assert_eq!(upserted[0].rkey, "new");
+        assert_eq!(deleted[0].1, "gone");
+        let fallback = net
+            .list_space_records_since(&vault, DID_A, Some("3aaaaaaaaaa26"), Some(&cursor))
+            .await
+            .unwrap();
+        assert!(matches!(fallback, RepoDelta::Full { .. }));
     }
 
     #[tokio::test]
@@ -3156,5 +3395,57 @@ mod tests {
             delete_space_net.purge_all_dern_records().await,
             Err(Error::NotAuthorized(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+
+    #[test]
+    fn require_checkpoint_and_final_values_across_pages() {
+        assert_eq!(
+            preceding_tid("3aaaaaaaaaa22").as_deref(),
+            Some("3aaaaaaaaa7zz")
+        );
+        let base = SyncCursor {
+            vault: VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/test")
+                .unwrap(),
+            repo_did: "did:plc:alice".into(),
+            rev: Some("a".into()),
+            last_rkeys: BTreeMap::new(),
+            updated_at: 0,
+        };
+        let missing = json!({"rev":"b","collection":"items","rkey":"1","cid":"old"});
+        assert!(
+            SpaceOps::default()
+                .extend(std::slice::from_ref(&missing), "a", "c")
+                .is_none()
+        );
+        let mut ops = SpaceOps::default();
+        ops.extend(&[json!({"rev":"a"}), missing], "a", "c")
+            .unwrap();
+        assert!(ops.extend(&[json!({"rev":"a"})], "a", "c").is_none());
+        ops.extend(
+            &[
+                json!({"rev":"c","collection":"items","rkey":"1","cid":"new","value":{"x":1}}),
+                json!({"rev":"c","collection":"items","rkey":"2","cid":null}),
+            ],
+            "a",
+            "c",
+        )
+        .unwrap();
+        let RepoDelta::Incremental {
+            upserted,
+            deleted,
+            cursor,
+            ..
+        } = ops.finish(&base, "c").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(upserted[0].value, json!({"x":1}));
+        assert_eq!(deleted, vec![("items".into(), "2".into())]);
+        assert_eq!(cursor.rev.as_deref(), Some("c"));
     }
 }

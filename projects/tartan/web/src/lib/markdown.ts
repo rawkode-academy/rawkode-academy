@@ -14,6 +14,8 @@ export const renderMarkdown = (source: string): string => {
 	const clean = DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
 	const template = document.createElement("template");
 	template.innerHTML = clean;
+	// Keep scripts out even in DOM implementations with incomplete sanitizer support.
+	for (const script of template.content.querySelectorAll("script")) script.remove();
 	for (const link of template.content.querySelectorAll("a[href]")) {
 		link.setAttribute("target", "_blank");
 		link.setAttribute("rel", "noopener noreferrer");

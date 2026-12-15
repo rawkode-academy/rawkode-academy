@@ -1,0 +1,44 @@
+package academy.rawkode.dern.feature.vaults
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The in-memory quick search over names, types, tags and URLs. */
+class ItemSearchTest {
+    private val index = listOf(
+        searchItem("GitHub", urls = listOf("https://github.com/login")),
+        searchItem("Bank of Example", kind = "#CreditCard", tags = listOf("finance")),
+        searchItem("Archived bank", tags = listOf("finance"), archived = true),
+        searchItem("Trashed bank", tags = listOf("finance"), trashed = true),
+        searchItem("Home Wi-Fi", kind = "#WiFi"),
+    )
+
+    private fun names(query: String) = ItemSearch.filter(index, query).map { it.name }
+
+    @Test
+    fun aBlankQueryHasNoHits() {
+        assertTrue(names("").isEmpty())
+        assertTrue(names("   ").isEmpty())
+    }
+
+    @Test
+    fun matchesNamesTypesTagsAndUrlsIgnoringCase() {
+        assertEquals(listOf("GitHub"), names("GITHUB"))
+        assertEquals(listOf("GitHub"), names("github.com/log"))
+        assertEquals(listOf("Bank of Example"), names("creditcard"))
+        assertEquals(listOf("Home Wi-Fi"), names("wifi"))
+        assertEquals(listOf("Bank of Example", "Archived bank"), names("finance"))
+    }
+
+    @Test
+    fun everyWordMustMatch() {
+        assertEquals(listOf("Bank of Example"), names("bank example"))
+        assertTrue(names("bank github").isEmpty())
+    }
+
+    @Test
+    fun trashIsNeverAHit() {
+        assertTrue(names("trashed").isEmpty())
+    }
+}

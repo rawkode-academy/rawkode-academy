@@ -16,7 +16,19 @@ use crate::{
     MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener, default_profile_label, nsid,
     session_config,
 };
+use dern_core::engine::RecoveryRotation;
 use dern_core::fsm::StateMachine as _;
+
+/// Owned vaults a recovery change could not rotate (`vault: reason`). The
+/// change itself has already taken effect, so these are reported with the
+/// success, not as an error: retrying the change would fail.
+fn unrotated_vaults(outcome: RecoveryRotation) -> Vec<String> {
+    outcome
+        .failed
+        .into_iter()
+        .map(|(vault, reason)| format!("{vault}: {reason}"))
+        .collect()
+}
 
 /// Stable settings bundled with the app. Never take these from the PDS.
 #[derive(uniffi::Record)]
@@ -51,6 +63,38 @@ pub enum PasskeySetup {
     },
     /// Ask for a single existing discoverable passkey.
     Recover,
+}
+
+/// Public metadata only. Handles are account-scoped, never raw credential IDs.
+#[derive(uniffi::Record)]
+pub struct RecoveryPasskeys {
+    /// Signed snapshot identifier to carry across confirmation.
+    pub revision: String,
+    /// Ordered credential handles.
+    pub handles: Vec<String>,
+}
+
+/// What [`DernClient::manage_recovery_passkey`] did.
+#[derive(uniffi::Record)]
+pub struct RecoveryPasskeyResult {
+    /// The verified passkey's handle, for a test. Edits return none.
+    pub handle: Option<String>,
+    /// Owned vaults whose keys could not be rotated after the change took
+    /// effect (`vault: reason`). Rotate them again.
+    pub failed_vaults: Vec<String>,
+}
+
+/// A single user-confirmed change to the signed recovery set.
+#[derive(uniffi::Enum, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    /// Identify a working passkey without changing recovery.
+    Test,
+    /// Append one credential, preserving all existing envelopes.
+    Add,
+    /// Retire the selected credential and enrol one new credential.
+    Replace,
+    /// Retire the selected credential and retain all others.
+    Remove,
 }
 
 /// Local platform assertion. Never log, persist or send this to a server.
@@ -137,8 +181,107 @@ pub struct PasskeySetupResult {
     pub unavailable: Vec<String>,
 }
 
+impl DernClient {
+    fn claim_recovery(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        self.recovery_operation
+            .try_lock()
+            .map_err(|_| DernError::new("Finish the existing recovery operation first."))
+    }
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl DernClient {
+    /// Show the latest signed recovery set for the active account.
+    pub async fn recovery_passkeys(&self) -> Result<RecoveryPasskeys> {
+        let edit = self
+            .engine()
+            .await?
+            .recovery_edit(dern_core::recovery_prf::RP_ID)
+            .await?;
+        Ok(RecoveryPasskeys {
+            revision: edit.revision(),
+            handles: edit.handles(),
+        })
+    }
+
+    /// Use only native assertions. No secret material crosses into the UI.
+    /// Test returns the matching handle. Edits return no handle, and the
+    /// owned vaults a retirement could not rotate.
+    pub async fn manage_recovery_passkey(
+        &self,
+        action: RecoveryAction,
+        revision: String,
+        target: Option<String>,
+        settings: RecoverySettings,
+        provider: Arc<dyn RecoveryProvider>,
+    ) -> Result<RecoveryPasskeyResult> {
+        let _operation = self.claim_recovery()?;
+        let engine = self.engine().await?;
+        let mut edit = engine.recovery_edit(&settings.rp_id).await?;
+        edit.check_revision(&revision)?;
+        let handles = edit.handles();
+        let retiring = matches!(action, RecoveryAction::Replace | RecoveryAction::Remove);
+        if retiring != target.is_some() || target.as_ref().is_some_and(|id| !handles.contains(id)) {
+            return Err(DernError::new("Choose a current recovery passkey."));
+        }
+        if action == RecoveryAction::Remove && handles.len() == 1 {
+            return Err(DernError::new("Keep at least one recovery passkey."));
+        }
+        if action == RecoveryAction::Add && handles.len() >= MAX_FACTORS {
+            return Err(DernError::new("Maximum recovery passkeys reached."));
+        }
+        let challenge = || settings.challenge(&engine.identity().did);
+        let count = if retiring {
+            (handles.len() - 1).max(1)
+        } else {
+            1
+        };
+        for _ in 0..count {
+            let c = challenge()?;
+            let (assertion, _, output) = request(provider.clone(), &settings, &c, false).await?;
+            let handle = edit.prove(Proof {
+                challenge: c,
+                assertion: &assertion,
+                output,
+            })?;
+            if action == RecoveryAction::Test {
+                return Ok(RecoveryPasskeyResult {
+                    handle: Some(handle),
+                    failed_vaults: Vec::new(),
+                });
+            }
+            if handles.len() > 1 && target.as_ref() == Some(&handle) {
+                return Err(DernError::new("Verify a passkey you are keeping."));
+            }
+        }
+        let new = if matches!(action, RecoveryAction::Add | RecoveryAction::Replace) {
+            let c = challenge()?;
+            let (assertion, key, output) = request(provider, &settings, &c, true).await?;
+            Some(c.finish(&key, &assertion, output)?)
+        } else {
+            None
+        };
+        if !Arc::ptr_eq(&engine, &self.engine().await?) {
+            return Err(DernError::new("The active session changed. Please retry."));
+        }
+        let failed_vaults = match (target, new) {
+            (Some(id), replacement) => unrotated_vaults(
+                engine
+                    .retire_recovery_passkey(edit, &id, replacement)
+                    .await?,
+            ),
+            (None, Some(factor)) => {
+                engine.add_recovery_passkey(edit, factor).await?;
+                Vec::new()
+            }
+            (None, None) => return Err(DernError::new("Missing recovery credential.")),
+        };
+        Ok(RecoveryPasskeyResult {
+            handle: None,
+            failed_vaults,
+        })
+    }
+
     /// Require fresh user verification before revoking a device.
     pub async fn revoke_device_with_passkey(
         &self,
@@ -146,6 +289,7 @@ impl DernClient {
         settings: RecoverySettings,
         provider: Arc<dyn RecoveryProvider>,
     ) -> Result<crate::RevokeDeviceResult> {
+        let _operation = self.claim_recovery()?;
         let engine = self.engine().await?;
         let challenge = settings.challenge(&engine.identity().did)?;
         let (assertion, _, output) = request(provider, &settings, &challenge, false).await?;
@@ -159,16 +303,19 @@ impl DernClient {
         crate::revoke_with_account(&engine, &keys, &device_id).await
     }
 
-    /// Replace all credentials with freshly registered ones and rotate owned vaults.
+    /// Replace all credentials with freshly registered ones and rotate owned
+    /// vaults. Returns the owned vaults that could not be rotated
+    /// (`vault: reason`); the replacement has taken effect either way.
     pub async fn replace_passkeys(
         &self,
         count: u8,
         settings: RecoverySettings,
         provider: Arc<dyn RecoveryProvider>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if !(1..=MAX_FACTORS).contains(&usize::from(count)) {
             return Err(DernError::new("invalid credential count"));
         }
+        let _operation = self.claim_recovery()?;
         let engine = self.engine().await?;
         let challenge = || settings.challenge(&engine.identity().did);
         let c = challenge()?;
@@ -179,7 +326,7 @@ impl DernClient {
             let (a, key, prf) = request(provider.clone(), &settings, &next, true).await?;
             factors.push(next.finish(&key, &a, prf)?);
         }
-        engine
+        let outcome = engine
             .replace_passkeys(
                 Proof {
                     challenge: c,
@@ -190,7 +337,7 @@ impl DernClient {
                 &factors,
             )
             .await?;
-        Ok(())
+        Ok(unrotated_vaults(outcome))
     }
 
     /// Use OAuth for transport and the platform's PRF-capable passkeys for account recovery.
@@ -203,8 +350,9 @@ impl DernClient {
         listener: Arc<dyn SetupListener>,
         provider: Arc<dyn RecoveryProvider>,
     ) -> Result<PasskeySetupResult> {
+        let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
-        let (_, mut contents) = self.fresh_keyring(&protection)?;
+        let (_, mut contents) = self.fresh_keyring(&protection).await?;
         let fresh = contents.profiles().is_empty() && contents.identity.is_none();
         let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
@@ -291,7 +439,10 @@ impl DernClient {
                 .put_config(&personal, module, None)
                 .await?;
         }
-        let account = self.activate(contents, protection).await?;
+        // A fresh device's set-up survives a lock; adding an account to an
+        // unlocked device does not.
+        let generation = (!fresh).then_some(generation);
+        let account = self.activate(contents, protection, generation).await?;
         Ok(PasskeySetupResult {
             account,
             unavailable: failed.into_iter().map(|(v, _)| v.to_string()).collect(),

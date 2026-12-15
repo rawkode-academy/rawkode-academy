@@ -6,6 +6,7 @@ import 'design_system/design_system.dart';
 import 'screens/app_shell.dart';
 import 'state/dern_controller.dart';
 import 'state/generator_settings.dart';
+import 'widgets/session_gate.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -47,6 +48,7 @@ class _DernFlutterAppState extends State<DernFlutterApp> {
   late final bool _ownsThemeController;
   late final GeneratorSettingsController _generatorSettingsController;
   late final bool _ownsGeneratorSettingsController;
+  final SessionRouteObserver _sessionRoutes = SessionRouteObserver();
 
   @override
   void initState() {
@@ -86,6 +88,14 @@ class _DernFlutterAppState extends State<DernFlutterApp> {
           theme: _themeController.lightTheme(),
           darkTheme: _themeController.darkTheme(),
           themeMode: _themeController.themeMode,
+          navigatorObservers: <NavigatorObserver>[_sessionRoutes],
+          // The lock gate and privacy shield wrap the whole Navigator so they
+          // also cover screens pushed above the shell.
+          builder: (context, navigator) => SessionGate(
+            controller: widget.controller,
+            routes: _sessionRoutes,
+            child: navigator ?? const SizedBox.shrink(),
+          ),
           home: AppShell(
             controller: widget.controller,
             themeController: _themeController,

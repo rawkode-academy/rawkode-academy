@@ -33,6 +33,17 @@
   "content_security_policy": {
     "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none';"
   },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "fillConfirm.html"
+      ],
+      "matches": [
+        "https://*/*",
+        "http://localhost/*"
+      ]
+    }
+  ],
   "content_scripts": [
     {
       "matches": [

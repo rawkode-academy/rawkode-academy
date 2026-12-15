@@ -15,14 +15,14 @@ import Id from "../ui/Id.vue";
 import Skeleton from "../ui/Skeleton.vue";
 import { client } from "../../lib/client.ts";
 import { directoryAt, refsRead } from "../../lib/page-reads.ts";
-import { shortChange } from "../../lib/code.ts";
+import { shortChange, type Refs } from "../../lib/code.ts";
 import { settings } from "../../lib/settings.ts";
-import { useResource } from "../../lib/resource.ts";
+import { useResource, type Resource } from "../../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import { repoParams } from "../../lib/paths.ts";
 
 /** `root`: a project's directory, whose README, files and changes are shown instead. */
-const props = defineProps<{ org: string; repo: string; root?: string }>();
+const props = defineProps<{ org: string; repo: string; root?: string; refs?: Resource<Refs> }>();
 const rootParts = computed(() => (props.root ?? "").split("/").filter(Boolean));
 const emit = defineEmits<{ code: [hasCode: boolean] }>();
 
@@ -30,7 +30,7 @@ const emit = defineEmits<{ code: [hasCode: boolean] }>();
 const RECENT = 5;
 
 const repoSources = [() => props.org, () => props.repo, () => settings.sandbox];
-const refs = useResource((signal) => refsRead.take(signal, props.org, props.repo), repoSources);
+const refs = props.refs ?? useResource((signal) => refsRead.take(signal, props.org, props.repo), repoSources);
 const head = computed(() => refs.data.value?.head);
 watch(head, (value) => emit("code", !!value));
 

@@ -12,7 +12,10 @@ from unittest import mock
 import content_api
 from content_api import (
     D1Client,
+    find_video_by_youtube_id,
     insert_video_sql,
+    map_youtube_channel,
+    get_video,
     insert_video_statement,
     invalidate_cache,
     text_to_doc,
@@ -73,7 +76,7 @@ class VideoRowTest(unittest.TestCase):
         published = datetime(2025, 1, 2, tzinfo=timezone.utc)
         row = video_row(
             "abc", "Hello, World! It's Live", "Intro line\n\nMore https://a.io",
-            3600, published, youtube_id="yt1", now=1.5,
+            3600, published, now=1.5,
         )
         self.assertEqual(row["slug"], "hello-world-it-s-live")
         self.assertEqual(row["subtitle"], "Intro line")
@@ -81,7 +84,7 @@ class VideoRowTest(unittest.TestCase):
         self.assertEqual(json.loads(row["description_doc"]), text_to_doc(row["description"]))
         self.assertEqual(row["publishedAt"], int(published.timestamp()))
         self.assertEqual(row["updated_at"], 1500)
-        self.assertEqual(row["youtube_id"], "yt1")
+        self.assertNotIn("youtube_id", row)  # dropped from videos (#1724); ids live in video_channels
         self.assertEqual(row["duration"], 3600)
 
     def test_empty_description(self):
@@ -105,7 +108,7 @@ class VideoRowTest(unittest.TestCase):
         # Real newlines and doubled quotes: SQLite has no backslash escapes.
         self.assertIn("'It''s\nfine?'", sql)
         self.assertIn("'T?'", sql)
-        self.assertIn("NULL", sql)  # youtube_id
+        self.assertNotIn("youtube_id", sql)
         self.assertTrue(sql.endswith("DO NOTHING;"))
 
 
@@ -144,7 +147,7 @@ class D1ClientTest(unittest.TestCase):
 
     def test_existing_row(self):
         client = D1Client("acct", "tok", "db")
-        row = video_row("abc", "T", "D", 1, 10, now=0)
+        row = video_row("abc", "T", "D", None, 10, now=0)
         with mock.patch("content_api._urlopen", return_value=respond(
             {"success": True, "result": [{"results": [], "meta": {"changes": 0}}]},
         )):
@@ -188,6 +191,58 @@ class EnqueueTranscodeTest(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=True):
             with self.assertRaisesRegex(content_api.D1Error, "CLOUDFLARE_API_TOKEN"):
                 content_api.enqueue_transcode("vid1")
+
+class ScheduledRowTest(unittest.TestCase):
+    def test_find_video_by_youtube_id(self):
+        client = D1Client("acct", "tok", "db")
+        with mock.patch("content_api._urlopen", return_value=respond(
+            {"success": True, "result": [{"results": [{"video_id": "scheduled"}], "meta": {}}]},
+        )) as urlopen:
+            self.assertEqual(find_video_by_youtube_id(client, "yt"), "scheduled")
+        body = json.loads(urlopen.call_args[0][0].data)
+        self.assertEqual(body["params"], ["yt"])
+        self.assertIn("video_channels", body["sql"])
+        with mock.patch("content_api._urlopen", return_value=respond(
+            {"success": True, "result": [{"results": [], "meta": {}}]},
+        )):
+            self.assertIsNone(find_video_by_youtube_id(client, "yt"))
+
+    def test_map_youtube_channel(self):
+        client = D1Client("acct", "tok", "db")
+        with mock.patch("content_api._urlopen", return_value=respond(
+            {"success": True, "result": [{"results": [], "meta": {"changes": 1}}]},
+        )) as urlopen:
+            self.assertTrue(map_youtube_channel(client, "vid", "yt"))
+        body = json.loads(urlopen.call_args[0][0].data)
+        self.assertEqual(body["params"], ["vid", "yt"])
+        self.assertIn("ON CONFLICT DO NOTHING", body["sql"])
+        with mock.patch("content_api._urlopen", return_value=respond(
+            {"success": True, "result": [{"results": [], "meta": {"changes": 0}}]},
+        )):
+            self.assertFalse(map_youtube_channel(client, "vid", "yt"))
+
+    def test_get_video(self):
+        client = D1Client("acct", "tok", "db")
+        with mock.patch("content_api._urlopen", return_value=respond(
+            {"success": True, "result": [{"results": [{"id": "v", "title": "T"}], "meta": {}}]},
+        )):
+            self.assertEqual(get_video(client, "v")["title"], "T")
+        with mock.patch("content_api._urlopen", return_value=respond(
+            {"success": True, "result": [{"results": [], "meta": {}}]},
+        )):
+            self.assertIsNone(get_video(client, "v"))
+
+    def test_write_video_fills_missing_duration(self):
+        client = D1Client("acct", "tok", "db")
+        row = video_row("scheduled", "T", "D", 3327, 10, now=0)
+        with mock.patch("content_api._urlopen", side_effect=[
+            respond({"success": True, "result": [{"results": [], "meta": {"changes": 0}}]}),
+            respond({"success": True, "result": [{"results": [], "meta": {"changes": 1}}]}),
+        ]) as urlopen:
+            self.assertFalse(write_video(client, row))
+        update = json.loads(urlopen.call_args_list[1][0][0].data)
+        self.assertIn("`duration` IS NULL", update["sql"])
+        self.assertEqual(update["params"], [3327, 0, "scheduled"])
 
 
 class InvalidateCacheTest(unittest.TestCase):

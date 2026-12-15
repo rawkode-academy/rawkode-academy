@@ -19,6 +19,17 @@ let _removeDeterminateReceipt = """
 // Cache the Nix store on the Namespace runner's persistent volume and install
 // Determinate Nix on top. Replaces the stock `c.#Nix` contributor so the cache,
 // receipt cleanup and install steps stay in a single ordered group.
+//
+// These steps run first in every generated job, including jobs that later hold
+// release secrets, so both third-party actions are pinned to full commit SHAs
+// rather than mutable tags. Bump the SHA and the version comment together.
+//
+// The cached /nix volume is shared by every job on the runner profile, pull
+// requests included, and Nix trusts store paths already on it without checking
+// them again. A project whose release job must not build from that volume sets
+// _ciNixCacheTasks to the tasks whose jobs may mount it; every other job then
+// installs Nix on an empty store and fetches signed paths from the binary
+// caches.
 let _NamespaceNix = schema.#Contributor & {
 	id: "namespaceNix"
 	tasks: [
@@ -26,8 +37,11 @@ let _NamespaceNix = schema.#Contributor & {
 			id:       "namespaceNix.cache"
 			label:    "Cache /nix on Namespace volume"
 			priority: 0
+			if _ciNixCacheTasks != _|_ {
+				ci: github: tasks: _ciNixCacheTasks
+			}
 			provider: github: {
-				uses: "namespacelabs/nscloud-cache-action@v1"
+				uses: "namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9" // v1.7.0
 				with: cache: "nix"
 			}
 		},
@@ -44,7 +58,7 @@ let _NamespaceNix = schema.#Contributor & {
 			priority: 2
 			dependsOn: ["namespaceNix.prepareReceipt"]
 			provider: github: {
-				uses: "DeterminateSystems/determinate-nix-action@v3"
+				uses: "DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f" // v3.25.0
 				with: "extra-conf": "accept-flake-config = true"
 			}
 		},
@@ -60,6 +74,8 @@ let _NamespaceNix = schema.#Contributor & {
 
 schema.#Base...
 
+_ciNixCacheTasks?: [...string]
+
 // A project may set _cuenvBinary to pin a different cuenv release for its own
 // generated workflows; every other project keeps the repository-wide pin.
 _cuenvBinary?: string
@@ -67,7 +83,7 @@ _cuenvBinary?: string
 config: ci: cuenv: {
 	source: "release"
 	if _cuenvBinary == _|_ {
-		version: "0.86.0"
+		version: "0.89.0"
 	}
 	if _cuenvBinary != _|_ {
 		version: _cuenvBinary
@@ -105,6 +121,13 @@ _ciInfisicalInfrastructure?: true
 let _infisicalIdentity = "${{ endsWith(github.workflow, '-infrastructure-apply') && vars.INFISICAL_READ_WRITE_IDENTITY_ID || endsWith(github.workflow, '-infrastructure-plan') && vars.INFISICAL_READ_ONLY_IDENTITY_ID || vars.INFISICAL_MACHINE_IDENTITY_ID }}"
 let _infisicalOidcTasks = (c.#InfisicalOidc & {#identityId: _infisicalIdentity}).tasks
 
+// A project outside the Bun workspace sets _ciSkipBunWorkspace, so its jobs
+// don't run `bun install` for the whole repository. cuenv still detects the
+// root bun.lock for a project the workspace excludes, so without this flag
+// every job would install the workspace's packages and run their install
+// scripts, including jobs that hold release secrets.
+_ciSkipBunWorkspace?: true
+
 ci: providers: ["github"]
 
 // Pull request jobs run code anyone with write access can change, so their
@@ -117,7 +140,9 @@ ci: pipelines: pullRequest?: provider: github: permissions: {
 }
 ci: contributors: [
 	_NamespaceNix,
-	c.#BunWorkspace,
+	if _ciSkipBunWorkspace == _|_ {
+		c.#BunWorkspace
+	},
 	c.#CuenvRelease,
 	c.#OnePassword,
 	if _ciInfisicalOidc != _|_ {
@@ -184,8 +209,14 @@ vcs: "cuenv-skills": {
 	path:      ".agents/skills/cuenv"
 }
 
-env: {
-	environment: production: {
+// A project that needs nothing from the repository's shared environment (the
+// Cloudflare account, the Terraform workspace and the projects/ 1Password
+// references) sets _ownEnvironment, so `-e production` resolves only what the
+// project declares itself.
+_ownEnvironment?: true
+
+if _ownEnvironment == _|_ {
+	env: environment: production: {
 		CLOUDFLARE_ACCOUNT_ID: "0aeb879de8e3cdde5fb3d413025222ce"
 		TF_WORKSPACE:          "production"
 	}

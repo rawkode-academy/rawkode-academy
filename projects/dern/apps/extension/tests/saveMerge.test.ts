@@ -122,4 +122,13 @@ describe("Non-Destructive Save / Update Merge", () => {
     });
     expect(created.urls).toEqual([{ url: "https://github.com", mode: "domain" }]);
   });
+
+  it("does not let a username the page set choose between several logins for the site", () => {
+    const alice = sampleExistingLogin();
+    const bob = { ...sampleExistingLogin(), itemId: "item-bob", fields: { ...alice.fields, username: "bob" } };
+    expect(findMatchingExistingLogin([alice, bob], "https://github.com", "bob")?.itemId).toBe("item-bob");
+    expect(findMatchingExistingLogin([alice, bob], "https://github.com", "bob", false)).toBeNull();
+    // With one login for the site there is no choice to make.
+    expect(findMatchingExistingLogin([alice], "https://github.com", "alice", false)?.itemId).toBe("item-123");
+  });
 });

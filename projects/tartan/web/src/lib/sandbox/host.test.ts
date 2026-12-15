@@ -26,7 +26,10 @@ describe("the extension host", () => {
 	test("installs the real extensions and seeds them through their own tools", async () => {
 		const c = createClient({ fetch: createSandboxFetch() });
 		const installed = await c.listExtensions("acme", "api");
-		expect(installed.map((e) => e.extension_id)).toEqual([ISSUES, KANBAN, "tartan.fixture"]);
+		expect(installed.map((e) => e.extension_id)).toEqual([
+			ISSUES, KANBAN, "openspec.tartan.rawkode.academy", "tartan.fixture",
+			"reviews.tartan.rawkode.academy", "delivery.tartan.rawkode.academy",
+		]);
 		const { issues } = await c.tool<{ issues: { number: number; state: string }[] }>("acme", "api", ISSUES, "list", {
 			state: "all",
 		});

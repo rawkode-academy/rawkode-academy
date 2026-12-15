@@ -117,6 +117,10 @@ impl GitHost for WalgitClient {
         self.token.clone()
     }
 
+    fn local_objects(&self, owner: &str, name: &str) -> Option<std::path::PathBuf> {
+        self.cache.as_ref()?.object_dir(&format!("{owner}/{name}"))
+    }
+
     async fn list_dir(
         &self,
         owner: &str,
@@ -336,6 +340,16 @@ impl GitHost for WalgitClient {
                 max_files,
                 max_bytes,
             )
+        })
+        .await?
+    }
+
+    async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, commit) = (self.token.clone(), commit.to_owned());
+        tokio::task::spawn_blocking(move || {
+            cache.changed_paths(&key, &url, token.as_deref(), &commit)
         })
         .await?
     }

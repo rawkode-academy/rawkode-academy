@@ -14,12 +14,14 @@
 //! * An app matches only a login whose `url` names it as
 //!   `androidapp://<package>` (optionally pinned with `?sha256=<64-hex>` or
 //!   `#sha256=<64-hex>`). A package name is never mapped to a website.
+//!
+//! The rules live in [`dern_session::autofill`], so the release check and
+//! this display filter cannot diverge; this module adapts the app's records
+//! to them.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
-
-use dern_core::item::{ItemType, UrlMatchMode};
+use dern_core::item::ItemType;
+use dern_session::autofill::{self as rules, AutofillTarget, LoginUrls, UrlBinding};
 use futures_util::future::join_all;
-use url::{Host, Url};
 
 use crate::items::{UrlBindingEntry, parse_url_mode, url_entries_of};
 use crate::{DernClient, Result};
@@ -28,8 +30,6 @@ use crate::{DernClient, Result};
 const URL_FIELD: &str = "url";
 /// Fields that can hold a login's user name, in order of preference.
 const USERNAME_FIELDS: [&str; 3] = ["username", "email", "user"];
-/// The scheme that names an Android app in a `url` field.
-const APP_SCHEME: &str = "androidapp://";
 
 /// A login, without its secrets.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -115,7 +115,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -123,7 +123,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -139,7 +139,7 @@ impl DernClient {
                     name: name.to_owned(),
                     username: USERNAME_FIELDS
                         .iter()
-                        .find_map(|k| pt.fields.get(*k))
+                        .find_map(|k| pt.fields.get(*k).filter(|s| !s.trim().is_empty()))
                         .cloned(),
                     url: pt.fields.get(URL_FIELD).cloned(),
                     url_bindings: url_entries_of(&pt.urls),
@@ -157,7 +157,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -165,7 +165,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -178,8 +178,7 @@ impl DernClient {
                 let digits: String = pt
                     .fields
                     .get("number")
-                    .map(|n| n.chars().filter(char::is_ascii_digit).collect())
-                    .unwrap_or_default();
+                    .map_or_default(|n| n.chars().filter(char::is_ascii_digit).collect());
                 let last4 = (digits.len() >= 4).then(|| digits[digits.len() - 4..].to_owned());
                 out.push(CardEntry {
                     vault: vault.to_string(),
@@ -207,7 +206,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -215,7 +214,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -271,7 +270,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -279,7 +278,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -295,7 +294,7 @@ impl DernClient {
                     name: name.to_owned(),
                     username: USERNAME_FIELDS
                         .iter()
-                        .find_map(|k| pt.fields.get(*k))
+                        .find_map(|k| pt.fields.get(*k).filter(|s| !s.trim().is_empty()))
                         .cloned(),
                     url: pt.fields.get(URL_FIELD).cloned(),
                     url_bindings: url_entries_of(&pt.urls),
@@ -312,9 +311,17 @@ impl DernClient {
 
     /// Vaults this account can write to, for saving a new login.
     pub async fn writable_vaults(&self) -> Result<Vec<crate::VaultSummary>> {
-        Ok(self
-            .vaults()
-            .await?
+        // Picker hints only. Every actual save still checks fresh membership.
+        let cached = self.cached_vaults().await.unwrap_or_default();
+        let vaults = if cached
+            .iter()
+            .any(|v| v.role == "owner" || v.role == "writer")
+        {
+            cached
+        } else {
+            self.vaults().await?
+        };
+        Ok(vaults
             .into_iter()
             .filter(|v| v.role == "owner" || v.role == "writer")
             .collect())
@@ -332,8 +339,9 @@ fn join_non_empty(first: Option<&str>, second: Option<&str>) -> Option<String> {
 }
 
 /// The logins in `entries` that fit a web page on `web_scheme://web_domain`,
-/// or else the app `app_package` (verified against `app_cert_sha256s` when a
-/// login pins a signing certificate). A verified browser passes `web_domain`
+/// or else the app `app_package` (verified against `app_cert_sha256s`: an
+/// `androidapp://` login must pin a signing certificate, since any app can
+/// claim a package name). A verified browser passes `web_domain`
 /// and `web_scheme`: the page's origin wins and never falls back to the
 /// browser's package.
 #[uniffi::export]
@@ -346,56 +354,78 @@ pub fn autofill_matches(
     app_package: Option<String>,
     app_cert_sha256s: Vec<String>,
 ) -> Vec<LoginEntry> {
-    let has_web_domain = web_domain.as_deref().is_some_and(|d| !d.trim().is_empty());
-    let target = if has_web_domain {
-        let Some(origin) = parse_page_origin(
-            web_domain.as_deref().unwrap_or_default(),
-            web_scheme.as_deref(),
-        ) else {
-            return Vec::new();
-        };
-        Target::Web(origin)
-    } else if let Some(package) = app_package
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
-        let certs: Vec<String> = app_cert_sha256s
-            .iter()
-            .filter_map(|c| normalize_sha256(c))
-            .collect();
-        Target::App {
-            package: package.to_owned(),
-            certs,
-        }
-    } else {
+    let Some(target) = AutofillTarget::from_request(
+        web_domain.as_deref(),
+        web_scheme.as_deref(),
+        app_package.as_deref(),
+        &app_cert_sha256s,
+    ) else {
         return Vec::new();
     };
+    let mut out: Vec<LoginEntry> = entries
+        .into_iter()
+        .filter(|e| with_login_urls(e, |login| rules::login_matches(&target, login)))
+        .collect();
+    sort_by_name(&mut out);
+    out
+}
 
+/// The logins in `entries` saved for the app `app_package` only through an
+/// `androidapp://` binding with no signing-certificate pin, as importers from
+/// other password managers create them. [`autofill_matches`] never returns
+/// these, since any app can claim a package name: a caller may offer them
+/// only behind a confirmation that then pins the binding to the app's
+/// certificate. Logins that already match the app are left out.
+#[uniffi::export]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)] // UniFFI passes arguments by value.
+pub fn autofill_unpinned_app_matches(
+    entries: Vec<LoginEntry>,
+    app_package: String,
+    app_cert_sha256s: Vec<String>,
+) -> Vec<LoginEntry> {
     let mut out: Vec<LoginEntry> = entries
         .into_iter()
         .filter(|e| {
-            let primary = e
-                .url
-                .as_deref()
-                .is_some_and(|url| target.accepts_with_mode(url, UrlMatchMode::Domain));
-            let bound = e.url_bindings.iter().any(|b| {
-                parse_url_mode(&b.mode).is_ok_and(|mode| target.accepts_with_mode(&b.url, mode))
-            });
-            primary || bound
+            with_login_urls(e, |login| {
+                rules::login_matches_unpinned_app(&app_package, &app_cert_sha256s, login)
+            })
         })
         .collect();
-    out.sort_by(|a, b| {
+    sort_by_name(&mut out);
+    out
+}
+
+/// Runs `check` on the addresses of `entry`. A binding whose stored mode is
+/// not one Dern knows never matches.
+fn with_login_urls(entry: &LoginEntry, check: impl FnOnce(&LoginUrls<'_>) -> bool) -> bool {
+    let bindings: Vec<UrlBinding<'_>> = entry
+        .url_bindings
+        .iter()
+        .map(|b: &UrlBindingEntry| UrlBinding {
+            url: &b.url,
+            mode: parse_url_mode(&b.mode).ok(),
+        })
+        .collect();
+    check(&LoginUrls {
+        primary: entry.url.as_deref(),
+        bindings: &bindings,
+    })
+}
+
+fn sort_by_name(entries: &mut [LoginEntry]) {
+    entries.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
             .then_with(|| a.vault_name.cmp(&b.vault_name))
     });
-    out
 }
 
 /// A suggested item name and `url` for saving a login from `web_domain` /
-/// `web_scheme` or `app_package` (optionally certificate-pinned with
-/// `app_cert_sha256`).
+/// `web_scheme` or `app_package` pinned to `app_cert_sha256`. Without a valid
+/// certificate the app gets a name but no `url`: an unpinned
+/// `androidapp://` binding would never match, and would name any app that
+/// reuses the package.
 #[uniffi::export]
 #[must_use]
 #[allow(clippy::needless_pass_by_value)] // UniFFI passes arguments by value.
@@ -405,33 +435,16 @@ pub fn autofill_save_target(
     app_package: Option<String>,
     app_cert_sha256: Option<String>,
 ) -> SaveTarget {
-    if let Some(domain) = web_domain
-        .as_deref()
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        && let Some(origin) = parse_save_origin(domain, web_scheme.as_deref())
-    {
-        return SaveTarget {
-            name: origin.display_host(),
-            url: origin.format_origin(),
-        };
+    let target = rules::save_target(
+        web_domain.as_deref(),
+        web_scheme.as_deref(),
+        app_package.as_deref(),
+        app_cert_sha256.as_deref(),
+    );
+    SaveTarget {
+        name: target.name,
+        url: target.url,
     }
-    let package = app_package
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
-    if package.is_empty() {
-        return SaveTarget {
-            name: String::new(),
-            url: String::new(),
-        };
-    }
-    let url = match app_cert_sha256.as_deref().and_then(normalize_sha256) {
-        Some(sha) => format!("{APP_SCHEME}{package}?sha256={sha}"),
-        None => format!("{APP_SCHEME}{package}"),
-    };
-    SaveTarget { name: package, url }
 }
 
 /// Where a new login is saved from.
@@ -441,289 +454,6 @@ pub struct SaveTarget {
     pub name: String,
     /// Its `url`.
     pub url: String,
-}
-
-enum Target {
-    Web(WebOrigin),
-    App { package: String, certs: Vec<String> },
-}
-
-impl Target {
-    fn accepts_with_mode(&self, url: &str, mode: UrlMatchMode) -> bool {
-        if mode == UrlMatchMode::Never {
-            return false;
-        }
-        match self {
-            Self::Web(page) => parse_saved_origin(url).is_some_and(|saved| match mode {
-                UrlMatchMode::Domain => web_origin_matches(page, &saved),
-                UrlMatchMode::Host | UrlMatchMode::Exact | UrlMatchMode::StartsWith => {
-                    web_origin_exact_host_matches(page, &saved)
-                }
-                UrlMatchMode::Never => false,
-            }),
-            Self::App { package, certs } => app_matches(package, certs, url),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WebHost {
-    Domain(String),
-    Ipv4(Ipv4Addr),
-    Ipv6(Ipv6Addr),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WebOrigin {
-    scheme: String,
-    host: WebHost,
-    port: u16,
-}
-
-impl WebOrigin {
-    fn display_host(&self) -> String {
-        match &self.host {
-            WebHost::Domain(d) => d.clone(),
-            WebHost::Ipv4(ip) => ip.to_string(),
-            WebHost::Ipv6(ip) => ip.to_string(),
-        }
-    }
-
-    fn format_origin(&self) -> String {
-        let host = match &self.host {
-            WebHost::Domain(d) => d.clone(),
-            WebHost::Ipv4(ip) => ip.to_string(),
-            WebHost::Ipv6(ip) => format!("[{ip}]"),
-        };
-        let default = default_port(&self.scheme);
-        if Some(self.port) == default {
-            format!("{}://{host}", self.scheme)
-        } else {
-            format!("{}://{host}:{}", self.scheme, self.port)
-        }
-    }
-}
-
-fn default_port(scheme: &str) -> Option<u16> {
-    match scheme {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    }
-}
-
-fn normalize_http_scheme(s: &str) -> Option<String> {
-    let lower = s.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "http" | "https").then_some(lower)
-}
-
-fn extract_origin_from_url(parsed: &Url) -> Option<WebOrigin> {
-    let scheme = normalize_http_scheme(parsed.scheme())?;
-    let port = parsed.port_or_known_default()?;
-    let host = match parsed.host()? {
-        Host::Domain(d) => {
-            let norm = d.trim_end_matches('.').to_ascii_lowercase();
-            if norm.is_empty() || norm.contains("..") {
-                return None;
-            }
-            WebHost::Domain(norm)
-        }
-        Host::Ipv4(ip) => WebHost::Ipv4(ip),
-        Host::Ipv6(ip) => WebHost::Ipv6(ip),
-    };
-    Some(WebOrigin { scheme, host, port })
-}
-
-fn parse_authority_with_scheme(domain: &str, scheme: &str) -> Option<WebOrigin> {
-    let domain = domain.trim();
-    if domain.is_empty()
-        || domain.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
-        })
-    {
-        return None;
-    }
-    let parsed = Url::parse(&format!("{scheme}://{domain}")).ok()?;
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || (parsed.path() != "/" && !parsed.path().is_empty())
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
-    extract_origin_from_url(&parsed)
-}
-
-/// Parses a live page origin for matching: requires explicit `http` or `https`
-/// scheme (from `raw_scheme`, or embedded in `raw_domain` when `raw_scheme`
-/// is `None` or identical) so unknown/non-web schemes fail closed.
-fn parse_page_origin(raw_domain: &str, raw_scheme: Option<&str>) -> Option<WebOrigin> {
-    let domain = raw_domain.trim();
-    if domain.is_empty() {
-        return None;
-    }
-    let scheme_arg = match raw_scheme.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => Some(normalize_http_scheme(s)?),
-        None => None,
-    };
-    if domain.contains("://") {
-        let parsed = Url::parse(domain).ok()?;
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return None;
-        }
-        let origin = extract_origin_from_url(&parsed)?;
-        if let Some(s) = scheme_arg
-            && origin.scheme != s
-        {
-            return None;
-        }
-        Some(origin)
-    } else {
-        let scheme = scheme_arg?;
-        parse_authority_with_scheme(domain, &scheme)
-    }
-}
-
-/// Parses a page origin for `autofill_save_target`. Rejects non-http(s)
-/// schemes; defaults to `https` only if no scheme was reported at all.
-fn parse_save_origin(raw_domain: &str, raw_scheme: Option<&str>) -> Option<WebOrigin> {
-    let domain = raw_domain.trim();
-    if domain.is_empty() {
-        return None;
-    }
-    let scheme_arg = match raw_scheme.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => Some(normalize_http_scheme(s)?),
-        None => None,
-    };
-    if domain.contains("://") {
-        let parsed = Url::parse(domain).ok()?;
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return None;
-        }
-        let origin = extract_origin_from_url(&parsed)?;
-        if let Some(s) = scheme_arg
-            && origin.scheme != s
-        {
-            return None;
-        }
-        Some(origin)
-    } else {
-        let scheme = scheme_arg.unwrap_or_else(|| "https".to_owned());
-        parse_authority_with_scheme(domain, &scheme)
-    }
-}
-
-fn parse_saved_origin(url: &str) -> Option<WebOrigin> {
-    let parsed = Url::parse(url.trim()).ok()?;
-    extract_origin_from_url(&parsed)
-}
-
-fn web_origin_matches(page: &WebOrigin, saved: &WebOrigin) -> bool {
-    let scheme_port_ok = match (page.scheme.as_str(), saved.scheme.as_str()) {
-        ("https", "https") | ("http", "http") => page.port == saved.port,
-        // Never downgrade https -> http. Only allow http -> https upgrade when
-        // both use their standard default ports.
-        ("https", "http") => page.port == 443 && saved.port == 80,
-        // Never downgrade https -> http or accept unknown schemes.
-        _ => false,
-    };
-    if !scheme_port_ok {
-        return false;
-    }
-    match (&page.host, &saved.host) {
-        (WebHost::Ipv4(a), WebHost::Ipv4(b)) => a == b,
-        (WebHost::Ipv6(a), WebHost::Ipv6(b)) => a == b,
-        (WebHost::Domain(p), WebHost::Domain(s)) => domain_fits(p, s),
-        _ => false,
-    }
-}
-
-fn web_origin_exact_host_matches(page: &WebOrigin, saved: &WebOrigin) -> bool {
-    let scheme_port_ok = match (page.scheme.as_str(), saved.scheme.as_str()) {
-        ("https", "https") | ("http", "http") => page.port == saved.port,
-        ("https", "http") => page.port == 443 && saved.port == 80,
-        _ => false,
-    };
-    if !scheme_port_ok {
-        return false;
-    }
-    page.host == saved.host
-}
-
-/// Checks whether a page on `page` may use a login saved for `saved`.
-///
-/// Uses the Public Suffix List so public suffixes (`com`, `co.uk`,
-/// `github.io`, `pages.dev`) can never match sibling sites or any subdomain,
-/// and never strips `www.` to widen scope.
-fn domain_fits(page: &str, saved: &str) -> bool {
-    if page == "localhost" && saved == "localhost" {
-        return true;
-    }
-    let Some(page_etld1) = psl::domain_str(page) else {
-        return false;
-    };
-    let Some(saved_etld1) = psl::domain_str(saved) else {
-        return false;
-    };
-    if page_etld1 != saved_etld1 {
-        return false;
-    }
-    page == saved
-        || page
-            .strip_suffix(saved)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-}
-
-fn normalize_sha256(s: &str) -> Option<String> {
-    let compact: String = s
-        .trim()
-        .chars()
-        .filter(|c| *c != ':')
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    (compact.len() == 64 && compact.bytes().all(|b| b.is_ascii_hexdigit())).then_some(compact)
-}
-
-fn app_matches(target_pkg: &str, target_certs: &[String], saved_url: &str) -> bool {
-    let trimmed = saved_url.trim();
-    let Some(rest) = trimmed.strip_prefix(APP_SCHEME) else {
-        return false;
-    };
-    let (authority_and_path, suffix) = match rest.find(['?', '#']) {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    let pkg = authority_and_path.trim_end_matches('/');
-    if pkg.is_empty() || pkg.contains('/') || pkg != target_pkg {
-        return false;
-    }
-    let mut pins = Vec::new();
-    if let Some(after_q) = suffix.strip_prefix('?') {
-        let query = after_q.split('#').next().unwrap_or(after_q);
-        for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-            if k.eq_ignore_ascii_case("sha256") {
-                let Some(hex) = normalize_sha256(&v) else {
-                    return false;
-                };
-                pins.push(hex);
-            }
-        }
-    }
-    if let Some((_, frag)) = suffix.split_once('#') {
-        for (k, v) in url::form_urlencoded::parse(frag.as_bytes()) {
-            if k.eq_ignore_ascii_case("sha256") {
-                let Some(hex) = normalize_sha256(&v) else {
-                    return false;
-                };
-                pins.push(hex);
-            }
-        }
-    }
-    if pins.is_empty() {
-        return true;
-    }
-    pins.iter().any(|pin| target_certs.iter().any(|c| c == pin))
 }
 
 #[cfg(test)]
@@ -906,7 +636,9 @@ mod tests {
                 certs.into_iter().map(str::to_owned).collect(),
             ))
         };
-        assert_eq!(m("com.example.bank", vec![]), ["app"]);
+        // An unpinned binding matches no app, whatever its certificate.
+        assert_eq!(m("com.example.bank", vec![]), Vec::<String>::new());
+        assert_eq!(m("com.example.bank", vec![CERT_A]), Vec::<String>::new());
         assert_eq!(m("com.example", vec![]), Vec::<String>::new());
         assert_eq!(m("com.github.android", vec![]), Vec::<String>::new());
 
@@ -918,6 +650,53 @@ mod tests {
             m("com.example.frag", vec![&CERT_B.to_ascii_uppercase()]),
             ["app_pinned_frag"]
         );
+    }
+
+    #[test]
+    fn unpinned_app_logins_are_listed_only_for_confirmation() {
+        let m = |p: &str, certs: Vec<&str>| {
+            names(&autofill_unpinned_app_matches(
+                all(),
+                p.into(),
+                certs.into_iter().map(str::to_owned).collect(),
+            ))
+        };
+        assert_eq!(m("com.example.bank", vec![]), ["app"]);
+        assert_eq!(m("com.example.bank", vec![CERT_A]), ["app"]);
+        assert_eq!(m("com.example", vec![]), Vec::<String>::new());
+        assert_eq!(m(" ", vec![]), Vec::<String>::new());
+        // Pinned bindings are never listed: they match or they do not.
+        assert_eq!(m("com.example.pinned", vec![CERT_B]), Vec::<String>::new());
+
+        // A login already pinned to this app is a match, not a candidate.
+        let mut remembered = entry("remembered", "androidapp://com.example.bank");
+        remembered.url_bindings = vec![UrlBindingEntry {
+            url: format!("androidapp://com.example.bank?sha256={CERT_A}"),
+            mode: "exact".into(),
+            label: None,
+        }];
+        let found = autofill_unpinned_app_matches(
+            vec![remembered.clone()],
+            "com.example.bank".into(),
+            vec![CERT_A.into()],
+        );
+        assert_eq!(names(&found), Vec::<String>::new());
+        let found = autofill_unpinned_app_matches(
+            vec![remembered],
+            "com.example.bank".into(),
+            vec![CERT_B.into()],
+        );
+        assert_eq!(names(&found), ["remembered"]);
+
+        // A never-mode binding is not offered at all.
+        let mut never = entry("never", "https://example.com");
+        never.url_bindings = vec![UrlBindingEntry {
+            url: "androidapp://com.example.bank".into(),
+            mode: "never".into(),
+            label: None,
+        }];
+        let found = autofill_unpinned_app_matches(vec![never], "com.example.bank".into(), vec![]);
+        assert_eq!(names(&found), Vec::<String>::new());
     }
 
     #[test]
@@ -983,9 +762,66 @@ mod tests {
             }
         );
         assert_eq!(
-            autofill_save_target(None, None, Some("com.example.bank".into()), None).url,
-            "androidapp://com.example.bank"
+            autofill_save_target(None, None, Some("com.example.bank".into()), None),
+            SaveTarget {
+                name: "com.example.bank".into(),
+                url: String::new(),
+            }
         );
+        assert_eq!(
+            autofill_save_target(
+                None,
+                None,
+                Some("com.example.bank".into()),
+                Some("not-a-digest".into()),
+            )
+            .url,
+            ""
+        );
+    }
+
+    #[test]
+    fn primary_url_does_not_widen_its_own_binding_mode() {
+        let with = |url: &str, mode: &str| LoginEntry {
+            url_bindings: vec![UrlBindingEntry {
+                url: url.into(),
+                mode: mode.into(),
+                label: None,
+            }],
+            ..entry("imported", url)
+        };
+        let m = |e: &LoginEntry, domain: &str| {
+            names(&autofill_matches(
+                vec![e.clone()],
+                Some(domain.into()),
+                Some("https".into()),
+                None,
+                vec![],
+            ))
+        };
+        // A never binding copied into `url` is never offered.
+        let never = with("https://intranet.example.com", "never");
+        assert_eq!(m(&never, "intranet.example.com"), Vec::<String>::new());
+        assert_eq!(m(&never, "evil.intranet.example.com"), Vec::<String>::new());
+        // A host binding copied into `url` is not offered on subdomains.
+        let host = with("https://auth.example.com/login", "host");
+        assert_eq!(m(&host, "auth.example.com"), ["imported"]);
+        assert_eq!(m(&host, "tenant.auth.example.com"), Vec::<String>::new());
+        // The same origin with another path still follows the binding.
+        let other_path = LoginEntry {
+            url: Some("https://auth.example.com/".into()),
+            ..host.clone()
+        };
+        assert_eq!(
+            m(&other_path, "tenant.auth.example.com"),
+            Vec::<String>::new()
+        );
+        // A primary url that no binding names keeps domain matching.
+        let extra = LoginEntry {
+            url: Some("https://primary.example.org".into()),
+            ..host
+        };
+        assert_eq!(m(&extra, "www.primary.example.org"), ["imported"]);
     }
 
     #[test]

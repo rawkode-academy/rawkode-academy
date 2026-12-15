@@ -80,6 +80,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       }),
       getItemForFill: vi.fn().mockResolvedValue(loginItem),
       getTotpForFill: vi.fn().mockResolvedValue({ code: "492817", period: 30, remaining: 22 }),
+      requestCardOrIdentityFill: vi.fn(),
       getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
       stageCredentialSave: vi.fn().mockResolvedValue(undefined),
       getPendingSave: vi.fn().mockResolvedValue(null),
@@ -154,6 +155,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       getFrameMatches: vi.fn(),
       getItemForFill: vi.fn(),
       getTotpForFill: vi.fn().mockResolvedValue({ code: "123456", period: 30, remaining: 18 }),
+      requestCardOrIdentityFill: vi.fn(),
       getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: false, showInlineIcons: true }),
       stageCredentialSave: vi.fn(),
       getPendingSave: vi.fn(),
@@ -214,19 +216,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
     }
 
     const ui = new ClosedShadowUi(doc, win, { requireTrustedEvent: false });
-    const noopBridge: AutofillBridge = {
-      getFrameMatches: vi.fn(),
-      getItemForFill: vi.fn(),
-      getTotpForFill: vi.fn(),
-      getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
-      stageCredentialSave: vi.fn(),
-      getPendingSave: vi.fn(),
-      commitPendingSave: vi.fn(),
-      dismissPendingSave: vi.fn()
-    };
-    const ctrl = new AutofillController(doc, win, ui, noopBridge);
-
-    await ctrl.performFillWithItem(doc.getElementById("cc-num") as HTMLInputElement, {
+    const cardItem: ItemDetail = {
       vault: "v",
       itemId: "cc1",
       name: "Corp Visa",
@@ -246,14 +236,8 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       needsRotation: false,
       urls: [],
       sections: []
-    });
-    expect((doc.getElementById("cc-name") as HTMLInputElement).value).toBe("Alice Example");
-    expect((doc.getElementById("cc-num") as HTMLInputElement).value).toBe("4111111111111111");
-    expect((doc.getElementById("cc-mm") as HTMLInputElement).value).toBe("08");
-    expect((doc.getElementById("cc-yy") as HTMLInputElement).value).toBe("28");
-    expect((doc.getElementById("cc-csc") as HTMLInputElement).value).toBe("731");
-
-    await ctrl.performFillWithItem(doc.getElementById("fn") as HTMLInputElement, {
+    } as ItemDetail;
+    const identityItem: ItemDetail = {
       vault: "v",
       itemId: "id1",
       name: "Personal Identity",
@@ -273,11 +257,81 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       needsRotation: false,
       urls: [],
       sections: []
+    } as ItemDetail;
+    let nextToken = 0;
+    const requestCardOrIdentityFill = vi.fn().mockImplementation(async () => ({ token: `t${++nextToken}` }));
+    const getItemForFill = vi
+      .fn()
+      .mockImplementation(async (_vault: string, itemId: string) => (itemId === "cc1" ? cardItem : identityItem));
+    const noopBridge: AutofillBridge = {
+      getFrameMatches: vi.fn(),
+      getItemForFill,
+      getTotpForFill: vi.fn(),
+      requestCardOrIdentityFill,
+      getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
+      stageCredentialSave: vi.fn(),
+      getPendingSave: vi.fn(),
+      commitPendingSave: vi.fn(),
+      dismissPendingSave: vi.fn()
+    };
+    const ctrl = new AutofillController(doc, win, ui, noopBridge);
+
+    // A card or identity is never filled without the user's confirmation.
+    await ctrl.performFillWithItem(doc.getElementById("cc-num") as HTMLInputElement, cardItem);
+    expect((doc.getElementById("cc-num") as HTMLInputElement).value).toBe("");
+
+    // Choosing the card asks for a confirmation listing the fields it fills.
+    await ctrl.fillFromUserSelection(doc.getElementById("cc-num") as HTMLInputElement, {
+      vault: "v",
+      itemId: "cc1",
+      name: "Corp Visa",
+      kind: "#CreditCard",
+      hasTotp: false,
+      urls: []
     });
+    expect(getItemForFill).not.toHaveBeenCalled();
+    expect(requestCardOrIdentityFill).toHaveBeenLastCalledWith("https://checkout.example.com/pay", "v", "cc1", [
+      "Name on card",
+      "Card number",
+      "Expiry month",
+      "Expiry year",
+      "Security code"
+    ]);
+    // Once the user approves, the item is collected with the approval.
+    await ctrl.completeConfirmedFill("t1");
+    expect(getItemForFill).toHaveBeenLastCalledWith("v", "cc1", "https://checkout.example.com/pay", "t1");
+    expect((doc.getElementById("cc-name") as HTMLInputElement).value).toBe("Alice Example");
+    expect((doc.getElementById("cc-num") as HTMLInputElement).value).toBe("4111111111111111");
+    expect((doc.getElementById("cc-mm") as HTMLInputElement).value).toBe("08");
+    expect((doc.getElementById("cc-yy") as HTMLInputElement).value).toBe("28");
+    expect((doc.getElementById("cc-csc") as HTMLInputElement).value).toBe("731");
+
+    await ctrl.requestCardOrIdentityFill(doc.getElementById("fn") as HTMLInputElement, {
+      vault: "v",
+      itemId: "id1",
+      kind: "#Identity"
+    });
+    expect(requestCardOrIdentityFill).toHaveBeenLastCalledWith("https://checkout.example.com/pay", "v", "id1", [
+      "First name",
+      "Last name",
+      "Email",
+      "Postal code"
+    ]);
+    // A field the page adds after the user saw the list is not filled.
+    const late = doc.createElement("input");
+    late.setAttribute("autocomplete", "tel");
+    doc.getElementById("id-form")!.appendChild(late);
+    setRect(late, 10, 10, 200, 30);
+    await ctrl.completeConfirmedFill("t2");
     expect((doc.getElementById("fn") as HTMLInputElement).value).toBe("Alice");
     expect((doc.getElementById("ln") as HTMLInputElement).value).toBe("Example");
     expect((doc.getElementById("em") as HTMLInputElement).value).toBe("alice@example.com");
     expect((doc.getElementById("zip") as HTMLInputElement).value).toBe("94107");
+    expect(late.value).toBe("");
+    // A token is used once.
+    getItemForFill.mockClear();
+    await ctrl.completeConfirmedFill("t2");
+    expect(getItemForFill).not.toHaveBeenCalled();
 
     const filled = ctrl.fillGeneratedPassword(
       doc.getElementById("new-pw") as HTMLInputElement,
@@ -321,6 +375,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       }),
       getItemForFill: vi.fn(),
       getTotpForFill: vi.fn(),
+      requestCardOrIdentityFill: vi.fn(),
       getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
       stageCredentialSave: vi.fn().mockImplementation(async (pageUrl, username, password) => {
         stagedCalls.push({ pageUrl, username, password });

@@ -124,11 +124,21 @@ async fn person(
     state: &GatewayState,
     headers: &HeaderMap,
     path: &NodePath,
+    repo_id: &str,
     push: bool,
 ) -> Result<Option<String>, Box<Response>> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return Err(Box::new(challenge("ambiguous Git credentials")));
+    }
     let Some(secret) = presented_secret(headers) else {
         return Ok(None);
     };
+    if secret.starts_with("tartan_oauth_") {
+        return crate::mcp_oauth::git(state, &secret, path, repo_id, push)
+            .await
+            .map(Some)
+            .map_err(|error| Box::new(error.into_response()));
+    }
     if !secret.starts_with(TOKEN_PREFIX) && !secret.starts_with(CLI_SESSION_PREFIX) {
         return Ok(None);
     }
@@ -184,7 +194,7 @@ pub(crate) async fn git_smart_http(
         Err(error) => return error.into_response(),
     };
     let push = is_push(suffix, request.uri().query());
-    let account = match person(&state, request.headers(), &path, push).await {
+    let account = match person(&state, request.headers(), &path, &repo.id, push).await {
         Ok(account) => account,
         Err(response) => return *response,
     };

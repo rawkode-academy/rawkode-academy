@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-design-system"
+name:        "rawkode-academy-design-system"
+displayName: "Design System"
 
 let _t = tasks
 

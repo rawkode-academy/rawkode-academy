@@ -14,6 +14,9 @@ struct ItemDetailView: View {
     @State private var showingAttachmentPicker = false
     @State private var previewedAttachment: (AttachmentSummary, Data)?
     @State private var exportAttachmentData: (String, Data)?
+    /// The item types of the item's own vault, not the selected vault's.
+    /// `nil` until loaded, so every field is masked by default meanwhile.
+    @State private var itemVaultTypes: [ItemTypeInfo]?
 
     private var canWrite: Bool {
         (vault.role == "owner" || vault.role == "writer") && !detail.trashed
@@ -85,7 +88,7 @@ struct ItemDetailView: View {
             if let totpSecret {
                 Section("One-Time Code") {
                     LiveTotpRow(secret: totpSecret) { code in
-                        ClipboardManager.shared.copy(code, sensitive: true)
+                        AppClipboard.manager.copy(code, sensitive: true)
                         model.noticeMessage = "Copied code (clears in 60s)"
                     }
                 }
@@ -93,11 +96,14 @@ struct ItemDetailView: View {
 
             Section("Fields") {
                 ForEach(detail.fields.filter { $0.key != "totp" }, id: \.key) { field in
+                    let unrevealable = FieldSecrecy.isUnrevealable(key: field.key, kind: detail.kind)
+                    let secret = unrevealable || isSecretField(field)
                     DetailFieldRow(
                         label: field.key,
                         value: field.value,
-                        isSecret: isSecretField(field.key),
-                        isRevealed: revealedFields.contains(field.key),
+                        isSecret: secret,
+                        isUnrevealable: unrevealable,
+                        isRevealed: !unrevealable && revealedFields.contains(field.key),
                         badge: field.derived ? "derived" : nil,
                         onToggleReveal: {
                             if revealedFields.contains(field.key) {
@@ -107,8 +113,9 @@ struct ItemDetailView: View {
                             }
                         },
                         onCopy: {
-                            ClipboardManager.shared.copy(field.value, sensitive: isSecretField(field.key))
-                            model.noticeMessage = isSecretField(field.key)
+                            guard !unrevealable else { return }
+                            AppClipboard.manager.copy(field.value, sensitive: secret)
+                            model.noticeMessage = secret
                                 ? "Copied \(field.key) (clears in 60s)"
                                 : "Copied \(field.key)"
                         }
@@ -130,7 +137,7 @@ struct ItemDetailView: View {
                             }
                             Spacer()
                             Button {
-                                ClipboardManager.shared.copy(binding.url, sensitive: false)
+                                AppClipboard.manager.copy(binding.url, sensitive: false)
                                 model.noticeMessage = "Copied URL"
                             } label: {
                                 Image(systemName: "doc.on.doc")
@@ -161,12 +168,23 @@ struct ItemDetailView: View {
                 Section(section.title.isEmpty ? "Extra" : section.title) {
                     ForEach(Array(section.fields.enumerated()), id: \.offset) { idx, cf in
                         let revealKey = "sec:\(secIdx):\(idx):\(cf.label)"
-                        let secret = cf.kind == "concealed" || cf.kind == "totp"
+                        let unrevealable = FieldSecrecy.isUnrevealable(
+                            key: cf.label,
+                            kind: detail.kind,
+                            sectionTitle: section.title
+                        )
+                        let secret = unrevealable || FieldSecrecy.isSecret(
+                            key: cf.label,
+                            specSecret: nil,
+                            kind: detail.kind,
+                            customKind: cf.kind
+                        )
                         DetailFieldRow(
                             label: cf.label,
                             value: cf.value,
                             isSecret: secret,
-                            isRevealed: revealedFields.contains(revealKey),
+                            isUnrevealable: unrevealable,
+                            isRevealed: !unrevealable && revealedFields.contains(revealKey),
                             badge: cf.kind,
                             onToggleReveal: {
                                 if revealedFields.contains(revealKey) {
@@ -176,8 +194,11 @@ struct ItemDetailView: View {
                                 }
                             },
                             onCopy: {
-                                ClipboardManager.shared.copy(cf.value, sensitive: secret)
-                                model.noticeMessage = "Copied \(cf.label)"
+                                guard !unrevealable else { return }
+                                AppClipboard.manager.copy(cf.value, sensitive: secret)
+                                model.noticeMessage = secret
+                                    ? "Copied \(cf.label) (clears in 60s)"
+                                    : "Copied \(cf.label)"
                             }
                         )
                     }
@@ -185,10 +206,22 @@ struct ItemDetailView: View {
             }
 
             if let notes = detail.notes, !notes.isEmpty {
+                // Notes are not selectable: a system Copy would bypass
+                // ClipboardManager (no localOnly, no expiry, no wipe on lock).
                 Section("Notes") {
-                    Text(notes)
-                        .font(.body)
-                        .textSelection(.enabled)
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(notes)
+                            .font(.body)
+                        Spacer()
+                        Button {
+                            AppClipboard.manager.copy(notes, sensitive: true)
+                            model.noticeMessage = "Copied notes (clears in 60s)"
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Copy notes")
+                    }
                 }
             }
 
@@ -275,6 +308,10 @@ struct ItemDetailView: View {
         }
         .navigationTitle(detail.name)
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: detail.vault) {
+            itemVaultTypes = nil
+            itemVaultTypes = await model.itemTypes(inVault: detail.vault)
+        }
         .toolbar {
             if canWrite {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -359,17 +396,35 @@ struct ItemDetailView: View {
         }
     }
 
-    private func isSecretField(_ key: String) -> Bool {
-        let lower = key.lowercased()
-        let hints = ["pass", "secret", "token", "key", "pin", "cvc", "totp", "otp", "seed", "private"]
-        return hints.contains { lower.contains($0) }
+    /// Default-deny: the item type's spec decides when it has one; derived
+    /// fields and every field without a spec are secret unless their key is on
+    /// the `dern-mobile` allowlist (`FieldSecrecy`). The spec comes from the
+    /// item's own vault (`detail.vault`): an item opened from search or
+    /// through a shared link must never pick up a same-named type in the
+    /// selected vault that marks one of its keys public.
+    private func isSecretField(_ field: ItemField) -> Bool {
+        let spec = itemVaultTypes?
+            .first { $0.kind == detail.kind }?
+            .fields
+            .first { $0.key == field.key }
+        return FieldSecrecy.isSecret(
+            key: field.key,
+            specSecret: spec?.secret,
+            derived: field.derived,
+            kind: detail.kind
+        )
     }
 }
 
-private struct DetailFieldRow: View {
+struct DetailFieldRow: View {
+    /// What a masked secret shows instead of its value.
+    static let mask = "••••••••••••"
+
     let label: String
     let value: String
     let isSecret: Bool
+    /// Passkey private-key material: never shown, revealed or copied.
+    let isUnrevealable: Bool
     let isRevealed: Bool
     let badge: String?
     let onToggleReveal: () -> Void
@@ -390,21 +445,34 @@ private struct DetailFieldRow: View {
                             .background(.secondary.opacity(0.15), in: Capsule())
                     }
                 }
-                Text(isSecret && !isRevealed ? "••••••••••••" : value)
-                    .font(.system(.body, design: isSecret ? .monospaced : .default))
-                    .textSelection(.enabled)
+                // Never selectable: copying goes through the Copy button and
+                // ClipboardManager only.
+                if isUnrevealable {
+                    Text("Kept on this device, never shown")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("dern.field.\(label)")
+                } else {
+                    Text(isSecret && !isRevealed ? Self.mask : value)
+                        .font(.system(.body, design: isSecret ? .monospaced : .default))
+                        .accessibilityIdentifier("dern.field.\(label)")
+                }
             }
             Spacer()
-            if isSecret {
-                Button(action: onToggleReveal) {
-                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+            if !isUnrevealable {
+                if isSecret {
+                    Button(action: onToggleReveal) {
+                        Image(systemName: isRevealed ? "eye.slash" : "eye")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(isRevealed ? "Hide \(label)" : "Reveal \(label)")
+                }
+                Button(action: onCopy) {
+                    Image(systemName: "doc.on.doc")
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("Copy \(label)")
             }
-            Button(action: onCopy) {
-                Image(systemName: "doc.on.doc")
-            }
-            .buttonStyle(.borderless)
         }
         .padding(.vertical, 2)
     }
@@ -488,7 +556,6 @@ private struct AttachmentPreviewSheet: View {
                         Text(text)
                             .font(.system(.caption, design: .monospaced))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
                     } else {
                         ContentUnavailableView(
                             attachment.filename,

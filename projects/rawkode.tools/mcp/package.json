@@ -11,9 +11,9 @@
     "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "@cloudflare/workers-oauth-provider": "1.4.1",
+    "@cloudflare/workers-oauth-provider": "1.4.2",
     "@modelcontextprotocol/server": "2.5.0",
-    "agents": "0.35.1",
+    "agents": "0.36.0",
     "zod": "4.3.6"
   },
   "overrides": {

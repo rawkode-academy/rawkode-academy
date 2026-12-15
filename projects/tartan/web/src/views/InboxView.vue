@@ -21,7 +21,7 @@ import Skeleton from "../components/ui/Skeleton.vue";
 import type { ActivityTone } from "../lib/activity.ts";
 import { client } from "../lib/client.ts";
 import { INBOX_PAGE, inboxRead } from "../lib/page-reads.ts";
-import { explain, inbox, repoOf, type Notification } from "../lib/notifications.ts";
+import { explain, inbox, repoOf, reviewTarget, type Notification } from "../lib/notifications.ts";
 import { repoLocation, repoParams } from "../lib/paths.ts";
 import { settings } from "../lib/settings.ts";
 import { useResource } from "../lib/resource.ts";
@@ -78,11 +78,11 @@ const rows = computed(() =>
 	items.value.map((item) => {
 		const where = repoOf(item);
 		const line = explain(item);
-		const target = where && line.sha
+		const target = reviewTarget(item) ?? (where && line.sha
 			? { name: "change", params: { ...repoParams(where.org, where.repo), sha: line.sha } }
 			: where
 				? { name: "activity", params: repoParams(where.org, where.repo) }
-				: undefined;
+				: undefined);
 		return { item, line, where, target };
 	}),
 );

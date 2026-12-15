@@ -11,7 +11,7 @@ use serde_json::json;
 use tartan_identity_api::{
     AdminCreateToken, AdminListTokens, AdminRevokeToken, CreateToken, ListTokens, MAX_TOKEN_DAYS,
     MAX_TOKEN_NAME_CHARS, MAX_TOKENS_PER_DID, NewToken, RevokeToken, TOKEN_PREFIX, TokenInfo,
-    TokenRefusal, TokenRequest, TokenScope,
+    TokenRefusal, TokenRequest, TokenScope, ToolGrant,
 };
 
 use super::accounts::{account_for_owner, credential_facts};
@@ -36,6 +36,7 @@ struct Validated {
     name: String,
     scopes: Vec<TokenScope>,
     repos: Option<Vec<String>>,
+    tool_grant: Option<ToolGrant>,
     lifetime_ms: i64,
 }
 
@@ -83,6 +84,35 @@ fn validate(request: TokenRequest) -> Result<Validated, TokenRefusal> {
             Some(repos)
         }
     };
+    if let Some(grant) = &request.tool_grant {
+        // Store ordinary read scope. Readers of the old schema cannot accidentally
+        // interpret a limited grant as permission to push or call every write tool.
+        if request.scopes != [TokenScope::Read]
+            || !matches!(repos.as_deref(), Some([repo]) if !repo.ends_with("/*"))
+        {
+            return Err(invalid(
+                "a tool grant needs only read scope and one exact repository",
+            ));
+        }
+        let part = |s: &str| {
+            !matches!(s, "" | "." | "..")
+                && s.len() <= 256
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if (!grant.project.is_empty() && !tartan_config::valid_project_name(&grant.project))
+            || !part(&grant.extension)
+            || !part(&grant.tool)
+            || !grant
+                .pin
+                .split_once('.')
+                .is_some_and(|(id, digest)| part(id) && part(digest))
+        {
+            return Err(invalid(
+                "invalid project, extension, tool or installation pin",
+            ));
+        }
+    }
     if !(1..=MAX_TOKEN_DAYS).contains(&request.expires_in_days) {
         return Err(invalid(format!(
             "expires_in_days is 1 to {MAX_TOKEN_DAYS}, not {}",
@@ -93,6 +123,7 @@ fn validate(request: TokenRequest) -> Result<Validated, TokenRefusal> {
         name,
         scopes: scopes.into_iter().collect(),
         repos,
+        tool_grant: request.tool_grant,
         lifetime_ms: i64::from(request.expires_in_days) * DAY_MS,
     })
 }
@@ -106,7 +137,7 @@ fn valid_repo_entry(entry: &str) -> bool {
 }
 
 const TOKEN_COLUMNS: &str = "id, account, name, scopes, repos, created_at, expires_at, last_used_at, \
-     revoked_at, revoked_by";
+     revoked_at, revoked_by, tool_grant";
 
 fn token_from_row(row: &[ColumnValue]) -> Result<TokenInfo> {
     Ok(TokenInfo {
@@ -122,6 +153,9 @@ fn token_from_row(row: &[ColumnValue]) -> Result<TokenInfo> {
         last_used_at: optional_integer(row, 7)?,
         revoked_at: optional_integer(row, 8)?,
         revoked_by: optional_text(row, 9)?,
+        tool_grant: optional_text(row, 10)?
+            .map(|grant| serde_json::from_str(&grant))
+            .transpose()?,
     })
 }
 
@@ -150,6 +184,7 @@ async fn insert_token(
         name: request.name,
         scopes: request.scopes,
         repos: request.repos,
+        tool_grant: request.tool_grant,
         created_at: now,
         expires_at: now + request.lifetime_ms,
         last_used_at: None,
@@ -157,8 +192,8 @@ async fn insert_token(
         revoked_by: None,
     };
     tx.execute(
-        "INSERT INTO tokens (id, secret_sha256, account, name, scopes, repos, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tokens (id, secret_sha256, account, name, scopes, repos, created_at, expires_at, tool_grant)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         Some(vec![
             param_text(token.id.as_str()),
             param_blob(sha256(&secret)),
@@ -174,6 +209,7 @@ async fn insert_token(
             ),
             param_integer(token.created_at),
             param_integer(token.expires_at),
+            param_optional_text(token.tool_grant.as_ref().map(serde_json::to_string).transpose()?),
         ]),
     )
     .await?;
@@ -183,6 +219,7 @@ async fn insert_token(
         "name": token.name,
         "scopes": token.scopes,
         "repos": token.repos,
+        "tool_grant": token.tool_grant,
         "expires_at": token.expires_at,
     });
     append(tx, SOURCE, "token.created", data).await?;
@@ -463,6 +500,7 @@ mod tests {
             name: "ci".into(),
             scopes: vec![TokenScope::Read],
             repos: None,
+            tool_grant: None,
             expires_in_days: 30,
         }
     }
@@ -476,6 +514,64 @@ mod tests {
         let validated = validate(request()).expect("valid");
         assert_eq!(validated.scopes, vec![TokenScope::Read]);
         assert_eq!(validated.lifetime_ms, 30 * DAY_MS);
+    }
+
+    #[test]
+    fn a_grant_can_only_extend_read_on_one_exact_repository() {
+        let grant = ToolGrant {
+            project: "website".into(),
+            extension: "delivery.tartan.rawkode.academy".into(),
+            tool: "claim".into(),
+            pin: "install.digest".into(),
+        };
+        let granted = || TokenRequest {
+            repos: Some(vec!["acme/mono".into()]),
+            tool_grant: Some(grant.clone()),
+            ..request()
+        };
+        let valid = validate(granted()).expect("a single grant");
+        assert_eq!(valid.scopes, [TokenScope::Read]);
+        assert_eq!(valid.tool_grant, Some(grant.clone()));
+        for repos in [
+            None,
+            Some(vec!["acme/*".into()]),
+            Some(vec!["acme/mono".into(), "acme/docs".into()]),
+        ] {
+            assert!(refused(TokenRequest { repos, ..granted() }));
+        }
+        for scope in [TokenScope::Write, TokenScope::Admin] {
+            assert!(refused(TokenRequest {
+                scopes: vec![TokenScope::Read, scope],
+                ..granted()
+            }));
+        }
+        for bad in [
+            ToolGrant {
+                project: "../website".into(),
+                ..grant.clone()
+            },
+            ToolGrant {
+                tool: "*".into(),
+                ..grant.clone()
+            },
+            ToolGrant {
+                extension: "acme/tools".into(),
+                ..grant.clone()
+            },
+            ToolGrant {
+                pin: "install".into(),
+                ..grant.clone()
+            },
+            ToolGrant {
+                pin: "install.".into(),
+                ..grant.clone()
+            },
+        ] {
+            assert!(refused(TokenRequest {
+                tool_grant: Some(bad),
+                ..granted()
+            }));
+        }
     }
 
     #[test]

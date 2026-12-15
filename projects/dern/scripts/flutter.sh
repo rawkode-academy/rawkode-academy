@@ -65,108 +65,17 @@ run_web() {
   ls -lh "$flutter_dir/build/web/index.html" "$flutter_dir/build/web/flutter_bootstrap.js"
 }
 
+# The native libraries and bindings go to the shared :platform module in
+# apps/android, which the Flutter Android app builds.
 bundle_rust_android() {
-  local jni_root="$flutter_dir/android/app/src/main/jniLibs"
-  local bindings="$flutter_dir/android/app/build/generated/uniffi"
-  local api=28
+  # Earlier builds wrote libdern_mobile.so into the app module itself. A copy
+  # left there would be packaged beside the new one and could load against the
+  # wrong UniFFI bindings, so remove it.
+  rm -rf "$flutter_dir/android/app/src/main/jniLibs"
   local abis="${DERN_ANDROID_ABIS:-arm64-v8a}"
   abis="${abis// /,}"
   export DERN_ANDROID_ABIS="$abis"
-
-  if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
-    local sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
-    ANDROID_NDK_HOME="$(ls -d "$sdk/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
-    export ANDROID_NDK_HOME
-  fi
-  if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
-    echo "ANDROID_NDK_HOME is not set and no NDK was found." >&2
-    exit 1
-  fi
-
-  local host_tag="linux-x86_64"
-  local prebuilt_dir
-  prebuilt_dir="$(ls -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/"* 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$prebuilt_dir" ]]; then
-    host_tag="$(basename "$prebuilt_dir")"
-  fi
-
-  local cue_bridge
-  cue_bridge="$(dirname "$(cd "$repo_root" && cargo metadata --format-version 1 |
-    jq -r '.packages[] | select(.name == "dern-cue-bridge") | .manifest_path')")"
-
-  rm -rf "$jni_root" "$bindings"
-  mkdir -p "$jni_root" "$bindings"
-
-  local first_target=""
-  IFS=',' read -r -a abi_list <<<"$abis"
-  for abi in "${abi_list[@]}"; do
-    abi="${abi// /}"
-    if [[ -z "$abi" ]]; then
-      continue
-    fi
-    local rust_target goarch cc_prefix goarm=""
-    case "$abi" in
-      arm64-v8a)
-        rust_target="aarch64-linux-android"
-        goarch="arm64"
-        cc_prefix="aarch64-linux-android"
-        ;;
-      armeabi-v7a)
-        rust_target="armv7-linux-androideabi"
-        goarch="arm"
-        goarm="7"
-        cc_prefix="armv7a-linux-androideabi"
-        ;;
-      x86_64)
-        rust_target="x86_64-linux-android"
-        goarch="amd64"
-        cc_prefix="x86_64-linux-android"
-        ;;
-      *)
-        echo "Unsupported ABI: $abi" >&2
-        exit 1
-        ;;
-    esac
-    if [[ -z "$first_target" ]]; then
-      first_target="$rust_target"
-    fi
-
-    local jni="$jni_root/$abi"
-    local bridge="$repo_root/target/cue-bridge-flutter-android/$abi"
-    rm -rf "$bridge"
-    mkdir -p "$bridge/release" "$jni"
-    (
-      cd "$cue_bridge"
-      local env_args=(
-        "CGO_ENABLED=1"
-        "GOOS=android"
-        "GOARCH=$goarch"
-        "CC=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$host_tag/bin/${cc_prefix}${api}-clang"
-      )
-      if [[ -n "$goarm" ]]; then
-        env_args+=("GOARM=$goarm")
-      fi
-      env "${env_args[@]}" go build -trimpath -buildmode=c-shared \
-        -ldflags="-s -w -extldflags '-Wl,-soname,libcue_bridge_android.so -Wl,-z,max-page-size=16384'" \
-        -o "$bridge/libcue_bridge_android.so" bridge.go
-    )
-    printf '!<arch>\n' >"$bridge/release/libcue_bridge.a"
-    cp "$bridge/libcue_bridge_android.h" "$bridge/release/libcue_bridge.h"
-    cp "$bridge/libcue_bridge_android.so" "$jni/"
-
-    (
-      cd "$repo_root"
-      CUE_BRIDGE_PATH="$bridge" DERN_CUE_BRIDGE_ANDROID="$bridge" \
-        cargo ndk -t "$abi" -P "$api" -o "$jni_root" build -p dern-mobile --release
-    )
-  done
-
-  (
-    cd "$repo_root"
-    cargo run -p dern-mobile --features bindgen --bin uniffi-bindgen -- \
-      generate --library "target/$first_target/release/libdern_mobile.so" \
-      --language kotlin --no-format --out-dir "$bindings"
-  )
+  "$repo_root/scripts/android.sh" --release --abis "$abis"
 }
 
 run_apk() {

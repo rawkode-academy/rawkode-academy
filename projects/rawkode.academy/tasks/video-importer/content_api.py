@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 CLOUDFLARE_API = "https://api.cloudflare.com/client/v4"
 # platform-videos (projects/rawkode.academy/platform/videos/service.cue)
 VIDEOS_DATABASE_ID = "0e96020b-eb03-456c-a593-fa73f2e845d4"
+# platform-video-channels (platform/video-channels/service.cue): where YouTube ids live now that videos has no youtube_id column
+VIDEO_CHANNELS_DATABASE_ID = "00e10bc1-5c76-45ac-9b4d-a2f14dcbfd15"
 CACHE_INVALIDATION_URL = "https://rawkode.academy/api/cache/invalidate"
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -120,12 +122,11 @@ VIDEO_COLUMNS = (
     "description_doc",
     "duration",
     "publishedAt",
-    "youtube_id",
     "updated_at",
 )
 
 
-def video_row(video_id, title, description, duration, published_at, youtube_id=None, now=None):
+def video_row(video_id, title, description, duration, published_at, now=None):
     """
     A platform-videos row. published_at is a datetime or Unix seconds
     (publishedAt is stored in seconds); updated_at is milliseconds.
@@ -145,7 +146,6 @@ def video_row(video_id, title, description, duration, published_at, youtube_id=N
         "description_doc": json.dumps(doc, ensure_ascii=False, separators=(",", ":")) if doc else None,
         "duration": int(duration) if duration else None,
         "publishedAt": int(published_at),
-        "youtube_id": youtube_id,
         "updated_at": int(now * 1000),
     }
 
@@ -285,9 +285,51 @@ def write_video(client, row):
     changes = (result[0].get("meta") or {}).get("changes", 0) if result else 0
     if changes:
         logger.info(f"Created video {row['id']} in platform-videos")
+    elif row.get("duration"):
+        # A live stream's row is created when it is scheduled, before its
+        # length is known; the recording supplies it.
+        client.query(
+            "UPDATE `videos` SET `duration` = ?, `updated_at` = ? "
+            "WHERE `id` = ? AND `duration` IS NULL",
+            [row["duration"], row["updated_at"], row["id"]],
+        )
+        logger.info(f"Video {row['id']} already exists in platform-videos; filled in a missing duration")
     else:
         logger.warning(f"Video {row['id']} already exists in platform-videos; left unchanged")
     return bool(changes)
+
+
+def find_video_by_youtube_id(channels_client, youtube_id):
+    """
+    The id of the Academy video already mapped to this YouTube ID in
+    platform-video-channels, such as a live stream scheduled before it aired,
+    or None. channels_client is a D1Client for VIDEO_CHANNELS_DATABASE_ID.
+    """
+    result = channels_client.query(
+        "SELECT `video_id` FROM `video_channels` WHERE `platform` = 'youtube' AND `external_id` = ? LIMIT 1",
+        [youtube_id],
+    )
+    rows = result[0].get("results", []) if result else []
+    return rows[0]["video_id"] if rows else None
+
+
+def map_youtube_channel(channels_client, video_id, youtube_id):
+    """Record that the Academy video lives at this YouTube ID. An existing mapping is left alone; returns True if one was created."""
+    result = channels_client.query(
+        "INSERT INTO `video_channels` (`video_id`, `platform`, `external_id`) VALUES (?, 'youtube', ?) ON CONFLICT DO NOTHING",
+        [video_id, youtube_id],
+    )
+    return bool((result[0].get("meta") or {}).get("changes", 0)) if result else False
+
+
+def get_video(client, video_id):
+    """The title, description and publish time of a platform-videos row (a live stream's is created when it is scheduled), or None."""
+    result = client.query(
+        "SELECT `id`, `title`, `description`, `publishedAt` FROM `videos` WHERE `id` = ? LIMIT 1",
+        [video_id],
+    )
+    rows = result[0].get("results", []) if result else []
+    return rows[0] if rows else None
 
 
 def invalidate_cache(tags, token=None, url=None, attempts=3, timeout=120):
@@ -315,6 +357,8 @@ def invalidate_cache(tags, token=None, url=None, attempts=3, timeout=120):
         request = urllib.request.Request(url, data=body, method="POST", headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
+            # Cloudflare refuses urllib's default User-Agent (error 1010).
+            "User-Agent": "rawkode-academy-video-importer",
         })
         try:
             # The endpoint purges twice ~50s apart before answering.

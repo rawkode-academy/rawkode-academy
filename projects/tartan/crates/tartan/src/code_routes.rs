@@ -52,7 +52,7 @@ pub(crate) fn allowed(rest: &str) -> bool {
 const QUERY_MAX: usize = 200;
 
 /// Whether `text` is a full lowercase hex object id.
-fn is_full_sha(text: &str) -> bool {
+pub(crate) fn is_full_sha(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -94,7 +94,7 @@ fn encode_path(rest: &str) -> String {
 }
 
 /// The repository's location on the Git host, as `(owner, name)`.
-fn location(node: &NodeInfo) -> Result<(String, String), ApiError> {
+pub(crate) fn location(node: &NodeInfo) -> Result<(String, String), ApiError> {
     node.git_location
         .as_deref()
         .and_then(|location| location.split_once('/'))

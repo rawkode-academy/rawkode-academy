@@ -11,7 +11,7 @@ use dern_atproto::{
     resolve_dns_anchor, resolve_identity,
 };
 use dern_core::bundle::TrustAnchor;
-use dern_core::engine::Engine;
+use dern_core::engine::{Engine, UnopenedVaults};
 use dern_core::env_policy::is_dern_var;
 use dern_core::ports::SystemClock;
 use dern_core::vault::VaultRef;
@@ -543,6 +543,20 @@ pub fn json_value_to_string_opt(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Revokes a stored session's OAuth grant at its authorization server (RFC
+/// 7009), so a copy of the refresh token stops working once the profile that
+/// held it is gone. Returns `false`, without any request, for a password
+/// session, which keeps no token to revoke.
+pub async fn revoke_oauth_session(session: &SessionConfig) -> Result<bool> {
+    let Some(stored) = &session.oauth else {
+        return Ok(false);
+    };
+    let insecure_local = allow_insecure_local(Some(&session.pds), &session.plc);
+    let xrpc = Xrpc::new().with_insecure_local(insecure_local);
+    oauth::revoke(&xrpc, &to_grant(stored)).await?;
+    Ok(true)
+}
+
 fn to_grant(o: &OAuthSession) -> OAuthGrant {
     OAuthGrant {
         did: o.did.clone(),
@@ -650,8 +664,26 @@ pub fn print_warnings(warnings: &[String]) {
     }
 }
 
+/// Fails a search by name that a vault it could neither open nor rule out
+/// stops from settling on `matches`: see [`UnopenedVaults::blocking`].
+pub fn check_unopened_vaults(
+    unopened: UnopenedVaults,
+    me: &str,
+    matches: &[&VaultRef],
+) -> Result<()> {
+    match unopened.blocking(me, matches) {
+        None => Ok(()),
+        Some((vault, error)) => Err(anyhow::Error::from(error).context(format!(
+            "vault {} could not be opened, so a search by name cannot rule it out; \
+             pass its `at:space/...` reference instead",
+            sanitize_terminal(vault.as_str())
+        ))),
+    }
+}
+
 /// Resolves a vault argument: a full `at:space/...` reference, or the name of
-/// a vault this device can open.
+/// a vault this device can open. A vault that fails to open and may carry
+/// that name is an error, not a vault to pass over.
 pub async fn resolve_vault<N, T, C>(engine: &Engine<N, T, C>, arg: &str) -> Result<VaultRef>
 where
     N: dern_core::ports::Network,
@@ -662,6 +694,7 @@ where
         return Ok(VaultRef::parse(arg)?);
     }
     let mut found = Vec::new();
+    let mut unopened = UnopenedVaults::default();
     for vault in engine.list_vaults().await? {
         match engine.open_vault(&vault).await {
             Ok(view) => {
@@ -669,12 +702,20 @@ where
                     found.push(vault);
                 }
             }
-            Err(e @ (dern_core::Error::Rollback(_) | dern_core::Error::RootKeyChanged { .. })) => {
-                return Err(e.into());
+            Err(e) => {
+                engine
+                    .note_unopened_vault(&mut unopened, &vault, e, |view| {
+                        view.name.eq_ignore_ascii_case(arg)
+                    })
+                    .await?;
             }
-            Err(_) => {}
         }
     }
+    check_unopened_vaults(
+        unopened,
+        &engine.identity().did,
+        &found.iter().collect::<Vec<_>>(),
+    )?;
     match found.len() {
         0 => bail!("no vault named {arg:?}; use `dern vault list`"),
         1 => Ok(found.remove(0)),
@@ -699,45 +740,48 @@ pub async fn resolve_account(engine: &DernEngine, arg: &str) -> Result<String> {
     Ok(dern_core::ports::Directory::resolve_handle(engine.network(), arg).await?)
 }
 
-/// Checks `_dern.<handle>` TXT records for an out-of-band root anchor
-/// matching `did` and its published anchor.
+/// The handle whose `_dern` TXT record may vouch for an account's root: only
+/// one the user typed. Handles listed in the DID document come from the same
+/// party that publishes the root, so their DNS is not an independent check.
+fn dns_anchor_handle(handle_hint: Option<&str>) -> Option<String> {
+    let handle = handle_hint?.trim().trim_start_matches('@');
+    (!handle.is_empty() && !handle.starts_with("did:")).then(|| handle.to_owned())
+}
+
+/// Checks the `_dern.<handle>` TXT record of the handle the user gave for an
+/// out-of-band root anchor matching `did` and its published anchor. Without
+/// such a handle there is nothing independent to check, so it returns `None`
+/// and the caller falls back to the fingerprint prompt.
 pub async fn check_dns_anchor(
     engine: &DernEngine,
     did: &str,
     handle_hint: Option<&str>,
 ) -> Result<Option<(String, TrustAnchor)>> {
-    let mut handles = Vec::new();
-    if let Some(h) = handle_hint
-        && !h.starts_with("did:")
-    {
-        handles.push(h.trim_start_matches('@').to_owned());
-    } else if let Ok(resolved) = engine.network().resolver().handles(did).await {
-        handles.extend(resolved);
-    }
+    let Some(handle) = dns_anchor_handle(handle_hint) else {
+        return Ok(None);
+    };
     let xrpc = Xrpc::new();
-    for handle in handles {
-        if let Some(dns_anchor) = resolve_dns_anchor(&xrpc, &handle).await? {
-            if dns_anchor.did != did {
-                bail!(
-                    "_dern.{} DNS TXT anchor names {}, expected {}",
-                    sanitize_terminal(&handle),
-                    sanitize_terminal(&dns_anchor.did),
-                    sanitize_terminal(did)
-                );
-            }
-            let published = engine.published_anchor(did).await?;
-            if dns_anchor != published {
-                bail!(
-                    "_dern.{} DNS TXT anchor ({}) does not match published root ({})",
-                    sanitize_terminal(&handle),
-                    dns_anchor,
-                    published
-                );
-            }
-            return Ok(Some((handle, dns_anchor)));
-        }
+    let Some(dns_anchor) = resolve_dns_anchor(&xrpc, &handle).await? else {
+        return Ok(None);
+    };
+    if dns_anchor.did != did {
+        bail!(
+            "_dern.{} DNS TXT anchor names {}, expected {}",
+            sanitize_terminal(&handle),
+            sanitize_terminal(&dns_anchor.did),
+            sanitize_terminal(did)
+        );
     }
-    Ok(None)
+    let published = engine.published_anchor(did).await?;
+    if dns_anchor != published {
+        bail!(
+            "_dern.{} DNS TXT anchor ({}) does not match published root ({})",
+            sanitize_terminal(&handle),
+            dns_anchor,
+            published
+        );
+    }
+    Ok(Some((handle, dns_anchor)))
 }
 
 /// Shows who an account is and, the first time, asks the user to confirm
@@ -777,12 +821,14 @@ pub async fn confirm_account_with_dns(
 }
 
 /// Confirms a vault's authority before joining: by `--trust`, by `--dns-trust`
-/// (`_dern.<handle>` TXT lookup), or else by showing its fingerprint and asking.
+/// (the `_dern.<handle>` TXT record of the owner's `handle`, as the user gave
+/// it), or else by showing its fingerprint and asking.
 pub async fn authority_anchor_with_dns(
     engine: &DernEngine,
     vault: &VaultRef,
     trust: Option<&str>,
     dns_trust: bool,
+    handle: Option<&str>,
 ) -> Result<Option<TrustAnchor>> {
     let authority = vault.authority();
     if let Some(trust) = trust {
@@ -800,7 +846,7 @@ pub async fn authority_anchor_with_dns(
         return Ok(None);
     }
     if dns_trust
-        && let Some((handle, dns_anchor)) = check_dns_anchor(engine, authority, None).await?
+        && let Some((handle, dns_anchor)) = check_dns_anchor(engine, authority, handle).await?
     {
         eprintln!(
             "Verified {} via _dern.{} DNS TXT anchor.",
@@ -861,12 +907,32 @@ pub fn parse_duration(s: &str) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    use dern_core::engine::Engine;
+    use dern_core::membership::Role;
+    use dern_core::nsid;
+    use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
+    use dern_core::ports::{SpacePolicy, SystemClock};
+    use dern_store::{OAuthSession, SessionConfig};
     use proptest::prelude::*;
 
     use super::{
-        allow_insecure_local, format_fingerprint, parse_duration, sanitize_terminal,
-        sanitize_terminal_keep_newlines,
+        allow_insecure_local, dns_anchor_handle, format_fingerprint, parse_duration, resolve_vault,
+        revoke_oauth_session, sanitize_terminal, sanitize_terminal_keep_newlines,
     };
+
+    /// Only a handle the user typed is checked for a `_dern` TXT anchor.
+    /// With a DID alone there is no independent domain to ask, so the
+    /// caller falls back to the fingerprint prompt.
+    #[test]
+    fn dns_anchors_come_only_from_handles_the_user_gave() {
+        assert_eq!(dns_anchor_handle(None), None);
+        assert_eq!(dns_anchor_handle(Some("did:plc:alice")), None);
+        assert_eq!(dns_anchor_handle(Some(" @ ")), None);
+        assert_eq!(
+            dns_anchor_handle(Some("@alice.example.com")).as_deref(),
+            Some("alice.example.com")
+        );
+    }
 
     proptest! {
         #[test]
@@ -948,5 +1014,168 @@ mod tests {
             "https://plc.directory"
         ));
         assert!(allow_insecure_local(None, "http://127.0.0.1:2582"));
+    }
+
+    /// A vault whose host makes it fail to open must not drop out of a
+    /// search by name, or a same-named vault would be picked in its place.
+    #[tokio::test]
+    async fn resolve_vault_does_not_pass_over_a_vault_that_fails_to_open() {
+        let net = MemoryNetwork::new();
+        let (engine, _) = Engine::test_account(
+            net.client("did:plc:alice", "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let prod = engine
+            .create_vault("Prod", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        engine
+            .create_vault("Prod", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        let staging = engine
+            .create_vault("Staging", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        engine.open_vault(&prod).await.unwrap();
+        net.tamper(&prod, "did:plc:alice", |records| {
+            records.retain(|(collection, _), _| collection != nsid::META);
+        });
+
+        let error = resolve_vault(&engine, "Prod").await.unwrap_err();
+        assert!(
+            error.to_string().contains(prod.as_str()),
+            "the broken vault is named: {error:#}"
+        );
+        assert_eq!(resolve_vault(&engine, "Staging").await.unwrap(), staging);
+    }
+
+    /// A vault someone else owns that fails to open, with no copy on this
+    /// device, stops a search that might find it, but not one that settles
+    /// on a vault of this account's own: its owner, writers or host must not
+    /// be able to stop every lookup by name.
+    #[tokio::test]
+    async fn a_joined_vault_that_fails_to_open_blocks_only_searches_it_could_change() {
+        let net = MemoryNetwork::new();
+        let alice_trust = MemoryTrust::default();
+        let (alice, _) = Engine::test_account(
+            net.client("did:plc:alice", "alice.test"),
+            alice_trust.clone(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let (bob, _) = Engine::test_account(
+            net.client("did:plc:bob", "bob.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        alice
+            .confirm_account(&bob.trust_anchor().await.unwrap())
+            .await
+            .unwrap();
+        bob.confirm_account(&alice.trust_anchor().await.unwrap())
+            .await
+            .unwrap();
+        let prod = alice
+            .create_vault("Prod", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        let mut shared = Vec::new();
+        for name in ["Team", "Other"] {
+            let vault = bob
+                .create_vault(name, SpacePolicy::Members, None)
+                .await
+                .unwrap();
+            bob.share(&vault, "did:plc:alice", Role::Writer, None)
+                .await
+                .unwrap();
+            alice.join_vault(&vault, None).await.unwrap();
+            shared.push(vault);
+        }
+        net.tamper(&shared[0], "did:plc:bob", |records| {
+            records.retain(|(collection, _), _| collection != nsid::META);
+        });
+        // A fresh process on a device that no longer holds a copy of Team.
+        alice_trust.purge_vault_data(&shared[0]).await.unwrap();
+        let alice = Engine::new(
+            net.client("did:plc:alice", "alice.test"),
+            alice_trust,
+            SystemClock,
+            alice.identity().clone(),
+        );
+
+        assert_eq!(resolve_vault(&alice, "Prod").await.unwrap(), prod);
+        for name in ["Team", "Other"] {
+            let error = resolve_vault(&alice, name).await.unwrap_err();
+            assert!(
+                error.to_string().contains(shared[0].as_str()),
+                "{name}: {error:#}"
+            );
+        }
+    }
+
+    /// Removing a profile revokes its OAuth refresh token at the
+    /// authorization server, and asks nothing of a password session.
+    #[tokio::test]
+    async fn removed_oauth_sessions_are_revoked() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !String::from_utf8_lossy(&request).contains("token_type_hint") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "request ended early");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let oauth_session = SessionConfig {
+            pds: base.clone(),
+            identifier: "did:plc:alice".into(),
+            password: String::new(),
+            plc: base.clone(),
+            oauth: Some(OAuthSession {
+                did: "did:plc:alice".into(),
+                pds: base.clone(),
+                issuer: base.clone(),
+                token_endpoint: format!("{base}/token"),
+                client_id: "http://localhost".into(),
+                dpop_key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc".into(),
+                refresh_token: "the-refresh-token".into(),
+                revocation_endpoint: Some(format!("{base}/revoke")),
+                access_token: None,
+                expires_at: None,
+            }),
+        };
+        assert!(revoke_oauth_session(&oauth_session).await.unwrap());
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /revoke "), "{request}");
+        assert!(request.contains("token=the-refresh-token"), "{request}");
+
+        let password_session = SessionConfig {
+            pds: "http://127.0.0.1:9".into(),
+            identifier: "alice.test".into(),
+            password: "pw".into(),
+            plc: "http://127.0.0.1:9".into(),
+            oauth: None,
+        };
+        assert!(!revoke_oauth_session(&password_session).await.unwrap());
     }
 }

@@ -37,7 +37,7 @@ participants: ["did:plc:bcdefghijklmnopqrstuvwxy"]
 | `auth: oidc:` | the OpenID Connect providers people sign in with, by id (see below) |
 | `owners` | identity references of the forge's administrators: at least one, each listed once |
 | `readers` | who else may read private repositories: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
-| `participants` | who may also open issues and comment: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
+| `participants` | who may also open issues, comment and decide reviews assigned to them: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
 
 ### Sign-in providers
 
@@ -132,7 +132,7 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 
 1. Deploy the new binary with an `auth: oidc:` provider and its client secret, `owners` in the configuration, `TARTAN_PUBLIC_URL`, and `TARTAN_OAUTH_KEYS_FILE` from `tt admin oauth keygen`, and remove `TARTAN_ADMIN_TOKEN`. The forge refuses to start until all of this is done, so a half-migrated forge never starts. Before enabling public access, ensure each restricted repository has an applied `private: true` configuration.
 2. Replace scripts' admin token with an operator token from `tt admin token create`.
-3. List `tartan.rawkode.academy/types@v0.2.0` and the matching Issues and Kanban versions in `modules`, and bump repositories' dependencies when they want people stored as account ids or DIDs; repositories on `v0.1.0` keep working.
+3. List `tartan.rawkode.academy/types@v0.2.1` and the matching Issues and Kanban versions in `modules`, and bump repositories' dependencies when they want people stored as account ids or DIDs; repositories on `v0.1.0` keep working.
 
 ## The forge's registry
 
@@ -174,6 +174,7 @@ sources: "github.com/cuenv": "registry.cue.works"
 modules: [
 	// …
 	"github.com/cuenv/cuenv@v0.86.0",
+	"github.com/cuenv/cuenv@v0.89.0",
 ]
 ```
 
@@ -181,7 +182,7 @@ List the version the repositories' `cue.mod/module.cue` depends on.
 
 ## Upgrading an extension
 
-Publish the new version of its module to a source, add it to `modules`, and restart the forge. Repositories move to it by changing the version their `cue.mod/module.cue` depends on (`cue mod get tartan.rawkode.academy/issues@v0.11.0`) and pushing to `main`.
+Publish the new version of its module to a source, add it to `modules`, and restart the forge. Repositories move to it by changing the version their `cue.mod/module.cue` depends on (`cue mod get tartan.rawkode.academy/issues@v0.11.1`) and pushing to `main`.
 
 
 ## Diagnosing a slow repository or Issues page

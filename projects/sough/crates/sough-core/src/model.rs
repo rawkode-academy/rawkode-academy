@@ -573,7 +573,7 @@ pub struct PendingMutation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ItemScope {
-    /// Every item regardless of kind or state.
+    /// Every item regardless of kind or state. A single feed also includes its older episodes.
     #[default]
     All,
     /// Unread articles or unplayed episodes.
@@ -620,6 +620,14 @@ pub struct ItemFilter {
     pub limit: u32,
     /// Pagination offset.
     pub offset: u32,
+}
+
+impl ItemFilter {
+    /// A show archive is independent of the account catch-up boundary.
+    #[must_use]
+    pub fn includes_episode_history(&self) -> bool {
+        self.scope == ItemScope::All && self.feed_id.is_some() && !self.unread_only
+    }
 }
 
 /// Joined item view combining item metadata, feed title, state and download path.

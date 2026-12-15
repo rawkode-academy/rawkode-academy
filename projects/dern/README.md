@@ -21,8 +21,9 @@ It covers both individual and team workflows:
   Secrets helpers.
 
 Item types and environments are defined in [CUE](https://cuelang.org) and
-evaluated purely in memory by `dern-cue-bridge` (an audited Go `cue/load`
-`Config.Overlay` bridge over FFI, so plaintext vault secrets never touch disk).
+evaluated purely in memory by [rscue](https://github.com/rawkode/rscue), a
+pure-Rust CUE evaluator, over a read-only in-memory file system, so plaintext
+vault secrets never touch disk.
 Each vault's config is a CUE module kept encrypted in the vault and edited in a
 local working copy with `dern pull` and `dern push`.
 
@@ -72,7 +73,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
      │     dern-atproto     │ │     dern-store     │ │    dern-pairing    │ │      dern-agent      │
      │ Directory, Publisher,│ │ Keyring (v3),      │ │ MailboxChannel,    │ │ IPC daemon, SSH/Git, │
      │ VaultTransport, OAuth│ │ TursoTrustStore    │ │ Sponsor / Joiner   │ │ OS protectors, NMH,  │
-     │ DPoP, Jetstream, SSRF│ │ (AEGIS-256 + v4)   │ │ drivers, tickets   │ │ CompanionBridgeServer│
+     │ DPoP, Jetstream, SSRF│ │ (AEGIS-256 + v4)   │ │ drivers, tickets   │ │ ConcealedClipboard   │
      └───────────┬──────────┘ └─────────┬──────────┘ └──────────┬─────────┘ └───────────┬──────────┘
                  └──────────────────────┴───────────────────────┴───────────────────────┘
                                                 │
@@ -84,10 +85,10 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
                                                 │
            ┌────────────────────┬───────────────┼───────────────────┬────────────────────┐
            ▼                    ▼               ▼                   ▼                    ▼
-     dern-cue +           dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
-  dern-cue-bridge         HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
-  Go cue/load Overlay     reuse HMAC,      keepass KDBX,      (Android, iOS &      6 Quint models
-  (pure in-memory FFI)    2FA/passkeys     CSV/CXF/`.dern-backup` Flutter via FFI) (run + verify)
+     dern-cue             dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
+  rscue (pure Rust)       HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
+  in-memory overlay       reuse HMAC,      keepass KDBX,      (Android, iOS &      6 Quint models
+  (no disk, no network)   2FA/passkeys     CSV/CXF/`.dern-backup` Flutter via FFI) (run + verify)
 ```
 
 ### Workspace Crates (11)
@@ -98,13 +99,13 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 | `dern-store` | `crates/dern-store` | `Keyring` (v3 multi-account, `fd-lock`, `O_NOFOLLOW`, `0600` atomic write) with `PassphraseProtector` / `DeviceKeyProtector`; `TursoTrustStore` (Turso AEGIS-256 + schema v4 XChaCha20-Poly1305 column AEAD) |
 | `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), `_dern.<handle>` DNS anchors, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
-| `dern-cue` | `crates/dern-cue` | `CueEvaluator`, 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
-| `dern-cue-bridge` | `crates/dern-cue-bridge` | Audited C-ABI FFI bridge (`unsafe_code = "deny"`) to Go `cue/load` `Config.Overlay`; evaluates strictly in memory, blocks external registries unless `cue.mod/sum.cue` pinned, enforces depth/node/output/timeout budgets |
-| `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral), `CompanionBridgeServer` loopback HTTP/CORS bridge (`--web-bridge`), and `dern-nmh` |
+| `dern-cue` | `crates/dern-cue` | `CueEvaluator` on [rscue](https://github.com/rawkode/rscue) (pure Rust, pinned git rev) over a wiped-on-drop in-memory file system; refuses registry dependencies, enforces source size, timeout/output/depth/node budgets and refuses a config's new evaluations while its timed-out ones still run (with a process-wide backstop); 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
+| `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral), and `dern-nmh`; it opens no TCP listener, only local IPC sockets and Native Messaging over standard input and output |
+| `dern-session` | `crates/dern-session` | Sans-IO security policy every client shares: boot-clock session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, and the secret-field, file-name, website-icon and autofill rules and trusted browsers ([client conformance](docs/client-conformance.md)) |
 | `dern-watchtower` | `crates/dern-watchtower` | `WatchtowerEngine`: k-Anonymity HIBP `/range` (`Add-Padding: true`), local password strength scorer, ephemeral `HKDF`/`HMAC-SHA256` reuse detector, `http://` checks, offline `2fa.directory` / `passkeys.directory`, lifecycle alerts, and `WatchtowerDismissal`s |
-| `dern-import` | `crates/dern-import` | Importers (`.1pux`, 1P CSV, Bitwarden JSON/CSV, `keepass` `.kdbx` v3/v4 with pre-decryption `ImportLimits`, Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF), dry-run `ImportPreview` & conflict policies, `.dern-backup` archives, and `ExportAuthorization`-gated plaintext CSV/JSON export |
-| `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by Android, iOS, and Flutter native shells, linking `dern-cue-bridge`, supporting PDS purge (`preview_purge_pds*`/`purge_pds*`), shared `dern-core::totp`, and `Protection`-verified `ExportAuthorization` |
-| `dern` | `crates/dern-cli` | The `dern` CLI binary (`--home`, `--json`, core-dump suppression, terminal control-char sanitisation, `dern-agent` session reuse, `dern account purge-pds`, `dern agent start --web-bridge`) |
+| `dern-import` | `crates/dern-import` | Importers (`.1pux`, 1P CSV, Bitwarden JSON/CSV, `keepass` `.kdbx` v3/v4 with pre-decryption `ImportLimits`, Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF), dry-run `ImportPreview` & conflict policies, `.dern-backup` archives, and `ExportAuthorization`-gated plaintext CSV/JSON export (CSV is spreadsheet-safe by default: cells starting with `=`, `+`, `-`, `@`, tab or CR get a leading `'`; `dern export --format plaintext-csv --exact` or `exactCsv: true` on mobile writes exact values for migration) |
+| `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by Android, iOS, and Flutter native shells, evaluating CUE with rscue (pure Rust, no extra native library), supporting PDS purge (`preview_purge_pds*`/`purge_pds*`), shared `dern-core::totp`, and `Protection`-verified `ExportAuthorization` |
+| `dern` | `crates/dern-cli` | The `dern` CLI binary (`--home`, `--json`, core-dump suppression, terminal control-char sanitisation, `dern-agent` session reuse, `dern account purge-pds`, `dern agent start`) |
 
 ### Client Applications (5)
 
@@ -112,7 +113,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 | --- | --- | --- |
 | Desktop | `apps/desktop` | Tauri v2 (`src-tauri` + React/TypeScript) with strict `connect-src 'none'` WebView CSP, zero raw secrets crossing WebView IPC, masked inspector fields, `ConcealedClipboard`, SSH algorithm policy feedback, and CUE Studio |
 | Browser Extension | `apps/extension` | Manifest V3 (Chromium + Firefox `dern@rawkode.academy`), communicating via `dern-nmh` over ephemeral X-Wing + XChaCha20-Poly1305 + 6-digit SAS, zero secrets in `chrome.storage`, closed Shadow DOM autofill, and `MAIN`-world WebAuthn L3 passkey interception |
-| Flutter | `apps/flutter` | Multi-platform Flutter (Web via `WebCompanionBridge` loopback HTTP + strict loopback CSP + zero external CDNs; Android/iOS via `MethodChannelBridge` to hardware-wrapped keys & `DernClient` UniFFI), `Random.secure()`, pure-Dart RFC 6238 TOTP, GF(256) Shamir, EFF Diceware, QR matrix encoder, and PDS purge |
+| Flutter | `apps/flutter` | Flutter for Android and iOS only, being replaced by native clients (there is no Flutter web client: `dern-agent` has no loopback HTTP bridge for a browser page to reach); `MethodChannelBridge` to hardware-wrapped keys & `DernClient` UniFFI, `Random.secure()`, pure-Dart RFC 6238 TOTP, GF(256) Shamir, EFF Diceware, QR matrix encoder, and PDS purge |
 | iOS | `ios/` | Native SwiftUI (`DernApp`), `DernKit` framework, and `ASCredentialProviderViewController` (`DernCredentialProvider`) over `DernMobileFFI.xcframework`, Apple Secure Enclave P-256 ECIES (`.biometryCurrentSet`), App Group `NSFileProtectionCompleteUnlessOpen` storage, `Protection`-verified CXF/plaintext export auth, and Danger Zone / fresh-device PDS purge (see [ios/README.md](ios/README.md)) |
 
 ### State Machines & Trust Rules
@@ -122,7 +123,7 @@ effects for a driver to execute:
 
 | Machine | States |
 | --- | --- |
-| `pairing::Sponsor` | `AwaitingHello -> AwaitingApproval -> AwaitingAck -> Done \| Failed` |
+| `pairing::Sponsor` | `AwaitingHello -> AwaitingReveal -> AwaitingApproval -> AwaitingAck -> Done \| Failed` |
 | `pairing::Joiner` | `Start -> AwaitingChallenge -> AwaitingApproval -> AwaitingWelcome -> Enrolled \| Failed` |
 | `rotation::Rotation` | `Planned -> RevokingAccess -> WrappingKeys -> Reencrypting -> Activating -> Done` |
 | `device::DeviceState` | `Fresh -> Pairing -> Active -> Revoked` |
@@ -132,10 +133,14 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
 
 - **Account recovery.** Verified credentials unlock the root signing and
   account KEM keys locally for account operations. The local device
-  keyring has its own protection.
+  keyring has its own protection. Mobile clients can add or test a recovery
+  credential without rotating keys. Removing or replacing one rotates keys
+  after verification of the credentials being kept. Update recovery clients
+  before relying on a newly added passkey.
 - **No silent third-party TOFU.** External accounts require explicit
   out-of-band fingerprint confirmation (`dern anchor` or `_dern.<handle>` DNS
-  TXT) before keys are wrapped or shared vaults opened; confirmed contacts sync
+  TXT, for a handle you typed, never one from the DID document) before keys
+  are wrapped or shared vaults opened; confirmed contacts sync
   encrypted inside `.dern/contacts` / `.dern/index`.
 - **Cascading revocation & PDS withholding resistance.** Revoking a device
   transitively revokes every device it vouched for, and observed revocations
@@ -143,7 +148,9 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
 - **Authority-only membership log & crash-resumable rotation.** Only the
   vault authority's devices sign `MembershipLog` entries. `Rotation` persists
   plans encrypted in `TursoTrustStore` before each step and performs a
-  pre-`Activating` delta re-sync so racing writes are never lost.
+  pre-`Activating` delta re-sync so racing writes are never lost. A
+  non-owner's item that the owner re-encrypts keeps its `origin`, so it still
+  counts as the non-owner's for owner-only rules.
 - **Rollback, type safety & environment hygiene.** `TursoTrustStore` pins
   monotonic item `(version, epoch, digest)` and `meta_heads` inside AEAD
   column blobs; non-owner items cannot shadow owner items or `.dern/config`;
@@ -158,9 +165,9 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 | Collection / Type | Where | Content |
 | --- | --- | --- |
 | `.root` | public repo | Root ML-DSA-65 and account X-Wing public keys (`rkey = self`) |
-| `.rootRotation` | public repo | Signed `RootRotationRecord` key transition (`rkey = r<seq>`) |
+| `.rootRotation` | public repo | Signed `RootRotationRecord` key transition (`rkey = r<seq>-<digest>`, create-only) |
 | `.device` / `.revocation` | public repo | Device certificates (root or device-vouched) and revocations |
-| `.passkeyRecovery` | personal vault | Root-signed set of independent PRF envelopes keyed by the root digest |
+| `.passkeyRecovery` | personal vault | Root-signed PRF envelopes keyed by root digest, with append generations suffixed by slot count |
 | `.vault` / `.pairing` | space types | Space declarations for vaults and ephemeral pairing mailboxes |
 | `.meta` | vault space | Membership log entry with encrypted vault name (`rkey = s<seq>`) |
 | `.envelope` | vault space | Vault key wrapped to one device or account X-Wing key |
@@ -170,12 +177,12 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 | `.invite` | vault space | Encrypted in-app shared-vault invitation metadata |
 | `.audit` | vault space | Hash-chained, ML-DSA-65 signed append-only team audit entry (`a<seq>`) |
 | `.recoveryShare` | vault space | X-Wing + XChaCha20-Poly1305 wrapped Shamir recovery share |
-| `.pairingMessage` | pairing space | AEAD-encrypted pairing message (`Hello`, `Challenge`, `Welcome`, `Ack`, `Reject`) |
+| `.pairingMessage` | pairing space | AEAD-encrypted pairing message (`Hello`, `Challenge`, `Reveal`, `Welcome`, `Ack`, `Reject`) |
 | `.bundle` / `.crl` | file / artifact | Offline machine bundle and signed revocation snapshot (`SignedCrl`) |
 
 ## Workflows & CLI Quick-Reference
 
-Build the CLI with Cargo (requires Rust and Go for `dern-cue-bridge`) or Nix:
+Build the CLI with Cargo (Rust 1.100 or newer) or Nix:
 
 ```sh
 cargo build --release          # or: nix build .#dern (./result/bin/dern)
@@ -254,6 +261,7 @@ dern item detach Personal github <blob-id>
 # Sharing & key rotation
 dern vault share api-prod alice.example.com --role writer --ttl 30d --dns-trust
 dern vault join at:space/did:plc:.../academy.rawkode.dern.vault/... --trust did:plc:...#<fp>
+dern vault join at:space/did:plc:.../academy.rawkode.dern.vault/... --dns-trust --handle bob.example.com
 dern vault invite api-prod bob.example.com --role reader
 dern vault invite-link api-prod
 dern vault join-link "dern://join/..."
@@ -316,9 +324,9 @@ limit the export to one vault.
 ### 5. Local Unlock Agent, SSH Agent, Passkeys, Devices & Machines
 
 ```sh
-# Local unlock daemon (`dern-agent`) & optional Flutter Web Companion Bridge
+# Local unlock daemon (`dern-agent`); it serves only its local IPC socket
 dern unlock --ttl 15m
-dern agent start --web-bridge 43120 --web-origin http://localhost:8080
+dern agent start
 dern agent status
 dern lock
 
@@ -345,8 +353,9 @@ dern device rotate-root --credentials 2
 # Offline machines & signed CRLs
 dern machine keygen --out machine.key
 dern machine bundle api-prod --to dern-machine:... --ttl 1h --out bundle.json
-dern machine crl --ttl 1h --out crl.json
+dern machine crl --ttl 7d --out crl.json            # signed by the root: verify a recovery credential
 dern machine run --key machine.key --bundle bundle.json --trust "$(dern anchor)" --crl crl.json -- ./server
+# --crl is required (or --no-revocation-check); revocations it lists stay in the machine state
 ```
 
 ### 6. Enterprise Governance: Travel Mode, Audit Log, Shamir & Workloads
@@ -364,6 +373,7 @@ dern audit-log append Team itemAccessed --target item-1 --meta client=cli
 dern audit-log verify Team
 dern audit-log list Team --limit 20
 dern audit-log export Team --out-file audit.jsonl
+dern audit-log reset-head Team                  # accept the log after a reported deletion
 
 
 # OIDC workload identity federation & Kubernetes External Secrets
@@ -391,14 +401,19 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 
 `projects/dern` contains:
 
-- `crates/*` — the 11 Rust workspace crates (MSRV 1.91, edition 2024,
-  `unsafe_code = "forbid"`, except `dern-cue-bridge` and `dern-mobile` where
-  `unsafe_code = "deny"` confines FFI/UniFFI scaffolding).
+- `crates/*` — the 11 Rust workspace crates (MSRV 1.100, edition 2024,
+  `unsafe_code = "forbid"`, except `dern-mobile` where `unsafe_code = "deny"`
+  confines UniFFI scaffolding).
 - `apps/desktop` — Tauri v2 desktop app (`src-tauri/` + Vite/React UI;
   see [apps/desktop/README.md](apps/desktop/README.md)).
 - `apps/extension` — Manifest V3 Chromium/Firefox browser extension.
-- `apps/flutter` — Multi-platform Flutter app (Web via `CompanionBridgeServer`,
-  Android & iOS via `MethodChannelBridge` + `dern-mobile`).
+- `apps/android` — Gradle build whose `:platform` library holds the Android
+  Kotlin every Android app shares: autofill, the credential provider, the
+  Keystore, the clipboard, auto-lock, the OAuth keep-alive and recovery.
+- `apps/flutter` — Flutter app for Android & iOS via `MethodChannelBridge` +
+  `dern-mobile`, being replaced by native clients. There is no Flutter web
+  client. Its Android app builds `apps/android/platform` and keeps only its
+  Flutter shell.
 - `ios/` — iOS SwiftUI app, `DernKit`, and `DernCredentialProvider`.
 - `lexicons/`, `specs/`, `fuzz/`, `devnet/`, `scripts/`, `flake.nix`,
   `env.cue`, `deny.toml`.
@@ -433,6 +448,41 @@ cargo deny check advisories sources licenses    # or: cuenv task deny
 (cd apps/extension && npm install && npm run check)  # typecheck, vitest run, builds dist/chrome & dist/firefox
 ```
 
+### Shared Android Kotlin (`apps/android`)
+
+The security-critical Android code lives once, in `apps/android/platform`.
+The Flutter Android app includes that module; no Kotlin source exists in
+both trees (`scripts/android-single-copy.test.mjs` checks it in CI).
+
+```sh
+scripts/android.sh [--release] [--abis arm64-v8a]   # dern-mobile for Android + Kotlin bindings into apps/android/platform
+(cd apps/android && ./gradlew testDebugUnitTest lintDebug)   # JVM security tests and lint
+cuenv task android                              # both, plus the signing-pin and single-copy checks
+```
+
+Without the generated bindings, `:platform` compiles its stub sources.
+
+Google Play gets the native app. The `playRelease` workflow runs
+`scripts/publish-play.sh` on every push to `main` that touches the app and
+publishes to the internal testing track; a manual run picks the track and status. It builds `dern-mobile` with the release profile
+for `arm64-v8a` and `armeabi-v7a` and runs `./gradlew :app:bundleRelease`. It
+checks the bundle with `scripts/android-verify-bundle.sh`: every ABI has
+`libdern_mobile.so`, every library uses 16 KB pages, the permissions and
+backup and cleartext settings are right, the real bindings are compiled in,
+and the bundle is signed by exactly the upload key, whose certificate it reads
+from the upload keystore. Then `scripts/publish-play.mjs` uploads it. The
+uploader refuses a `versionCode` that is not above the highest one Play has
+seen. The `versionCode` is the workflow's run number plus 100, which continues
+from the Flutter releases. With `mode: validate-only` (manual runs only), it
+validates the Play edit and deletes it without committing.
+
+```sh
+scripts/android.sh --release --abis arm64-v8a,armeabi-v7a
+(cd apps/android && ./gradlew -Pdern.buildNumber=<n> :app:bundleRelease)   # local release builds fall back to the debug key
+DERN_KEYSTORE_PATH=<upload.jks> DERN_KEYSTORE_PASSWORD=<password> DERN_KEY_ALIAS=<alias> \
+  scripts/android-verify-bundle.sh apps/android/app/build/outputs/bundle/release/app-release.aab
+```
+
 ### Flutter (`apps/flutter`)
 
 On Android, use a build with `--with-rust-android` and select Dern as the
@@ -443,10 +493,30 @@ On checkout forms, select a saved card or an identity for contact details.
 For an unrecognised text field, use Android’s **Autofill** action and pick
 the exact field to fill after choosing or creating an item.
 
+After a vault has synced once, Android can open its verified local copy and
+save editor and autofill changes to the encrypted outbox without a connection.
+The cloud icon counts changes still on this device. Tap it to retry, or open
+**Settings → Devices & Sync** to inspect pending changes and conflicts. Keep the app installed
+and its data intact until sync completes. Other devices and account recovery
+cannot retrieve a change that has only been saved locally.
+
+Dern retries while unlocked and resumes on unlock. Publication checks current
+membership, key rotation and the original item version. Conflicting drafts
+stay in the outbox. Shared links must be edited in the source vault. Opening
+a new vault, changing membership and registering passkeys still require the
+network.
+
+Sync reuses unchanged writer revisions. For this account's changed repository
+it requests paginated `com.atproto.space.listRepoOps` changes, including the
+last verified commit as a continuity check. It falls back to listing records
+when the checkpoint is missing, the head moves, or delta reads are unavailable.
+Other writers' changed repositories still use full listings. Both paths verify
+the resulting snapshot before saving its cursor.
+
 ```sh
-scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, release Web CSP build
+scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, Web build (compile check only; Flutter web is unsupported)
 scripts/flutter.sh apk [--with-rust-android]    # Android APK (optionally bundles dern-mobile UniFFI)
-scripts/flutter.sh aab --with-rust-android      # Android release App Bundle for Google Play (arm64-v8a, armeabi-v7a)
+scripts/flutter.sh aab --with-rust-android      # Android release App Bundle (arm64-v8a, armeabi-v7a); Play now ships the native app
 scripts/flutter.sh ios [--with-rust-ios]        # macOS: iOS Runner build (optionally bundles DernMobileFFI)
 ```
 
@@ -463,13 +533,13 @@ scripts/ios.sh --bindings-only                  # Linux/macOS: regenerate ios/Ge
 ```sh
 scripts/quint.sh 10000                          # Quint models (run mode, 10k traces/property; or: cuenv task quint)
 scripts/quint.sh --verify 10000                 # simulation + Apalache bounded model checking (needs Java)
-scripts/fuzz.sh 120                             # fuzz all 8 targets (parsers, pairing, bundle, view, items, cert, store, atproto)
+scripts/fuzz.sh 120                             # fuzz all 9 targets (parsers, pairing, bundle, view, items, cert, store, atproto, session)
 cuenv task devnet                               # starts local PLC + 2 PDSes, runs devnet tests, e2e.sh, oauth-e2e.mjs
 ```
 
 ## Known Gaps
 
-- **External cryptographic audit:** the protocol, FFI bridge and client apps
+- **External cryptographic audit:** the protocol, CUE evaluation and client apps
   have undergone internal review, property testing, fuzzing and Quint formal
   modelling, not an external third-party cryptographic audit.
 - **OAuth loopback sessions:** loopback OAuth grants expire after two weeks,

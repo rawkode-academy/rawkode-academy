@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cert::{VerifiedAccount, VerifiedDevice};
 use crate::item::{self, CONFIG_ITEM_ID, CONTACTS_ITEM_ID, INDEX_ITEM_ID, ItemPlaintext, ItemType};
-use crate::keys::{DeviceId, LocalIdentity};
+use crate::keys::{DeviceId, DeviceKind, LocalIdentity};
 use crate::membership::{MembershipLog, Role};
 use crate::nsid;
 use crate::ports::{ItemMark, VaultSnapshot};
@@ -69,6 +69,9 @@ pub struct VaultView {
     /// Latest version of every item, deleted, trashed and archived ones included, by item id.
     pub latest: BTreeMap<String, ViewItem>,
     /// All verified, decryptable historical versions per item id, sorted ascending by `(version, epoch, digest)`.
+    /// Versions whose author can no longer write (a since-revoked device, or a
+    /// removed or expired member) appear only if this device accepted them
+    /// before or a later trusted version builds on them.
     pub history: BTreeMap<String, Vec<ViewItem>>,
     /// Competing concurrent versions at the winning height per item id (excluding the winner in `latest`).
     pub conflicts: BTreeMap<String, Vec<ViewItem>>,
@@ -82,6 +85,10 @@ pub struct VaultView {
     pub revocation_alerts: Vec<RevocationAlert>,
     /// Problems that were skipped rather than fatal.
     pub warnings: Vec<String>,
+    /// Writers whose repository could not be fetched when the vault was
+    /// opened for a key rotation. Their items may be missing or stale, so a
+    /// rotation may remove them but must not keep them as members.
+    pub unsynced: BTreeSet<String>,
 }
 
 fn is_hidden_internal(kind: &ItemType) -> bool {
@@ -109,10 +116,16 @@ impl VaultView {
         })
     }
 
-    fn is_owner_authored(&self, item: &ViewItem) -> bool {
-        self.log
-            .role_during(&item.record.author.did, item.record.epoch)
-            == Some(Role::Owner)
+    /// Whether an owner chose `item`'s content: an owner wrote this
+    /// version, and it is not a non-owner's version an owner re-encrypted
+    /// in a key rotation.
+    #[must_use]
+    pub fn is_owner_authored(&self, item: &ViewItem) -> bool {
+        item.plaintext.origin.is_none()
+            && self
+                .log
+                .role_during(&item.record.author.did, item.record.epoch)
+                == Some(Role::Owner)
     }
 
     fn outranks(&self, candidate: &ViewItem, existing: &ViewItem) -> bool {
@@ -533,7 +546,16 @@ struct Authentic<'a> {
     repo: &'a str,
     rec: &'a ItemRecord,
     digest: [u8; 32],
-    active: bool,
+    /// Whether its author can no longer write here: a since-revoked device,
+    /// or an account that is no longer a writer in the current epoch or whose
+    /// grant has expired by this device's clock. Such an author still holds
+    /// the keys of the epochs it saw and signs its own createdAt, so it can
+    /// add versions that look as old as its genuine ones. Its versions stay
+    /// links in the chain, but enter history only when this device accepted
+    /// them before or a later trusted version builds on them.
+    needs_endorsement: bool,
+    /// Whether a full device, not a machine, signed it.
+    full_device: bool,
 }
 
 fn authenticate<'a>(
@@ -542,6 +564,7 @@ fn authenticate<'a>(
     log: &MembershipLog,
     accounts: &BTreeMap<String, VerifiedAccount>,
     mark: Option<&ItemMark>,
+    now: u64,
 ) -> Result<Authentic<'a>> {
     if rec.author.did != repo {
         return Err(Error::Protocol("stored outside its author's repo".into()));
@@ -589,11 +612,19 @@ fn authenticate<'a>(
             }
         }
     }
+    let current_epoch = log.epoch();
+    let writes_now = log
+        .role_during(&rec.author.did, current_epoch)
+        .is_some_and(Role::can_write)
+        && log
+            .expiry_during(&rec.author.did, current_epoch)
+            .is_none_or(|exp| exp > now);
     Ok(Authentic {
         repo,
         rec,
         digest,
-        active: account.devices.contains_key(&rec.author.device),
+        needs_endorsement: !writes_now || !account.devices.contains_key(&rec.author.device),
+        full_device: device.kind == DeviceKind::Full,
     })
 }
 
@@ -603,6 +634,8 @@ fn validate_item_plaintext(
     is_owner: bool,
     warnings: &mut Vec<String>,
 ) -> bool {
+    // A non-owner's content re-encrypted by an owner is still theirs.
+    let is_owner = is_owner && plaintext.origin.is_none();
     if matches!(
         plaintext.kind.as_str(),
         ItemType::CONFIG | ItemType::CONTACTS | ItemType::INDEX
@@ -611,6 +644,22 @@ fn validate_item_plaintext(
         warnings.push(format!(
             "{} from non-owner {} ignored",
             plaintext.kind.as_str(),
+            a.rec.author.did
+        ));
+        return false;
+    }
+    // Contact pins and the account index (Travel Mode policy) set trust, so
+    // only a person's full device may write them, never a machine that was
+    // given the owner's Personal vault.
+    if matches!(
+        plaintext.kind.as_str(),
+        ItemType::CONTACTS | ItemType::INDEX
+    ) && !a.full_device
+    {
+        warnings.push(format!(
+            "{} from machine device {} of {} ignored",
+            plaintext.kind.as_str(),
+            a.rec.author.device,
             a.rec.author.did
         ));
         return false;
@@ -671,6 +720,19 @@ fn validate_item_plaintext(
         warnings.push(format!("item {} has unknown internal type", a.rec.item_id));
         return false;
     }
+    // Uploads check attachment names, but a member's modified client can
+    // sign any name, and readers save downloads under it.
+    if plaintext
+        .attachments
+        .iter()
+        .any(|att| item::validate_attachment_meta(&att.filename, &att.mime_type).is_err())
+    {
+        warnings.push(format!(
+            "item {} v{} from {} has an invalid attachment name or type",
+            a.rec.item_id, a.rec.version, a.rec.author.did
+        ));
+        return false;
+    }
     true
 }
 
@@ -678,6 +740,36 @@ struct ItemResolution {
     latest: Option<ViewItem>,
     history: Vec<ViewItem>,
     conflicts: Vec<ViewItem>,
+}
+
+/// The digests of the chained versions that may enter history.
+///
+/// A version whose author can no longer write (see
+/// `Authentic::needs_endorsement`) may have been signed after it lost
+/// access, with a createdAt from before. Nothing in the record tells it
+/// apart from a genuine one, but honest writers build only on versions they
+/// trusted, so a genuine one has a trusted successor (an edit, a deletion or
+/// a rotation's re-encryption), and one added afterwards does not. Trust
+/// flows from each trusted version to its predecessor, from the highest
+/// version down.
+fn trusted_versions(chained: &[&Authentic<'_>], mark: Option<&ItemMark>) -> BTreeSet<[u8; 32]> {
+    let mut endorsed: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut trusted: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut descending = chained.to_vec();
+    descending.sort_by_key(|a| Reverse(a.rec.version));
+    for a in descending {
+        let seen = mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest);
+        if a.needs_endorsement && !seen && !endorsed.contains(&a.digest) {
+            continue;
+        }
+        trusted.insert(a.digest);
+        if let Some(prev) = a.rec.prev.as_ref()
+            && let Ok(prev) = <[u8; 32]>::try_from(prev.as_slice())
+        {
+            endorsed.insert(prev);
+        }
+    }
+    trusted
 }
 
 /// Resolves the live version, verified history, and any active concurrent write
@@ -711,6 +803,13 @@ fn resolve_item(
             ));
             continue;
         }
+        if (a.rec.item_id == CONTACTS_ITEM_ID || a.rec.item_id == INDEX_ITEM_ID) && !a.full_device {
+            warnings.push(format!(
+                "item {} from machine device {} of {} ignored",
+                a.rec.item_id, a.rec.author.device, a.rec.author.did
+            ));
+            continue;
+        }
         let seen = mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest);
         let ok = seen
             || match (a.rec.version, &a.rec.prev) {
@@ -733,11 +832,16 @@ fn resolve_item(
         }
     }
 
+    let trusted = trusted_versions(&chained, mark);
+
     let current_epoch = log.epoch();
     let mut history: Vec<ViewItem> = Vec::new();
     for a in chained {
-        let seen = mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest);
-        if a.rec.epoch == current_epoch && !a.active && !seen {
+        if !trusted.contains(&a.digest) {
+            warnings.push(format!(
+                "item {} v{} from {}: its author can no longer write and no trusted version builds on it",
+                a.rec.item_id, a.rec.version, a.repo
+            ));
             continue;
         }
         let Some(key) = keys.get(&a.rec.epoch) else {
@@ -924,7 +1028,7 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
     let mut by_item: BTreeMap<&str, Vec<Authentic<'_>>> = BTreeMap::new();
     for (repo, rec) in &items {
         let mark = ctx.item_high_water.get(rec.item_id.as_str());
-        match authenticate(repo, rec, &log, ctx.accounts, mark) {
+        match authenticate(repo, rec, &log, ctx.accounts, mark, ctx.now) {
             Ok(a) => by_item.entry(rec.item_id.as_str()).or_default().push(a),
             Err(e) => warnings.push(format!(
                 "item {} v{} from {repo}: {e}",
@@ -972,6 +1076,7 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
         expired_grants,
         revocation_alerts,
         warnings,
+        unsynced: BTreeSet::new(),
     })
 }
 
@@ -1388,6 +1493,294 @@ mod tests {
             resolved_view.item("github").unwrap().plaintext.fields["password"],
             "pw3-resolved"
         );
+    }
+
+    #[test]
+    fn a_revoked_device_cannot_add_history_in_an_earlier_epoch() {
+        let tv = setup_test_vault();
+        let mut pt_v1 = ItemPlaintext::new("github", ItemType::parse("#Login").unwrap());
+        pt_v1.fields.insert("password".into(), "pw1".into());
+        let r1 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (1, &tv.key1),
+            (1, None),
+            &pt_v1,
+        );
+        let r2 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (2, &tv.key2),
+            (2, Some(r1.digest())),
+            &pt_v1,
+        );
+        // After the rotation to epoch 2, Bob's stolen device signs a version
+        // under the epoch 1 key it kept, chained to the current version.
+        let mut rogue_pt = pt_v1.clone();
+        rogue_pt.fields.insert("password".into(), "pw-rogue".into());
+        let rogue = item::seal(
+            &SealItem {
+                vault: &tv.vault_ref,
+                item_id: "item-1",
+                epoch: 1,
+                key: &tv.key1,
+                version: 3,
+                prev: Some(r2.digest()),
+                created_at: Some(1_003),
+                author: &AuthorRef {
+                    did: tv.bob.did.clone(),
+                    device: tv.bob_revoked_dev.id(),
+                },
+            },
+            tv.bob_revoked_dev.signer(),
+            &rogue_pt,
+        )
+        .unwrap();
+        let mut alice_records = tv.base_alice_records.clone();
+        alice_records.push(raw(
+            nsid::ITEM,
+            ItemRecord::rkey_for("item-1", 1),
+            to_value(&r1),
+        ));
+        alice_records.push(raw(
+            nsid::ITEM,
+            ItemRecord::rkey_for("item-1", 2),
+            to_value(&r2),
+        ));
+        let snap = VaultSnapshot {
+            vault: tv.vault_ref.clone(),
+            repos: vec![
+                RepoSnapshot {
+                    did: tv.alice.did.clone(),
+                    rev: None,
+                    records: alice_records,
+                },
+                RepoSnapshot {
+                    did: tv.bob.did.clone(),
+                    rev: None,
+                    records: vec![raw(
+                        nsid::ITEM,
+                        ItemRecord::rkey_for("item-1", 3),
+                        to_value(&rogue),
+                    )],
+                },
+            ],
+        };
+        let me = tv.alice.identity();
+        let view = build(
+            &snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+        let versions = view.item_versions("item-1");
+        assert_eq!(versions.len(), 2);
+        assert!(
+            versions
+                .iter()
+                .all(|v| v.record.author.device != tv.bob_revoked_dev.id())
+        );
+        assert_eq!(
+            view.item("github").unwrap().plaintext.fields["password"],
+            "pw1"
+        );
+    }
+
+    #[test]
+    fn a_machine_device_of_the_owner_cannot_write_contacts_or_the_index() {
+        let mut tv = setup_test_vault();
+        let machine = DeviceKeys::generate();
+        let alice_recs = cert::AccountRecords {
+            root: Some(cert::sign_root(&tv.alice.did, &tv.alice.acct, 1)),
+            root_rotations: vec![],
+            devices: vec![
+                cert::certify_device(
+                    &tv.alice.did,
+                    tv.alice.acct.root(),
+                    &tv.alice.dev.public(),
+                    "dev",
+                    DeviceKind::Full,
+                    1,
+                )
+                .unwrap(),
+                cert::certify_device(
+                    &tv.alice.did,
+                    tv.alice.acct.root(),
+                    &machine.public(),
+                    "ci",
+                    DeviceKind::Machine,
+                    1,
+                )
+                .unwrap(),
+            ],
+            revocations: vec![],
+        };
+        tv.accounts.insert(
+            tv.alice.did.clone(),
+            VerifiedAccount::verify(&tv.alice.did, &alice_recs, None, &BTreeSet::new()).unwrap(),
+        );
+        let by_machine = |item_id: &str, pt: &ItemPlaintext| {
+            item::seal(
+                &SealItem {
+                    vault: &tv.vault_ref,
+                    item_id,
+                    epoch: 2,
+                    key: &tv.key2,
+                    version: 1,
+                    prev: None,
+                    created_at: Some(1_001),
+                    author: &AuthorRef {
+                        did: tv.alice.did.clone(),
+                        device: machine.id(),
+                    },
+                },
+                machine.signer(),
+                pt,
+            )
+            .unwrap()
+        };
+        let mut index_pt = ItemPlaintext::new(".dern/index", ItemType::internal(ItemType::INDEX));
+        index_pt.fields.insert("version".into(), "1".into());
+        let mut contacts_pt =
+            ItemPlaintext::new(".dern/contacts", ItemType::internal(ItemType::CONTACTS));
+        contacts_pt
+            .fields
+            .insert("did:plc:mallory".into(), "planted".into());
+        let mut secret_pt = ItemPlaintext::new("deploy", ItemType::parse("#Secret").unwrap());
+        secret_pt.fields.insert("value".into(), "ok".into());
+
+        let mut records = tv.base_alice_records.clone();
+        for (id, pt) in [
+            (INDEX_ITEM_ID, &index_pt),
+            (CONTACTS_ITEM_ID, &contacts_pt),
+            ("other-contacts", &contacts_pt),
+            ("item-secret", &secret_pt),
+        ] {
+            records.push(raw(
+                nsid::ITEM,
+                ItemRecord::rkey_for(id, 1),
+                to_value(&by_machine(id, pt)),
+            ));
+        }
+        let snap = VaultSnapshot {
+            vault: tv.vault_ref.clone(),
+            repos: vec![RepoSnapshot {
+                did: tv.alice.did.clone(),
+                rev: None,
+                records,
+            }],
+        };
+        let me = tv.alice.identity();
+        let view = build(
+            &snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+        assert!(view.index_item().is_none());
+        assert!(view.contacts_item().is_none());
+        // Ordinary items from the machine are still accepted.
+        assert!(view.items().contains_key("deploy"));
+    }
+
+    #[test]
+    fn a_revoked_devices_version_that_others_built_on_stays_in_history() {
+        let tv = setup_test_vault();
+        let revoked_author = AuthorRef {
+            did: tv.bob.did.clone(),
+            device: tv.bob_revoked_dev.id(),
+        };
+        let mut pt_v1 = ItemPlaintext::new("github", ItemType::parse("#Login").unwrap());
+        pt_v1.fields.insert("password".into(), "pw1".into());
+        // Before it was revoked, Bob's old device wrote v1 and Alice built on it.
+        let r1 = item::seal(
+            &SealItem {
+                vault: &tv.vault_ref,
+                item_id: "item-1",
+                epoch: 1,
+                key: &tv.key1,
+                version: 1,
+                prev: None,
+                created_at: Some(1_001),
+                author: &revoked_author,
+            },
+            tv.bob_revoked_dev.signer(),
+            &pt_v1,
+        )
+        .unwrap();
+        let mut pt_v2 = pt_v1.clone();
+        pt_v2.fields.insert("password".into(), "pw2".into());
+        let r2 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (1, &tv.key1),
+            (2, Some(r1.digest())),
+            &pt_v2,
+        );
+        let r3 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (2, &tv.key2),
+            (3, Some(r2.digest())),
+            &pt_v2,
+        );
+        let mut alice_records = tv.base_alice_records.clone();
+        for (version, rec) in [(2, &r2), (3, &r3)] {
+            alice_records.push(raw(
+                nsid::ITEM,
+                ItemRecord::rkey_for("item-1", version),
+                to_value(rec),
+            ));
+        }
+        let snap = VaultSnapshot {
+            vault: tv.vault_ref.clone(),
+            repos: vec![
+                RepoSnapshot {
+                    did: tv.alice.did.clone(),
+                    rev: None,
+                    records: alice_records,
+                },
+                RepoSnapshot {
+                    did: tv.bob.did.clone(),
+                    rev: None,
+                    records: vec![raw(
+                        nsid::ITEM,
+                        ItemRecord::rkey_for("item-1", 1),
+                        to_value(&r1),
+                    )],
+                },
+            ],
+        };
+        let me = tv.alice.identity();
+        let view = build(
+            &snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+        let versions = view.item_versions("item-1");
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[0].plaintext.fields["password"], "pw1");
+        assert_eq!(versions[0].record.author.device, tv.bob_revoked_dev.id());
     }
 
     #[test]

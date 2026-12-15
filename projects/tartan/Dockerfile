@@ -14,8 +14,6 @@ ARG DEBIAN_RELEASE=trixie
 # Matches rust-toolchain.toml.
 ARG RUST_VERSION=1.100.1
 ARG NODE_VERSION=22
-# The CUE evaluator (the cuengine crate) builds a Go bridge, which needs Go 1.25 or newer.
-ARG GO_VERSION=1.26
 
 # ---- Rust toolchain: protoc and the well-known types for walgit, jq for extension packages ----
 FROM docker.io/library/rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS rust
@@ -33,7 +31,7 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	rustup target add wasm32-unknown-unknown \
-	&& for extension in issues kanban fixture; do \
+	&& for extension in issues kanban openspec reviews delivery fixture; do \
 		CARGO_TARGET_DIR=/tmp/target scripts/build-extension.sh "extensions/$extension" "/out/$extension" >/dev/null; \
 	done
 
@@ -50,12 +48,7 @@ RUN --mount=type=cache,target=/root/.npm \
 	&& test -f dist/index.html
 
 # ---- tartan and tt -----------------------------------------------------------------------------
-FROM docker.io/library/golang:${GO_VERSION}-${DEBIAN_RELEASE} AS go
-
 FROM rust AS tartan
-COPY --from=go /usr/local/go /usr/local/go
-ENV PATH="/usr/local/go/bin:${PATH}" \
-	GOTOOLCHAIN=local
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
@@ -102,11 +95,19 @@ RUN set -eu; \
 	tar xzf engine.tgz package/rivet-engine; \
 	install -D -m 0755 package/rivet-engine /out/rivet-engine
 
+# ---- Private loopback MCP adapter -------------------------------------------------------------
+FROM docker.io/library/node:24-${DEBIAN_RELEASE}-slim AS mcp
+WORKDIR /app
+COPY mcp/package*.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --omit=dev --no-audit --no-fund
+COPY mcp/server.js mcp/harness.js mcp/server.test.js ./
+RUN npm test
+
 # ---- The runtime -------------------------------------------------------------------------------
 # trixie's git is 2.47, which walgit needs on the server.
 FROM docker.io/library/debian:${DEBIAN_RELEASE}-slim AS runtime-base
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends ca-certificates curl git tini \
+	&& apt-get install -y --no-install-recommends ca-certificates curl git tini libstdc++6 \
 	&& rm -rf /var/lib/apt/lists/*
 
 FROM runtime-base
@@ -120,11 +121,14 @@ RUN useradd --system --uid 10001 --user-group --home-dir /var/lib/tartan --creat
 	&& mkdir -p /etc/tartan \
 	&& chown tartan:tartan /var/lib/tartan
 
+COPY --from=mcp /usr/local/bin/node /usr/local/bin/node
+COPY --from=mcp /app/node_modules /usr/share/tartan/mcp/node_modules
+COPY --from=mcp --chmod=0644 /app/package.json /app/server.js /usr/share/tartan/mcp/
 COPY --from=tartan /out/ /usr/local/bin/
 COPY --from=walgit /out/ /usr/local/bin/
 COPY --from=rivet /out/ /usr/local/bin/
 COPY --from=web /src/web/dist /usr/share/tartan/web
-COPY container/walgit.toml /usr/share/tartan/walgit.toml
+COPY container/ /usr/share/tartan/
 COPY --chmod=0755 container/tartan-container /usr/local/bin/tartan-container
 
 # Everything that must survive a restart is under /var/lib/tartan: the Rivet engine's data (every
@@ -133,6 +137,7 @@ COPY --chmod=0755 container/tartan-container /usr/local/bin/tartan-container
 ENV HOME=/var/lib/tartan \
 	TARTAN_LISTEN=0.0.0.0:8080 \
 	CUE_REGISTRY=127.0.0.1:8080+insecure \
+	TARTAN_CUENV_CACHE=/usr/share/tartan/provider-types \
 	TARTAN_WEB_DIR=/usr/share/tartan/web \
 	TARTAN_CONFIG=/etc/tartan/forge.cue \
 	TARTAN_STATE_DIR=/var/lib/tartan/state \
@@ -143,6 +148,8 @@ ENV HOME=/var/lib/tartan \
 	RUST_LOG=info
 
 USER tartan
+# Verify that the runtime user can load the adapter and its dependencies.
+RUN node --input-type=module -e 'import "/usr/share/tartan/mcp/server.js"'
 WORKDIR /var/lib/tartan
 VOLUME ["/var/lib/tartan"]
 EXPOSE 8080

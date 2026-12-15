@@ -108,6 +108,7 @@ fn token_request(create: &TokenCreateArgs) -> Result<TokenRequest> {
     Ok(TokenRequest {
         name: create.name.clone(),
         scopes,
+        tool_grant: None,
         repos: create.repos.clone(),
         expires_in_days: create.expires_in_days,
     })

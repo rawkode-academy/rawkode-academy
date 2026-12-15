@@ -338,7 +338,22 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      // Off by default: no domain leaves the device until the user opts in.
+      expect(themeCtrl.showWebsiteIcons, isFalse);
+      expect(
+        find.byKey(const Key('dern_domain_monogram_example.org')),
+        findsNothing,
+      );
+
+      // Toggle on website favicons in AppearanceScreen.
+      await tester.ensureVisible(
+        find.byKey(const Key('appearance_website_icons_switch')),
+      );
+      await tester.tap(find.byKey(const Key('appearance_website_icons_switch')));
+      await tester.pumpAndSettle();
+
       // Enabled: shows deterministic domain monogram badge in tests (0 network I/O).
+      expect(themeCtrl.showWebsiteIcons, isTrue);
       expect(
         find.byKey(const Key('dern_domain_monogram_example.org')),
         findsOneWidget,
@@ -483,6 +498,102 @@ void main() {
       expect(
         ctrl.allActiveItems.any((i) => i.name == 'GitLab Work'),
         isTrue,
+      );
+    });
+
+    testWidgets('ImportExportScreen shows an error instead of throwing for a .dern-backup in the Preview Sandbox',
+        (tester) async {
+      final ctrl = DernController(
+        bridge: PreviewBridge(),
+        importFilePicker: ({extensions = const <String>[]}) async => PickedImportFile(
+          filename: 'vault.dern-backup',
+          bytes: Uint8List.fromList(utf8.encode('{"format":"dern-backup"}')),
+        ),
+      );
+      await ctrl.enterPreviewSandbox(unlockImmediately: true);
+
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        ctrl.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: ImportExportScreen(controller: ctrl)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.byKey(const Key('import_pick_any_file_btn')));
+      await tester.tap(find.byKey(const Key('import_pick_any_file_btn')));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('Preview dry-run'));
+      await tester.tap(find.text('Preview dry-run'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(ctrl.error, contains('.dern-backup'));
+      expect(find.byKey(const Key('import_preview_card')), findsNothing);
+
+      ctrl.dismissError();
+      await tester.ensureVisible(find.byKey(const Key('import_apply_btn')));
+      await tester.tap(find.byKey(const Key('import_apply_btn')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(ctrl.error, contains('.dern-backup'));
+    });
+
+    test('item header icons use only URL bindings, never host or adminUrl fields', () {
+      const item = ItemDetail(
+        itemId: 'item_database',
+        name: 'Production database',
+        kind: '#Database',
+        vault: 'vault',
+        version: 1,
+        fields: <ItemField>[
+          ItemField(key: 'host', value: 'prod-db.corp.example.com'),
+          ItemField(key: 'adminUrl', value: 'https://admin.corp.example.com'),
+          ItemField(key: 'url', value: 'https://internal.example.com'),
+        ],
+        urls: <UrlBindingEntry>[UrlBindingEntry(url: 'https://example.org/login')],
+      );
+      expect(itemIconUrls(item), <String>['https://example.org/login']);
+    });
+
+    testWidgets('website icons never fetch from the item host directly', (tester) async {
+      List<String> requestedUrls() => tester
+          .widgetList<Image>(find.byType(Image))
+          .map((image) => image.image)
+          .whereType<NetworkImage>()
+          .map((image) => image.url)
+          .toList();
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: DernItemIcon(
+              kind: '#Login',
+              name: 'Shared login',
+              urls: <String>['https://10.0.0.1.nip.io/login'],
+              showWebsiteIcons: true,
+              disableNetworkForTest: false,
+            ),
+          ),
+        ),
+      );
+      expect(requestedUrls(), isNotEmpty);
+
+      // The test HTTP client fails every request, so the favicon service
+      // errors and the icon falls back without a direct fetch.
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 200)));
+      await tester.pump();
+
+      for (final url in requestedUrls()) {
+        expect(url, startsWith('https://www.google.com/s2/favicons?'));
+      }
+      expect(
+        requestedUrls().where((url) => Uri.parse(url).host == '10.0.0.1.nip.io'),
+        isEmpty,
       );
     });
   });

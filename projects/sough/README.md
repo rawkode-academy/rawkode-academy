@@ -13,6 +13,10 @@ time, saved references, playback queue, and listener preferences to a personal
   requiring an account; sign in with an ATProto handle at any time to sync
   your library across devices via your PDS personal space
   (`at:space/<did>/academy.rawkode.sough.library/library`).
+- **Discover feeds:** On Today, Episodes or Library, tap the search icon to
+  browse suggested Linux and cloud-native sources. Tap a source for up to six
+  recent stories, then **Subscribe** to add it. Previews fetch directly from
+  the publisher and do not change your library or sync to your PDS.
 - **OPML import & export:** Preview OPML 1.0/2.0 outlines (nested folders,
   podcast hints, duplicate detection) before importing, and export your library
   back to standard OPML 2.0 XML.
@@ -25,14 +29,14 @@ time, saved references, playback queue, and listener preferences to a personal
   curated fallback and developer themes (Sough, Catppuccin, Rosé Pine, Nord,
   Tokyo Night, Gruvbox, Dracula, Solarized, Everforest).
 
+The Android app is native Kotlin and Compose over the same Rust engine; see [apps/android](apps/android/README.md). There is no Flutter app.
+
 ## Architecture
 
 ```text
-           ┌───────── apps/flutter (Material You UI · Android Auto Media3) ─────────┐
-           └───────────────────┬───────────────────────────────┬────────────────────┘
-                               │                               │
-                    MethodChannel / EventChannel       Android MediaLibraryService
-                               │                       (ExoPlayer + Car Browse)
+           ┌───── apps/android (Compose UI · Android Auto Media3) ─────┐
+           └──────────────────────────┬────────────────────────────────┘
+                                      │ UniFFI (Kotlin)
                     ┌──────────▼──────────┐                    │
                     │    sough-mobile     │◄───────────────────┘
                     │ UniFFI `SoughClient`│
@@ -148,12 +152,14 @@ Use the same operator configuration each time. CI does not apply this stack.
    Google Play services resolves the client from this identity. No client
    secret, API key or refresh token belongs in Sough.
 3. For a controlled test, from this directory run
-   `SOUGH_NOTEBOOK_PROJECT=my-project-id scripts/flutter.sh apk --with-rust-android`
+   `gradle -p apps/android -Psough.notebookProject=my-project-id assembleDebug`
    using the provisioned project ID. Verify consent and quota access before
    enabling distribution. When ready, change `_notebookBuild` from `"preview"`
    to `"configured"` in `infrastructure.cue` and regenerate workflows with
-   `cuenv sync ci -p projects/sough` from the repository root. Both the APK
-   and Play bundle then receive the project ID from the same CUE setting.
+   `cuenv sync ci -p projects/sough` from the repository root. The Play build
+   then receives the project ID from the same CUE setting
+   (`SOUGH_NOTEBOOK_PROJECT`). Leave it unset for public builds until OAuth
+   and quota access are verified.
 
 ## Audio briefings on Android
 
@@ -287,14 +293,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-### Flutter, Android APK & App Bundle
+### Android
 
 ```sh
-scripts/flutter.sh all                        # analyze, flutter test, web CSP bundle
-scripts/flutter.sh apk                        # Android debug APK (stub bridge + Media3/Auto)
-scripts/flutter.sh apk --with-rust-android    # Android APK bundling sough-mobile UniFFI
-scripts/flutter.sh aab --with-rust-android    # Android App Bundle (.aab) with Rust UniFFI
+scripts/check-compose.sh                      # Rust fixture, JVM tests and screenshots, debug APK
+gradle -p apps/android assembleDebug          # side-by-side preview (academy.rawkode.sough.compose)
 ```
+
+The Play bundle is built by `scripts/publish-play.sh` with `-Psough.release=true`.
 
 ### CI (`cuenv`) & Google Play Publishing
 
@@ -302,8 +308,8 @@ GitHub Actions workflows in `.github/workflows/sough-*.yml` are generated from
 [`env.cue`](env.cue) via `cuenv sync -A` from the repository root:
 
 - `pullRequest` / `default` / `devnet` / `advisories`: Rust formatting, Clippy, tests, devnet integration, and `cargo-deny`.
-- `flutter`: Runs `scripts/flutter.sh all` (analyze, widget tests, Web bundle) and builds `arm64-v8a` release APKs with bundled `sough-mobile` UniFFI bindings.
-- `playRelease`: Runs on pushes to `main` (touching Sough mobile/Rust paths) and via `workflow_dispatch` (track/status choice inputs). Signs a multi-ABI (`arm64-v8a`, `armeabi-v7a`) `.aab` and uploads it via [`scripts/publish-play.mjs`](scripts/publish-play.mjs).
+- `compose`: On pull requests, runs the Rust fixture and JVM tests, renders screenshots with Robolectric and builds the debug APK.
+- `playRelease`: Runs on pushes to `main` (touching Sough mobile/Rust paths) and via `workflow_dispatch` (track/status choice inputs). Builds the Compose app, signs a multi-ABI (`arm64-v8a`, `armeabi-v7a`) `.aab` and uploads (to the internal testing track by default) it via [`scripts/publish-play.mjs`](scripts/publish-play.mjs).
 
 To enable automated Google Play uploads:
 

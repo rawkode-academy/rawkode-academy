@@ -35,14 +35,14 @@ use dern_cue::core_types;
 use dern_import::{
     ApplyOptions, BackupOptions, ConflictReason, DotEnvMode, DuplicatePolicy, ExistingItemSummary,
     ImportError, ImportLimits, ImportSource, KdbxCredentials, PLAINTEXT_CLEANUP_REMINDER,
-    PLAINTEXT_EXPORT_WARNING, PlaintextExportFormat, ReauthConfirmation, WarningCode, apply_import,
-    build_preview, export_backup, export_engine_backup, export_plaintext_csv,
-    export_plaintext_csv_authorized, export_plaintext_json, export_plaintext_json_authorized,
-    import_1password_csv, import_1pux, import_1pux_with_limits, import_apple_passwords_csv,
-    import_backup, import_bitwarden_csv, import_bitwarden_json, import_browser_csv,
-    import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv,
-    import_json_secrets, import_kdbx, import_kdbx_with_limits, inspect_backup_header,
-    restore_engine_backup,
+    PLAINTEXT_EXPORT_WARNING, PlaintextCsvMode, PlaintextExportFormat, ReauthConfirmation,
+    WarningCode, apply_import, build_preview, export_backup, export_engine_backup,
+    export_plaintext_csv, export_plaintext_csv_authorized, export_plaintext_json,
+    export_plaintext_json_authorized, import_1password_csv, import_1pux, import_1pux_with_limits,
+    import_apple_passwords_csv, import_backup, import_bitwarden_csv, import_bitwarden_json,
+    import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv,
+    import_firefox_csv, import_json_secrets, import_kdbx, import_kdbx_with_limits,
+    inspect_backup_header, restore_engine_backup,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -680,6 +680,46 @@ fn onepux_rejects_zip_slip_symlinks_and_zip_bombs() {
 }
 
 #[test]
+fn onepux_multi_account_vault_names_drop_control_characters() {
+    let note = |uuid: &str| {
+        serde_json::json!({
+            "uuid": uuid,
+            "categoryUuid": "003",
+            "overview": { "title": "Note" },
+            "details": { "notesPlain": "hello" }
+        })
+    };
+    let export_data = serde_json::json!({
+        "accounts": [
+            {
+                "attrs": { "name": "\u{1b}[31mEvil\r\nCorp\u{0}", "accountName": "evil" },
+                "vaults": [{ "attrs": { "name": "Shared" }, "items": [note("a")] }]
+            },
+            {
+                "attrs": { "name": "\u{7}\u{1b}", "accountName": "Fallback\u{1b}" },
+                "vaults": [{ "attrs": { "name": "Team" }, "items": [note("b")] }]
+            }
+        ]
+    });
+    let mut zip_buf = Vec::new();
+    {
+        let mut w = ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("export.data", opts).unwrap();
+        w.write_all(serde_json::to_string(&export_data).unwrap().as_bytes())
+            .unwrap();
+        w.finish().unwrap();
+    }
+
+    let batch = import_1pux(&zip_buf).unwrap();
+    let names: Vec<&str> = batch.vaults.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["[31mEvilCorp / Shared", "Fallback / Team"]);
+    for name in names {
+        assert!(!name.chars().any(char::is_control), "{name:?}");
+    }
+}
+
+#[test]
 fn onepassword_csv_import() {
     let op_csv = "\
 Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes,Vault,Type
@@ -1261,6 +1301,15 @@ fn kdbx_rejects_header_and_kdf_dos_limits() {
         Err(ImportError::Security { .. })
     ));
 
+    // 3b. Memory and iterations each at their ceiling but with a combined cost
+    // above max_argon2_memory_iteration_product rejected before Argon2 runs.
+    let huge_cost_kdbx4 =
+        build_kdbx4_header_only_for_dos(TestKdbx4Kdf::Argon2id, 1_000, 1024 * 1024 * 1024u64, 2);
+    assert!(matches!(
+        import_kdbx(&huge_cost_kdbx4, &KdbxCredentials::with_password("pw")),
+        Err(ImportError::Security { .. })
+    ));
+
     // 4. Argon2 parallelism (lanes > 64 or 0) rejected before Argon2 runs.
     let huge_lanes_kdbx4 =
         build_kdbx4_header_only_for_dos(TestKdbx4Kdf::Argon2id, 1, 64 * 1024, 512);
@@ -1381,6 +1430,99 @@ fn kdbx_rejects_inner_payload_and_attachment_limits() {
 }
 
 #[test]
+fn kdbx_rejects_payloads_that_inflate_past_the_limit() {
+    const MIB: usize = 1024 * 1024;
+    let limits = ImportLimits {
+        max_total_decompressed_bytes: MIB as u64,
+        ..ImportLimits::default()
+    };
+    let password = composite_key(Some("pw"), None);
+    let inflated_past_limit = |result: Result<_, ImportError>| {
+        matches!(
+            result,
+            Err(ImportError::Security {
+                what: "kdbx decompressed size",
+                ..
+            })
+        )
+    };
+
+    // KDBX4: a few KiB of gzip that inflates to 4 MiB of inner payload.
+    let mut padded_payload = kdbx4_sample_inner_payload();
+    padded_payload.extend(std::iter::repeat_n(b' ', 4 * MIB));
+    let kdbx4_bomb = build_kdbx4_custom(
+        TestOuterCipher::ChaCha20,
+        true,
+        TestKdbx4Kdf::Argon2id,
+        1,
+        u64::from(Argon2Params::MIN_M_COST) * 1024,
+        1,
+        password,
+        padded_payload,
+    );
+    assert!(kdbx4_bomb.len() < 64 * 1024);
+    assert!(inflated_past_limit(import_kdbx_with_limits(
+        &kdbx4_bomb,
+        &KdbxCredentials::with_password("pw"),
+        &limits,
+    )));
+    // A wrong password is still reported as a wrong password.
+    assert!(matches!(
+        import_kdbx_with_limits(
+            &kdbx4_bomb,
+            &KdbxCredentials::with_password("wrong"),
+            &limits
+        ),
+        Err(ImportError::Decrypt(_))
+    ));
+    // Under the default limits the same file opens.
+    assert!(import_kdbx(&kdbx4_bomb, &KdbxCredentials::with_password("pw")).is_ok());
+
+    // KDBX3: an uncompressed payload whose Meta/Binaries entry inflates to
+    // 4 MiB, its base64 starting with a character reference.
+    let mut binary_gzip = GzEncoder::new(Vec::new(), Compression::default());
+    binary_gzip.write_all(&vec![0u8; 4 * MIB]).unwrap();
+    let binary_base64 = BASE64_STD.encode(binary_gzip.finish().unwrap());
+    let escaped_base64 = format!(
+        "&#{};{}",
+        u32::from(binary_base64.as_bytes()[0]),
+        &binary_base64[1..]
+    );
+    let root_uuid = BASE64_STD.encode([0xC1u8; 16]);
+    for cipher in [TestOuterCipher::Aes256Cbc, TestOuterCipher::TwofishCbc] {
+        let kdbx3_bomb = build_kdbx3_custom(
+            cipher,
+            false,
+            TestInnerCipher::Salsa20,
+            1,
+            password,
+            |_, _| {
+                format!(
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<KeePassFile>
+  <Meta>
+    <DatabaseName>Bomb</DatabaseName>
+    <Binaries>
+      <Binary ID="0" Compressed="True">
+        {escaped_base64}
+      </Binary>
+    </Binaries>
+  </Meta>
+  <Root><Group><UUID>{root_uuid}</UUID><Name>Bomb</Name></Group></Root>
+</KeePassFile>"#
+                )
+            },
+        );
+        assert!(kdbx3_bomb.len() < 64 * 1024);
+        assert!(inflated_past_limit(import_kdbx_with_limits(
+            &kdbx3_bomb,
+            &KdbxCredentials::with_password("pw"),
+            &limits,
+        )));
+    }
+}
+
+#[test]
 fn kdbx_rejects_malformed_variant_dictionary() {
     // Malformed VariantDictionary integer lengths rejected cleanly without panic.
     let mut bad_vd = Vec::new();
@@ -1496,7 +1638,15 @@ async fn preview_and_duplicate_policies() {
     .await
     .unwrap();
     let merged = engine.get_item(&personal, "GitHub").await.unwrap();
-    assert_eq!(merged.plaintext.fields["password"], "existing-pw");
+    // The newer export's password wins; the replaced one moves to the history.
+    assert_eq!(merged.plaintext.fields["password"], "incoming-pw");
+    assert!(
+        merged
+            .plaintext
+            .past_passwords
+            .iter()
+            .any(|p| p.value == "existing-pw")
+    );
     assert!(merged.plaintext.has_totp());
     assert!(merged.plaintext.favorite);
     assert_eq!(merged.plaintext.attachments.len(), 1);
@@ -1559,7 +1709,7 @@ async fn preview_and_duplicate_policies() {
             .unwrap()
             .plaintext
             .fields["password"],
-        "existing-pw"
+        "incoming-pw"
     );
     assert_eq!(
         engine
@@ -1642,7 +1792,7 @@ async fn dern_backup_round_trip_tamper_and_reauth_export() {
 
     let p2 = personal_vault_ref("did:plc:alice2");
     let restored_gh = target_engine.get_item(&p2, "GitHub").await.unwrap();
-    assert_eq!(restored_gh.plaintext.fields["password"], "existing-pw");
+    assert_eq!(restored_gh.plaintext.fields["password"], "incoming-pw");
     let (_, att_bytes) = target_engine
         .download_attachment(&p2, "GitHub", &restored_gh.plaintext.attachments[0].blob_id)
         .await
@@ -1658,7 +1808,7 @@ async fn dern_backup_round_trip_tamper_and_reauth_export() {
         Err(ImportError::ReauthRequired(_))
     ));
     let confirm = ReauthConfirmation::confirm(true, true, 1_700_000_000).unwrap();
-    let csv_out = export_plaintext_csv(&batch, &confirm).unwrap();
+    let csv_out = export_plaintext_csv(&batch, &confirm, PlaintextCsvMode::Exact).unwrap();
     assert_eq!(csv_out.format, PlaintextExportFormat::Csv);
     assert_eq!(csv_out.security_warning, PLAINTEXT_EXPORT_WARNING);
     assert!(csv_out.contents.contains("incoming-pw"));
@@ -1676,15 +1826,19 @@ async fn dern_authorized_plaintext_export_policy() {
         ExportAuthorization::new(ExportFormat::PlaintextCsv, true, issued_at, issued_at).unwrap();
     let json_auth =
         ExportAuthorization::new(ExportFormat::PlaintextJson, true, issued_at, issued_at).unwrap();
-    let auth_csv =
-        export_plaintext_csv_authorized(&batch, &csv_auth, issued_at + MAX_EXPORT_REAUTH_AGE_SECS)
-            .unwrap();
+    let auth_csv = export_plaintext_csv_authorized(
+        &batch,
+        &csv_auth,
+        issued_at + MAX_EXPORT_REAUTH_AGE_SECS,
+        PlaintextCsvMode::Exact,
+    )
+    .unwrap();
     assert!(auth_csv.contents.contains("incoming-pw"));
     let auth_json = export_plaintext_json_authorized(&batch, &json_auth, issued_at + 10).unwrap();
     assert!(auth_json.contents.contains("new-pw"));
 
     assert!(matches!(
-        export_plaintext_csv_authorized(&batch, &json_auth, issued_at),
+        export_plaintext_csv_authorized(&batch, &json_auth, issued_at, PlaintextCsvMode::Exact),
         Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
     ));
     assert!(matches!(
@@ -1696,6 +1850,7 @@ async fn dern_authorized_plaintext_export_policy() {
             &batch,
             &csv_auth,
             issued_at + MAX_EXPORT_REAUTH_AGE_SECS + 1,
+            PlaintextCsvMode::Exact,
         ),
         Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
     ));
@@ -3108,4 +3263,91 @@ async fn shared_target_requires_consent_and_rejects_membership_changes() {
             .written_items,
         1
     );
+}
+
+#[test]
+fn bitwarden_never_uri_is_not_copied_into_the_primary_url() {
+    let json = serde_json::json!({
+        "encrypted": false,
+        "items": [
+            {
+                "id": "never-first",
+                "type": 1,
+                "name": "Never First",
+                "login": {
+                    "uris": [
+                        { "match": 5, "uri": "https://intranet.example.com" },
+                        { "match": 1, "uri": "https://auth.example.com" }
+                    ],
+                    "username": "alice",
+                    "password": "pw"
+                }
+            },
+            {
+                "id": "never-only",
+                "type": 1,
+                "name": "Never Only",
+                "login": {
+                    "uris": [{ "match": 5, "uri": "https://intranet.example.com" }],
+                    "username": "alice",
+                    "password": "pw"
+                }
+            }
+        ]
+    });
+    let batch = import_bitwarden_json(&json.to_string()).unwrap();
+    let items = &batch.vaults[0].items;
+    let first = items
+        .iter()
+        .find(|i| i.plaintext.name == "Never First")
+        .unwrap();
+    assert_eq!(first.plaintext.fields["url"], "https://auth.example.com");
+    let only = items
+        .iter()
+        .find(|i| i.plaintext.name == "Never Only")
+        .unwrap();
+    assert!(!only.plaintext.fields.contains_key("url"));
+}
+
+#[test]
+fn onepux_never_url_is_not_copied_into_the_primary_url() {
+    let export_data = serde_json::json!({
+        "accounts": [{
+            "attrs": { "name": "Alice", "accountName": "Alice" },
+            "vaults": [{
+                "attrs": { "name": "Personal" },
+                "items": [{
+                    "uuid": "never-login",
+                    "categoryUuid": "001",
+                    "overview": {
+                        "title": "Intranet",
+                        "url": "https://intranet.example.com",
+                        "urls": [
+                            { "label": "", "url": "https://intranet.example.com", "mode": "never" }
+                        ]
+                    },
+                    "details": {
+                        "loginFields": [
+                            { "value": "alice", "designation": "username", "id": "username", "name": "username", "fieldType": "T" },
+                            { "value": "pw", "designation": "password", "id": "password", "name": "password", "fieldType": "P" }
+                        ]
+                    }
+                }]
+            }]
+        }]
+    });
+    let mut zip_buf = Vec::new();
+    {
+        let mut w = ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+        let opts = SimpleFileOptions::default();
+        w.start_file("export.attributes", opts).unwrap();
+        w.write_all(br#"{"version":3}"#).unwrap();
+        w.start_file("export.data", opts).unwrap();
+        w.write_all(export_data.to_string().as_bytes()).unwrap();
+        w.finish().unwrap();
+    }
+    let batch = import_1pux(&zip_buf).unwrap();
+    let item = &batch.vaults[0].items[0];
+    assert_eq!(item.plaintext.urls[0].mode, UrlMatchMode::Never);
+    assert!(!item.plaintext.fields.contains_key("url"));
 }

@@ -7,7 +7,6 @@
 //! configured with `projects` alone.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -51,6 +50,16 @@ pub struct Project {
     pub name: String,
     /// Its directory, relative to the repository root, `""` for the root itself.
     pub root: String,
+    /// Human-readable label, independent of the stable name.
+    #[serde(
+        default,
+        rename = "displayName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_name: Option<String>,
+    /// Optional group inherited from the cuenv package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// What discovery found: the projects, by name, and what kept other directories from being
@@ -97,31 +106,50 @@ fn discover_blocking(
     for (path, contents) in files.iter() {
         write(temp.path(), path, contents)?;
     }
-    let options = cuengine::ModuleEvalOptions {
-        recursive: true,
-        package_name: Some(CUENV_PACKAGE.to_owned()),
-        export_paths: vec!["name".to_owned()],
-        instance_failures: cuengine::InstanceFailures::Skip,
-        ..cuengine::ModuleEvalOptions::default()
-    };
-    let result = cuengine::evaluate_module(temp.path(), CUENV_PACKAGE, Some(&options))
-        .map_err(|error| classify(error.to_string()))?;
-    let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    use rscue_core::ValueView;
+    let mut named: BTreeMap<String, Vec<Project>> = BTreeMap::new();
     let mut problems = Vec::new();
     for dir in dirs {
-        let key = if dir.is_empty() { "." } else { dir.as_str() };
         let shown = if dir.is_empty() {
             "the root"
         } else {
             dir.as_str()
         };
-        match result.instances.get(key) {
-            None => problems.push(format!("{shown}: the package cuenv did not evaluate")),
-            Some(value) => match &value["name"] {
-                Value::String(name) if valid_project_name(name) => {
-                    named.entry(name.clone()).or_default().push(dir.clone());
+        let output = crate::evaluate_dir(&temp.path().join(dir), CUENV_PACKAGE);
+        match output {
+            Ok(output)
+                if output
+                    .value
+                    .lookup_field("name")
+                    .is_some_and(ValueView::is_bottom) =>
+            {
+                problems.push(format!("{shown}: the package cuenv did not evaluate"))
+            }
+            Err(e) => problems.push(format!("{shown}: {e}")),
+            Ok(output) => match output
+                .value
+                .lookup_field("name")
+                .and_then(ValueView::as_str)
+            {
+                Some(name) if valid_project_name(name) => {
+                    let label = |field: &str| {
+                        output
+                            .value
+                            .lookup_field(field)
+                            .map(|v| v.default_view().unwrap_or(v))
+                            .and_then(ValueView::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                    };
+                    named.entry(name.to_owned()).or_default().push(Project {
+                        name: name.to_owned(),
+                        root: dir.clone(),
+                        display_name: label("displayName"),
+                        group: label("group"),
+                    });
                 }
-                Value::String(name) => problems.push(format!(
+                Some(name) => problems.push(format!(
                     "{shown}: {name:?} is not a project name (lower-case letters, digits, \
                      '.', '_' and '-', starting with a letter or digit, at most 100)"
                 )),
@@ -131,15 +159,13 @@ fn discover_blocking(
         }
     }
     let mut projects = Vec::new();
-    for (name, roots) in named {
-        if let [root] = roots.as_slice() {
-            projects.push(Project {
-                name,
-                root: root.clone(),
-            });
+    for (name, mut entries) in named {
+        if entries.len() == 1 {
+            projects.append(&mut entries);
         } else {
-            let listed = roots
+            let listed = entries
                 .iter()
+                .map(|entry| &entry.root)
                 .map(|r| if r.is_empty() { "the root" } else { r.as_str() })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -234,8 +260,7 @@ fn evaluate_project_blocking(
         )?;
     }
     let target = temp.path().join(root);
-    let value = evaluate_module_package(temp.path(), Some(Path::new(&target)), PACKAGE, root)
-        .map_err(classify)?;
+    let value = evaluate_module_package(&target, PACKAGE).map_err(classify)?;
     check(value)
 }
 
@@ -260,7 +285,14 @@ mod tests {
         let found = discover(files(&[
             // A `#Base` root: no name.
             ("env.cue", "package cuenv\nenv: FOO: \"bar\"\n"),
-            ("apps/chat/env.cue", "package cuenv\nname: \"chat\"\n"),
+            (
+                "apps/env.cue",
+                "package cuenv\ngroup: *\"Applications\" | string\n",
+            ),
+            (
+                "apps/chat/env.cue",
+                "package cuenv\ndisplayName: \"Chat Room\"\nname: \"chat\"\n",
+            ),
             (
                 "apps/web/env.cue",
                 "package cuenv\n_suffix: \"site\"\nname: \"web-\\(_suffix)\"\n",
@@ -279,11 +311,15 @@ mod tests {
             vec![
                 Project {
                     name: "chat".into(),
-                    root: "apps/chat".into()
+                    root: "apps/chat".into(),
+                    display_name: Some("Chat Room".into()),
+                    group: Some("Applications".into()),
                 },
                 Project {
                     name: "web-site".into(),
-                    root: "apps/web".into()
+                    root: "apps/web".into(),
+                    display_name: None,
+                    group: Some("Applications".into()),
                 },
             ]
         );

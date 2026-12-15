@@ -13,7 +13,7 @@ use crate::actors::repo::{Reconciled, Repo, RepoNode};
 use crate::event_log::append;
 use crate::outbox::SubscriberSource;
 use crate::services::services;
-use crate::sql::{optional_text, param_text, text};
+use crate::sql::{integer, optional_text, param_optional_text, param_text, text};
 
 /// The projects table. A project that is gone keeps its row (`present` 0), so its
 /// installations are found again if it comes back under the same name. `discovery` records the
@@ -32,6 +32,120 @@ pub(crate) const PROJECTS_SCHEMA: &str = "
     );
 ";
 
+/// A directory-level problem needn't hide other projects. Keep a bounded summary for
+/// clients while the detailed diagnostics remain in the repository's activity log.
+fn report(problems: &[String]) -> Value {
+    let examples: Vec<String> = problems
+        .iter()
+        .take(5)
+        .map(|p| p.chars().take(320).collect())
+        .collect();
+    json!({"problemCount": problems.len(), "problems": examples})
+}
+
+/// Configuration can apply before the repository actor finishes scanning cuenv and
+/// reconciling project installations. Report the head checked, independently of the
+/// commit that produced the current map, including the zero-project case.
+pub(crate) async fn status(ctx: &Ctx<Repo>, applied: Option<&str>) -> Result<Value> {
+    let rows = ctx
+        .sql()
+        .query(
+            "SELECT h.sha, h.applied, d.sha, d.checked_sha, d.report,
+            (SELECT COUNT(*) FROM projects WHERE present = 1)
+         FROM config_head h LEFT JOIN project_discovery d ON h.id = d.id WHERE h.id = 1",
+            None,
+        )
+        .await?;
+    let Some(row) = rows.rows.first() else {
+        return Ok(Value::Null);
+    };
+    let commit = text(row, 0)?;
+    let map = optional_text(row, 2)?;
+    let checked = optional_text(row, 3)?;
+    let mut issues = report(&[]);
+    let state = if integer(row, 1)? == 0 {
+        "pending"
+    } else if checked.as_deref() == Some(&commit) {
+        if let Some(details) = optional_text(row, 4)? {
+            issues = serde_json::from_str(&details)?;
+        }
+        if issues["problemCount"] == 0 {
+            "ready"
+        } else {
+            "partial"
+        }
+    } else {
+        // Only look at the log for a head without a successful check. Older
+        // deployments did not store the checked head on cache hits.
+        let last = ctx.sql().query(
+            "SELECT data FROM _tartan_events WHERE type = 'projects.refused' ORDER BY seq DESC LIMIT 1",
+            None,
+        ).await?;
+        let refusal = last
+            .rows
+            .first()
+            .map(|r| -> Result<Value> { Ok(serde_json::from_str(&text(r, 0)?)?) })
+            .transpose()?;
+        if let Some(failure) = refusal.filter(|d| d["sha"] == commit) {
+            issues = report(&serde_json::from_value::<Vec<String>>(
+                failure["problems"].clone(),
+            )?);
+            "refused"
+        } else if applied != Some(commit.as_str()) {
+            "blocked"
+        } else {
+            "unknown"
+        }
+    };
+    Ok(json!({
+        "state": state,
+        "commit": commit,
+        "mapCommit": map,
+        "count": integer(row, 5)?,
+        "problemCount": issues["problemCount"],
+        "problems": issues["problems"],
+    }))
+}
+
+/// Cuengine timeouts left the head marked applied even though discovery never finished.
+/// Reopen only the current failed head after the evaluator upgrade. A successful discovery
+/// stores its SHA, and any new refusal supersedes the old timeout.
+pub(crate) async fn resume_timed_out_discovery(ctx: &Ctx<Repo>) -> Result<()> {
+    let rows = ctx
+        .sql()
+        .query(
+            "SELECT sha, (SELECT data FROM _tartan_events WHERE type = 'projects.refused'
+                      ORDER BY seq DESC LIMIT 1)
+         FROM config_head WHERE id = 1 AND applied = 1
+         AND NOT EXISTS (SELECT 1 FROM project_discovery WHERE sha = config_head.sha)",
+            None,
+        )
+        .await?;
+    if let Some(row) = rows.rows.first()
+        && let Some(data) = optional_text(row, 1)?
+    {
+        let sha = text(row, 0)?;
+        if timed_out(&sha, &serde_json::from_str(&data)?) {
+            ctx.sql()
+                .execute(
+                    "UPDATE config_head SET applied = 0 WHERE id = 1 AND sha = ?",
+                    Some(vec![param_text(sha)]),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+fn timed_out(sha: &str, data: &Value) -> bool {
+    data["sha"] == sha
+        && data["problems"][0].as_str().is_some_and(|reason| {
+            reason.starts_with(
+                "FFI operation failed in cue_eval_module: CUE evaluation timed out after ",
+            )
+        })
+}
+
 /// A project of the repository, with its enabled installations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInfo {
@@ -39,8 +153,21 @@ pub struct ProjectInfo {
     pub name: String,
     /// Its directory, relative to the repository root, `""` for the root.
     pub root: String,
+    /// Human-readable label, independent of the stable name.
+    #[serde(
+        default,
+        rename = "displayName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_name: Option<String>,
+    /// Optional group inherited from the cuenv package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// The commit it was found at.
     pub sha: String,
+    /// Open issues reported by enabled installations of this project.
+    #[serde(default)]
+    pub open_issues: u64,
     /// Its enabled installations.
     pub installations: Vec<InstallationInfo>,
 }
@@ -92,8 +219,10 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 /// Include projects with no enabled extensions. Keep the enabled check in the join so
 /// disabling the last installation never removes a project from the switcher.
 const PROJECTS: &str =
-    "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest
+    "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name,
+        COALESCE(c.count, 0)
     FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
+    LEFT JOIN _tartan_open_issues AS c ON c.child = i.installation_id
     WHERE p.present = 1";
 
 /// Rows are ordered first by project, then by extension as in `installations::list`.
@@ -108,12 +237,16 @@ fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>>
                     name,
                     root: text(row, 1)?,
                     sha: text(row, 2)?,
+                    display_name: optional_text(row, 7)?,
+                    group: optional_text(row, 8)?,
+                    open_issues: 0,
                     installations: Vec::new(),
                 });
                 projects.last_mut().expect("just inserted a project")
             }
         };
         if let Some(extension_id) = optional_text(row, 3)? {
+            project.open_issues += u64::try_from(integer(row, 9)?)?;
             project.installations.push(InstallationInfo {
                 project: project.name.clone(),
                 extension_id,
@@ -243,7 +376,10 @@ impl Repo {
         let digest = files.digest();
         let last = ctx
             .sql()
-            .query("SELECT digest FROM project_discovery WHERE id = 1", None)
+            .query(
+                "SELECT digest FROM project_discovery WHERE id = 1 AND report IS NOT NULL",
+                None,
+            )
             .await?;
         if last
             .rows
@@ -253,6 +389,13 @@ impl Repo {
             .as_deref()
             == Some(digest.as_str())
         {
+            // No CUE input changed. Preserve the map's provenance and any warnings.
+            ctx.sql()
+                .execute(
+                    "UPDATE project_discovery SET checked_sha = ? WHERE id = 1",
+                    Some(vec![param_text(sha)]),
+                )
+                .await?;
             return Ok(Reconciled::Done);
         }
         let discovered = match tartan_config::discover(files.clone()).await {
@@ -274,9 +417,16 @@ impl Repo {
             .collect();
         let before = present(ctx).await?;
         let change = graph_change(&before, &after);
-        self.record_graph(ctx, sha, &after, &change, &discovered.problems)
-            .await?;
+        self.record_graph(
+            ctx,
+            sha,
+            &discovered.projects,
+            &change,
+            &discovered.problems,
+        )
+        .await?;
 
+        let mut problems = discovered.problems;
         let target = |project: Option<ProjectRef>| InstallTarget {
             parent_id: node.parent_id.clone(),
             repo_id: self.id.clone(),
@@ -296,6 +446,7 @@ impl Repo {
                     return Ok(Reconciled::Later(error.to_string()));
                 }
                 Err(error) => {
+                    problems.push(format!("{}: {error}", project.name));
                     installations::refuse(
                         ctx,
                         &self.outbox,
@@ -319,7 +470,7 @@ impl Repo {
                     (id, wanted)
                 })
                 .collect();
-            installations::reconcile(
+            let installed = installations::reconcile(
                 ctx,
                 &self.outbox,
                 &self.source(),
@@ -331,6 +482,12 @@ impl Repo {
                 false,
             )
             .await?;
+            if !installed {
+                problems.push(format!(
+                    "{}: the forge refused the project's extension configuration",
+                    project.name
+                ));
+            }
         }
         // A project that is gone has its installations disabled, with their data kept.
         let present_names: BTreeSet<&str> = after.iter().map(|p| p.name.as_str()).collect();
@@ -357,13 +514,44 @@ impl Repo {
             )
             .await?;
         }
+        let summary = report(&problems);
+        let source = self.source();
+        let checked = sha.to_owned();
+        // Emit a completion event even if a display name was the only change.
+        // Do not fill the activity log of repositories that have no cuenv packages.
+        let event = (!after.is_empty() || !before.is_empty() || !problems.is_empty()).then(|| {
+            json!({
+                "sha": sha, "count": after.len(), "problemCount": problems.len(),
+            })
+        });
         ctx.sql()
-            .execute(
-                "INSERT INTO project_discovery (id, digest, sha) VALUES (1, ?, ?)
-                 ON CONFLICT (id) DO UPDATE SET digest = excluded.digest, sha = excluded.sha",
-                Some(vec![param_text(digest.as_str()), param_text(sha)]),
+            .transaction(
+                move |tx| async move {
+                    tx.execute(
+                        "INSERT INTO project_discovery (id, digest, sha, checked_sha, report)
+                 VALUES (1, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO UPDATE SET digest = excluded.digest, sha = excluded.sha,
+                    checked_sha = excluded.checked_sha, report = excluded.report",
+                        Some(vec![
+                            param_text(digest.as_str()),
+                            param_text(checked.as_str()),
+                            param_text(checked.as_str()),
+                            param_text(summary.to_string()),
+                        ]),
+                    )
+                    .await?;
+                    if let Some(data) = event {
+                        append(&tx, &source, "projects.indexed", data).await?;
+                    }
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("projects_indexed"),
+                    timeout: None,
+                },
             )
             .await?;
+        self.outbox.flush_later(ctx, SubscriberSource::Forge);
         Ok(Reconciled::Done)
     }
 
@@ -373,7 +561,7 @@ impl Repo {
         &self,
         ctx: &Ctx<Self>,
         sha: &str,
-        after: &[ProjectRef],
+        after: &[tartan_config::Project],
         change: &GraphChange,
         problems: &[String],
     ) -> Result<()> {
@@ -396,13 +584,16 @@ impl Repo {
                     tx.execute("UPDATE projects SET present = 0", None).await?;
                     for project in &after {
                         tx.execute(
-                            "INSERT INTO projects (name, root, sha, present) VALUES (?, ?, ?, 1)
+                            "INSERT INTO projects (name, root, sha, present, display_name, group_name) VALUES (?, ?, ?, 1, ?, ?)
                              ON CONFLICT (name) DO UPDATE SET root = excluded.root,
-                               sha = excluded.sha, present = 1",
+                               sha = excluded.sha, present = 1,
+                               display_name = excluded.display_name, group_name = excluded.group_name",
                             Some(vec![
                                 param_text(project.name.as_str()),
                                 param_text(project.root.as_str()),
                                 param_text(sha.as_str()),
+                                param_optional_text(project.display_name.clone()),
+                                param_optional_text(project.group.clone()),
                             ]),
                         )
                         .await?;
@@ -452,6 +643,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_reopens_a_timeout_for_the_current_head() {
+        let timeout = json!({"sha": "abc", "problems": ["FFI operation failed in cue_eval_module: CUE evaluation timed out after 60s for module /tmp/example"]});
+        assert!(timed_out("abc", &timeout));
+        assert!(!timed_out("def", &timeout));
+        assert!(!timed_out(
+            "abc",
+            &json!({"sha":"abc", "problems":["invalid module"]})
+        ));
+    }
+
+    #[test]
     fn joined_installations_stay_with_their_project() {
         use rivetkit::ColumnValue::{Null, Text};
 
@@ -464,6 +666,9 @@ mod tests {
                 Text(format!("id-{extension}")),
                 Text("v1".into()),
                 Text("digest".into()),
+                Text("API".into()),
+                Text("Services".into()),
+                rivetkit::ColumnValue::Integer(if extension == "issues" { 5 } else { 0 }),
             ]
         };
         let mut empty = row("site", "");
@@ -471,6 +676,11 @@ mod tests {
         let projects = project_rows(&[row("api", "issues"), row("api", "kanban"), empty])
             .expect("valid project rows");
         assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].display_name.as_deref(), Some("API"));
+        assert_eq!(projects[0].group.as_deref(), Some("Services"));
+        assert!(projects[1].group.is_none());
+        assert_eq!(projects[0].open_issues, 5);
+        assert_eq!(projects[1].open_issues, 0);
         assert_eq!(projects[0].installations.len(), 2);
         assert_eq!(projects[0].installations[0].extension_id, "issues");
         assert_eq!(projects[0].installations[1].installation_id, "id-kanban");

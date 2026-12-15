@@ -25,12 +25,7 @@ on:
     - projects/sough/Cargo.lock/**
     - projects/sough/Cargo.toml
     - projects/sough/Cargo.toml/**
-    - projects/sough/apps/flutter/android/**
-    - projects/sough/apps/flutter/lib/**
-    - projects/sough/apps/flutter/pubspec.lock
-    - projects/sough/apps/flutter/pubspec.lock/**
-    - projects/sough/apps/flutter/pubspec.yaml
-    - projects/sough/apps/flutter/pubspec.yaml/**
+    - projects/sough/apps/android/**
     - projects/sough/clippy.toml
     - projects/sough/clippy.toml/**
     - projects/sough/crates/**
@@ -44,8 +39,8 @@ on:
     - projects/sough/infrastructure.cue/**
     - projects/sough/rustfmt.toml
     - projects/sough/rustfmt.toml/**
-    - projects/sough/scripts/flutter.sh
-    - projects/sough/scripts/flutter.sh/**
+    - projects/sough/scripts/android-engine.sh
+    - projects/sough/scripts/android-engine.sh/**
     - projects/sough/scripts/publish-play.mjs
     - projects/sough/scripts/publish-play.mjs/**
     - projects/sough/scripts/publish-play.sh
@@ -90,7 +85,7 @@ jobs:
       with:
         fetch-depth: 2
     - name: Cache /nix on Namespace volume
-      uses: namespacelabs/nscloud-cache-action@v1
+      uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9
       with:
         cache: nix
     - name: Prepare Determinate receipt
@@ -103,7 +98,7 @@ jobs:
           fi
         fi
     - name: Install Determinate Nix
-      uses: DeterminateSystems/determinate-nix-action@v3
+      uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f
       with:
         extra-conf: accept-flake-config = true
     - name: Prune Determinate Nix receipt
@@ -124,7 +119,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.86.0"
+        cuenv_version="0.89.0"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi
@@ -199,7 +194,7 @@ jobs:
     - name: Cache Rust Android targets
       uses: Swatinem/rust-cache@v2
       with:
-        key: flutter-android
+        key: android
         workspaces: projects/sough
     - name: Install cargo-ndk
       run: PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" cargo install cargo-ndk --locked --version 4.1.2
@@ -228,12 +223,11 @@ jobs:
           echo "$(dirname "$sdkmanager_bin")"
           echo "$sdk_root/platform-tools"
         } >> "$GITHUB_PATH"
-    - name: Setup Flutter
-      uses: subosito/flutter-action@v2
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@v4
       with:
-        cache: true
-        channel: stable
-        flutter-version: 3.50.0
+        cache-disabled: true
+        gradle-version: 9.5.0
     - name: Pass Play release inputs
       run: |-
         {
@@ -264,4 +258,4 @@ jobs:
       with:
         if-no-files-found: warn
         name: sough-play-release-aab
-        path: projects/sough/apps/flutter/build/app/outputs/bundle/release/app-release.aab
+        path: projects/sough/apps/android/build/outputs/bundle/release/sough-native-release.aab

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "astro dev --host 127.0.0.1 --port 4323",
+    "dev": "astro dev --host localhost --port 4323",
     "build": "astro build",
     "check": "astro check",
     "d1:create": "bun x wrangler d1 create rawkode-academy-studio",
@@ -13,7 +13,7 @@
     "migrate": "bun x wrangler d1 migrations apply rawkode-academy-studio --remote",
     "test": "vitest run",
     "verify:live": "bun run scripts/verify-live.ts",
-    "preview": "astro preview --host 127.0.0.1 --port 4323"
+    "preview": "astro preview --host localhost --port 4323"
   },
   "dependencies": {
     "@astrojs/cloudflare": "^13.1.10",

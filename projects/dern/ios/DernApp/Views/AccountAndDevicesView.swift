@@ -32,7 +32,7 @@ struct AccountAndDevicesView: View {
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                         Button {
-                            ClipboardManager.shared.copy(anchor, sensitive: false)
+                            AppClipboard.manager.copy(anchor, sensitive: false)
                             model.noticeMessage = "Copied Trust Anchor"
                         } label: {
                             Label("Copy Trust Anchor", systemImage: "doc.on.doc")
@@ -45,8 +45,10 @@ struct AccountAndDevicesView: View {
                 } label: {
                     Label("Refresh PDS OAuth Session", systemImage: "arrow.clockwise.circle")
                 }
-                Button("Replace recovery passkeys", role: .destructive) { replacingPasskeys = true }
             }
+
+            RecoveryPasskeySection(model: model, replacingAll: $replacingPasskeys)
+                .id(model.account?.did)
 
             if model.accounts.count > 1 {
                 Section("Switch Account") {
@@ -227,9 +229,10 @@ struct AccountAndDevicesView: View {
                 PdsPurgeConfirmSheet(
                     summary: preview,
                     wipeLocal: true,
+                    asksForPassphrase: model.unlockMethod != .deviceKey,
                     busy: model.busy,
-                    onConfirm: { did in
-                        Task { await model.purgePdsAndReset(confirmDid: did) }
+                    onConfirm: { did, passphrase in
+                        Task { await model.purgePdsAndReset(confirmDid: did, passphrase: passphrase) }
                     },
                     onDismiss: { model.clearPdsPurgeState() }
                 )
@@ -247,6 +250,72 @@ struct AccountAndDevicesView: View {
 private struct RevokeSheetItem: Identifiable {
     let device: DeviceSummary
     var id: String { device.id }
+}
+
+private struct RecoveryPasskeySection: View {
+    @Bindable var model: DernAppModel
+    @Binding var replacingAll: Bool
+    @State private var action: RecoveryAction?
+    @State private var target: String?
+
+    var body: some View {
+        Section("Recovery passkeys") {
+            if let current = model.recoveryPasskeys {
+                Text("Any one passkey can recover your account. Test one to identify it.")
+                    .font(.footnote)
+                ForEach(current.handles, id: \.self) { handle in
+                    Menu {
+                        Button("Replace") { target = handle; action = .replace }
+                        Button("Remove", role: .destructive) { target = handle; action = .remove }
+                            .disabled(current.handles.count <= 1)
+                    } label: {
+                        HStack {
+                            Text("Passkey \(handle.prefix(10))")
+                            Spacer()
+                            if handle == model.testedRecoveryHandle {
+                                Label("Verified", systemImage: "checkmark.circle")
+                            }
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                }
+                Button("Add passkey") { target = nil; action = .add }
+                    .disabled(current.handles.count >= 8)
+                Button("Test passkey") {
+                    Task { await model.managePasskey(.test, revision: current.revision, target: nil) }
+                }
+            }
+            Button(model.recoveryPasskeys == nil ? "Manage recovery passkeys" : "Reload passkeys") {
+                Task { await model.loadRecoveryPasskeys() }
+            }
+            Button("Replace all recovery passkeys", role: .destructive) { replacingAll = true }
+        }
+        .disabled(model.busy)
+        .confirmationDialog(
+            target.map { "\(action == .remove ? "Remove" : "Replace") passkey \($0.prefix(10))?" }
+                ?? "Add a recovery passkey?",
+            isPresented: Binding(get: { action != nil }, set: { if !$0 { action = nil } }),
+            titleVisibility: .visible,
+            presenting: action
+        ) { choice in
+            if let current = model.recoveryPasskeys {
+                Button("Continue", role: choice == .add ? nil : .destructive) {
+                    let selected = target
+                    Task { await model.managePasskey(choice, revision: current.revision, target: selected) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { choice in
+            if choice == .add {
+                Text("Verify a current passkey, then save and verify an independent one. Either can recover your account.")
+            } else {
+                let verify = model.recoveryPasskeys?.handles.count == 1
+                    ? "Verify your current passkey." : "Verify each passkey you are keeping once, in any order."
+                let enrol = choice == .replace ? " Save and verify a replacement." : ""
+                Text("\(verify)\(enrol) Account and vault keys will rotate. Old copies may remain readable. Revoke lost devices separately.")
+            }
+        }
+    }
 }
 
 private struct AddDeviceSheet: View {
@@ -303,7 +372,7 @@ private struct AddDeviceSheet: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         Button {
-                            ClipboardManager.shared.copy(ticket, sensitive: true)
+                            AppClipboard.manager.copy(ticket, sensitive: true)
                             model.noticeMessage = "Copied ticket (clears in 60s)"
                         } label: {
                             Label("Copy Ticket", systemImage: "doc.on.doc")
@@ -368,10 +437,22 @@ private struct ChangeProtectionSheet: View {
     @State private var requireCurrentBiometry = false
     @State private var passphrase = ""
     @State private var confirm = ""
+    @State private var currentPassphrase = ""
+
+    /// A passphrase-sealed keyring needs its passphrase again before the
+    /// unlock method changes; a Secure Enclave one asks for Face ID instead.
+    private var needsCurrentPassphrase: Bool {
+        model.unlockMethod != .deviceKey
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                if needsCurrentPassphrase {
+                    Section("Current Passphrase") {
+                        SecureField("Current Local Passphrase", text: $currentPassphrase)
+                    }
+                }
                 if model.deviceAuthAvailable {
                     Picker("Protection", selection: $useEnclave) {
                         Text("Secure Enclave").tag(true)
@@ -396,16 +477,24 @@ private struct ChangeProtectionSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Apply") {
+                        let current = needsCurrentPassphrase ? currentPassphrase : nil
+                        currentPassphrase = ""
                         Task {
                             if model.deviceAuthAvailable && useEnclave {
-                                await model.switchToSecureEnclave(requireCurrentBiometry: requireCurrentBiometry)
+                                await model.switchToSecureEnclave(
+                                    requireCurrentBiometry: requireCurrentBiometry,
+                                    currentPassphrase: current
+                                )
                             } else {
-                                await model.switchToPassphrase(passphrase)
+                                await model.switchToPassphrase(passphrase, currentPassphrase: current)
                             }
                             dismiss()
                         }
                     }
-                    .disabled(!(model.deviceAuthAvailable && useEnclave) && (passphrase.count < 8 || passphrase != confirm))
+                    .disabled(
+                        (needsCurrentPassphrase && currentPassphrase.isEmpty)
+                            || (!(model.deviceAuthAvailable && useEnclave) && (passphrase.count < 8 || passphrase != confirm))
+                    )
                 }
             }
             .onAppear {
@@ -471,11 +560,15 @@ private struct RevokeDeviceSheet: View {
 struct PdsPurgeConfirmSheet: View {
     let summary: PdsPurgeSummary
     let wipeLocal: Bool
+    /// Purging this device's account needs its current passphrase (a
+    /// Secure Enclave key asks for Face ID / Touch ID instead).
+    var asksForPassphrase = false
     let busy: Bool
-    let onConfirm: (String) -> Void
+    let onConfirm: (_ did: String, _ passphrase: String?) -> Void
     let onDismiss: () -> Void
 
     @State private var typedDid = ""
+    @State private var passphrase = ""
 
     private var confirmationMatches: Bool {
         DernBridge.isDidConfirmationMatch(typedDid, expectedDid: summary.did)
@@ -532,10 +625,15 @@ struct PdsPurgeConfirmSheet: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
-                    Button("Delete All PDS Data", role: .destructive) {
-                        onConfirm(typedDid.trimmingCharacters(in: .whitespacesAndNewlines))
+                    if asksForPassphrase {
+                        SecureField("Current Local Passphrase", text: $passphrase)
                     }
-                    .disabled(!confirmationMatches || busy)
+                    Button("Delete All PDS Data", role: .destructive) {
+                        let entered = asksForPassphrase ? passphrase : nil
+                        passphrase = ""
+                        onConfirm(typedDid.trimmingCharacters(in: .whitespacesAndNewlines), entered)
+                    }
+                    .disabled(!confirmationMatches || (asksForPassphrase && passphrase.isEmpty) || busy)
                 }
             }
             .navigationTitle("Delete PDS Data?")

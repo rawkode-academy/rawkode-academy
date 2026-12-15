@@ -1,0 +1,23 @@
+[package]
+name = "openspec"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Browse OpenSpec specifications and changes in Tartan"
+publish = false
+
+# Built for wasm32-unknown-unknown by scripts/build-extension.sh, outside the host workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tartan-ext = { path = "../../sdk/rust/tartan-ext" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

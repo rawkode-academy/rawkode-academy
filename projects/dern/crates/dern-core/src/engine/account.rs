@@ -31,6 +31,19 @@ pub struct RevokeOutcome {
     pub failed: Vec<(VaultRef, String)>,
 }
 
+/// What replacing or retiring recovery passkeys did.
+#[derive(Debug)]
+pub struct RecoveryRotation {
+    /// The signed transition from the old root key to the new one.
+    pub record: RootRotationRecord,
+    /// Vaults this account owns that were rotated to a new key.
+    pub rotated: Vec<VaultRef>,
+    /// Vaults this account owns that could not be rotated, with the reason.
+    /// The old account key still opens their current epoch until they are
+    /// rotated.
+    pub failed: Vec<(VaultRef, String)>,
+}
+
 /// Checks local trust pins and remembered revocations using only [`PinStore`]
 /// and [`RollbackStore`].
 pub(super) async fn load_pin_and_revocations<S: PinStore + RollbackStore>(
@@ -173,7 +186,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     // Require a complete, verifiable read-back even when the PDS reports
     // success. A later withholding attack still needs independent backups.
-    async fn publish_recovery_set(
+    pub(super) async fn publish_recovery_set(
         &self,
         personal: &VaultRef,
         rp: &str,
@@ -191,8 +204,20 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             return Err(Error::Protocol("unexpected recovery vault".into()));
         }
         let did = &self.me.did;
-        RecoverySet::from_snapshot(&snapshot, did, root)?
-            .verify(&crate::recovery_prf::prf_input(did, rp), root)
+        let received = RecoverySet::from_snapshot(
+            &snapshot,
+            did,
+            root,
+            &crate::recovery_prf::prf_input(did, rp),
+        )?;
+        if received.revision() != set.revision() {
+            return Err(Error::Protocol(
+                "unexpected recovery set on read-back".into(),
+            ));
+        }
+        received
+            .observe(&self.trust, &crate::recovery_prf::prf_input(did, rp), root)
+            .await
     }
 
     /// Recover with one independent passkey. Never fall back to a password.
@@ -222,8 +247,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if snapshot.vault != personal {
             return Err(Error::Protocol("unexpected recovery vault".into()));
         }
-        let set = RecoverySet::from_snapshot(&snapshot, &did, &verified.root)?;
+        let scope = proof.challenge.input();
+        let set = RecoverySet::from_snapshot(&snapshot, &did, &verified.root, &scope)?;
         let account = set.recover(&did, &verified.root, proof)?;
+        set.observe(&trust, &scope, &verified.root).await?;
         if account.account().public_key() != verified.account_key {
             return Err(Error::Protocol("wrong recovery account key".into()));
         }
@@ -257,8 +284,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if snapshot.vault != personal {
             return Err(Error::Protocol("unexpected recovery vault".into()));
         }
-        let set = RecoverySet::from_snapshot(&snapshot, did, &verified.root)?;
+        let scope = proof.challenge.input();
+        let set = RecoverySet::from_snapshot(&snapshot, did, &verified.root, &scope)?;
         let account = set.recover(did, &verified.root, proof)?;
+        set.observe(&self.trust, &scope, &verified.root).await?;
         if account.account().public_key() != verified.account_key {
             return Err(Error::Protocol("wrong recovery account key".into()));
         }
@@ -273,8 +302,23 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         proof: Proof<'_>,
         rp: &str,
         factors: &[Factor],
-    ) -> Result<RootRotationRecord> {
+    ) -> Result<RecoveryRotation> {
         let old = self.authorise_passkey(proof).await?;
+        self.rotate_recovery(&old, rp, factors, None).await
+    }
+
+    /// Publishes a new recovery set and root, then rotates every vault this
+    /// account owns. Retiring a credential must always take effect, so a
+    /// vault that cannot be rotated (one owned by another account, or one
+    /// with a member that does not verify) never stops the new set or root
+    /// from being published: owned vaults that fail are reported instead.
+    pub(super) async fn rotate_recovery(
+        &self,
+        old: &AccountKeys,
+        rp: &str,
+        factors: &[Factor],
+        expected: Option<&str>,
+    ) -> Result<RecoveryRotation> {
         let did = &self.me.did;
         let next = AccountKeys::generate();
         let root = next.root().verifying_key();
@@ -285,26 +329,107 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             });
         }
         let personal = Self::personal_vault(did)?;
-        let mut vaults = self.list_vaults().await?;
-        if !vaults.contains(&personal) {
-            vaults.push(personal.clone());
-        }
-        for v in &vaults {
-            let view = self.open_for_write(v).await?;
-            self.require_authority_owner(&view)?;
-            for member in view.log.members().keys() {
-                self.confirmed_account(member).await?;
-            }
-        }
         self.publish_recovery_set(&personal, rp, &root, &set)
             .await?;
-        let record = self.rotate_root_key(&old, &next).await?;
-        for v in &vaults {
-            let view = self.open_for_write(v).await?;
-            self.require_authority_owner(&view)?;
-            self.run_rotation(&view, vec![], true).await?;
+        if let Some(revision) = expected {
+            self.recovery_edit(rp).await?.check_revision(revision)?;
         }
-        Ok(record)
+        let root_rotation = self.rotate_root_key(old, &next).await;
+        // Once the new root is out, the old roots' recovery envelopes must
+        // go, even when a later step of the root rotation failed: they would
+        // still give a retired credential the old root's seed.
+        let deleted = if root_rotation.is_ok() || self.root_is_published(&root).await {
+            self.delete_superseded_recovery(&personal, &root).await
+        } else {
+            Ok(())
+        };
+        let record = root_rotation?;
+        let mut rotated = Vec::new();
+        let mut failed = Vec::new();
+        if let Err(e) = deleted {
+            failed.push((
+                personal.clone(),
+                format!("superseded recovery envelopes were not deleted: {e}"),
+            ));
+        }
+        let mut vaults = self.list_vaults().await?;
+        if !vaults.contains(&personal) {
+            vaults.push(personal);
+        }
+        // Vaults another account owns are rotated by their owner; the new
+        // account key was wrapped into them by `rotate_root_key`.
+        for vault in vaults.into_iter().filter(|v| v.authority() == did) {
+            let result = async {
+                let view = self.open_for_rotation(&vault).await?;
+                self.require_authority_owner(&view)?;
+                // A rotation opened this way does not refuse expired grants,
+                // so it must remove them rather than wrap them the new key.
+                let expired = view.log.expired(self.clock.now());
+                self.run_rotation(&view, expired, true).await
+            }
+            .await;
+            match result {
+                Ok(_) => rotated.push(vault),
+                Err(e) => failed.push((vault, e.to_string())),
+            }
+        }
+        Ok(RecoveryRotation {
+            record,
+            rotated,
+            failed,
+        })
+    }
+
+    /// Whether `root` is this account's root now: pinned on this device, or
+    /// published on the PDS. Only this device holds its seed to sign it.
+    async fn root_is_published(&self, root: &VerifyingKey) -> bool {
+        if self
+            .trust
+            .pinned_root(&self.me.did)
+            .await
+            .is_ok_and(|pinned| pinned.as_ref() == Some(root))
+        {
+            return true;
+        }
+        self.net
+            .account_records(&self.me.did)
+            .await
+            .is_ok_and(|records| {
+                records
+                    .root
+                    .is_some_and(|published| published.root_key.as_slice() == root.as_slice())
+            })
+    }
+
+    /// Deletes the recovery envelopes of every root but `root`. A retired
+    /// credential still opens the envelopes of the roots it protected, and
+    /// with them the old root's seed, which could sign a forked rotation for
+    /// peers that still pin that root.
+    async fn delete_superseded_recovery(
+        &self,
+        personal: &VaultRef,
+        root: &VerifyingKey,
+    ) -> Result<()> {
+        let current = RecoverySet::rkey(root);
+        let generations = format!("{current}.");
+        let snapshot = self.net.snapshot(personal, None).await?;
+        let superseded: Vec<String> = snapshot
+            .repos
+            .iter()
+            .filter(|repo| repo.did == self.me.did)
+            .flat_map(|repo| &repo.records)
+            .filter(|rec| {
+                rec.collection == nsid::PASSKEY_RECOVERY
+                    && rec.rkey != current
+                    && !rec.rkey.starts_with(&generations)
+            })
+            .map(|rec| rec.rkey.clone())
+            .collect();
+        for rkey in superseded {
+            self.delete_record(personal, nsid::PASSKEY_RECOVERY, &rkey)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn recover_with_account(
@@ -440,6 +565,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .map(|id| cert::revoke_device(&self.me.did, new_account.root(), id, now))
             .collect();
 
+        // The current root has never been replaced, so any rotation away
+        // from it is left from an attempt that stopped before publishing its
+        // root. Withdraw it: verification refuses a root with two
+        // successors, and rotation records are never overwritten.
+        for orphan in records
+            .root_rotations
+            .iter()
+            .filter(|r| r.old_root_key.as_slice() == old_vk.as_slice())
+        {
+            self.net.withdraw_root_rotation(orphan).await?;
+        }
         // Publish the transition record BEFORE the new RootRecord so peers
         // never observe the new root without the signed transition chain.
         self.net.publish_root_rotation(&rotation_rec).await?;
@@ -573,8 +709,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         };
         let mut fields = view
             .contacts_item()
-            .map(|c| c.plaintext.fields.clone())
-            .unwrap_or_default();
+            .map_or_default(|c| c.plaintext.fields.clone());
         if fields.get(did).map(String::as_str) == Some(fingerprint) {
             return Ok(());
         }
@@ -707,8 +842,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let view = self.open_vault(&personal).await?;
         Ok(view
             .contacts_item()
-            .map(|c| c.plaintext.fields.clone())
-            .unwrap_or_default())
+            .map_or_default(|c| c.plaintext.fields.clone()))
     }
 
     /// Verifies an account that keys will be wrapped to: it must be this
@@ -831,7 +965,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(cert)
     }
 
-    async fn check_account_keys(&self, account: &AccountKeys) -> Result<()> {
+    pub(super) async fn check_account_keys(&self, account: &AccountKeys) -> Result<()> {
         let published = self.verified_account(&self.me.did).await?;
         if published.root != account.root().verifying_key() {
             return Err(Error::Protocol(
@@ -882,7 +1016,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 if view.vault.authority() == self.me.did
                     && view.log.members().get(&self.me.did) == Some(&Role::Owner)
                 {
-                    self.run_rotation(&view, vec![], true).await.map(Some)
+                    let expired = view.log.expired(self.clock.now());
+                    self.run_rotation(&view, expired, true).await.map(Some)
                 } else {
                     Ok(None)
                 }
@@ -902,25 +1037,36 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         dids: &[String],
         warnings: &mut Vec<String>,
     ) -> Result<BTreeMap<String, VerifiedAccount>> {
-        self.accounts_for_sync(dids, warnings, true).await
+        self.accounts_for_sync(dids, warnings, true, false).await
     }
 
+    /// Verifies the accounts involved in a vault. With `tolerate_others`,
+    /// used when opening a vault to rotate it, another account that cannot
+    /// be fetched or no longer matches its pin is left out with a warning,
+    /// so a member cannot stop their own removal. A rotation still refuses
+    /// to wrap the new key to a member left out.
     pub(super) async fn accounts_for_sync(
         &self,
         dids: &[String],
         warnings: &mut Vec<String>,
         allow_cached: bool,
+        tolerate_others: bool,
     ) -> Result<BTreeMap<String, VerifiedAccount>> {
         let fetched =
             futures_util::future::join_all(dids.iter().map(|did| self.verified_account(did))).await;
         let mut out = BTreeMap::new();
         for (did, account) in dids.iter().zip(fetched) {
+            let tolerate = tolerate_others && *did != self.me.did;
             // Offline, the records cached when the account last verified
             // stand in, verified again.
             let account = match account {
-                Err(e @ Error::Port { .. }) if allow_cached => {
+                Err(e @ Error::Port { .. }) if allow_cached || tolerate => {
                     warnings.push(format!("using cached account for {did}"));
-                    self.cached_account(did).await?.ok_or(e)
+                    match self.cached_account(did).await {
+                        Ok(cached) => cached.ok_or(e),
+                        Err(cached) if tolerate => Err(cached),
+                        Err(cached) => return Err(cached),
+                    }
                 }
                 Err(e @ Error::Port { .. }) => return Err(e),
                 other => other,
@@ -929,7 +1075,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 Ok(a) => {
                     out.insert(did.clone(), a);
                 }
-                Err(e @ Error::RootKeyChanged { .. }) => return Err(e),
+                Err(e @ Error::RootKeyChanged { .. }) if !tolerate => return Err(e),
                 Err(e) if *did == self.me.did => return Err(e),
                 Err(e) => warnings.push(format!("account {did}: {e}")),
             }

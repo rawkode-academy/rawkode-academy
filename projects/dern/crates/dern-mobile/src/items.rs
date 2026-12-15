@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dern_core::engine::{ItemInput as CoreItemInput, RichItemInput as CoreRichItemInput};
 use dern_core::item::{
-    CustomField, CustomFieldKind, CustomSection, ItemType, UrlBinding, UrlMatchMode,
+    CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType, PASSKEY_ITEM_TYPE,
+    PASSKEY_SECTION_TITLE, UrlBinding, UrlMatchMode,
 };
 use dern_core::vault::VaultRef;
 use dern_core::view::{VaultView, ViewItem};
@@ -14,7 +15,8 @@ use rand::Rng as _;
 use rand::rngs::OsRng;
 
 use crate::{
-    DernClient, DernError, ItemDetail, ItemField, ItemSummary, Result, summary_of_view_item,
+    DernClient, DernError, ItemDetail, ItemField, ItemSummary, MobileEngine, Result,
+    summary_of_view_item,
 };
 
 /// The shortest and longest passwords [`DernClient::generate_password`]
@@ -25,6 +27,151 @@ const LOWER: &str = "abcdefghijkmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DIGITS: &str = "23456789";
 const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
+
+/// The field that holds a passkey's private key, in a `#Passkey` item and in
+/// a passkey section attached to another item. The app never receives it:
+/// the raw key leaves the device only through the re-authenticated CXF
+/// export, and saving an edited item puts the stored key back.
+const PASSKEY_PRIVATE_KEY_FIELD: &str = "privateKey";
+
+/// The field that tells passkeys apart.
+const PASSKEY_CREDENTIAL_FIELD: &str = "credentialId";
+
+/// Whether `key` is the private key field of an item of type `kind`.
+pub(crate) fn is_passkey_private_key(kind: &str, key: &str) -> bool {
+    kind == PASSKEY_ITEM_TYPE && key == PASSKEY_PRIVATE_KEY_FIELD
+}
+
+/// Whether `label` in a section titled `title` is a passkey's private key.
+pub(crate) fn is_passkey_section_private_key(title: &str, label: &str) -> bool {
+    title == PASSKEY_SECTION_TITLE && label == PASSKEY_PRIVATE_KEY_FIELD
+}
+
+/// The `credentialId` of a passkey section, which tells passkeys apart.
+fn passkey_section_credential(section: &CustomSection) -> Option<&str> {
+    (section.title == PASSKEY_SECTION_TITLE)
+        .then(|| {
+            section
+                .fields
+                .iter()
+                .find(|f| f.label == PASSKEY_CREDENTIAL_FIELD)
+                .map(|f| f.value.as_str())
+        })
+        .flatten()
+}
+
+/// Puts back the passkey private keys that [`ItemDetail`] leaves out, from
+/// the stored version of the item, so saving an edited passkey keeps a key
+/// the app never saw. A key the input does give is kept as given, and a key
+/// goes back only into the passkey it belongs to: the same `credentialId`.
+fn restore_passkey_private_keys(
+    existing: Option<&dern_core::item::ItemPlaintext>,
+    kind: &ItemType,
+    fields: &mut BTreeMap<String, String>,
+    sections: &mut [CustomSection],
+) {
+    let Some(existing) = existing else {
+        return;
+    };
+    if kind.as_str() == PASSKEY_ITEM_TYPE
+        && existing.kind.as_str() == PASSKEY_ITEM_TYPE
+        && !fields.contains_key(PASSKEY_PRIVATE_KEY_FIELD)
+        && fields.get(PASSKEY_CREDENTIAL_FIELD) == existing.fields.get(PASSKEY_CREDENTIAL_FIELD)
+        && let Some(key) = existing.fields.get(PASSKEY_PRIVATE_KEY_FIELD)
+    {
+        fields.insert(PASSKEY_PRIVATE_KEY_FIELD.to_owned(), key.clone());
+    }
+    for section in sections.iter_mut() {
+        if section
+            .fields
+            .iter()
+            .any(|f| is_passkey_section_private_key(&section.title, &f.label))
+        {
+            continue;
+        }
+        let Some(credential) = passkey_section_credential(section) else {
+            continue;
+        };
+        let stored = existing
+            .sections
+            .iter()
+            .filter(|s| passkey_section_credential(s) == Some(credential))
+            .find_map(|s| {
+                s.fields
+                    .iter()
+                    .position(|f| is_passkey_section_private_key(&s.title, &f.label))
+                    .map(|at| (at, s.fields[at].clone()))
+            });
+        if let Some((at, field)) = stored {
+            let at = at.min(section.fields.len());
+            section.fields.insert(at, field);
+        }
+    }
+}
+
+/// Which stored item an edit replaces, so its passkey private keys can be
+/// put back before the edit is written.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EditedItem<'a> {
+    /// The item with this id, written in place (an outbox upsert).
+    Id(&'a str),
+    /// The active or archived item with this name in the vault itself (an
+    /// outbox draft, which never follows shared links).
+    Name(&'a str),
+    /// The item with this name, following a shared link to its source as a
+    /// direct write does.
+    NameFollowingLinks(&'a str),
+}
+
+/// Puts back the passkey private keys of the stored item `edited` into
+/// `input`, which the app built from an [`ItemDetail`] without them. Every
+/// path that saves an app-edited item calls this before writing, so an edit,
+/// a rename, a tag change or an offline save never drops a stored key.
+pub(crate) async fn restore_stored_passkey_keys(
+    engine: &MobileEngine,
+    vault: &VaultRef,
+    edited: EditedItem<'_>,
+    input: &mut CoreRichItemInput,
+) {
+    let stored = stored_plaintext(engine, vault, edited).await;
+    restore_passkey_private_keys(
+        stored.as_ref(),
+        &input.kind,
+        &mut input.fields,
+        &mut input.sections,
+    );
+}
+
+async fn stored_plaintext(
+    engine: &MobileEngine,
+    vault: &VaultRef,
+    edited: EditedItem<'_>,
+) -> Option<dern_core::item::ItemPlaintext> {
+    let view = engine.local_items(vault).await.ok()?;
+    let by_name = |name: &str| {
+        view.items().get(name).copied().or_else(|| {
+            view.archived_items()
+                .into_iter()
+                .find(|i| i.plaintext.name == name)
+        })
+    };
+    match edited {
+        EditedItem::Id(id) => view.latest.get(id).map(|i| i.plaintext.clone()),
+        EditedItem::Name(name) => by_name(name).map(|i| i.plaintext.clone()),
+        EditedItem::NameFollowingLinks(name) => {
+            let item = by_name(name)?;
+            if item.plaintext.kind.as_str() == ItemType::LINK {
+                engine
+                    .local_item(vault, name)
+                    .await
+                    .ok()
+                    .map(|resolved| resolved.plaintext)
+            } else {
+                Some(item.plaintext.clone())
+            }
+        }
+    }
+}
 
 /// Display priority tier for a field within an item type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
@@ -223,19 +370,68 @@ impl DernClient {
     /// defines, or the core types when it has no config.
     pub async fn item_types(&self, vault: String) -> Result<Vec<ItemTypeInfo>> {
         let engine = self.engine().await?;
-        let config = engine.config(&VaultRef::parse(&vault)?).await?;
-        Ok(match config {
-            Some(cfg) => types_in(cfg.module.values().map(String::as_str)),
-            None => core_types(),
+        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        Ok(types_of(&view))
+    }
+
+    /// The fields of `kind` in `vault` that are secret: masked by default
+    /// and copied as secrets. A field this list leaves out may still be
+    /// secret: ask [`is_secret_field`] for any key, such as a custom one,
+    /// that the type does not declare.
+    pub async fn secret_fields(&self, vault: String, kind: String) -> Result<Vec<String>> {
+        let engine = self.engine().await?;
+        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        Ok(match crate::MobileEngine::config_of(&view) {
+            Some(config) => secret_fields_in(
+                &kind,
+                &types_in(config.module.values().map(String::as_str)),
+                config.module.values().map(String::as_str),
+            ),
+            None => secret_fields_in(
+                &kind,
+                &core_types(),
+                dern_cue::core_types::CORE_TYPES
+                    .iter()
+                    .map(|(_, source)| *source),
+            ),
         })
+    }
+
+    /// Commit an autofill login to the encrypted outbox before dismissing the sheet.
+    pub async fn create_login(&self, vault: String, input: ItemInput) -> Result<()> {
+        let engine = self.engine().await?;
+        let _save = self.draft_saves.lock().await;
+        let input = to_core(input)?;
+        if input.kind.as_str() != "#Login" {
+            return Err(DernError::new("expected login"));
+        }
+        engine
+            .stage_item(&VaultRef::parse(&vault)?, input.into(), None, true, false)
+            .await?;
+        Ok(())
     }
 
     /// Creates or updates an item. The vault's config must accept it.
     pub async fn put_item(&self, vault: String, input: ItemInput) -> Result<ItemDetail> {
         let engine = self.engine().await?;
+        let vref = VaultRef::parse(&vault)?;
         let name = input.name.trim().to_owned();
         let input = to_core(input)?;
-        engine.put_item(&VaultRef::parse(&vault)?, input).await?;
+        let mut rich: CoreRichItemInput = input.into();
+        restore_stored_passkey_keys(
+            &engine,
+            &vref,
+            EditedItem::NameFollowingLinks(&name),
+            &mut rich,
+        )
+        .await;
+        let input = CoreItemInput {
+            name: rich.name,
+            kind: rich.kind,
+            fields: rich.fields,
+            notes: rich.notes,
+        };
+        engine.put_item(&vref, input).await?;
         drop(engine);
         self.item(vault, name).await
     }
@@ -243,40 +439,21 @@ impl DernClient {
     /// Creates or updates a full rich item (tags, multi-URLs, favourite,
     /// archived, custom sections), preserving existing attachments.
     pub async fn put_rich_item(&self, vault: String, input: RichItemInput) -> Result<ItemDetail> {
-        let engine = self.engine().await?;
-        let vref = VaultRef::parse(&vault)?;
         let name = input.name.trim().to_owned();
-        let mut core_input = to_core_rich(input)?;
+        self.save_rich_item(vault, &name, input).await
+    }
 
-        // Preserve attachments from existing item (following link if needed).
-        let view = engine.open_vault(&vref).await?;
-        if let Some(existing) = view
-            .latest
-            .values()
-            .find(|i| !i.plaintext.deleted && i.plaintext.name == name)
-        {
-            if existing.plaintext.kind.as_str() == ItemType::LINK
-                && let Some(target_ref) = existing
-                    .plaintext
-                    .fields
-                    .get("vault")
-                    .and_then(|s| VaultRef::parse(s).ok())
-                && let Some(target_name) = existing.plaintext.fields.get("item")
-                && let Ok(target_view) = engine.open_vault(&target_ref).await
-                && let Some(target_item) = target_view
-                    .latest
-                    .values()
-                    .find(|i| !i.plaintext.deleted && i.plaintext.name == *target_name)
-            {
-                core_input.attachments = target_item.plaintext.attachments.clone();
-            } else {
-                core_input.attachments = existing.plaintext.attachments.clone();
-            }
-        }
-
-        engine.put_rich_item(&vref, core_input).await?;
-        drop(engine);
-        self.item(vault, name).await
+    /// Saves `input` as the new version of the item called `original_name`
+    /// under a new name, keeping its stored passkey private keys. The caller
+    /// deletes the item under its old name once this succeeds.
+    pub async fn put_renamed_rich_item(
+        &self,
+        vault: String,
+        original_name: String,
+        input: RichItemInput,
+    ) -> Result<ItemDetail> {
+        self.save_rich_item(vault, original_name.trim(), input)
+            .await
     }
 
     /// Deletes an item immediately. Deleting a shared item's link deletes only
@@ -356,7 +533,7 @@ impl DernClient {
     /// Archived items in `vault` from the local/cached view.
     pub async fn archived_items(&self, vault: String) -> Result<Vec<ItemSummary>> {
         let engine = self.engine().await?;
-        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        let view = engine.local_items(&VaultRef::parse(&vault)?).await?;
         Ok(view
             .archived_items()
             .into_iter()
@@ -368,7 +545,7 @@ impl DernClient {
     pub async fn all_trashed_items(&self) -> Result<Vec<VaultItemSummary>> {
         let engine = self.engine().await?;
         let vaults = known_or_listed_vaults(&engine).await?;
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vref, view) in vaults.iter().zip(views) {
             let Ok(view) = view else { continue };
@@ -387,7 +564,7 @@ impl DernClient {
     pub async fn all_archived_items(&self) -> Result<Vec<VaultItemSummary>> {
         let engine = self.engine().await?;
         let vaults = known_or_listed_vaults(&engine).await?;
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vref, view) in vaults.iter().zip(views) {
             let Ok(view) = view else { continue };
@@ -408,12 +585,17 @@ impl DernClient {
         vault: String,
         name_or_id: String,
     ) -> Result<Vec<ItemHistoryVersion>> {
-        let engine = self.engine().await?;
-        let mut versions = engine
-            .item_history(&VaultRef::parse(&vault)?, &name_or_id)
-            .await?;
-        versions.reverse();
-        Ok(versions.iter().map(history_entry_of).collect())
+        let started = self.lock_generation.start();
+        let history = async {
+            let engine = self.engine().await?;
+            let mut versions = engine
+                .item_history(&VaultRef::parse(&vault)?, &name_or_id)
+                .await?;
+            versions.reverse();
+            Ok(versions.iter().map(history_entry_of).collect())
+        }
+        .await;
+        self.release(started, history).await
     }
 
     /// Computes field-by-field diff entries between two historical versions.
@@ -424,19 +606,32 @@ impl DernClient {
         from_version: u64,
         to_version: u64,
     ) -> Result<Vec<ItemVersionDiffEntry>> {
-        let engine = self.engine().await?;
-        let versions = engine
-            .item_history(&VaultRef::parse(&vault)?, &name_or_id)
-            .await?;
-        let old_v = versions
-            .iter()
-            .find(|v| v.record.version == from_version)
-            .ok_or_else(|| DernError::new(format!("version {from_version} not found")))?;
-        let new_v = versions
-            .iter()
-            .find(|v| v.record.version == to_version)
-            .ok_or_else(|| DernError::new(format!("version {to_version} not found")))?;
-        Ok(diff_view_items(old_v, new_v))
+        let started = self.lock_generation.start();
+        let diff = async {
+            let engine = self.engine().await?;
+            let vault_ref = VaultRef::parse(&vault)?;
+            let versions = engine.item_history(&vault_ref, &name_or_id).await?;
+            // What the vault's types declare, so a field its type marks
+            // secret or derived is masked even when its key looks
+            // descriptive. A copy this device cannot open masks every field.
+            let cached = engine.open_cached(&vault_ref).await.ok().flatten();
+            let declarations = FieldDeclarations::of(cached.as_ref());
+            let old_v = versions
+                .iter()
+                .find(|v| v.record.version == from_version)
+                .ok_or_else(|| DernError::new(format!("version {from_version} not found")))?;
+            let new_v = versions
+                .iter()
+                .find(|v| v.record.version == to_version)
+                .ok_or_else(|| DernError::new(format!("version {to_version} not found")))?;
+            Ok(diff_view_items(
+                &old_v.plaintext,
+                &new_v.plaintext,
+                &|kind: &str, key: &str| declarations.is_secret(kind, key),
+            ))
+        }
+        .await;
+        self.release(started, diff).await
     }
 
     /// Restores an item to a verified historical version (appending a new version).
@@ -491,10 +686,17 @@ impl DernClient {
         name_or_id: String,
         blob_id: String,
     ) -> Result<Vec<u8>> {
-        let engine = self.engine().await?;
-        let (_meta, bytes) = engine
-            .download_attachment(&VaultRef::parse(&vault)?, &name_or_id, &blob_id)
-            .await?;
+        let started = self.lock_generation.start();
+        let download = async {
+            let engine = self.engine().await?;
+            let (_meta, bytes) = engine
+                .download_attachment(&VaultRef::parse(&vault)?, &name_or_id, &blob_id)
+                .await?;
+            Ok(bytes)
+        }
+        .await;
+        // Copied out of its wiped buffer only once no lock ran meanwhile.
+        let bytes = self.release(started, download).await?;
         Ok(bytes.to_vec())
     }
 
@@ -518,6 +720,32 @@ impl DernClient {
     #[must_use]
     pub fn generate_password(&self, length: u32, symbols: bool) -> String {
         generate_password(length, symbols)
+    }
+}
+
+impl DernClient {
+    /// Saves an app-edited rich item, restoring the passkey private keys of
+    /// the stored item called `stored_name` first.
+    async fn save_rich_item(
+        &self,
+        vault: String,
+        stored_name: &str,
+        input: RichItemInput,
+    ) -> Result<ItemDetail> {
+        let engine = self.engine().await?;
+        let vref = VaultRef::parse(&vault)?;
+        let name = input.name.trim().to_owned();
+        let mut input = to_core_rich(input)?;
+        restore_stored_passkey_keys(
+            &engine,
+            &vref,
+            EditedItem::NameFollowingLinks(stored_name),
+            &mut input,
+        )
+        .await;
+        engine.edit_rich_item(&vref, input).await?;
+        drop(engine);
+        self.item(vault, name).await
     }
 }
 
@@ -604,6 +832,7 @@ pub(crate) fn section_entries_of(sections: &[CustomSection]) -> Vec<CustomSectio
             fields: s
                 .fields
                 .iter()
+                .filter(|f| !is_passkey_section_private_key(&s.title, &f.label))
                 .map(|f| CustomFieldEntry {
                     label: f.label.clone(),
                     value: f.value.clone(),
@@ -640,6 +869,7 @@ fn history_entry_of(item: &ViewItem) -> ItemHistoryVersion {
         fields: pt
             .fields
             .iter()
+            .filter(|(k, _)| !is_passkey_private_key(pt.kind.as_str(), k))
             .map(|(k, v)| ItemField {
                 key: k.clone(),
                 value: v.clone(),
@@ -658,34 +888,105 @@ fn history_entry_of(item: &ViewItem) -> ItemHistoryVersion {
     }
 }
 
+/// Field keys that are not secret: `dern_session`'s allowlist, which every
+/// classification here goes through. Every other key is secret, so a key
+/// this list has never seen is masked. The iOS app keeps a copy in
+/// `ios/DernKit/Security/FieldSecrecy.swift`; the
+/// `secret_allowlist_fixture_is_current` test keeps the fixture that copy is
+/// checked against (`ios/Tests/Fixtures/secret-allowlist.json`) in step.
+#[cfg(test)]
+const NON_SECRET_FIELD_KEYS: &[&str] = &dern_session::fields::NON_SECRET_KEYS;
+
+#[cfg(test)]
 fn is_secret_field_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        "username"
-            | "email"
-            | "user"
-            | "url"
-            | "website"
-            | "host"
-            | "hostname"
-            | "port"
-            | "database"
-            | "name"
-            | "tags"
-            | "favorite"
-            | "archived"
-            | "kind"
-            | "holder"
-            | "expiry"
-            | "rpid"
-            | "rpname"
-    )
+    !dern_session::fields::is_non_secret_key(key)
 }
 
-fn diff_view_items(old_v: &ViewItem, new_v: &ViewItem) -> Vec<ItemVersionDiffEntry> {
-    let a = &old_v.plaintext;
-    let b = &new_v.plaintext;
+/// What a vault's types declare about their fields, which decides whether a
+/// stored field is secret in a version diff.
+enum FieldDeclarations {
+    /// The vault's types, and the `(kind, key)` of every derived field their
+    /// CUE sources define.
+    Read {
+        types: Vec<ItemTypeInfo>,
+        derived: BTreeSet<(String, String)>,
+    },
+    /// The vault's types cannot be read: every field is secret, so a failed
+    /// lookup never lets the key allowlist make a declared secret public.
+    Unreadable,
+}
+
+impl FieldDeclarations {
+    /// The declarations of the copy of a vault this device holds, or
+    /// [`Self::Unreadable`] when it holds none.
+    fn of(view: Option<&VaultView>) -> Self {
+        let Some(view) = view else {
+            return Self::Unreadable;
+        };
+        let types = types_of(view);
+        match crate::MobileEngine::config_of(view) {
+            Some(config) => Self::read(types, config.module.values().map(String::as_str)),
+            None => Self::read(
+                types,
+                dern_cue::core_types::CORE_TYPES
+                    .iter()
+                    .map(|(_, source)| *source),
+            ),
+        }
+    }
+
+    /// `types`, with the derived fields the CUE files `sources` define.
+    fn read<'a>(types: Vec<ItemTypeInfo>, sources: impl IntoIterator<Item = &'a str>) -> Self {
+        let derived = dern_cue::parse_types(sources)
+            .into_iter()
+            .flat_map(|meta| {
+                let kind = format!("#{}", meta.name);
+                meta.fields
+                    .into_iter()
+                    .filter(|field| field.derived)
+                    .map(move |field| (kind.clone(), field.key))
+            })
+            .collect();
+        Self::Read { types, derived }
+    }
+
+    /// Whether the stored field `key` of an item of type `kind` is secret,
+    /// by [`dern_session::fields::is_secret_field`] with what is declared.
+    fn is_secret(&self, kind: &str, key: &str) -> bool {
+        use dern_session::fields::{FieldSpecification, is_secret_field};
+        let Self::Read { types, derived } = self else {
+            return true;
+        };
+        let declared_secret = types
+            .iter()
+            .find(|info| info.kind == kind)
+            .and_then(|info| info.fields.iter().find(|spec| spec.key == key))
+            .map(|spec| spec.secret);
+        let specification = if derived.contains(&(kind.to_owned(), key.to_owned())) {
+            FieldSpecification::Declared {
+                secret: declared_secret.unwrap_or(false),
+                derived: true,
+            }
+        } else {
+            declared_secret.map_or(FieldSpecification::Unknown, |secret| {
+                FieldSpecification::Declared {
+                    secret,
+                    derived: false,
+                }
+            })
+        };
+        is_secret_field(kind, key, specification)
+    }
+}
+
+/// The changes from `a` to `b`. A field is secret when
+/// `field_secret(kind, key)` says so for either version's type; notes and
+/// every custom field are always secret, as `dern_session::fields` rules.
+fn diff_view_items(
+    a: &ItemPlaintext,
+    b: &ItemPlaintext,
+    field_secret: &dyn Fn(&str, &str) -> bool,
+) -> Vec<ItemVersionDiffEntry> {
     let mut diffs = Vec::new();
     let mut push_change = |key: String, old: Option<String>, new: Option<String>, secret: bool| {
         if old == new {
@@ -722,13 +1023,21 @@ fn diff_view_items(old_v: &ViewItem, new_v: &ViewItem) -> Vec<ItemVersionDiffEnt
             false,
         );
     }
-    let all_keys: BTreeSet<&String> = a.fields.keys().chain(b.fields.keys()).collect();
+    let all_keys: BTreeSet<&String> = a
+        .fields
+        .keys()
+        .chain(b.fields.keys())
+        .filter(|k| {
+            !is_passkey_private_key(a.kind.as_str(), k)
+                && !is_passkey_private_key(b.kind.as_str(), k)
+        })
+        .collect();
     for k in all_keys {
         push_change(
             k.clone(),
             a.fields.get(k).cloned(),
             b.fields.get(k).cloned(),
-            is_secret_field_key(k),
+            field_secret(a.kind.as_str(), k) || field_secret(b.kind.as_str(), k),
         );
     }
     if a.notes != b.notes {
@@ -780,13 +1089,18 @@ fn diff_sections(
     new_secs: &[CustomSection],
     diffs: &mut Vec<ItemVersionDiffEntry>,
 ) {
+    // Every custom field is an open value, secret whatever its kind or
+    // label (`dern_session::fields::FieldSpecification::Open`).
     let map_secs = |secs: &[CustomSection]| -> BTreeMap<String, (String, bool)> {
         let mut m = BTreeMap::new();
         for s in secs {
-            for f in &s.fields {
+            for f in s
+                .fields
+                .iter()
+                .filter(|f| !is_passkey_section_private_key(&s.title, &f.label))
+            {
                 let k = format!("{} · {}", s.title, f.label);
-                let sec = matches!(f.kind, CustomFieldKind::Concealed | CustomFieldKind::Totp);
-                m.insert(k, (f.value.clone(), sec));
+                m.insert(k, (f.value.clone(), true));
             }
         }
         m
@@ -1275,6 +1589,69 @@ fn info(name: &str) -> ItemTypeInfo {
     }
 }
 
+/// Whether the field `key` of an item of type `kind` is secret, knowing
+/// nothing more about the type: every key not on a short list of
+/// descriptive ones is, every value of an open type such as `#Env` is, and
+/// a passkey's private key always is. [`DernClient::secret_fields`] also
+/// knows what the vault's types declare.
+#[uniffi::export]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)] // UniFFI passes String arguments by value.
+pub fn is_secret_field(kind: String, key: String) -> bool {
+    dern_session::fields::is_secret_field(
+        &kind,
+        &key,
+        dern_session::fields::FieldSpecification::Unknown,
+    )
+}
+
+/// The secret fields of `kind`, from its declared fields in `types` and
+/// the derived ones its CUE `sources` define.
+fn secret_fields_in<'a>(
+    kind: &str,
+    types: &[ItemTypeInfo],
+    sources: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    use dern_session::fields::{FieldSpecification, is_secret_field};
+    let mut secret = BTreeSet::new();
+    if let Some(info) = types.iter().find(|t| t.kind == kind) {
+        for field in &info.fields {
+            let specification = FieldSpecification::Declared {
+                secret: field.secret,
+                derived: false,
+            };
+            if is_secret_field(kind, &field.key, specification) {
+                secret.insert(field.key.clone());
+            }
+        }
+    }
+    let name = kind.strip_prefix('#').unwrap_or(kind);
+    for meta in dern_cue::parse_types(sources) {
+        if meta.name != name {
+            continue;
+        }
+        for field in meta.fields {
+            let specification = FieldSpecification::Declared {
+                secret: field.secret,
+                derived: field.derived,
+            };
+            if is_secret_field(kind, &field.key, specification) {
+                secret.insert(field.key);
+            }
+        }
+    }
+    secret.into_iter().collect()
+}
+
+/// The item types `view` offers: the types its config defines, or the core
+/// types when it has no config.
+pub(crate) fn types_of(view: &VaultView) -> Vec<ItemTypeInfo> {
+    match crate::MobileEngine::config_of(view) {
+        Some(config) => types_in(config.module.values().map(String::as_str)),
+        None => core_types(),
+    }
+}
+
 fn core_types() -> Vec<ItemTypeInfo> {
     dern_cue::core_types::names()
         .into_iter()
@@ -1353,6 +1730,206 @@ fn types_in<'a>(files: impl Iterator<Item = &'a str>) -> Vec<ItemTypeInfo> {
 mod tests {
     use super::*;
 
+    /// The iOS fixture that `FieldSecrecyTests` compares Swift's allowlist
+    /// with. Run with `DERN_WRITE_FIXTURES=1` to rewrite it after changing
+    /// [`NON_SECRET_FIELD_KEYS`].
+    #[test]
+    fn secret_allowlist_fixture_is_current() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ios/Tests/Fixtures/secret-allowlist.json");
+        let mut expected = serde_json::to_string_pretty(&serde_json::json!({
+            "source": "crates/dern-mobile/src/items.rs NON_SECRET_FIELD_KEYS",
+            "nonSecretKeys": NON_SECRET_FIELD_KEYS,
+        }))
+        .unwrap();
+        expected.push('\n');
+        if std::env::var_os("DERN_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, &expected).unwrap();
+        }
+        let actual = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            actual,
+            expected,
+            "{} is stale; rerun with DERN_WRITE_FIXTURES=1 and update FieldSecrecy.swift",
+            path.display()
+        );
+    }
+
+    /// The diff the history sheet shows: `kind` with `fields`, and one
+    /// custom field labelled "Website" holding `website`.
+    fn diff_version(kind: &str, fields: &[(&str, &str)], website: &str) -> ItemPlaintext {
+        let mut item = ItemPlaintext::new("item", ItemType::parse(kind).unwrap());
+        item.fields = fields
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        item.sections = vec![CustomSection {
+            title: "Extra".into(),
+            fields: vec![CustomField {
+                label: "Website".into(),
+                value: website.into(),
+                kind: CustomFieldKind::Text,
+            }],
+        }];
+        item
+    }
+
+    #[test]
+    fn a_version_diff_masks_what_the_field_policy_calls_secret() {
+        let declarations = core_declarations();
+        let secret = |kind: &str, key: &str| declarations.is_secret(kind, key);
+        let flag = |entries: &[ItemVersionDiffEntry], key: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .unwrap_or_else(|| panic!("no change to {key}: {entries:?}"))
+                .secret
+        };
+
+        let changes = diff_view_items(
+            &diff_version(
+                "#CreditCard",
+                &[("number", "4111"), ("holder", "Alice"), ("pin", "1")],
+                "a",
+            ),
+            &diff_version(
+                "#CreditCard",
+                &[("number", "5500"), ("holder", "Bob"), ("pin", "2")],
+                "b",
+            ),
+            &secret,
+        );
+        assert!(flag(&changes, "number"), "#CreditCard.number");
+        assert!(flag(&changes, "pin"), "#CreditCard.pin");
+        assert!(!flag(&changes, "holder"), "#CreditCard.holder");
+        assert!(flag(&changes, "Extra · Website"), "every custom field");
+
+        let changes = diff_view_items(
+            &diff_version("#Env", &[("url", "https://one.example")], "a"),
+            &diff_version("#Env", &[("url", "https://two.example")], "a"),
+            &secret,
+        );
+        assert!(flag(&changes, "url"), "every #Env value");
+
+        // A key nothing declares is secret; a type can make any key secret.
+        let changes = diff_view_items(
+            &diff_version("#Login", &[("recoveryPhrase", "one")], "a"),
+            &diff_version("#Login", &[("recoveryPhrase", "two")], "a"),
+            &secret,
+        );
+        assert!(flag(&changes, "recoveryPhrase"), "unknown key");
+        let declared = vec![ItemTypeInfo {
+            kind: "#Custom".into(),
+            description: String::new(),
+            fields: vec![FieldSpec {
+                key: "username".into(),
+                required: false,
+                secret: true,
+                multiline: false,
+                hint: None,
+                tier: FieldTier::Primary,
+            }],
+            open: false,
+        }];
+        let declared = FieldDeclarations::read(declared, []);
+        assert!(declared.is_secret("#Custom", "username"));
+        assert!(!declared.is_secret("#Login", "username"));
+
+        // A derived field can interpolate secrets, whatever its key.
+        let changes = diff_view_items(
+            &diff_version(
+                "#Database",
+                &[("url", "postgres://one"), ("host", "one.example")],
+                "a",
+            ),
+            &diff_version(
+                "#Database",
+                &[("url", "postgres://two"), ("host", "two.example")],
+                "a",
+            ),
+            &secret,
+        );
+        assert!(flag(&changes, "url"), "#Database.url");
+        assert!(!flag(&changes, "host"), "#Database.host");
+    }
+
+    #[test]
+    fn a_version_diff_masks_every_field_when_the_vault_types_cannot_be_read() {
+        let declarations = FieldDeclarations::of(None);
+        let changes = diff_view_items(
+            &diff_version(
+                "#Login",
+                &[("username", "alice"), ("url", "https://one.example")],
+                "a",
+            ),
+            &diff_version("#CreditCard", &[("holder", "Alice")], "a"),
+            &|kind: &str, key: &str| declarations.is_secret(kind, key),
+        );
+        for key in ["username", "url", "holder"] {
+            let entry = changes
+                .iter()
+                .find(|entry| entry.key == key)
+                .unwrap_or_else(|| panic!("no change to {key}: {changes:?}"));
+            assert!(entry.secret, "{key}");
+        }
+    }
+
+    fn core_declarations() -> FieldDeclarations {
+        FieldDeclarations::read(
+            core_types(),
+            dern_cue::core_types::CORE_TYPES
+                .iter()
+                .map(|(_, source)| *source),
+        )
+    }
+
+    #[test]
+    fn only_allowlisted_keys_are_public() {
+        for key in NON_SECRET_FIELD_KEYS {
+            assert!(!is_secret_field_key(key));
+            assert!(!is_secret_field_key(&key.to_ascii_uppercase()));
+        }
+        for key in [
+            "password",
+            "number",
+            "cvc",
+            "DATABASE_URL",
+            "privateKey",
+            "",
+        ] {
+            assert!(is_secret_field_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn secret_fields_follow_the_shared_classification() {
+        let core = |kind: &str| {
+            secret_fields_in(
+                kind,
+                &core_types(),
+                dern_cue::core_types::CORE_TYPES
+                    .iter()
+                    .map(|(_, source)| *source),
+            )
+        };
+        // The iOS regression: a card number is secret.
+        let card = core("#CreditCard");
+        assert!(card.contains(&"number".to_owned()), "{card:?}");
+        assert!(!card.contains(&"holder".to_owned()), "{card:?}");
+        let login = core("#Login");
+        assert!(login.contains(&"password".to_owned()), "{login:?}");
+        assert!(!login.contains(&"username".to_owned()), "{login:?}");
+        // A derived field can interpolate secrets.
+        let database = core("#Database");
+        assert!(database.contains(&"url".to_owned()), "{database:?}");
+        assert!(database.contains(&"password".to_owned()), "{database:?}");
+        assert!(!database.contains(&"host".to_owned()), "{database:?}");
+        assert!(is_secret_field("#CreditCard".into(), "number".into()));
+        assert!(is_secret_field("#Env".into(), "HOST".into()));
+        assert!(is_secret_field("#Login".into(), "recoveryCodes".into()));
+        assert!(!is_secret_field("#Login".into(), "username".into()));
+    }
+
     #[test]
     fn passwords_have_the_asked_length_and_every_class() {
         for (length, symbols) in [(8, false), (20, true), (64, true)] {
@@ -1369,6 +1946,95 @@ mod tests {
     fn password_lengths_are_clamped() {
         assert_eq!(generate_password(1, false).len(), 8);
         assert_eq!(generate_password(10_000, true).len(), 128);
+    }
+
+    fn passkey_section(credential: &str, private_key: Option<&str>) -> CustomSection {
+        let text = |label: &str, value: &str| CustomField {
+            label: label.into(),
+            value: value.into(),
+            kind: CustomFieldKind::Text,
+        };
+        let mut fields = vec![
+            text("rpId", "example.com"),
+            text("credentialId", credential),
+        ];
+        if let Some(key) = private_key {
+            fields.push(CustomField {
+                label: PASSKEY_PRIVATE_KEY_FIELD.into(),
+                value: key.into(),
+                kind: CustomFieldKind::Concealed,
+            });
+        }
+        fields.push(text("publicKey", "cose"));
+        CustomSection {
+            title: PASSKEY_SECTION_TITLE.into(),
+            fields,
+        }
+    }
+
+    #[test]
+    fn passkey_private_keys_never_reach_the_app() {
+        let entries = section_entries_of(&[
+            passkey_section("cred-1", Some("secret-key")),
+            CustomSection {
+                title: "Other".into(),
+                fields: vec![CustomField {
+                    label: PASSKEY_PRIVATE_KEY_FIELD.into(),
+                    value: "not a passkey".into(),
+                    kind: CustomFieldKind::Concealed,
+                }],
+            },
+        ]);
+        assert!(
+            entries[0]
+                .fields
+                .iter()
+                .all(|f| f.label != PASSKEY_PRIVATE_KEY_FIELD && f.value != "secret-key")
+        );
+        assert_eq!(entries[0].fields.len(), 3);
+        assert_eq!(entries[1].fields[0].value, "not a passkey");
+        assert!(is_passkey_private_key(PASSKEY_ITEM_TYPE, "privateKey"));
+        assert!(!is_passkey_private_key("#Login", "privateKey"));
+    }
+
+    #[test]
+    fn saving_an_edited_passkey_keeps_its_stored_private_key() {
+        let passkey = ItemType::parse(PASSKEY_ITEM_TYPE).unwrap();
+        let mut stored = ItemPlaintext::new("pk", passkey.clone());
+        stored
+            .fields
+            .insert(PASSKEY_PRIVATE_KEY_FIELD.into(), "stored-key".into());
+        stored.sections = vec![passkey_section("cred-1", Some("stored-section-key"))];
+
+        // What the app sends back after editing: no private keys.
+        let mut fields = BTreeMap::from([("rpId".to_owned(), "example.com".to_owned())]);
+        let mut sections = vec![
+            passkey_section("cred-1", None),
+            passkey_section("cred-unknown", None),
+        ];
+        restore_passkey_private_keys(Some(&stored), &passkey, &mut fields, &mut sections);
+        assert_eq!(fields[PASSKEY_PRIVATE_KEY_FIELD], "stored-key");
+        assert_eq!(sections[0].fields[2].label, PASSKEY_PRIVATE_KEY_FIELD);
+        assert_eq!(sections[0].fields[2].value, "stored-section-key");
+        assert!(
+            sections[1]
+                .fields
+                .iter()
+                .all(|f| f.label != PASSKEY_PRIVATE_KEY_FIELD)
+        );
+
+        // A key the input gives is kept, and other item types get nothing.
+        let mut given = BTreeMap::from([(PASSKEY_PRIVATE_KEY_FIELD.to_owned(), "new".to_owned())]);
+        restore_passkey_private_keys(Some(&stored), &passkey, &mut given, &mut []);
+        assert_eq!(given[PASSKEY_PRIVATE_KEY_FIELD], "new");
+        let mut login = BTreeMap::new();
+        restore_passkey_private_keys(
+            Some(&stored),
+            &ItemType::parse("#Login").unwrap(),
+            &mut login,
+            &mut [],
+        );
+        assert!(login.is_empty());
     }
 
     #[test]

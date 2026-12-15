@@ -506,6 +506,7 @@ export class RepositoryHost {
 		return {
 			node: this.repoId,
 			repo: this.repoId,
+			extra: JSON.stringify({ repositoryPath: this.path }),
 			rights,
 			route: [],
 			mode: "enforce",

@@ -151,6 +151,44 @@ void main() {
       expect(palette!.toSemanticColors(Brightness.dark).danger, isNotNull);
     });
 
+    test('ThemeController ignores the legacy showWebsiteIcons pref and honours only the opt-in key',
+        () async {
+      // Older builds wrote showWebsiteIcons=true with every appearance change,
+      // so that value alone must not turn website icons on after an upgrade.
+      var stored = <String, dynamic>{
+        'themePreset': 'dern',
+        'themeMode': 'dark',
+        'showWebsiteIcons': 'true',
+      };
+      Map<dynamic, dynamic>? lastSave;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'loadAppearancePrefs' => Map<String, dynamic>.from(stored),
+          'saveAppearancePrefs' => () {
+              lastSave = call.arguments as Map<dynamic, dynamic>;
+              return null;
+            }(),
+          _ => null,
+        };
+      });
+
+      final legacy = ThemeController(nativeBridge: MethodChannelBridge(channel: channel));
+      addTearDown(legacy.dispose);
+      await legacy.initialise();
+      expect(legacy.showWebsiteIcons, isFalse);
+
+      await legacy.setShowWebsiteIcons(true);
+      expect(lastSave?['showWebsiteIconsOptIn'], isTrue);
+      expect(lastSave?.containsKey('showWebsiteIcons'), isFalse);
+
+      stored = <String, dynamic>{'showWebsiteIconsOptIn': 'true'};
+      final optedIn = ThemeController(nativeBridge: MethodChannelBridge(channel: channel));
+      addTearDown(optedIn.dispose);
+      await optedIn.initialise();
+      expect(optedIn.showWebsiteIcons, isTrue);
+    });
+
     test('ThemeController persists preferences and loads Android Material You palette on init',
         () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;

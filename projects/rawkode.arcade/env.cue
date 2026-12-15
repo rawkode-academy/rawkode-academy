@@ -4,7 +4,9 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-arcade"
+name:        "rawkode-arcade"
+displayName: "Rawkode Arcade"
+group:       "Sites"
 
 let _t = tasks
 

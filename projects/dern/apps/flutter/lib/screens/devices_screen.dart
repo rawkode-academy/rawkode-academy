@@ -7,6 +7,7 @@ import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../security/qr_code.dart';
 import '../state/dern_controller.dart';
+import 'recovery_passkeys.dart';
 
 /// Devices, vouch-tree cascade revocation, QR SAS pairing, shared vault
 /// members, offline outbox, and concurrent edit conflict resolution.
@@ -157,10 +158,14 @@ class _DevicesScreenState extends State<DevicesScreen> {
     if (!mounted || count == null) return;
     setState(() => _replacing = true);
     try {
-      await ctrl.bridge.replacePasskeys(count);
-      await ctrl.refreshDevices();
-      await ctrl.refreshVaults();
-      ctrl.setNotice('Recovery credentials replaced. Save the new account fingerprint independently.');
+      final failedVaults = await ctrl.withRecoveryRotation(
+        () => ctrl.bridge.replacePasskeys(count),
+      );
+      ctrl.setNotice(
+        failedVaults.isEmpty
+            ? 'Recovery credentials replaced. Save the new account fingerprint independently.'
+            : recoveryUpdatedNotice(failedVaults),
+      );
     } catch (e) {
       if (e is DernBridgeException && e.code == 'PASSKEY_FAILED') {
         ctrl.setError(e.message);
@@ -182,9 +187,14 @@ class _DevicesScreenState extends State<DevicesScreen> {
     return DernPage(
       maxWidth: 780,
       children: <Widget>[
+        if (ctrl.backendMode == BackendMode.nativeMethodChannel)
+          RecoveryPasskeyManager(
+            key: ValueKey((ctrl.account?.did, _replacing)),
+            controller: ctrl,
+          ),
         OutlinedButton(
           onPressed: _replacing || _pairingBusy ? null : () => _replaceCredentials(ctrl),
-          child: const Text('Replace recovery credentials'),
+          child: const Text('Replace all recovery credentials'),
         ),
         DernSection(
           title: 'Enrolled devices (${devices.length})',
@@ -283,9 +293,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                     child: TextButton.icon(
                       onPressed: () {
                         unawaited(
+                          // The ticket holds the pairing secret, so it is
+                          // wiped from the clipboard after its TTL.
                           ctrl.security.copyToClipboard(
                             _pairingSession!.ticket,
-                            sensitive: false,
+                            sensitive: true,
                           ),
                         );
                         ctrl.setNotice('Pairing ticket copied to clipboard.');
@@ -395,12 +407,31 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   showChevron: false,
                   icon: Icons.schedule_send_outlined,
                   title: Text('${pw.opKind.toUpperCase()} · ${pw.itemName}'),
-                  subtitle: Text(pw.vaultName),
+                  subtitle: Text(pw.conflict == null
+                      ? '${pw.vaultName} · Saved locally'
+                      : '${pw.vaultName} · Conflict · ${pw.conflict}'),
                   trailing: IconButton(
                     tooltip: 'Drop pending write',
                     onPressed: () async {
-                      await ctrl.bridge.dropPendingWrite(pw.id);
-                      await ctrl.refreshOutbox();
+                      final discard = await showDialog<bool>(
+                        context: context,
+                        builder: (context) => AlertDialog(
+                          title: const Text('Discard local changes?'),
+                          content: Text('Unsynced changes to "${pw.itemName}" will be lost.'),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(context, false),
+                              child: const Text('Cancel'),
+                            ),
+                            FilledButton(
+                              onPressed: () => Navigator.pop(context, true),
+                              child: const Text('Discard'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (discard != true || !mounted) return;
+                      await ctrl.discardPending(pw);
                     },
                     icon: const Icon(Icons.delete_outline, size: 20),
                   ),

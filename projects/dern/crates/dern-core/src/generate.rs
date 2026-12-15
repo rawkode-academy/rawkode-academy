@@ -270,12 +270,13 @@ pub struct SshKeyOptions {
     pub comment: String,
 }
 
-/// Generated `Ed25519` `OpenSSH` keypair with zeroized private key PEM.
+/// Generated `OpenSSH` keypair (`ssh-ed25519` or `ssh-mldsa44-ed25519`) with
+/// zeroized private key PEM.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GeneratedSshKeypair {
     /// Unencrypted `openssh-key-v1` PEM private key, wiped on drop.
     pub private_key_pem: Zeroizing<String>,
-    /// Single-line `ssh-ed25519 <base64> [comment]` public key.
+    /// Single-line `<key type> <base64> [comment]` public key.
     pub public_key: String,
     /// `OpenSSH` SHA-256 fingerprint (`SHA256:<base64>`).
     pub fingerprint_sha256: String,
@@ -381,6 +382,9 @@ pub enum GeneratorRequest {
     ApiToken(ApiTokenOptions),
     /// Generate an `Ed25519` `OpenSSH` keypair.
     SshKey(SshKeyOptions),
+    /// Generate a post-quantum hybrid `ssh-mldsa44-ed25519` `OpenSSH` keypair
+    /// (reported as [`GeneratedKind::SshKey`]).
+    SshMldsa44Ed25519(SshKeyOptions),
 }
 
 /// Output from [`generate`], carrying the zeroized secret and live strength metrics.
@@ -937,13 +941,7 @@ fn write_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
 /// Generates a fresh `Ed25519` keypair formatted as an `OpenSSH` PEM private key
 /// (`openssh-key-v1`) and an `ssh-ed25519` public key line.
 pub fn generate_ssh_ed25519(opts: &SshKeyOptions) -> Result<GeneratedSshKeypair> {
-    let comment = opts.comment.trim();
-    if comment.chars().any(char::is_control) {
-        return Err(Error::malformed(
-            "SSH key comment",
-            "comment must not contain control characters or newlines",
-        ));
-    }
+    let comment = ssh_key_comment(opts)?;
 
     let seed = Zeroizing::new(random::<32>());
     let pair = Ed25519KeyPair::from_seed_unchecked(&*seed)
@@ -1008,6 +1006,120 @@ pub fn generate_ssh_ed25519(opts: &SshKeyOptions) -> Result<GeneratedSshKeypair>
         public_key,
         fingerprint_sha256,
     })
+}
+
+/// The comment of a generated SSH key: trimmed, and refused when it holds a
+/// control character or a newline (it ends up on the public key line).
+fn ssh_key_comment(opts: &SshKeyOptions) -> Result<&str> {
+    let comment = opts.comment.trim();
+    if comment.chars().any(char::is_control) {
+        return Err(Error::malformed(
+            "SSH key comment",
+            "comment must not contain control characters or newlines",
+        ));
+    }
+    Ok(comment)
+}
+
+/// Generates a fresh post-quantum hybrid `ssh-mldsa44-ed25519` keypair
+/// (`ML-DSA-44` and `Ed25519`, composite signatures) as an unencrypted
+/// `OpenSSH` PEM private key and a public key line.
+///
+/// The format is the one `dern-agent` signs with (the `ssh-key` crate): the
+/// public key blob holds the 1312-byte `ML-DSA-44` key followed by the
+/// 32-byte `Ed25519` key, and the private key holds the two 32-byte seeds,
+/// `ML-DSA-44` first. Both seeds come from the operating system's CSPRNG.
+pub fn generate_ssh_mldsa44_ed25519(opts: &SshKeyOptions) -> Result<GeneratedSshKeypair> {
+    let comment = ssh_key_comment(opts)?;
+    let seed = Zeroizing::new(random::<64>());
+    ssh_mldsa44_ed25519_from_seed(&seed, comment)
+}
+
+/// The `ssh-mldsa44-ed25519` keypair for `seed` (the `ML-DSA-44` seed, then
+/// the `Ed25519` seed). Deterministic, for the known-answer test.
+fn ssh_mldsa44_ed25519_from_seed(seed: &[u8; 64], comment: &str) -> Result<GeneratedSshKeypair> {
+    use ssh_key::private::{KeypairData, MlDsa44Ed25519Keypair};
+    use ssh_key::{HashAlg, LineEnding, PrivateKey};
+
+    let failed = |e: ssh_key::Error| Error::Protocol(format!("ssh-mldsa44-ed25519: {e}"));
+    let keypair = MlDsa44Ed25519Keypair::from_seed(seed).map_err(failed)?;
+    let private = PrivateKey::new(KeypairData::MlDsa44Ed25519(keypair), comment).map_err(failed)?;
+    let private_key_pem = private.to_openssh(LineEnding::LF).map_err(failed)?;
+    let public = private.public_key();
+    let public_key = public.to_openssh().map_err(failed)?;
+    let fingerprint_sha256 = public.fingerprint(HashAlg::Sha256).to_string();
+    Ok(GeneratedSshKeypair {
+        private_key_pem,
+        public_key,
+        fingerprint_sha256,
+    })
+}
+
+/// What [`check_ssh_keypair`] found in an SSH key item's key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshKeypairCheck {
+    /// The private key parses, signs, and its signature verifies under the
+    /// item's public key: a real keypair.
+    Keypair,
+    /// The public key names an algorithm Dern generates, but the private key
+    /// does not parse, or does not sign for that public key: no client can
+    /// use it. The `ssh-mldsa44-ed25519` keys the Flutter generator made are
+    /// all like this.
+    NotAKeypair,
+    /// Not something this check can judge: no public key line, an
+    /// algorithm Dern does not generate, a private key in another format
+    /// than `OpenSSH`, or one encrypted with a passphrase.
+    NotChecked,
+}
+
+/// The public key algorithms whose keys Dern generates, so the check can
+/// judge them without a false alarm on formats it does not read.
+const CHECKED_SSH_ALGORITHMS: [&str; 2] = ["ssh-ed25519", "ssh-mldsa44-ed25519"];
+
+/// Whether `private_key_pem` and `public_key` (an `OpenSSH` public key
+/// line) are one usable keypair: the private key must parse and its
+/// signature over a fixed message must verify under the public key.
+/// Only `ssh-ed25519` and `ssh-mldsa44-ed25519` with an unencrypted
+/// `OpenSSH` private key are judged; anything else is
+/// [`SshKeypairCheck::NotChecked`], never a false alarm.
+#[must_use]
+pub fn check_ssh_keypair(private_key_pem: &str, public_key: Option<&str>) -> SshKeypairCheck {
+    use ssh_key::{HashAlg, PrivateKey, PublicKey};
+
+    const NAMESPACE: &str = "dern-keypair-check";
+    const MESSAGE: &[u8] = b"dern checks that this SSH key is a usable keypair";
+
+    let Some(public_line) = public_key.map(str::trim).filter(|line| !line.is_empty()) else {
+        return SshKeypairCheck::NotChecked;
+    };
+    let algorithm = public_line.split_whitespace().next().unwrap_or_default();
+    if !CHECKED_SSH_ALGORITHMS.contains(&algorithm)
+        || !private_key_pem
+            .trim_start()
+            .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+    {
+        return SshKeypairCheck::NotChecked;
+    }
+    let Ok(public) = PublicKey::from_openssh(public_line) else {
+        return SshKeypairCheck::NotAKeypair;
+    };
+    let Ok(private) = PrivateKey::from_openssh(private_key_pem.trim().as_bytes()) else {
+        return SshKeypairCheck::NotAKeypair;
+    };
+    if private.is_encrypted() {
+        return SshKeypairCheck::NotChecked;
+    }
+    if private.public_key().key_data() != public.key_data() {
+        return SshKeypairCheck::NotAKeypair;
+    }
+    let verified = private
+        .sign(NAMESPACE, HashAlg::Sha512, MESSAGE)
+        .is_ok_and(|signature| public.verify(NAMESPACE, MESSAGE, &signature).is_ok());
+    if verified {
+        SshKeypairCheck::Keypair
+    } else {
+        SshKeypairCheck::NotAKeypair
+    }
 }
 
 /// Dispatches any [`GeneratorRequest`] and returns the zeroized secret plus strength metrics.
@@ -1076,26 +1188,29 @@ pub fn generate(req: &GeneratorRequest) -> Result<GeneratedSecret> {
                 strength,
             })
         }
-        GeneratorRequest::SshKey(opts) => {
-            let keypair = generate_ssh_ed25519(opts)?;
-            let value = Zeroizing::new(keypair.private_key_pem.as_str().to_owned());
-            let public_value = Some(keypair.public_key.clone());
-            let fingerprint = Some(keypair.fingerprint_sha256.clone());
-            let strength = GeneratorStrength {
-                theoretical_bits: 256.0,
-                shannon_bits: 256.0,
-                effective_bits: 128.0,
-                level: StrengthLevel::Strong,
-                pool_size: 256,
-            };
-            Ok(GeneratedSecret {
-                kind: GeneratedKind::SshKey,
-                value,
-                public_value,
-                fingerprint,
-                strength,
-            })
+        GeneratorRequest::SshKey(opts) => Ok(generated_ssh_key(&generate_ssh_ed25519(opts)?)),
+        GeneratorRequest::SshMldsa44Ed25519(opts) => {
+            Ok(generated_ssh_key(&generate_ssh_mldsa44_ed25519(opts)?))
         }
+    }
+}
+
+/// The generator output for an SSH keypair: the private key PEM as the
+/// value. Both kinds carry 256-bit seeds and 128-bit classical security
+/// (`ML-DSA-44` is NIST category 2).
+fn generated_ssh_key(keypair: &GeneratedSshKeypair) -> GeneratedSecret {
+    GeneratedSecret {
+        kind: GeneratedKind::SshKey,
+        value: Zeroizing::new(keypair.private_key_pem.as_str().to_owned()),
+        public_value: Some(keypair.public_key.clone()),
+        fingerprint: Some(keypair.fingerprint_sha256.clone()),
+        strength: GeneratorStrength {
+            theoretical_bits: 256.0,
+            shannon_bits: 256.0,
+            effective_bits: 128.0,
+            level: StrengthLevel::Strong,
+            pool_size: 256,
+        },
     }
 }
 
@@ -1785,6 +1900,171 @@ mod tests {
         UnparsedPublicKey::new(&ED25519, inner_pub)
             .verify(b"ssh-test-payload", sig.as_ref())
             .unwrap();
+    }
+
+    #[test]
+    fn ssh_mldsa44_ed25519_keys_parse_sign_and_verify() {
+        use ssh_key::encoding::Encode as _;
+        use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
+
+        let kp = generate_ssh_mldsa44_ed25519(&SshKeyOptions {
+            comment: "  alice@pqc  ".into(),
+        })
+        .unwrap();
+        assert!(
+            kp.private_key_pem
+                .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        );
+        assert!(kp.public_key.starts_with("ssh-mldsa44-ed25519 "));
+        assert!(kp.public_key.ends_with(" alice@pqc"));
+        assert!(kp.fingerprint_sha256.starts_with("SHA256:"));
+
+        let private = PrivateKey::from_openssh(kp.private_key_pem.as_bytes()).unwrap();
+        assert_eq!(private.algorithm(), Algorithm::MlDsa44Ed25519);
+        assert_eq!(private.comment().as_str_lossy(), "alice@pqc");
+        assert!(!private.is_encrypted());
+        let public = PublicKey::from_openssh(&kp.public_key).unwrap();
+        // The public key line is the one derived from the private seeds.
+        assert_eq!(private.public_key().key_data(), public.key_data());
+        assert_eq!(
+            public.fingerprint(HashAlg::Sha256).to_string(),
+            kp.fingerprint_sha256
+        );
+        // 1312-byte ML-DSA-44 key, then the 32-byte Ed25519 key.
+        let blob = public.key_data().encode_vec().unwrap();
+        assert_eq!(blob.len(), 4 + "ssh-mldsa44-ed25519".len() + 4 + 1312 + 32);
+
+        let message = b"post-quantum ssh challenge";
+        let signature = private.sign("git", HashAlg::Sha512, message).unwrap();
+        public.verify("git", message, &signature).unwrap();
+        assert!(public.verify("git", b"tampered", &signature).is_err());
+
+        // Two keys never share seeds.
+        let other = generate_ssh_mldsa44_ed25519(&SshKeyOptions::default()).unwrap();
+        assert_ne!(other.public_key, kp.public_key);
+        assert_eq!(
+            other.public_key.split(' ').count(),
+            2,
+            "no comment, no third field"
+        );
+    }
+
+    #[test]
+    fn generated_keys_are_keypairs() {
+        for kp in [
+            generate_ssh_ed25519(&SshKeyOptions::default()).unwrap(),
+            generate_ssh_mldsa44_ed25519(&SshKeyOptions::default()).unwrap(),
+        ] {
+            assert_eq!(
+                check_ssh_keypair(&kp.private_key_pem, Some(&kp.public_key)),
+                SshKeypairCheck::Keypair
+            );
+        }
+    }
+
+    #[test]
+    fn a_private_key_for_another_public_key_is_not_a_keypair() {
+        let one = generate_ssh_mldsa44_ed25519(&SshKeyOptions::default()).unwrap();
+        let other = generate_ssh_mldsa44_ed25519(&SshKeyOptions::default()).unwrap();
+        assert_eq!(
+            check_ssh_keypair(&one.private_key_pem, Some(&other.public_key)),
+            SshKeypairCheck::NotAKeypair
+        );
+        let ed25519 = generate_ssh_ed25519(&SshKeyOptions::default()).unwrap();
+        assert_eq!(
+            check_ssh_keypair(&ed25519.private_key_pem, Some(&one.public_key)),
+            SshKeypairCheck::NotAKeypair
+        );
+    }
+
+    #[test]
+    fn a_private_key_that_does_not_parse_is_not_a_keypair() {
+        let kp = generate_ssh_mldsa44_ed25519(&SshKeyOptions::default()).unwrap();
+        let garbled =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        assert_eq!(
+            check_ssh_keypair(garbled, Some(&kp.public_key)),
+            SshKeypairCheck::NotAKeypair
+        );
+    }
+
+    #[test]
+    fn what_the_check_cannot_judge_is_never_flagged() {
+        let kp = generate_ssh_ed25519(&SshKeyOptions::default()).unwrap();
+        // No public key line.
+        assert_eq!(
+            check_ssh_keypair(&kp.private_key_pem, None),
+            SshKeypairCheck::NotChecked
+        );
+        assert_eq!(
+            check_ssh_keypair(&kp.private_key_pem, Some("  ")),
+            SshKeypairCheck::NotChecked
+        );
+        // An algorithm Dern does not generate, or a private key in another format.
+        assert_eq!(
+            check_ssh_keypair("-----BEGIN RSA PRIVATE KEY-----\n", Some("ssh-rsa AAAA")),
+            SshKeypairCheck::NotChecked
+        );
+        assert_eq!(
+            check_ssh_keypair("PuTTY-User-Key-File-3: ssh-ed25519", Some(&kp.public_key)),
+            SshKeypairCheck::NotChecked
+        );
+    }
+
+    /// Pins the seed expansion: `ML-DSA-44` (a pre-1.0 crate) and the
+    /// `ssh-key` encoding must keep turning the same seeds into the same
+    /// public key, or keys stored in items stop matching what the agent
+    /// derives from them. Do not update the expected value to make a bump
+    /// pass.
+    #[test]
+    fn ssh_mldsa44_ed25519_known_answer() {
+        use ml_dsa::{MlDsa44, Seed};
+
+        let kp = ssh_mldsa44_ed25519_from_seed(&[0x29; 64], "pqc@dern").unwrap();
+        assert_eq!(
+            kp.fingerprint_sha256,
+            "SHA256:a8tYwyERQDModk5569l4NieFEB1Loate2ZGOLPCoOz8"
+        );
+
+        // The blob is the two component public keys, each derived from its
+        // own seed by the primitive itself (not by `ssh-key`).
+        let mldsa = ml_dsa::SigningKey::<MlDsa44>::from_seed(&Seed::from([0x29; 32]));
+        let ed25519 = Ed25519KeyPair::from_seed_unchecked(&[0x29; 32]).unwrap();
+        let mut blob = Vec::new();
+        write_ssh_string(&mut blob, b"ssh-mldsa44-ed25519");
+        let mut keys = mldsa.expanded_key().verifying_key().encode().to_vec();
+        keys.extend_from_slice(ed25519.public_key().as_ref());
+        assert_eq!(keys.len(), 1312 + 32);
+        write_ssh_string(&mut blob, &keys);
+        assert_eq!(
+            kp.public_key,
+            format!("ssh-mldsa44-ed25519 {} pqc@dern", STANDARD.encode(&blob))
+        );
+        // Deterministic: the same seeds give the same private key file.
+        let again = ssh_mldsa44_ed25519_from_seed(&[0x29; 64], "pqc@dern").unwrap();
+        assert_eq!(kp.private_key_pem, again.private_key_pem);
+    }
+
+    #[test]
+    fn ssh_mldsa44_ed25519_refuses_control_characters_and_reports_an_ssh_key() {
+        assert!(
+            generate_ssh_mldsa44_ed25519(&SshKeyOptions {
+                comment: "alice\nssh-ed25519 AAAA".into(),
+            })
+            .is_err()
+        );
+        let out = generate(&GeneratorRequest::SshMldsa44Ed25519(SshKeyOptions {
+            comment: "bob@pqc".into(),
+        }))
+        .unwrap();
+        assert_eq!(out.kind, GeneratedKind::SshKey);
+        assert!(out.value.contains("BEGIN OPENSSH PRIVATE KEY"));
+        assert!(
+            out.public_value
+                .as_deref()
+                .is_some_and(|p| p.starts_with("ssh-mldsa44-ed25519 ") && p.ends_with(" bob@pqc"))
+        );
+        assert_eq!(out.strength.level, StrengthLevel::Strong);
     }
 
     #[test]

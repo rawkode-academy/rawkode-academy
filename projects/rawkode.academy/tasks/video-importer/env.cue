@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-task-video-importer"
+name:        "rawkode-academy-task-video-importer"
+displayName: "Video Importer"
 
 env: {
 	VIDEOS_ENDPOINT:    "https://0aeb879de8e3cdde5fb3d413025222ce.eu.r2.cloudflarestorage.com"
@@ -31,10 +32,21 @@ env: {
 	}
 }
 
+// Tasks run in this directory's flake.nix dev shell (Python and ffmpeg from
+// Nix, deps synced by uv against that interpreter), pinned by flake.lock.
+// Arguments go after `--`, for example:
+//   cuenv task import -e production -- <youtube-id> --local-video ~/Downloads/stream.mp4
 tasks: {
-	run: schema.#Task & {
+	// Imports a YouTube video into R2 and platform-videos. With --local-video it never calls YouTube.
+	import: schema.#Task & {
 		hermetic: false
-		command:  "bun"
-		args: ["run", "start"]
+		command:  "python"
+		args: ["youtube_to_r2.py"]
+	}
+
+	test: schema.#Task & {
+		hermetic: false
+		command:  "python"
+		args: ["-I", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
 	}
 }

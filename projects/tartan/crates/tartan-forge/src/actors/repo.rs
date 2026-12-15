@@ -3,6 +3,9 @@
 //!
 //! [`GitHost`]: crate::GitHost
 
+mod pulls;
+pub use pulls::{Draft, OpenDraft, ReadDraft};
+
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -57,6 +60,13 @@ const SCHEMA: &str = "
         path TEXT NOT NULL,
         git_owner TEXT NOT NULL,
         git_name TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS draft_pulls (
+        number INTEGER PRIMARY KEY,
+        base TEXT NOT NULL,
+        head TEXT NOT NULL,
+        draft TEXT NOT NULL,
+        UNIQUE(base, head)
     );
     CREATE TABLE IF NOT EXISTS host_pushes (
         seq INTEGER PRIMARY KEY
@@ -203,6 +213,8 @@ crate::actors::action_set!(
         Init,
         Adopt,
         RecordRefEvents,
+        OpenDraft,
+        ReadDraft,
         RepoStatusQuery,
         InstallationQuery,
         ListInstallations,
@@ -242,6 +254,12 @@ impl Actor for Repo {
         installations::migrate(ctx.sql()).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), PROJECTS_SCHEMA).await?;
+        for column in ["display_name", "group_name"] {
+            crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
+        }
+        for column in ["checked_sha", "report"] {
+            crate::actors::add_column(ctx.sql(), "project_discovery", column, "TEXT").await?;
+        }
         apply_schema(ctx.sql(), SIGNING_SCHEMA).await?;
         apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
@@ -273,6 +291,7 @@ impl Actor for Repo {
                 tracing::warn!(repo = %repo.id, %error, "could not replay verified signature records");
             }
         });
+        projects::resume_timed_out_discovery(&ctx).await?;
         // A configuration recorded but not applied before the actor stopped is applied now.
         self.reconcile_later(&ctx);
         // A repository not counted yet asks its installations for their counts; one counted

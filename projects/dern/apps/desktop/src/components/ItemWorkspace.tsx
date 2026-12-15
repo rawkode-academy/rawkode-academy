@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  FolderOpen,
   GitBranch,
   History,
   Key,
@@ -54,6 +55,7 @@ interface ItemWorkspaceProps {
   onResolveConflict: (itemId: string, branchDigestHex: string) => Promise<void>;
   onUploadAttachment: (filename: string, mimeType: string, dataB64: string) => Promise<void>;
   onDownloadAttachment: (blobId: string, filename: string) => Promise<void>;
+  onOpenDownloadsFolder: () => Promise<void>;
   onDeleteAttachment: (blobId: string) => Promise<void>;
 }
 
@@ -75,6 +77,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
   onResolveConflict,
   onUploadAttachment,
   onDownloadAttachment,
+  onOpenDownloadsFolder,
   onDeleteAttachment,
 }) => {
   const [subTab, setSubTab] = useState<'details' | 'history' | 'conflicts'>('details');
@@ -500,16 +503,39 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                 );
               })}
 
-            {item.derivedFields.map((df) => (
-              <div key={`derived-${df.key}`} className="field-row">
-                <div className="field-key">
-                  {df.key}
-                  <div style={{ fontSize: 10, color: 'var(--info)', textTransform: 'none' }}>CUE derived</div>
+            {item.derivedFields.map((df) => {
+              // A derived value can carry secrets, so the backend masks it
+              // and reveals it only on request.
+              const revKey = `derived:${df.key}`;
+              const isRev = revealed[revKey] !== undefined;
+              const displayVal = df.secret
+                ? isRev
+                  ? revealed[revKey]
+                  : df.maskedPreview || '—'
+                : df.value || '—';
+              return (
+                <div key={`derived-${df.key}`} className="field-row">
+                  <div className="field-key">
+                    {df.key}
+                    <div style={{ fontSize: 10, color: 'var(--info)', textTransform: 'none' }}>CUE derived</div>
+                  </div>
+                  <div className="field-val">{displayVal}</div>
+                  <div className="field-actions">
+                    {df.secret && df.hasValue && (
+                      <button
+                        type="button"
+                        className="btn btn-icon btn-sm"
+                        onClick={() => void toggleReveal('derived', df.key)}
+                        aria-label={isRev ? `Hide ${df.key}` : `Reveal ${df.key}`}
+                      >
+                        {isRev ? <EyeOff size={13} /> : <Eye size={13} />}
+                      </button>
+                    )}
+                    <span className="pill info">Derived</span>
+                  </div>
                 </div>
-                <div className="field-val">{df.value}</div>
-                <span className="pill info">Derived</span>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Multi-URL Bindings */}
@@ -649,18 +675,26 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                 <Paperclip size={13} />
                 Encrypted Attachments ({item.attachments.length})
               </div>
-              {!item.trashed && (
-                <label className="btn btn-sm" style={{ cursor: busyAction ? 'wait' : 'pointer' }}>
-                  <Upload size={13} />
-                  Attach File
-                  <input
-                    type="file"
-                    style={{ display: 'none' }}
-                    disabled={busyAction}
-                    onChange={(e) => void handleFileUpload(e)}
-                  />
-                </label>
-              )}
+              <div style={{ display: 'flex', gap: 6 }}>
+                {item.attachments.length > 0 && (
+                  <button type="button" className="btn btn-sm" onClick={() => void onOpenDownloadsFolder()}>
+                    <FolderOpen size={13} />
+                    Show Downloads
+                  </button>
+                )}
+                {!item.trashed && (
+                  <label className="btn btn-sm" style={{ cursor: busyAction ? 'wait' : 'pointer' }}>
+                    <Upload size={13} />
+                    Attach File
+                    <input
+                      type="file"
+                      style={{ display: 'none' }}
+                      disabled={busyAction}
+                      onChange={(e) => void handleFileUpload(e)}
+                    />
+                  </label>
+                )}
+              </div>
             </div>
             {item.attachments.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>

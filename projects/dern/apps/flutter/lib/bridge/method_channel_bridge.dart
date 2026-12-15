@@ -57,6 +57,7 @@ class MethodChannelBridge implements DernBridge {
   static const String channelName = 'academy.rawkode.dern/bridge';
 
   final MethodChannel _channel;
+  void Function()? onVaultSync;
   void Function(String? url)? _pendingSignInListener;
 
   @override
@@ -74,6 +75,9 @@ class MethodChannelBridge implements DernBridge {
 
   Future<dynamic> _handleHostCall(MethodCall call) async {
     switch (call.method) {
+      case 'onVaultSync':
+        onVaultSync?.call();
+        return null;
       case 'onSignInPending':
         final args = call.arguments;
         if (args is Map<dynamic, dynamic>) {
@@ -246,9 +250,10 @@ class MethodChannelBridge implements DernBridge {
   Future<void> lock() => _invoke<void>('lock');
 
   @override
-  Future<void> changeProtection(KeyringProtection protection) =>
+  Future<void> changeProtection(KeyringProtection protection, {String? currentPassphrase}) =>
       _invoke<void>('changeProtection', <String, dynamic>{
         'protection': protection.toJson(),
+        'current': <String, dynamic>{'reauthPassphrase': ?currentPassphrase},
       });
 
   @override
@@ -291,9 +296,12 @@ class MethodChannelBridge implements DernBridge {
       PdsPurgePlan.fromJson(await _invokeMap('previewPurgePds'));
 
   @override
-  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid) async =>
+  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid, {String? reauthPassphrase}) async =>
       PdsPurgeSummary.fromJson(
-        await _invokeMap('purgePdsAndReset', <String, dynamic>{'confirmDid': confirmDid}),
+        await _invokeMap('purgePdsAndReset', <String, dynamic>{
+          'confirmDid': confirmDid,
+          'auth': <String, dynamic>{'reauthPassphrase': ?reauthPassphrase},
+        }),
       );
 
   @override
@@ -836,9 +844,10 @@ class MethodChannelBridge implements DernBridge {
   }
 
   @override
-  Future<Uint8List> exportDernBackup(String backupPassword) =>
+  Future<Uint8List> exportDernBackup(String backupPassword, {String? reauthPassphrase}) =>
       _invoke<Uint8List>('exportDernBackup', <String, dynamic>{
         'backupPassword': backupPassword,
+        'auth': <String, dynamic>{'reauthPassphrase': ?reauthPassphrase},
       });
 
   @override
@@ -876,10 +885,12 @@ class MethodChannelBridge implements DernBridge {
   Future<PlaintextExportResult> exportPlaintextAuthorized({
     required ExportFormatKind format,
     required ExportAuthorization auth,
+    bool exactCsv = false,
   }) async {
     final m = await _invokeMap('exportPlaintextAuthorized', <String, dynamic>{
       'format': format == ExportFormatKind.plaintextJson ? 'json' : 'csv',
       'auth': auth.toJson(),
+      'exactCsv': exactCsv,
     });
     return PlaintextExportResult(
       format: m['format'] as String? ?? 'csv',
@@ -911,8 +922,32 @@ class MethodChannelBridge implements DernBridge {
   }
 
   @override
-  Future<void> replacePasskeys(int count) =>
-      _invoke<void>('replacePasskeys', <String, dynamic>{'count': count});
+  Future<RecoveryPasskeys> recoveryPasskeys() async {
+    final data = await _invokeMap('recoveryPasskeys');
+    return (
+      revision: data['revision'] as String,
+      handles: (data['handles'] as List<dynamic>).cast<String>(),
+    );
+  }
+
+  @override
+  Future<RecoveryPasskeyResult> manageRecoveryPasskey(
+    RecoveryAction action, String revision, {String? target}
+  ) async {
+    final m = await _invokeMap('manageRecoveryPasskey', <String, dynamic>{
+      'action': action.name, 'revision': revision, 'target': target,
+    });
+    return (
+      handle: m['handle'] as String?,
+      failedVaults: (m['failedVaults'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
+    );
+  }
+
+  @override
+  Future<List<String>> replacePasskeys(int count) async {
+    final m = await _invokeMap('replacePasskeys', <String, dynamic>{'count': count});
+    return (m['failedVaults'] as List<dynamic>? ?? const <dynamic>[]).cast<String>();
+  }
 
   @override
   Future<RevokeDeviceResult> revokeDeviceWithPasskey({
@@ -1175,6 +1210,8 @@ class MethodChannelBridge implements DernBridge {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('autofillStatus');
       if (raw == null) return null;
       return <String, bool>{
+        if (raw.containsKey('screenshotsAllowed'))
+          'screenshotsAllowed': raw['screenshotsAllowed'] == true,
         'supported': raw['supported'] == true,
         'enabled': raw['enabled'] == true,
       };
@@ -1183,6 +1220,14 @@ class MethodChannelBridge implements DernBridge {
     } on PlatformException {
       return null;
     }
+  }
+
+  Future<bool> setScreenshotsAllowed(bool allowed) async {
+    return await _channel.invokeMethod<bool>(
+          'setScreenshotsAllowed',
+          <String, bool>{'allowed': allowed},
+        ) ??
+        false;
   }
 
   /// Launches Android Settings to select Dern as the system Autofill & Passkey
@@ -1279,7 +1324,7 @@ class MethodChannelBridge implements DernBridge {
     }
   }
 
-  /// Loads persisted native appearance preferences (`themePreset`, `darkFlavor`, `themeMode`, `showWebsiteIcons`).
+  /// Loads persisted native appearance preferences (`themePreset`, `darkFlavor`, `themeMode`, `showWebsiteIconsOptIn`).
   Future<Map<String, String>?> loadAppearancePrefs() async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('loadAppearancePrefs');
@@ -1306,14 +1351,14 @@ class MethodChannelBridge implements DernBridge {
     required String themePreset,
     required String? darkFlavor,
     required String themeMode,
-    bool? showWebsiteIcons,
+    bool? showWebsiteIconsOptIn,
   }) async {
     try {
       await _channel.invokeMethod<void>('saveAppearancePrefs', <String, dynamic>{
         'themePreset': themePreset,
         'darkFlavor': ?darkFlavor,
         'themeMode': themeMode,
-        'showWebsiteIcons': ?showWebsiteIcons,
+        'showWebsiteIconsOptIn': ?showWebsiteIconsOptIn,
       });
     } on MissingPluginException {
       // Host without native plugin (tests / web).

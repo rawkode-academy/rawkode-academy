@@ -1,10 +1,12 @@
 //! OS `KeyProtector` adapters, FIDO2 `hmac-secret` hardware unlock, and
 //! multi-account [`AgentKeyringStore`].
 //!
-//! All OS adapters use pure-Rust process execution with `DERN_*` environment
-//! scrubbing and stdin secret passing (no C libraries such as `libudev`,
-//! `libdbus`, or `security-framework`), and expose clean runner/driver traits
-//! for cross-platform unit testing.
+//! The Linux, Windows and FIDO2 adapters use process execution with `DERN_*`
+//! environment scrubbing and stdin secret passing (no C libraries such as
+//! `libudev` or `libdbus`). The macOS adapter calls the Security framework in
+//! process, because an item created through `/usr/bin/security` trusts that
+//! shared binary and so any same-user process. All of them expose
+//! runner, store or driver traits for cross-platform unit testing.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -40,7 +42,7 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
-/// Abstraction over running OS helper CLIs (`security`, `secret-tool`,
+/// Abstraction over running OS helper CLIs (`secret-tool`,
 /// `keyctl`, `powershell`, `fido2-assert`) so tests can mock subprocess I/O
 /// deterministically on any host platform.
 pub trait CommandRunner: Send + Sync {
@@ -204,49 +206,367 @@ fn core_err(e: AgentError) -> CoreError {
     }
 }
 
-/// macOS Keychain protector backed by `/usr/bin/security` (zero C linking).
+/// macOS Keychain protector backed by the Security framework, called in
+/// process so the keychain item is bound to Dern rather than to a shared CLI.
 pub mod macos {
     use super::{
-        AgentError, Arc, CommandRunner, CoreError, CoreResult, KeyProtector, Mutex, Result,
-        SymmetricKey, SystemCommandRunner, Zeroize, Zeroizing, core_err, decode_hex_key_32, hex,
-        open_with_key, sanitize_identifier, seal_with_key,
+        AgentError, Arc, CoreError, CoreResult, KeyProtector, Mutex, Result, SymmetricKey, Zeroize,
+        Zeroizing, core_err, decode_hex_key_32, hex, open_with_key, sanitize_identifier,
+        seal_with_key,
     };
 
     /// Keyring scheme identifier for [`MacOsKeychainProtector`].
     pub const SCHEME: &str = "macos-keychain-xchacha20poly1305";
 
-    /// Wraps a random 32-byte keyring key stored inside the macOS Keychain
-    /// (passing secrets via `security -i` stdin so they never appear in `argv`).
+    /// Suffix of the keychain service under which Dern stores its own item,
+    /// kept apart from the items older versions wrote with `/usr/bin/security`.
+    const BOUND_SERVICE_SUFFIX: &str = ".bound";
+
+    /// Keychain that holds the item Dern creates itself.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum BoundKeychain {
+        /// The data protection keychain, behind a user-presence access
+        /// control (Touch ID or the login password on every read). Only an
+        /// app signed with a keychain entitlement may use it; without one the
+        /// store returns [`AgentError::Unsupported`].
+        UserPresence,
+        /// The login (file-based) keychain. The item is created in process,
+        /// so its access list trusts only the Dern binary that created it.
+        Login,
+    }
+
+    /// Keychain item storage behind [`MacOsKeychainProtector`].
+    pub trait KeychainStore: Send + Sync {
+        /// Reads the item Dern added with [`Self::add_bound`], or `None`.
+        fn read_bound(
+            &self,
+            service: &str,
+            account: &str,
+            keychain: BoundKeychain,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>>;
+
+        /// Adds a new item holding `secret`. Fails if an item already
+        /// exists, so Dern never takes over an item, or its access list,
+        /// that another process created.
+        fn add_bound(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &[u8],
+            keychain: BoundKeychain,
+        ) -> Result<()>;
+
+        /// Deletes the item, if there is one.
+        fn delete_bound(&self, service: &str, account: &str, keychain: BoundKeychain)
+        -> Result<()>;
+
+        /// Reads an item that older versions wrote with `/usr/bin/security`.
+        fn read_legacy(&self, service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>>;
+
+        /// Deletes the item that older versions wrote with `/usr/bin/security`.
+        fn delete_legacy(&self, service: &str, account: &str) -> Result<()>;
+    }
+
+    /// [`KeychainStore`] on the macOS Security framework.
+    ///
+    /// Items are created in process, so macOS trusts only this binary to read
+    /// them; any other process, `/usr/bin/security` included, gets a prompt
+    /// that names itself. With user presence the item lives in the data
+    /// protection keychain behind a `SecAccessControl` user-presence check.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct SystemKeychain;
+
+    #[cfg(target_os = "macos")]
+    mod system {
+        use security_framework::access_control::{ProtectionMode, SecAccessControl};
+        use security_framework::base::Error as SecurityError;
+        use security_framework::os::macos::keychain::SecKeychain;
+        use security_framework::passwords::{
+            AccessControlOptions, PasswordOptions, delete_generic_password_options,
+            generic_password, set_generic_password_options,
+        };
+
+        use super::{AgentError, BoundKeychain, Result, Zeroizing};
+
+        /// `errSecItemNotFound`.
+        const ITEM_NOT_FOUND: i32 = -25300;
+
+        /// `errSecMissingEntitlement`: the data protection keychain needs a
+        /// `keychain-access-groups` or `application-identifier` entitlement,
+        /// which only a signed app has.
+        const MISSING_ENTITLEMENT: i32 = -34018;
+
+        fn options(service: &str, account: &str, keychain: BoundKeychain) -> PasswordOptions {
+            let mut options = PasswordOptions::new_generic_password(service, account);
+            if keychain == BoundKeychain::UserPresence {
+                options.use_protected_keychain();
+            }
+            options
+        }
+
+        fn protector_error(action: &str, error: SecurityError) -> AgentError {
+            if error.code() == MISSING_ENTITLEMENT {
+                return AgentError::Unsupported(format!(
+                    "macOS Keychain {action}: the data protection keychain needs a keychain \
+                     entitlement this build does not have"
+                ));
+            }
+            AgentError::Protector(format!(
+                "macOS Keychain {action} failed ({}): {}",
+                error.code(),
+                error.message().unwrap_or_default()
+            ))
+        }
+
+        fn read(options: PasswordOptions) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            match generic_password(options) {
+                Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+                Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
+                Err(error) => Err(protector_error("lookup", error)),
+            }
+        }
+
+        fn delete(options: PasswordOptions) -> Result<()> {
+            match delete_generic_password_options(options) {
+                Err(error) if error.code() != ITEM_NOT_FOUND => {
+                    Err(protector_error("delete", error))
+                }
+                _ => Ok(()),
+            }
+        }
+
+        pub(super) fn read_bound(
+            service: &str,
+            account: &str,
+            keychain: BoundKeychain,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            read(options(service, account, keychain))
+        }
+
+        pub(super) fn add_bound(
+            service: &str,
+            account: &str,
+            secret: &[u8],
+            keychain: BoundKeychain,
+        ) -> Result<()> {
+            match keychain {
+                BoundKeychain::UserPresence => {
+                    // Only apps in Dern's access group reach this item, so no
+                    // other app can have created it.
+                    let mut item = options(service, account, keychain);
+                    let access = SecAccessControl::create_with_protection(
+                        Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+                        AccessControlOptions::USER_PRESENCE.bits(),
+                    )
+                    .map_err(|error| protector_error("access control", error))?;
+                    item.set_access_control(access);
+                    set_generic_password_options(secret, item)
+                        .map_err(|error| protector_error("store", error))
+                }
+                BoundKeychain::Login => {
+                    // `SecKeychainAddGenericPassword` only adds: it fails with
+                    // `errSecDuplicateItem` instead of updating an item, and
+                    // keeping its access list, that another process created.
+                    SecKeychain::default()
+                        .and_then(|keychain| {
+                            keychain.add_generic_password(service, account, secret)
+                        })
+                        .map_err(|error| protector_error("store", error))
+                }
+            }
+        }
+
+        pub(super) fn delete_bound(
+            service: &str,
+            account: &str,
+            keychain: BoundKeychain,
+        ) -> Result<()> {
+            delete(options(service, account, keychain))
+        }
+
+        pub(super) fn read_legacy(
+            service: &str,
+            account: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            read(PasswordOptions::new_generic_password(service, account))
+        }
+
+        pub(super) fn delete_legacy(service: &str, account: &str) -> Result<()> {
+            delete(PasswordOptions::new_generic_password(service, account))
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    mod system {
+        use super::{AgentError, BoundKeychain, Result, Zeroizing};
+
+        fn unsupported() -> AgentError {
+            AgentError::Unsupported("the macOS Keychain is only available on macOS".into())
+        }
+
+        pub(super) fn read_bound(
+            _service: &str,
+            _account: &str,
+            _keychain: BoundKeychain,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            Err(unsupported())
+        }
+
+        pub(super) fn add_bound(
+            _service: &str,
+            _account: &str,
+            _secret: &[u8],
+            _keychain: BoundKeychain,
+        ) -> Result<()> {
+            Err(unsupported())
+        }
+
+        pub(super) fn delete_bound(
+            _service: &str,
+            _account: &str,
+            _keychain: BoundKeychain,
+        ) -> Result<()> {
+            Err(unsupported())
+        }
+
+        pub(super) fn read_legacy(
+            _service: &str,
+            _account: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            Err(unsupported())
+        }
+
+        pub(super) fn delete_legacy(_service: &str, _account: &str) -> Result<()> {
+            Err(unsupported())
+        }
+    }
+
+    impl KeychainStore for SystemKeychain {
+        fn read_bound(
+            &self,
+            service: &str,
+            account: &str,
+            keychain: BoundKeychain,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            system::read_bound(service, account, keychain)
+        }
+
+        fn add_bound(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &[u8],
+            keychain: BoundKeychain,
+        ) -> Result<()> {
+            system::add_bound(service, account, secret, keychain)
+        }
+
+        fn delete_bound(
+            &self,
+            service: &str,
+            account: &str,
+            keychain: BoundKeychain,
+        ) -> Result<()> {
+            system::delete_bound(service, account, keychain)
+        }
+
+        fn read_legacy(&self, service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            system::read_legacy(service, account)
+        }
+
+        fn delete_legacy(&self, service: &str, account: &str) -> Result<()> {
+            system::delete_legacy(service, account)
+        }
+    }
+
+    /// Keychains [`MacOsKeychainProtector`] may store its key in, best first.
+    ///
+    /// With user presence only the data protection keychain qualifies: a key
+    /// stored anywhere else would silently lose the user-presence check.
+    pub(crate) fn storage_keychains(require_user_presence: bool) -> &'static [BoundKeychain] {
+        if require_user_presence {
+            &[BoundKeychain::UserPresence]
+        } else {
+            &[BoundKeychain::Login]
+        }
+    }
+
+    /// Keychains [`MacOsKeychainProtector`] reads its key from, best first.
+    ///
+    /// With user presence the login keychain is read too, so a key an earlier
+    /// build left there moves behind user presence once it opens the keyring.
+    /// It is never used while the user-presence keychain is unavailable.
+    pub(crate) fn lookup_keychains(require_user_presence: bool) -> &'static [BoundKeychain] {
+        if require_user_presence {
+            &[BoundKeychain::UserPresence, BoundKeychain::Login]
+        } else {
+            &[BoundKeychain::Login]
+        }
+    }
+
+    /// The error for a protector configured with user presence when the
+    /// user-presence keychain cannot be used, with the reason macOS gave.
+    pub(crate) fn user_presence_unavailable(reason: &str) -> AgentError {
+        AgentError::Unsupported(format!(
+            "Touch ID (macOS Keychain user presence) is unavailable: {reason}. Dern refuses to \
+             store or use the keyring key without user presence; use a signed Dern build with a \
+             keychain entitlement, or choose another protector such as a passphrase"
+        ))
+    }
+
+    /// Where [`MacOsKeychainProtector`] found its key.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum KeySource {
+        Bound(BoundKeychain),
+        Legacy,
+    }
+
+    /// Wraps a random 32-byte keyring key stored inside the macOS Keychain.
+    ///
+    /// The protector never adopts a key it did not create: sealing without a
+    /// key that has already opened this keyring writes a fresh key, replacing
+    /// any item a same-user process may have planted, and a key found in the
+    /// keychain is used (and moved to a better item) only once it opens the
+    /// keyring.
     pub struct MacOsKeychainProtector {
         service: String,
         account: String,
         require_user_presence: bool,
-        runner: Arc<dyn CommandRunner>,
+        store: Arc<dyn KeychainStore>,
         cached_key: Mutex<Option<SymmetricKey>>,
     }
 
     impl MacOsKeychainProtector {
         /// Creates a new macOS Keychain protector for `(service, account)`.
+        ///
+        /// With `require_user_presence`, the key lives in the data protection
+        /// keychain and macOS asks for Touch ID or the login password every
+        /// time it is read. That keychain needs a signed app with a keychain
+        /// entitlement; without one the protector fails closed: sealing and
+        /// opening return [`AgentError::Unsupported`] saying why, and the key
+        /// is never stored or used without the user-presence check. Without
+        /// `require_user_presence` the key lives in the login keychain,
+        /// readable without a prompt only by this binary.
         pub fn new(
             service: impl Into<String>,
             account: impl Into<String>,
             require_user_presence: bool,
         ) -> Result<Self> {
-            Self::with_runner(
+            Self::with_store(
                 service,
                 account,
                 require_user_presence,
-                Arc::new(SystemCommandRunner),
+                Arc::new(SystemKeychain),
             )
         }
 
-        /// Creates a macOS Keychain protector using a custom [`CommandRunner`]
+        /// Creates a macOS Keychain protector using a custom [`KeychainStore`]
         /// (for unit tests).
-        pub fn with_runner(
+        pub fn with_store(
             service: impl Into<String>,
             account: impl Into<String>,
             require_user_presence: bool,
-            runner: Arc<dyn CommandRunner>,
+            store: Arc<dyn KeychainStore>,
         ) -> Result<Self> {
             let service = sanitize_identifier(&service.into(), "keychain service")?;
             let account = sanitize_identifier(&account.into(), "keychain account")?;
@@ -254,7 +574,7 @@ pub mod macos {
                 service,
                 account,
                 require_user_presence,
-                runner,
+                store,
                 cached_key: Mutex::new(None),
             })
         }
@@ -272,77 +592,95 @@ pub mod macos {
             format!("{}:{}", self.service, self.account)
         }
 
-        fn load_key_from_keychain(&self) -> Result<Option<SymmetricKey>> {
-            let out = self.runner.run(
-                "/usr/bin/security",
-                &[
-                    "find-generic-password",
-                    "-s",
-                    &self.service,
-                    "-a",
-                    &self.account,
-                    "-w",
-                ],
-                None,
-            )?;
-            if out.status_code == 0 {
-                let key = decode_hex_key_32(&out.stdout)?;
-                return Ok(Some(key));
-            }
-            // Exit status 44 (`errSecItemNotFound`) indicates item does not exist yet.
-            if out.status_code == 44 || out.stderr.contains("could not be found") {
-                return Ok(None);
-            }
-            Err(AgentError::Protector(format!(
-                "macOS Keychain lookup failed ({}): {}",
-                out.status_code, out.stderr
-            )))
+        fn bound_service(&self) -> String {
+            format!("{}{BOUND_SERVICE_SUFFIX}", self.service)
         }
 
-        fn store_key_in_keychain(&self, key: &SymmetricKey) -> Result<()> {
-            let hex_key = Zeroizing::new(hex(key.expose()));
-            // Feed interactive command via stdin (`security -i`) so the secret
-            // never appears in process command-line arguments.
-            let access_flag = if self.require_user_presence {
-                " -T \"\""
-            } else {
-                ""
-            };
-            let script = Zeroizing::new(format!(
-                "add-generic-password -U -s {} -a {} -w {}{access_flag}\n",
-                self.service,
-                self.account,
-                hex_key.as_str()
-            ));
-            let out = self
-                .runner
-                .run("/usr/bin/security", &["-i"], Some(script.as_bytes()))?;
-            if out.status_code != 0 {
-                return Err(AgentError::Protector(format!(
-                    "macOS Keychain store failed ({}): {}",
-                    out.status_code, out.stderr
-                )));
-            }
-            Ok(())
+        fn cached(&self) -> Option<SymmetricKey> {
+            self.cached_key.lock().ok().and_then(|guard| guard.clone())
         }
 
-        fn ensure_key(&self) -> Result<SymmetricKey> {
-            if let Ok(guard) = self.cached_key.lock()
-                && let Some(k) = guard.as_ref()
-            {
-                return Ok(k.clone());
-            }
-            let key = if let Some(k) = self.load_key_from_keychain()? {
-                k
-            } else {
-                let fresh = SymmetricKey::generate();
-                self.store_key_in_keychain(&fresh)?;
-                fresh
-            };
+        fn cache(&self, key: &SymmetricKey) {
             if let Ok(mut guard) = self.cached_key.lock() {
                 *guard = Some(key.clone());
             }
-            Ok(key)
+        }
+
+        /// Reads the key from the first keychain that holds it, then from the
+        /// item older versions left. Fails closed when user presence is
+        /// required and its keychain is unavailable, rather than using a key
+        /// stored without it.
+        fn find_key(&self) -> Result<Option<(SymmetricKey, KeySource)>> {
+            let bound_service = self.bound_service();
+            for &keychain in lookup_keychains(self.require_user_presence) {
+                match self
+                    .store
+                    .read_bound(&bound_service, &self.account, keychain)
+                {
+                    Ok(Some(raw)) => {
+                        return Ok(Some((decode_hex_key_32(&raw)?, KeySource::Bound(keychain))));
+                    }
+                    Err(AgentError::Unsupported(reason))
+                        if keychain == BoundKeychain::UserPresence =>
+                    {
+                        return Err(user_presence_unavailable(&reason));
+                    }
+                    Ok(None) | Err(AgentError::Unsupported(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some(raw) = self.store.read_legacy(&self.service, &self.account)? else {
+                return Ok(None);
+            };
+            Ok(Some((decode_hex_key_32(&raw)?, KeySource::Legacy)))
+        }
+
+        /// Replaces the bound item in `keychain` with one Dern adds itself.
+        fn replace_bound(&self, keychain: BoundKeychain, secret: &[u8]) -> Result<()> {
+            let bound_service = self.bound_service();
+            self.store
+                .delete_bound(&bound_service, &self.account, keychain)?;
+            self.store
+                .add_bound(&bound_service, &self.account, secret, keychain)
+        }
+
+        /// Stores `key` in the best keychain allowed for this protector. When
+        /// the key came from `source`, it stays there if that keychain is
+        /// allowed, and is otherwise moved and the old item deleted. With
+        /// user presence, an unavailable user-presence keychain is an error:
+        /// the key is never stored without the presence requirement.
+        fn store_key(&self, key: &SymmetricKey, source: Option<KeySource>) -> Result<()> {
+            let hex_key = Zeroizing::new(hex(key.expose()));
+            let mut unsupported = None;
+            for &keychain in storage_keychains(self.require_user_presence) {
+                if source == Some(KeySource::Bound(keychain)) {
+                    return Ok(());
+                }
+                match self.replace_bound(keychain, hex_key.as_bytes()) {
+                    Ok(()) => {
+                        return match source {
+                            Some(KeySource::Legacy) => {
+                                self.store.delete_legacy(&self.service, &self.account)
+                            }
+                            Some(KeySource::Bound(old)) => {
+                                self.store
+                                    .delete_bound(&self.bound_service(), &self.account, old)
+                            }
+                            None => Ok(()),
+                        };
+                    }
+                    Err(AgentError::Unsupported(reason))
+                        if keychain == BoundKeychain::UserPresence =>
+                    {
+                        return Err(user_presence_unavailable(&reason));
+                    }
+                    Err(AgentError::Unsupported(message)) => unsupported = Some(message),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(AgentError::Unsupported(unsupported.unwrap_or_else(|| {
+                "no macOS Keychain is available for the keyring key".into()
+            })))
         }
     }
 
@@ -358,19 +696,66 @@ pub mod macos {
         }
 
         fn seal(&self, plaintext: &[u8]) -> CoreResult<Vec<u8>> {
-            let key = self.ensure_key().map_err(core_err)?;
+            // Reuse only a key that opened this keyring or that this
+            // protector wrote. Otherwise write a fresh one: an item found in
+            // the keychain may have been planted by another process.
+            let key = if let Some(key) = self.cached() {
+                key
+            } else {
+                let fresh = SymmetricKey::generate();
+                self.store_key(&fresh, None).map_err(core_err)?;
+                self.cache(&fresh);
+                fresh
+            };
             Ok(seal_with_key(SCHEME, &self.scope(), &key, plaintext))
         }
 
         fn open(&self, sealed: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
-            let key = self
-                .load_key_from_keychain()
+            let (key, source) = self
+                .find_key()
                 .map_err(core_err)?
                 .ok_or_else(|| CoreError::NotFound("macOS Keychain item".into()))?;
-            if let Ok(mut guard) = self.cached_key.lock() {
-                *guard = Some(key.clone());
-            }
-            open_with_key(SCHEME, &self.scope(), &key, sealed)
+            let plaintext = open_with_key(SCHEME, &self.scope(), &key, sealed)?;
+            // The key opened the keyring, so it is the one Dern sealed with:
+            // move it out of an item older versions left, or into the user
+            // presence keychain once this build can use it.
+            self.store_key(&key, Some(source)).map_err(core_err)?;
+            self.cache(&key);
+            Ok(plaintext)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            AgentError, BoundKeychain, lookup_keychains, storage_keychains,
+            user_presence_unavailable,
+        };
+
+        #[test]
+        fn user_presence_stores_only_in_the_user_presence_keychain() {
+            assert_eq!(storage_keychains(true), [BoundKeychain::UserPresence]);
+            assert_eq!(storage_keychains(false), [BoundKeychain::Login]);
+        }
+
+        #[test]
+        fn user_presence_reads_the_user_presence_keychain_first() {
+            assert_eq!(
+                lookup_keychains(true),
+                [BoundKeychain::UserPresence, BoundKeychain::Login]
+            );
+            assert_eq!(lookup_keychains(false), [BoundKeychain::Login]);
+        }
+
+        #[test]
+        fn user_presence_unavailable_explains_the_reason_and_the_way_out() {
+            let AgentError::Unsupported(message) = user_presence_unavailable("missing entitlement")
+            else {
+                panic!("expected an unsupported error");
+            };
+            assert!(message.contains("missing entitlement"));
+            assert!(message.contains("refuses to store or use the keyring key"));
+            assert!(message.contains("passphrase"));
         }
     }
 }
@@ -881,17 +1266,29 @@ pub mod fido2 {
     pub trait Fido2Driver: Send + Sync {
         /// Evaluates the authenticator's CTAP2 `hmac-secret` extension over
         /// `salt` for `(rp_id, credential_id)`.
+        ///
+        /// With `user_verification` the assertion must verify the user (with
+        /// `pin`, or however the driver asks for it). The authenticator
+        /// returns a different secret with and without user verification, so
+        /// a key wrapped one way only unwraps the same way.
         fn assert_hmac_secret(
             &self,
             rp_id: &str,
             credential_id: &[u8],
             salt: &[u8; 32],
             pin: Option<&str>,
+            user_verification: bool,
         ) -> Result<Zeroizing<[u8; 32]>>;
     }
 
     /// FIDO2 `hmac-secret` driver backed by the `fido2-assert` CLI (from
     /// `libfido2-tools`) without any C library linkage in Dern.
+    ///
+    /// `fido2-assert` reads a PIN only from the terminal, so this driver
+    /// cannot pass the configured PIN itself. When user verification is
+    /// asked for it passes `-v`: the authenticator then checks the PIN that
+    /// `fido2-assert` prompts for, and the assertion fails without it,
+    /// instead of the PIN being silently dropped.
     pub struct Fido2TokenCliDriver {
         device_path: Option<String>,
         runner: Arc<dyn CommandRunner>,
@@ -922,6 +1319,7 @@ pub mod fido2 {
             credential_id: &[u8],
             salt: &[u8; 32],
             _pin: Option<&str>,
+            user_verification: bool,
         ) -> Result<Zeroizing<[u8; 32]>> {
             // `fido2-assert -G -h` accepts line-oriented inputs:
             // 1. clientDataHash (base64, 32 bytes)
@@ -937,6 +1335,11 @@ pub mod fido2 {
                 BASE64_STD.encode(salt),
             ));
             let mut args = vec!["-G", "-h"];
+            if user_verification {
+                // Never fall back to a touch-only assertion when user
+                // verification was asked for.
+                args.push("-v");
+            }
             let dev_owned;
             if let Some(dev) = &self.device_path {
                 dev_owned = dev.clone();
@@ -1000,14 +1403,18 @@ pub mod fido2 {
     }
 
     impl Fido2Driver for InMemoryFido2Driver {
+        /// Like a real authenticator, checks the PIN only with user
+        /// verification, and returns a different secret with and without it.
         fn assert_hmac_secret(
             &self,
             rp_id: &str,
             credential_id: &[u8],
             salt: &[u8; 32],
             pin: Option<&str>,
+            user_verification: bool,
         ) -> Result<Zeroizing<[u8; 32]>> {
-            if let Some(expected) = &self.required_pin
+            if user_verification
+                && let Some(expected) = &self.required_pin
                 && pin != Some(expected.as_str())
             {
                 return Err(AgentError::Unauthorized("invalid FIDO2 PIN".into()));
@@ -1018,6 +1425,9 @@ pub mod fido2 {
             t.append_str("rp_id", rp_id)
                 .append("credential_id", credential_id)
                 .append("salt", salt);
+            if user_verification {
+                t.append_str("user_verification", "required");
+            }
             mac.update(t.as_bytes());
             let mut out = Zeroizing::new([0u8; 32]);
             out.copy_from_slice(&mac.finalize().into_bytes());
@@ -1032,6 +1442,11 @@ pub mod fido2 {
         salt: Bytes,
         wrap_nonce: Bytes,
         wrap_ct: Bytes,
+        /// Whether the hmac-secret that wraps the key came from an assertion
+        /// with user verification. Envelopes from before this field were
+        /// wrapped without it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_verified: bool,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -1114,12 +1529,20 @@ pub mod fido2 {
             SymmetricKey::from_bytes(*kek)
         }
 
-        fn wrap_aad(rp_id: &str, credential_id: &[u8], salt: &[u8]) -> Transcript {
+        fn wrap_aad(
+            rp_id: &str,
+            credential_id: &[u8],
+            salt: &[u8],
+            user_verified: bool,
+        ) -> Transcript {
             let mut t = Transcript::new("dern/v3/fido2-wrap");
             t.append_str("scheme", SCHEME)
                 .append_str("rp_id", rp_id)
                 .append("credential_id", credential_id)
                 .append("salt", salt);
+            if user_verified {
+                t.append_str("user_verification", "required");
+            }
             t
         }
 
@@ -1146,15 +1569,18 @@ pub mod fido2 {
             }
             let salt: [u8; 32] = random();
             let pin = self.pin_clone();
+            // A configured PIN means the caller wants user verification.
+            let user_verified = pin.is_some();
             let hmac_secret = self.driver.assert_hmac_secret(
                 &self.rp_id,
                 &self.credential_id,
                 &salt,
                 pin.as_deref().map(String::as_str),
+                user_verified,
             )?;
             let kek = Self::derive_kek(&hmac_secret, &salt, &self.rp_id, &self.credential_id);
             let seal_key = SymmetricKey::generate();
-            let aad = Self::wrap_aad(&self.rp_id, &self.credential_id, &salt);
+            let aad = Self::wrap_aad(&self.rp_id, &self.credential_id, &salt, user_verified);
             let (wrap_nonce, wrap_ct) = kek.seal(aad.as_bytes(), seal_key.expose());
             let wrapped = Fido2WrappedKey {
                 rp_id: self.rp_id.clone(),
@@ -1162,6 +1588,7 @@ pub mod fido2 {
                 salt: Bytes::from(salt),
                 wrap_nonce,
                 wrap_ct,
+                user_verified,
             };
             let cached = CachedFido2Key { seal_key, wrapped };
             if let Ok(mut guard) = self.cached.lock() {
@@ -1211,6 +1638,10 @@ pub mod fido2 {
             }
             let salt: [u8; 32] = env.wrapped_key.salt.to_array("FIDO2 salt")?;
             let pin = self.pin_clone();
+            // Assert the way the key was wrapped: the authenticator's secret
+            // differs with and without user verification. Clearing the flag
+            // only yields the other secret, which does not unwrap the key.
+            let user_verified = env.wrapped_key.user_verified;
             let hmac_secret = self
                 .driver
                 .assert_hmac_secret(
@@ -1218,10 +1649,11 @@ pub mod fido2 {
                     &self.credential_id,
                     &salt,
                     pin.as_deref().map(String::as_str),
+                    user_verified,
                 )
                 .map_err(core_err)?;
             let kek = Self::derive_kek(&hmac_secret, &salt, &self.rp_id, &self.credential_id);
-            let wrap_aad = Self::wrap_aad(&self.rp_id, &self.credential_id, &salt);
+            let wrap_aad = Self::wrap_aad(&self.rp_id, &self.credential_id, &salt, user_verified);
             let raw_seal = kek.open(
                 "keyring (FIDO2 unwrap)",
                 &env.wrapped_key.wrap_nonce,
@@ -1244,11 +1676,18 @@ pub mod fido2 {
                 data_aad.as_bytes(),
                 env.ct.as_slice(),
             )?;
-            if let Ok(mut guard) = self.cached.lock() {
-                *guard = Some(CachedFido2Key {
-                    seal_key,
-                    wrapped: env.wrapped_key,
-                });
+            // A key wrapped without user verification while a PIN is now
+            // configured is not reused: the next seal wraps a fresh key with
+            // user verification.
+            if user_verified || pin.is_none() {
+                if let Ok(mut guard) = self.cached.lock() {
+                    *guard = Some(CachedFido2Key {
+                        seal_key,
+                        wrapped: env.wrapped_key,
+                    });
+                }
+            } else if let Ok(mut guard) = self.cached.lock() {
+                *guard = None;
             }
             Ok(plaintext)
         }
@@ -1257,7 +1696,7 @@ pub mod fido2 {
 
 pub use fido2::{Fido2Driver, Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver};
 pub use linux::{LinuxKeyringBackend, LinuxSecretServiceProtector};
-pub use macos::MacOsKeychainProtector;
+pub use macos::{BoundKeychain, KeychainStore, MacOsKeychainProtector, SystemKeychain};
 pub use windows::WindowsDpapiProtector;
 
 /// Runtime selector across all supported `KeyProtector` implementations.

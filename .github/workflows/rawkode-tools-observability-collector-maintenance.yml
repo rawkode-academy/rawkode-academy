@@ -56,7 +56,7 @@ jobs:
       with:
         fetch-depth: 2
     - name: Cache /nix on Namespace volume
-      uses: namespacelabs/nscloud-cache-action@v1
+      uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9
       with:
         cache: nix
     - name: Prepare Determinate receipt
@@ -69,7 +69,7 @@ jobs:
           fi
         fi
     - name: Install Determinate Nix
-      uses: DeterminateSystems/determinate-nix-action@v3
+      uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f
       with:
         extra-conf: accept-flake-config = true
     - name: Prune Determinate Nix receipt
@@ -90,7 +90,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.86.0"
+        cuenv_version="0.89.0"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi
