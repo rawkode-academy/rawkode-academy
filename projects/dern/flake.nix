@@ -54,6 +54,8 @@
       androidPlatform = "36";
       androidBuildTools = "36.0.0";
       androidNdk = "28.2.13676358";
+      # The managed devices' system image (A24): API 35, x86_64.
+      androidDevicePlatform = "35";
 
       workspaceToml = lib.importTOML ./Cargo.toml;
       cliToml = lib.importTOML ./crates/dern-cli/Cargo.toml;
@@ -255,18 +257,52 @@
 
           # The Android NDK is not published for aarch64-linux hosts.
           androidSupported = system != "aarch64-linux";
-          androidSdk =
-            (pkgs.androidenv.composeAndroidPackages {
-              platformVersions = [ androidPlatform ];
-              buildToolsVersions = [ androidBuildTools ];
-              platformToolsVersion = "latest";
-              includeNDK = true;
-              ndkVersions = [ androidNdk ];
-              cmakeVersions = [ "3.22.1" ];
-              includeEmulator = false;
-              includeSystemImages = false;
-            }).androidsdk;
-          sdkRoot = "${androidSdk}/libexec/android-sdk";
+          androidSdkWith =
+            {
+              emulator ? false,
+            }:
+            (pkgs.androidenv.composeAndroidPackages (
+              {
+                platformVersions = [ androidPlatform ];
+                buildToolsVersions = [ androidBuildTools ];
+                platformToolsVersion = "latest";
+                includeNDK = true;
+                ndkVersions = [ androidNdk ];
+                cmakeVersions = [ "3.22.1" ];
+                includeEmulator = false;
+                includeSystemImages = false;
+              }
+              # The managed devices of apps/android/app (A24): the emulator and
+              # the API 35 x86_64 Google APIs images, 4 KB and 16 KB pages. The
+              # Nix SDK is read-only, so Gradle finds them here and downloads
+              # nothing.
+              // lib.optionalAttrs emulator {
+                platformVersions = [
+                  androidDevicePlatform
+                  androidPlatform
+                ];
+                includeEmulator = true;
+                includeSystemImages = true;
+                systemImageTypes = [
+                  "google_apis"
+                  "google_apis_ps16k"
+                ];
+                abiVersions = [ "x86_64" ];
+              }
+            )).androidsdk;
+          androidSdk = androidSdkWith { };
+          androidEnvironment =
+            sdk:
+            let
+              root = "${sdk}/libexec/android-sdk";
+            in
+            {
+              ANDROID_HOME = root;
+              ANDROID_SDK_ROOT = root;
+              ANDROID_NDK_HOME = "${root}/ndk/${androidNdk}";
+              # Gradle's Maven aapt2 is dynamically linked and will not run on NixOS.
+              GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${root}/build-tools/${androidBuildTools}/aapt2";
+            };
           isLinux = pkgs.stdenv.hostPlatform.isLinux;
           defaultShell = pkgs.mkShell (
             {
@@ -310,17 +346,36 @@
               # here, not from the host's drivers.
               GPUI_SMOKE_MESA = "${pkgs.mesa}";
             }
-            // lib.optionalAttrs androidSupported {
-              ANDROID_HOME = sdkRoot;
-              ANDROID_SDK_ROOT = sdkRoot;
-              ANDROID_NDK_HOME = "${sdkRoot}/ndk/${androidNdk}";
-              # Gradle's Maven aapt2 is dynamically linked and will not run on NixOS.
-              GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${sdkRoot}/build-tools/${androidBuildTools}/aapt2";
-            }
+            // lib.optionalAttrs androidSupported (androidEnvironment androidSdk)
           );
         in
         {
           default = defaultShell;
+        }
+        # The managed-device shell (A24): the default shell's Rust and JDK with
+        # an Android SDK that adds the emulator and the system images. Kept
+        # apart so the default shell stays small. Only x86_64 Linux runs the
+        # x86_64 images under KVM, which the nightly androidDevices job needs.
+        // lib.optionalAttrs (system == "x86_64-linux") {
+          android-emulator =
+            let
+              emulatorSdk = androidSdkWith { emulator = true; };
+            in
+            pkgs.mkShell (
+              {
+                packages = [
+                  rustToolchain
+                  pkgs.jdk17
+                  pkgs.cargo-ndk
+                  pkgs.nodejs_24
+                  # Gradle marks the managed devices' AVD folders no-copy-on-write.
+                  pkgs.e2fsprogs
+                  emulatorSdk
+                ];
+                JAVA_HOME = "${pkgs.jdk17}";
+              }
+              // androidEnvironment emulatorSdk
+            );
         }
         # The Tauri shell (apps/desktop/src-tauri with the tauri-desktop
         # feature) links WebKitGTK, which the default shell leaves out. CI's

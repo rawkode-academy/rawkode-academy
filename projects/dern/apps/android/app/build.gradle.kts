@@ -18,6 +18,7 @@ android {
         targetSdk = libs.versions.android.compileSdk.get().toInt()
         versionCode = 1
         versionName = "0.0.0-dev"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
@@ -34,6 +35,33 @@ android {
             // Robolectric launches MainActivity from the merged manifest
             // and needs its theme.
             isIncludeAndroidResources = true
+        }
+        // The device half of the conformance suite (src/androidTest): what
+        // a JVM cannot show, on emulators Gradle boots from the SDK of
+        // `nix develop .#android-emulator`. `androidDevicesGroupDebugAndroidTest`
+        // runs both; the nightly androidDevices pipeline runs it.
+        managedDevices {
+            localDevices {
+                create("pixelApi35") {
+                    device = "Pixel 6"
+                    apiLevel = 35
+                    systemImageSource = "google"
+                    testedAbi = "x86_64"
+                }
+                create("pixelApi35SixteenKilobytePages") {
+                    device = "Pixel 6"
+                    apiLevel = 35
+                    systemImageSource = "google"
+                    testedAbi = "x86_64"
+                    pageAlignment = com.android.build.api.dsl.ManagedVirtualDevice.PageAlignment.FORCE_16KB_PAGES
+                }
+            }
+            groups {
+                create("androidDevices") {
+                    targetDevices.add(localDevices["pixelApi35"])
+                    targetDevices.add(localDevices["pixelApi35SixteenKilobytePages"])
+                }
+            }
         }
     }
 }
@@ -114,4 +142,9 @@ dependencies {
     // the conformance suite needs to load the host dern-mobile library.
     testImplementation(libs.jna)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+
+    androidTestImplementation(libs.androidx.test.core)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.junit)
 }
