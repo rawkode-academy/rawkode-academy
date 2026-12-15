@@ -84,6 +84,21 @@ class DernTextFieldsTest {
     }
 
     @Test
+    fun everyEditMovesTheRevisionEvenWhenTheLengthStaysTheSame() {
+        val state = SecretFieldState()
+        setContent { SecretTextField(state = state, label = "Passphrase") }
+        val field = secretEditTexts().single()
+        typeInto(field, "a")
+        val afterTyping = state.revision
+
+        compose.runOnUiThread { field.text.replace(0, 1, "b") }
+        compose.waitForIdle()
+
+        assertEquals(1, state.length)
+        assertTrue("a same-length edit is still an edit", state.revision > afterTyping)
+    }
+
+    @Test
     fun showAndHideKeepTheKeyboardFlagsAndALockMasksAgain() {
         val state = SecretFieldState()
         setContent { SecretTextField(state = state, label = "Passphrase") }

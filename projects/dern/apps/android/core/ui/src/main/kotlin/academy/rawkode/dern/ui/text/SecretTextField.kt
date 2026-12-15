@@ -43,6 +43,13 @@ class SecretFieldState {
     var length: Int by mutableIntStateOf(0)
         private set
 
+    /**
+     * Counts the edits since the field was created, so a screen can react to
+     * every change (a strength check) without holding the text.
+     */
+    var revision: Int by mutableIntStateOf(0)
+        private set
+
     /** True while the field is empty. */
     val isEmpty: Boolean
         get() = length == 0
@@ -57,7 +64,10 @@ class SecretFieldState {
 
     internal fun attach(field: DernSecretEditText) {
         editText = field
-        field.onLengthChanged = { length = it }
+        field.onLengthChanged = {
+            length = it
+            revision++
+        }
         length = field.text?.length ?: 0
     }
 
