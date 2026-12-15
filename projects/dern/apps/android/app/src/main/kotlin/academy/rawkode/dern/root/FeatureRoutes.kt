@@ -2,6 +2,8 @@ package academy.rawkode.dern.root
 
 import academy.rawkode.dern.feature.devices.DevicesAndSyncScreen
 import academy.rawkode.dern.feature.generator.GeneratorRoute
+import academy.rawkode.dern.feature.vaults.ItemDetailNavigator
+import academy.rawkode.dern.feature.vaults.ItemDetailRoute
 import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
 import academy.rawkode.dern.feature.vaults.VaultsNavigator
@@ -33,10 +35,17 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
     val devices = dependencies.devices
     val recoveryShares = dependencies.recoveryShares
     val clipboard = dependencies.sensitiveClipboard
+    val itemDetail = dependencies.itemDetail
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
         vaults != null && route == DernRoute.Vaults -> VaultsHomeRoute(vaults, navigator)
         vaults != null && route is DernRoute.VaultItems -> VaultItemsRoute(route.vault, vaults, navigator)
+        itemDetail != null && route is DernRoute.Item -> ItemDetailRoute(
+            vault = route.vault,
+            itemId = route.itemId,
+            dependencies = itemDetail,
+            navigator = remember(session, route) { SessionItemDetailNavigator(session, route) },
+        )
         watchtower != null && route == DernRoute.Watchtower -> WatchtowerRoute(
             audits = watchtower,
             lock = dependencies.lockController,
@@ -67,6 +76,23 @@ internal class SessionVaultsNavigator(private val session: SessionHolder) : Vaul
     }
 }
 
+/** The item detail's navigation, as pushes and pops on [session]'s back stack. */
+internal class SessionItemDetailNavigator(
+    private val session: SessionHolder,
+    private val route: DernRoute.Item,
+) : ItemDetailNavigator {
+    override fun editItem(vault: String, itemId: String) = session.open(DernRoute.EditItem(vault, itemId))
+
+    override fun close() {
+        // Only this item's own entry leaves; a screen opened on top stays.
+        if (session.backStack.lastOrNull() == route) session.back()
+    }
+
+    override fun onSessionExpired() {
+        if (session.isActive) session.sessionExpired = true
+    }
+}
+
 /** A placeholder for [route], until its feature screen is built. */
 @Composable
 internal fun PlaceholderRouteScreen(route: DernRoute) {
@@ -78,6 +104,7 @@ internal fun PlaceholderRouteScreen(route: DernRoute) {
         is DernRoute.VaultItems -> RootPlaceholder("Items", "This vault's items appear here.")
         is DernRoute.Item -> RootPlaceholder("Item", "The item's details appear here.")
         is DernRoute.NewItem -> RootPlaceholder("New item", "The item editor appears here.")
+        is DernRoute.EditItem -> RootPlaceholder("Edit item", "The item editor appears here.")
         DernRoute.Import -> RootPlaceholder("Import", "Import from 1Password and other managers here.")
         DernRoute.Appearance -> RootPlaceholder("Appearance", "Colour mode and theme.")
         DernRoute.AccountSecurity -> RootPlaceholder("Account & Security", "Lock timeout, autofill and account reset.")

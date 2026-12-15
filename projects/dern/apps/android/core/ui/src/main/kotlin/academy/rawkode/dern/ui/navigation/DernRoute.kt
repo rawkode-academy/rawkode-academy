@@ -30,6 +30,9 @@ sealed interface DernRoute {
     /** The editor for a new item in [vault]. */
     data class NewItem(val vault: String) : DernRoute
 
+    /** The editor for an existing item. */
+    data class EditItem(val vault: String, val itemId: String) : DernRoute
+
     /** Importing from another password manager, a developer file or a backup. */
     data object Import : DernRoute
 

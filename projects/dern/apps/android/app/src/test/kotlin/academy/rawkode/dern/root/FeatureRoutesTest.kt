@@ -170,4 +170,26 @@ class FeatureRoutesTest {
         navigator.openImport()
         assertTrue(session.backStack.isEmpty())
     }
+
+    @Test
+    fun theItemNavigatorEditsByRouteKeyAndLeavesOnlyItsOwnEntry() {
+        val session = SessionHolder(0, "did:plc:me")
+        val item = DernRoute.Item(personal.reference, "id")
+        session.open(DernRoute.VaultItems(personal.reference))
+        session.open(item)
+        val navigator = SessionItemDetailNavigator(session, item)
+
+        navigator.editItem(personal.reference, "id")
+        assertEquals(DernRoute.EditItem(personal.reference, "id"), session.backStack.last())
+        // The editor is on top: leaving the item must not pop it.
+        navigator.close()
+        assertEquals(DernRoute.EditItem(personal.reference, "id"), session.backStack.last())
+
+        session.back()
+        navigator.close()
+        assertEquals(listOf(DernRoute.Vaults, DernRoute.VaultItems(personal.reference)), session.backStack.toList())
+
+        navigator.onSessionExpired()
+        assertTrue(session.sessionExpired)
+    }
 }

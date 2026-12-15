@@ -38,7 +38,9 @@ import academy.rawkode.dern.data.WebsiteIcons
 import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.feature.generator.PreferencesGeneratorDefaults
 import academy.rawkode.dern.feature.generator.RepositoryGeneratorSource
+import academy.rawkode.dern.feature.vaults.ItemDetailDependencies
 import academy.rawkode.dern.feature.vaults.PreferencesContactCardLinkStore
+import academy.rawkode.dern.feature.vaults.RepositoryItemDetailSource
 import academy.rawkode.dern.feature.vaults.RepositoryVaultsSource
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
 import academy.rawkode.dern.feature.passkeys.PasskeysService
@@ -174,6 +176,19 @@ class AppContainer(application: DernApplication) : RootDependencies {
         contactPicker = contactPicker,
         contactCardLinks = PreferencesContactCardLinkStore(preferences),
         websiteIcon = { vault, item -> websiteIcons.icon(vault, item) },
+    )
+
+    /**
+     * The item detail: field secrecy and every copy decided in Rust, the
+     * attachments through the Storage Access Framework, the contact card.
+     */
+    override val itemDetail = ItemDetailDependencies(
+        source = RepositoryItemDetailSource(repository),
+        clipboard = sensitiveClipboard,
+        documents = documentIo,
+        lock = lockController,
+        contactPicker = contactPicker,
+        contactCardLinks = PreferencesContactCardLinkStore(preferences),
     )
 
     /** The generator tab: Rust generates and measures, the defaults live in the preferences. */

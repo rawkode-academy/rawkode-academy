@@ -10,6 +10,7 @@ import academy.rawkode.dern.data.SignInState
 import academy.rawkode.dern.data.WatchtowerAudits
 import academy.rawkode.dern.onboarding.OnboardingService
 import academy.rawkode.dern.feature.lock.UnlockSource
+import academy.rawkode.dern.feature.vaults.ItemDetailDependencies
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
 import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.settings.SettingsDependencies
@@ -124,6 +125,10 @@ interface RootDependencies {
 
     /** What the vaults screens read and change; `null` shows placeholders instead. */
     val vaults: VaultsDependencies?
+        get() = null
+
+    /** What the item detail reads, copies and changes; `null` shows its placeholder. */
+    val itemDetail: ItemDetailDependencies?
         get() = null
 
     /** The Watchtower audit for its screen; `null` shows the placeholder. */
