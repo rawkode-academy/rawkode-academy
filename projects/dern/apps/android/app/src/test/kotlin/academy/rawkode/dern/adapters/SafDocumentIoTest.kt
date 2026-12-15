@@ -7,6 +7,7 @@ import academy.rawkode.dern.data.DocumentContent
 import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.data.exportToDocument
 import academy.rawkode.dern.root.FakeLockController
+import academy.rawkode.dern.root.RecordingForeignActivities
 import android.app.Activity
 import android.app.Application
 import android.content.Intent
@@ -46,7 +47,8 @@ import java.io.OutputStream
 @OptIn(ExperimentalCoroutinesApi::class)
 class SafDocumentIoTest {
     private val document: Uri = Uri.parse("content://com.android.providers.downloads.documents/document/42")
-    private val host = ActivityHost()
+    private val foreignActivities = RecordingForeignActivities()
+    private val host = ActivityHost(foreignActivities)
 
     /** An in-memory provider that records the calls a document gets. */
     private class FakeDocuments(
@@ -119,6 +121,31 @@ class SafDocumentIoTest {
         shadowOf(activity).receiveResult(launched.intent, resultCode, data)
         shadowOf(Looper.getMainLooper()).idle()
         return launched.intent
+    }
+
+    @Test
+    fun thePickerIsAnnouncedAsAForeignActivityUntilItsResultArrives() {
+        val activity = attachedActivity()
+
+        val picked = startOnMain { io(FakeDocuments()).pickForCreate("vault.csv", "text/csv", localOnly = true) }
+        // Announced before the picker covers the main activity, so its
+        // stop does not lock the session the export runs in.
+        assertEquals(listOf("expect"), foreignActivities.calls)
+        answer(activity, Activity.RESULT_OK, Intent().setData(document))
+
+        assertEquals(document, picked.getCompleted())
+        assertEquals(listOf("expect", "stop"), foreignActivities.calls)
+    }
+
+    @Test
+    fun aPickerThatCannotStartEndsTheExpectation() {
+        val activity = attachedActivity()
+        shadowOf(activity.application).checkActivities(true)
+
+        val picked = startOnMain { io(FakeDocuments()).pickForOpen(listOf("text/csv")) }
+
+        assertTrue(picked.getCompletionExceptionOrNull() is DernFailure.Failed)
+        assertEquals(listOf("expect", "stop"), foreignActivities.calls)
     }
 
     @Test

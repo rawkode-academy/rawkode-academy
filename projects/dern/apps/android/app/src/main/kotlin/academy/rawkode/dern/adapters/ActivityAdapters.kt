@@ -3,6 +3,7 @@ package academy.rawkode.dern.adapters
 import academy.rawkode.dern.AccountRecovery
 import academy.rawkode.dern.AndroidKeystoreWrapper
 import academy.rawkode.dern.AndroidPresenceKey
+import academy.rawkode.dern.ForeignActivityLaunches
 import academy.rawkode.dern.PresenceKeyInvalidatedException
 import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
@@ -30,8 +31,13 @@ import java.lang.ref.WeakReference
  * and the document pickers. `MainActivity` attaches itself on create and
  * detaches on destroy. A call while none is attached fails at once; it
  * never waits for one.
+ *
+ * Every picker, Custom Tab and Credential Manager ceremony the app opens
+ * over the main activity is announced to [foreignActivities] first, so the
+ * main activity stopping under it is not reported as the app going to the
+ * background ([ForeignActivityLaunches]).
  */
-class ActivityHost {
+class ActivityHost(val foreignActivities: ForeignActivityLaunches? = null) {
     @Volatile
     private var attached: WeakReference<FragmentActivity>? = null
 
@@ -63,7 +69,7 @@ class ActivityHost {
 /** [RecoveryCeremonies] over [AccountRecovery] on the attached activity. */
 class AccountRecoveryCeremonies(private val host: ActivityHost) : RecoveryCeremonies {
     override fun create(): RecoveryCeremony {
-        val recovery = AccountRecovery(host.require())
+        val recovery = AccountRecovery(host.require(), host.foreignActivities)
         return object : RecoveryCeremony {
             override val provider: RecoveryProvider = recovery
 

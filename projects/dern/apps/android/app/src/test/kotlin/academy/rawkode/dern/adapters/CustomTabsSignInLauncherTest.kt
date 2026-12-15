@@ -4,6 +4,7 @@ import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.data.SignInState
 import academy.rawkode.dern.root.FakeLockController
+import academy.rawkode.dern.root.RecordingForeignActivities
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
@@ -49,7 +50,8 @@ class CustomTabsSignInLauncherTest {
             keepAliveEvents += "stop"
         }
     }
-    private val host = ActivityHost()
+    private val foreignActivities = RecordingForeignActivities()
+    private val host = ActivityHost(foreignActivities)
     private val state = SignInState()
     private val lock = FakeLockController()
 
@@ -118,6 +120,7 @@ class CustomTabsSignInLauncherTest {
         assertTrue(intent.hasExtra(CustomTabsIntent.EXTRA_SESSION))
         assertEquals(CustomTabsIntent.SHARE_STATE_OFF, intent.getIntExtra(CustomTabsIntent.EXTRA_SHARE_STATE, -1))
         assertTrue("no activity is attached", intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+        assertTrue("a tab in its own task covers no Dern window", foreignActivities.calls.isEmpty())
     }
 
     @Test
@@ -131,6 +134,9 @@ class CustomTabsSignInLauncherTest {
         val intent = shadowOf(activity).nextStartedActivity!!
         assertEquals(CustomTabsIntent.SHARE_STATE_OFF, intent.getIntExtra(CustomTabsIntent.EXTRA_SHARE_STATE, -1))
         assertEquals(0, intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK)
+        // The tab covers the main activity: its stop must not lock the
+        // session and cancel this sign-in.
+        assertEquals(listOf("expect"), foreignActivities.calls)
     }
 
     @Test

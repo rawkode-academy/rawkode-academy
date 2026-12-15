@@ -19,6 +19,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
+import java.time.Duration
 import java.util.Collections
 
 /**
@@ -219,6 +220,81 @@ class SessionLockPathTest {
         app.lifecycleCallbacks.onActivityStopped(main)
 
         assertFalse(fake.calls.contains("appBackgrounded"))
+    }
+
+    @Test
+    fun aForeignActivityTheAppStartedIsNotATripToTheBackground() {
+        val main = Robolectric.buildActivity(MainActivity::class.java).get()
+        app.lifecycleCallbacks.onActivityStarted(main)
+
+        // A picker, Custom Tab or passkey ceremony covers the main activity.
+        app.expectForeignActivity()
+        app.lifecycleCallbacks.onActivityStopped(main)
+        assertFalse(fake.calls.contains("appBackgrounded"))
+
+        // Its result brings the main activity back; the exemption is spent.
+        app.lifecycleCallbacks.onActivityStarted(main)
+        app.lifecycleCallbacks.onActivityStopped(main)
+        assertEquals(1, fake.calls.count { it == "appBackgrounded" })
+    }
+
+    @Test
+    fun anExpectationCoversOneStopOnly() {
+        val main = Robolectric.buildActivity(MainActivity::class.java).get()
+        val sheet = Robolectric.buildActivity(SheetStandInActivity::class.java).get()
+        app.lifecycleCallbacks.onActivityStarted(main)
+        app.expectForeignActivity()
+        app.lifecycleCallbacks.onActivityStopped(main)
+
+        // A sheet coming and going never renews it, and the next trip locks.
+        app.lifecycleCallbacks.onActivityStarted(sheet)
+        app.lifecycleCallbacks.onActivityStopped(sheet)
+        app.lifecycleCallbacks.onActivityStarted(main)
+        app.lifecycleCallbacks.onActivityStopped(main)
+
+        assertEquals(1, fake.calls.count { it == "appBackgrounded" })
+    }
+
+    @Test
+    fun anExpectationLapsesAfterItsWindow() {
+        val main = Robolectric.buildActivity(MainActivity::class.java).get()
+        app.lifecycleCallbacks.onActivityStarted(main)
+        app.expectForeignActivity()
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        app.lifecycleCallbacks.onActivityStopped(main)
+
+        assertTrue(fake.calls.contains("appBackgrounded"))
+    }
+
+    @Test
+    fun anExpectationEndsWhenTheWindowDidNotStartOrOnAnyLock() {
+        val main = Robolectric.buildActivity(MainActivity::class.java).get()
+
+        app.lifecycleCallbacks.onActivityStarted(main)
+        app.expectForeignActivity()
+        app.stopExpectingForeignActivity()
+        app.lifecycleCallbacks.onActivityStopped(main)
+        assertEquals(1, fake.calls.count { it == "appBackgrounded" })
+
+        app.lifecycleCallbacks.onActivityStarted(main)
+        app.expectForeignActivity()
+        fake.rustLocked()
+        app.lifecycleCallbacks.onActivityStopped(main)
+        assertEquals(2, fake.calls.count { it == "appBackgrounded" })
+    }
+
+    @Test
+    fun screenOffStillLocksWhileAForeignActivityCoversTheApp() {
+        val main = Robolectric.buildActivity(MainActivity::class.java).get()
+        app.lifecycleCallbacks.onActivityStarted(main)
+        app.expectForeignActivity()
+        app.lifecycleCallbacks.onActivityStopped(main)
+
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF).setPackage(app.packageName))
+        idleMainLooper()
+
+        assertTrue(fake.calls.contains("osLocked"))
     }
 
     @Test

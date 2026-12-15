@@ -81,6 +81,19 @@ interface DernNativeRuntime {
     suspend fun awaitSessionEvents() {}
 }
 
+/**
+ * Told when the app itself is about to cover the main activity with
+ * another app's window that hands a result back: a document or contact
+ * picker, a sign-in Custom Tab, a Credential Manager ceremony.
+ */
+interface ForeignActivityLaunches {
+    /** The app is about to start the window; call on the main thread, right before it. */
+    fun expectForeignActivity()
+
+    /** The window did not start, or its result arrived: the expectation ends. */
+    fun stopExpectingForeignActivity()
+}
+
 /** Told by a session client's lock listener about every lock, on any thread. */
 fun interface SessionLockSink {
     /** The client locked, whatever the cause. */
@@ -105,7 +118,7 @@ fun interface SessionLockSink {
  *
  * Either way the fan-out bumps [lockEpoch] first and then runs [lockHooks].
  */
-open class DernApplication : Application() {
+open class DernApplication : Application(), ForeignActivityLaunches {
     /**
      * Whether Rust owns the session. The native app's application turns it
      * on; the Flutter app keeps the legacy client.
@@ -135,6 +148,10 @@ open class DernApplication : Application() {
 
     @Volatile
     private var mainForegroundCount: Int = 0
+
+    /** When the app last said it is starting a foreign activity (`elapsedRealtime`), or 0. */
+    @Volatile
+    private var foreignActivityExpectedAtMs: Long = 0L
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -244,6 +261,38 @@ open class DernApplication : Application() {
      */
     suspend fun awaitSessionEvents() = runtime.awaitSessionEvents()
 
+    /**
+     * The app is about to open a picker, a sign-in Custom Tab or a
+     * Credential Manager ceremony over the main activity. If the last main
+     * activity stops within [FOREIGN_ACTIVITY_WINDOW_MS], that stop is not
+     * reported to Rust as a trip to the background, so the result comes
+     * back to the session that asked for it instead of to a locked app:
+     * under the default grace of 0, an export, an import, a sign-in while
+     * unlocked or a passkey ceremony could otherwise never complete.
+     *
+     * The exemption is bounded: it covers one stop, only one the app
+     * started itself; Rust's idle deadline keeps running (nothing records
+     * activity in the other app's window) and still locks; screen-off
+     * still locks at once; and the next main-activity start or any lock
+     * ends it. Only with Rust owning the session; the legacy client keeps
+     * its own five-minute deadline.
+     */
+    override fun expectForeignActivity() {
+        if (!rustOwnsSession) return
+        foreignActivityExpectedAtMs = SystemClock.elapsedRealtime()
+    }
+
+    override fun stopExpectingForeignActivity() {
+        foreignActivityExpectedAtMs = 0L
+    }
+
+    /** Whether a stop now is the foreign activity the app said it is starting; ends the expectation. */
+    private fun takeForeignActivityExpectation(): Boolean {
+        val expectedAt = foreignActivityExpectedAtMs
+        foreignActivityExpectedAtMs = 0L
+        return expectedAt > 0L && SystemClock.elapsedRealtime() - expectedAt <= FOREIGN_ACTIVITY_WINDOW_MS
+    }
+
     /** The session client's lock listener: Kotlin's half of every lock. */
     private fun onSessionLocked() {
         runLockFanOut()
@@ -256,6 +305,7 @@ open class DernApplication : Application() {
      */
     private fun runLockFanOut() {
         _lockEpoch.update { it + 1 }
+        foreignActivityExpectedAtMs = 0L
         lockHooks.runAll { mainHandler.post(it) }
     }
 
@@ -427,10 +477,12 @@ open class DernApplication : Application() {
      * The main activity coming to the foreground tells Rust, which locks
      * when a deadline passed in the background and never extends one. Any
      * other window (the sheets) only has Rust check its deadline: sheets
-     * never extend the main app's session.
+     * never extend the main app's session. The main activity coming back
+     * ends any foreign-activity expectation.
      */
     private fun onSessionActivityStarted(activity: Activity) {
         if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
+            foreignActivityExpectedAtMs = 0L
             mainForegroundCount += 1
             if (mainForegroundCount == 1) runtime.appForegrounded()
         }
@@ -441,18 +493,24 @@ open class DernApplication : Application() {
      * The last main activity stopping tells Rust the app went to the
      * background; under the default grace of 0 Rust locks at once. A
      * configuration change recreates the activity without leaving the
-     * foreground.
+     * foreground, and a foreign activity the app itself just started
+     * ([expectForeignActivity]) is not a trip to the background either.
      */
     private fun onSessionActivityStopped(activity: Activity) {
         if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
             mainForegroundCount = (mainForegroundCount - 1).coerceAtLeast(0)
-            if (mainForegroundCount == 0 && !activity.isChangingConfigurations) runtime.appBackgrounded()
+            if (mainForegroundCount == 0 && !activity.isChangingConfigurations) {
+                if (!takeForeignActivityExpectation()) runtime.appBackgrounded()
+            }
         }
         checkSessionDeadline()
     }
 
     private companion object {
         const val AUTO_LOCK_MS = 5 * 60 * 1000L
+
+        /** How soon after [expectForeignActivity] the main activity's stop must come to be exempt. */
+        const val FOREIGN_ACTIVITY_WINDOW_MS = 10_000L
         const val REQUEST_AUTO_LOCK = 9001
         const val AUTOFILL_ACTIVITY_CLASS = "academy.rawkode.dern.autofill.AutofillActivity"
         const val AUTOFILL_SAVE_ACTIVITY_CLASS = "academy.rawkode.dern.autofill.AutofillSaveActivity"

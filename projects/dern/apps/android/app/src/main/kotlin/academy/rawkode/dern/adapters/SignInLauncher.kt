@@ -44,7 +44,8 @@ class ServiceSignInKeepAlive(private val context: Context) : SignInKeepAlive {
  * - it starts the keep-alive service and publishes the page to [state];
  * - it opens a Custom Tab with sharing turned off, from the attached
  *   activity or else as a new task, and falls back to any browser when
- *   no Custom Tabs browser is installed.
+ *   no Custom Tabs browser is installed; a tab over the attached activity
+ *   is announced to [ActivityHost.foreignActivities] first.
  *
  * Every lock ends the sign-in here too, as a [LockStage.SignIn] hook:
  * Rust's lock fan-out has already cancelled it, and the card and
@@ -101,9 +102,14 @@ class CustomTabsSignInLauncher(
         val activity = host.current()
         val context: Context = activity ?: application
         val newTask = activity == null
+        // The tab covers the main activity: its stop is not a trip to the
+        // background, or Rust would lock and cancel this very sign-in.
+        if (activity != null) host.foreignActivities?.expectForeignActivity()
         val browser = customTabsPackage(context)
         val opened = browser != null && startIfPossible(context, signInCustomTabIntent(uri, browser, newTask))
-        if (!opened) startIfPossible(context, signInBrowserIntent(uri, newTask))
+        if (!opened && !startIfPossible(context, signInBrowserIntent(uri, newTask))) {
+            host.foreignActivities?.stopExpectingForeignActivity()
+        }
     }
 
     private fun startIfPossible(context: Context, intent: Intent): Boolean = try {

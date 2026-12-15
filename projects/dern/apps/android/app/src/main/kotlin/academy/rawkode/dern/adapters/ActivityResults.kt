@@ -28,7 +28,9 @@ private val launches = AtomicLong()
 /**
  * Starts [intent] from the attached activity and suspends until its result
  * arrives. The launcher is registered for this one launch and unregistered
- * as soon as the result arrives or the caller is cancelled.
+ * as soon as the result arrives or the caller is cancelled. The launch is
+ * announced to [ActivityHost.foreignActivities], so the session does not
+ * lock while the other app's window covers Dern.
  */
 internal suspend fun ActivityHost.launchForResult(intent: Intent, unavailableText: String): ActivityResult =
     withContext(Dispatchers.Main.immediate) {
@@ -42,12 +44,20 @@ internal suspend fun ActivityHost.launchForResult(intent: Intent, unavailableTex
                 ActivityResultContracts.StartActivityForResult(),
             ) { result ->
                 launcher?.unregister()
+                foreignActivities?.stopExpectingForeignActivity()
                 if (continuation.isActive) continuation.resume(result)
             }
-            continuation.invokeOnCancellation { mainThread.post { launcher.unregister() } }
+            continuation.invokeOnCancellation {
+                mainThread.post {
+                    launcher.unregister()
+                    foreignActivities?.stopExpectingForeignActivity()
+                }
+            }
             try {
+                foreignActivities?.expectForeignActivity()
                 launcher.launch(intent)
             } catch (_: ActivityNotFoundException) {
+                foreignActivities?.stopExpectingForeignActivity()
                 launcher.unregister()
                 continuation.resumeWithException(DernFailure.Failed(unavailableText))
             }

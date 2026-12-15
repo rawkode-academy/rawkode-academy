@@ -39,8 +39,15 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Called from the Rust blocking worker. No PRF result enters the Flutter channel. */
-class AccountRecovery(private val activity: FragmentActivity) : RecoveryProvider {
+/**
+ * Called from the Rust blocking worker. No PRF result enters the Flutter channel.
+ * Each Credential Manager call is announced to [foreignActivities], so a
+ * provider window that stops the main activity does not lock the session.
+ */
+class AccountRecovery(
+    private val activity: FragmentActivity,
+    private val foreignActivities: ForeignActivityLaunches? = null,
+) : RecoveryProvider {
     private val domain = "dern.rawkode.academy"
     private val manager = CredentialManager.create(activity)
     private fun random() = encode(ByteArray(32).also { SecureRandom().nextBytes(it) })
@@ -54,6 +61,16 @@ class AccountRecovery(private val activity: FragmentActivity) : RecoveryProvider
     } catch (e: DernException.Failed) {
         val message = failure ?: throw e
         throw PasskeyOperationException(message)
+    }
+
+    /** Runs one Credential Manager call, announced to [foreignActivities]. */
+    private suspend fun <T> ceremony(call: suspend () -> T): T {
+        foreignActivities?.expectForeignActivity()
+        try {
+            return call()
+        } finally {
+            foreignActivities?.stopExpectingForeignActivity()
+        }
     }
 
     private suspend fun awaitForeground() {
@@ -138,9 +155,11 @@ class AccountRecovery(private val activity: FragmentActivity) : RecoveryProvider
                 suspend fun lookup(target: ByteArray?): JSONObject {
                     awaitForeground()
                     val request = RecoveryResponse.verificationRequest(domain, challenge, prfInput, target)
-                    val credential = manager.getCredential(activity, GetCredentialRequest(
-                        listOf(GetPublicKeyCredentialOption(request.toString()))
-                    )).credential as PublicKeyCredential
+                    val credential = ceremony {
+                        manager.getCredential(activity, GetCredentialRequest(
+                            listOf(GetPublicKeyCredentialOption(request.toString()))
+                        ))
+                    }.credential as PublicKeyCredential
                     return JSONObject(credential.authenticationResponseJson)
                 }
                 var attestation = byteArrayOf()
@@ -160,8 +179,9 @@ class AccountRecovery(private val activity: FragmentActivity) : RecoveryProvider
                             .put("requireResidentKey", true).put("userVerification", "required"))
                         .put("extensions", JSONObject().put("prf", JSONObject()))
                     awaitForeground()
-                    val created = manager.createCredential(activity,
-                        CreatePublicKeyCredentialRequest(options.toString())) as CreatePublicKeyCredentialResponse
+                    val created = ceremony {
+                        manager.createCredential(activity, CreatePublicKeyCredentialRequest(options.toString()))
+                    } as CreatePublicKeyCredentialResponse
                     stage = "registration response"
                     val data = JSONObject(created.registrationResponseJson)
                     RecoveryResponse.checkRegistration(data)

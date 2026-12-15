@@ -46,7 +46,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /** The activity BiometricPrompt, Credential Manager and the pickers use. */
-    override val activityHost = ActivityHost()
+    override val activityHost = ActivityHost(application)
 
     /** The process's one client. */
     val clientHandle: ClientHandle = ApplicationClientHandle(application)

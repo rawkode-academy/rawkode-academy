@@ -1,5 +1,6 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.ForeignActivityLaunches
 import academy.rawkode.dern.LockStage
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.core.DeviceStatus
@@ -17,6 +18,19 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+
+/** Records what the app announces about the foreign activities it opens. */
+class RecordingForeignActivities : ForeignActivityLaunches {
+    val calls = mutableListOf<String>()
+
+    override fun expectForeignActivity() {
+        calls += "expect"
+    }
+
+    override fun stopExpectingForeignActivity() {
+        calls += "stop"
+    }
+}
 
 /** A lock controller whose epoch the test bumps, as the lock fan-out does. */
 class FakeLockController : LockController {
