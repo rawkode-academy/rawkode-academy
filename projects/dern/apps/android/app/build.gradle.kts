@@ -131,8 +131,12 @@ android {
         }
         // The device half of the conformance suite (src/androidTest): what
         // a JVM cannot show, on emulators Gradle boots from the SDK of
-        // `nix develop .#android-emulator`. `androidDevicesGroupDebugAndroidTest`
-        // runs both; the nightly androidDevices pipeline runs it.
+        // `nix develop .#android-emulator`. The nightly androidDevices task
+        // runs each one by itself, `pixelApi35DebugAndroidTest` and
+        // `pixelApi35SixteenKilobytePagesDebugAndroidTest`, each with the
+        // page size it must boot with
+        // (-Pandroid.testInstrumentationRunnerArguments.expectedPageSize),
+        // which DeviceSecurityTest requires.
         managedDevices {
             localDevices {
                 create("pixelApi35") {
@@ -147,12 +151,6 @@ android {
                     systemImageSource = "google"
                     testedAbi = "x86_64"
                     pageAlignment = com.android.build.api.dsl.ManagedVirtualDevice.PageAlignment.FORCE_16KB_PAGES
-                }
-            }
-            groups {
-                create("androidDevices") {
-                    targetDevices.add(localDevices["pixelApi35"])
-                    targetDevices.add(localDevices["pixelApi35SixteenKilobytePages"])
                 }
             }
         }

@@ -72,8 +72,11 @@ per S row, over the real core).
 `androidDevices` runs nightly: from the emulator shell
 (`nix develop .#android-emulator`, x86_64 only, with the API 35 4 KB and
 16 KB system images) it builds `dern-mobile` for `x86_64` and runs
-`DeviceSecurityTest` (`app/src/androidTest`) on the Gradle managed devices
-with `./gradlew androidDevicesGroupDebugAndroidTest`; a new protection that
+`DeviceSecurityTest` (`app/src/androidTest`) on each Gradle managed device
+by itself (`./gradlew pixelApi35DebugAndroidTest` and
+`pixelApi35SixteenKilobytePagesDebugAndroidTest`, each with
+`-Pandroid.testInstrumentationRunnerArguments.expectedPageSize=4096` or
+`16384`, which the test requires); a new protection that
 only a device can show gets a test there and a row in the conformance map.
 `playRelease` runs only by hand. It builds the native app with
 `:app:bundleRelease`, checks it with `scripts/android-verify-bundle.sh`, and

@@ -466,10 +466,12 @@ tasks: {
 
 	// The managed devices boot from the emulator and system images of the
 	// android-emulator dev shell (x86_64), so dern-mobile is bound for x86_64.
+	// Each device runs by itself with the page size it must boot with, which
+	// DeviceSecurityTest requires, so the 16 KB device cannot pass as 4 KB.
 	androidDevices: schema.#Task & {
 		description: "Run the Android device conformance tests on Gradle managed devices with 4 KB and 16 KB pages"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "nix develop --accept-flake-config .#android-emulator -c bash -euo pipefail -c 'scripts/android.sh --abis x86_64 && cd apps/android && ./gradlew --no-daemon -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect androidDevicesGroupDebugAndroidTest'"]
+		args: ["-euo", "pipefail", "-c", "nix develop --accept-flake-config .#android-emulator -c bash -euo pipefail -c 'scripts/android.sh --abis x86_64 && cd apps/android && ./gradlew --no-daemon -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect -Pandroid.testInstrumentationRunnerArguments.expectedPageSize=4096 pixelApi35DebugAndroidTest && ./gradlew --no-daemon -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect -Pandroid.testInstrumentationRunnerArguments.expectedPageSize=16384 pixelApi35SixteenKilobytePagesDebugAndroidTest'"]
 		inputs: list.Concat([_rust, _androidInputs, ["flake.nix", "flake.lock"]])
 		ci: github: steps: before: [_gradleWrapperValidationStep]
 	}
