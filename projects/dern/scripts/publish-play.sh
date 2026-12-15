@@ -82,6 +82,14 @@ export DERN_KEY_ALIAS="$ANDROID_UPLOAD_KEY_ALIAS"
 export DERN_KEY_PASSWORD="$ANDROID_UPLOAD_KEY_PASSWORD"
 export DERN_ANDROID_ABIS="arm64-v8a,armeabi-v7a"
 
+# Strict dependency verification checks nothing without the metadata file,
+# and this build runs beside the upload key, so refuse to build without it.
+verification_metadata="$repo_root/apps/android/gradle/verification-metadata.xml"
+if [[ ! -s "$verification_metadata" ]]; then
+  echo "$verification_metadata is missing: Gradle would resolve every dependency unverified." >&2
+  exit 1
+fi
+
 # Every release rebuilds dern-mobile and its bindings from source with the
 # release profile; nothing comes from a cache.
 bash "$repo_root/scripts/android.sh" --release --abis "$DERN_ANDROID_ABIS"
