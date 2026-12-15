@@ -73,10 +73,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
         handle = clientHandle,
         state = signInState,
         lock = lockController,
-        scope = scope,
-    ).also { launcher ->
-        lockController.registerLockHook(LockStage.SignIn, "sign-in state") { launcher.signInEnded() }
-    }
+    )
 
     /** Imports and exports through the Storage Access Framework. */
     val documentIo: DocumentIo = SafDocumentIo(activityHost, ContentResolverDocuments(application.contentResolver))

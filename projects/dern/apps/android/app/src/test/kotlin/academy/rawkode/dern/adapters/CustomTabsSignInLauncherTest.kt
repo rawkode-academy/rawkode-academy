@@ -12,8 +12,6 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.fragment.app.FragmentActivity
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -61,7 +59,6 @@ class CustomTabsSignInLauncherTest {
         handle = { client },
         state = state,
         lock = lock,
-        scope = CoroutineScope(Dispatchers.Unconfined),
         keepAlive = keepAlive,
         customTabsPackage = { customTabsPackage },
     )

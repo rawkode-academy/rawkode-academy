@@ -1,5 +1,6 @@
 package academy.rawkode.dern.adapters
 
+import academy.rawkode.dern.LockStage
 import academy.rawkode.dern.OAuthKeepAliveService
 import academy.rawkode.dern.data.ClientHandle
 import academy.rawkode.dern.data.DernFailure
@@ -15,9 +16,6 @@ import android.os.Looper
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.net.toUri
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.launch
 import java.net.URI
 import java.net.URISyntaxException
 import java.util.concurrent.atomic.AtomicReference
@@ -48,8 +46,9 @@ class ServiceSignInKeepAlive(private val context: Context) : SignInKeepAlive {
  *   activity or else as a new task, and falls back to any browser when
  *   no Custom Tabs browser is installed.
  *
- * Every lock ends the sign-in here too: Rust's lock fan-out has already
- * cancelled it, and the card and keep-alive must not outlive it.
+ * Every lock ends the sign-in here too, as a [LockStage.SignIn] hook:
+ * Rust's lock fan-out has already cancelled it, and the card and
+ * keep-alive must not outlive it.
  */
 class CustomTabsSignInLauncher(
     private val application: Context,
@@ -57,7 +56,6 @@ class CustomTabsSignInLauncher(
     private val handle: ClientHandle,
     val state: SignInState,
     lock: LockController,
-    scope: CoroutineScope,
     private val keepAlive: SignInKeepAlive = ServiceSignInKeepAlive(application),
     private val customTabsPackage: (Context) -> String? = ::defaultCustomTabsPackage,
     private val mainThread: Handler = Handler(Looper.getMainLooper()),
@@ -65,7 +63,7 @@ class CustomTabsSignInLauncher(
     private val refusal = AtomicReference<DernFailure?>(null)
 
     init {
-        scope.launch { lock.lockEpoch.drop(1).collect { signInEnded() } }
+        lock.registerLockHook(LockStage.SignIn, "sign-in state") { signInEnded() }
     }
 
     override fun open(url: String) {

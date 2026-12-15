@@ -31,13 +31,19 @@ class FakeLockController : LockController {
         capture.value = allowed
     }
 
+    private val hooks = mutableListOf<() -> Unit>()
+
     override fun lockNow(reason: LockReason) {
         lockReasons += reason
         bump()
+        hooks.toList().forEach { it() }
     }
 
-    override fun registerLockHook(stage: LockStage, name: String, hook: () -> Unit): AutoCloseable =
-        AutoCloseable {}
+    /** Hooks run after the epoch moved, as the listener runs them. */
+    override fun registerLockHook(stage: LockStage, name: String, hook: () -> Unit): AutoCloseable {
+        hooks += hook
+        return AutoCloseable { hooks -= hook }
+    }
 
     override fun onUnlocked(origin: UnlockOrigin) {}
 
