@@ -23,10 +23,6 @@ fun dernNumber(property: String, environment: String): Int? =
 
 val dernBuildNumber: Int? = dernNumber("dern.buildNumber", "DERN_BUILD_NUMBER")
 val dernBuildName: String = dernSetting("dern.buildName", "DERN_BUILD_NAME") ?: "0.0.0-dev"
-// The highest versionCode Play has seen (the DERN_VERSION_CODE_FLOOR
-// repository variable). An offline second check beside publish-play.mjs's
-// query of Play itself.
-val dernVersionCodeFloor: Int? = dernNumber("dern.versionCodeFloor", "DERN_VERSION_CODE_FLOOR")
 
 // Only these ABIs are packaged, so a dependency's native library (JNA's
 // libjnidispatch.so for x86 and x86_64) cannot add an ABI that has no
@@ -157,23 +153,19 @@ android {
     }
 }
 
-// A release needs a build number above the floor, the real UniFFI bindings
+// A release needs a build number, the real UniFFI bindings
 // and libdern_mobile.so for every packaged ABI. Checked when a release is
 // built, not when the project is configured, so debug builds, tests and lint
 // need none of it.
 val verifyDernRelease by tasks.registering {
     description = "Checks the release versionCode, the UniFFI bindings and libdern_mobile.so for every packaged ABI"
     val buildNumber = dernBuildNumber
-    val floor = dernVersionCodeFloor
     val abis = dernAbis
     val jniLibs = dernJniLibs
     val bindings = rootProject.file("platform/build/generated/uniffi")
     doLast {
         if (buildNumber == null) {
             throw GradleException("A release needs a versionCode: pass -Pdern.buildNumber=<n> or set DERN_BUILD_NUMBER.")
-        }
-        if (floor != null && buildNumber <= floor) {
-            throw GradleException("versionCode $buildNumber is not above DERN_VERSION_CODE_FLOOR $floor: Play refuses it.")
         }
         if (!bindings.walkTopDown().any { it.isFile && it.extension == "kt" }) {
             throw GradleException("No UniFFI bindings under $bindings: run scripts/android.sh --release first.")

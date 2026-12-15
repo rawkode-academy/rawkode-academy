@@ -5,7 +5,6 @@
 // dev shell, which provides the tools.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { X509Certificate } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -22,14 +21,13 @@ const required = (value, what) => {
   return value
 }
 
-const floor = 500
+const versionCode = 500
 const storePassword = 'fixture-password'
 
 let work
 let buildTools
 let androidJar
 let clangDirectory
-let expectedCertificate
 const libraries = {}
 const dexFiles = {}
 
@@ -102,7 +100,7 @@ ${flutterEmbedding ? '        <meta-data android:name="flutterEmbedding" android
 `
 
 const good = {
-  versionCode: floor + 1,
+  versionCode,
   permissions: ['INTERNET'],
   allowBackup: false,
   cleartext: false,
@@ -155,14 +153,17 @@ const bundle = overrides => {
   return aab
 }
 
-const verify = aab => {
+// The upload keystore, as scripts/publish-play.sh passes it to Gradle.
+const uploadKey = () => ({
+  DERN_KEYSTORE_PATH: join(work, 'upload.jks'),
+  DERN_KEYSTORE_PASSWORD: storePassword,
+  DERN_KEY_ALIAS: 'dern',
+})
+
+const verify = (aab, env = uploadKey()) => {
   const result = spawnSync('bash', [script, aab], {
     encoding: 'utf8',
-    env: {
-      ...process.env,
-      DERN_VERSION_CODE_FLOOR: String(floor),
-      ANDROID_UPLOAD_CERT_SHA256: expectedCertificate,
-    },
+    env: { ...process.env, ...env },
   })
   return { status: result.status, output: `${result.stdout}${result.stderr}` }
 }
@@ -207,8 +208,6 @@ before(() => {
   for (const name of ['upload', 'other']) {
     run('keytool', ['-genkeypair', '-keystore', join(work, `${name}.jks`), '-storepass', storePassword, '-keypass', storePassword, '-alias', 'dern', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '1', '-dname', `CN=Dern fixture ${name}`])
   }
-  const certificate = run('keytool', ['-exportcert', '-rfc', '-keystore', join(work, 'upload.jks'), '-storepass', storePassword, '-alias', 'dern'])
-  expectedCertificate = new X509Certificate(certificate).fingerprint256
 })
 
 after(() => {
@@ -218,7 +217,7 @@ after(() => {
 test('a bundle that meets every release check passes', () => {
   const { status, output } = verify(bundle({}))
   assert.equal(status, 0, output)
-  assert.match(output, new RegExp(`versionCode ${floor + 1}`))
+  assert.match(output, new RegExp(`versionCode ${versionCode}`))
 })
 
 test('fails when libdern_mobile.so is missing from an ABI that ships JNA', () => {
@@ -273,10 +272,6 @@ test('fails when the dex files contain Flutter classes', () => {
   assertFails(bundle({ dex: 'flutter' }), /io\.flutter classes/)
 })
 
-test('fails when the versionCode is at the floor', () => {
-  assertFails(bundle({ versionCode: floor }), new RegExp(`versionCode ${floor} is not above DERN_VERSION_CODE_FLOOR ${floor}`))
-})
-
 test('fails when the bundle is signed by another key', () => {
   assertFails(bundle({ sign: 'other' }), /not the upload certificate/)
 })
@@ -285,13 +280,14 @@ test('fails when the bundle is unsigned', () => {
   assertFails(bundle({ sign: false }), /not signed/)
 })
 
-test('fails closed without the floor or the expected certificate', () => {
-  const aab = bundle({})
-  const result = spawnSync('bash', [script, aab], {
-    encoding: 'utf8',
-    env: { ...process.env, DERN_VERSION_CODE_FLOOR: '', ANDROID_UPLOAD_CERT_SHA256: '' },
-  })
-  assert.equal(result.status, 1)
-  assert.match(result.stderr, /DERN_VERSION_CODE_FLOOR must be set/)
-  assert.match(result.stderr, /ANDROID_UPLOAD_CERT_SHA256 must be/)
+test('fails closed without the upload keystore', () => {
+  const { status, output } = verify(bundle({}), { DERN_KEYSTORE_PATH: '', DERN_KEYSTORE_PASSWORD: '', DERN_KEY_ALIAS: '' })
+  assert.equal(status, 1, output)
+  assert.match(output, /must name the upload key/)
+})
+
+test('fails when the upload keystore cannot be read', () => {
+  const { status, output } = verify(bundle({}), { ...uploadKey(), DERN_KEYSTORE_PASSWORD: 'wrong-password' })
+  assert.equal(status, 1, output)
+  assert.match(output, /keytool could not read dern from the upload keystore/)
 })
