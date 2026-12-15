@@ -239,7 +239,7 @@ struct SharingPromptSheet: View {
                         .buttonStyle(.bordered)
                         Spacer()
                         Button("Copy & Done") {
-                            ClipboardManager.shared.copy(invite.reference, sensitive: false)
+                            AppClipboard.manager.copy(invite.reference, sensitive: false)
                             model.sharingPrompt = nil
                         }
                         .buttonStyle(.borderedProminent)

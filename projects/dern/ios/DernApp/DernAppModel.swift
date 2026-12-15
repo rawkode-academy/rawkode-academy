@@ -251,7 +251,7 @@ public final class DernAppModel {
         oauthController.dismissActiveSession()
 
         #if canImport(UIKit)
-        ClipboardManager.shared.clearIfSensitive()
+        AppClipboard.manager.clearIfSensitive()
         #endif
         sessionStore.clearBackgrounded()
         wipeInMemoryState()
@@ -428,7 +428,7 @@ public final class DernAppModel {
                     guard let self else { return }
                     self.setupProgress.message = "Approve Dern in your browser..."
                     self.setupProgress.signInURL = url
-                    self.oauthController.openAuthSession(urlString: url)
+                    self.openSignInPage(url)
                 }
             },
             onShowTicket: { [weak self] ticket in
@@ -628,6 +628,29 @@ public final class DernAppModel {
             itemTypes = (try? await client.itemTypes(vault: vault.reference)) ?? []
         } catch {
             errorMessage = DernBridge.message(of: error)
+        }
+    }
+
+    /// The item types defined in `vaultRef`, or `nil` when they cannot be
+    /// read. The item detail view classifies fields with the types of the
+    /// item's own vault, never with `itemTypes`, which belong to the selected
+    /// vault and may differ for an item opened from search or a shared link.
+    public func itemTypes(inVault vaultRef: String) async -> [ItemTypeInfo]? {
+        try? await client.itemTypes(vault: vaultRef)
+    }
+
+    /// Shown when a PDS asks Dern to open a sign-in page that is not https.
+    static let refusedSignInPageMessage =
+        "Dern only opens secure (https) sign-in pages, and this server asked for one that is not. Sign-in was cancelled."
+
+    /// Opens a PDS sign-in page in the browser sheet. A page `OAuthURLPolicy`
+    /// refuses is never opened: Rust's loopback wait is cancelled at once,
+    /// rather than left to time out, `onCancel` runs, and the user is told why.
+    public func openSignInPage(_ url: String, onCancel: (@Sendable () -> Void)? = nil) {
+        guard oauthController.openAuthSession(urlString: url, onCancel: onCancel) else {
+            client.cancelPendingOauth()
+            errorMessage = Self.refusedSignInPageMessage
+            return
         }
     }
 
@@ -1027,7 +1050,7 @@ public final class DernAppModel {
         busy = true
         let listener = IOSSignInListener { [weak self] url in
             Task { @MainActor in
-                self?.oauthController.openAuthSession(urlString: url)
+                self?.openSignInPage(url)
             }
         }
         reauthTask = Task {
@@ -1535,7 +1558,7 @@ public final class DernAppModel {
 
         let listener = IOSSignInListener { [weak self] url in
             Task { @MainActor in
-                self?.oauthController.openAuthSession(urlString: url) {
+                self?.openSignInPage(url) {
                     Task { @MainActor in
                         self?.cancelPdsPurgeSignIn()
                     }
@@ -1584,7 +1607,7 @@ public final class DernAppModel {
 
         let listener = IOSSignInListener { [weak self] url in
             Task { @MainActor in
-                self?.oauthController.openAuthSession(urlString: url) {
+                self?.openSignInPage(url) {
                     Task { @MainActor in
                         self?.cancelPdsPurgeSignIn()
                     }
@@ -1636,7 +1659,7 @@ public final class DernAppModel {
 
     private func completeLocalResetAfterPurge(summary: PdsPurgeSummary) async {
         #if canImport(UIKit)
-        ClipboardManager.shared.clearIfSensitive()
+        AppClipboard.manager.clearIfSensitive()
         #endif
         let nextStatus = await client.status()
         if nextStatus == .notSetUp {

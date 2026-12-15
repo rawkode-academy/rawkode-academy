@@ -154,6 +154,41 @@ impl Zeroize for LockReason {
     }
 }
 
+/// Every agent lock reason has a session counterpart.
+impl From<LockReason> for dern_session::LockReason {
+    fn from(reason: LockReason) -> Self {
+        match reason {
+            LockReason::Manual => Self::Explicit,
+            LockReason::IdleTimeout => Self::Idle,
+            LockReason::SleepJump => Self::SleepJump,
+            LockReason::OsSleep => Self::Sleep,
+            LockReason::OsScreenLock => Self::OsLocked,
+            LockReason::Shutdown => Self::Quit,
+        }
+    }
+}
+
+/// A session lock reason in the agent's wire form. The wire enum does not
+/// change, so `Background`, `AccountReset` and `Purge`, which the agent
+/// never reports, have no counterpart and are returned unchanged as the
+/// error.
+impl TryFrom<dern_session::LockReason> for LockReason {
+    type Error = dern_session::LockReason;
+
+    fn try_from(reason: dern_session::LockReason) -> std::result::Result<Self, Self::Error> {
+        use dern_session::LockReason as Session;
+        match reason {
+            Session::Explicit => Ok(Self::Manual),
+            Session::Idle => Ok(Self::IdleTimeout),
+            Session::SleepJump => Ok(Self::SleepJump),
+            Session::Sleep => Ok(Self::OsSleep),
+            Session::OsLocked => Ok(Self::OsScreenLock),
+            Session::Quit => Ok(Self::Shutdown),
+            Session::Background | Session::AccountReset | Session::Purge => Err(reason),
+        }
+    }
+}
+
 /// Summary of the daemon's current lock and session state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1692,7 +1727,36 @@ impl Zeroize for AgentResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{ForwardedPeer, MAX_FORWARDED_FIELD_BYTES};
+    use super::{ForwardedPeer, LockReason, MAX_FORWARDED_FIELD_BYTES};
+
+    #[test]
+    fn lock_reasons_convert_losslessly_where_both_sides_have_one() {
+        for reason in [
+            LockReason::Manual,
+            LockReason::IdleTimeout,
+            LockReason::SleepJump,
+            LockReason::OsSleep,
+            LockReason::OsScreenLock,
+            LockReason::Shutdown,
+        ] {
+            let session = dern_session::LockReason::from(reason);
+            assert_eq!(LockReason::try_from(session), Ok(reason));
+        }
+        for session in dern_session::LockReason::ALL {
+            match LockReason::try_from(session) {
+                Ok(reason) => assert_eq!(dern_session::LockReason::from(reason), session),
+                Err(unmapped) => {
+                    assert_eq!(unmapped, session);
+                    assert!(matches!(
+                        session,
+                        dern_session::LockReason::Background
+                            | dern_session::LockReason::AccountReset
+                            | dern_session::LockReason::Purge
+                    ));
+                }
+            }
+        }
+    }
 
     fn forwarded(executable: &str) -> ForwardedPeer {
         ForwardedPeer {

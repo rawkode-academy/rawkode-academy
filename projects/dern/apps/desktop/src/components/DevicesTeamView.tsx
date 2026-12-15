@@ -21,6 +21,7 @@ import type {
   VaultSummary,
 } from '../types';
 import { formatRelativeTime } from '../utils/format';
+import { isPairingFinished, isPairingUnsuccessful } from '../utils/pairing';
 
 interface DevicesTeamViewProps {
   vaults: VaultSummary[];
@@ -108,7 +109,7 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
   }, [selectedVault]);
 
   useEffect(() => {
-    if (!pairingSession || pairingSession.state === 'Done' || pairingSession.state === 'Failed') {
+    if (!pairingSession || isPairingFinished(pairingSession.state)) {
       return;
     }
     const timer = setInterval(() => {
@@ -403,7 +404,7 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                 <span className="pill info">{pairingSession.mode.toUpperCase()}</span>
-                <span className={`pill ${pairingSession.state === 'Done' ? 'emerald' : pairingSession.state === 'Failed' ? 'danger' : 'amber'}`}>
+                <span className={`pill ${pairingSession.state === 'Done' ? 'emerald' : isPairingUnsuccessful(pairingSession.state) ? 'danger' : 'amber'}`}>
                   {pairingSession.state}
                 </span>
               </div>

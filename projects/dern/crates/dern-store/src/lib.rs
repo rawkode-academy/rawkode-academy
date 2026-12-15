@@ -11,6 +11,7 @@ mod trust;
 
 pub use keyring::{
     AccountProfile, AnyProtector, DeviceKeyProtector, KeyProtector, Keyring, KeyringContents,
-    OAuthSession, PassphraseProtector, SessionConfig, open_keyring_bytes, sealed_scheme,
+    OAuthSession, PassphraseProtector, SessionConfig, StoredSessionPolicy, open_keyring_bytes,
+    sealed_scheme,
 };
 pub use trust::{TursoTrustStore, derive_column_key, open_column_blob, seal_column_blob};

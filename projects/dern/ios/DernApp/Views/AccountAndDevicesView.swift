@@ -32,7 +32,7 @@ struct AccountAndDevicesView: View {
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                         Button {
-                            ClipboardManager.shared.copy(anchor, sensitive: false)
+                            AppClipboard.manager.copy(anchor, sensitive: false)
                             model.noticeMessage = "Copied Trust Anchor"
                         } label: {
                             Label("Copy Trust Anchor", systemImage: "doc.on.doc")
@@ -372,7 +372,7 @@ private struct AddDeviceSheet: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         Button {
-                            ClipboardManager.shared.copy(ticket, sensitive: true)
+                            AppClipboard.manager.copy(ticket, sensitive: true)
                             model.noticeMessage = "Copied ticket (clears in 60s)"
                         } label: {
                             Label("Copy Ticket", systemImage: "doc.on.doc")

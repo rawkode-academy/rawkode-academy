@@ -371,10 +371,29 @@ impl DernClient {
     pub async fn item_types(&self, vault: String) -> Result<Vec<ItemTypeInfo>> {
         let engine = self.engine().await?;
         let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
-        let config = crate::MobileEngine::config_of(&view);
-        Ok(match config {
-            Some(cfg) => types_in(cfg.module.values().map(String::as_str)),
-            None => core_types(),
+        Ok(types_of(&view))
+    }
+
+    /// The fields of `kind` in `vault` that are secret: masked by default
+    /// and copied as secrets. A field this list leaves out may still be
+    /// secret: ask [`is_secret_field`] for any key, such as a custom one,
+    /// that the type does not declare.
+    pub async fn secret_fields(&self, vault: String, kind: String) -> Result<Vec<String>> {
+        let engine = self.engine().await?;
+        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        Ok(match crate::MobileEngine::config_of(&view) {
+            Some(config) => secret_fields_in(
+                &kind,
+                &types_in(config.module.values().map(String::as_str)),
+                config.module.values().map(String::as_str),
+            ),
+            None => secret_fields_in(
+                &kind,
+                &core_types(),
+                dern_cue::core_types::CORE_TYPES
+                    .iter()
+                    .map(|(_, source)| *source),
+            ),
         })
     }
 
@@ -566,12 +585,17 @@ impl DernClient {
         vault: String,
         name_or_id: String,
     ) -> Result<Vec<ItemHistoryVersion>> {
-        let engine = self.engine().await?;
-        let mut versions = engine
-            .item_history(&VaultRef::parse(&vault)?, &name_or_id)
-            .await?;
-        versions.reverse();
-        Ok(versions.iter().map(history_entry_of).collect())
+        let started = self.lock_generation.start();
+        let history = async {
+            let engine = self.engine().await?;
+            let mut versions = engine
+                .item_history(&VaultRef::parse(&vault)?, &name_or_id)
+                .await?;
+            versions.reverse();
+            Ok(versions.iter().map(history_entry_of).collect())
+        }
+        .await;
+        self.release(started, history).await
     }
 
     /// Computes field-by-field diff entries between two historical versions.
@@ -582,19 +606,24 @@ impl DernClient {
         from_version: u64,
         to_version: u64,
     ) -> Result<Vec<ItemVersionDiffEntry>> {
-        let engine = self.engine().await?;
-        let versions = engine
-            .item_history(&VaultRef::parse(&vault)?, &name_or_id)
-            .await?;
-        let old_v = versions
-            .iter()
-            .find(|v| v.record.version == from_version)
-            .ok_or_else(|| DernError::new(format!("version {from_version} not found")))?;
-        let new_v = versions
-            .iter()
-            .find(|v| v.record.version == to_version)
-            .ok_or_else(|| DernError::new(format!("version {to_version} not found")))?;
-        Ok(diff_view_items(old_v, new_v))
+        let started = self.lock_generation.start();
+        let diff = async {
+            let engine = self.engine().await?;
+            let versions = engine
+                .item_history(&VaultRef::parse(&vault)?, &name_or_id)
+                .await?;
+            let old_v = versions
+                .iter()
+                .find(|v| v.record.version == from_version)
+                .ok_or_else(|| DernError::new(format!("version {from_version} not found")))?;
+            let new_v = versions
+                .iter()
+                .find(|v| v.record.version == to_version)
+                .ok_or_else(|| DernError::new(format!("version {to_version} not found")))?;
+            Ok(diff_view_items(old_v, new_v))
+        }
+        .await;
+        self.release(started, diff).await
     }
 
     /// Restores an item to a verified historical version (appending a new version).
@@ -649,10 +678,17 @@ impl DernClient {
         name_or_id: String,
         blob_id: String,
     ) -> Result<Vec<u8>> {
-        let engine = self.engine().await?;
-        let (_meta, bytes) = engine
-            .download_attachment(&VaultRef::parse(&vault)?, &name_or_id, &blob_id)
-            .await?;
+        let started = self.lock_generation.start();
+        let download = async {
+            let engine = self.engine().await?;
+            let (_meta, bytes) = engine
+                .download_attachment(&VaultRef::parse(&vault)?, &name_or_id, &blob_id)
+                .await?;
+            Ok(bytes)
+        }
+        .await;
+        // Copied out of its wiped buffer only once no lock ran meanwhile.
+        let bytes = self.release(started, download).await?;
         Ok(bytes.to_vec())
     }
 
@@ -844,29 +880,19 @@ fn history_entry_of(item: &ViewItem) -> ItemHistoryVersion {
     }
 }
 
+/// Field keys that are not secret. Every other key is, so a key this list
+/// has never seen is masked. The iOS app keeps a copy in
+/// `ios/DernKit/Security/FieldSecrecy.swift`; the
+/// `secret_allowlist_fixture_is_current` test keeps the fixture that copy is
+/// checked against (`ios/Tests/Fixtures/secret-allowlist.json`) in step.
+const NON_SECRET_FIELD_KEYS: &[&str] = &[
+    "username", "email", "user", "url", "website", "host", "hostname", "port", "database", "name",
+    "tags", "favorite", "archived", "kind", "holder", "expiry", "rpid", "rpname",
+];
+
 fn is_secret_field_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        "username"
-            | "email"
-            | "user"
-            | "url"
-            | "website"
-            | "host"
-            | "hostname"
-            | "port"
-            | "database"
-            | "name"
-            | "tags"
-            | "favorite"
-            | "archived"
-            | "kind"
-            | "holder"
-            | "expiry"
-            | "rpid"
-            | "rpname"
-    )
+    !NON_SECRET_FIELD_KEYS.contains(&lower.as_str())
 }
 
 fn diff_view_items(old_v: &ViewItem, new_v: &ViewItem) -> Vec<ItemVersionDiffEntry> {
@@ -1473,6 +1499,69 @@ fn info(name: &str) -> ItemTypeInfo {
     }
 }
 
+/// Whether the field `key` of an item of type `kind` is secret, knowing
+/// nothing more about the type: every key not on a short list of
+/// descriptive ones is, every value of an open type such as `#Env` is, and
+/// a passkey's private key always is. [`DernClient::secret_fields`] also
+/// knows what the vault's types declare.
+#[uniffi::export]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)] // UniFFI passes String arguments by value.
+pub fn is_secret_field(kind: String, key: String) -> bool {
+    dern_session::fields::is_secret_field(
+        &kind,
+        &key,
+        dern_session::fields::FieldSpecification::Unknown,
+    )
+}
+
+/// The secret fields of `kind`, from its declared fields in `types` and
+/// the derived ones its CUE `sources` define.
+fn secret_fields_in<'a>(
+    kind: &str,
+    types: &[ItemTypeInfo],
+    sources: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    use dern_session::fields::{FieldSpecification, is_secret_field};
+    let mut secret = BTreeSet::new();
+    if let Some(info) = types.iter().find(|t| t.kind == kind) {
+        for field in &info.fields {
+            let specification = FieldSpecification::Declared {
+                secret: field.secret,
+                derived: false,
+            };
+            if is_secret_field(kind, &field.key, specification) {
+                secret.insert(field.key.clone());
+            }
+        }
+    }
+    let name = kind.strip_prefix('#').unwrap_or(kind);
+    for meta in dern_cue::parse_types(sources) {
+        if meta.name != name {
+            continue;
+        }
+        for field in meta.fields {
+            let specification = FieldSpecification::Declared {
+                secret: field.secret,
+                derived: field.derived,
+            };
+            if is_secret_field(kind, &field.key, specification) {
+                secret.insert(field.key);
+            }
+        }
+    }
+    secret.into_iter().collect()
+}
+
+/// The item types `view` offers: the types its config defines, or the core
+/// types when it has no config.
+pub(crate) fn types_of(view: &VaultView) -> Vec<ItemTypeInfo> {
+    match crate::MobileEngine::config_of(view) {
+        Some(config) => types_in(config.module.values().map(String::as_str)),
+        None => core_types(),
+    }
+}
+
 fn core_types() -> Vec<ItemTypeInfo> {
     dern_cue::core_types::names()
         .into_iter()
@@ -1550,6 +1639,78 @@ fn types_in<'a>(files: impl Iterator<Item = &'a str>) -> Vec<ItemTypeInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The iOS fixture that `FieldSecrecyTests` compares Swift's allowlist
+    /// with. Run with `DERN_WRITE_FIXTURES=1` to rewrite it after changing
+    /// [`NON_SECRET_FIELD_KEYS`].
+    #[test]
+    fn secret_allowlist_fixture_is_current() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ios/Tests/Fixtures/secret-allowlist.json");
+        let mut expected = serde_json::to_string_pretty(&serde_json::json!({
+            "source": "crates/dern-mobile/src/items.rs NON_SECRET_FIELD_KEYS",
+            "nonSecretKeys": NON_SECRET_FIELD_KEYS,
+        }))
+        .unwrap();
+        expected.push('\n');
+        if std::env::var_os("DERN_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, &expected).unwrap();
+        }
+        let actual = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            actual,
+            expected,
+            "{} is stale; rerun with DERN_WRITE_FIXTURES=1 and update FieldSecrecy.swift",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn only_allowlisted_keys_are_public() {
+        for key in NON_SECRET_FIELD_KEYS {
+            assert!(!is_secret_field_key(key));
+            assert!(!is_secret_field_key(&key.to_ascii_uppercase()));
+        }
+        for key in [
+            "password",
+            "number",
+            "cvc",
+            "DATABASE_URL",
+            "privateKey",
+            "",
+        ] {
+            assert!(is_secret_field_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn secret_fields_follow_the_shared_classification() {
+        let core = |kind: &str| {
+            secret_fields_in(
+                kind,
+                &core_types(),
+                dern_cue::core_types::CORE_TYPES
+                    .iter()
+                    .map(|(_, source)| *source),
+            )
+        };
+        // The iOS regression: a card number is secret.
+        let card = core("#CreditCard");
+        assert!(card.contains(&"number".to_owned()), "{card:?}");
+        assert!(!card.contains(&"holder".to_owned()), "{card:?}");
+        let login = core("#Login");
+        assert!(login.contains(&"password".to_owned()), "{login:?}");
+        assert!(!login.contains(&"username".to_owned()), "{login:?}");
+        // A derived field can interpolate secrets.
+        let database = core("#Database");
+        assert!(database.contains(&"url".to_owned()), "{database:?}");
+        assert!(database.contains(&"password".to_owned()), "{database:?}");
+        assert!(!database.contains(&"host".to_owned()), "{database:?}");
+        assert!(is_secret_field("#CreditCard".into(), "number".into()));
+        assert!(is_secret_field("#Env".into(), "HOST".into()));
+        assert!(is_secret_field("#Login".into(), "recoveryCodes".into()));
+        assert!(!is_secret_field("#Login".into(), "username".into()));
+    }
 
     #[test]
     fn passwords_have_the_asked_length_and_every_class() {

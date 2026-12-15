@@ -1,4 +1,6 @@
-// Run with node --test infrastructure/dns/dern.test.mjs and CUE on PATH.
+// Run with `cuenv task dernTest` in infrastructure/dns (CI runs it on pull
+// requests), or with node --test infrastructure/dns/dern.test.mjs and CUE 0.18
+// on PATH.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { test } from 'node:test'

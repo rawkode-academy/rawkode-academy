@@ -58,7 +58,7 @@ SECONDS_PER_TARGET=${1:-120}
 shift || true
 TARGETS=("$@")
 if [ ${#TARGETS[@]} -eq 0 ]; then
-  TARGETS=(parsers pairing bundle view items cert store atproto)
+  TARGETS=(parsers pairing bundle view items cert store atproto session)
 fi
 
 if [ -n "$TOOLCHAIN" ]; then

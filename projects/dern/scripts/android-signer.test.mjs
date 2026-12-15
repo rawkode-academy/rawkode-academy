@@ -5,7 +5,7 @@ import { test } from 'node:test'
 const source = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 
 test('Android pins a reviewed certificate from the Dern domain configuration', () => {
-  const android = source('../apps/flutter/android/app/src/main/kotlin/academy/rawkode/dern/RecoveryResponse.kt')
+  const android = source('../apps/android/platform/src/main/kotlin/academy/rawkode/dern/RecoveryResponse.kt')
   const pin = android.match(/const val PLAY_SHA256 = "([0-9A-F:]+)"/)?.[1]
   assert.match(pin, /^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/)
 

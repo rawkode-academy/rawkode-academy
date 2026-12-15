@@ -26,7 +26,11 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-pairing` | Pairing tickets, `PairingChannel` (a mailbox on the PDS, or in memory) and the pairing drivers. |
 | `crates/dern-cue` | CUE `Evaluator` (`unsafe_code = "forbid"`) on [rscue](https://github.com/rawkode/rscue), a pure-Rust CUE evaluator pinned to a git rev. `src/backend.rs` feeds it a read-only, wiped-on-drop in-memory file system (no disk, no registry) and adds the timeout and output budgets rscue lacks. Also core types and the pull/push working copy. `src/golden_tests.rs` checks rscue against outputs captured from the Go evaluator it replaced (`tests/fixtures/bridge_golden.json`). |
 | `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with `dern-cue`, compiled in like any other Rust dependency. Allowed generated unsafe code only in UniFFI's scaffolding (`unsafe_code = "deny"`). |
+| `crates/dern-session` | Security policy every client shares, sans-IO: the boot clock, session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, secret-field, file-name, website-icon and autofill rules. `docs/client-conformance.md` lists the protections it backs. |
+| `crates/dern-desktop-core` | The desktop backend with no UI types: `DesktopBackend` (`backend.rs`), its DTOs (`state.rs`), the `dispatch_*` command functions (`commands.rs`), the session timer and OS lock watcher, the wrong-secret limiter (`attempts.rs`) and the sensitive clipboard (`clipboard.rs`), all on `dern-session`'s policy. `apps/desktop/src-tauri` only wraps it in Tauri commands; the agent hosts it for GPUI. Tests in `tests/desktop_backend.rs`. |
 | `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
+| `apps/android` | A plain Gradle build (wrapper committed). Its `:platform` library holds the reusable Android Kotlin: the application, auto-lock, clipboard, Keystore, OAuth keep-alive, recovery, autofill and the credential provider, with their manifest entries, resources, ProGuard rules and JVM tests. `scripts/android.sh` builds `dern-mobile` and its Kotlin bindings into it. |
+| `apps/flutter/android` | The Flutter Android shell: `MainActivity`, `DernBridgePlugin` and the dispatcher. It includes `apps/android/platform`; never copy Kotlin between the two. |
 | `lexicons/` | atproto lexicons for `academy.rawkode.dern.*` records and the vault space type. Keep in sync with `dern-core` record types; republish with `scripts/publish-lexicons.sh` when they change. |
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
 | `fuzz/` | `cargo-fuzz` targets: `parsers`, `pairing`, `bundle`, `view`, `items`. |
@@ -47,9 +51,22 @@ its repository. When that rev changes, set `cargoLock.outputHashes` in
 reports.
 
 CI runs the cuenv pipelines in `env.cue`: `pullRequest` and `default` run
-`fmt`, `clippy`, `test`, `deny`, `quint` and `build`; `devnet` and `fuzz` run
-as their own jobs; `advisories` runs `deny` daily. Run the first three before
-every commit:
+`fmt`, `clippy`, `test`, `deny`, `desktopTauriDeny`, `quint`, `build`,
+`iosBindings`, `desktopTauri` and `desktopTauriShell`; `devnet`, `fuzz` and
+`android` run as their own jobs; `advisories` runs `deny` and
+`desktopTauriDeny` daily. `iosBindings` fails when `ios/Generated` differs
+from what `scripts/ios.sh --bindings-only` generates, so commit the
+regenerated bindings with any change to a `dern-mobile` export.
+`desktopTauri` lints and tests the Tauri command layer in
+`apps/desktop/src-tauri`, which is its own workspace, without the
+`tauri-desktop` feature; `desktopTauriShell` repeats it with the feature in
+the flake's Linux `tauri` shell, which adds WebKitGTK (`nix develop .#tauri`).
+The backend they wrap, `crates/dern-desktop-core`, is tested by `test`.
+`android` checks the Play signing pin and that no Kotlin is copied, builds
+`dern-mobile` for `arm64-v8a` and runs `./gradlew testDebugUnitTest
+lintDebug` in `apps/android`. The `android` and `playRelease` jobs first
+check the committed Gradle wrapper jar against Gradle's published checksums.
+Run the first three before every commit:
 
 ```sh
 cuenv task fmt        # cargo fmt --all --check
@@ -96,6 +113,9 @@ looks), else one from `npx playwright install chromium`. The devnet uses npm and
   `missing_docs` and `unsafe_code = "forbid"`, all warnings denied in CI.
   Every public item needs a doc comment. Don't add `#[allow]` without a
   comment saying why.
+- Security policy that clients share goes in `dern-session`, never only in
+  a client. A change to a protection updates `docs/client-conformance.md`;
+  removing or weakening one also updates `docs/security-design.md`.
 - Keep `dern-core` sans-IO. Network, disk and time go behind a trait in
   `ports.rs`, with an in-memory implementation for tests.
 - Multi-step protocols are pure `StateMachine`s that return effects for a

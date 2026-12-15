@@ -62,11 +62,11 @@ impl SponsorHooks for PhoneSponsor<'_> {
             device.kind.as_str().to_owned(),
             device.sas.clone(),
         );
-        let approved = tokio::task::spawn_blocking(move || listener.approve(name, kind, code))
+        // A lock while the code is on screen refuses it at once, and an
+        // approval tapped after the app locked does not count.
+        self.client
+            .wait_for_approval(self.generation, move || listener.approve(name, kind, code))
             .await
-            .unwrap_or(false);
-        // An approval tapped after the app locked does not count.
-        approved && self.still_unlocked()
     }
 
     async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {

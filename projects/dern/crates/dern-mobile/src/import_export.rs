@@ -344,18 +344,28 @@ impl DernClient {
     ) -> Result<Vec<u8>> {
         let protection = Zeroizing::new(protection);
         let backup_password = Zeroizing::new(backup_password);
-        self.reauthenticate(&protection).await?;
-        let engine = self.engine().await?;
-        let batch = collect_mobile_engine_batch(&engine).await?;
-        let options = BackupOptions {
-            account_did: Some(engine.identity().did.clone()),
-            created_at: SystemClock.now(),
-            ..BackupOptions::default()
-        };
-        tokio::task::spawn_blocking(move || export_backup(&batch, &backup_password, &options))
+        let started = self.lock_generation.start();
+        let backup = async {
+            self.reauthenticate(&protection).await?;
+            let engine = self.engine().await?;
+            let batch = collect_mobile_engine_batch(&engine).await?;
+            let options = BackupOptions {
+                account_did: Some(engine.identity().did.clone()),
+                created_at: SystemClock.now(),
+                ..BackupOptions::default()
+            };
+            tokio::task::spawn_blocking(move || {
+                let mut batch = batch;
+                let backup = export_backup(&batch, &backup_password, &options);
+                batch.zeroize();
+                backup
+            })
             .await
             .map_err(|e| DernError::new(format!("backup task failed: {e}")))?
             .map_err(map_import_error)
+        }
+        .await;
+        self.release(started, backup).await
     }
 
     /// Decrypts a `.dern-backup` archive and restores its vaults, configs,
@@ -406,25 +416,31 @@ impl DernClient {
                 )));
             }
         };
-        let (auth, now) = self
-            .authorize_export(export_format, protection, acknowledged_risk)
-            .await?;
-        let engine = self.engine().await?;
-        let mut batch = collect_mobile_engine_batch(&engine).await?;
-        let exported = match export_format {
-            // Spreadsheet-safe unless the caller explicitly asks for exact
-            // values; the warning says which and why.
-            ExportFormat::PlaintextCsv => export_plaintext_csv_authorized(
-                &batch,
-                &auth,
-                now,
-                PlaintextCsvMode::from_exact(exact_csv),
-            ),
-            ExportFormat::PlaintextJson => export_plaintext_json_authorized(&batch, &auth, now),
-            _ => unreachable!(),
+        let started = self.lock_generation.start();
+        let exported = async {
+            let (auth, now) = self
+                .authorize_export(export_format, protection, acknowledged_risk)
+                .await?;
+            let engine = self.engine().await?;
+            let mut batch = collect_mobile_engine_batch(&engine).await?;
+            let exported = match export_format {
+                // Spreadsheet-safe unless the caller explicitly asks for
+                // exact values; the warning says which and why.
+                ExportFormat::PlaintextCsv => export_plaintext_csv_authorized(
+                    &batch,
+                    &auth,
+                    now,
+                    PlaintextCsvMode::from_exact(exact_csv),
+                ),
+                ExportFormat::PlaintextJson => export_plaintext_json_authorized(&batch, &auth, now),
+                _ => unreachable!(),
+            };
+            batch.zeroize();
+            exported.map_err(map_import_error)
         }
-        .map_err(map_import_error)?;
-        batch.zeroize();
+        .await;
+        // Copied out of its wiped buffer only once no lock ran meanwhile.
+        let exported = self.release(started, exported).await?;
         Ok(PlaintextExportResult {
             format: match exported.format {
                 dern_import::PlaintextExportFormat::Csv => "csv".to_owned(),

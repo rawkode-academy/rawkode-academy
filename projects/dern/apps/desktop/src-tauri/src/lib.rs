@@ -1,56 +1,28 @@
-//! `dern-desktop`: Tauri v2 desktop application and Authorization Host for
-//! Dern.
+//! `dern-desktop`: the Tauri v2 desktop application for Dern.
+//!
+//! The backend lives in `dern-desktop-core`; this crate only wraps its
+//! dispatchers in Tauri commands and forwards its events to the `WebView`.
 
-pub mod backend;
 pub mod commands;
-pub mod state;
+pub mod qr;
 
-use std::path::PathBuf;
+pub use dern_desktop_core::{backend, build_app_state, default_dern_home, state};
+
+#[cfg(feature = "tauri-desktop")]
 use std::sync::Arc;
-
-use backend::DesktopBackend;
-use commands::AppState;
-
-/// Resolves the default Dern home directory (`DERN_HOME` or `$HOME/.dern`).
-#[must_use]
-pub fn default_dern_home() -> PathBuf {
-    if let Some(h) = std::env::var_os("DERN_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(h);
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".dern");
-    }
-    PathBuf::from(".dern")
-}
-
-/// Builds a production [`AppState`] rooted at `home`.
-#[must_use]
-pub fn build_app_state(home: PathBuf) -> AppState {
-    AppState::new(Arc::new(DesktopBackend::new(home)))
-}
 
 /// Launches the native Tauri v2 desktop window when compiled with
 /// `--features tauri-desktop`.
 #[cfg(feature = "tauri-desktop")]
 pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    use tauri::Emitter as _;
-
     let state = build_app_state(default_dern_home());
     let backend_for_events = Arc::clone(&state.backend);
+    let backend_for_exit = Arc::clone(&state.backend);
 
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
-            let handle_auth = app.handle().clone();
-            backend_for_events
-                .approvals()
-                .set_notifier(Arc::new(move |req| {
-                    let _ = handle_auth.emit("dern://approval-requested", req);
-                }));
-            let handle_lock = app.handle().clone();
-            backend_for_events.set_lock_notifier(Arc::new(move |reason| {
-                let _ = handle_lock.emit("dern://locked", reason);
-            }));
+            connect_backend(app, &backend_for_events);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -132,6 +104,35 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::tauri_commands::onboarding_recover,
             commands::tauri_commands::onboarding_start_pairing,
         ])
-        .run(tauri::generate_context!())?;
+        .build(tauri::generate_context!())?
+        .run(move |_app, event| {
+            // Quitting locks for good: the session is zeroised and the
+            // clipboard wiped before the process goes.
+            if let tauri::RunEvent::Exit = event {
+                tauri::async_runtime::block_on(async {
+                    let _ = backend_for_exit.quit().await;
+                });
+            }
+        });
     Ok(())
+}
+
+/// Forwards the backend's approval and lock events to the `WebView` and
+/// starts the session timer and the OS lock watcher. They run for the life
+/// of the app, held in its managed state, so the session locks at its
+/// deadline and on an OS lock or sleep even when the `WebView` is idle.
+#[cfg(feature = "tauri-desktop")]
+fn connect_backend(app: &tauri::App, backend: &Arc<backend::DesktopBackend>) {
+    use tauri::{Emitter as _, Manager as _};
+
+    let handle_auth = app.handle().clone();
+    backend.approvals().set_notifier(Arc::new(move |req| {
+        let _ = handle_auth.emit("dern://approval-requested", req);
+    }));
+    let handle_lock = app.handle().clone();
+    backend.set_lock_notifier(Arc::new(move |reason| {
+        let _ = handle_lock.emit("dern://locked", reason);
+    }));
+    let tasks = tauri::async_runtime::block_on(async { backend.start_session_tasks() });
+    app.manage(tasks);
 }

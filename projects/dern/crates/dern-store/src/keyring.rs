@@ -614,9 +614,33 @@ pub struct KeyringContents {
     pub profiles: BTreeMap<String, AccountProfile>,
     /// DID of the currently active profile in [`Self::profiles`].
     pub active_did: Option<String>,
+    /// The device's session policy, sealed here so nobody can change it
+    /// while the keyring is locked. `None` until a client sets one; a
+    /// keyring written before the field existed opens with `None`.
+    ///
+    /// A binary older than this field does not know it, so if one re-saves
+    /// the keyring the policy is dropped and the client falls back to its
+    /// default (300 s idle unless the app passes another). That loosens a
+    /// policy the user had tightened below the default: it fails open, not
+    /// closed. It needs a downgrade to an older binary on the same home,
+    /// which app stores refuse; the policy is never looser than the
+    /// `dern-session` limits whatever happens.
+    pub session_policy: Option<StoredSessionPolicy>,
     /// Last synchronized digests so direct field mutations and profile mutations
     /// stay consistent without breaking existing single-account callers.
     sync_state: SyncShadow,
+}
+
+/// A session policy as the keyring stores it: the idle timeout and the
+/// background grace, in seconds. The keyring only keeps the numbers;
+/// `dern-session` clamps them to its limits whenever it reads them, so a
+/// tampered or out-of-range value can never loosen the policy past them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSessionPolicy {
+    /// How long a session may stay unlocked without use, in seconds.
+    pub idle_ttl_secs: u64,
+    /// How long the app may stay unlocked in the background, in seconds.
+    pub background_grace_secs: u64,
 }
 
 impl std::fmt::Debug for KeyringContents {
@@ -643,6 +667,7 @@ impl Zeroize for KeyringContents {
         }
         self.active_did.zeroize();
         self.active_did = None;
+        self.session_policy = None;
         self.sync_state.zeroize();
     }
 }
@@ -660,6 +685,7 @@ impl KeyringContents {
             session: None,
             profiles: BTreeMap::new(),
             active_did: None,
+            session_policy: None,
             sync_state,
         }
     }
@@ -1006,6 +1032,8 @@ struct ContentsWireV3 {
     unassigned_state: Option<DeviceState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unassigned_session: Option<SessionConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_policy: Option<StoredSessionPolicy>,
 }
 
 impl Drop for ContentsWireV3 {
@@ -1206,6 +1234,7 @@ fn decode_v1_v2_contents(plain: &[u8]) -> Result<KeyringContents> {
         session,
         profiles,
         active_did,
+        session_policy: None,
         sync_state,
     })
 }
@@ -1268,6 +1297,7 @@ fn decode_v3_contents(plain: &[u8]) -> Result<KeyringContents> {
         session,
         profiles,
         active_did: wire.active_did.clone(),
+        session_policy: wire.session_policy,
         sync_state,
     })
 }
@@ -1361,6 +1391,7 @@ fn save_unlocked<P: KeyProtector>(
         unassigned_identity,
         unassigned_state,
         unassigned_session,
+        session_policy: normalized.session_policy,
     };
     normalized.zeroize();
     drop(normalized);
@@ -1948,5 +1979,37 @@ mod tests {
                 .refresh_token,
             "rt-rekeyed"
         );
+    }
+
+    #[test]
+    fn the_session_policy_is_sealed_and_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let ring = Keyring::new(&path, PassphraseProtector::new("correct horse").unwrap());
+        // A keyring written before the policy existed opens without one.
+        let contents = ring.load().unwrap();
+        ring.save(&contents).unwrap();
+        assert_eq!(ring.load().unwrap().session_policy, None);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("session_policy"));
+
+        let policy = StoredSessionPolicy {
+            idle_ttl_secs: 60,
+            background_grace_secs: 0,
+        };
+        ring.update(|contents| {
+            contents.session_policy = Some(policy);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ring.load().unwrap().session_policy, Some(policy));
+        // Sealed: the plain file does not show it.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("idle_ttl_secs"));
+        // Re-keying keeps it.
+        let rekeyed = PassphraseProtector::new("battery staple").unwrap();
+        ring.rekey(&rekeyed, |_| Ok(())).unwrap();
+        let reopened = Keyring::new(&path, rekeyed).load().unwrap();
+        assert_eq!(reopened.session_policy, Some(policy));
     }
 }

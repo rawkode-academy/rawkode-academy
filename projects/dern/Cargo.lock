@@ -1219,6 +1219,7 @@ dependencies = [
  "dern-atproto",
  "dern-core",
  "dern-cue",
+ "dern-session",
  "dern-store",
  "hkdf",
  "hmac 0.12.1",
@@ -1236,7 +1237,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "url",
  "zeroize",
 ]
 
@@ -1333,6 +1333,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "dern-desktop-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "dern-agent",
+ "dern-atproto",
+ "dern-core",
+ "dern-ctap",
+ "dern-cue",
+ "dern-desktop-core",
+ "dern-import",
+ "dern-pairing",
+ "dern-session",
+ "dern-store",
+ "dern-watchtower",
+ "qrcode",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "dern-import"
 version = "0.1.0"
 dependencies = [
@@ -1376,7 +1404,9 @@ dependencies = [
  "dern-core",
  "dern-cue",
  "dern-import",
+ "dern-mobile",
  "dern-pairing",
+ "dern-session",
  "dern-store",
  "dern-watchtower",
  "futures-util",
@@ -1406,6 +1436,22 @@ dependencies = [
  "dern-core",
  "sha2 0.10.9",
  "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "dern-session"
+version = "0.1.0"
+dependencies = [
+ "dern-core",
+ "proptest",
+ "psl",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "url",
  "zeroize",
 ]
 

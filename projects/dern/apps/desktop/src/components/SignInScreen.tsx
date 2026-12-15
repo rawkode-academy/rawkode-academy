@@ -18,6 +18,7 @@ import type {
   PairingSession,
   SignInSession,
 } from '../types';
+import { isPairingFinished, isPairingUnsuccessful } from '../utils/pairing';
 
 interface SignInScreenProps {
   api: DesktopApi;
@@ -82,6 +83,8 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
             setError(null);
           } else if (next.state === 'failed') {
             setError(next.error ?? 'ATProto OAuth sign-in failed.');
+          } else if (next.state === 'cancelled') {
+            setError(next.error ?? 'Sign-in was cancelled because the desktop locked.');
           }
         } catch (err) {
           if (!cancelled) {
@@ -98,7 +101,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
 
   // Poll QR pairing status while pairing is in progress.
   useEffect(() => {
-    if (!pairingSession || pairingSession.state === 'Done' || pairingSession.state === 'Failed') {
+    if (!pairingSession || isPairingFinished(pairingSession.state)) {
       return;
     }
     let cancelled = false;
@@ -110,7 +113,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
           setPairingSession(next);
           if (next.state === 'Done') {
             await onComplete();
-          } else if (next.state === 'Failed') {
+          } else if (isPairingUnsuccessful(next.state)) {
             setError(next.error ?? 'Device pairing failed.');
           }
         } catch (err) {
@@ -247,7 +250,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
       setPairingSession(next);
       if (next.state === 'Done') {
         await onComplete();
-      } else if (next.state === 'Failed') {
+      } else if (isPairingUnsuccessful(next.state)) {
         setError(next.error ?? 'Pairing rejected or failed.');
       }
     } catch (err) {
@@ -770,7 +773,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
                     className={`pill ${
                       pairingSession.state === 'Done'
                         ? 'emerald'
-                        : pairingSession.state === 'Failed'
+                        : isPairingUnsuccessful(pairingSession.state)
                           ? 'danger'
                           : 'amber'
                     }`}
@@ -837,7 +840,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
                   </div>
                 )}
 
-                {pairingSession.state === 'Failed' && (
+                {isPairingUnsuccessful(pairingSession.state) && (
                   <button
                     type="button"
                     className="btn btn-sm"

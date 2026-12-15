@@ -86,7 +86,12 @@ struct ItemEditorView: View {
 
             Section("Fields") {
                 ForEach($fields) { $field in
-                    let isSecret = field.spec?.secret ?? looksLikeSecret(field.key)
+                    // Default-deny: open fields and every #Env value are masked.
+                    let isSecret = FieldSecrecy.isSecret(
+                        key: field.key,
+                        specSecret: field.spec?.secret,
+                        kind: selectedKind
+                    )
                     let isTotp = field.key.lowercased() == "totp"
                     VStack(alignment: .leading, spacing: 6) {
                         if field.spec == nil {
@@ -244,19 +249,41 @@ struct ItemEditorView: View {
                                         }
                                     }
                                 }
+                                let customSecret = FieldSecrecy.isSecret(
+                                    key: cf.label,
+                                    specSecret: nil,
+                                    kind: selectedKind,
+                                    customKind: cf.kind
+                                )
                                 HStack {
-                                    if cf.kind == "concealed" || cf.kind == "totp" {
+                                    if customSecret && !revealedFields.contains(cf.id) {
                                         SecureField("Value", text: $cf.value)
                                             .textInputAutocapitalization(.never)
                                             .autocorrectionDisabled()
+                                    } else {
+                                        TextField("Value", text: $cf.value)
+                                            .textInputAutocapitalization(.never)
+                                            .autocorrectionDisabled()
+                                    }
+                                    if customSecret {
+                                        Button {
+                                            if revealedFields.contains(cf.id) {
+                                                revealedFields.remove(cf.id)
+                                            } else {
+                                                revealedFields.insert(cf.id)
+                                            }
+                                        } label: {
+                                            Image(systemName: revealedFields.contains(cf.id) ? "eye.slash" : "eye")
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                    if cf.kind == "concealed" || cf.kind == "totp" {
                                         Button {
                                             generatorTargetCustomIds = (sec.id, cf.id)
                                         } label: {
                                             Image(systemName: "die.face.5")
                                         }
                                         .buttonStyle(.borderless)
-                                    } else {
-                                        TextField("Value", text: $cf.value)
                                     }
                                     if cf.kind == "totp" {
                                         Button {
@@ -411,11 +438,6 @@ struct ItemEditorView: View {
 
     private func currentDomainHint() -> String? {
         fields.first(where: { ["url", "website"].contains($0.key.lowercased()) && !$0.value.isEmpty })?.value
-    }
-
-    private func looksLikeSecret(_ key: String) -> Bool {
-        let lower = key.lowercased()
-        return ["pass", "secret", "token", "key", "pin", "cvc", "totp", "otp"].contains { lower.contains($0) }
     }
 
     private func save() async -> Bool {

@@ -18,13 +18,13 @@
 //!   `Ed25519`, `ECDSA P-256`) backed by `ssh-key`, `OpenSSH` `SSH_AUTH_SOCK`
 //!   agent (`SshAgentServer`), [`SshSignPolicy`] authorization hook, and Git
 //!   `gpg.format = ssh` (`SSHSIG`) helpers.
-//! * [`companion`]: Authenticated loopback HTTP/1.1 companion bridge for
-//!   Flutter Web with constant-time 256-bit bearer auth and strict CORS
-//!   origin allowlisting.
+//!
+//! The agent opens no TCP listener. Clients reach it only over local,
+//! OS-authenticated IPC (its own socket and the `OpenSSH` agent socket), and
+//! the browser extension over Native Messaging on standard input and output.
 
 pub mod client;
 pub mod clipboard;
-pub mod companion;
 pub mod error;
 pub mod ipc;
 pub mod nmh;
@@ -37,13 +37,6 @@ pub use client::AgentClient;
 pub use clipboard::{
     ClipboardBackend, ConcealedClipboard, DEFAULT_CLIPBOARD_TTL, MockClipboardBackend,
     SystemClipboardBackend,
-};
-pub use companion::{
-    COMPANION_PROOF_CONTEXT, COMPANION_PROTOCOL_VERSION, COMPANION_SEAL_KEY_INFO,
-    COMPANION_SEAL_NONCE_BYTES, CompanionBridgeConfig, CompanionBridgeHandle,
-    CompanionBridgeServer, CompanionCorsPolicy, CompanionHealth, CompanionSealedBody,
-    MAX_COMPANION_BODY_BYTES, companion_open_response, companion_seal_key, companion_seal_request,
-    companion_server_proof,
 };
 pub use error::{AgentError, AgentErrorCode, Result};
 pub use ipc::{

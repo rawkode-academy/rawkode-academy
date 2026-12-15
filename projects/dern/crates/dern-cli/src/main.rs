@@ -1201,51 +1201,6 @@ mod tests {
             })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["dern", "agent", "start", "--web-bridge"])
-                .unwrap()
-                .command,
-            Command::Agent(crate::commands::agent::AgentCommand::Start {
-                web_bridge: Some(0),
-                ..
-            })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "dern",
-                "agent",
-                "start",
-                "--web-bridge",
-                "8787",
-                "--web-origin",
-                "http://localhost:8080",
-            ])
-            .unwrap()
-            .command,
-            Command::Agent(crate::commands::agent::AgentCommand::Start {
-                web_bridge: Some(8787),
-                ..
-            })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "dern",
-                "agent",
-                "start",
-                "--web-bridge",
-                "--foreground",
-                "--web-bridge-port",
-                "8788",
-            ])
-            .unwrap()
-            .command,
-            Command::Agent(crate::commands::agent::AgentCommand::Start {
-                foreground: true,
-                web_bridge: Some(0),
-                web_bridge_port: Some(8788),
-                ..
-            })
-        ));
-        assert!(matches!(
             Cli::try_parse_from([
                 "dern",
                 "passkey",
@@ -1317,7 +1272,6 @@ mod tests {
                 "rotate-root",
                 "verify-oidc",
                 "purge-pds",
-                "web-bridge",
             ] {
                 assert!(script.contains(kw), "{shell:?} script missing {kw}");
             }

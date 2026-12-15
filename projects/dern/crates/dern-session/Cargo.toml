@@ -1,0 +1,27 @@
+[package]
+name = "dern-session"
+description = "Security policy every Dern client shares: session deadlines, lock reasons, the unlock attempt limit, clipboard, re-authentication, field, file-name, icon and autofill rules. Sans-IO."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+dern-core.workspace = true
+psl.workspace = true
+serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+url.workspace = true
+zeroize.workspace = true
+# The boot clock: CLOCK_BOOTTIME on Linux and Android, CLOCK_MONOTONIC on
+# Apple platforms, both of which count time asleep.
+rustix = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

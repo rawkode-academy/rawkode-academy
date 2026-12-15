@@ -1,7 +1,7 @@
 //! Dern for mobile apps.
 //!
-//! [`DernClient`] is what the Android app calls, through bindings that `UniFFI`
-//! generates. It does what the CLI does for a device that joins an existing
+//! [`DernClient`] is what the Android and iOS apps call, through bindings that
+//! `UniFFI` generates. It does what the CLI does for a device that joins an existing
 //! account: sign in with OAuth, enrol by pairing with an enrolled device or
 //! by verifying a recovery credential, then read vaults and items. It can also add
 //! other devices, vouching for them itself.
@@ -39,6 +39,7 @@ use dern_core::vault::VaultRef;
 use dern_core::view::{VaultView, ViewItem};
 use dern_cue::CueEvaluator;
 use dern_pairing::{JoinerHooks, MailboxChannel, PairingTicket, drive_joiner};
+use dern_session::Generation;
 use dern_store::{
     AccountProfile, AnyProtector, DeviceKeyProtector, Keyring, KeyringContents, OAuthSession,
     PassphraseProtector, SessionConfig, TursoTrustStore, sealed_scheme,
@@ -53,11 +54,15 @@ pub use account_passkeys::{
     RecoveryProvider, RecoverySettings,
 };
 mod autofill;
+mod clipboard;
 mod import_export;
 mod items;
 mod outbox;
 mod passkeys;
+mod session;
 mod sponsor;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 mod totp;
 mod unlock_attempts;
 mod vaults;
@@ -72,6 +77,9 @@ pub use autofill::{
     CardEntry, IdentityEntry, LoginEntry, SaveTarget, TotpEntry, autofill_matches,
     autofill_save_target, autofill_unpinned_app_matches,
 };
+pub use clipboard::{
+    ClipboardOwnership, ClipboardSink, ClipboardSinkRecord, ClipboardStatus, SecretCopyKind,
+};
 pub use import_export::{
     DernBackupHeaderInfo, ImportApplyResult, ImportConflictInfo, ImportDuplicatePolicy,
     ImportPreviewInfo, ImportSourceFormat, ImportTypeCount, ImportWarningInfo,
@@ -80,11 +88,15 @@ pub use import_export::{
 pub use items::{
     AttachmentSummary, CustomFieldEntry, CustomSectionEntry, FieldSpec, FieldTier,
     ItemHistoryVersion, ItemInput, ItemTypeInfo, ItemVersionDiffEntry, RichItemInput,
-    UrlBindingEntry, VaultItemSummary,
+    UrlBindingEntry, VaultItemSummary, is_secret_field,
 };
 pub use outbox::{
     ConflictBranch, OutboxConflictEntry, OutboxFlushSummary, PendingWriteSummary,
     VaultConflictEntry,
+};
+pub use session::{
+    LockListener, LockReason, SessionConfiguration, SessionPolicy, SessionPolicyLimits,
+    SessionProcess, SessionState, UnlockOrigin, session_policy_limits,
 };
 pub use sponsor::SponsorListener;
 pub use totp::{TotpCode, totp_now, validate_totp_secret};
@@ -547,11 +559,34 @@ pub struct DernClient {
     pending_purge: Mutex<Option<PendingPurgeSession>>,
     /// Bumped by every [`DernClient::lock`], under the `unlocked` mutex. A
     /// flow that unlocks reads it when it starts, and refuses to publish its
-    /// unlocked state when a lock ran in between.
-    lock_generation: AtomicU64,
+    /// unlocked state when a lock ran in between; a flow that returns a
+    /// secret refuses to return it.
+    lock_generation: Generation,
     /// Serialises every check of an unlock secret, so parallel guesses
     /// cannot slip past the persisted wrong-attempt count.
     unlock_attempts: Mutex<()>,
+    /// The session a client made with [`DernClient::with_session`] runs;
+    /// `None` for [`DernClient::new`], whose app decides when to lock.
+    session: Option<Arc<session::Session>>,
+    /// Told about every lock.
+    lock_listener: std::sync::Mutex<Option<Arc<dyn LockListener>>>,
+    /// Woken by every lock, so a blocked set-up or sponsor approval
+    /// resolves as refused at once.
+    lock_signal: tokio::sync::Notify,
+    /// The platform clipboard the app registered.
+    clipboard_sink: std::sync::Mutex<Option<Arc<dyn ClipboardSink>>>,
+    /// The live secret clip and its wipe.
+    clipboard: Mutex<clipboard::ClipboardState>,
+    /// Runs just before a secret result is checked against the lock
+    /// generation, so tests can lock while the call is in flight.
+    #[cfg(feature = "test-support")]
+    release_hook: std::sync::Mutex<Option<test_support::ReleaseHook>>,
+}
+
+impl Drop for DernClient {
+    fn drop(&mut self) {
+        self.close_session();
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -561,18 +596,7 @@ impl DernClient {
     #[uniffi::constructor]
     #[must_use]
     pub fn new(home: String) -> Arc<Self> {
-        Arc::new(Self {
-            home: PathBuf::from(home),
-            unlocked: Mutex::new(None),
-            draft_saves: Mutex::new(()),
-            publishing: Mutex::new(()),
-            recovery_operation: Mutex::new(()),
-            protection: Arc::new(std::sync::Mutex::new(None)),
-            pending_oauth: Arc::new(PendingOAuthSlot::default()),
-            pending_purge: Mutex::new(None),
-            lock_generation: AtomicU64::new(0),
-            unlock_attempts: Mutex::new(()),
-        })
+        Arc::new(Self::build(home, None))
     }
 
     /// Validates a manually pasted OAuth redirect URL and delivers it to the
@@ -625,7 +649,7 @@ impl DernClient {
 
     /// Whether the device is set up, and if so whether it is unlocked.
     pub async fn status(&self) -> DeviceStatus {
-        if self.unlocked.lock().await.is_some() {
+        if self.unlocked_guard().await.is_some() {
             DeviceStatus::Unlocked
         } else if self.keyring_path().exists() {
             DeviceStatus::Locked
@@ -644,21 +668,11 @@ impl DernClient {
     }
 
     /// Opens the keyring with `protection` and resumes the PDS session
-    /// locally without requiring network access.
+    /// locally without requiring network access. On a client made with
+    /// [`DernClient::with_session`] this is an unlock in the main app, or in
+    /// the extension when the client runs in an extension process.
     pub async fn unlock(&self, protection: Protection) -> Result<AccountInfo> {
-        let generation = self.lock_generation();
-        let protection = Zeroizing::new(protection);
-        let path = self.keyring_path();
-        let protector = protection.protector()?;
-        let contents = self
-            .check_unlock_secret(&protection, move || Keyring::new(&path, protector).load())
-            .await?;
-        if contents.identity.is_none() {
-            return Err(DernError::new(
-                "this device is not set up yet; pair it or recover it first",
-            ));
-        }
-        self.activate(contents, protection, Some(generation)).await
+        self.unlock_with_origin(protection, UnlockOrigin::App).await
     }
 
     /// Re-authenticates the unlocked device's PDS OAuth session in the
@@ -667,7 +681,7 @@ impl DernClient {
     pub async fn reauthorize(&self, listener: Arc<dyn SignInListener>) -> Result<()> {
         let generation = self.lock_generation();
         let (did, plc, identifier, identity) = {
-            let guard = self.unlocked.lock().await;
+            let guard = self.unlocked_guard().await;
             let unlocked = guard.as_ref().ok_or_else(locked)?;
             let session = unlocked
                 .contents
@@ -759,7 +773,7 @@ impl DernClient {
         let engine = Arc::new(
             Engine::new(net, store, SystemClock, identity).with_evaluator(Arc::new(CueEvaluator)),
         );
-        let mut guard = self.unlocked.lock().await;
+        let mut guard = self.unlocked_guard().await;
         if guard.is_none() || self.lock_generation() != generation {
             return Err(locked());
         }
@@ -778,7 +792,7 @@ impl DernClient {
     ) -> Result<()> {
         let current = Zeroizing::new(current);
         let protection = Zeroizing::new(protection);
-        let guard = self.unlocked.lock().await;
+        let guard = self.unlocked_guard().await;
         let active_did = guard
             .as_ref()
             .ok_or_else(locked)?
@@ -815,22 +829,11 @@ impl DernClient {
         Ok(())
     }
 
-    /// Forgets the unlocked keys. The keyring stays on disk.
+    /// Forgets the unlocked keys. The keyring stays on disk. Runs the lock
+    /// fan-out described at [`DernClient::lock_with_reason`], with
+    /// [`LockReason::Explicit`].
     pub async fn lock(&self) {
-        {
-            let mut unlocked = self.unlocked.lock().await;
-            // Bump the generation under the `unlocked` mutex, so a flow
-            // that started before this lock cannot publish its state after.
-            self.lock_generation.fetch_add(1, Ordering::AcqRel);
-            *unlocked = None;
-            if let Ok(mut guard) = self.protection.lock() {
-                *guard = None;
-            }
-        }
-        let pending_purge = self.pending_purge.lock().await.take();
-        if let Some(pending) = pending_purge {
-            let _ = pending.net.session().revoke().await;
-        }
+        self.lock_for(dern_session::LockReason::Explicit).await;
     }
 
     /// Sets this device up by pairing: signs in to `handle`'s PDS with
@@ -880,6 +883,7 @@ impl DernClient {
         }
 
         let hooks = JoinerUi {
+            client: self,
             store: &store,
             keyring_path: self.keyring_path(),
             protection: &protection,
@@ -943,14 +947,14 @@ impl DernClient {
 
     /// The account and device the app is unlocked as.
     pub async fn account(&self) -> Result<AccountInfo> {
-        let guard = self.unlocked.lock().await;
+        let guard = self.unlocked_guard().await;
         let unlocked = guard.as_ref().ok_or_else(locked)?;
         Ok(account_info(unlocked.engine.identity()))
     }
 
     /// Lists all account profiles enrolled in this device's keyring.
     pub async fn list_accounts(&self) -> Result<Vec<AccountProfileSummary>> {
-        let guard = self.unlocked.lock().await;
+        let guard = self.unlocked_guard().await;
         let unlocked = guard.as_ref().ok_or_else(locked)?;
         let mut contents = unlocked.contents.clone();
         contents.sync_active_profile();
@@ -978,7 +982,7 @@ impl DernClient {
     pub async fn switch_account(&self, did: String) -> Result<AccountInfo> {
         let generation = self.lock_generation();
         {
-            let guard = self.unlocked.lock().await;
+            let guard = self.unlocked_guard().await;
             if guard.is_none() {
                 return Err(locked());
             }
@@ -1194,48 +1198,9 @@ impl DernClient {
     /// One item, decrypted. A shared item's link is followed. Also opens
     /// archived and trashed items by name or item ID.
     pub async fn item(&self, vault: String, name: String) -> Result<ItemDetail> {
-        let engine = self.engine().await?;
-        let vref = VaultRef::parse(&vault)?;
-        if let Ok(item) = engine.local_item(&vref, &name).await {
-            let view = engine.local_items(&item.vault).await.ok();
-            let found = view
-                .as_ref()
-                .and_then(|v| items::find_item_including_archived_trashed(v, &item.plaintext.name));
-            let item_id = found.map_or_else(String::new, |vi| vi.record.item_id.clone());
-            Ok(ItemDetail {
-                item_id,
-                name: item.plaintext.name.clone(),
-                kind: item.plaintext.kind.as_str().to_owned(),
-                vault: item.vault.to_string(),
-                version: item.version,
-                fields: fields_of(
-                    item.plaintext.kind.as_str(),
-                    &item.plaintext.fields,
-                    &item.value,
-                ),
-                notes: item.plaintext.notes.clone(),
-                needs_rotation: item.plaintext.needs_rotation,
-                tags: item.plaintext.tags.clone(),
-                favorite: item.plaintext.favorite,
-                archived: item.plaintext.archived,
-                trashed: item.plaintext.is_trashed(),
-                urls: items::url_entries_of(&item.plaintext.urls),
-                sections: items::section_entries_of(&item.plaintext.sections),
-                attachments: items::attachment_summaries_of(&item.plaintext.attachments),
-                created_at: item.plaintext.created_at,
-                updated_at: item.plaintext.updated_at,
-                deleted_at: item.plaintext.deleted_at,
-            })
-        } else {
-            let view = engine.local_items(&vref).await?;
-            let vi = items::find_item_including_archived_trashed(&view, &name)
-                .ok_or_else(|| DernError::new(format!("item {name:?} not found")))?;
-            Ok(detail_of_view_item(
-                &view.vault,
-                vi,
-                &serde_json::Value::Null,
-            ))
-        }
+        let started = self.lock_generation.start();
+        let detail = self.item_detail(&vault, &name).await;
+        self.release(started, detail).await
     }
 
     /// Inventories all Dern public repo records, owned vault spaces, pairing
@@ -1341,6 +1306,52 @@ async fn revoke_with_account(
 }
 
 impl DernClient {
+    /// [`DernClient::item`] without the generation guard.
+    async fn item_detail(&self, vault: &str, name: &str) -> Result<ItemDetail> {
+        let engine = self.engine().await?;
+        let vref = VaultRef::parse(vault)?;
+        if let Ok(item) = engine.local_item(&vref, name).await {
+            let view = engine.local_items(&item.vault).await.ok();
+            let found = view
+                .as_ref()
+                .and_then(|v| items::find_item_including_archived_trashed(v, &item.plaintext.name));
+            let item_id = found.map_or_else(String::new, |vi| vi.record.item_id.clone());
+            Ok(ItemDetail {
+                item_id,
+                name: item.plaintext.name.clone(),
+                kind: item.plaintext.kind.as_str().to_owned(),
+                vault: item.vault.to_string(),
+                version: item.version,
+                fields: fields_of(
+                    item.plaintext.kind.as_str(),
+                    &item.plaintext.fields,
+                    &item.value,
+                ),
+                notes: item.plaintext.notes.clone(),
+                needs_rotation: item.plaintext.needs_rotation,
+                tags: item.plaintext.tags.clone(),
+                favorite: item.plaintext.favorite,
+                archived: item.plaintext.archived,
+                trashed: item.plaintext.is_trashed(),
+                urls: items::url_entries_of(&item.plaintext.urls),
+                sections: items::section_entries_of(&item.plaintext.sections),
+                attachments: items::attachment_summaries_of(&item.plaintext.attachments),
+                created_at: item.plaintext.created_at,
+                updated_at: item.plaintext.updated_at,
+                deleted_at: item.plaintext.deleted_at,
+            })
+        } else {
+            let view = engine.local_items(&vref).await?;
+            let vi = items::find_item_including_archived_trashed(&view, name)
+                .ok_or_else(|| DernError::new(format!("item {name:?} not found")))?;
+            Ok(detail_of_view_item(
+                &view.vault,
+                vi,
+                &serde_json::Value::Null,
+            ))
+        }
+    }
+
     fn keyring_path(&self) -> PathBuf {
         self.home.join("keyring.json")
     }
@@ -1425,15 +1436,192 @@ impl DernClient {
         }
     }
 
+    /// A client with no unlocked state, enforcing `session` when it has
+    /// one.
+    fn build(home: String, session: Option<Arc<session::Session>>) -> Self {
+        Self {
+            home: PathBuf::from(home),
+            unlocked: Mutex::new(None),
+            draft_saves: Mutex::new(()),
+            publishing: Mutex::new(()),
+            recovery_operation: Mutex::new(()),
+            protection: Arc::new(std::sync::Mutex::new(None)),
+            pending_oauth: Arc::new(PendingOAuthSlot::default()),
+            pending_purge: Mutex::new(None),
+            lock_generation: Generation::new(),
+            unlock_attempts: Mutex::new(()),
+            session,
+            lock_listener: std::sync::Mutex::new(None),
+            lock_signal: tokio::sync::Notify::new(),
+            clipboard_sink: std::sync::Mutex::new(None),
+            clipboard: Mutex::new(clipboard::ClipboardState::new()),
+            #[cfg(feature = "test-support")]
+            release_hook: std::sync::Mutex::new(None),
+        }
+    }
+
     /// The current lock generation, read by a flow before it starts work
     /// that ends in [`Self::activate`].
     fn lock_generation(&self) -> u64 {
-        self.lock_generation.load(Ordering::Acquire)
+        self.lock_generation.start().value()
     }
 
     /// Whether no [`Self::lock`] has run since `generation` was read.
     pub(crate) fn unlocked_since(&self, generation: u64) -> bool {
         self.lock_generation() == generation
+    }
+
+    /// `result`, a secret or an error about one, unless a lock ran since
+    /// `started` was taken: then it is dropped (a zeroizing value is wiped)
+    /// and the call fails with the locked error instead, so no secret, and
+    /// no error that says something about one, leaves after a lock.
+    pub(crate) async fn release<T>(
+        &self,
+        started: dern_session::Guard,
+        result: Result<T>,
+    ) -> Result<T> {
+        #[cfg(feature = "test-support")]
+        {
+            let hook = self
+                .release_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        match self.lock_generation.check(started, result) {
+            Ok(result) => result,
+            Err(dern_session::Locked) => Err(locked()),
+        }
+    }
+
+    /// The unlocked state, after the lazy deadline check: when the session's
+    /// deadline has passed, this locks (running the fan-out) and returns the
+    /// locked state. Every read of the unlocked state goes through here, so
+    /// a process that wakes past its deadline (Doze, the Android freezer,
+    /// iOS suspension) cannot use the session even when no timer ran.
+    pub(crate) async fn unlocked_guard(&self) -> tokio::sync::MutexGuard<'_, Option<Unlocked>> {
+        let guard = self.unlocked.lock().await;
+        let Some(session) = &self.session else {
+            return guard;
+        };
+        match session.poll() {
+            dern_session::Decision::LockNow(reason) => {
+                self.lock_holding(guard, reason).await;
+                self.unlocked.lock().await
+            }
+            dern_session::Decision::Locked | dern_session::Decision::Deadline(_) => guard,
+        }
+    }
+
+    /// Locks for `reason`; see [`DernClient::lock_with_reason`].
+    pub(crate) async fn lock_for(&self, reason: dern_session::LockReason) {
+        let guard = self.unlocked.lock().await;
+        self.lock_holding(guard, reason).await;
+    }
+
+    /// The lock fan-out, given the held `unlocked` mutex. In order:
+    /// 1. bump the generation, so no flow that started before publishes
+    ///    an unlock or returns a secret;
+    /// 2. drop the engine and the in-memory protection;
+    /// 3. cancel a pending OAuth sign-in (only on a client made with
+    ///    [`DernClient::with_session`]), revoke a pending PDS purge session,
+    ///    and resolve every blocked set-up or sponsor approval as refused;
+    /// 4. wipe a live secret clip, before the purge revoke's network
+    ///    round trip;
+    /// 5. release every mutex, then call the lock listener.
+    ///
+    /// A legacy client keeps a pending sign-in across a lock: the Flutter
+    /// app locks on every screen-off, also while set-up, re-authorization or
+    /// the purge sign-in waits in the browser, and cancels a sign-in itself
+    /// only from its cancel buttons. Cancelling it here would end those
+    /// flows on a screen-off, which they have always survived.
+    pub(crate) async fn lock_holding(
+        &self,
+        mut unlocked: tokio::sync::MutexGuard<'_, Option<Unlocked>>,
+        reason: dern_session::LockReason,
+    ) {
+        self.lock_generation.bump();
+        *unlocked = None;
+        if let Ok(mut guard) = self.protection.lock() {
+            *guard = None;
+        }
+        if let Some(session) = &self.session {
+            session.locked();
+        }
+        drop(unlocked);
+        if self.session.is_some() {
+            self.cancel_pending_oauth();
+        }
+        self.lock_signal.notify_waiters();
+        let pending_purge = self.pending_purge.lock().await.take();
+        // Wipe a live secret clip before the network round trip below.
+        self.wipe_clipboard_on_lock().await;
+        if let Some(pending) = pending_purge {
+            let _ = pending.net.session().revoke().await;
+        }
+        let listener = self
+            .lock_listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(listener) = listener {
+            let reason = LockReason::from(reason);
+            // A worker thread that may block, with no Rust lock held, so
+            // the listener may call back into the client.
+            let _ = tokio::task::spawn_blocking(move || listener.on_locked(reason)).await;
+        }
+    }
+
+    /// Asks the user to approve with `ask`, which blocks, unless a lock runs
+    /// first: a lock while it waits resolves it as refused at once, and an
+    /// approval that arrives after a lock never counts. `generation` is the
+    /// lock generation the flow started at.
+    pub(crate) async fn wait_for_approval(
+        &self,
+        generation: u64,
+        ask: impl FnOnce() -> bool + Send + 'static,
+    ) -> bool {
+        let lock_ran = self.lock_signal.notified();
+        tokio::pin!(lock_ran);
+        // Registered before the generation check, so a lock between the
+        // two still wakes it.
+        lock_ran.as_mut().enable();
+        if !self.unlocked_since(generation) {
+            return false;
+        }
+        let approval = tokio::task::spawn_blocking(ask);
+        tokio::select! {
+            () = &mut lock_ran => false,
+            approved = approval => approved.unwrap_or(false) && self.unlocked_since(generation),
+        }
+    }
+
+    /// [`DernClient::unlock`] from `origin`.
+    pub(crate) async fn unlock_with_origin(
+        &self,
+        protection: Protection,
+        origin: UnlockOrigin,
+    ) -> Result<AccountInfo> {
+        // A session whose deadline passed unnoticed locks first, running
+        // the fan-out, rather than being silently replaced.
+        drop(self.unlocked_guard().await);
+        let generation = self.lock_generation();
+        let protection = Zeroizing::new(protection);
+        let path = self.keyring_path();
+        let protector = protection.protector()?;
+        let contents = self
+            .check_unlock_secret(&protection, move || Keyring::new(&path, protector).load())
+            .await?;
+        if contents.identity.is_none() {
+            return Err(DernError::new(
+                "this device is not set up yet; pair it or recover it first",
+            ));
+        }
+        self.activate_from(contents, protection, Some(generation), origin)
+            .await
     }
 
     /// Builds the engine for an enrolled keyring and keeps it, unless
@@ -1443,9 +1631,23 @@ impl DernClient {
     /// not undo the enrollment it just finished.
     async fn activate(
         &self,
+        contents: KeyringContents,
+        protection: Zeroizing<Protection>,
+        generation: Option<u64>,
+    ) -> Result<AccountInfo> {
+        self.activate_from(contents, protection, generation, UnlockOrigin::App)
+            .await
+    }
+
+    /// [`Self::activate`] for an unlock from `origin`. On a client with a
+    /// session, the session starts (or, for the main app, continues) under
+    /// the policy the keyring holds.
+    async fn activate_from(
+        &self,
         mut contents: KeyringContents,
         protection: Zeroizing<Protection>,
         generation: Option<u64>,
+        origin: UnlockOrigin,
     ) -> Result<AccountInfo> {
         contents.sync_active_profile();
         contents.state.require_active()?;
@@ -1477,16 +1679,31 @@ impl DernClient {
             contents.zeroize();
             return Err(locked());
         }
+        let policy = self
+            .session
+            .as_ref()
+            .map(|session| session.policy_or_default(contents.session_policy));
         *self
             .protection
             .lock()
             .map_err(|_| DernError::new("protection lock poisoned"))? = Some(protection);
         *unlocked = Some(Unlocked { engine, contents });
+        if let (Some(session), Some(policy)) = (&self.session, policy) {
+            let origin = session.origin(origin).into();
+            let decision = session.decide(|machine, now| match machine.set_policy(policy, now) {
+                dern_session::Decision::LockNow(reason) => dern_session::Decision::LockNow(reason),
+                _ => machine.unlocked(origin, now),
+            });
+            if let dern_session::Decision::LockNow(reason) = decision {
+                self.lock_holding(unlocked, reason).await;
+                return Err(locked());
+            }
+        }
         Ok(info)
     }
 
     async fn engine(&self) -> Result<Arc<MobileEngine>> {
-        let guard = self.unlocked.lock().await;
+        let guard = self.unlocked_guard().await;
         let unlocked = guard.as_ref().ok_or_else(locked)?;
         debug_assert!(unlocked.contents.identity.is_some());
         Ok(Arc::clone(&unlocked.engine))
@@ -1517,7 +1734,7 @@ impl DernClient {
     /// unlocked app knows its unlock secret.
     pub(crate) async fn reauthenticate(&self, protection: &Protection) -> Result<()> {
         let active_did = {
-            let guard = self.unlocked.lock().await;
+            let guard = self.unlocked_guard().await;
             let unlocked = guard.as_ref().ok_or_else(locked)?;
             unlocked.engine.identity().did.clone()
         };
@@ -1553,7 +1770,24 @@ impl DernClient {
             prot_guard.take()
         };
         // Drop the unlocked engine (and its Turso connection) before removing database files.
-        *self.unlocked.lock().await = None;
+        if self.session.is_some() {
+            // A client that owns its session tells its listener, like every
+            // other lock; the fan-out also wipes a live secret clip.
+            let guard = self.unlocked.lock().await;
+            self.lock_holding(guard, dern_session::LockReason::Purge)
+                .await;
+        } else {
+            // This ends the unlocked session as a lock does: bump the
+            // generation under the `unlocked` mutex so a flow started before
+            // it, such as a copy, cannot publish after, and wipe a live
+            // secret clip.
+            {
+                let mut unlocked = self.unlocked.lock().await;
+                self.lock_generation.bump();
+                *unlocked = None;
+            }
+            self.wipe_clipboard_on_lock().await;
+        }
 
         let keyring_path = self.keyring_path();
         let mut discard_db = true;
@@ -2058,6 +2292,7 @@ async fn session_config(net: &AtprotoNetwork, handle: &str) -> SessionConfig {
 }
 
 struct JoinerUi<'a> {
+    client: &'a DernClient,
     store: &'a TursoTrustStore,
     keyring_path: PathBuf,
     protection: &'a Protection,
@@ -2072,9 +2307,13 @@ impl JoinerHooks for JoinerUi<'_> {
     async fn approve(&self, sas: &str) -> bool {
         let listener = Arc::clone(&self.listener);
         let code = sas.to_owned();
-        tokio::task::spawn_blocking(move || listener.approve_pairing_code(code))
+        // A lock while the code is on screen refuses it; a lock before it
+        // was shown (a screen-off during the browser sign-in) does not stop
+        // a fresh device's set-up.
+        let generation = self.client.lock_generation();
+        self.client
+            .wait_for_approval(generation, move || listener.approve_pairing_code(code))
             .await
-            .unwrap_or(false)
     }
 
     async fn store_identity(
@@ -3108,6 +3347,58 @@ mod tests {
         assert_eq!(renamed.fields["privateKey"], "item-private-key");
     }
 
+    /// A clipboard that counts its clears, and throws on every ownership
+    /// question and clear while `failing`.
+    struct CountingClipboard {
+        clears: std::sync::atomic::AtomicUsize,
+        failing: AtomicBool,
+    }
+
+    impl CountingClipboard {
+        fn new(failing: bool) -> Arc<Self> {
+            Arc::new(Self {
+                clears: std::sync::atomic::AtomicUsize::new(0),
+                failing: AtomicBool::new(failing),
+            })
+        }
+
+        fn check(&self) -> std::result::Result<(), clipboard::ClipboardSinkError> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(clipboard::ClipboardSinkError::Failed {
+                    reason: "TransactionTooLargeException".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl clipboard::ClipboardSink for CountingClipboard {
+        fn write(
+            &self,
+            _: String,
+            _: bool,
+            _: bool,
+            _: Option<u64>,
+        ) -> std::result::Result<Option<String>, clipboard::ClipboardSinkError> {
+            Ok(Some("clip".into()))
+        }
+
+        fn ownership(
+            &self,
+            _: clipboard::ClipboardSinkRecord,
+        ) -> std::result::Result<clipboard::ClipboardOwnership, clipboard::ClipboardSinkError>
+        {
+            self.check()?;
+            Ok(clipboard::ClipboardOwnership::Owned)
+        }
+
+        fn clear(&self) -> std::result::Result<(), clipboard::ClipboardSinkError> {
+            self.check()?;
+            self.clears.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
     struct ApprovesEverything;
 
     impl SponsorListener for ApprovesEverything {
@@ -3472,8 +3763,35 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // end-to-end enrolled purge, DID confirmation, local wipe, and immediate re-init
     async fn enrolled_purge_pds_and_reset_wipes_pds_local_state_and_allows_reinit() {
+        let reasons = purge_pds_and_reset_end_to_end(false).await;
+        // A legacy client tells no listener: its app locks on its own.
+        assert_eq!(reasons, Vec::<LockReason>::new());
+    }
+
+    /// The real purge-and-reset trigger, on a `with_session` client, runs
+    /// the lock fan-out once and tells the listener `Purge`, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_purge_and_reset_tells_the_listener_purge_once() {
+        let reasons = purge_pds_and_reset_end_to_end(true).await;
+        assert_eq!(reasons, vec![LockReason::Purge]);
+    }
+
+    /// Records every lock reason it is told.
+    #[derive(Default)]
+    struct LockReasons(std::sync::Mutex<Vec<LockReason>>);
+
+    impl LockListener for LockReasons {
+        fn on_locked(&self, reason: LockReason) {
+            self.0.lock().unwrap().push(reason);
+        }
+    }
+
+    /// Purges an enrolled account end to end against a mock PDS, on a
+    /// client made with `with_session` when `session`, else with `new`.
+    /// Returns the lock reasons its listener was told.
+    #[allow(clippy::too_many_lines)] // end-to-end enrolled purge, DID confirmation, local wipe, and immediate re-init
+    async fn purge_pds_and_reset_end_to_end(session: bool) -> Vec<LockReason> {
         let did_a = "did:plc:alicepurgeaaaaaaaaaaaaaa";
         let did_b = "did:plc:bobbbbbbbbbbbbbbbbbbbbbb";
         let (base, state) = spawn_mock_pds(did_a).await;
@@ -3483,7 +3801,21 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let home = dir.path().to_string_lossy().into_owned();
+        let client = if session {
+            DernClient::with_session_clock(
+                home,
+                SessionConfiguration {
+                    policy_default: None,
+                    process: SessionProcess::App,
+                },
+                Arc::new(dern_session::ManualClock::new()),
+            )
+        } else {
+            DernClient::new(home)
+        };
+        let listener = Arc::new(LockReasons::default());
+        client.register_lock_listener(listener.clone());
         let prot = pass("pass");
         let mut contents = client.keyring(&prot).unwrap().load().unwrap();
         let dev = DeviceKeys::generate();
@@ -3571,6 +3903,16 @@ mod tests {
         assert!(client.keyring_path().exists());
         assert_eq!(state.lock().await.spaces.len(), 3);
 
+        // A secret clip copied just before the purge is wiped with the
+        // account, as on a lock.
+        let clipboard = CountingClipboard::new(false);
+        client.register_clipboard_sink(Arc::clone(&clipboard) as Arc<dyn clipboard::ClipboardSink>);
+        client
+            .copy_secret(clipboard::SecretCopyKind::TotpCode, "123456".into())
+            .await
+            .unwrap();
+        let generation = client.lock_generation();
+
         // Exact confirmation DID (even with whitespace) purges PDS, revokes session, and wipes local files.
         let purged = client
             .purge_pds_and_reset(format!("  {did_a}  "), prot.clone(), true)
@@ -3587,6 +3929,9 @@ mod tests {
         assert_eq!(client.unlock_method().unwrap(), None);
         assert!(!client.keyring_path().exists());
         assert!(!dir.path().join("dern.db").exists());
+        assert_eq!(clipboard.clears.load(Ordering::SeqCst), 1);
+        assert_eq!(client.clipboard_status().await.expires_in_secs, None);
+        assert!(!client.unlocked_since(generation));
 
         {
             let st = state.lock().await;
@@ -3609,6 +3954,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(reinit_engine.identity().did, did_a);
+        listener.0.lock().unwrap().clone()
     }
 
     #[tokio::test]
@@ -3811,6 +4157,201 @@ mod tests {
         assert!(err.to_string().contains("cancelled"), "{err}");
     }
 
+    /// Approves every new device at once and records nothing.
+    struct SponsorOnTheOtherDevice;
+
+    #[async_trait]
+    impl dern_pairing::SponsorHooks for SponsorOnTheOtherDevice {
+        async fn approve(&self, _device: &dern_core::pairing::PendingDevice) -> bool {
+            true
+        }
+        async fn publish_device(
+            &self,
+            _cert: &dern_core::records::DeviceRecord,
+        ) -> dern_core::Result<()> {
+            Ok(())
+        }
+        async fn wrap_vault_keys(
+            &self,
+            _device: &dern_core::keys::DevicePublic,
+        ) -> dern_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A set-up screen: answers the pairing code with `approve`, after
+    /// running `while_shown` (a screen-off, say) while the code is on
+    /// screen.
+    struct SetupScreen {
+        approve: bool,
+        while_shown: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        asked: AtomicU64,
+    }
+
+    impl SetupListener for SetupScreen {
+        fn open_sign_in(&self, _url: String) {}
+        fn show_ticket(&self, _ticket: String) {}
+        fn approve_pairing_code(&self, _code: String) -> bool {
+            self.asked.fetch_add(1, Ordering::AcqRel);
+            if let Some(while_shown) = self.while_shown.lock().unwrap().take() {
+                while_shown();
+            }
+            self.approve
+        }
+    }
+
+    /// Runs device set-up's joiner, with its real `JoinerUi` hooks, against
+    /// a sponsor over an in-memory channel, on a fresh device. Returns
+    /// whether it enrolled, and whether the keyring then holds the account.
+    async fn set_up_by_pairing(client: &DernClient, screen: Arc<SetupScreen>) -> (bool, bool) {
+        const SETUP_DID: &str = "did:plc:setupaliceaaaaaaaaaaaaaa";
+        let protection = pass("set-up passphrase");
+        let (_, contents) = client.fresh_keyring(&protection).await.unwrap();
+        let store = client.store(&contents).await.unwrap();
+        let session = SessionConfig {
+            pds: "https://pds.invalid".into(),
+            identifier: "alice.test".into(),
+            password: String::new(),
+            plc: "https://plc.invalid".into(),
+            oauth: None,
+        };
+        let hooks = JoinerUi {
+            client,
+            store: &store,
+            keyring_path: client.keyring_path(),
+            protection: &protection,
+            session: &session,
+            expected_did: SETUP_DID,
+            listener: screen,
+            committed: AtomicBool::new(false),
+        };
+        let secret = dern_core::pairing::PairingSecret::generate();
+        let account = dern_core::keys::AccountKeys::generate();
+        let sponsor = dern_core::pairing::Sponsor::new(dern_core::pairing::SponsorContext {
+            secret: secret.clone(),
+            did: SETUP_DID.into(),
+            certifier: dern_core::pairing::Certifier::Root(account.clone()),
+            root: dern_core::cert::sign_root(SETUP_DID, &account, 1),
+            now: 2,
+        });
+        let joiner = Joiner::new(JoinerContext {
+            secret,
+            expected_did: SETUP_DID.into(),
+            keys: DeviceKeys::generate(),
+            name: "phone".into(),
+            kind: DeviceKind::Full,
+        });
+        let (mut sponsor_channel, mut joiner_channel) = dern_pairing::MemoryChannel::pair();
+        let (_, joiner_outcome) = tokio::join!(
+            dern_pairing::drive_sponsor(sponsor, &mut sponsor_channel, &SponsorOnTheOtherDevice),
+            drive_joiner(joiner, &mut joiner_channel, &hooks)
+        );
+        drop(store);
+        let enrolled_in_keyring =
+            Keyring::new(client.keyring_path(), protection.protector().unwrap())
+                .load()
+                .unwrap()
+                .profile(SETUP_DID)
+                .is_some_and(|profile| profile.identity.is_some());
+        (joiner_outcome.is_ok(), enrolled_in_keyring)
+    }
+
+    /// The Flutter set-up flow on the legacy client: the real joiner hooks
+    /// still complete a pairing when no lock comes while the code is on
+    /// screen, also after a lock before it (a screen-off during the
+    /// browser sign-in). A lock while the code is on screen refuses it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_set_up_pairs_unless_a_lock_comes_while_the_code_is_shown() {
+        let screen = || {
+            Arc::new(SetupScreen {
+                approve: true,
+                while_shown: std::sync::Mutex::new(None),
+                asked: AtomicU64::new(0),
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let shown = screen();
+        assert_eq!(
+            set_up_by_pairing(&client, shown.clone()).await,
+            (true, true)
+        );
+        assert_eq!(shown.asked.load(Ordering::Acquire), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        client.lock().await;
+        assert_eq!(set_up_by_pairing(&client, screen()).await, (true, true));
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let shown = screen();
+        let runtime = tokio::runtime::Handle::current();
+        let locking = Arc::clone(&client);
+        *shown.while_shown.lock().unwrap() = Some(Box::new(move || {
+            runtime.block_on(locking.lock());
+        }));
+        assert_eq!(
+            set_up_by_pairing(&client, shown.clone()).await,
+            (false, false)
+        );
+        assert_eq!(shown.asked.load(Ordering::Acquire), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let refused = Arc::new(SetupScreen {
+            approve: false,
+            while_shown: std::sync::Mutex::new(None),
+            asked: AtomicU64::new(0),
+        });
+        assert_eq!(set_up_by_pairing(&client, refused).await, (false, false));
+    }
+
+    /// The legacy client's lock fan-out leaves a sign-in waiting in the
+    /// browser alone, as it always has: Flutter locks on every screen-off,
+    /// also during set-up, and must not lose the sign-in to it. A client
+    /// made with `with_session` cancels it.
+    #[tokio::test]
+    async fn only_a_session_client_cancels_a_pending_sign_in_on_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().into_owned();
+        let legacy = DernClient::new(home.clone());
+        let lb = Loopback::bind().unwrap();
+        let port = lb.port();
+        let (rx, _guard) = legacy.register_pending_oauth(&lb, "s-legacy").unwrap();
+        let wait_task =
+            tokio::spawn(lb.wait_with_manual("s-legacy", Duration::from_secs(5), Some(rx)));
+        legacy.lock().await;
+        legacy.os_locked().await;
+        legacy
+            .submit_oauth_callback(format!(
+                "http://127.0.0.1:{port}/callback?code=c1&state=s-legacy"
+            ))
+            .expect("a legacy lock left the sign-in waiting");
+        assert_eq!(wait_task.await.unwrap().unwrap(), "code=c1&state=s-legacy");
+
+        let session = DernClient::with_session_clock(
+            home,
+            SessionConfiguration {
+                policy_default: None,
+                process: SessionProcess::App,
+            },
+            Arc::new(dern_session::ManualClock::new()),
+        );
+        let lb = Loopback::bind().unwrap();
+        let (rx, _guard) = session.register_pending_oauth(&lb, "s-session").unwrap();
+        let wait_task =
+            tokio::spawn(lb.wait_with_manual("s-session", Duration::from_secs(60), Some(rx)));
+        session.os_locked().await;
+        let error = tokio::time::timeout(Duration::from_secs(1), wait_task)
+            .await
+            .expect("a session lock ends the sign-in at once")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+    }
+
     #[tokio::test]
     async fn pending_oauth_guard_only_clears_matching_generation() {
         let dir = tempfile::tempdir().unwrap();
@@ -3963,9 +4504,22 @@ mod tests {
         assert_eq!(state.lock().await.revoked_sessions, 2);
         assert!(client.pending_purge.lock().await.is_some());
 
+        // A clipboard that throws during the lock's wipe stops neither the
+        // lock nor the revoke; the clip keeps its record for the next wipe.
+        let clipboard = CountingClipboard::new(true);
+        client.register_clipboard_sink(Arc::clone(&clipboard) as Arc<dyn clipboard::ClipboardSink>);
+        client
+            .copy_secret(clipboard::SecretCopyKind::GeneratedSecret, "hunter2".into())
+            .await
+            .unwrap();
         client.lock().await;
         assert!(client.pending_purge.lock().await.is_none());
         assert_eq!(state.lock().await.revoked_sessions, 3);
+        assert_eq!(clipboard.clears.load(Ordering::SeqCst), 0);
+        assert!(client.clipboard_status().await.expires_in_secs.is_some());
+        clipboard.failing.store(false, Ordering::SeqCst);
+        client.lock().await;
+        assert_eq!(clipboard.clears.load(Ordering::SeqCst), 1);
 
         // 3. Mismatched confirm_did invalidates and revokes cached session before rejecting.
         let opens3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));

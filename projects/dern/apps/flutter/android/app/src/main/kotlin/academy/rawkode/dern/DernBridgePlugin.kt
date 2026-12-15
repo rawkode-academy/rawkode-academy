@@ -37,8 +37,6 @@ internal class DernSessionExpiredException(
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
-internal class PasskeyOperationException(val description: String) : Exception()
-
 internal class DernBridgeFailedException(
     message: String,
     cause: Throwable? = null,

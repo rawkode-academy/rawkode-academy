@@ -20,6 +20,7 @@ dern-mobile = { path = "crates/dern-mobile" }
 dern-agent = { path = "crates/dern-agent" }
 dern-watchtower = { path = "crates/dern-watchtower" }
 dern-import = { path = "crates/dern-import" }
+dern-session = { path = "crates/dern-session" }
 
 # rscue: pure-Rust CUE evaluator. Not on crates.io; pinned to an exact
 # commit so the evaluator dern-cue trusts with plaintext cannot change under it.
@@ -73,6 +74,8 @@ security-framework = { version = "3.7", features = ["OSX_10_15"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Constant-time comparison of clipboard digests in dern-session.
+subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

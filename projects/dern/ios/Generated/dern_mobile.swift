@@ -678,6 +678,343 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
+ * The platform clipboard, as the app adapts it. Called from Rust's
+ * threads, while Rust holds the client's clipboard state: a sink must not
+ * call back into the client's clipboard methods. A sink reports a failure
+ * by throwing: Rust then fails the copy, treats ownership as unknown, or
+ * keeps the record of a clip it could not clear so the next wipe retries.
+ * Whatever a sink throws reaches Rust as a [`ClipboardSinkError`], never as
+ * a panic, so a failing clipboard cannot stop [`DernClient::lock`].
+ */
+public protocol ClipboardSink: AnyObject, Sendable {
+    
+    /**
+     * Puts `value` on the clipboard. When `sensitive`, marks it sensitive
+     * or concealed for the OS and its clipboard history (Android
+     * `EXTRA_IS_SENSITIVE`); when `local_only`, keeps it off other devices
+     * (iOS `localOnly`, no Universal Clipboard); when `expires_in_secs` is
+     * set, also asks the OS to expire it then where it can (iOS
+     * `expirationDate`). Returns an opaque token that identifies this clip
+     * later, such as the Android clip timestamp or the iOS `changeCount`.
+     */
+    func write(value: String, sensitive: Bool, localOnly: Bool, expiresInSecs: UInt64?) throws  -> String?
+    
+    /**
+     * Whether the clipboard still holds the clip `record` describes. When
+     * the platform cannot tell (Android 10+ hides the clip from background
+     * apps), answer [`ClipboardOwnership::Unknown`]: the wipe then clears.
+     */
+    func ownership(record: ClipboardSinkRecord) throws  -> ClipboardOwnership
+    
+    /**
+     * Clears the clipboard.
+     */
+    func clear() throws 
+    
+}
+/**
+ * The platform clipboard, as the app adapts it. Called from Rust's
+ * threads, while Rust holds the client's clipboard state: a sink must not
+ * call back into the client's clipboard methods. A sink reports a failure
+ * by throwing: Rust then fails the copy, treats ownership as unknown, or
+ * keeps the record of a clip it could not clear so the next wipe retries.
+ * Whatever a sink throws reaches Rust as a [`ClipboardSinkError`], never as
+ * a panic, so a failing clipboard cannot stop [`DernClient::lock`].
+ */
+open class ClipboardSinkImpl: ClipboardSink, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_dern_mobile_fn_clone_clipboardsink(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_dern_mobile_fn_free_clipboardsink(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Puts `value` on the clipboard. When `sensitive`, marks it sensitive
+     * or concealed for the OS and its clipboard history (Android
+     * `EXTRA_IS_SENSITIVE`); when `local_only`, keeps it off other devices
+     * (iOS `localOnly`, no Universal Clipboard); when `expires_in_secs` is
+     * set, also asks the OS to expire it then where it can (iOS
+     * `expirationDate`). Returns an opaque token that identifies this clip
+     * later, such as the Android clip timestamp or the iOS `changeCount`.
+     */
+open func write(value: String, sensitive: Bool, localOnly: Bool, expiresInSecs: UInt64?)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeClipboardSinkError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_clipboardsink_write(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(value),
+        FfiConverterBool.lower(sensitive),
+        FfiConverterBool.lower(localOnly),
+        FfiConverterOptionUInt64.lower(expiresInSecs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether the clipboard still holds the clip `record` describes. When
+     * the platform cannot tell (Android 10+ hides the clip from background
+     * apps), answer [`ClipboardOwnership::Unknown`]: the wipe then clears.
+     */
+open func ownership(record: ClipboardSinkRecord)throws  -> ClipboardOwnership  {
+    return try  FfiConverterTypeClipboardOwnership_lift(try rustCallWithError(FfiConverterTypeClipboardSinkError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_clipboardsink_ownership(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeClipboardSinkRecord_lower(record),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Clears the clipboard.
+     */
+open func clear()throws   {try rustCallWithError(FfiConverterTypeClipboardSinkError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_clipboardsink_clear(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceClipboardSink {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceClipboardSink = UniffiVTableCallbackInterfaceClipboardSink(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeClipboardSink.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface ClipboardSink: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeClipboardSink.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface ClipboardSink: handle missing in uniffiClone")
+            }
+        },
+        write: { (
+            uniffiHandle: UInt64,
+            value: RustBuffer,
+            sensitive: Int8,
+            localOnly: Int8,
+            expiresInSecs: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let value = value
+            nonisolated(unsafe) let expiresInSecs = expiresInSecs
+
+            let makeCall: @Sendable () throws -> String? = {
+                () throws -> String? in
+                guard let uniffiObj = try? FfiConverterTypeClipboardSink.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.write(
+                     value: try FfiConverterString.lift(value),
+                     sensitive: try FfiConverterBool.lift(sensitive),
+                     localOnly: try FfiConverterBool.lift(localOnly),
+                     expiresInSecs: try FfiConverterOptionUInt64.lift(expiresInSecs)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionString.lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeClipboardSinkError_lower
+            )
+        },
+        ownership: { (
+            uniffiHandle: UInt64,
+            record: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let record = record
+
+            let makeCall: @Sendable () throws -> ClipboardOwnership = {
+                () throws -> ClipboardOwnership in
+                guard let uniffiObj = try? FfiConverterTypeClipboardSink.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.ownership(
+                     record: try FfiConverterTypeClipboardSinkRecord_lift(record)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterTypeClipboardOwnership_lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeClipboardSinkError_lower
+            )
+        },
+        clear: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeClipboardSink.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.clear(
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeClipboardSinkError_lower
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceClipboardSink> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceClipboardSink>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitClipboardSink() {
+    uniffi_dern_mobile_fn_init_callback_vtable_clipboardsink(UniffiCallbackInterfaceClipboardSink.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClipboardSink: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<ClipboardSink>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = ClipboardSink
+
+    public static func lift(_ handle: UInt64) throws -> ClipboardSink {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return ClipboardSinkImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: ClipboardSink) -> UInt64 {
+         if let rustImpl = value as? ClipboardSinkImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClipboardSink {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: ClipboardSink, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClipboardSink_lift(_ handle: UInt64) throws -> ClipboardSink {
+    return try FfiConverterTypeClipboardSink.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClipboardSink_lower(_ value: ClipboardSink) -> UInt64 {
+    return FfiConverterTypeClipboardSink.lower(value)
+}
+
+
+
+
+
+
+/**
  * The Dern client for one app install.
  */
 public protocol DernClientProtocol: AnyObject, Sendable {
@@ -732,7 +1069,9 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func listAccounts() async throws  -> [AccountProfileSummary]
     
     /**
-     * Forgets the unlocked keys. The keyring stays on disk.
+     * Forgets the unlocked keys. The keyring stays on disk. Runs the lock
+     * fan-out described at [`DernClient::lock_with_reason`], with
+     * [`LockReason::Explicit`].
      */
     func lock() async 
     
@@ -832,7 +1171,9 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Opens the keyring with `protection` and resumes the PDS session
-     * locally without requiring network access.
+     * locally without requiring network access. On a client made with
+     * [`DernClient::with_session`] this is an unlock in the main app, or in
+     * the extension when the client runs in an extension process.
      */
     func unlock(protection: Protection) async throws  -> AccountInfo
     
@@ -905,6 +1246,52 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Vaults this account can write to, for saving a new login.
      */
     func writableVaults() async throws  -> [VaultSummary]
+    
+    /**
+     * Wipes the live secret clip now, unless the user has replaced it.
+     */
+    func clearClipboard() async  -> ClipboardStatus
+    
+    /**
+     * The live secret clip, for the countdown.
+     */
+    func clipboardStatus() async  -> ClipboardStatus
+    
+    /**
+     * Copies the field `field` of the item `item` in `vault`. Rust reads
+     * the value and decides from the item's type whether it is a secret,
+     * so the app never holds it. A passkey's private key is never copied.
+     * A lock that lands while the copy runs fails it with the locked
+     * error: the value never reaches the clipboard after that lock's wipe.
+     */
+    func copyItemField(vault: String, item: String, field: String) async throws  -> ClipboardStatus
+    
+    /**
+     * Copies a value that is not a secret, such as a URL or an account's
+     * trust anchor. A live secret clip keeps its record, so its wipe still
+     * runs; the sink then reports the clipboard as no longer Dern's.
+     */
+    func copyPublic(value: String) async throws  -> ClipboardStatus
+    
+    /**
+     * Copies a secret that is not an item field: a pairing ticket,
+     * generator output, a TOTP code or a Shamir share. It is always written
+     * sensitive and local-only, and wiped after the TTL and on lock.
+     */
+    func copySecret(kind: SecretCopyKind, value: String) async throws  -> ClipboardStatus
+    
+    /**
+     * Wipes the live secret clip if its deadline has passed. The Android
+     * alarm receiver calls it, and every app start, so a clip outlives
+     * neither its TTL nor the process.
+     */
+    func expireClipboard() async  -> ClipboardStatus
+    
+    /**
+     * Registers the platform clipboard. Copies fail until one is
+     * registered; a later registration replaces it.
+     */
+    func registerClipboardSink(sink: ClipboardSink) 
     
     /**
      * Parses an import payload in memory and applies it into Dern vaults,
@@ -1039,6 +1426,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func restoreTrashedItem(vault: String, nameOrId: String) async throws 
     
     /**
+     * The fields of `kind` in `vault` that are secret: masked by default
+     * and copied as secrets. A field this list leaves out may still be
+     * secret: ask [`is_secret_field`] for any key, such as a custom one,
+     * that the type does not declare.
+     */
+    func secretFields(vault: String, kind: String) async throws  -> [String]
+    
+    /**
      * Sets or clears an item's archived flag.
      */
     func setItemArchived(vault: String, nameOrId: String, archived: Bool) async throws 
@@ -1141,6 +1536,91 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * key material.
      */
     func listPasskeys(vault: String?, rpId: String?) async throws  -> [PasskeySummary]
+    
+    /**
+     * The main app went to the background. With the default grace of 0
+     * this locks at once.
+     */
+    func appBackgrounded() async 
+    
+    /**
+     * The main app came to the foreground. A deadline that passed in the
+     * background locks first, and a session an extension unlocked locks
+     * unless the background grace counted from that unlock still covers it.
+     */
+    func appForegrounded() async 
+    
+    /**
+     * Locks, telling the lock listener `reason`. [`DernClient::lock`] is
+     * the same with [`LockReason::Explicit`]. Every lock runs, in order:
+     * the lock generation is bumped; the engine and the in-memory
+     * protection are dropped; a pending OAuth sign-in is cancelled (on a
+     * client made with [`DernClient::with_session`] only: a legacy client
+     * keeps it, so a screen-off during set-up does not end the browser
+     * sign-in), a pending PDS purge session revoked and every blocked
+     * set-up or sponsor approval resolved as refused; then, with no Rust
+     * lock held, the listener is called.
+     */
+    func lockWithReason(reason: LockReason) async 
+    
+    /**
+     * The screen turned off, the OS session locked or protected data went
+     * away. Always locks, whatever the policy and whichever constructor
+     * made the client.
+     */
+    func osLocked() async 
+    
+    /**
+     * The user did something in the main app: extends the idle deadline.
+     * Never call it from an autofill, credential or process-text window.
+     */
+    func recordActivity() async 
+    
+    /**
+     * Registers the listener every lock calls, replacing any earlier one.
+     */
+    func registerLockListener(listener: LockListener) 
+    
+    /**
+     * The session policy in force: the keyring's once unlocked, else this
+     * client's default.
+     */
+    func sessionPolicy()  -> SessionPolicy
+    
+    /**
+     * The session now, after checking the deadline: a passed deadline
+     * locks here. Android's wake-up alarm calls it.
+     */
+    func sessionState() async  -> SessionState
+    
+    /**
+     * Allows or forbids screenshots of the main app until the next lock.
+     * Needs the app unlocked; every lock forbids them again.
+     */
+    func setScreenCaptureAllowed(allowed: Bool) async throws 
+    
+    /**
+     * Sets the session policy and seals it in the keyring. Needs the app
+     * unlocked. Tightening is always allowed. Loosening (a longer idle
+     * timeout or background grace) needs `reauthentication`, the current
+     * passphrase or device key, which counts against the wrong-attempt
+     * limit. Returns the policy as clamped and stored.
+     */
+    func setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?) async throws  -> SessionPolicy
+    
+    /**
+     * The system is about to sleep. Always locks, whatever the policy and
+     * whichever constructor made the client.
+     */
+    func systemSleep() async 
+    
+    /**
+     * Opens the keyring with `protection`, like [`DernClient::unlock`],
+     * telling the session where the unlock came from. An extension unlock
+     * never extends the main app's deadline. In an extension process every
+     * unlock is an extension unlock.
+     */
+    func unlockFrom(protection: Protection, origin: UnlockOrigin) async throws  -> AccountInfo
     
     /**
      * Adds a device to this account, vouched for by this phone, so no
@@ -1324,6 +1804,29 @@ public convenience init(home: String) {
     }
 
     
+    /**
+     * A client keeping its keyring and database in `home` that enforces
+     * the session policy itself: it locks on its own when the idle or
+     * background deadline passes (from a timer, and on the next call even
+     * when the timer could not run), and runs the lock fan-out on every
+     * lock. A new client always starts locked.
+     */
+public static func withSession(home: String, configuration: SessionConfiguration)async  -> DernClient  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_constructor_dernclient_with_session(FfiConverterString.lower(home),FfiConverterTypeSessionConfiguration_lower(configuration)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_u64,
+            completeFunc: ffi_dern_mobile_rust_future_complete_u64,
+            freeFunc: ffi_dern_mobile_rust_future_free_u64,
+            liftFunc: FfiConverterTypeDernClient_lift,
+            errorHandler: nil
+            
+        )
+}
+    
 
     
     /**
@@ -1480,7 +1983,9 @@ open func listAccounts()async throws  -> [AccountProfileSummary]  {
 }
     
     /**
-     * Forgets the unlocked keys. The keyring stays on disk.
+     * Forgets the unlocked keys. The keyring stays on disk. Runs the lock
+     * fan-out described at [`DernClient::lock_with_reason`], with
+     * [`LockReason::Explicit`].
      */
 open func lock()async   {
     return
@@ -1771,7 +2276,9 @@ open func trustAnchor()async throws  -> String  {
     
     /**
      * Opens the keyring with `protection` and resumes the PDS session
-     * locally without requiring network access.
+     * locally without requiring network access. On a client made with
+     * [`DernClient::with_session`] this is an unlock in the main app, or in
+     * the extension when the client runs in an extension process.
      */
 open func unlock(protection: Protection)async throws  -> AccountInfo  {
     return
@@ -2018,6 +2525,146 @@ open func writableVaults()async throws  -> [VaultSummary]  {
             liftFunc: FfiConverterSequenceTypeVaultSummary.lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
+}
+    
+    /**
+     * Wipes the live secret clip now, unless the user has replaced it.
+     */
+open func clearClipboard()async  -> ClipboardStatus  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_clear_clipboard(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * The live secret clip, for the countdown.
+     */
+open func clipboardStatus()async  -> ClipboardStatus  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_clipboard_status(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Copies the field `field` of the item `item` in `vault`. Rust reads
+     * the value and decides from the item's type whether it is a secret,
+     * so the app never holds it. A passkey's private key is never copied.
+     * A lock that lands while the copy runs fails it with the locked
+     * error: the value never reaches the clipboard after that lock's wipe.
+     */
+open func copyItemField(vault: String, item: String, field: String)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_copy_item_field(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterString.lower(field)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Copies a value that is not a secret, such as a URL or an account's
+     * trust anchor. A live secret clip keeps its record, so its wipe still
+     * runs; the sink then reports the clipboard as no longer Dern's.
+     */
+open func copyPublic(value: String)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_copy_public(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(value)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Copies a secret that is not an item field: a pairing ticket,
+     * generator output, a TOTP code or a Shamir share. It is always written
+     * sensitive and local-only, and wiped after the TTL and on lock.
+     */
+open func copySecret(kind: SecretCopyKind, value: String)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_copy_secret(
+                        self.uniffiCloneHandle(),FfiConverterTypeSecretCopyKind_lower(kind),FfiConverterString.lower(value)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Wipes the live secret clip if its deadline has passed. The Android
+     * alarm receiver calls it, and every app start, so a clip outlives
+     * neither its TTL nor the process.
+     */
+open func expireClipboard()async  -> ClipboardStatus  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_expire_clipboard(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Registers the platform clipboard. Copies fail until one is
+     * registered; a later registration replaces it.
+     */
+open func registerClipboardSink(sink: ClipboardSink)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_dernclient_register_clipboard_sink(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeClipboardSink_lower(sink),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -2456,6 +3103,28 @@ open func restoreTrashedItem(vault: String, nameOrId: String)async throws   {
 }
     
     /**
+     * The fields of `kind` in `vault` that are secret: masked by default
+     * and copied as secrets. A field this list leaves out may still be
+     * secret: ask [`is_secret_field`] for any key, such as a custom one,
+     * that the type does not declare.
+     */
+open func secretFields(vault: String, kind: String)async throws  -> [String]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_secret_fields(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(kind)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Sets or clears an item's archived flag.
      */
 open func setItemArchived(vault: String, nameOrId: String, archived: Bool)async throws   {
@@ -2807,6 +3476,252 @@ open func listPasskeys(vault: String?, rpId: String?)async throws  -> [PasskeySu
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypePasskeySummary.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The main app went to the background. With the default grace of 0
+     * this locks at once.
+     */
+open func appBackgrounded()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_app_backgrounded(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * The main app came to the foreground. A deadline that passed in the
+     * background locks first, and a session an extension unlocked locks
+     * unless the background grace counted from that unlock still covers it.
+     */
+open func appForegrounded()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_app_foregrounded(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Locks, telling the lock listener `reason`. [`DernClient::lock`] is
+     * the same with [`LockReason::Explicit`]. Every lock runs, in order:
+     * the lock generation is bumped; the engine and the in-memory
+     * protection are dropped; a pending OAuth sign-in is cancelled (on a
+     * client made with [`DernClient::with_session`] only: a legacy client
+     * keeps it, so a screen-off during set-up does not end the browser
+     * sign-in), a pending PDS purge session revoked and every blocked
+     * set-up or sponsor approval resolved as refused; then, with no Rust
+     * lock held, the listener is called.
+     */
+open func lockWithReason(reason: LockReason)async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_lock_with_reason(
+                        self.uniffiCloneHandle(),FfiConverterTypeLockReason_lower(reason)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * The screen turned off, the OS session locked or protected data went
+     * away. Always locks, whatever the policy and whichever constructor
+     * made the client.
+     */
+open func osLocked()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_os_locked(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * The user did something in the main app: extends the idle deadline.
+     * Never call it from an autofill, credential or process-text window.
+     */
+open func recordActivity()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_record_activity(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Registers the listener every lock calls, replacing any earlier one.
+     */
+open func registerLockListener(listener: LockListener)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_dernclient_register_lock_listener(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeLockListener_lower(listener),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The session policy in force: the keyring's once unlocked, else this
+     * client's default.
+     */
+open func sessionPolicy() -> SessionPolicy  {
+    return try!  FfiConverterTypeSessionPolicy_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_dernclient_session_policy(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The session now, after checking the deadline: a passed deadline
+     * locks here. Android's wake-up alarm calls it.
+     */
+open func sessionState()async  -> SessionState  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_session_state(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeSessionState_lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Allows or forbids screenshots of the main app until the next lock.
+     * Needs the app unlocked; every lock forbids them again.
+     */
+open func setScreenCaptureAllowed(allowed: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_set_screen_capture_allowed(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(allowed)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Sets the session policy and seals it in the keyring. Needs the app
+     * unlocked. Tightening is always allowed. Loosening (a longer idle
+     * timeout or background grace) needs `reauthentication`, the current
+     * passphrase or device key, which counts against the wrong-attempt
+     * limit. Returns the policy as clamped and stored.
+     */
+open func setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?)async throws  -> SessionPolicy  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_set_session_policy(
+                        self.uniffiCloneHandle(),FfiConverterTypeSessionPolicy_lower(policy),FfiConverterOptionTypeProtection.lower(reauthentication)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeSessionPolicy_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The system is about to sleep. Always locks, whatever the policy and
+     * whichever constructor made the client.
+     */
+open func systemSleep()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_system_sleep(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Opens the keyring with `protection`, like [`DernClient::unlock`],
+     * telling the session where the unlock came from. An extension unlock
+     * never extends the main app's deadline. In an extension process every
+     * unlock is an extension unlock.
+     */
+open func unlockFrom(protection: Protection, origin: UnlockOrigin)async throws  -> AccountInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_unlock_from(
+                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(protection),FfiConverterTypeUnlockOrigin_lower(origin)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeAccountInfo_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -3214,6 +4129,226 @@ public func FfiConverterTypeDernClient_lift(_ handle: UInt64) throws -> DernClie
 #endif
 @Sendable public func FfiConverterTypeDernClient_lower(_ value: DernClient) -> UInt64 {
     return FfiConverterTypeDernClient.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Told about every lock, whatever its cause. Called on a Rust worker
+ * thread that may block, after Rust has released its own locks, so it may
+ * call back into the client; post UI work to the main thread. Locking
+ * again from it is a new lock and calls it again.
+ */
+public protocol LockListener: AnyObject, Sendable {
+    
+    /**
+     * The session locked for `reason`: wipe the UI, autofill caches,
+     * pending saves and revealed values.
+     */
+    func onLocked(reason: LockReason) 
+    
+}
+/**
+ * Told about every lock, whatever its cause. Called on a Rust worker
+ * thread that may block, after Rust has released its own locks, so it may
+ * call back into the client; post UI work to the main thread. Locking
+ * again from it is a new lock and calls it again.
+ */
+open class LockListenerImpl: LockListener, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_dern_mobile_fn_clone_locklistener(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_dern_mobile_fn_free_locklistener(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * The session locked for `reason`: wipe the UI, autofill caches,
+     * pending saves and revealed values.
+     */
+open func onLocked(reason: LockReason)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_locklistener_on_locked(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeLockReason_lower(reason),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceLockListener {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceLockListener = UniffiVTableCallbackInterfaceLockListener(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeLockListener.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface LockListener: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeLockListener.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface LockListener: handle missing in uniffiClone")
+            }
+        },
+        onLocked: { (
+            uniffiHandle: UInt64,
+            reason: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let reason = reason
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeLockListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onLocked(
+                     reason: try FfiConverterTypeLockReason_lift(reason)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceLockListener> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceLockListener>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitLockListener() {
+    uniffi_dern_mobile_fn_init_callback_vtable_locklistener(UniffiCallbackInterfaceLockListener.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLockListener: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<LockListener>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = LockListener
+
+    public static func lift(_ handle: UInt64) throws -> LockListener {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return LockListenerImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: LockListener) -> UInt64 {
+         if let rustImpl = value as? LockListenerImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LockListener {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: LockListener, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLockListener_lift(_ handle: UInt64) throws -> LockListener {
+    return try FfiConverterTypeLockListener.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeLockListener_lower(_ value: LockListener) -> UInt64 {
+    return FfiConverterTypeLockListener.lower(value)
 }
 
 
@@ -4796,6 +5931,128 @@ public func FfiConverterTypeCardEntry_lift(_ buf: RustBuffer) throws -> CardEntr
 #endif
 @Sendable public func FfiConverterTypeCardEntry_lower(_ value: CardEntry) -> RustBuffer {
     return FfiConverterTypeCardEntry.lower(value)
+}
+
+
+/**
+ * What the sink is told about a live secret clip.
+ */
+public struct ClipboardSinkRecord: Equatable, Hashable {
+    /**
+     * The token [`ClipboardSink::write`] returned for it, or `None` when
+     * the process died before the sink answered.
+     */
+    public var platformToken: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The token [`ClipboardSink::write`] returned for it, or `None` when
+         * the process died before the sink answered.
+         */platformToken: String?) {
+        self.platformToken = platformToken
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ClipboardSinkRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClipboardSinkRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClipboardSinkRecord {
+        return
+            try ClipboardSinkRecord(
+                platformToken: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ClipboardSinkRecord, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.platformToken, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClipboardSinkRecord_lift(_ buf: RustBuffer) throws -> ClipboardSinkRecord {
+    return try FfiConverterTypeClipboardSinkRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClipboardSinkRecord_lower(_ value: ClipboardSinkRecord) -> RustBuffer {
+    return FfiConverterTypeClipboardSinkRecord.lower(value)
+}
+
+
+/**
+ * The live secret clip, for the countdown and "wipe now".
+ */
+public struct ClipboardStatus: Equatable, Hashable {
+    /**
+     * Seconds until the wipe, 0 when it is due, or `None` when no secret
+     * clip is live.
+     */
+    public var expiresInSecs: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Seconds until the wipe, 0 when it is due, or `None` when no secret
+         * clip is live.
+         */expiresInSecs: UInt64?) {
+        self.expiresInSecs = expiresInSecs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ClipboardStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClipboardStatus: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClipboardStatus {
+        return
+            try ClipboardStatus(
+                expiresInSecs: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ClipboardStatus, into buf: inout [UInt8]) {
+        FfiConverterOptionUInt64.write(value.expiresInSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClipboardStatus_lift(_ buf: RustBuffer) throws -> ClipboardStatus {
+    return try FfiConverterTypeClipboardStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClipboardStatus_lower(_ value: ClipboardStatus) -> RustBuffer {
+    return FfiConverterTypeClipboardStatus.lower(value)
 }
 
 
@@ -10050,6 +11307,338 @@ public func FfiConverterTypeSearchItemSummary_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * How a client made with [`DernClient::with_session`] runs its session.
+ */
+public struct SessionConfiguration: Equatable, Hashable {
+    /**
+     * The policy until the keyring holds one; `None` means the
+     * `dern-session` defaults. The keyring's sealed policy replaces it at
+     * the first unlock.
+     */
+    public var policyDefault: SessionPolicy?
+    /**
+     * Which process this client runs in.
+     */
+    public var process: SessionProcess
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The policy until the keyring holds one; `None` means the
+         * `dern-session` defaults. The keyring's sealed policy replaces it at
+         * the first unlock.
+         */policyDefault: SessionPolicy?, 
+        /**
+         * Which process this client runs in.
+         */process: SessionProcess) {
+        self.policyDefault = policyDefault
+        self.process = process
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SessionConfiguration: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSessionConfiguration: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SessionConfiguration {
+        return
+            try SessionConfiguration(
+                policyDefault: FfiConverterOptionTypeSessionPolicy.read(from: &buf), 
+                process: FfiConverterTypeSessionProcess.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SessionConfiguration, into buf: inout [UInt8]) {
+        FfiConverterOptionTypeSessionPolicy.write(value.policyDefault, into: &buf)
+        FfiConverterTypeSessionProcess.write(value.process, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSessionConfiguration_lift(_ buf: RustBuffer) throws -> SessionConfiguration {
+    return try FfiConverterTypeSessionConfiguration.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSessionConfiguration_lower(_ value: SessionConfiguration) -> RustBuffer {
+    return FfiConverterTypeSessionConfiguration.lower(value)
+}
+
+
+/**
+ * How long a session may stay unlocked: the idle timeout and the
+ * background grace, in seconds. Rust clamps both: the idle timeout to
+ * [`session_policy_limits`], the grace to at most the idle timeout.
+ */
+public struct SessionPolicy: Equatable, Hashable {
+    /**
+     * How long a session may stay unlocked without activity in the main
+     * app, in seconds.
+     */
+    public var idleTtlSecs: UInt64
+    /**
+     * How long the main app may stay unlocked once backgrounded, in
+     * seconds. 0, the default, locks as soon as it is backgrounded.
+     */
+    public var backgroundGraceSecs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * How long a session may stay unlocked without activity in the main
+         * app, in seconds.
+         */idleTtlSecs: UInt64, 
+        /**
+         * How long the main app may stay unlocked once backgrounded, in
+         * seconds. 0, the default, locks as soon as it is backgrounded.
+         */backgroundGraceSecs: UInt64) {
+        self.idleTtlSecs = idleTtlSecs
+        self.backgroundGraceSecs = backgroundGraceSecs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SessionPolicy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSessionPolicy: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SessionPolicy {
+        return
+            try SessionPolicy(
+                idleTtlSecs: FfiConverterUInt64.read(from: &buf), 
+                backgroundGraceSecs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SessionPolicy, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.idleTtlSecs, into: &buf)
+        FfiConverterUInt64.write(value.backgroundGraceSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSessionPolicy_lift(_ buf: RustBuffer) throws -> SessionPolicy {
+    return try FfiConverterTypeSessionPolicy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSessionPolicy_lower(_ value: SessionPolicy) -> RustBuffer {
+    return FfiConverterTypeSessionPolicy.lower(value)
+}
+
+
+/**
+ * The limits and defaults of the session policy, for settings screens.
+ */
+public struct SessionPolicyLimits: Equatable, Hashable {
+    /**
+     * The shortest idle timeout, in seconds.
+     */
+    public var minIdleTtlSecs: UInt64
+    /**
+     * The longest idle timeout, in seconds.
+     */
+    public var maxIdleTtlSecs: UInt64
+    /**
+     * The idle timeout a new install has, in seconds.
+     */
+    public var defaultIdleTtlSecs: UInt64
+    /**
+     * The background grace a new install has, in seconds.
+     */
+    public var defaultBackgroundGraceSecs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The shortest idle timeout, in seconds.
+         */minIdleTtlSecs: UInt64, 
+        /**
+         * The longest idle timeout, in seconds.
+         */maxIdleTtlSecs: UInt64, 
+        /**
+         * The idle timeout a new install has, in seconds.
+         */defaultIdleTtlSecs: UInt64, 
+        /**
+         * The background grace a new install has, in seconds.
+         */defaultBackgroundGraceSecs: UInt64) {
+        self.minIdleTtlSecs = minIdleTtlSecs
+        self.maxIdleTtlSecs = maxIdleTtlSecs
+        self.defaultIdleTtlSecs = defaultIdleTtlSecs
+        self.defaultBackgroundGraceSecs = defaultBackgroundGraceSecs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SessionPolicyLimits: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSessionPolicyLimits: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SessionPolicyLimits {
+        return
+            try SessionPolicyLimits(
+                minIdleTtlSecs: FfiConverterUInt64.read(from: &buf), 
+                maxIdleTtlSecs: FfiConverterUInt64.read(from: &buf), 
+                defaultIdleTtlSecs: FfiConverterUInt64.read(from: &buf), 
+                defaultBackgroundGraceSecs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SessionPolicyLimits, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.minIdleTtlSecs, into: &buf)
+        FfiConverterUInt64.write(value.maxIdleTtlSecs, into: &buf)
+        FfiConverterUInt64.write(value.defaultIdleTtlSecs, into: &buf)
+        FfiConverterUInt64.write(value.defaultBackgroundGraceSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSessionPolicyLimits_lift(_ buf: RustBuffer) throws -> SessionPolicyLimits {
+    return try FfiConverterTypeSessionPolicyLimits.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSessionPolicyLimits_lower(_ value: SessionPolicyLimits) -> RustBuffer {
+    return FfiConverterTypeSessionPolicyLimits.lower(value)
+}
+
+
+/**
+ * The session as the app shows it.
+ */
+public struct SessionState: Equatable, Hashable {
+    /**
+     * Whether the device is set up and unlocked, after the deadline check.
+     */
+    public var status: DeviceStatus
+    /**
+     * Seconds left before the idle or background lock, while unlocked.
+     */
+    public var idleRemainingSecs: UInt64?
+    /**
+     * The boot-clock second the session locks at, while unlocked: schedule
+     * a wake-up for it (Android `ELAPSED_REALTIME_WAKEUP` uses this clock),
+     * because a frozen process runs no timer.
+     */
+    public var nextWakeBootSecs: UInt64?
+    /**
+     * Whether the user allowed screenshots until the next lock. Every lock
+     * resets it.
+     */
+    public var screenCaptureAllowed: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Whether the device is set up and unlocked, after the deadline check.
+         */status: DeviceStatus, 
+        /**
+         * Seconds left before the idle or background lock, while unlocked.
+         */idleRemainingSecs: UInt64?, 
+        /**
+         * The boot-clock second the session locks at, while unlocked: schedule
+         * a wake-up for it (Android `ELAPSED_REALTIME_WAKEUP` uses this clock),
+         * because a frozen process runs no timer.
+         */nextWakeBootSecs: UInt64?, 
+        /**
+         * Whether the user allowed screenshots until the next lock. Every lock
+         * resets it.
+         */screenCaptureAllowed: Bool) {
+        self.status = status
+        self.idleRemainingSecs = idleRemainingSecs
+        self.nextWakeBootSecs = nextWakeBootSecs
+        self.screenCaptureAllowed = screenCaptureAllowed
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SessionState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSessionState: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SessionState {
+        return
+            try SessionState(
+                status: FfiConverterTypeDeviceStatus.read(from: &buf), 
+                idleRemainingSecs: FfiConverterOptionUInt64.read(from: &buf), 
+                nextWakeBootSecs: FfiConverterOptionUInt64.read(from: &buf), 
+                screenCaptureAllowed: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SessionState, into buf: inout [UInt8]) {
+        FfiConverterTypeDeviceStatus.write(value.status, into: &buf)
+        FfiConverterOptionUInt64.write(value.idleRemainingSecs, into: &buf)
+        FfiConverterOptionUInt64.write(value.nextWakeBootSecs, into: &buf)
+        FfiConverterBool.write(value.screenCaptureAllowed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSessionState_lift(_ buf: RustBuffer) throws -> SessionState {
+    return try FfiConverterTypeSessionState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSessionState_lower(_ value: SessionState) -> RustBuffer {
+    return FfiConverterTypeSessionState.lower(value)
+}
+
+
+/**
  * What to send someone after sharing a vault with them.
  */
 public struct ShareInvite: Equatable, Hashable {
@@ -11302,6 +12891,176 @@ public func FfiConverterTypeWatchtowerSummaryInfo_lift(_ buf: RustBuffer) throws
 
 
 /**
+ * Who owns the clipboard now, as the sink sees it.
+ */
+
+public enum ClipboardOwnership: Equatable, Hashable {
+    
+    /**
+     * It still holds the clip Dern wrote.
+     */
+    case owned
+    /**
+     * The user or another app has replaced it.
+     */
+    case notOwned
+    /**
+     * The platform cannot tell.
+     */
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ClipboardOwnership: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClipboardOwnership: FfiConverterRustBuffer {
+    typealias SwiftType = ClipboardOwnership
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClipboardOwnership {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .owned
+        
+        case 2: return .notOwned
+        
+        case 3: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ClipboardOwnership, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .owned:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .notOwned:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClipboardOwnership_lift(_ buf: RustBuffer) throws -> ClipboardOwnership {
+    return try FfiConverterTypeClipboardOwnership.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClipboardOwnership_lower(_ value: ClipboardOwnership) -> RustBuffer {
+    return FfiConverterTypeClipboardOwnership.lower(value)
+}
+
+
+
+/**
+ * A [`ClipboardSink`] call that failed.
+ */
+public 
+enum ClipboardSinkError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * The platform clipboard refused, or the sink threw something else.
+     */
+    case Failed(
+        /**
+         * What went wrong. Not `message`, which clashes with Kotlin's
+         * `Throwable.message`.
+         */reason: String
+    )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension ClipboardSinkError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeClipboardSinkError: FfiConverterRustBuffer {
+    typealias SwiftType = ClipboardSinkError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClipboardSinkError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Failed(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ClipboardSinkError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case let .Failed(reason):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeClipboardSinkError_lift(_ buf: RustBuffer) throws -> ClipboardSinkError {
+    return try FfiConverterTypeClipboardSinkError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeClipboardSinkError_lower(_ value: ClipboardSinkError) -> RustBuffer {
+    return FfiConverterTypeClipboardSinkError.lower(value)
+}
+
+
+/**
  * Anything that went wrong, as a message for the user.
  */
 public 
@@ -12051,6 +13810,152 @@ public func FfiConverterTypeImportSourceFormat_lift(_ buf: RustBuffer) throws ->
 
 
 /**
+ * Why a session locked.
+ */
+
+public enum LockReason: Equatable, Hashable {
+    
+    /**
+     * The user, or the app on the user's behalf, asked to lock.
+     */
+    case explicit
+    /**
+     * The idle deadline passed.
+     */
+    case idle
+    /**
+     * The app stayed in the background past its grace period.
+     */
+    case background
+    /**
+     * The screen turned off, the OS session locked or protected data went
+     * away.
+     */
+    case osLocked
+    /**
+     * The system is about to sleep.
+     */
+    case sleep
+    /**
+     * The clocks show the system slept without a notification.
+     */
+    case sleepJump
+    /**
+     * The app is quitting.
+     */
+    case quit
+    /**
+     * The local account was reset.
+     */
+    case accountReset
+    /**
+     * The account's PDS data was purged.
+     */
+    case purge
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension LockReason: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLockReason: FfiConverterRustBuffer {
+    typealias SwiftType = LockReason
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LockReason {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .explicit
+        
+        case 2: return .idle
+        
+        case 3: return .background
+        
+        case 4: return .osLocked
+        
+        case 5: return .sleep
+        
+        case 6: return .sleepJump
+        
+        case 7: return .quit
+        
+        case 8: return .accountReset
+        
+        case 9: return .purge
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LockReason, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .explicit:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .idle:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .background:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .osLocked:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .sleep:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .sleepJump:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .quit:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .accountReset:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .purge:
+            writeInt(&buf, Int32(9))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLockReason_lift(_ buf: RustBuffer) throws -> LockReason {
+    return try FfiConverterTypeLockReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeLockReason_lower(_ value: LockReason) -> RustBuffer {
+    return FfiConverterTypeLockReason.lower(value)
+}
+
+
+
+/**
  * Requested account operation. Recovery never creates a new identity.
  */
 
@@ -12315,6 +14220,180 @@ public func FfiConverterTypeRecoveryAction_lift(_ buf: RustBuffer) throws -> Rec
 
 
 /**
+ * A secret that is not an item field, copied with
+ * [`DernClient::copy_secret`].
+ */
+
+public enum SecretCopyKind: Equatable, Hashable {
+    
+    /**
+     * A pairing ticket.
+     */
+    case pairingTicket
+    /**
+     * Generator output.
+     */
+    case generatedSecret
+    /**
+     * A TOTP code.
+     */
+    case totpCode
+    /**
+     * A Shamir share.
+     */
+    case shamirShare
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SecretCopyKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSecretCopyKind: FfiConverterRustBuffer {
+    typealias SwiftType = SecretCopyKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SecretCopyKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .pairingTicket
+        
+        case 2: return .generatedSecret
+        
+        case 3: return .totpCode
+        
+        case 4: return .shamirShare
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SecretCopyKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .pairingTicket:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .generatedSecret:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .totpCode:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .shamirShare:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSecretCopyKind_lift(_ buf: RustBuffer) throws -> SecretCopyKind {
+    return try FfiConverterTypeSecretCopyKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSecretCopyKind_lower(_ value: SecretCopyKind) -> RustBuffer {
+    return FfiConverterTypeSecretCopyKind.lower(value)
+}
+
+
+
+/**
+ * Which process the client runs in.
+ */
+
+public enum SessionProcess: Equatable, Hashable {
+    
+    /**
+     * The main app. On Android the autofill, credential and process-text
+     * sheets share its process: they unlock with
+     * [`DernClient::unlock_from`] and [`UnlockOrigin::Extension`].
+     */
+    case app
+    /**
+     * A separate extension process, such as the iOS credential provider.
+     * Every unlock in it is an extension unlock, whatever the caller asks.
+     */
+    case `extension`
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SessionProcess: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSessionProcess: FfiConverterRustBuffer {
+    typealias SwiftType = SessionProcess
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SessionProcess {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .app
+        
+        case 2: return .`extension`
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SessionProcess, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .app:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .`extension`:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSessionProcess_lift(_ buf: RustBuffer) throws -> SessionProcess {
+    return try FfiConverterTypeSessionProcess.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSessionProcess_lower(_ value: SessionProcess) -> RustBuffer {
+    return FfiConverterTypeSessionProcess.lower(value)
+}
+
+
+
+/**
  * How the stored keyring is sealed, so the app asks for the right thing.
  */
 
@@ -12385,6 +14464,85 @@ public func FfiConverterTypeUnlockMethod_lift(_ buf: RustBuffer) throws -> Unloc
 #endif
 @Sendable public func FfiConverterTypeUnlockMethod_lower(_ value: UnlockMethod) -> RustBuffer {
     return FfiConverterTypeUnlockMethod.lower(value)
+}
+
+
+
+/**
+ * Where an unlock came from.
+ */
+
+public enum UnlockOrigin: Equatable, Hashable {
+    
+    /**
+     * The main app.
+     */
+    case app
+    /**
+     * An autofill sheet, a credential sheet, process-text or the iOS
+     * extension. It never extends the main app's deadline and activity does
+     * not count; the session lasts at most the idle timeout from the
+     * unlock, and the main app takes it over on coming to the foreground
+     * only within the background grace counted from that unlock.
+     */
+    case `extension`
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension UnlockOrigin: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUnlockOrigin: FfiConverterRustBuffer {
+    typealias SwiftType = UnlockOrigin
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UnlockOrigin {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .app
+        
+        case 2: return .`extension`
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: UnlockOrigin, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .app:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .`extension`:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUnlockOrigin_lift(_ buf: RustBuffer) throws -> UnlockOrigin {
+    return try FfiConverterTypeUnlockOrigin.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeUnlockOrigin_lower(_ value: UnlockOrigin) -> RustBuffer {
+    return FfiConverterTypeUnlockOrigin.lower(value)
 }
 
 
@@ -12527,6 +14685,54 @@ fileprivate struct FfiConverterOptionTypeRichItemInput: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeRichItemInput.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeSessionPolicy: FfiConverterRustBuffer {
+    typealias SwiftType = SessionPolicy?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSessionPolicy.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSessionPolicy.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeProtection: FfiConverterRustBuffer {
+    typealias SwiftType = Protection?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeProtection.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeProtection.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -13522,6 +15728,22 @@ public func inspectDernBackup(backupBytes: Data)throws  -> DernBackupHeaderInfo 
 })
 }
 /**
+ * Whether the field `key` of an item of type `kind` is secret, knowing
+ * nothing more about the type: every key not on a short list of
+ * descriptive ones is, every value of an open type such as `#Env` is, and
+ * a passkey's private key always is. [`DernClient::secret_fields`] also
+ * knows what the vault's types declare.
+ */
+public func isSecretField(kind: String, key: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_is_secret_field(
+        FfiConverterString.lower(kind),
+        FfiConverterString.lower(key),uniffiCallStatus
+    )
+})
+}
+/**
  * Computes the canonical `android:apk-key-hash:<base64url>` origin from a
  * 64-hex (or colon-separated) APK signing certificate SHA-256 digest.
  */
@@ -13551,6 +15773,17 @@ public func verifyAndroidAssetLinks(rpId: String, packageName: String, certSha25
             liftFunc: FfiConverterTypeAssetLinksResult_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
+}
+/**
+ * The limits and defaults of the session policy, as `dern-session`
+ * enforces them.
+ */
+public func sessionPolicyLimits() -> SessionPolicyLimits  {
+    return try!  FfiConverterTypeSessionPolicyLimits_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_session_policy_limits(uniffiCallStatus
+    )
+})
 }
 /**
  * The code for `totp` (an `otpauth://` URI or a base32 secret) now.
@@ -13603,10 +15836,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_func_inspect_dern_backup() != 20498) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_func_is_secret_field() != 61690) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_func_android_apk_key_hash_origin() != 54969) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_verify_android_asset_links() != 4443) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_session_policy_limits() != 43949) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_totp_now() != 50137) {
@@ -13639,7 +15878,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_list_accounts() != 43797) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_lock() != 38906) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_lock() != 9581) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_pair() != 3052) {
@@ -13681,7 +15920,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_trust_anchor() != 58990) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_unlock() != 25115) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_unlock() != 3167) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_unlock_method() != 49614) {
@@ -13718,6 +15957,27 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_writable_vaults() != 53739) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_clear_clipboard() != 59573) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_clipboard_status() != 32303) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_item_field() != 9491) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_public() != 9333) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_secret() != 50045) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_expire_clipboard() != 62290) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_register_clipboard_sink() != 39953) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_apply_import() != 18468) {
@@ -13786,6 +16046,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_restore_trashed_item() != 42197) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_secret_fields() != 48696) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_set_item_archived() != 47797) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13838,6 +16101,42 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_list_passkeys() != 17735) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_app_backgrounded() != 64109) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_app_foregrounded() != 9983) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_lock_with_reason() != 1908) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_os_locked() != 52488) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_record_activity() != 9433) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_register_lock_listener() != 49804) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_session_policy() != 13278) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_session_state() != 60543) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_set_screen_capture_allowed() != 10774) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_set_session_policy() != 391) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_system_sleep() != 48408) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_unlock_from() != 3260) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_add_device() != 34318) {
@@ -13909,6 +16208,18 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_recoveryprovider_assert_passkey() != 21354) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_clipboardsink_write() != 11065) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_clipboardsink_ownership() != 20041) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_clipboardsink_clear() != 32276) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_locklistener_on_locked() != 11752) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_sponsorlistener_show_ticket() != 23844) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13918,7 +16229,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_constructor_dernclient_new() != 38567) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_constructor_dernclient_with_session() != 62771) {
+        return InitializationResult.apiChecksumMismatch
+    }
 
+    uniffiCallbackInitClipboardSink()
+    uniffiCallbackInitLockListener()
     uniffiCallbackInitRecoveryProvider()
     uniffiCallbackInitSetupListener()
     uniffiCallbackInitSignInListener()

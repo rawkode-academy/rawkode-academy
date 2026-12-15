@@ -24,6 +24,21 @@ export function formatDuration(seconds: number): string {
   return `${mins}:${rem.toString().padStart(2, '0')}`;
 }
 
+/**
+ * The message to show for a failed unlock. The backend refuses an unlock
+ * while the wrong-secret wait runs with `too many unlock attempts; try again
+ * in <seconds>s`; that becomes a sentence with the wait as minutes and
+ * seconds. Every other error is shown as the backend wrote it.
+ */
+export function formatUnlockError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const wait = /too many unlock attempts; try again in (\d+)s/.exec(message);
+  if (wait) {
+    return `Too many wrong attempts. Wait ${formatDuration(Number(wait[1]))} before you try again.`;
+  }
+  return message;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;

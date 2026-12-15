@@ -266,18 +266,29 @@ private struct GeneratorCoreView: View {
 
             if let generated {
                 Section("Generated Output") {
+                    // Not selectable: the secret is copied only through
+                    // ClipboardManager (localOnly, expiring, wiped on lock).
                     Text(generated.value)
                         .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
 
                     if let pub = generated.publicValue {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Public Key")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Text(pub)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Public Key")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Text(pub)
+                                    .font(.system(.caption, design: .monospaced))
+                            }
+                            Spacer()
+                            Button {
+                                AppClipboard.manager.copy(pub, sensitive: false)
+                                model.noticeMessage = "Copied public key"
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Copy public key")
                         }
                     }
 
@@ -295,7 +306,7 @@ private struct GeneratorCoreView: View {
 
                     HStack {
                         Button {
-                            ClipboardManager.shared.copy(generated.value, sensitive: true)
+                            AppClipboard.manager.copy(generated.value, sensitive: true)
                             model.noticeMessage = "Copied (clears in 60s)"
                         } label: {
                             Label("Copy", systemImage: "doc.on.doc")
@@ -395,7 +406,7 @@ private struct GeneratorCoreView: View {
                                 }
                                 Spacer()
                                 Button {
-                                    ClipboardManager.shared.copy(entry.value, sensitive: true)
+                                    AppClipboard.manager.copy(entry.value, sensitive: true)
                                     model.noticeMessage = "Copied from history (clears in 60s)"
                                 } label: {
                                     Image(systemName: "doc.on.doc")

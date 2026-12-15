@@ -21,6 +21,8 @@ cd "$(dirname "$0")/.."
 bindings_dir="ios/Generated"
 xcframework_dir="ios/DernMobileFFI.xcframework"
 deployment_target="${DERN_IOS_DEPLOYMENT_TARGET:-17.0}"
+# Cargo writes here; honour CARGO_TARGET_DIR so a shared target directory works.
+target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
 bindings_only=false
 skip_xcodebuild=false
 run_tests=false
@@ -54,7 +56,7 @@ host_os="$(uname -s)"
 
 generate_swift_bindings() {
 	local lib_path="$1"
-	local tmp_out="$PWD/target/uniffi-swift-gen"
+	local tmp_out="$target_dir/uniffi-swift-gen"
 	rm -rf "$tmp_out" "$bindings_dir"
 	mkdir -p "$tmp_out" "$bindings_dir"
 
@@ -70,9 +72,9 @@ generate_swift_bindings() {
 if [[ "$bindings_only" == "true" ]]; then
 	cargo build -p dern-mobile
 	if [[ "$host_os" == "Darwin" ]]; then
-		host_lib="target/debug/libdern_mobile.dylib"
+		host_lib="$target_dir/debug/libdern_mobile.dylib"
 	else
-		host_lib="target/debug/libdern_mobile.so"
+		host_lib="$target_dir/debug/libdern_mobile.so"
 	fi
 	generate_swift_bindings "$host_lib"
 	ls -lh "$bindings_dir"
@@ -140,26 +142,26 @@ for rust_target in "${ios_targets[@]}"; do
 		cargo rustc -p dern-mobile --target "$rust_target" --release --crate-type staticlib
 done
 
-sim_universal="$PWD/target/ios-sim-universal/release"
+sim_universal="$target_dir/ios-sim-universal/release"
 rm -rf "$sim_universal"
 mkdir -p "$sim_universal"
 lipo -create \
-	"target/aarch64-apple-ios-sim/release/libdern_mobile.a" \
-	"target/x86_64-apple-ios/release/libdern_mobile.a" \
+	"$target_dir/aarch64-apple-ios-sim/release/libdern_mobile.a" \
+	"$target_dir/x86_64-apple-ios/release/libdern_mobile.a" \
 	-output "$sim_universal/libdern_mobile.a"
 
 # Build host library to extract UniFFI metadata cleanly via library mode.
 cargo build -p dern-mobile --release
-generate_swift_bindings "target/release/libdern_mobile.dylib"
+generate_swift_bindings "$target_dir/release/libdern_mobile.dylib"
 
-xcfw_headers="$PWD/target/ios-xcframework-headers"
+xcfw_headers="$target_dir/ios-xcframework-headers"
 rm -rf "$xcfw_headers" "$xcframework_dir"
 mkdir -p "$xcfw_headers"
 cp "$bindings_dir/dern_mobileFFI.h" "$xcfw_headers/dern_mobileFFI.h"
 cp "$bindings_dir/module.modulemap" "$xcfw_headers/module.modulemap"
 
 xcodebuild -create-xcframework \
-	-library "target/aarch64-apple-ios/release/libdern_mobile.a" \
+	-library "$target_dir/aarch64-apple-ios/release/libdern_mobile.a" \
 	-headers "$xcfw_headers" \
 	-library "$sim_universal/libdern_mobile.a" \
 	-headers "$xcfw_headers" \

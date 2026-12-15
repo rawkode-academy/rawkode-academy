@@ -83,6 +83,7 @@ targets:
       - target: DernKit
         embed: false
 
+  # Hosted by the app (TEST_HOST), so tests can also `@testable import Dern`.
   DernKitTests:
     type: bundle.unit-test
     platform: iOS
@@ -94,6 +95,20 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - target: DernKit
+      - target: Dern
+
+  # Drives the Debug-only `-DernUITestFixture` (DernApp/UITestFixture.swift).
+  DernUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Tests/DernUITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: academy.rawkode.dern.uitests
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: Dern
 
 schemes:
   Dern:
@@ -101,6 +116,8 @@ schemes:
       targets:
         Dern: all
         DernKitTests: [test]
+        DernUITests: [test]
     test:
       targets:
         - DernKitTests
+        - DernUITests

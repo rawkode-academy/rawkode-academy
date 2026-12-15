@@ -1,6 +1,6 @@
 [package]
 name = "dern-mobile"
-description = "Dern for mobile apps: the client behind the Android app, bound with UniFFI."
+description = "Dern for mobile apps: the client behind the Android and iOS apps, bound with UniFFI."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,6 +20,11 @@ required-features = ["bindgen"]
 [features]
 # Builds the `uniffi-bindgen` binary that writes the Kotlin bindings.
 bindgen = ["uniffi/cli"]
+# Test seams for this crate's own integration tests (`tests/`): a hook
+# that runs just before a secret result is checked against the lock, and
+# direct access to the approval wait. Only the dev-dependency below turns
+# it on, so no app build has it.
+test-support = []
 
 [dependencies]
 futures-util.workspace = true
@@ -30,6 +35,7 @@ dern-core.workspace = true
 dern-cue.workspace = true
 dern-import.workspace = true
 dern-pairing.workspace = true
+dern-session.workspace = true
 dern-store.workspace = true
 dern-watchtower.workspace = true
 hmac.workspace = true
@@ -51,8 +57,9 @@ zeroize.workspace = true
 
 [dev-dependencies]
 dern-core = { workspace = true, features = ["test-support"] }
+dern-mobile = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 # Not `workspace = true`: UniFFI's generated scaffolding is the FFI boundary
 # and needs unsafe code, which the workspace forbids. This crate writes none
