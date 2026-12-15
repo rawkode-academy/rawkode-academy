@@ -10,13 +10,16 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import academy.rawkode.dern.AndroidKeystoreWrapper
 import academy.rawkode.dern.DernApplication
+import academy.rawkode.dern.core.AccountInfo
 import academy.rawkode.dern.core.DernClient
+import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemInput
 import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.UnlockMethod
+import academy.rawkode.dern.core.UnlockOrigin
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.keyringDir
 import kotlinx.coroutines.CoroutineScope
@@ -108,6 +111,14 @@ internal fun buildVaultPickerView(
     return row
 }
 
+/**
+ * Opens the keyring from an autofill, credential or process-text sheet: an
+ * extension unlock (S3). Rust arms the background deadline from it at once,
+ * and nothing done in a sheet ever extends the main app's session.
+ */
+suspend fun unlockFromSheet(client: DernClientInterface, protection: Protection): AccountInfo =
+    client.unlockFrom(protection, UnlockOrigin.EXTENSION)
+
 /** Unlocks the vault through [client] from an autofill or credential sheet. */
 internal fun renderUnlockSheet(
     scaffold: SheetScaffold,
@@ -126,17 +137,19 @@ internal fun renderUnlockSheet(
         override suspend fun unlockWithDeviceKey() {
             val raw = AndroidKeystoreWrapper(activity, keyringDir(activity)).unwrap()
             try {
-                client.unlock(Protection.DeviceKey(raw))
+                unlockFromSheet(client, Protection.DeviceKey(raw))
             } finally {
                 raw.fill(0)
             }
         }
 
         override suspend fun unlockWithPassphrase(passphrase: String) {
-            client.unlock(Protection.Passphrase(passphrase))
+            unlockFromSheet(client, Protection.Passphrase(passphrase))
         }
 
         override fun onUnlocked() {
+            // Schedules a sync and re-arms the wake-up alarm from Rust's
+            // deadline (a legacy client arms Kotlin's background deadline).
             app.onUnlocked()
             LoginIndex.clear()
         }
