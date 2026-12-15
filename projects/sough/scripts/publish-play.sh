@@ -55,7 +55,7 @@ export SOUGH_KEY_PASSWORD="$ANDROID_UPLOAD_KEY_PASSWORD"
 gradle -p "$repo_root/apps/android" -Psough.release=true -Psough.versionCode="$build_number" \
   ${SOUGH_NOTEBOOK_PROJECT:+-Psough.notebookProject="$SOUGH_NOTEBOOK_PROJECT"} bundleRelease
 
-aab_path="$repo_root/apps/android/build/outputs/bundle/release/android-release.aab"
+aab_path="$repo_root/apps/android/build/outputs/bundle/release/sough-native-release.aab"
 test -s "$aab_path"
 node "$repo_root/scripts/publish-play.mjs" \
   --package academy.rawkode.sough \

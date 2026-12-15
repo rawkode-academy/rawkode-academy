@@ -11,7 +11,7 @@ grep -Fx 'lib/arm64-v8a/libsough_mobile.so' apps/android/build/debug-contents.tx
 grep -Fx 'lib/arm64-v8a/libjnidispatch.so' apps/android/build/debug-contents.txt
 # The Play bundle: real application id, both ARM ABIs, unsigned here (the upload key only exists in the release job).
 gradle -p apps/android -Psough.release=true -Psough.versionCode=125 bundleRelease
-aab=apps/android/build/outputs/bundle/release/android-release.aab
+aab=apps/android/build/outputs/bundle/release/sough-native-release.aab
 test -s "$aab"
 unzip -Z1 "$aab" >apps/android/build/release-contents.txt
 grep -Fx 'base/lib/arm64-v8a/libsough_mobile.so' apps/android/build/release-contents.txt || { echo "arm64 engine missing from bundle" >&2; cat apps/android/build/release-contents.txt >&2; exit 1; }

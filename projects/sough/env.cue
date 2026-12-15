@@ -308,7 +308,7 @@ tasks: {
 					uses: "actions/upload-artifact@v4"
 					with: {
 						name:                "sough-play-release-aab"
-						path:                "projects/sough/apps/android/build/outputs/bundle/release/android-release.aab"
+						path:                "projects/sough/apps/android/build/outputs/bundle/release/sough-native-release.aab"
 						"if-no-files-found": "warn"
 					}
 				}]
