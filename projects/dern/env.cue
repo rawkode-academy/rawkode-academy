@@ -107,7 +107,10 @@ let _androidInputs = list.Concat([
 		"scripts/android-signer.test.mjs",
 		"scripts/android-single-copy.test.mjs",
 		"scripts/android-secret-release.test.mjs",
+		"scripts/android-conformance.test.mjs",
 		"scripts/client-crypto.test.mjs",
+		"docs/android-conformance.md",
+		"docs/client-conformance.md",
 	],
 ])
 
@@ -315,6 +318,20 @@ ci: pipelines: {
 		}
 		tasks: [_t.deny, _t.desktopTauriDeny, _t.desktopGpuiDeny]
 	}
+
+	// The device half of the Android conformance suite (Android design A24):
+	// the Keystore, the sheets' window flags, accessibility-sensitive windows
+	// and the 16 KB page-size boot, on Gradle managed devices. Nightly, since
+	// two emulators take longer than a pull request should wait; the device
+	// checklist in docs/client-conformance.md covers a runner without KVM.
+	androidDevices: _readOnly & {
+		mode: "expanded"
+		when: {
+			scheduled: "17 5 * * *"
+			manual:    true
+		}
+		tasks: [_t.androidDevices]
+	}
 }
 
 tasks: [string]: hermetic: false
@@ -450,13 +467,24 @@ tasks: {
 	// The Android modules, with dern-mobile bound for arm64-v8a: the signing
 	// pin, the single-copy check, no secret read outside Rust's release in the
 	// autofill and credential classes, no client-side cryptography, the JVM and
-	// Robolectric tests (including the custom Lint checks' own tests) and lint
-	// with those checks.
+	// Robolectric tests (including the custom Lint checks' own tests and the
+	// security conformance suite, whose map the conformance script checks) and
+	// lint with those checks.
 	android: schema.#Task & {
 		description: "Check the Android signing pin, single copy, secret release and client-side cryptography, then test and lint the Android modules"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test scripts/android-secret-release.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :core:security:test :lint-rules:test lintDebug"]
+		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test scripts/android-secret-release.test.mjs && node --test scripts/android-conformance.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :core:security:test :lint-rules:test lintDebug"]
 		inputs: list.Concat([_rust, _androidInputs])
+		ci: github: steps: before: [_gradleWrapperValidationStep]
+	}
+
+	// The managed devices boot from the emulator and system images of the
+	// android-emulator dev shell (x86_64), so dern-mobile is bound for x86_64.
+	androidDevices: schema.#Task & {
+		description: "Run the Android device conformance tests on Gradle managed devices with 4 KB and 16 KB pages"
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", "nix develop --accept-flake-config .#android-emulator -c bash -euo pipefail -c 'scripts/android.sh --abis x86_64 && cd apps/android && ./gradlew --no-daemon -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect androidDevicesGroupDebugAndroidTest'"]
+		inputs: list.Concat([_rust, _androidInputs, ["flake.nix", "flake.lock"]])
 		ci: github: steps: before: [_gradleWrapperValidationStep]
 	}
 

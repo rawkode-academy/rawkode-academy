@@ -58,6 +58,10 @@ on:
     - projects/dern/apps/android/settings.gradle.kts/**
     - projects/dern/apps/flutter/android/**
     - projects/dern/crates/**
+    - projects/dern/docs/android-conformance.md
+    - projects/dern/docs/android-conformance.md/**
+    - projects/dern/docs/client-conformance.md
+    - projects/dern/docs/client-conformance.md/**
     - projects/dern/env.cue
     - projects/dern/env.cue/**
     - projects/dern/flake.lock
@@ -66,6 +70,8 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/android-conformance.test.mjs
+    - projects/dern/scripts/android-conformance.test.mjs/**
     - projects/dern/scripts/android-secret-release.test.mjs
     - projects/dern/scripts/android-secret-release.test.mjs/**
     - projects/dern/scripts/android-signer.test.mjs
@@ -131,6 +137,10 @@ on:
     - projects/dern/apps/android/settings.gradle.kts/**
     - projects/dern/apps/flutter/android/**
     - projects/dern/crates/**
+    - projects/dern/docs/android-conformance.md
+    - projects/dern/docs/android-conformance.md/**
+    - projects/dern/docs/client-conformance.md
+    - projects/dern/docs/client-conformance.md/**
     - projects/dern/env.cue
     - projects/dern/env.cue/**
     - projects/dern/flake.lock
@@ -139,6 +149,8 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/android-conformance.test.mjs
+    - projects/dern/scripts/android-conformance.test.mjs/**
     - projects/dern/scripts/android-secret-release.test.mjs
     - projects/dern/scripts/android-secret-release.test.mjs/**
     - projects/dern/scripts/android-signer.test.mjs

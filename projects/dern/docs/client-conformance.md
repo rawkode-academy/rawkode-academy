@@ -115,9 +115,12 @@ platform WP that writes it. Replace "Open" with "Done" and the CI job, or the
 device and build for a manual check, in the PR that delivers it.
 
 - Android: `:app` `SecurityConformanceTest` (one test per row, Android
-  design A24) and the Robolectric and Compose suites of the Android design
-  §12; manual items in [Android device](#android-device). The Android design
-  maps every row in §12.4.
+  design A24, run in `android`), `DeviceSecurityTest` on the Gradle managed
+  devices (nightly `androidDevices`) and the Robolectric and Compose suites
+  of the Android design §12; manual items in
+  [Android device](#android-device). [`android-conformance.md`](android-conformance.md)
+  maps every row, the mobile API checklist and the Flutter audit commits to
+  their tests, and `scripts/android-conformance.test.mjs` keeps it complete.
 - iOS: L1 XCTests and `DernUITests` (iOS design E1, §7); manual items in
   [iOS device](#ios-device). The iOS design maps every row in §6.1.
 - GPUI: headless GPUI tests of the GPUI design §12 and its 8x view WPs;
@@ -129,7 +132,7 @@ device and build for a manual check, in the PR that delivers it.
 | S1 | Open: session adoption done in `android` (A09: `NativeDernApplication` makes the client with `with_session`; `RealCoreSessionTest.afterTheDeadlineTheNextRepositoryCallIsLockedWithoutAnyAlarm`, `theDefaultIsFiveMinutesIdleAndNoBackgroundGrace`, `mainAppActivityExtendsTheDeadline`; `SessionLockPathTest.theWakeUpAlarmFollowsRustsNextWake`, `theAutoLockAlarmAsksRustForTheSessionState`; loosening needs re-authentication: `SessionPolicySettingsTest`, `RealCoreSessionTest.raisingTheTimeoutWithoutReauthenticationIsRefusedByRust`); `SecurityConformanceTest` idle lock with the AlarmManager wake (A24) | Open: L1 idle lock with the test timeout, moved onto `session_state()` after WP-C2 | Open: headless idle lock with no command arriving (WP-C6 timer) |
 | S2 | Open: lifecycle and screen-off reporting done in `android` (A09: `SessionLockPathTest.screenOffTellsRustTheOsLocked`, `theMainActivityReportsForegroundAndBackgroundAndSheetsDoNot`, `aConfigurationChangeIsNotATripToTheBackground`, and a picker, sign-in tab or passkey ceremony the app opens is not one either, still bounded by the idle deadline and screen-off: `aForeignActivityTheAppStartedIsNotATripToTheBackground`, `anExpectationCoversOneStopOnly`, `anExpectationLapsesAfterItsWindow`, `screenOffStillLocksWhileAForeignActivityCoversTheApp`; `RealCoreSessionTest.theBackgroundLockIsNeverLaterThanFiveMinutesEvenWithAHalfHourIdleTimeout`, `aBackgroundTripDoesNotExtendTheDeadline`); device check A1 | Open: L1 background lock; device check I1 | Open: mock logind and ScreenSaver watcher test; desktop check L1 |
 | S3 | Open: sheet unlock passes `Extension` done in `android` (A09: `unlockFromSheet`; `RealCoreSessionTest.aSheetUnlockArmsTheBackgroundDeadlineAndSheetActivityNeverExtendsIt`, which also shows the main app locks on coming to the foreground under the default policy); a Compose check that `MainActivity` shows the lock screen after a sheet unlock (A24) | Open: extension unlock passes `Extension`; locks on `viewDidDisappear` | N/A: no extension windows (the browser extension goes through `dern-nmh`) |
-| S4 | Open: Robolectric lock during unlock | Open: L1 lock during unlock | Open: lock during unlock wins (WP-C6) |
+| S4 | Open: done in `android` (A24: a lock that lands while the unlock prompt is up keeps the protection from Rust, and one that lands while Rust unlocks locks Rust again; `SecurityConformanceTest.aLockDuringAnUnlockWins`, `ProtectionUnlockSourceTest.aLockWhileThePromptIsUpKeepsTheDeviceKeyFromRust`, `aLockWhileRustUnlocksLocksRustAgain`) | Open: L1 lock during unlock | Open: lock during unlock wins (WP-C6) |
 | S5 | Open: epoch guard drops secret results after a lock (`:core:data`). A lock request (explicit or screen-off) is queued behind the lifecycle events before it and returns before Rust locks; in that window Rust's generation guard is the only guard, and the epoch moves when the listener runs. `DernRepository.lock` waits for both (`PendingApprovalsTest.theRepositorysLockReturnsOnlyOnceRustsListenerRefusedTheApproval`). The recovery-share calls are secret results (A32: `RepositoryEpochGuardTest` covers `splitRecoveryShares`, `recoverSecretFromShares` and `qrMatrix`; `RealCoreRecoverySharesTest.whileLockedNeitherTheSplitNorTheCombineReturnsASecret`; `ShamirScreenTest.endingTheSessionDropsEveryShareAndSecret`) | Open: L1 stale result dropped | Open: `reveal_field` started before a lock returns `Locked` (WP-C6) |
 | S6 | Open: backoff display done in `android` (A12: the lock screen shows Rust's wrong-secret and backoff messages as Rust words them, clears the passphrase field and wipes the passphrase; nothing in Kotlin counts or delays attempts: `LockScreenTest.theBackoffMessageIsShownAsRustWordsIt`, `aWrongPassphraseShowsRustsMessageAndClearsTheField`, `LockViewModelTest`, `ProtectionUnlockSourceTest.aWrongPassphraseFailsWithRustsMessageAndIsWiped`); a device check of the wait against the real core (A24) | Open: backoff display test | Open: sixth wrong secret waits, passphrase and mock Secret Service (WP-C6) |
 | S7 | Open: the single lock path done in `android` (A09: every lock reaches Kotlin through Rust's `LockListener`, epoch first, then the `LockHooks` stages; `SessionLockPathTest.theListenerBumpsTheEpochBeforeEveryHookAndBeforeTheLoginIndexIsCleared`, `aThrowingHookDoesNotStopTheLock`, `lockNowOnlyAsksRustToLock`; `LockHooksTest`; `RealCoreSessionTest.aLockResolvesAPendingApprovalAsRefusedAndEndsTheSignIn`); the vaults screens drop their vault lists and in-memory search index on the first epoch change, ignore answers that arrive after it, and drop them again when the session store is cleared (A13: `VaultsHomeViewModelTest.aLockClearsTheSearchIndexAndEverythingShown`, `anAnswerThatArrivesAfterALockIsDropped`; `VaultItemsViewModelTest.aLockDropsTheRowsAndLateAnswers`; `FeatureRoutesTest.endingTheSessionClearsTheVaultsSearchIndex`); `lockDismissesEveryOpenScreen` (A24); A21: the sponsor session is cancelled by its `LockStage.Approvals` hook and refuses an approval after the epoch moves (`SponsorSessionsTest`: `anApprovalAfterALockIsRefused`, `everyLockCancelsTheSession`, `theLockHookAloneCancelsASessionStillWaitingForTheNewDevice`; `DevicesViewModelTest.theSessionIsCancelledOnLockAndThePollNoticesIt`) | Open: `DernUITests` sheets dismissed on lock | Open: modals closed and revealed values zeroised on lock |
@@ -250,6 +253,19 @@ OS version, the build and the date in the evidence cell.
   the key.
 - **A4** Passkey creation from Chrome and from a non-allowlisted browser: the
   second is refused.
+- **A5** Autofill in Chrome and in an app with Gboard and Samsung Keyboard:
+  nothing fills while Dern is locked; after unlocking in the sheet, the
+  login fills only its own site or a pinned app; the sheet's fields, shown or
+  masked, add nothing to the keyboard's learned words or suggestions.
+- **A6** The sheets' confirmations: a manual fill to another site, a
+  process-text return and a process-text copy each ask first; an unpinned
+  app login (also an imported one) is offered only behind the pinning
+  confirmation, and a launcher app's signing certificate is what gets
+  pinned; a password generated for an unrecognised field fills it.
+- **A7** Only when the nightly `androidDevices` pipeline did not pass for
+  the release commit: `./gradlew connectedDebugAndroidTest` with
+  `DeviceSecurityTest` on a phone with 16 KB pages enabled (developer
+  options) and on one with 4 KB pages, both API 34 or later.
 
 ### iOS device
 
