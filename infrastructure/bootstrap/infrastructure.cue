@@ -59,6 +59,8 @@ _infisical: {
 // collector's infrastructure.cue.
 _projectSecretPaths: {
 	collector:   "/projects/rawkode-tools/observability-collector"
+	// The telemetry lake's catalog and read tokens, written by its own infrastructure.cue.
+	telemetryCollector: "/projects/rawkode-tools/telemetry-collector"
 	mcp:         "/projects/rawkode-tools/mcp"
 	website:     "/projects/rawkode-academy/website"
 	youtube:     "/projects/rawkode-academy/platform/youtube-control"
@@ -80,7 +82,7 @@ _projectSecretPaths: {
 _basinWritePaths: [_projectSecretPaths.collector, _projectSecretPaths.mcp, _projectSecretPaths.website, _projectSecretPaths.youtube]
 // Every folder a project's infrastructure writes secrets into: an apply writes
 // them, a plan reads them.
-_infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _projectSecretPaths.tartan]])
+_infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _projectSecretPaths.tartan, _projectSecretPaths.telemetryCollector]])
 
 _github: {
 	issuer:     "https://token.actions.githubusercontent.com"
@@ -590,6 +592,14 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      infrastructure.resources.projects_rawkode_tools_folder.outputs.path
 				name:             "observability-collector"
+			}
+		}
+		telemetry_collector_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      infrastructure.resources.projects_rawkode_tools_folder.outputs.path
+				name:             "telemetry-collector"
 			}
 		}
 

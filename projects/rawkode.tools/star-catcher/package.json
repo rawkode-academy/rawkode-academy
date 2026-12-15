@@ -1,6 +1,9 @@
 {
 	"name": "star-catcher",
 	"type": "module",
+	"dependencies": {
+		"@rawkodeacademy/worker-telemetry": "workspace:*"
+	},
 	"devDependencies": {
 		"wrangler": "^4.17.0"
 	}

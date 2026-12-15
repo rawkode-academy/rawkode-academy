@@ -10,6 +10,7 @@ on:
     - '*.cue'
     - .github/workflows/rawkode-tools-star-catcher-default.yml
     - cue.mod/**
+    - packages/worker-telemetry/**
     - projects/*.cue
     - projects/rawkode.tools/*.cue
     - projects/rawkode.tools/star-catcher/**

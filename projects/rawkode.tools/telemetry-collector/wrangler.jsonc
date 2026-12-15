@@ -1,0 +1,29 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "rawkode-tools-telemetry-collector",
+	"main": "./src/index.ts",
+	"compatibility_date": "2025-05-01",
+	"workers_dev": false,
+	"preview_urls": false,
+	"routes": [],
+	// No ERRORS or LOGS pipeline bindings yet: the stream IDs come from the first
+	// apply of the observability collector's infrastructure.cue (telemetry_errors
+	// and telemetry_logs). Without them the collector answers 503, so it is safe
+	// to deploy first. Add:
+	//   "pipelines": [
+	//     { "binding": "ERRORS", "stream": "<telemetry_errors id>" },
+	//     { "binding": "LOGS", "stream": "<telemetry_logs id>" }
+	//   ]
+	"observability": {
+		"enabled": true,
+		"logs": { "enabled": true, "invocation_logs": false },
+		"traces": { "enabled": false }
+	},
+	"ratelimits": [
+		{
+			"name": "QUOTA",
+			"namespace_id": "20260101",
+			"simple": { "limit": 300, "period": 60 }
+		}
+	]
+}
