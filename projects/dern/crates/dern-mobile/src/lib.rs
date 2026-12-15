@@ -55,11 +55,16 @@ pub use account_passkeys::{
 };
 mod autofill;
 mod clipboard;
+mod fill;
+mod icons;
 mod import_export;
 mod items;
 mod outbox;
 mod passkeys;
+mod qr;
+mod reauth;
 mod session;
+mod shamir;
 mod sponsor;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -69,8 +74,10 @@ mod vaults;
 mod watchtower;
 
 pub use passkeys::{
-    AssetLinksResult, PasskeyAssertionParams, PasskeyAssertionResult, PasskeyCreateParams,
-    PasskeyCreatedResult, PasskeySummary, android_apk_key_hash_origin, verify_android_asset_links,
+    AssetLinksResult, CallerInfo, PasskeyAssertionParams, PasskeyAssertionResult,
+    PasskeyClientData, PasskeyCreateParams, PasskeyCreatedResult, PasskeySummary,
+    android_apk_key_hash_origin, passkey_assertion_client_data, privileged_browser_allowlist_json,
+    trusted_browsers_version, verify_android_asset_links,
 };
 
 pub use autofill::{
@@ -78,8 +85,14 @@ pub use autofill::{
     autofill_save_target, autofill_unpinned_app_matches,
 };
 pub use clipboard::{
-    ClipboardOwnership, ClipboardSink, ClipboardSinkRecord, ClipboardStatus, SecretCopyKind,
+    ClipboardOwnership, ClipboardSink, ClipboardSinkError, ClipboardSinkRecord, ClipboardStatus,
+    SecretCopyKind, sensitive_clipboard_ttl_secs,
 };
+pub use fill::{
+    AutofillOverride, AutofillTarget, CardFill, FillCredential, FillFieldChoice, IdentityFill,
+    OverrideConfirmation, ServiceIdentifier, ServiceIdentifierKind,
+};
+pub use icons::{IconHttpResponse, IconTransport};
 pub use import_export::{
     DernBackupHeaderInfo, ImportApplyResult, ImportConflictInfo, ImportDuplicatePolicy,
     ImportPreviewInfo, ImportSourceFormat, ImportTypeCount, ImportWarningInfo,
@@ -94,16 +107,23 @@ pub use outbox::{
     ConflictBranch, OutboxConflictEntry, OutboxFlushSummary, PendingWriteSummary,
     VaultConflictEntry,
 };
+pub use qr::{QrMatrix, qr_matrix};
+pub use reauth::{
+    ReauthChallenge, ReauthProof, ReauthScope, ReauthTicket,
+    passkey_registration_verification_message, passkey_user_verification_message,
+};
 pub use session::{
     LockListener, LockReason, SessionConfiguration, SessionPolicy, SessionPolicyLimits,
     SessionProcess, SessionState, UnlockOrigin, session_policy_limits,
 };
+pub use shamir::{ShamirSecretInfo, ShamirShareInfo, ShamirSplitInfo};
 pub use sponsor::SponsorListener;
 pub use totp::{TotpCode, totp_now, validate_totp_secret};
 pub use vaults::{AccountCheck, MemberInfo, ShareInvite};
 pub use watchtower::{
     GeneratedSecretInfo, GeneratorHistoryInfo, GeneratorParams, GeneratorStrengthInfo,
-    WatchtowerFindingInfo, WatchtowerRelatedItem, WatchtowerReportInfo, WatchtowerSummaryInfo,
+    SshKeyAlgorithm, SshKeyCheck, WatchtowerFindingInfo, WatchtowerRelatedItem,
+    WatchtowerReportInfo, WatchtowerSummaryInfo,
 };
 
 uniffi::setup_scaffolding!();
@@ -577,6 +597,13 @@ pub struct DernClient {
     clipboard_sink: std::sync::Mutex<Option<Arc<dyn ClipboardSink>>>,
     /// The live secret clip and its wipe.
     clipboard: Mutex<clipboard::ClipboardState>,
+    /// Outstanding re-authentication challenges and tickets, in memory
+    /// only; every lock clears them.
+    reauth_tickets: std::sync::Mutex<dern_session::reauth::Tickets>,
+    /// Autofill releases that relied on the user's confirmation.
+    autofill_overrides: std::sync::Mutex<fill::OverrideLog>,
+    /// Website icons fetched while unlocked; emptied by every lock.
+    icons: std::sync::Mutex<icons::IconCache>,
     /// Runs just before a secret result is checked against the lock
     /// generation, so tests can lock while the call is in flight.
     #[cfg(feature = "test-support")]
@@ -826,6 +853,66 @@ impl DernClient {
             .protection
             .lock()
             .map_err(|_| DernError::new("protection lock poisoned"))? = Some(protection);
+        Ok(())
+    }
+
+    /// [`Self::change_protection`] authorised by `reauth`, a
+    /// [`ReauthScope::ChangeProtection`] ticket, instead of the current
+    /// passphrase or device key: the keyring is re-sealed from the
+    /// protection this unlocked session holds. The presence key and the
+    /// session policy stay sealed in it.
+    pub async fn change_protection_with_reauth(
+        &self,
+        reauth: ReauthTicket,
+        protection: Protection,
+    ) -> Result<()> {
+        let protection = Zeroizing::new(protection);
+        let new_protector = protection.protector()?;
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::ChangeProtection)
+            .await?;
+        // Held to the end, so no lock runs between the re-seal and keeping
+        // the new protection.
+        let guard = self.unlocked_guard().await;
+        let active_did = guard
+            .as_ref()
+            .ok_or_else(locked)?
+            .engine
+            .identity()
+            .did
+            .clone();
+        if active_did != engine.identity().did {
+            return Err(account_changed());
+        }
+        let current = self
+            .protection
+            .lock()
+            .map_err(|_| DernError::new("protection lock poisoned"))?
+            .clone()
+            .ok_or_else(locked)?;
+        let path = self.keyring_path();
+        let current_protector = current.protector()?;
+        drop(current);
+        tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, current_protector).rekey(&new_protector, |contents| {
+                contents.sync_active_profile();
+                if has_identity_for(contents, &active_did) {
+                    Ok(())
+                } else {
+                    Err(dern_core::Error::NotAuthorized(
+                        "re-authentication failed: active account profile missing from keyring"
+                            .into(),
+                    ))
+                }
+            })
+        })
+        .await
+        .map_err(|e| DernError::new(format!("keyring task failed: {e}")))??;
+        *self
+            .protection
+            .lock()
+            .map_err(|_| DernError::new("protection lock poisoned"))? = Some(protection);
+        drop(guard);
         Ok(())
     }
 
@@ -1227,16 +1314,25 @@ impl DernClient {
         let protection = Zeroizing::new(protection);
         // The purge cannot be undone, so the unlocked state alone is not
         // enough: the holder must prove they know the unlock secret.
-        self.reauthenticate(&protection).await?;
-        let engine = self.engine().await?;
-        let me = engine.identity().did.clone();
-        let summary = purge_pds_with_network(engine.network(), &confirm_did).await?;
-        let _ = engine.network().session().revoke().await;
-        drop(engine);
-        if wipe_local {
-            self.wipe_local_account(&me).await?;
-        }
-        Ok(summary)
+        let engine = self.reauthenticate(&protection).await?;
+        self.purge_pds_and_reset_authorized(engine, &confirm_did, wipe_local)
+            .await
+    }
+
+    /// [`Self::purge_pds_and_reset`] authorised by `reauth`, a
+    /// [`ReauthScope::Purge`] ticket, instead of the unlock secret. The
+    /// typed `confirm_did` is still checked.
+    pub async fn purge_pds_and_reset_with_reauth(
+        &self,
+        confirm_did: String,
+        reauth: ReauthTicket,
+        wipe_local: bool,
+    ) -> Result<PdsPurgeSummary> {
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::Purge)
+            .await?;
+        self.purge_pds_and_reset_authorized(engine, &confirm_did, wipe_local)
+            .await
     }
 
     /// Runs OAuth sign-in for `handle` without requiring a local keyring,
@@ -1309,6 +1405,12 @@ impl DernClient {
     /// [`DernClient::item`] without the generation guard.
     async fn item_detail(&self, vault: &str, name: &str) -> Result<ItemDetail> {
         let engine = self.engine().await?;
+        Self::item_detail_in(&engine, vault, name).await
+    }
+
+    /// [`Self::item_detail`] read from `engine`, so a caller that needs
+    /// the account the item came from holds the same engine.
+    async fn item_detail_in(engine: &MobileEngine, vault: &str, name: &str) -> Result<ItemDetail> {
         let vref = VaultRef::parse(vault)?;
         if let Ok(item) = engine.local_item(&vref, name).await {
             let view = engine.local_items(&item.vault).await.ok();
@@ -1455,6 +1557,9 @@ impl DernClient {
             lock_signal: tokio::sync::Notify::new(),
             clipboard_sink: std::sync::Mutex::new(None),
             clipboard: Mutex::new(clipboard::ClipboardState::new()),
+            reauth_tickets: std::sync::Mutex::new(dern_session::reauth::Tickets::new()),
+            autofill_overrides: std::sync::Mutex::new(fill::OverrideLog::default()),
+            icons: std::sync::Mutex::new(icons::IconCache::new()),
             #[cfg(feature = "test-support")]
             release_hook: std::sync::Mutex::new(None),
         }
@@ -1464,6 +1569,14 @@ impl DernClient {
     /// that ends in [`Self::activate`].
     fn lock_generation(&self) -> u64 {
         self.lock_generation.start().value()
+    }
+
+    /// Forgets the autofill override records; every lock does this.
+    fn clear_autofill_overrides(&self) {
+        self.autofill_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Whether no [`Self::lock`] has run since `generation` was read.
@@ -1525,7 +1638,8 @@ impl DernClient {
     /// The lock fan-out, given the held `unlocked` mutex. In order:
     /// 1. bump the generation, so no flow that started before publishes
     ///    an unlock or returns a secret;
-    /// 2. drop the engine and the in-memory protection;
+    /// 2. drop the engine, the in-memory protection and every outstanding
+    ///    re-authentication challenge and ticket;
     /// 3. cancel a pending OAuth sign-in (only on a client made with
     ///    [`DernClient::with_session`]), revoke a pending PDS purge session,
     ///    and resolve every blocked set-up or sponsor approval as refused;
@@ -1548,6 +1662,12 @@ impl DernClient {
         if let Ok(mut guard) = self.protection.lock() {
             *guard = None;
         }
+        self.reauth_tickets().clear();
+        // After the bump, so an icon fetch that started before it is not
+        // cached after it, and a fill that started before it records no
+        // override after it.
+        self.icon_cache().clear();
+        self.clear_autofill_overrides();
         if let Some(session) = &self.session {
             session.locked();
         }
@@ -1714,7 +1834,7 @@ impl DernClient {
         format: ExportFormat,
         protection: Protection,
         acknowledged_risk: bool,
-    ) -> Result<(ExportAuthorization, u64)> {
+    ) -> Result<(ExportAuthorization, u64, Arc<MobileEngine>)> {
         let protection = Zeroizing::new(protection);
         self.engine().await?;
         if !acknowledged_risk {
@@ -1723,21 +1843,60 @@ impl DernClient {
             ))
             .into());
         }
-        self.reauthenticate(&protection).await?;
+        let engine = self.reauthenticate(&protection).await?;
         let now = SystemClock.now();
         let auth = ExportAuthorization::new(format, acknowledged_risk, now, now)?;
-        Ok((auth, now))
+        Ok((auth, now, engine))
+    }
+
+    /// The PDS purge and optional local reset of
+    /// [`DernClient::purge_pds_and_reset`], once re-authenticated.
+    /// It purges the account of `engine`, the one the re-authentication
+    /// was for.
+    async fn purge_pds_and_reset_authorized(
+        &self,
+        engine: Arc<MobileEngine>,
+        confirm_did: &str,
+        wipe_local: bool,
+    ) -> Result<PdsPurgeSummary> {
+        let me = engine.identity().did.clone();
+        let summary = purge_pds_with_network(engine.network(), confirm_did).await?;
+        let _ = engine.network().session().revoke().await;
+        drop(engine);
+        if wipe_local {
+            self.wipe_local_account(&me).await?;
+        }
+        Ok(summary)
+    }
+
+    /// The export authorisation for `format` from `reauth`, an
+    /// [`ReauthScope::Export`] ticket whose challenge recorded the user's
+    /// risk acknowledgement. The ticket is spent whatever the outcome.
+    pub(crate) async fn authorize_export_with_reauth(
+        &self,
+        format: ExportFormat,
+        reauth: &ReauthTicket,
+    ) -> Result<(ExportAuthorization, u64, Arc<MobileEngine>)> {
+        let engine = self.redeem_acknowledged_export(reauth).await?;
+        let now = SystemClock.now();
+        let auth = ExportAuthorization::new(format, true, now, now)?;
+        Ok((auth, now, engine))
     }
 
     /// Checks that `protection` opens the stored keyring and that the keyring
     /// holds the active account, as fresh proof that the person holding the
-    /// unlocked app knows its unlock secret.
-    pub(crate) async fn reauthenticate(&self, protection: &Protection) -> Result<()> {
-        let active_did = {
+    /// unlocked app knows its unlock secret. Returns the engine of the
+    /// account it checked, which the operation it authorises runs on.
+    pub(crate) async fn reauthenticate(
+        &self,
+        protection: &Protection,
+    ) -> Result<Arc<MobileEngine>> {
+        let engine = {
             let guard = self.unlocked_guard().await;
             let unlocked = guard.as_ref().ok_or_else(locked)?;
-            unlocked.engine.identity().did.clone()
+            Arc::clone(&unlocked.engine)
         };
+        let active_did = engine.identity().did.clone();
         let path = self.keyring_path();
         if !path.exists() {
             return Err(dern_core::Error::NotAuthorized(
@@ -1758,7 +1917,7 @@ impl DernClient {
             )
             .into());
         }
-        Ok(())
+        Ok(engine)
     }
 
     async fn wipe_local_account(&self, did: &str) -> Result<()> {
@@ -1785,6 +1944,11 @@ impl DernClient {
                 let mut unlocked = self.unlocked.lock().await;
                 self.lock_generation.bump();
                 *unlocked = None;
+                self.reauth_tickets().clear();
+                // The wiped account's site list and override records go
+                // with it, as on any lock.
+                self.icon_cache().clear();
+                self.clear_autofill_overrides();
             }
             self.wipe_clipboard_on_lock().await;
         }
@@ -2133,6 +2297,12 @@ fn vault_summary(engine: &MobileEngine, vault: &VaultRef, view: &VaultView) -> V
 fn has_identity_for(contents: &KeyringContents, did: &str) -> bool {
     contents.profile(did).is_some_and(|p| p.identity.is_some())
         || contents.identity.as_ref().is_some_and(|id| id.did == did)
+}
+
+/// The error a ticket-authorised call returns when the active account
+/// changed after its ticket was spent.
+fn account_changed() -> DernError {
+    DernError::new("the active account changed during re-authentication; try again")
 }
 
 fn locked() -> DernError {

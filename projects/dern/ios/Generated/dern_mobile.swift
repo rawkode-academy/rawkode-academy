@@ -1047,6 +1047,15 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func changeProtection(current: Protection, protection: Protection) async throws 
     
     /**
+     * [`Self::change_protection`] authorised by `reauth`, a
+     * [`ReauthScope::ChangeProtection`] ticket, instead of the current
+     * passphrase or device key: the keyring is re-sealed from the
+     * protection this unlocked session holds. The presence key and the
+     * session policy stay sealed in it.
+     */
+    func changeProtectionWithReauth(reauth: ReauthTicket, protection: Protection) async throws 
+    
+    /**
      * This account's devices (active and revoked, with vouch lineage).
      */
     func devices() async throws  -> [DeviceSummary]
@@ -1115,6 +1124,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * (`wipe_local = true`).
      */
     func purgePdsAndReset(confirmDid: String, protection: Protection, wipeLocal: Bool) async throws  -> PdsPurgeSummary
+    
+    /**
+     * [`Self::purge_pds_and_reset`] authorised by `reauth`, a
+     * [`ReauthScope::Purge`] ticket, instead of the unlock secret. The
+     * typed `confirm_did` is still checked.
+     */
+    func purgePdsAndResetWithReauth(confirmDid: String, reauth: ReauthTicket, wipeLocal: Bool) async throws  -> PdsPurgeSummary
     
     /**
      * Reuses a valid pending preview OAuth session for `confirm_did` (or runs
@@ -1267,6 +1283,27 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func copyItemField(vault: String, item: String, field: String) async throws  -> ClipboardStatus
     
     /**
+     * Copies field number `field` of custom section number `section` of
+     * the item `item` in `vault`, counted from 0 in the order `item`
+     * returns them. Rust reads the value, so the app never holds it, and a
+     * custom field is an open value: it is always copied as a secret. A
+     * passkey's private key is never copied, and a lock that lands while
+     * the copy runs fails it as [`Self::copy_item_field`] does.
+     * [`Self::copy_item_section_field_labelled`] also checks the position
+     * still holds the field the app showed.
+     */
+    func copyItemSectionField(vault: String, item: String, section: UInt32, field: UInt32) async throws  -> ClipboardStatus
+    
+    /**
+     * Copies custom field `field` of section `section`, as
+     * [`Self::copy_item_section_field`] does, only while that position
+     * still holds the field the app showed: section `section_title`, label
+     * `field_label`. A sync or a restore that moved the item's fields since
+     * the app read it fails the copy, rather than copying another value.
+     */
+    func copyItemSectionFieldLabelled(vault: String, item: String, section: UInt32, field: UInt32, sectionTitle: String, fieldLabel: String) async throws  -> ClipboardStatus
+    
+    /**
      * Copies a value that is not a secret, such as a URL or an account's
      * trust anchor. A live secret clip keeps its record, so its wipe still
      * runs; the sink then reports the clipboard as no longer Dern's.
@@ -1294,6 +1331,114 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func registerClipboardSink(sink: ClipboardSink) 
     
     /**
+     * Copies the field `field` (an id from [`DernClient::autofill_fields`])
+     * of the item `item` in `vault` for `target`, with the release rule of
+     * [`DernClient::autofill_fill_field`] and the clipboard policy of
+     * [`DernClient::copy_item_field`]: a secret value is copied only when
+     * the item's addresses fit the target, or after the user's
+     * `confirmation`, which is then recorded, and is written sensitive and
+     * wiped after Rust's TTL and on lock. The value never reaches the app,
+     * which shows the returned status. A lock that lands while it runs
+     * fails it with the locked error and copies nothing. Needs a
+     * registered [`crate::ClipboardSink`].
+     */
+    func autofillCopyField(vault: String, item: String, field: String, target: AutofillTarget?, confirmation: OverrideConfirmation?) async throws  -> ClipboardStatus
+    
+    /**
+     * The fields of the item `item` in `vault` the user can pick to fill
+     * or return by hand, without their values: a secret shows only a
+     * mask. A passkey's private key is never listed.
+     */
+    func autofillFields(vault: String, item: String) async throws  -> [FillFieldChoice]
+    
+    /**
+     * What may be filled from the item `item` in `vault` into `target`:
+     * a login's user name, password and current one-time code, a card's
+     * details or an identity's. The release is bound to the target: a
+     * login must fit it by the rules the suggestions used, a card needs a
+     * verified target (and `InsecurePage` for an `http` page), an
+     * identity needs a verified target; anything else needs the user's
+     * `confirmation`, which is then recorded. A lock while it runs fails
+     * it with the locked error.
+     */
+    func autofillFill(vault: String, item: String, target: AutofillTarget, confirmation: OverrideConfirmation?) async throws  -> FillCredential
+    
+    /**
+     * The value of the field `field` (an id from
+     * [`DernClient::autofill_fields`]) of the item `item`, to fill into or
+     * return to `target` (`None` when the caller is unknown, as for
+     * process-text from an app Android does not name). A one-time code
+     * field gives its current code. A secret value is released only when
+     * the item's addresses fit the target, or after the user's
+     * `confirmation` (`ManualFill`, or `ProcessText` for process-text),
+     * which is then recorded.
+     */
+    func autofillFillField(vault: String, item: String, field: String, target: AutofillTarget?, confirmation: OverrideConfirmation?) async throws  -> String
+    
+    /**
+     * The releases this process made on the user's confirmation for the
+     * active account since the last lock, newest last. They name items and
+     * targets, so they are read only while unlocked, never for another
+     * account, and dropped by every lock. Kept in memory; at most the last
+     * 100.
+     */
+    func autofillOverrides() async throws  -> [AutofillOverride]
+    
+    /**
+     * Saves `password`, which the user typed into another app or page and
+     * chose to keep, into the existing login `item` in `vault`, so the
+     * save sheet never reads the item: its one-time code, notes, sections,
+     * tags and addresses are kept. A non-blank `username` replaces the
+     * login's user name (its `username`, `email` or `user` field, else a
+     * new `username`), and a non-blank `url` fills the `url` field only
+     * when the login has none. Only a `#Login` is updated. The write is
+     * queued like any offline edit.
+     */
+    func autofillUpdateLogin(vault: String, item: String, username: String?, password: String, url: String?) async throws 
+    
+    /**
+     * Pins the login `item` in `vault` to the app `package` signed by
+     * `cert_sha256`, after the user confirmed filling it there: adds an
+     * `androidapp://<package>?sha256=<cert>` binding, so the login then
+     * fits that app and no other that reuses the package name. Only a
+     * login that names the app through an unpinned binding can be pinned;
+     * one already pinned to it is left as it is. The write is queued like
+     * any offline edit.
+     */
+    func pinAppBinding(vault: String, item: String, package: String, certSha256: String) async throws 
+    
+    /**
+     * The current one-time code of the item `item` in `vault`, from its
+     * `totp` field or its first custom field of kind `totp`. The TOTP
+     * secret never leaves Rust. A lock while it runs fails it.
+     */
+    func totpCode(vault: String, item: String) async throws  -> TotpCode
+    
+    /**
+     * Turns website icons on or off and seals the choice in the keyring.
+     * Needs the app unlocked. With icons on, the host of an item's first
+     * public `https` URL binding is sent to the icon service, along with
+     * this device's address; turning them off drops every cached icon.
+     */
+    func setWebsiteIconsEnabled(enabled: Bool) async throws 
+    
+    /**
+     * The website icon of the item `item` in `vault`, as image bytes (PNG,
+     * JPEG, GIF, WebP or ICO, at most 256 KiB), or `None`: when icons are
+     * off (nothing is fetched then), when the item has no public `https`
+     * URL binding, or when the service has no icon. Only the item's URL
+     * bindings are used, never its other fields, and the item's own host
+     * is never contacted.
+     */
+    func websiteIcon(vault: String, item: String) async throws  -> Data?
+    
+    /**
+     * Whether the user opted in to website icons. Off by default, and on
+     * a keyring written before the opt-in existed. Needs the app unlocked.
+     */
+    func websiteIconsEnabled() async throws  -> Bool
+    
+    /**
      * Parses an import payload in memory and applies it into Dern vaults,
      * creating missing vaults and uploading passkeys and encrypted attachments.
      */
@@ -1310,6 +1455,12 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func exportDernBackup(protection: Protection, backupPassword: String) async throws  -> Data
     
     /**
+     * [`Self::export_dern_backup`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
+     */
+    func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String) async throws  -> Data
+    
+    /**
      * Exports all readable items as unencrypted `csv` or `json`, requiring
      * fresh local keyring re-authentication (`protection`) and explicit
      * plaintext risk acknowledgement.
@@ -1320,6 +1471,16 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * `exact_csv` is ignored for `json`.
      */
     func exportPlaintextReauth(format: String, protection: Protection, acknowledgedRisk: Bool, exactCsv: Bool) async throws  -> PlaintextExportResult
+    
+    /**
+     * [`Self::export_plaintext_reauth`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+     * user's risk acknowledgement ([`Self::begin_reauth`] with
+     * `acknowledged_risk`), instead of the unlock secret and a separate
+     * acknowledgement flag. A ticket without the acknowledgement is
+     * refused and spent.
+     */
+    func exportPlaintextWithReauth(format: String, reauth: ReauthTicket, exactCsv: Bool) async throws  -> PlaintextExportResult
     
     /**
      * Parses an import payload in memory and builds a dry-run preview against
@@ -1505,10 +1666,65 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func assertPasskey(params: PasskeyAssertionParams) async throws  -> PasskeyAssertionResult
     
     /**
+     * [`DernClient::assert_passkey`] for `caller`: the origin is derived
+     * in Rust from the verified caller, and `params.origin` is ignored. A
+     * caller that may not act for `params.rp_id` is refused before
+     * anything is signed. `params.user_verified` is the client's word, so
+     * once the keyring holds a presence key a `true` is refused: user
+     * verification must then come through
+     * [`DernClient::assert_passkey_for_caller_with_presence`].
+     */
+    func assertPasskeyForCaller(params: PasskeyAssertionParams, caller: CallerInfo) async throws  -> PasskeyAssertionResult
+    
+    /**
+     * [`DernClient::assert_passkey_for_caller`] with the user-verified flag
+     * taken from a proof, as [`DernClient::assert_passkey_with_presence`]
+     * takes it: the origin comes from `caller` and user verification from
+     * `presence_signature`, so neither is the client's word.
+     */
+    func assertPasskeyForCallerWithPresence(params: PasskeyAssertionParams, caller: CallerInfo, presenceSignature: Data?) async throws  -> PasskeyAssertionResult
+    
+    /**
+     * [`Self::assert_passkey`] with the user-verified flag taken from a
+     * proof instead of the caller's word: `presence_signature` is the
+     * enrolled presence key's signature over
+     * [`crate::passkey_user_verification_message`] of
+     * `params.client_data_hash_b64`, made after a fresh biometric or
+     * device-credential check. With a valid signature the assertion is
+     * user-verified; with none it is not, whatever `params.user_verified`
+     * says; an invalid signature, or one without a client data hash, fails
+     * the call rather than quietly asserting without verification.
+     */
+    func assertPasskeyWithPresence(params: PasskeyAssertionParams, presenceSignature: Data?) async throws  -> PasskeyAssertionResult
+    
+    /**
      * Creates a new `WebAuthn` passkey in `params.vault` (either as a standalone
      * `#Passkey` item or attached to `params.attach_to_login`).
      */
     func createPasskey(params: PasskeyCreateParams) async throws  -> PasskeyCreatedResult
+    
+    /**
+     * [`DernClient::create_passkey`] for `caller`: the origin is derived
+     * in Rust from the verified caller, and `params.origin` is ignored. A
+     * caller that may not act for `params.rp_id` is refused before
+     * anything is created. `params.user_verified` is the client's word, so
+     * once the keyring holds a presence key a `true` is refused: user
+     * verification must then come through
+     * [`DernClient::create_passkey_for_caller_with_presence`].
+     */
+    func createPasskeyForCaller(params: PasskeyCreateParams, caller: CallerInfo) async throws  -> PasskeyCreatedResult
+    
+    /**
+     * [`DernClient::create_passkey_for_caller`] with the user-verified flag
+     * taken from a proof instead of `params.user_verified`:
+     * `presence_signature` is the enrolled presence key's signature over
+     * [`crate::passkey_registration_verification_message`] of
+     * `params.challenge_b64`, made after a fresh biometric or
+     * device-credential check. With a valid signature the registration is
+     * user-verified; with none it is not; an invalid signature fails the
+     * call before anything is created. The origin comes from `caller`.
+     */
+    func createPasskeyForCallerWithPresence(params: PasskeyCreateParams, caller: CallerInfo, presenceSignature: Data?) async throws  -> PasskeyCreatedResult
     
     /**
      * Deletes a standalone `#Passkey` item (or detaches an attached passkey
@@ -1517,12 +1733,27 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func deletePasskey(vault: String, itemNameOrId: String, credentialIdB64: String?) async throws 
     
     /**
+     * [`Self::delete_passkey`] that needs `reauth`, a
+     * [`crate::ReauthScope::DeletePasskey`] ticket, spent before anything
+     * is deleted.
+     */
+    func deletePasskeyWithReauth(vault: String, itemNameOrId: String, credentialIdB64: String?, reauth: ReauthTicket) async throws 
+    
+    /**
      * Exports passkey credentials from `vault` (or all vaults when `None`) as
      * a FIDO Alliance Credential Exchange Format (CXF) JSON document, requiring
      * fresh local keyring re-authentication (`protection`) and explicit risk
      * acknowledgement.
      */
     func exportPasskeysCxf(vault: String?, protection: Protection, acknowledgedRisk: Bool) async throws  -> String
+    
+    /**
+     * [`Self::export_passkeys_cxf`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+     * user's risk acknowledgement, instead of the unlock secret and a
+     * separate acknowledgement flag.
+     */
+    func exportPasskeysCxfWithReauth(vault: String?, reauth: ReauthTicket) async throws  -> String
     
     /**
      * Imports passkey credentials from a FIDO Alliance CXF JSON document into
@@ -1536,6 +1767,60 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * key material.
      */
     func listPasskeys(vault: String?, rpId: String?) async throws  -> [PasskeySummary]
+    
+    /**
+     * Issues a challenge for `scope` on the active account. Needs the app
+     * unlocked. For a plaintext or CXF export, show the risk warning first
+     * and pass `acknowledged_risk = true`: the acknowledgement belongs to
+     * the ticket and cannot be added later. Only [`ReauthScope::Export`]
+     * takes one.
+     */
+    func beginReauth(scope: ReauthScope, acknowledgedRisk: Bool) async throws  -> ReauthChallenge
+    
+    /**
+     * Answers the challenge `nonce` with `proof` and returns the ticket.
+     * A passphrase must open the keyring and counts against the
+     * wrong-secret limit; a presence signature must verify over the
+     * challenge's signed message with the enrolled presence key. A failed
+     * proof spends the challenge: begin again.
+     */
+    func completeReauth(nonce: Data, proof: ReauthProof) async throws  -> ReauthTicket
+    
+    /**
+     * Seals `public_key`, the public half of this device's presence key
+     * (an X.509 `SubjectPublicKeyInfo` or a SEC1 point), in the keyring,
+     * replacing any earlier one. Needs the app unlocked and the `current`
+     * passphrase or device key, which must open the keyring (and counts
+     * against the wrong-secret limit when it is a passphrase), so being
+     * unlocked alone never lets anyone enrol a key. Call it at set-up, and
+     * whenever the platform invalidated the old key.
+     */
+    func enrolPresenceKey(current: Protection, publicKey: Data) async throws 
+    
+    /**
+     * Whether the keyring holds a presence key. Needs the app unlocked.
+     */
+    func presenceKeyEnrolled() async throws  -> Bool
+    
+    /**
+     * Whether the keyring's presence key is `public_key` (an X.509
+     * `SubjectPublicKeyInfo` or a SEC1 point). `false` when it holds no
+     * key or another one: the platform made a new key that was never
+     * enrolled, and its signatures would be refused until it is. A
+     * malformed key is refused. Needs the app unlocked.
+     */
+    func presenceKeyEnrolledIs(publicKey: Data) async throws  -> Bool
+    
+    /**
+     * Unlocks like [`DernClient::unlock_from`] and, with the same secret,
+     * seals `public_key` as this device's presence key when the keyring
+     * holds no key or another one. This is how a keyring sealed before
+     * presence keys existed enrols one, on its first unlock after the
+     * upgrade. A malformed key is refused before anything is opened; if
+     * sealing the key fails after the unlock, the client locks again and
+     * the call fails.
+     */
+    func unlockEnrollingPresenceKey(protection: Protection, origin: UnlockOrigin, publicKey: Data) async throws  -> AccountInfo
     
     /**
      * The main app went to the background. With the default grace of 0
@@ -1609,6 +1894,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?) async throws  -> SessionPolicy
     
     /**
+     * [`Self::set_session_policy`] with loosening authorised by `reauth`,
+     * a [`crate::ReauthScope::LoosenPolicy`] ticket, instead of the unlock
+     * secret. Tightening needs none, and a ticket passed with it is left
+     * unspent.
+     */
+    func setSessionPolicyWithReauth(policy: SessionPolicy, reauth: ReauthTicket?) async throws  -> SessionPolicy
+    
+    /**
      * The system is about to sleep. Always locks, whatever the policy and
      * whichever constructor made the client.
      */
@@ -1623,6 +1916,20 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func unlockFrom(protection: Protection, origin: UnlockOrigin) async throws  -> AccountInfo
     
     /**
+     * Recovers the secret from `shares` (`dern-share:...` texts, from this
+     * app, another Dern client or the Flutter app). Every share is checked:
+     * its digest, that all come from one split, that extra shares lie on
+     * the same polynomial and the salted commitment.
+     */
+    func shamirCombine(shares: [String]) async throws  -> ShamirSecretInfo
+    
+    /**
+     * Splits `secret` (UTF-8 text) into `total` shares, any `threshold` of
+     * which recover it (`2 <= threshold <= total <= 16`).
+     */
+    func shamirSplit(secret: String, threshold: UInt32, total: UInt32) async throws  -> ShamirSplitInfo
+    
+    /**
      * Adds a device to this account, vouched for by this phone, so no
      * recovery credential is needed. Uses `ticket` if the user scanned one from
      * the new device (`dern device join` shows one), or else shows a
@@ -1630,6 +1937,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * revokes the device it added.
      */
     func addDevice(ticket: String?, listener: SponsorListener) async throws  -> DeviceSummary
+    
+    /**
+     * [`Self::add_device`] that needs `reauth`, a
+     * [`crate::ReauthScope::AddDevice`] ticket, spent before any ticket is
+     * shown or the pairing mailbox is opened.
+     */
+    func addDeviceWithReauth(reauth: ReauthTicket, ticket: String?, listener: SponsorListener) async throws  -> DeviceSummary
     
     /**
      * Resolves a handle or DID and fetches the fingerprint it publishes,
@@ -1649,6 +1963,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * nothing, if the account publishes a different key now.
      */
     func confirmAccount(did: String, fingerprint: String) async throws 
+    
+    /**
+     * [`Self::confirm_account`] that needs `reauth`, a
+     * [`crate::ReauthScope::ConfirmAccount`] ticket, spent before anything
+     * is pinned.
+     */
+    func confirmAccountWithReauth(did: String, fingerprint: String, reauth: ReauthTicket) async throws 
     
     /**
      * Creates a vault. A personal vault can never be shared. New vaults
@@ -1682,11 +2003,26 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func shareItem(vault: String, name: String, did: String, role: String, expiresIn: UInt64?) async throws  -> ShareInvite
     
     /**
+     * [`Self::share_item`] that needs `reauth`, a
+     * [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+     * role, as [`Self::share_vault_with_reauth`] does.
+     */
+    func shareItemWithReauth(vault: String, name: String, did: String, role: String, expiresIn: UInt64?, reauth: ReauthTicket?) async throws  -> ShareInvite
+    
+    /**
      * Shares a vault with a confirmed account as `role` (`reader`,
      * `writer` or `owner`), until `expires_in` seconds from now if given.
      * Lowering an existing role rotates the vault's key.
      */
     func shareVault(vault: String, did: String, role: String, expiresIn: UInt64?) async throws  -> ShareInvite
+    
+    /**
+     * [`Self::share_vault`] that needs `reauth`, a
+     * [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+     * role; other roles need none, and a ticket passed with one is left
+     * unspent.
+     */
+    func shareVaultWithReauth(vault: String, did: String, role: String, expiresIn: UInt64?, reauth: ReauthTicket?) async throws  -> ShareInvite
     
     /**
      * Removes members whose time is up, rotating the key if anyone was
@@ -1699,6 +2035,15 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * epoch. Items they could read are flagged for rotation at source.
      */
     func unshareVault(vault: String, did: String) async throws  -> UInt64
+    
+    /**
+     * Whether the `#SshKey` item `item` in `vault` holds a usable keypair:
+     * its `privateKey` must sign for its `publicKey`. Rust reads the key, so
+     * the app never holds it to ask; the answer carries no key material.
+     * Any other item type is [`SshKeyCheck::NotChecked`]. A lock that
+     * lands while it runs fails it with the locked error.
+     */
+    func checkSshKey(vault: String, item: String) async throws  -> SshKeyCheck
     
     /**
      * Permanently clears all locally recorded generator history.
@@ -1719,6 +2064,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func generateSecret(params: GeneratorParams, domain: String?, recordInHistory: Bool) async throws  -> GeneratedSecretInfo
     
     /**
+     * Generates an `OpenSSH` keypair of `algorithm`: the private key PEM as
+     * `value`, the public key line as `public_value` and its `SHA256:`
+     * fingerprint, recorded in generator history like
+     * [`Self::generate_secret`] (kind `sshKey`).
+     */
+    func generateSshKey(algorithm: SshKeyAlgorithm, comment: String, domain: String?, recordInHistory: Bool) async throws  -> GeneratedSecretInfo
+    
+    /**
      * Lists locally generated secrets from encrypted Turso history (newest
      * first, auto-pruned past 30 days).
      */
@@ -1735,6 +2088,31 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * sessions, optionally running privacy-preserving k-Anonymity HIBP checks.
      */
     func runWatchtower(checkBreaches: Bool, includeArchived: Bool) async throws  -> WatchtowerReportInfo
+    
+    /**
+     * Runs Watchtower as [`Self::run_watchtower`] does, with the breach
+     * check this device's sealed choice allows: off unless the user turned
+     * it on with [`Self::set_watchtower_breach_check_enabled`]. Native
+     * clients call this, so no client flag can send a hash prefix the user
+     * did not agree to.
+     */
+    func runWatchtowerAudit(includeArchived: Bool) async throws  -> WatchtowerReportInfo
+    
+    /**
+     * Turns Watchtower's online breach check on or off for this device and
+     * seals the choice in the keyring. Needs the app unlocked. With the
+     * check on, [`Self::run_watchtower_audit`] sends the first five hex
+     * characters of each audited password's SHA-1, and this device's
+     * address, to Have I Been Pwned.
+     */
+    func setWatchtowerBreachCheckEnabled(enabled: Bool) async throws 
+    
+    /**
+     * Whether Watchtower's online breach check is on for this device: the
+     * user's sealed choice, or `dern-session`'s default (off) until they
+     * choose. Needs the app unlocked.
+     */
+    func watchtowerBreachCheckEnabled() async throws  -> Bool
     
 }
 /**
@@ -1894,6 +2272,29 @@ open func changeProtection(current: Protection, protection: Protection)async thr
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_change_protection(
                         self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(current),FfiConverterTypeProtection_lower(protection)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::change_protection`] authorised by `reauth`, a
+     * [`ReauthScope::ChangeProtection`] ticket, instead of the current
+     * passphrase or device key: the keyring is re-sealed from the
+     * protection this unlocked session holds. The presence key and the
+     * session policy stay sealed in it.
+     */
+open func changeProtectionWithReauth(reauth: ReauthTicket, protection: Protection)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_change_protection_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterTypeProtection_lower(protection)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_void,
@@ -2105,6 +2506,27 @@ open func purgePdsAndReset(confirmDid: String, protection: Protection, wipeLocal
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_purge_pds_and_reset(
                         self.uniffiCloneHandle(),FfiConverterString.lower(confirmDid),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(wipeLocal)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePdsPurgeSummary_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::purge_pds_and_reset`] authorised by `reauth`, a
+     * [`ReauthScope::Purge`] ticket, instead of the unlock secret. The
+     * typed `confirm_did` is still checked.
+     */
+open func purgePdsAndResetWithReauth(confirmDid: String, reauth: ReauthTicket, wipeLocal: Bool)async throws  -> PdsPurgeSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_purge_pds_and_reset_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(confirmDid),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterBool.lower(wipeLocal)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -2591,6 +3013,55 @@ open func copyItemField(vault: String, item: String, field: String)async throws 
 }
     
     /**
+     * Copies field number `field` of custom section number `section` of
+     * the item `item` in `vault`, counted from 0 in the order `item`
+     * returns them. Rust reads the value, so the app never holds it, and a
+     * custom field is an open value: it is always copied as a secret. A
+     * passkey's private key is never copied, and a lock that lands while
+     * the copy runs fails it as [`Self::copy_item_field`] does.
+     * [`Self::copy_item_section_field_labelled`] also checks the position
+     * still holds the field the app showed.
+     */
+open func copyItemSectionField(vault: String, item: String, section: UInt32, field: UInt32)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_copy_item_section_field(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterUInt32.lower(section),FfiConverterUInt32.lower(field)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Copies custom field `field` of section `section`, as
+     * [`Self::copy_item_section_field`] does, only while that position
+     * still holds the field the app showed: section `section_title`, label
+     * `field_label`. A sync or a restore that moved the item's fields since
+     * the app read it fails the copy, rather than copying another value.
+     */
+open func copyItemSectionFieldLabelled(vault: String, item: String, section: UInt32, field: UInt32, sectionTitle: String, fieldLabel: String)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_copy_item_section_field_labelled(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterUInt32.lower(section),FfiConverterUInt32.lower(field),FfiConverterString.lower(sectionTitle),FfiConverterString.lower(fieldLabel)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Copies a value that is not a secret, such as a URL or an account's
      * trust anchor. A live secret clip keeps its record, so its wipe still
      * runs; the sink then reports the clipboard as no longer Dern's.
@@ -2668,6 +3139,268 @@ open func registerClipboardSink(sink: ClipboardSink)  {try! rustCall() {
 }
     
     /**
+     * Copies the field `field` (an id from [`DernClient::autofill_fields`])
+     * of the item `item` in `vault` for `target`, with the release rule of
+     * [`DernClient::autofill_fill_field`] and the clipboard policy of
+     * [`DernClient::copy_item_field`]: a secret value is copied only when
+     * the item's addresses fit the target, or after the user's
+     * `confirmation`, which is then recorded, and is written sensitive and
+     * wiped after Rust's TTL and on lock. The value never reaches the app,
+     * which shows the returned status. A lock that lands while it runs
+     * fails it with the locked error and copies nothing. Needs a
+     * registered [`crate::ClipboardSink`].
+     */
+open func autofillCopyField(vault: String, item: String, field: String, target: AutofillTarget?, confirmation: OverrideConfirmation?)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_copy_field(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterString.lower(field),FfiConverterOptionTypeAutofillTarget.lower(target),FfiConverterOptionTypeOverrideConfirmation.lower(confirmation)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The fields of the item `item` in `vault` the user can pick to fill
+     * or return by hand, without their values: a secret shows only a
+     * mask. A passkey's private key is never listed.
+     */
+open func autofillFields(vault: String, item: String)async throws  -> [FillFieldChoice]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_fields(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeFillFieldChoice.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * What may be filled from the item `item` in `vault` into `target`:
+     * a login's user name, password and current one-time code, a card's
+     * details or an identity's. The release is bound to the target: a
+     * login must fit it by the rules the suggestions used, a card needs a
+     * verified target (and `InsecurePage` for an `http` page), an
+     * identity needs a verified target; anything else needs the user's
+     * `confirmation`, which is then recorded. A lock while it runs fails
+     * it with the locked error.
+     */
+open func autofillFill(vault: String, item: String, target: AutofillTarget, confirmation: OverrideConfirmation?)async throws  -> FillCredential  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_fill(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterTypeAutofillTarget_lower(target),FfiConverterOptionTypeOverrideConfirmation.lower(confirmation)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFillCredential_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The value of the field `field` (an id from
+     * [`DernClient::autofill_fields`]) of the item `item`, to fill into or
+     * return to `target` (`None` when the caller is unknown, as for
+     * process-text from an app Android does not name). A one-time code
+     * field gives its current code. A secret value is released only when
+     * the item's addresses fit the target, or after the user's
+     * `confirmation` (`ManualFill`, or `ProcessText` for process-text),
+     * which is then recorded.
+     */
+open func autofillFillField(vault: String, item: String, field: String, target: AutofillTarget?, confirmation: OverrideConfirmation?)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_fill_field(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterString.lower(field),FfiConverterOptionTypeAutofillTarget.lower(target),FfiConverterOptionTypeOverrideConfirmation.lower(confirmation)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The releases this process made on the user's confirmation for the
+     * active account since the last lock, newest last. They name items and
+     * targets, so they are read only while unlocked, never for another
+     * account, and dropped by every lock. Kept in memory; at most the last
+     * 100.
+     */
+open func autofillOverrides()async throws  -> [AutofillOverride]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_overrides(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeAutofillOverride.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Saves `password`, which the user typed into another app or page and
+     * chose to keep, into the existing login `item` in `vault`, so the
+     * save sheet never reads the item: its one-time code, notes, sections,
+     * tags and addresses are kept. A non-blank `username` replaces the
+     * login's user name (its `username`, `email` or `user` field, else a
+     * new `username`), and a non-blank `url` fills the `url` field only
+     * when the login has none. Only a `#Login` is updated. The write is
+     * queued like any offline edit.
+     */
+open func autofillUpdateLogin(vault: String, item: String, username: String?, password: String, url: String?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_update_login(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterOptionString.lower(username),FfiConverterString.lower(password),FfiConverterOptionString.lower(url)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Pins the login `item` in `vault` to the app `package` signed by
+     * `cert_sha256`, after the user confirmed filling it there: adds an
+     * `androidapp://<package>?sha256=<cert>` binding, so the login then
+     * fits that app and no other that reuses the package name. Only a
+     * login that names the app through an unpinned binding can be pinned;
+     * one already pinned to it is left as it is. The write is queued like
+     * any offline edit.
+     */
+open func pinAppBinding(vault: String, item: String, package: String, certSha256: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_pin_app_binding(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterString.lower(package),FfiConverterString.lower(certSha256)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The current one-time code of the item `item` in `vault`, from its
+     * `totp` field or its first custom field of kind `totp`. The TOTP
+     * secret never leaves Rust. A lock while it runs fails it.
+     */
+open func totpCode(vault: String, item: String)async throws  -> TotpCode  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_totp_code(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeTotpCode_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Turns website icons on or off and seals the choice in the keyring.
+     * Needs the app unlocked. With icons on, the host of an item's first
+     * public `https` URL binding is sent to the icon service, along with
+     * this device's address; turning them off drops every cached icon.
+     */
+open func setWebsiteIconsEnabled(enabled: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_set_website_icons_enabled(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(enabled)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The website icon of the item `item` in `vault`, as image bytes (PNG,
+     * JPEG, GIF, WebP or ICO, at most 256 KiB), or `None`: when icons are
+     * off (nothing is fetched then), when the item has no public `https`
+     * URL binding, or when the service has no icon. Only the item's URL
+     * bindings are used, never its other fields, and the item's own host
+     * is never contacted.
+     */
+open func websiteIcon(vault: String, item: String)async throws  -> Data?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_website_icon(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionData.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether the user opted in to website icons. Off by default, and on
+     * a keyring written before the opt-in existed. Needs the app unlocked.
+     */
+open func websiteIconsEnabled()async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_website_icons_enabled(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Parses an import payload in memory and applies it into Dern vaults,
      * creating missing vaults and uploading passkeys and encrypted attachments.
      */
@@ -2712,6 +3445,26 @@ open func exportDernBackup(protection: Protection, backupPassword: String)async 
 }
     
     /**
+     * [`Self::export_dern_backup`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
+     */
+open func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_export_dern_backup_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterString.lower(backupPassword)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Exports all readable items as unencrypted `csv` or `json`, requiring
      * fresh local keyring re-authentication (`protection`) and explicit
      * plaintext risk acknowledgement.
@@ -2727,6 +3480,30 @@ open func exportPlaintextReauth(format: String, protection: Protection, acknowle
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_export_plaintext_reauth(
                         self.uniffiCloneHandle(),FfiConverterString.lower(format),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(acknowledgedRisk),FfiConverterBool.lower(exactCsv)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePlaintextExportResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::export_plaintext_reauth`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+     * user's risk acknowledgement ([`Self::begin_reauth`] with
+     * `acknowledged_risk`), instead of the unlock secret and a separate
+     * acknowledgement flag. A ticket without the acknowledgement is
+     * refused and spent.
+     */
+open func exportPlaintextWithReauth(format: String, reauth: ReauthTicket, exactCsv: Bool = false)async throws  -> PlaintextExportResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_export_plaintext_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(format),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterBool.lower(exactCsv)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -3378,6 +4155,80 @@ open func assertPasskey(params: PasskeyAssertionParams)async throws  -> PasskeyA
 }
     
     /**
+     * [`DernClient::assert_passkey`] for `caller`: the origin is derived
+     * in Rust from the verified caller, and `params.origin` is ignored. A
+     * caller that may not act for `params.rp_id` is refused before
+     * anything is signed. `params.user_verified` is the client's word, so
+     * once the keyring holds a presence key a `true` is refused: user
+     * verification must then come through
+     * [`DernClient::assert_passkey_for_caller_with_presence`].
+     */
+open func assertPasskeyForCaller(params: PasskeyAssertionParams, caller: CallerInfo)async throws  -> PasskeyAssertionResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_assert_passkey_for_caller(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyAssertionParams_lower(params),FfiConverterTypeCallerInfo_lower(caller)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyAssertionResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`DernClient::assert_passkey_for_caller`] with the user-verified flag
+     * taken from a proof, as [`DernClient::assert_passkey_with_presence`]
+     * takes it: the origin comes from `caller` and user verification from
+     * `presence_signature`, so neither is the client's word.
+     */
+open func assertPasskeyForCallerWithPresence(params: PasskeyAssertionParams, caller: CallerInfo, presenceSignature: Data?)async throws  -> PasskeyAssertionResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_assert_passkey_for_caller_with_presence(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyAssertionParams_lower(params),FfiConverterTypeCallerInfo_lower(caller),FfiConverterOptionData.lower(presenceSignature)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyAssertionResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::assert_passkey`] with the user-verified flag taken from a
+     * proof instead of the caller's word: `presence_signature` is the
+     * enrolled presence key's signature over
+     * [`crate::passkey_user_verification_message`] of
+     * `params.client_data_hash_b64`, made after a fresh biometric or
+     * device-credential check. With a valid signature the assertion is
+     * user-verified; with none it is not, whatever `params.user_verified`
+     * says; an invalid signature, or one without a client data hash, fails
+     * the call rather than quietly asserting without verification.
+     */
+open func assertPasskeyWithPresence(params: PasskeyAssertionParams, presenceSignature: Data?)async throws  -> PasskeyAssertionResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_assert_passkey_with_presence(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyAssertionParams_lower(params),FfiConverterOptionData.lower(presenceSignature)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyAssertionResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Creates a new `WebAuthn` passkey in `params.vault` (either as a standalone
      * `#Passkey` item or attached to `params.attach_to_login`).
      */
@@ -3387,6 +4238,57 @@ open func createPasskey(params: PasskeyCreateParams)async throws  -> PasskeyCrea
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_create_passkey(
                         self.uniffiCloneHandle(),FfiConverterTypePasskeyCreateParams_lower(params)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyCreatedResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`DernClient::create_passkey`] for `caller`: the origin is derived
+     * in Rust from the verified caller, and `params.origin` is ignored. A
+     * caller that may not act for `params.rp_id` is refused before
+     * anything is created. `params.user_verified` is the client's word, so
+     * once the keyring holds a presence key a `true` is refused: user
+     * verification must then come through
+     * [`DernClient::create_passkey_for_caller_with_presence`].
+     */
+open func createPasskeyForCaller(params: PasskeyCreateParams, caller: CallerInfo)async throws  -> PasskeyCreatedResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_create_passkey_for_caller(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyCreateParams_lower(params),FfiConverterTypeCallerInfo_lower(caller)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyCreatedResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`DernClient::create_passkey_for_caller`] with the user-verified flag
+     * taken from a proof instead of `params.user_verified`:
+     * `presence_signature` is the enrolled presence key's signature over
+     * [`crate::passkey_registration_verification_message`] of
+     * `params.challenge_b64`, made after a fresh biometric or
+     * device-credential check. With a valid signature the registration is
+     * user-verified; with none it is not; an invalid signature fails the
+     * call before anything is created. The origin comes from `caller`.
+     */
+open func createPasskeyForCallerWithPresence(params: PasskeyCreateParams, caller: CallerInfo, presenceSignature: Data?)async throws  -> PasskeyCreatedResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_create_passkey_for_caller_with_presence(
+                        self.uniffiCloneHandle(),FfiConverterTypePasskeyCreateParams_lower(params),FfiConverterTypeCallerInfo_lower(caller),FfiConverterOptionData.lower(presenceSignature)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -3418,6 +4320,27 @@ open func deletePasskey(vault: String, itemNameOrId: String, credentialIdB64: St
 }
     
     /**
+     * [`Self::delete_passkey`] that needs `reauth`, a
+     * [`crate::ReauthScope::DeletePasskey`] ticket, spent before anything
+     * is deleted.
+     */
+open func deletePasskeyWithReauth(vault: String, itemNameOrId: String, credentialIdB64: String?, reauth: ReauthTicket)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_delete_passkey_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(itemNameOrId),FfiConverterOptionString.lower(credentialIdB64),FfiConverterTypeReauthTicket_lower(reauth)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Exports passkey credentials from `vault` (or all vaults when `None`) as
      * a FIDO Alliance Credential Exchange Format (CXF) JSON document, requiring
      * fresh local keyring re-authentication (`protection`) and explicit risk
@@ -3429,6 +4352,28 @@ open func exportPasskeysCxf(vault: String?, protection: Protection, acknowledged
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_export_passkeys_cxf(
                         self.uniffiCloneHandle(),FfiConverterOptionString.lower(vault),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(acknowledgedRisk)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::export_passkeys_cxf`] authorised by `reauth`, an
+     * [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+     * user's risk acknowledgement, instead of the unlock secret and a
+     * separate acknowledgement flag.
+     */
+open func exportPasskeysCxfWithReauth(vault: String?, reauth: ReauthTicket)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_export_passkeys_cxf_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(vault),FfiConverterTypeReauthTicket_lower(reauth)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -3476,6 +4421,144 @@ open func listPasskeys(vault: String?, rpId: String?)async throws  -> [PasskeySu
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypePasskeySummary.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Issues a challenge for `scope` on the active account. Needs the app
+     * unlocked. For a plaintext or CXF export, show the risk warning first
+     * and pass `acknowledged_risk = true`: the acknowledgement belongs to
+     * the ticket and cannot be added later. Only [`ReauthScope::Export`]
+     * takes one.
+     */
+open func beginReauth(scope: ReauthScope, acknowledgedRisk: Bool = false)async throws  -> ReauthChallenge  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_begin_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeReauthScope_lower(scope),FfiConverterBool.lower(acknowledgedRisk)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeReauthChallenge_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Answers the challenge `nonce` with `proof` and returns the ticket.
+     * A passphrase must open the keyring and counts against the
+     * wrong-secret limit; a presence signature must verify over the
+     * challenge's signed message with the enrolled presence key. A failed
+     * proof spends the challenge: begin again.
+     */
+open func completeReauth(nonce: Data, proof: ReauthProof)async throws  -> ReauthTicket  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_complete_reauth(
+                        self.uniffiCloneHandle(),FfiConverterData.lower(nonce),FfiConverterTypeReauthProof_lower(proof)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeReauthTicket_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Seals `public_key`, the public half of this device's presence key
+     * (an X.509 `SubjectPublicKeyInfo` or a SEC1 point), in the keyring,
+     * replacing any earlier one. Needs the app unlocked and the `current`
+     * passphrase or device key, which must open the keyring (and counts
+     * against the wrong-secret limit when it is a passphrase), so being
+     * unlocked alone never lets anyone enrol a key. Call it at set-up, and
+     * whenever the platform invalidated the old key.
+     */
+open func enrolPresenceKey(current: Protection, publicKey: Data)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_enrol_presence_key(
+                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(current),FfiConverterData.lower(publicKey)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether the keyring holds a presence key. Needs the app unlocked.
+     */
+open func presenceKeyEnrolled()async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_presence_key_enrolled(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether the keyring's presence key is `public_key` (an X.509
+     * `SubjectPublicKeyInfo` or a SEC1 point). `false` when it holds no
+     * key or another one: the platform made a new key that was never
+     * enrolled, and its signatures would be refused until it is. A
+     * malformed key is refused. Needs the app unlocked.
+     */
+open func presenceKeyEnrolledIs(publicKey: Data)async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_presence_key_enrolled_is(
+                        self.uniffiCloneHandle(),FfiConverterData.lower(publicKey)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Unlocks like [`DernClient::unlock_from`] and, with the same secret,
+     * seals `public_key` as this device's presence key when the keyring
+     * holds no key or another one. This is how a keyring sealed before
+     * presence keys existed enrols one, on its first unlock after the
+     * upgrade. A malformed key is refused before anything is opened; if
+     * sealing the key fails after the unlock, the client locks again and
+     * the call fails.
+     */
+open func unlockEnrollingPresenceKey(protection: Protection, origin: UnlockOrigin, publicKey: Data)async throws  -> AccountInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_unlock_enrolling_presence_key(
+                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(protection),FfiConverterTypeUnlockOrigin_lower(origin),FfiConverterData.lower(publicKey)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeAccountInfo_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -3684,6 +4767,28 @@ open func setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?)
 }
     
     /**
+     * [`Self::set_session_policy`] with loosening authorised by `reauth`,
+     * a [`crate::ReauthScope::LoosenPolicy`] ticket, instead of the unlock
+     * secret. Tightening needs none, and a ticket passed with it is left
+     * unspent.
+     */
+open func setSessionPolicyWithReauth(policy: SessionPolicy, reauth: ReauthTicket?)async throws  -> SessionPolicy  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_set_session_policy_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeSessionPolicy_lower(policy),FfiConverterOptionTypeReauthTicket.lower(reauth)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeSessionPolicy_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * The system is about to sleep. Always locks, whatever the policy and
      * whichever constructor made the client.
      */
@@ -3727,6 +4832,48 @@ open func unlockFrom(protection: Protection, origin: UnlockOrigin)async throws  
 }
     
     /**
+     * Recovers the secret from `shares` (`dern-share:...` texts, from this
+     * app, another Dern client or the Flutter app). Every share is checked:
+     * its digest, that all come from one split, that extra shares lie on
+     * the same polynomial and the salted commitment.
+     */
+open func shamirCombine(shares: [String])async throws  -> ShamirSecretInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_shamir_combine(
+                        self.uniffiCloneHandle(),FfiConverterSequenceString.lower(shares)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeShamirSecretInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Splits `secret` (UTF-8 text) into `total` shares, any `threshold` of
+     * which recover it (`2 <= threshold <= total <= 16`).
+     */
+open func shamirSplit(secret: String, threshold: UInt32, total: UInt32)async throws  -> ShamirSplitInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_shamir_split(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(secret),FfiConverterUInt32.lower(threshold),FfiConverterUInt32.lower(total)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeShamirSplitInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Adds a device to this account, vouched for by this phone, so no
      * recovery credential is needed. Uses `ticket` if the user scanned one from
      * the new device (`dern device join` shows one), or else shows a
@@ -3739,6 +4886,27 @@ open func addDevice(ticket: String?, listener: SponsorListener)async throws  -> 
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_add_device(
                         self.uniffiCloneHandle(),FfiConverterOptionString.lower(ticket),FfiConverterTypeSponsorListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeDeviceSummary_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::add_device`] that needs `reauth`, a
+     * [`crate::ReauthScope::AddDevice`] ticket, spent before any ticket is
+     * shown or the pairing mailbox is opened.
+     */
+open func addDeviceWithReauth(reauth: ReauthTicket, ticket: String?, listener: SponsorListener)async throws  -> DeviceSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_add_device_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterOptionString.lower(ticket),FfiConverterTypeSponsorListener_lower(listener)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -3800,6 +4968,27 @@ open func confirmAccount(did: String, fingerprint: String)async throws   {
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_confirm_account(
                         self.uniffiCloneHandle(),FfiConverterString.lower(did),FfiConverterString.lower(fingerprint)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::confirm_account`] that needs `reauth`, a
+     * [`crate::ReauthScope::ConfirmAccount`] ticket, spent before anything
+     * is pinned.
+     */
+open func confirmAccountWithReauth(did: String, fingerprint: String, reauth: ReauthTicket)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_confirm_account_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(did),FfiConverterString.lower(fingerprint),FfiConverterTypeReauthTicket_lower(reauth)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_void,
@@ -3912,6 +5101,27 @@ open func shareItem(vault: String, name: String, did: String, role: String, expi
 }
     
     /**
+     * [`Self::share_item`] that needs `reauth`, a
+     * [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+     * role, as [`Self::share_vault_with_reauth`] does.
+     */
+open func shareItemWithReauth(vault: String, name: String, did: String, role: String, expiresIn: UInt64?, reauth: ReauthTicket?)async throws  -> ShareInvite  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_share_item_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(name),FfiConverterString.lower(did),FfiConverterString.lower(role),FfiConverterOptionUInt64.lower(expiresIn),FfiConverterOptionTypeReauthTicket.lower(reauth)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeShareInvite_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Shares a vault with a confirmed account as `role` (`reader`,
      * `writer` or `owner`), until `expires_in` seconds from now if given.
      * Lowering an existing role rotates the vault's key.
@@ -3922,6 +5132,28 @@ open func shareVault(vault: String, did: String, role: String, expiresIn: UInt64
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_share_vault(
                         self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(did),FfiConverterString.lower(role),FfiConverterOptionUInt64.lower(expiresIn)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeShareInvite_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * [`Self::share_vault`] that needs `reauth`, a
+     * [`crate::ReauthScope::GrantOwner`] ticket, to grant the `owner`
+     * role; other roles need none, and a ticket passed with one is left
+     * unspent.
+     */
+open func shareVaultWithReauth(vault: String, did: String, role: String, expiresIn: UInt64?, reauth: ReauthTicket?)async throws  -> ShareInvite  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_share_vault_with_reauth(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(did),FfiConverterString.lower(role),FfiConverterOptionUInt64.lower(expiresIn),FfiConverterOptionTypeReauthTicket.lower(reauth)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -3968,6 +5200,29 @@ open func unshareVault(vault: String, did: String)async throws  -> UInt64  {
             completeFunc: ffi_dern_mobile_rust_future_complete_u64,
             freeFunc: ffi_dern_mobile_rust_future_free_u64,
             liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether the `#SshKey` item `item` in `vault` holds a usable keypair:
+     * its `privateKey` must sign for its `publicKey`. Rust reads the key, so
+     * the app never holds it to ask; the answer carries no key material.
+     * Any other item type is [`SshKeyCheck::NotChecked`]. A lock that
+     * lands while it runs fails it with the locked error.
+     */
+open func checkSshKey(vault: String, item: String)async throws  -> SshKeyCheck  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_check_ssh_key(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeSshKeyCheck_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -4033,6 +5288,28 @@ open func generateSecret(params: GeneratorParams, domain: String?, recordInHisto
 }
     
     /**
+     * Generates an `OpenSSH` keypair of `algorithm`: the private key PEM as
+     * `value`, the public key line as `public_value` and its `SHA256:`
+     * fingerprint, recorded in generator history like
+     * [`Self::generate_secret`] (kind `sshKey`).
+     */
+open func generateSshKey(algorithm: SshKeyAlgorithm, comment: String, domain: String?, recordInHistory: Bool)async throws  -> GeneratedSecretInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_generate_ssh_key(
+                        self.uniffiCloneHandle(),FfiConverterTypeSshKeyAlgorithm_lower(algorithm),FfiConverterString.lower(comment),FfiConverterOptionString.lower(domain),FfiConverterBool.lower(recordInHistory)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeGeneratedSecretInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Lists locally generated secrets from encrypted Turso history (newest
      * first, auto-pruned past 30 days).
      */
@@ -4082,6 +5359,73 @@ open func runWatchtower(checkBreaches: Bool, includeArchived: Bool)async throws 
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeWatchtowerReportInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Runs Watchtower as [`Self::run_watchtower`] does, with the breach
+     * check this device's sealed choice allows: off unless the user turned
+     * it on with [`Self::set_watchtower_breach_check_enabled`]. Native
+     * clients call this, so no client flag can send a hash prefix the user
+     * did not agree to.
+     */
+open func runWatchtowerAudit(includeArchived: Bool)async throws  -> WatchtowerReportInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_run_watchtower_audit(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(includeArchived)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeWatchtowerReportInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Turns Watchtower's online breach check on or off for this device and
+     * seals the choice in the keyring. Needs the app unlocked. With the
+     * check on, [`Self::run_watchtower_audit`] sends the first five hex
+     * characters of each audited password's SHA-1, and this device's
+     * address, to Have I Been Pwned.
+     */
+open func setWatchtowerBreachCheckEnabled(enabled: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_set_watchtower_breach_check_enabled(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(enabled)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether Watchtower's online breach check is on for this device: the
+     * user's sealed choice, or `dern-session`'s default (off) until they
+     * choose. Needs the app unlocked.
+     */
+open func watchtowerBreachCheckEnabled()async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_watchtower_breach_check_enabled(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -5825,6 +7169,226 @@ public func FfiConverterTypeAttachmentSummary_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * A release that relied on the user's confirmation.
+ */
+public struct AutofillOverride: Equatable, Hashable {
+    /**
+     * The vault the item was read from.
+     */
+    public var vault: String
+    /**
+     * The item's name.
+     */
+    public var item: String
+    /**
+     * The target as the user saw it: a page's origin, an app's package,
+     * or empty with no verified target.
+     */
+    public var target: String
+    /**
+     * The confirmation.
+     */
+    public var confirmation: OverrideConfirmation
+    /**
+     * When, in Unix seconds.
+     */
+    public var at: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The vault the item was read from.
+         */vault: String, 
+        /**
+         * The item's name.
+         */item: String, 
+        /**
+         * The target as the user saw it: a page's origin, an app's package,
+         * or empty with no verified target.
+         */target: String, 
+        /**
+         * The confirmation.
+         */confirmation: OverrideConfirmation, 
+        /**
+         * When, in Unix seconds.
+         */at: UInt64) {
+        self.vault = vault
+        self.item = item
+        self.target = target
+        self.confirmation = confirmation
+        self.at = at
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AutofillOverride: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAutofillOverride: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AutofillOverride {
+        return
+            try AutofillOverride(
+                vault: FfiConverterString.read(from: &buf), 
+                item: FfiConverterString.read(from: &buf), 
+                target: FfiConverterString.read(from: &buf), 
+                confirmation: FfiConverterTypeOverrideConfirmation.read(from: &buf), 
+                at: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AutofillOverride, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.vault, into: &buf)
+        FfiConverterString.write(value.item, into: &buf)
+        FfiConverterString.write(value.target, into: &buf)
+        FfiConverterTypeOverrideConfirmation.write(value.confirmation, into: &buf)
+        FfiConverterUInt64.write(value.at, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAutofillOverride_lift(_ buf: RustBuffer) throws -> AutofillOverride {
+    return try FfiConverterTypeAutofillOverride.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAutofillOverride_lower(_ value: AutofillOverride) -> RustBuffer {
+    return FfiConverterTypeAutofillOverride.lower(value)
+}
+
+
+/**
+ * Who asked for a secret, as the platform reported and verified it.
+ */
+public struct AutofillTarget: Equatable, Hashable {
+    /**
+     * The web page's domain (Android `ViewNode.webDomain`, or the origin
+     * a credential request named). Used only when the caller is a trusted
+     * browser; any other app that names a page is treated as itself.
+     */
+    public var webDomain: String?
+    /**
+     * The web page's scheme, `https` or `http`.
+     */
+    public var webScheme: String?
+    /**
+     * The calling app's package name.
+     */
+    public var appPackage: String?
+    /**
+     * The SHA-256 digests of the calling app's signing certificates, as
+     * the platform reported them.
+     */
+    public var appCertSha256s: [String]
+    /**
+     * Android's `Build.TYPE` (`user`, `userdebug` or `eng`): test-key
+     * browser signatures count only on `userdebug`.
+     */
+    public var androidBuildType: String?
+    /**
+     * On iOS, the service identifiers of the request. When any is given,
+     * the Android fields are ignored.
+     */
+    public var serviceIdentifiers: [ServiceIdentifier]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The web page's domain (Android `ViewNode.webDomain`, or the origin
+         * a credential request named). Used only when the caller is a trusted
+         * browser; any other app that names a page is treated as itself.
+         */webDomain: String?, 
+        /**
+         * The web page's scheme, `https` or `http`.
+         */webScheme: String?, 
+        /**
+         * The calling app's package name.
+         */appPackage: String?, 
+        /**
+         * The SHA-256 digests of the calling app's signing certificates, as
+         * the platform reported them.
+         */appCertSha256s: [String], 
+        /**
+         * Android's `Build.TYPE` (`user`, `userdebug` or `eng`): test-key
+         * browser signatures count only on `userdebug`.
+         */androidBuildType: String?, 
+        /**
+         * On iOS, the service identifiers of the request. When any is given,
+         * the Android fields are ignored.
+         */serviceIdentifiers: [ServiceIdentifier]) {
+        self.webDomain = webDomain
+        self.webScheme = webScheme
+        self.appPackage = appPackage
+        self.appCertSha256s = appCertSha256s
+        self.androidBuildType = androidBuildType
+        self.serviceIdentifiers = serviceIdentifiers
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AutofillTarget: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAutofillTarget: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AutofillTarget {
+        return
+            try AutofillTarget(
+                webDomain: FfiConverterOptionString.read(from: &buf), 
+                webScheme: FfiConverterOptionString.read(from: &buf), 
+                appPackage: FfiConverterOptionString.read(from: &buf), 
+                appCertSha256s: FfiConverterSequenceString.read(from: &buf), 
+                androidBuildType: FfiConverterOptionString.read(from: &buf), 
+                serviceIdentifiers: FfiConverterSequenceTypeServiceIdentifier.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AutofillTarget, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.webDomain, into: &buf)
+        FfiConverterOptionString.write(value.webScheme, into: &buf)
+        FfiConverterOptionString.write(value.appPackage, into: &buf)
+        FfiConverterSequenceString.write(value.appCertSha256s, into: &buf)
+        FfiConverterOptionString.write(value.androidBuildType, into: &buf)
+        FfiConverterSequenceTypeServiceIdentifier.write(value.serviceIdentifiers, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAutofillTarget_lift(_ buf: RustBuffer) throws -> AutofillTarget {
+    return try FfiConverterTypeAutofillTarget.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAutofillTarget_lower(_ value: AutofillTarget) -> RustBuffer {
+    return FfiConverterTypeAutofillTarget.lower(value)
+}
+
+
+/**
  * A payment card summary for autofill selection, without its number, CVC,
  * or PIN.
  */
@@ -5931,6 +7495,95 @@ public func FfiConverterTypeCardEntry_lift(_ buf: RustBuffer) throws -> CardEntr
 #endif
 @Sendable public func FfiConverterTypeCardEntry_lower(_ value: CardEntry) -> RustBuffer {
     return FfiConverterTypeCardEntry.lower(value)
+}
+
+
+/**
+ * A payment card's details for filling.
+ */
+public struct CardFill: Equatable, Hashable {
+    /**
+     * The cardholder.
+     */
+    public var holder: String?
+    /**
+     * The card number.
+     */
+    public var number: String?
+    /**
+     * The expiry, as stored (such as `MM/YY`).
+     */
+    public var expiry: String?
+    /**
+     * The security code.
+     */
+    public var cvc: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The cardholder.
+         */holder: String?, 
+        /**
+         * The card number.
+         */number: String?, 
+        /**
+         * The expiry, as stored (such as `MM/YY`).
+         */expiry: String?, 
+        /**
+         * The security code.
+         */cvc: String?) {
+        self.holder = holder
+        self.number = number
+        self.expiry = expiry
+        self.cvc = cvc
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CardFill: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCardFill: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CardFill {
+        return
+            try CardFill(
+                holder: FfiConverterOptionString.read(from: &buf), 
+                number: FfiConverterOptionString.read(from: &buf), 
+                expiry: FfiConverterOptionString.read(from: &buf), 
+                cvc: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CardFill, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.holder, into: &buf)
+        FfiConverterOptionString.write(value.number, into: &buf)
+        FfiConverterOptionString.write(value.expiry, into: &buf)
+        FfiConverterOptionString.write(value.cvc, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCardFill_lift(_ buf: RustBuffer) throws -> CardFill {
+    return try FfiConverterTypeCardFill.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCardFill_lower(_ value: CardFill) -> RustBuffer {
+    return FfiConverterTypeCardFill.lower(value)
 }
 
 
@@ -6683,6 +8336,241 @@ public func FfiConverterTypeFieldSpec_lift(_ buf: RustBuffer) throws -> FieldSpe
 
 
 /**
+ * What may be filled from one item into the target that asked.
+ */
+public struct FillCredential: Equatable, Hashable {
+    /**
+     * The vault the item was read from.
+     */
+    public var vault: String
+    /**
+     * The item's name.
+     */
+    public var name: String
+    /**
+     * Its type, such as `#Login`.
+     */
+    public var kind: String
+    /**
+     * A login's user name.
+     */
+    public var username: String?
+    /**
+     * A login's password.
+     */
+    public var password: String?
+    /**
+     * A login's current one-time code, when it has a TOTP secret. The
+     * secret itself never leaves Rust.
+     */
+    public var totp: TotpCode?
+    /**
+     * A payment card's details.
+     */
+    public var card: CardFill?
+    /**
+     * An identity's details.
+     */
+    public var identity: IdentityFill?
+    /**
+     * The confirmation this release relied on, which was recorded; `None`
+     * when the item fits the target.
+     */
+    public var confirmation: OverrideConfirmation?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The vault the item was read from.
+         */vault: String, 
+        /**
+         * The item's name.
+         */name: String, 
+        /**
+         * Its type, such as `#Login`.
+         */kind: String, 
+        /**
+         * A login's user name.
+         */username: String?, 
+        /**
+         * A login's password.
+         */password: String?, 
+        /**
+         * A login's current one-time code, when it has a TOTP secret. The
+         * secret itself never leaves Rust.
+         */totp: TotpCode?, 
+        /**
+         * A payment card's details.
+         */card: CardFill?, 
+        /**
+         * An identity's details.
+         */identity: IdentityFill?, 
+        /**
+         * The confirmation this release relied on, which was recorded; `None`
+         * when the item fits the target.
+         */confirmation: OverrideConfirmation?) {
+        self.vault = vault
+        self.name = name
+        self.kind = kind
+        self.username = username
+        self.password = password
+        self.totp = totp
+        self.card = card
+        self.identity = identity
+        self.confirmation = confirmation
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FillCredential: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFillCredential: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FillCredential {
+        return
+            try FillCredential(
+                vault: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterString.read(from: &buf), 
+                username: FfiConverterOptionString.read(from: &buf), 
+                password: FfiConverterOptionString.read(from: &buf), 
+                totp: FfiConverterOptionTypeTotpCode.read(from: &buf), 
+                card: FfiConverterOptionTypeCardFill.read(from: &buf), 
+                identity: FfiConverterOptionTypeIdentityFill.read(from: &buf), 
+                confirmation: FfiConverterOptionTypeOverrideConfirmation.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FillCredential, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.vault, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterOptionString.write(value.username, into: &buf)
+        FfiConverterOptionString.write(value.password, into: &buf)
+        FfiConverterOptionTypeTotpCode.write(value.totp, into: &buf)
+        FfiConverterOptionTypeCardFill.write(value.card, into: &buf)
+        FfiConverterOptionTypeIdentityFill.write(value.identity, into: &buf)
+        FfiConverterOptionTypeOverrideConfirmation.write(value.confirmation, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFillCredential_lift(_ buf: RustBuffer) throws -> FillCredential {
+    return try FfiConverterTypeFillCredential.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFillCredential_lower(_ value: FillCredential) -> RustBuffer {
+    return FfiConverterTypeFillCredential.lower(value)
+}
+
+
+/**
+ * A field of an item the user can pick to fill or return by hand,
+ * without its value.
+ */
+public struct FillFieldChoice: Equatable, Hashable {
+    /**
+     * Names the field for [`DernClient::autofill_fill_field`].
+     */
+    public var id: String
+    /**
+     * The label to show.
+     */
+    public var label: String
+    /**
+     * The value's first line, or a mask when it is secret.
+     */
+    public var preview: String
+    /**
+     * Whether the value is secret: it is released only to a target the
+     * item fits, or after a confirmation.
+     */
+    public var sensitive: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Names the field for [`DernClient::autofill_fill_field`].
+         */id: String, 
+        /**
+         * The label to show.
+         */label: String, 
+        /**
+         * The value's first line, or a mask when it is secret.
+         */preview: String, 
+        /**
+         * Whether the value is secret: it is released only to a target the
+         * item fits, or after a confirmation.
+         */sensitive: Bool) {
+        self.id = id
+        self.label = label
+        self.preview = preview
+        self.sensitive = sensitive
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FillFieldChoice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFillFieldChoice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FillFieldChoice {
+        return
+            try FillFieldChoice(
+                id: FfiConverterString.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                preview: FfiConverterString.read(from: &buf), 
+                sensitive: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FillFieldChoice, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.preview, into: &buf)
+        FfiConverterBool.write(value.sensitive, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFillFieldChoice_lift(_ buf: RustBuffer) throws -> FillFieldChoice {
+    return try FfiConverterTypeFillFieldChoice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFillFieldChoice_lower(_ value: FillFieldChoice) -> RustBuffer {
+    return FfiConverterTypeFillFieldChoice.lower(value)
+}
+
+
+/**
  * Generated secret output and strength breakdown.
  */
 public struct GeneratedSecretInfo: Equatable, Hashable {
@@ -7086,6 +8974,196 @@ public func FfiConverterTypeIdentityEntry_lift(_ buf: RustBuffer) throws -> Iden
 #endif
 @Sendable public func FfiConverterTypeIdentityEntry_lower(_ value: IdentityEntry) -> RustBuffer {
     return FfiConverterTypeIdentityEntry.lower(value)
+}
+
+
+/**
+ * An identity's details for filling: an address, a passport or a
+ * driving licence.
+ */
+public struct IdentityFill: Equatable, Hashable {
+    /**
+     * First or given names.
+     */
+    public var firstName: String?
+    /**
+     * Last name or surname.
+     */
+    public var lastName: String?
+    /**
+     * The full name: first and last joined, else the item's `name` field.
+     */
+    public var fullName: String?
+    /**
+     * Email address.
+     */
+    public var email: String?
+    /**
+     * Phone number.
+     */
+    public var phone: String?
+    /**
+     * Street address.
+     */
+    public var street: String?
+    /**
+     * City.
+     */
+    public var city: String?
+    /**
+     * Region or state.
+     */
+    public var region: String?
+    /**
+     * Postal code.
+     */
+    public var postalCode: String?
+    /**
+     * Country.
+     */
+    public var country: String?
+    /**
+     * Date of birth.
+     */
+    public var birthDate: String?
+    /**
+     * Company.
+     */
+    public var company: String?
+    /**
+     * A passport's or licence's number.
+     */
+    public var documentNumber: String?
+    /**
+     * A passport's or licence's expiry.
+     */
+    public var documentExpiry: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * First or given names.
+         */firstName: String?, 
+        /**
+         * Last name or surname.
+         */lastName: String?, 
+        /**
+         * The full name: first and last joined, else the item's `name` field.
+         */fullName: String?, 
+        /**
+         * Email address.
+         */email: String?, 
+        /**
+         * Phone number.
+         */phone: String?, 
+        /**
+         * Street address.
+         */street: String?, 
+        /**
+         * City.
+         */city: String?, 
+        /**
+         * Region or state.
+         */region: String?, 
+        /**
+         * Postal code.
+         */postalCode: String?, 
+        /**
+         * Country.
+         */country: String?, 
+        /**
+         * Date of birth.
+         */birthDate: String?, 
+        /**
+         * Company.
+         */company: String?, 
+        /**
+         * A passport's or licence's number.
+         */documentNumber: String?, 
+        /**
+         * A passport's or licence's expiry.
+         */documentExpiry: String?) {
+        self.firstName = firstName
+        self.lastName = lastName
+        self.fullName = fullName
+        self.email = email
+        self.phone = phone
+        self.street = street
+        self.city = city
+        self.region = region
+        self.postalCode = postalCode
+        self.country = country
+        self.birthDate = birthDate
+        self.company = company
+        self.documentNumber = documentNumber
+        self.documentExpiry = documentExpiry
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension IdentityFill: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIdentityFill: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IdentityFill {
+        return
+            try IdentityFill(
+                firstName: FfiConverterOptionString.read(from: &buf), 
+                lastName: FfiConverterOptionString.read(from: &buf), 
+                fullName: FfiConverterOptionString.read(from: &buf), 
+                email: FfiConverterOptionString.read(from: &buf), 
+                phone: FfiConverterOptionString.read(from: &buf), 
+                street: FfiConverterOptionString.read(from: &buf), 
+                city: FfiConverterOptionString.read(from: &buf), 
+                region: FfiConverterOptionString.read(from: &buf), 
+                postalCode: FfiConverterOptionString.read(from: &buf), 
+                country: FfiConverterOptionString.read(from: &buf), 
+                birthDate: FfiConverterOptionString.read(from: &buf), 
+                company: FfiConverterOptionString.read(from: &buf), 
+                documentNumber: FfiConverterOptionString.read(from: &buf), 
+                documentExpiry: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IdentityFill, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.firstName, into: &buf)
+        FfiConverterOptionString.write(value.lastName, into: &buf)
+        FfiConverterOptionString.write(value.fullName, into: &buf)
+        FfiConverterOptionString.write(value.email, into: &buf)
+        FfiConverterOptionString.write(value.phone, into: &buf)
+        FfiConverterOptionString.write(value.street, into: &buf)
+        FfiConverterOptionString.write(value.city, into: &buf)
+        FfiConverterOptionString.write(value.region, into: &buf)
+        FfiConverterOptionString.write(value.postalCode, into: &buf)
+        FfiConverterOptionString.write(value.country, into: &buf)
+        FfiConverterOptionString.write(value.birthDate, into: &buf)
+        FfiConverterOptionString.write(value.company, into: &buf)
+        FfiConverterOptionString.write(value.documentNumber, into: &buf)
+        FfiConverterOptionString.write(value.documentExpiry, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityFill_lift(_ buf: RustBuffer) throws -> IdentityFill {
+    return try FfiConverterTypeIdentityFill.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeIdentityFill_lower(_ value: IdentityFill) -> RustBuffer {
+    return FfiConverterTypeIdentityFill.lower(value)
 }
 
 
@@ -9360,6 +11438,78 @@ public func FfiConverterTypePasskeyAssertionResult_lift(_ buf: RustBuffer) throw
 
 
 /**
+ * The client data of an assertion a provider makes for a caller that gave
+ * no client data hash, such as a native Android app.
+ */
+public struct PasskeyClientData: Equatable, Hashable {
+    /**
+     * The `clientDataJSON` to return to the caller, base64url.
+     */
+    public var clientDataJsonB64: String
+    /**
+     * Its SHA-256, base64url: the hash the presence key's user
+     * verification signs and the assertion is made over.
+     */
+    public var clientDataHashB64: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The `clientDataJSON` to return to the caller, base64url.
+         */clientDataJsonB64: String, 
+        /**
+         * Its SHA-256, base64url: the hash the presence key's user
+         * verification signs and the assertion is made over.
+         */clientDataHashB64: String) {
+        self.clientDataJsonB64 = clientDataJsonB64
+        self.clientDataHashB64 = clientDataHashB64
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PasskeyClientData: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePasskeyClientData: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PasskeyClientData {
+        return
+            try PasskeyClientData(
+                clientDataJsonB64: FfiConverterString.read(from: &buf), 
+                clientDataHashB64: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PasskeyClientData, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.clientDataJsonB64, into: &buf)
+        FfiConverterString.write(value.clientDataHashB64, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePasskeyClientData_lift(_ buf: RustBuffer) throws -> PasskeyClientData {
+    return try FfiConverterTypePasskeyClientData.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePasskeyClientData_lower(_ value: PasskeyClientData) -> RustBuffer {
+    return FfiConverterTypePasskeyClientData.lower(value)
+}
+
+
+/**
  * Parameters for creating and vault-sealing a new `WebAuthn` passkey.
  */
 public struct PasskeyCreateParams: Equatable, Hashable {
@@ -10433,6 +12583,265 @@ public func FfiConverterTypePlannedImportVaultInfo_lift(_ buf: RustBuffer) throw
 
 
 /**
+ * A QR code: `width` rows of `width` modules, row by row, `true` for dark.
+ * Draw it with a quiet zone of at least four modules around it.
+ */
+public struct QrMatrix: Equatable, Hashable {
+    /**
+     * Modules per side.
+     */
+    public var width: UInt32
+    /**
+     * `width * width` modules, row by row; `true` is dark.
+     */
+    public var modules: [Bool]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Modules per side.
+         */width: UInt32, 
+        /**
+         * `width * width` modules, row by row; `true` is dark.
+         */modules: [Bool]) {
+        self.width = width
+        self.modules = modules
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension QrMatrix: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeQrMatrix: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> QrMatrix {
+        return
+            try QrMatrix(
+                width: FfiConverterUInt32.read(from: &buf), 
+                modules: FfiConverterSequenceBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: QrMatrix, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.width, into: &buf)
+        FfiConverterSequenceBool.write(value.modules, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeQrMatrix_lift(_ buf: RustBuffer) throws -> QrMatrix {
+    return try FfiConverterTypeQrMatrix.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeQrMatrix_lower(_ value: QrMatrix) -> RustBuffer {
+    return FfiConverterTypeQrMatrix.lower(value)
+}
+
+
+/**
+ * A request for proof that the user is present.
+ */
+public struct ReauthChallenge: Equatable, Hashable {
+    /**
+     * The challenge's 32-byte nonce, passed back to
+     * [`DernClient::complete_reauth`].
+     */
+    public var nonce: Data
+    /**
+     * What the ticket will allow.
+     */
+    public var scope: ReauthScope
+    /**
+     * The account it is for: the active account when it was issued.
+     */
+    public var did: String
+    /**
+     * The exact bytes a presence key signs:
+     * `"dern-reauth-v1" || nonce || len(scope) || scope || did`, with a
+     * one-byte scope length. Sign these, never a message built in the app.
+     */
+    public var signedMessage: Data
+    /**
+     * Whether the user acknowledged the export's risk before it was
+     * issued. A plaintext or CXF export needs it.
+     */
+    public var acknowledgedRisk: Bool
+    /**
+     * How long the challenge, and the ticket it becomes, lasts, in
+     * seconds from when it was issued.
+     */
+    public var expiresInSecs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The challenge's 32-byte nonce, passed back to
+         * [`DernClient::complete_reauth`].
+         */nonce: Data, 
+        /**
+         * What the ticket will allow.
+         */scope: ReauthScope, 
+        /**
+         * The account it is for: the active account when it was issued.
+         */did: String, 
+        /**
+         * The exact bytes a presence key signs:
+         * `"dern-reauth-v1" || nonce || len(scope) || scope || did`, with a
+         * one-byte scope length. Sign these, never a message built in the app.
+         */signedMessage: Data, 
+        /**
+         * Whether the user acknowledged the export's risk before it was
+         * issued. A plaintext or CXF export needs it.
+         */acknowledgedRisk: Bool, 
+        /**
+         * How long the challenge, and the ticket it becomes, lasts, in
+         * seconds from when it was issued.
+         */expiresInSecs: UInt64) {
+        self.nonce = nonce
+        self.scope = scope
+        self.did = did
+        self.signedMessage = signedMessage
+        self.acknowledgedRisk = acknowledgedRisk
+        self.expiresInSecs = expiresInSecs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ReauthChallenge: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReauthChallenge: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReauthChallenge {
+        return
+            try ReauthChallenge(
+                nonce: FfiConverterData.read(from: &buf), 
+                scope: FfiConverterTypeReauthScope.read(from: &buf), 
+                did: FfiConverterString.read(from: &buf), 
+                signedMessage: FfiConverterData.read(from: &buf), 
+                acknowledgedRisk: FfiConverterBool.read(from: &buf), 
+                expiresInSecs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ReauthChallenge, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.nonce, into: &buf)
+        FfiConverterTypeReauthScope.write(value.scope, into: &buf)
+        FfiConverterString.write(value.did, into: &buf)
+        FfiConverterData.write(value.signedMessage, into: &buf)
+        FfiConverterBool.write(value.acknowledgedRisk, into: &buf)
+        FfiConverterUInt64.write(value.expiresInSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReauthChallenge_lift(_ buf: RustBuffer) throws -> ReauthChallenge {
+    return try FfiConverterTypeReauthChallenge.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReauthChallenge_lower(_ value: ReauthChallenge) -> RustBuffer {
+    return FfiConverterTypeReauthChallenge.lower(value)
+}
+
+
+/**
+ * A single-use permission for one scope and one account, for 60 seconds
+ * and until the next lock.
+ */
+public struct ReauthTicket: Equatable, Hashable {
+    /**
+     * The opaque value Rust redeems.
+     */
+    public var id: Data
+    /**
+     * What it allows.
+     */
+    public var scope: ReauthScope
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The opaque value Rust redeems.
+         */id: Data, 
+        /**
+         * What it allows.
+         */scope: ReauthScope) {
+        self.id = id
+        self.scope = scope
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ReauthTicket: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReauthTicket: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReauthTicket {
+        return
+            try ReauthTicket(
+                id: FfiConverterData.read(from: &buf), 
+                scope: FfiConverterTypeReauthScope.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ReauthTicket, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.id, into: &buf)
+        FfiConverterTypeReauthScope.write(value.scope, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReauthTicket_lift(_ buf: RustBuffer) throws -> ReauthTicket {
+    return try FfiConverterTypeReauthTicket.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReauthTicket_lower(_ value: ReauthTicket) -> RustBuffer {
+    return FfiConverterTypeReauthTicket.lower(value)
+}
+
+
+/**
  * Local platform assertion. Never log, persist or send this to a server.
  */
 public struct RecoveryAssertion: Equatable, Hashable {
@@ -11307,6 +13716,77 @@ public func FfiConverterTypeSearchItemSummary_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * An `ASCredentialServiceIdentifier` the system gave the iOS credential
+ * provider extension, which it verified against the requesting app's
+ * associated domains or the browser's page.
+ */
+public struct ServiceIdentifier: Equatable, Hashable {
+    /**
+     * The identifier.
+     */
+    public var identifier: String
+    /**
+     * Whether it is a domain or a URL.
+     */
+    public var kind: ServiceIdentifierKind
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The identifier.
+         */identifier: String, 
+        /**
+         * Whether it is a domain or a URL.
+         */kind: ServiceIdentifierKind) {
+        self.identifier = identifier
+        self.kind = kind
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ServiceIdentifier: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeServiceIdentifier: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ServiceIdentifier {
+        return
+            try ServiceIdentifier(
+                identifier: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterTypeServiceIdentifierKind.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ServiceIdentifier, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.identifier, into: &buf)
+        FfiConverterTypeServiceIdentifierKind.write(value.kind, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeServiceIdentifier_lift(_ buf: RustBuffer) throws -> ServiceIdentifier {
+    return try FfiConverterTypeServiceIdentifier.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeServiceIdentifier_lower(_ value: ServiceIdentifier) -> RustBuffer {
+    return FfiConverterTypeServiceIdentifier.lower(value)
+}
+
+
+/**
  * How a client made with [`DernClient::with_session`] runs its session.
  */
 public struct SessionConfiguration: Equatable, Hashable {
@@ -11635,6 +14115,247 @@ public func FfiConverterTypeSessionState_lift(_ buf: RustBuffer) throws -> Sessi
 #endif
 @Sendable public func FfiConverterTypeSessionState_lower(_ value: SessionState) -> RustBuffer {
     return FfiConverterTypeSessionState.lower(value)
+}
+
+
+/**
+ * A secret recovered from shares.
+ */
+public struct ShamirSecretInfo: Equatable, Hashable {
+    /**
+     * The secret. Show it masked until revealed and copy it sensitively.
+     */
+    public var secret: String
+    /**
+     * Shares the split needed.
+     */
+    public var threshold: UInt32
+    /**
+     * Shares given, every one of them checked against the others.
+     */
+    public var sharesUsed: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The secret. Show it masked until revealed and copy it sensitively.
+         */secret: String, 
+        /**
+         * Shares the split needed.
+         */threshold: UInt32, 
+        /**
+         * Shares given, every one of them checked against the others.
+         */sharesUsed: UInt32) {
+        self.secret = secret
+        self.threshold = threshold
+        self.sharesUsed = sharesUsed
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ShamirSecretInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeShamirSecretInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ShamirSecretInfo {
+        return
+            try ShamirSecretInfo(
+                secret: FfiConverterString.read(from: &buf), 
+                threshold: FfiConverterUInt32.read(from: &buf), 
+                sharesUsed: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ShamirSecretInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.secret, into: &buf)
+        FfiConverterUInt32.write(value.threshold, into: &buf)
+        FfiConverterUInt32.write(value.sharesUsed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeShamirSecretInfo_lift(_ buf: RustBuffer) throws -> ShamirSecretInfo {
+    return try FfiConverterTypeShamirSecretInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeShamirSecretInfo_lower(_ value: ShamirSecretInfo) -> RustBuffer {
+    return FfiConverterTypeShamirSecretInfo.lower(value)
+}
+
+
+/**
+ * One share of a split, as the text a trusted contact keeps.
+ */
+public struct ShamirShareInfo: Equatable, Hashable {
+    /**
+     * One-based position of the share (`1..=total`).
+     */
+    public var index: UInt32
+    /**
+     * `dern-share:...`: the share itself, a secret. Copy it with sensitive
+     * copy and show it only as a QR code or on demand.
+     */
+    public var encoded: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * One-based position of the share (`1..=total`).
+         */index: UInt32, 
+        /**
+         * `dern-share:...`: the share itself, a secret. Copy it with sensitive
+         * copy and show it only as a QR code or on demand.
+         */encoded: String) {
+        self.index = index
+        self.encoded = encoded
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ShamirShareInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeShamirShareInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ShamirShareInfo {
+        return
+            try ShamirShareInfo(
+                index: FfiConverterUInt32.read(from: &buf), 
+                encoded: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ShamirShareInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.index, into: &buf)
+        FfiConverterString.write(value.encoded, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeShamirShareInfo_lift(_ buf: RustBuffer) throws -> ShamirShareInfo {
+    return try FfiConverterTypeShamirShareInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeShamirShareInfo_lower(_ value: ShamirShareInfo) -> RustBuffer {
+    return FfiConverterTypeShamirShareInfo.lower(value)
+}
+
+
+/**
+ * The shares of one split.
+ */
+public struct ShamirSplitInfo: Equatable, Hashable {
+    /**
+     * Shares needed to recover the secret.
+     */
+    public var threshold: UInt32
+    /**
+     * Shares issued.
+     */
+    public var total: UInt32
+    /**
+     * Hex of the salted commitment every share of this split carries, to
+     * tell splits apart.
+     */
+    public var commitmentHex: String
+    /**
+     * The shares, in index order.
+     */
+    public var shares: [ShamirShareInfo]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Shares needed to recover the secret.
+         */threshold: UInt32, 
+        /**
+         * Shares issued.
+         */total: UInt32, 
+        /**
+         * Hex of the salted commitment every share of this split carries, to
+         * tell splits apart.
+         */commitmentHex: String, 
+        /**
+         * The shares, in index order.
+         */shares: [ShamirShareInfo]) {
+        self.threshold = threshold
+        self.total = total
+        self.commitmentHex = commitmentHex
+        self.shares = shares
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ShamirSplitInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeShamirSplitInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ShamirSplitInfo {
+        return
+            try ShamirSplitInfo(
+                threshold: FfiConverterUInt32.read(from: &buf), 
+                total: FfiConverterUInt32.read(from: &buf), 
+                commitmentHex: FfiConverterString.read(from: &buf), 
+                shares: FfiConverterSequenceTypeShamirShareInfo.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ShamirSplitInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.threshold, into: &buf)
+        FfiConverterUInt32.write(value.total, into: &buf)
+        FfiConverterString.write(value.commitmentHex, into: &buf)
+        FfiConverterSequenceTypeShamirShareInfo.write(value.shares, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeShamirSplitInfo_lift(_ buf: RustBuffer) throws -> ShamirSplitInfo {
+    return try FfiConverterTypeShamirSplitInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeShamirSplitInfo_lower(_ value: ShamirSplitInfo) -> RustBuffer {
+    return FfiConverterTypeShamirSplitInfo.lower(value)
 }
 
 
@@ -12891,6 +15612,146 @@ public func FfiConverterTypeWatchtowerSummaryInfo_lift(_ buf: RustBuffer) throws
 
 
 /**
+ * Who asked for a passkey, as the platform verified it. Rust derives the
+ * `WebAuthn` origin from it; a client never states the origin itself.
+ */
+
+public enum CallerInfo: Equatable, Hashable {
+    
+    /**
+     * A native Android app, by package and the SHA-256 digests of its
+     * signing certificates (current first, then past ones). Its origin is
+     * `android:apk-key-hash:` of the first, once the relying party's
+     * `assetlinks.json` authorizes the app.
+     */
+    case androidApp(
+        /**
+         * The package name.
+         */package: String, 
+        /**
+         * The signing-certificate digests.
+         */certSha256s: [String], 
+        /**
+         * Whether the app has several signers, which must then all be
+         * authorized.
+         */multipleSigners: Bool
+    )
+    /**
+     * An Android browser (or Google Play services on its behalf) that
+     * states the page origin. The origin is used only when the package and
+     * a certificate are on Rust's privileged-browser list and the origin
+     * is an `https` origin of the relying party; otherwise the request is
+     * refused.
+     */
+    case androidBrowser(
+        /**
+         * The package name.
+         */package: String, 
+        /**
+         * The signing-certificate digests, current and past.
+         */certSha256s: [String], 
+        /**
+         * The origin the browser stated.
+         */claimedOrigin: String, 
+        /**
+         * Android's `Build.TYPE`: test-key signatures count only on
+         * `userdebug`.
+         */androidBuildType: String?
+    )
+    /**
+     * The Apple platform, for the iOS credential provider extension: the
+     * system matched the requesting app or page to the relying party.
+     * The origin is `ios:webcredentials:<rpId>`.
+     */
+    case applePlatform
+    /**
+     * Dern itself, creating a passkey the user asked for in the app. The
+     * origin is `https://<rpId>`.
+     */
+    case inApp
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension CallerInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCallerInfo: FfiConverterRustBuffer {
+    typealias SwiftType = CallerInfo
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CallerInfo {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .androidApp(package: try FfiConverterString.read(from: &buf), certSha256s: try FfiConverterSequenceString.read(from: &buf), multipleSigners: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 2: return .androidBrowser(package: try FfiConverterString.read(from: &buf), certSha256s: try FfiConverterSequenceString.read(from: &buf), claimedOrigin: try FfiConverterString.read(from: &buf), androidBuildType: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        case 3: return .applePlatform
+        
+        case 4: return .inApp
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CallerInfo, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .androidApp(package,certSha256s,multipleSigners):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(package, into: &buf)
+            FfiConverterSequenceString.write(certSha256s, into: &buf)
+            FfiConverterBool.write(multipleSigners, into: &buf)
+            
+        
+        case let .androidBrowser(package,certSha256s,claimedOrigin,androidBuildType):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(package, into: &buf)
+            FfiConverterSequenceString.write(certSha256s, into: &buf)
+            FfiConverterString.write(claimedOrigin, into: &buf)
+            FfiConverterOptionString.write(androidBuildType, into: &buf)
+            
+        
+        case .applePlatform:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .inApp:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCallerInfo_lift(_ buf: RustBuffer) throws -> CallerInfo {
+    return try FfiConverterTypeCallerInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCallerInfo_lower(_ value: CallerInfo) -> RustBuffer {
+    return FfiConverterTypeCallerInfo.lower(value)
+}
+
+
+
+/**
  * Who owns the clipboard now, as the sink sees it.
  */
 
@@ -13956,6 +16817,95 @@ public func FfiConverterTypeLockReason_lift(_ buf: RustBuffer) throws -> LockRea
 
 
 /**
+ * A confirmation the user gave before a secret that does not fit the
+ * target is released.
+ */
+
+public enum OverrideConfirmation: Equatable, Hashable {
+    
+    /**
+     * The user picked this item by hand for the app or site in front of
+     * them and confirmed filling it there.
+     */
+    case manualFill
+    /**
+     * The user confirmed returning the value to the app that asked
+     * through process-text, which has no verified target.
+     */
+    case processText
+    /**
+     * The user confirmed filling a payment card into a page served over
+     * plain `http`.
+     */
+    case insecurePage
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension OverrideConfirmation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOverrideConfirmation: FfiConverterRustBuffer {
+    typealias SwiftType = OverrideConfirmation
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OverrideConfirmation {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .manualFill
+        
+        case 2: return .processText
+        
+        case 3: return .insecurePage
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OverrideConfirmation, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .manualFill:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .processText:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .insecurePage:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOverrideConfirmation_lift(_ buf: RustBuffer) throws -> OverrideConfirmation {
+    return try FfiConverterTypeOverrideConfirmation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOverrideConfirmation_lower(_ value: OverrideConfirmation) -> RustBuffer {
+    return FfiConverterTypeOverrideConfirmation.lower(value)
+}
+
+
+
+/**
  * Requested account operation. Recovery never creates a new identity.
  */
 
@@ -14120,6 +17070,239 @@ public func FfiConverterTypeProtection_lift(_ buf: RustBuffer) throws -> Protect
 #endif
 @Sendable public func FfiConverterTypeProtection_lower(_ value: Protection) -> RustBuffer {
     return FfiConverterTypeProtection.lower(value)
+}
+
+
+
+/**
+ * How the user proves they are present.
+ */
+
+public enum ReauthProof: Equatable, Hashable {
+    
+    /**
+     * The keyring's passphrase. Counts against the wrong-secret limit.
+     */
+    case passphrase(
+        /**
+         * The passphrase.
+         */passphrase: String
+    )
+    /**
+     * A signature over [`ReauthChallenge::signed_message`] by the enrolled
+     * presence key: P-256 ECDSA with SHA-256, DER or 64-byte `r || s`.
+     */
+    case presenceSignature(
+        /**
+         * The signature.
+         */signature: Data
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ReauthProof: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReauthProof: FfiConverterRustBuffer {
+    typealias SwiftType = ReauthProof
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReauthProof {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .passphrase(passphrase: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .presenceSignature(signature: try FfiConverterData.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ReauthProof, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .passphrase(passphrase):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(passphrase, into: &buf)
+            
+        
+        case let .presenceSignature(signature):
+            writeInt(&buf, Int32(2))
+            FfiConverterData.write(signature, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReauthProof_lift(_ buf: RustBuffer) throws -> ReauthProof {
+    return try FfiConverterTypeReauthProof.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReauthProof_lower(_ value: ReauthProof) -> RustBuffer {
+    return FfiConverterTypeReauthProof.lower(value)
+}
+
+
+
+/**
+ * What a re-authentication allows.
+ */
+
+public enum ReauthScope: Equatable, Hashable {
+    
+    /**
+     * A plaintext, CXF or backup export.
+     */
+    case export
+    /**
+     * Changing how the keyring is protected.
+     */
+    case changeProtection
+    /**
+     * Purging the account's PDS data.
+     */
+    case purge
+    /**
+     * Adding a device.
+     */
+    case addDevice
+    /**
+     * Granting the owner role.
+     */
+    case grantOwner
+    /**
+     * Pinning an account's trust anchor.
+     */
+    case confirmAccount
+    /**
+     * Loosening the session policy.
+     */
+    case loosenPolicy
+    /**
+     * Deleting a passkey.
+     */
+    case deletePasskey
+    /**
+     * Revoking a device.
+     */
+    case revokeDevice
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ReauthScope: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReauthScope: FfiConverterRustBuffer {
+    typealias SwiftType = ReauthScope
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReauthScope {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .export
+        
+        case 2: return .changeProtection
+        
+        case 3: return .purge
+        
+        case 4: return .addDevice
+        
+        case 5: return .grantOwner
+        
+        case 6: return .confirmAccount
+        
+        case 7: return .loosenPolicy
+        
+        case 8: return .deletePasskey
+        
+        case 9: return .revokeDevice
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ReauthScope, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .export:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .changeProtection:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .purge:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .addDevice:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .grantOwner:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .confirmAccount:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .loosenPolicy:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .deletePasskey:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .revokeDevice:
+            writeInt(&buf, Int32(9))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReauthScope_lift(_ buf: RustBuffer) throws -> ReauthScope {
+    return try FfiConverterTypeReauthScope.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReauthScope_lower(_ value: ReauthScope) -> RustBuffer {
+    return FfiConverterTypeReauthScope.lower(value)
 }
 
 
@@ -14316,6 +17499,81 @@ public func FfiConverterTypeSecretCopyKind_lift(_ buf: RustBuffer) throws -> Sec
 
 
 /**
+ * How an iOS service identifier names the site.
+ */
+
+public enum ServiceIdentifierKind: Equatable, Hashable {
+    
+    /**
+     * A domain name, such as `example.com`.
+     */
+    case domain
+    /**
+     * A URL, such as `https://example.com/login`.
+     */
+    case url
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ServiceIdentifierKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeServiceIdentifierKind: FfiConverterRustBuffer {
+    typealias SwiftType = ServiceIdentifierKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ServiceIdentifierKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .domain
+        
+        case 2: return .url
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ServiceIdentifierKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .domain:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .url:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeServiceIdentifierKind_lift(_ buf: RustBuffer) throws -> ServiceIdentifierKind {
+    return try FfiConverterTypeServiceIdentifierKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeServiceIdentifierKind_lower(_ value: ServiceIdentifierKind) -> RustBuffer {
+    return FfiConverterTypeServiceIdentifierKind.lower(value)
+}
+
+
+
+/**
  * Which process the client runs in.
  */
 
@@ -14389,6 +17647,173 @@ public func FfiConverterTypeSessionProcess_lift(_ buf: RustBuffer) throws -> Ses
 #endif
 @Sendable public func FfiConverterTypeSessionProcess_lower(_ value: SessionProcess) -> RustBuffer {
     return FfiConverterTypeSessionProcess.lower(value)
+}
+
+
+
+/**
+ * The kind of `OpenSSH` keypair [`DernClient::generate_ssh_key`] makes.
+ */
+
+public enum SshKeyAlgorithm: Equatable, Hashable {
+    
+    /**
+     * `ssh-ed25519`.
+     */
+    case ed25519
+    /**
+     * `ssh-mldsa44-ed25519`: post-quantum hybrid, `ML-DSA-44` and
+     * `Ed25519` composite signatures, the format `dern-agent` signs with.
+     */
+    case mldsa44Ed25519
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SshKeyAlgorithm: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSshKeyAlgorithm: FfiConverterRustBuffer {
+    typealias SwiftType = SshKeyAlgorithm
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SshKeyAlgorithm {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ed25519
+        
+        case 2: return .mldsa44Ed25519
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SshKeyAlgorithm, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .ed25519:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .mldsa44Ed25519:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSshKeyAlgorithm_lift(_ buf: RustBuffer) throws -> SshKeyAlgorithm {
+    return try FfiConverterTypeSshKeyAlgorithm.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSshKeyAlgorithm_lower(_ value: SshKeyAlgorithm) -> RustBuffer {
+    return FfiConverterTypeSshKeyAlgorithm.lower(value)
+}
+
+
+
+/**
+ * Whether an `#SshKey` item's key material is a usable keypair, from
+ * [`DernClient::check_ssh_key`]. Never carries the key.
+ */
+
+public enum SshKeyCheck: Equatable, Hashable {
+    
+    /**
+     * The private key signs for the item's public key.
+     */
+    case keypair
+    /**
+     * The private key does not parse or does not sign for the item's
+     * public key: no client can use it. Every `ssh-mldsa44-ed25519` key the
+     * Flutter generator made is like this; generate a new key pair and
+     * replace the public key wherever it was installed.
+     */
+    case notAKeypair
+    /**
+     * Not an `#SshKey` item, or key material this check cannot judge (no
+     * public key, an algorithm Dern does not generate, another private
+     * key format, or an encrypted key). Nothing to warn about.
+     */
+    case notChecked
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SshKeyCheck: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSshKeyCheck: FfiConverterRustBuffer {
+    typealias SwiftType = SshKeyCheck
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SshKeyCheck {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .keypair
+        
+        case 2: return .notAKeypair
+        
+        case 3: return .notChecked
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SshKeyCheck, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .keypair:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .notAKeypair:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notChecked:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSshKeyCheck_lift(_ buf: RustBuffer) throws -> SshKeyCheck {
+    return try FfiConverterTypeSshKeyCheck.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSshKeyCheck_lower(_ value: SshKeyCheck) -> RustBuffer {
+    return FfiConverterTypeSshKeyCheck.lower(value)
 }
 
 
@@ -14645,6 +18070,102 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeAutofillTarget: FfiConverterRustBuffer {
+    typealias SwiftType = AutofillTarget?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAutofillTarget.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAutofillTarget.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeCardFill: FfiConverterRustBuffer {
+    typealias SwiftType = CardFill?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCardFill.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCardFill.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeIdentityFill: FfiConverterRustBuffer {
+    typealias SwiftType = IdentityFill?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeIdentityFill.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeIdentityFill.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeReauthTicket: FfiConverterRustBuffer {
+    typealias SwiftType = ReauthTicket?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeReauthTicket.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeReauthTicket.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeRecoveryAssertion: FfiConverterRustBuffer {
     typealias SwiftType = RecoveryAssertion?
 
@@ -14709,6 +18230,54 @@ fileprivate struct FfiConverterOptionTypeSessionPolicy: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeSessionPolicy.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeTotpCode: FfiConverterRustBuffer {
+    typealias SwiftType = TotpCode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTotpCode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTotpCode.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeOverrideConfirmation: FfiConverterRustBuffer {
+    typealias SwiftType = OverrideConfirmation?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeOverrideConfirmation.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeOverrideConfirmation.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -14790,6 +18359,31 @@ fileprivate struct FfiConverterSequenceInt64: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceBool: FfiConverterRustBuffer {
+    typealias SwiftType = [Bool]
+
+    public static func write(_ value: [Bool], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterBool.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Bool] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Bool]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterBool.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]
 
@@ -14857,6 +18451,31 @@ fileprivate struct FfiConverterSequenceTypeAttachmentSummary: FfiConverterRustBu
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeAttachmentSummary.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeAutofillOverride: FfiConverterRustBuffer {
+    typealias SwiftType = [AutofillOverride]
+
+    public static func write(_ value: [AutofillOverride], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAutofillOverride.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AutofillOverride] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AutofillOverride]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAutofillOverride.read(from: &buf))
         }
         return seq
     }
@@ -15007,6 +18626,31 @@ fileprivate struct FfiConverterSequenceTypeFieldSpec: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFieldSpec.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFillFieldChoice: FfiConverterRustBuffer {
+    typealias SwiftType = [FillFieldChoice]
+
+    public static func write(_ value: [FillFieldChoice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFillFieldChoice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FillFieldChoice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FillFieldChoice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFillFieldChoice.read(from: &buf))
         }
         return seq
     }
@@ -15440,6 +19084,56 @@ fileprivate struct FfiConverterSequenceTypeSearchItemSummary: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeServiceIdentifier: FfiConverterRustBuffer {
+    typealias SwiftType = [ServiceIdentifier]
+
+    public static func write(_ value: [ServiceIdentifier], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeServiceIdentifier.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ServiceIdentifier] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ServiceIdentifier]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeServiceIdentifier.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeShamirShareInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [ShamirShareInfo]
+
+    public static func write(_ value: [ShamirShareInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeShamirShareInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ShamirShareInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ShamirShareInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeShamirShareInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeTotpEntry: FfiConverterRustBuffer {
     typealias SwiftType = [TotpEntry]
 
@@ -15716,6 +19410,18 @@ public func autofillUnpinnedAppMatches(entries: [LoginEntry], appPackage: String
 })
 }
 /**
+ * How long a secret copy stays on the clipboard before Rust wipes it, in
+ * seconds: one constant in `dern-session` for every platform, not a user
+ * setting. Settings screens show this value and never their own.
+ */
+public func sensitiveClipboardTtlSecs() -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_sensitive_clipboard_ttl_secs(uniffiCallStatus
+    )
+})
+}
+/**
  * Reads the authenticated header of a `.dern-backup` archive without running
  * `Argon2id` or unlocking the client.
  */
@@ -15756,6 +19462,52 @@ public func androidApkKeyHashOrigin(certSha256Hex: String)throws  -> String  {
 })
 }
 /**
+ * The `clientDataJSON` of an assertion for `rp_id` over `challenge_b64`
+ * from `caller`, with the origin derived in Rust from the caller as
+ * [`DernClient::assert_passkey_for_caller_with_presence`] derives it. A
+ * provider whose caller gave no client data hash calls this first, signs
+ * [`crate::passkey_user_verification_message`] of the hash with the
+ * presence key, then asserts with `client_data_hash_b64` set to the hash
+ * and returns this JSON to the caller. A caller that may not act for
+ * `rp_id` is refused.
+ */
+public func passkeyAssertionClientData(rpId: String, challengeB64: String, caller: CallerInfo)async throws  -> PasskeyClientData  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_func_passkey_assertion_client_data(FfiConverterString.lower(rpId),FfiConverterString.lower(challengeB64),FfiConverterTypeCallerInfo_lower(caller)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeyClientData_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+/**
+ * Rust's privileged-browser list in the JSON form `AndroidX`
+ * `CallingAppInfo.getOrigin(privilegedAllowlist)` reads, so the app reads
+ * the browser's stated origin with the same list Rust checks it against.
+ */
+public func privilegedBrowserAllowlistJson() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_privileged_browser_allowlist_json(uniffiCallStatus
+    )
+})
+}
+/**
+ * The version of Rust's trusted-browser list.
+ */
+public func trustedBrowsersVersion() -> UInt32  {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_trusted_browsers_version(uniffiCallStatus
+    )
+})
+}
+/**
  * Verifies `https://<rp_id>/.well-known/assetlinks.json` for a native Android
  * app caller (`package_name` + active/historical APK signing certificate
  * SHA-256 digests) before creating or asserting a passkey.
@@ -15773,6 +19525,49 @@ public func verifyAndroidAssetLinks(rpId: String, packageName: String, certSha25
             liftFunc: FfiConverterTypeAssetLinksResult_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
+}
+/**
+ * Encodes `text` (a pairing ticket or a Shamir share) as a QR code at the
+ * smallest version that holds it, with medium error correction.
+ */
+public func qrMatrix(text: String)throws  -> QrMatrix  {
+    return try  FfiConverterTypeQrMatrix_lift(try rustCallWithError(FfiConverterTypeDernError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_qr_matrix(
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+/**
+ * The message a presence key signs to vouch for user verification when a
+ * passkey is created: `"dern-passkey-uv-create-v1" || SHA-256(challenge)`,
+ * where the challenge is `challenge_b64` decoded as
+ * [`DernClient::create_passkey_for_caller_with_presence`] decodes it. Sign
+ * these bytes with the enrolled presence key, after a fresh biometric or
+ * device-credential check.
+ */
+public func passkeyRegistrationVerificationMessage(challengeB64: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeDernError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_passkey_registration_verification_message(
+        FfiConverterString.lower(challengeB64),uniffiCallStatus
+    )
+})
+}
+/**
+ * The message a presence key signs to vouch for user verification in a
+ * passkey ceremony: `"dern-passkey-uv-v1" || client_data_hash`. Sign these
+ * bytes with the enrolled presence key, after a fresh biometric or
+ * device-credential check, and pass the signature to
+ * [`DernClient::assert_passkey_with_presence`].
+ */
+public func passkeyUserVerificationMessage(clientDataHash: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeDernError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_passkey_user_verification_message(
+        FfiConverterData.lower(clientDataHash),uniffiCallStatus
+    )
+})
 }
 /**
  * The limits and defaults of the session policy, as `dern-session`
@@ -15833,6 +19628,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_func_autofill_unpinned_app_matches() != 55365) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_func_sensitive_clipboard_ttl_secs() != 17607) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_func_inspect_dern_backup() != 20498) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15842,7 +19640,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_func_android_apk_key_hash_origin() != 54969) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_func_passkey_assertion_client_data() != 64721) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_privileged_browser_allowlist_json() != 58915) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_trusted_browsers_version() != 6243) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_func_verify_android_asset_links() != 4443) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_qr_matrix() != 12552) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_passkey_registration_verification_message() != 61682) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_passkey_user_verification_message() != 37220) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_session_policy_limits() != 43949) {
@@ -15864,6 +19680,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_change_protection() != 27520) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_change_protection_with_reauth() != 13594) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_devices() != 48392) {
@@ -15894,6 +19713,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_and_reset() != 61068) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_and_reset_with_reauth() != 30834) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_with_sign_in() != 15676) {
@@ -15968,6 +19790,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_copy_item_field() != 9491) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_item_section_field() != 19589) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_item_section_field_labelled() != 17741) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_copy_public() != 9333) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15980,13 +19808,52 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_register_clipboard_sink() != 39953) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_copy_field() != 47867) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_fields() != 53413) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_fill() != 4215) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_fill_field() != 11902) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_overrides() != 50294) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_update_login() != 40126) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_pin_app_binding() != 31191) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_totp_code() != 46837) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_set_website_icons_enabled() != 44145) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_website_icon() != 39695) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_website_icons_enabled() != 49060) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_apply_import() != 18468) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 7526) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup_with_reauth() != 60233) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_reauth() != 29256) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_with_reauth() != 34067) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_preview_import() != 60655) {
@@ -16088,19 +19955,58 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey() != 10490) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_for_caller() != 34809) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_for_caller_with_presence() != 45232) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_with_presence() != 36970) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey() != 52382) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey_for_caller() != 42604) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey_for_caller_with_presence() != 54512) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_delete_passkey() != 40814) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_delete_passkey_with_reauth() != 2897) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_export_passkeys_cxf() != 34281) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_passkeys_cxf_with_reauth() != 16339) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_import_passkeys_cxf() != 21654) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_list_passkeys() != 17735) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_begin_reauth() != 18384) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_complete_reauth() != 28102) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_enrol_presence_key() != 45919) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_presence_key_enrolled() != 28024) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_presence_key_enrolled_is() != 57508) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_unlock_enrolling_presence_key() != 46154) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_app_backgrounded() != 64109) {
@@ -16133,13 +20039,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_set_session_policy() != 391) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_set_session_policy_with_reauth() != 11747) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_system_sleep() != 48408) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_unlock_from() != 3260) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_shamir_combine() != 61334) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_shamir_split() != 3546) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_add_device() != 34318) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_add_device_with_reauth() != 61708) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_check_account() != 58279) {
@@ -16149,6 +20067,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_confirm_account() != 59300) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_confirm_account_with_reauth() != 29540) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_create_vault() != 9904) {
@@ -16166,13 +20087,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_share_item() != 17683) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_share_item_with_reauth() != 58624) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_share_vault() != 10984) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_share_vault_with_reauth() != 32102) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_sweep_vault() != 26128) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_unshare_vault() != 21973) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_check_ssh_key() != 36527) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_clear_generator_history() != 51022) {
@@ -16184,6 +20114,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_generate_secret() != 32981) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_generate_ssh_key() != 4930) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_generator_history() != 52141) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -16191,6 +20124,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_run_watchtower() != 27731) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_run_watchtower_audit() != 48534) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_set_watchtower_breach_check_enabled() != 33459) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_watchtower_breach_check_enabled() != 50593) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_setuplistener_open_sign_in() != 12035) {

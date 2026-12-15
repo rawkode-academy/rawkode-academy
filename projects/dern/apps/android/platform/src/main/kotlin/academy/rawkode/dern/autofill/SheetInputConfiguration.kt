@@ -8,10 +8,11 @@ internal data class SheetInputConfiguration(val inputType: Int, val imeOptions: 
 
 /**
  * Builds the configuration of a sheet input. Every state carries
- * [EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING], so the keyboard never
- * learns a passphrase, a password or a login name typed into a sheet, and a
- * password that "Show" turned into [InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD]
- * keeps it too.
+ * [EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING] and
+ * [InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS], so the keyboard neither learns
+ * nor suggests a passphrase, a password or a login name typed into a sheet,
+ * and a password that "Show" turned into
+ * [InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD] keeps both.
  */
 internal fun sheetInputConfiguration(
     isPassword: Boolean,
@@ -19,13 +20,13 @@ internal fun sheetInputConfiguration(
     submitsOnDone: Boolean,
 ): SheetInputConfiguration {
     val action = if (submitsOnDone) EditorInfo.IME_ACTION_DONE else EditorInfo.IME_ACTION_NEXT
-    val inputType = when {
-        !isPassword -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        passwordVisible -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-        else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+    val variation = when {
+        !isPassword -> 0
+        passwordVisible -> InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        else -> InputType.TYPE_TEXT_VARIATION_PASSWORD
     }
     return SheetInputConfiguration(
-        inputType = inputType,
+        inputType = InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
         imeOptions = action or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING,
     )
 }

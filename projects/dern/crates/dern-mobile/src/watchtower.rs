@@ -7,9 +7,12 @@ use dern_core::crypto::random;
 use dern_core::encoding::hex;
 use dern_core::generate::{
     ApiTokenFormat, ApiTokenOptions, GeneratorRequest, GeneratorStrength, PassphraseOptions,
-    PasswordOptions, PinOptions, SshKeyOptions, WordCase, generate, measure_strength,
+    PasswordOptions, PinOptions, SshKeyOptions, SshKeypairCheck, WordCase, check_ssh_keypair,
+    generate, measure_strength,
 };
 use dern_core::ports::{Clock as _, GeneratorHistoryEntry, SystemClock};
+use dern_session::watchtower::breach_check_enabled;
+use dern_store::Keyring;
 use dern_watchtower::{
     OAuthSessionStatus, VaultAuditInput, WatchtowerCategory, WatchtowerConfig, WatchtowerEngine,
     WatchtowerFinding, WatchtowerInput, WatchtowerReport, WatchtowerSeverity,
@@ -17,7 +20,7 @@ use dern_watchtower::{
 use futures_util::future::join_all;
 use zeroize::Zeroizing;
 
-use crate::{DernClient, DernError, Result};
+use crate::{DernClient, DernError, Result, locked};
 
 /// Aggregate counts and health score (`0..=100`) returned by Watchtower.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -183,6 +186,46 @@ pub enum GeneratorParams {
     },
 }
 
+/// The kind of `OpenSSH` keypair [`DernClient::generate_ssh_key`] makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshKeyAlgorithm {
+    /// `ssh-ed25519`.
+    Ed25519,
+    /// `ssh-mldsa44-ed25519`: post-quantum hybrid, `ML-DSA-44` and
+    /// `Ed25519` composite signatures, the format `dern-agent` signs with.
+    Mldsa44Ed25519,
+}
+
+/// Whether an `#SshKey` item's key material is a usable keypair, from
+/// [`DernClient::check_ssh_key`]. Never carries the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshKeyCheck {
+    /// The private key signs for the item's public key.
+    Keypair,
+    /// The private key does not parse or does not sign for the item's
+    /// public key: no client can use it. Every `ssh-mldsa44-ed25519` key the
+    /// Flutter generator made is like this; generate a new key pair and
+    /// replace the public key wherever it was installed.
+    NotAKeypair,
+    /// Not an `#SshKey` item, or key material this check cannot judge (no
+    /// public key, an algorithm Dern does not generate, another private
+    /// key format, or an encrypted key). Nothing to warn about.
+    NotChecked,
+}
+
+impl From<SshKeypairCheck> for SshKeyCheck {
+    fn from(check: SshKeypairCheck) -> Self {
+        match check {
+            SshKeypairCheck::Keypair => Self::Keypair,
+            SshKeypairCheck::NotAKeypair => Self::NotAKeypair,
+            SshKeypairCheck::NotChecked => Self::NotChecked,
+        }
+    }
+}
+
+/// The item type [`DernClient::check_ssh_key`] judges.
+const SSH_KEY_KIND: &str = "#SshKey";
+
 /// Live entropy and strength metrics for a generated or typed secret.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct GeneratorStrengthInfo {
@@ -299,6 +342,68 @@ impl DernClient {
         Ok(map_report(report))
     }
 
+    /// Whether Watchtower's online breach check is on for this device: the
+    /// user's sealed choice, or `dern-session`'s default (off) until they
+    /// choose. Needs the app unlocked.
+    pub async fn watchtower_breach_check_enabled(&self) -> Result<bool> {
+        let guard = self.unlocked_guard().await;
+        let unlocked = guard.as_ref().ok_or_else(locked)?;
+        Ok(breach_check_enabled(
+            unlocked.contents.watchtower_breach_check,
+        ))
+    }
+
+    /// Turns Watchtower's online breach check on or off for this device and
+    /// seals the choice in the keyring. Needs the app unlocked. With the
+    /// check on, [`Self::run_watchtower_audit`] sends the first five hex
+    /// characters of each audited password's SHA-1, and this device's
+    /// address, to Have I Been Pwned.
+    pub async fn set_watchtower_breach_check_enabled(&self, enabled: bool) -> Result<()> {
+        let generation = self.lock_generation();
+        if self.unlocked_guard().await.is_none() {
+            return Err(locked());
+        }
+        let protection = self
+            .protection
+            .lock()
+            .map_err(|_| DernError::new("protection lock poisoned"))?
+            .clone()
+            .ok_or_else(locked)?;
+        if !self.unlocked_since(generation) {
+            return Err(locked());
+        }
+        let path = self.keyring_path();
+        let protector = protection.protector()?;
+        tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, protector).update(|contents| {
+                contents.watchtower_breach_check = Some(enabled);
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| DernError::new(format!("keyring update task failed: {e}")))??;
+        let mut guard = self.unlocked.lock().await;
+        if !self.unlocked_since(generation) {
+            return Err(locked());
+        }
+        let unlocked = guard.as_mut().ok_or_else(locked)?;
+        unlocked.contents.watchtower_breach_check = Some(enabled);
+        Ok(())
+    }
+
+    /// Runs Watchtower as [`Self::run_watchtower`] does, with the breach
+    /// check this device's sealed choice allows: off unless the user turned
+    /// it on with [`Self::set_watchtower_breach_check_enabled`]. Native
+    /// clients call this, so no client flag can send a hash prefix the user
+    /// did not agree to.
+    pub async fn run_watchtower_audit(
+        &self,
+        include_archived: bool,
+    ) -> Result<WatchtowerReportInfo> {
+        let check_breaches = self.watchtower_breach_check_enabled().await?;
+        self.run_watchtower(check_breaches, include_archived).await
+    }
+
     /// Dismisses or restores a Watchtower finding in `AccountIndex` synced
     /// across devices.
     pub async fn dismiss_watchtower_alert(
@@ -327,36 +432,51 @@ impl DernClient {
         record_in_history: bool,
     ) -> Result<GeneratedSecretInfo> {
         let req = to_generator_request(params)?;
-        if record_in_history && self.session.is_some() {
-            // A client that owns its session says so rather than silently
-            // leaving the value out of the history the user asked for.
-            let guard = self.unlocked_guard().await;
-            if guard.is_none() {
-                return Err(crate::locked());
+        self.generate(&req, domain, record_in_history).await
+    }
+
+    /// Generates an `OpenSSH` keypair of `algorithm`: the private key PEM as
+    /// `value`, the public key line as `public_value` and its `SHA256:`
+    /// fingerprint, recorded in generator history like
+    /// [`Self::generate_secret`] (kind `sshKey`).
+    pub async fn generate_ssh_key(
+        &self,
+        algorithm: SshKeyAlgorithm,
+        comment: String,
+        domain: Option<String>,
+        record_in_history: bool,
+    ) -> Result<GeneratedSecretInfo> {
+        let options = SshKeyOptions { comment };
+        let req = match algorithm {
+            SshKeyAlgorithm::Ed25519 => GeneratorRequest::SshKey(options),
+            SshKeyAlgorithm::Mldsa44Ed25519 => GeneratorRequest::SshMldsa44Ed25519(options),
+        };
+        self.generate(&req, domain, record_in_history).await
+    }
+
+    /// Whether the `#SshKey` item `item` in `vault` holds a usable keypair:
+    /// its `privateKey` must sign for its `publicKey`. Rust reads the key, so
+    /// the app never holds it to ask; the answer carries no key material.
+    /// Any other item type is [`SshKeyCheck::NotChecked`]. A lock that
+    /// lands while it runs fails it with the locked error.
+    pub async fn check_ssh_key(&self, vault: String, item: String) -> Result<SshKeyCheck> {
+        let detail = self.item(vault, item).await?;
+        if detail.kind != SSH_KEY_KIND {
+            return Ok(SshKeyCheck::NotChecked);
+        }
+        let mut private_key = None;
+        let mut public_key = None;
+        for field in detail.fields {
+            match field.key.as_str() {
+                "privateKey" => private_key = Some(Zeroizing::new(field.value)),
+                "publicKey" => public_key = Some(field.value),
+                _ => drop(Zeroizing::new(field.value)),
             }
         }
-        let out = generate(&req)?;
-        if record_in_history {
-            let guard = self.unlocked_guard().await;
-            if let Some(unlocked) = guard.as_ref() {
-                let id = hex(&random::<16>());
-                let entry = GeneratorHistoryEntry::new(
-                    id,
-                    out.kind,
-                    Zeroizing::new(out.value.as_str().to_owned()),
-                    domain.filter(|d| !d.trim().is_empty()),
-                    SystemClock.now(),
-                );
-                unlocked.engine.trust().record_generated(&entry).await?;
-            }
-        }
-        Ok(GeneratedSecretInfo {
-            kind: out.kind.as_str().to_owned(),
-            value: out.value.as_str().to_owned(),
-            public_value: out.public_value.clone(),
-            fingerprint: out.fingerprint.clone(),
-            strength: map_strength(&out.strength),
-        })
+        let Some(private_key) = private_key else {
+            return Ok(SshKeyCheck::NotChecked);
+        };
+        Ok(check_ssh_keypair(&private_key, public_key.as_deref()).into())
     }
 
     /// Evaluates Shannon and pattern-adjusted effective entropy bits for any
@@ -399,6 +519,47 @@ impl DernClient {
         let engine = self.engine().await?;
         engine.trust().clear_generated_history().await?;
         Ok(())
+    }
+}
+
+impl DernClient {
+    /// Runs `req`, recording the value in generator history when asked.
+    async fn generate(
+        &self,
+        req: &GeneratorRequest,
+        domain: Option<String>,
+        record_in_history: bool,
+    ) -> Result<GeneratedSecretInfo> {
+        if record_in_history && self.session.is_some() {
+            // A client that owns its session says so rather than silently
+            // leaving the value out of the history the user asked for.
+            let guard = self.unlocked_guard().await;
+            if guard.is_none() {
+                return Err(crate::locked());
+            }
+        }
+        let out = generate(req)?;
+        if record_in_history {
+            let guard = self.unlocked_guard().await;
+            if let Some(unlocked) = guard.as_ref() {
+                let id = hex(&random::<16>());
+                let entry = GeneratorHistoryEntry::new(
+                    id,
+                    out.kind,
+                    Zeroizing::new(out.value.as_str().to_owned()),
+                    domain.filter(|d| !d.trim().is_empty()),
+                    SystemClock.now(),
+                );
+                unlocked.engine.trust().record_generated(&entry).await?;
+            }
+        }
+        Ok(GeneratedSecretInfo {
+            kind: out.kind.as_str().to_owned(),
+            value: out.value.as_str().to_owned(),
+            public_value: out.public_value.clone(),
+            fingerprint: out.fingerprint.clone(),
+            strength: map_strength(&out.strength),
+        })
     }
 }
 
@@ -675,6 +836,57 @@ mod tests {
 
         let weak = client.measure_secret_strength("123456".into());
         assert_eq!(weak.level, "weak");
+    }
+
+    #[tokio::test]
+    async fn ssh_keys_are_generated_in_rust_for_both_algorithms() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+
+        for (algorithm, key_type) in [
+            (SshKeyAlgorithm::Ed25519, "ssh-ed25519 "),
+            (SshKeyAlgorithm::Mldsa44Ed25519, "ssh-mldsa44-ed25519 "),
+        ] {
+            let key = client
+                .generate_ssh_key(algorithm, "phone@dern".into(), None, false)
+                .await
+                .unwrap();
+            assert_eq!(key.kind, "sshKey");
+            assert!(key.value.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+            let public = key.public_value.as_deref().unwrap();
+            assert!(public.starts_with(key_type) && public.ends_with(" phone@dern"));
+            assert!(key.fingerprint.as_deref().unwrap().starts_with("SHA256:"));
+            assert_eq!(key.strength.level, "strong");
+        }
+
+        // The post-quantum public key carries 1312 + 32 key bytes.
+        let pqc = client
+            .generate_ssh_key(SshKeyAlgorithm::Mldsa44Ed25519, String::new(), None, false)
+            .await
+            .unwrap();
+        let blob = data_encoding::BASE64
+            .decode(
+                pqc.public_value
+                    .unwrap()
+                    .split(' ')
+                    .nth(1)
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(blob.len(), 4 + 19 + 4 + 1312 + 32);
+
+        assert!(
+            client
+                .generate_ssh_key(
+                    SshKeyAlgorithm::Mldsa44Ed25519,
+                    "two\nlines".into(),
+                    None,
+                    false
+                )
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use dern_core::encoding::{Bytes, b64, unb64};
+use dern_core::encoding::{Bytes, b64, sha256, unb64};
 use dern_core::engine::{Engine, PasskeyEntry};
 use dern_core::export_auth::{ExportAuthorization, ExportFormat};
 use dern_core::passkey::{
@@ -17,7 +17,7 @@ use dern_core::vault::VaultRef;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use crate::{DernClient, DernError, Protection, Result};
+use crate::{DernClient, DernError, Protection, ReauthTicket, Result};
 
 const ASSET_LINKS_MAX_BYTES: usize = 512 * 1024;
 const ASSET_LINKS_TIMEOUT: Duration = Duration::from_secs(8);
@@ -240,16 +240,59 @@ impl DernClient {
     ) -> Result<String> {
         let started = self.lock_generation.start();
         let json = async {
-            let (auth, _) = self
+            let (auth, _, engine) = self
                 .authorize_export(ExportFormat::FidoCxf, protection, acknowledged_risk)
                 .await?;
-            let engine = self.engine().await?;
             export_passkeys_cxf_with(engine.as_ref(), vault.as_deref(), true, &auth).await
         }
         .await;
         // Copied out of its wiped buffer only once no lock ran meanwhile.
         let json = self.release(started, json).await?;
         Ok((*json).clone())
+    }
+
+    /// [`Self::export_passkeys_cxf`] authorised by `reauth`, an
+    /// [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+    /// user's risk acknowledgement, instead of the unlock secret and a
+    /// separate acknowledgement flag.
+    pub async fn export_passkeys_cxf_with_reauth(
+        &self,
+        vault: Option<String>,
+        reauth: ReauthTicket,
+    ) -> Result<String> {
+        let started = self.lock_generation.start();
+        let json = async {
+            let (auth, _, engine) = self
+                .authorize_export_with_reauth(ExportFormat::FidoCxf, &reauth)
+                .await?;
+            export_passkeys_cxf_with(engine.as_ref(), vault.as_deref(), true, &auth).await
+        }
+        .await;
+        // Copied out of its wiped buffer only once no lock ran meanwhile.
+        let json = self.release(started, json).await?;
+        Ok((*json).clone())
+    }
+
+    /// [`Self::assert_passkey`] with the user-verified flag taken from a
+    /// proof instead of the caller's word: `presence_signature` is the
+    /// enrolled presence key's signature over
+    /// [`crate::passkey_user_verification_message`] of
+    /// `params.client_data_hash_b64`, made after a fresh biometric or
+    /// device-credential check. With a valid signature the assertion is
+    /// user-verified; with none it is not, whatever `params.user_verified`
+    /// says; an invalid signature, or one without a client data hash, fails
+    /// the call rather than quietly asserting without verification.
+    pub async fn assert_passkey_with_presence(
+        &self,
+        params: PasskeyAssertionParams,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<PasskeyAssertionResult> {
+        let mut params = params;
+        params.user_verified = self
+            .assertion_user_verified(params.client_data_hash_b64.as_deref(), presence_signature)
+            .await?;
+        let engine = self.engine().await?;
+        assert_passkey_with(engine.as_ref(), params, true).await
     }
 
     /// Imports passkey credentials from a FIDO Alliance CXF JSON document into
@@ -273,16 +316,358 @@ impl DernClient {
         credential_id_b64: Option<String>,
     ) -> Result<()> {
         let engine = self.engine().await?;
-        let vref = resolve_vault_arg(engine.as_ref(), &vault, false).await?;
-        let cid = credential_id_b64
-            .as_deref()
-            .map(|s| decode_b64_any(s, "credential_id_b64"))
-            .transpose()?;
-        engine
-            .delete_passkey(&vref, &item_name_or_id, cid.as_deref())
+        delete_passkey_in(
+            &engine,
+            &vault,
+            &item_name_or_id,
+            credential_id_b64.as_deref(),
+        )
+        .await
+    }
+
+    /// [`Self::delete_passkey`] that needs `reauth`, a
+    /// [`crate::ReauthScope::DeletePasskey`] ticket, spent before anything
+    /// is deleted.
+    pub async fn delete_passkey_with_reauth(
+        &self,
+        vault: String,
+        item_name_or_id: String,
+        credential_id_b64: Option<String>,
+        reauth: ReauthTicket,
+    ) -> Result<()> {
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::DeletePasskey)
             .await?;
+        delete_passkey_in(
+            &engine,
+            &vault,
+            &item_name_or_id,
+            credential_id_b64.as_deref(),
+        )
+        .await
+    }
+}
+
+/// [`DernClient::delete_passkey`] on the account of `engine`.
+async fn delete_passkey_in<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    vault: &str,
+    item_name_or_id: &str,
+    credential_id_b64: Option<&str>,
+) -> Result<()> {
+    let vref = resolve_vault_arg(engine, vault, false).await?;
+    let cid = credential_id_b64
+        .map(|s| decode_b64_any(s, "credential_id_b64"))
+        .transpose()?;
+    engine
+        .delete_passkey(&vref, item_name_or_id, cid.as_deref())
+        .await?;
+    Ok(())
+}
+
+impl DernClient {
+    /// Refuses a user-verified flag on the client's word (S14) once the
+    /// keyring holds a presence key: on such a device a verified user is
+    /// one the presence key's signature vouches for, so a key that cannot
+    /// sign, or a failed enrolment check, never falls back to a bool.
+    /// Without a presence key (the Flutter app never enrols one) the flag
+    /// is taken as before.
+    async fn refuse_unproven_user_verification(&self, user_verified: bool) -> Result<()> {
+        if user_verified && self.presence_key_enrolled().await? {
+            return Err(DernError::new(
+                "this device has a presence key: user verification must be its signature, not the app's word",
+            ));
+        }
         Ok(())
     }
+
+    /// Whether an assertion over `client_data_hash_b64` is user-verified:
+    /// not without `presence_signature`, yes with a valid one over
+    /// [`dern_session::presence::user_verification_message`] of the hash,
+    /// and an error for an invalid one or one without a hash.
+    async fn assertion_user_verified(
+        &self,
+        client_data_hash_b64: Option<&str>,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        let Some(signature) = presence_signature else {
+            return Ok(false);
+        };
+        let hash = client_data_hash_b64.ok_or_else(|| {
+            DernError::new("user verification needs the client data hash it vouches for")
+        })?;
+        let hash: [u8; 32] = decode_b64_any(hash, "client_data_hash_b64")?
+            .try_into()
+            .map_err(|_| DernError::new("client_data_hash_b64 must decode to exactly 32 bytes"))?;
+        self.verify_presence(
+            &dern_session::presence::user_verification_message(&hash),
+            &signature,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Whether a registration for `challenge_b64` is user-verified: not
+    /// without `presence_signature`, yes with a valid one over
+    /// [`dern_session::presence::registration_verification_message`] of the
+    /// challenge, and an error for an invalid one.
+    async fn registration_user_verified(
+        &self,
+        challenge_b64: &str,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        let Some(signature) = presence_signature else {
+            return Ok(false);
+        };
+        let challenge = decode_challenge_b64(challenge_b64)?;
+        self.verify_presence(
+            &dern_session::presence::registration_verification_message(&challenge),
+            &signature,
+        )
+        .await?;
+        Ok(true)
+    }
+}
+
+/// Who asked for a passkey, as the platform verified it. Rust derives the
+/// `WebAuthn` origin from it; a client never states the origin itself.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum CallerInfo {
+    /// A native Android app, by package and the SHA-256 digests of its
+    /// signing certificates (current first, then past ones). Its origin is
+    /// `android:apk-key-hash:` of the first, once the relying party's
+    /// `assetlinks.json` authorizes the app.
+    AndroidApp {
+        /// The package name.
+        package: String,
+        /// The signing-certificate digests.
+        cert_sha256s: Vec<String>,
+        /// Whether the app has several signers, which must then all be
+        /// authorized.
+        multiple_signers: bool,
+    },
+    /// An Android browser (or Google Play services on its behalf) that
+    /// states the page origin. The origin is used only when the package and
+    /// a certificate are on Rust's privileged-browser list and the origin
+    /// is an `https` origin of the relying party; otherwise the request is
+    /// refused.
+    AndroidBrowser {
+        /// The package name.
+        package: String,
+        /// The signing-certificate digests, current and past.
+        cert_sha256s: Vec<String>,
+        /// The origin the browser stated.
+        claimed_origin: String,
+        /// Android's `Build.TYPE`: test-key signatures count only on
+        /// `userdebug`.
+        android_build_type: Option<String>,
+    },
+    /// The Apple platform, for the iOS credential provider extension: the
+    /// system matched the requesting app or page to the relying party.
+    /// The origin is `ios:webcredentials:<rpId>`.
+    ApplePlatform,
+    /// Dern itself, creating a passkey the user asked for in the app. The
+    /// origin is `https://<rpId>`.
+    InApp,
+}
+
+/// The `WebAuthn` origin of a request from `caller` for `rp_id`, or an
+/// error when the caller may not act for that relying party.
+async fn caller_origin(rp_id: &str, caller: CallerInfo) -> Result<String> {
+    use dern_session::browsers::{apple_platform_origin, in_app_origin, privileged_browser_origin};
+    let refused = |e: dern_session::browsers::CallerRefusal| DernError::new(e.to_string());
+    match caller {
+        CallerInfo::AndroidApp {
+            package,
+            cert_sha256s,
+            multiple_signers,
+        } => {
+            let verified = verify_android_asset_links(
+                rp_id.to_owned(),
+                package,
+                cert_sha256s,
+                multiple_signers,
+            )
+            .await?;
+            if verified.authorized {
+                Ok(verified.origin)
+            } else {
+                Err(DernError::new(verified.reason.unwrap_or_else(|| {
+                    "the calling app is not linked to this site".to_owned()
+                })))
+            }
+        }
+        CallerInfo::AndroidBrowser {
+            package,
+            cert_sha256s,
+            claimed_origin,
+            android_build_type,
+        } => privileged_browser_origin(
+            &package,
+            &cert_sha256s,
+            android_build_type.as_deref(),
+            &claimed_origin,
+            rp_id,
+        )
+        .map_err(refused),
+        CallerInfo::ApplePlatform => apple_platform_origin(rp_id).map_err(refused),
+        CallerInfo::InApp => in_app_origin(rp_id).map_err(refused),
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl DernClient {
+    /// [`DernClient::create_passkey`] for `caller`: the origin is derived
+    /// in Rust from the verified caller, and `params.origin` is ignored. A
+    /// caller that may not act for `params.rp_id` is refused before
+    /// anything is created. `params.user_verified` is the client's word, so
+    /// once the keyring holds a presence key a `true` is refused: user
+    /// verification must then come through
+    /// [`DernClient::create_passkey_for_caller_with_presence`].
+    pub async fn create_passkey_for_caller(
+        &self,
+        mut params: PasskeyCreateParams,
+        caller: CallerInfo,
+    ) -> Result<PasskeyCreatedResult> {
+        self.refuse_unproven_user_verification(params.user_verified)
+            .await?;
+        params.origin = caller_origin(&params.rp_id, caller).await?;
+        self.create_passkey(params).await
+    }
+
+    /// [`DernClient::assert_passkey`] for `caller`: the origin is derived
+    /// in Rust from the verified caller, and `params.origin` is ignored. A
+    /// caller that may not act for `params.rp_id` is refused before
+    /// anything is signed. `params.user_verified` is the client's word, so
+    /// once the keyring holds a presence key a `true` is refused: user
+    /// verification must then come through
+    /// [`DernClient::assert_passkey_for_caller_with_presence`].
+    pub async fn assert_passkey_for_caller(
+        &self,
+        mut params: PasskeyAssertionParams,
+        caller: CallerInfo,
+    ) -> Result<PasskeyAssertionResult> {
+        self.refuse_unproven_user_verification(params.user_verified)
+            .await?;
+        params.origin = caller_origin(&params.rp_id, caller).await?;
+        self.assert_passkey(params).await
+    }
+
+    /// [`DernClient::create_passkey_for_caller`] with the user-verified flag
+    /// taken from a proof instead of `params.user_verified`:
+    /// `presence_signature` is the enrolled presence key's signature over
+    /// [`crate::passkey_registration_verification_message`] of
+    /// `params.challenge_b64`, made after a fresh biometric or
+    /// device-credential check. With a valid signature the registration is
+    /// user-verified; with none it is not; an invalid signature fails the
+    /// call before anything is created. The origin comes from `caller`.
+    pub async fn create_passkey_for_caller_with_presence(
+        &self,
+        mut params: PasskeyCreateParams,
+        caller: CallerInfo,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<PasskeyCreatedResult> {
+        params.origin = caller_origin(&params.rp_id, caller).await?;
+        params.user_verified = self
+            .registration_user_verified(&params.challenge_b64, presence_signature)
+            .await?;
+        self.create_passkey(params).await
+    }
+
+    /// [`DernClient::assert_passkey_for_caller`] with the user-verified flag
+    /// taken from a proof, as [`DernClient::assert_passkey_with_presence`]
+    /// takes it: the origin comes from `caller` and user verification from
+    /// `presence_signature`, so neither is the client's word.
+    pub async fn assert_passkey_for_caller_with_presence(
+        &self,
+        mut params: PasskeyAssertionParams,
+        caller: CallerInfo,
+        presence_signature: Option<Vec<u8>>,
+    ) -> Result<PasskeyAssertionResult> {
+        params.origin = caller_origin(&params.rp_id, caller).await?;
+        params.user_verified = self
+            .assertion_user_verified(params.client_data_hash_b64.as_deref(), presence_signature)
+            .await?;
+        self.assert_passkey(params).await
+    }
+}
+
+/// The client data of an assertion a provider makes for a caller that gave
+/// no client data hash, such as a native Android app.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasskeyClientData {
+    /// The `clientDataJSON` to return to the caller, base64url.
+    pub client_data_json_b64: String,
+    /// Its SHA-256, base64url: the hash the presence key's user
+    /// verification signs and the assertion is made over.
+    pub client_data_hash_b64: String,
+}
+
+/// The `clientDataJSON` of an assertion for `rp_id` over `challenge_b64`
+/// from `caller`, with the origin derived in Rust from the caller as
+/// [`DernClient::assert_passkey_for_caller_with_presence`] derives it. A
+/// provider whose caller gave no client data hash calls this first, signs
+/// [`crate::passkey_user_verification_message`] of the hash with the
+/// presence key, then asserts with `client_data_hash_b64` set to the hash
+/// and returns this JSON to the caller. A caller that may not act for
+/// `rp_id` is refused.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn passkey_assertion_client_data(
+    rp_id: String,
+    challenge_b64: String,
+    caller: CallerInfo,
+) -> Result<PasskeyClientData> {
+    let origin = caller_origin(&rp_id, caller).await?;
+    let challenge = decode_b64_any(&challenge_b64, "challenge_b64")?;
+    let json = dern_core::passkey::assertion_client_data_json(&rp_id, &challenge, &origin)?;
+    let hash = sha256(json.as_bytes());
+    Ok(PasskeyClientData {
+        client_data_json_b64: b64(json.as_bytes()),
+        client_data_hash_b64: b64(&hash),
+    })
+}
+
+/// Rust's privileged-browser list in the JSON form `AndroidX`
+/// `CallingAppInfo.getOrigin(privilegedAllowlist)` reads, so the app reads
+/// the browser's stated origin with the same list Rust checks it against.
+#[uniffi::export]
+#[must_use]
+pub fn privileged_browser_allowlist_json() -> String {
+    use dern_session::browsers::TRUSTED_BROWSERS;
+    let apps: Vec<serde_json::Value> = TRUSTED_BROWSERS
+        .iter()
+        .map(|browser| {
+            let signatures: Vec<serde_json::Value> = browser
+                .signatures
+                .iter()
+                .map(|signature| {
+                    let colon_hex = signature
+                        .sha256
+                        .as_bytes()
+                        .chunks(2)
+                        .map(|pair| String::from_utf8_lossy(pair).to_ascii_uppercase())
+                        .collect::<Vec<_>>()
+                        .join(":");
+                    serde_json::json!({
+                        "build": signature.build.as_str(),
+                        "cert_fingerprint_sha256": colon_hex,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "type": "android",
+                "info": { "package_name": browser.package, "signatures": signatures },
+            })
+        })
+        .collect();
+    serde_json::json!({ "apps": apps }).to_string()
+}
+
+/// The version of Rust's trusted-browser list.
+#[uniffi::export]
+#[must_use]
+pub fn trusted_browsers_version() -> u32 {
+    dern_session::browsers::TRUSTED_BROWSERS_VERSION
 }
 
 /// Computes the canonical `android:apk-key-hash:<base64url>` origin from a
@@ -570,6 +955,18 @@ pub(crate) fn verify_asset_links_json(
     Ok(None)
 }
 
+/// A registration challenge as [`create_passkey_with`] decodes it, refused
+/// when empty: a user-verification proof must vouch for some challenge.
+pub(crate) fn decode_challenge_b64(challenge_b64: &str) -> Result<Vec<u8>> {
+    let challenge = decode_b64_any(challenge_b64, "challenge_b64")?;
+    if challenge.is_empty() {
+        return Err(DernError::new(
+            "user verification needs the challenge it vouches for",
+        ));
+    }
+    Ok(challenge)
+}
+
 fn decode_b64_any(raw: &str, what: &'static str) -> Result<Vec<u8>> {
     let trimmed = raw.trim();
     if let Ok(bytes) = unb64(trimmed) {
@@ -830,6 +1227,57 @@ mod tests {
 
     use super::*;
     use crate::{PLC, Protection};
+
+    #[test]
+    fn the_privileged_allowlist_json_carries_the_rust_table() {
+        let json: serde_json::Value =
+            serde_json::from_str(&privileged_browser_allowlist_json()).unwrap();
+        let apps = json["apps"].as_array().unwrap();
+        assert_eq!(apps.len(), dern_session::browsers::TRUSTED_BROWSERS.len());
+        let chrome = apps
+            .iter()
+            .find(|a| a["info"]["package_name"] == "com.android.chrome")
+            .unwrap();
+        assert_eq!(chrome["type"], "android");
+        let signatures = chrome["info"]["signatures"].as_array().unwrap();
+        assert_eq!(
+            signatures[0]["cert_fingerprint_sha256"],
+            "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83"
+        );
+        assert_eq!(signatures[0]["build"], "release");
+        assert_eq!(signatures[1]["build"], "userdebug");
+        assert_eq!(trusted_browsers_version(), 1);
+    }
+
+    #[tokio::test]
+    async fn in_app_and_apple_callers_get_the_relying_party_origin() {
+        assert_eq!(
+            caller_origin("example.com", CallerInfo::InApp)
+                .await
+                .unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            caller_origin("example.com", CallerInfo::ApplePlatform)
+                .await
+                .unwrap(),
+            "ios:webcredentials:example.com"
+        );
+        assert!(caller_origin("co.uk", CallerInfo::InApp).await.is_err());
+        // An app with no certificate cannot be checked against asset links.
+        assert!(
+            caller_origin(
+                "example.com",
+                CallerInfo::AndroidApp {
+                    package: "com.example".into(),
+                    cert_sha256s: vec![],
+                    multiple_signers: false,
+                }
+            )
+            .await
+            .is_err()
+        );
+    }
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // end-to-end create, attach, assert, and CXF round-trip

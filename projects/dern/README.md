@@ -101,7 +101,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
 | `dern-cue` | `crates/dern-cue` | `CueEvaluator` on [rscue](https://github.com/rawkode/rscue) (pure Rust, pinned git rev) over a wiped-on-drop in-memory file system; refuses registry dependencies, enforces source size, timeout/output/depth/node budgets and refuses a config's new evaluations while its timed-out ones still run (with a process-wide backstop); 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
 | `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral), and `dern-nmh`; it opens no TCP listener, only local IPC sockets and Native Messaging over standard input and output |
-| `dern-session` | `crates/dern-session` | Sans-IO security policy every client shares: boot-clock session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, and the secret-field, file-name, website-icon and autofill rules ([client conformance](docs/client-conformance.md)) |
+| `dern-session` | `crates/dern-session` | Sans-IO security policy every client shares: boot-clock session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, and the secret-field, file-name, website-icon and autofill rules and trusted browsers ([client conformance](docs/client-conformance.md)) |
 | `dern-watchtower` | `crates/dern-watchtower` | `WatchtowerEngine`: k-Anonymity HIBP `/range` (`Add-Padding: true`), local password strength scorer, ephemeral `HKDF`/`HMAC-SHA256` reuse detector, `http://` checks, offline `2fa.directory` / `passkeys.directory`, lifecycle alerts, and `WatchtowerDismissal`s |
 | `dern-import` | `crates/dern-import` | Importers (`.1pux`, 1P CSV, Bitwarden JSON/CSV, `keepass` `.kdbx` v3/v4 with pre-decryption `ImportLimits`, Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF), dry-run `ImportPreview` & conflict policies, `.dern-backup` archives, and `ExportAuthorization`-gated plaintext CSV/JSON export (CSV is spreadsheet-safe by default: cells starting with `=`, `+`, `-`, `@`, tab or CR get a leading `'`; `dern export --format plaintext-csv --exact` or `exactCsv: true` on mobile writes exact values for migration) |
 | `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by Android, iOS, and Flutter native shells, evaluating CUE with rscue (pure Rust, no extra native library), supporting PDS purge (`preview_purge_pds*`/`purge_pds*`), shared `dern-core::totp`, and `Protection`-verified `ExportAuthorization` |
@@ -462,6 +462,26 @@ cuenv task android                              # both, plus the signing-pin and
 
 Without the generated bindings, `:platform` compiles its stub sources.
 
+Google Play gets the native app. The manual `playRelease` workflow runs
+`scripts/publish-play.sh`. It builds `dern-mobile` with the release profile
+for `arm64-v8a` and `armeabi-v7a` and runs `./gradlew :app:bundleRelease`. It
+checks the bundle with `scripts/android-verify-bundle.sh`: every ABI has
+`libdern_mobile.so`, every library uses 16 KB pages, the permissions and
+backup and cleartext settings are right, the real bindings are compiled in,
+the `versionCode` is above `DERN_VERSION_CODE_FLOOR`, and the bundle is signed
+with the upload key (`ANDROID_UPLOAD_CERT_SHA256`). Then
+`scripts/publish-play.mjs` uploads it. The uploader refuses a `versionCode`
+that is not above the highest one Play has seen. With `--validate-only` (the
+workflow's default `mode`), it validates the Play edit and deletes it without
+committing.
+
+```sh
+scripts/android.sh --release --abis arm64-v8a,armeabi-v7a
+(cd apps/android && ./gradlew -Pdern.buildNumber=<n> :app:bundleRelease)   # local release builds fall back to the debug key
+DERN_VERSION_CODE_FLOOR=<n> ANDROID_UPLOAD_CERT_SHA256=<fingerprint> \
+  scripts/android-verify-bundle.sh apps/android/app/build/outputs/bundle/release/app-release.aab
+```
+
 ### Flutter (`apps/flutter`)
 
 On Android, use a build with `--with-rust-android` and select Dern as the
@@ -495,7 +515,7 @@ the resulting snapshot before saving its cursor.
 ```sh
 scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, Web build (compile check only; Flutter web is unsupported)
 scripts/flutter.sh apk [--with-rust-android]    # Android APK (optionally bundles dern-mobile UniFFI)
-scripts/flutter.sh aab --with-rust-android      # Android release App Bundle for Google Play (arm64-v8a, armeabi-v7a)
+scripts/flutter.sh aab --with-rust-android      # Android release App Bundle (arm64-v8a, armeabi-v7a); Play now ships the native app
 scripts/flutter.sh ios [--with-rust-ios]        # macOS: iOS Runner build (optionally bundles DernMobileFFI)
 ```
 

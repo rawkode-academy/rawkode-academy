@@ -9,7 +9,7 @@ use dern_core::ports::{Clock as _, Publisher as _, SystemClock};
 use dern_core::records::DeviceRecord;
 use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
 
-use crate::{DernClient, DernError, DeviceSummary, MobileEngine, Result};
+use crate::{DernClient, DernError, DeviceSummary, MobileEngine, ReauthTicket, Result};
 
 /// What the app shows while the phone adds another device. Called from
 /// Rust's threads.
@@ -92,8 +92,50 @@ impl DernClient {
         ticket: Option<String>,
         listener: Arc<dyn SponsorListener>,
     ) -> Result<DeviceSummary> {
+        self.sponsor_device(ticket, listener).await
+    }
+
+    /// [`Self::add_device`] that needs `reauth`, a
+    /// [`crate::ReauthScope::AddDevice`] ticket, spent before any ticket is
+    /// shown or the pairing mailbox is opened.
+    pub async fn add_device_with_reauth(
+        &self,
+        reauth: ReauthTicket,
+        ticket: Option<String>,
+        listener: Arc<dyn SponsorListener>,
+    ) -> Result<DeviceSummary> {
+        let generation = self.lock_generation();
+        let engine = self
+            .redeem_reauth(&reauth, dern_session::reauth::ReauthScope::AddDevice)
+            .await?;
+        self.sponsor_device_in(generation, engine, ticket, listener)
+            .await
+    }
+}
+
+impl DernClient {
+    /// Runs the sponsor side of adding a device; see
+    /// [`DernClient::add_device`].
+    async fn sponsor_device(
+        &self,
+        ticket: Option<String>,
+        listener: Arc<dyn SponsorListener>,
+    ) -> Result<DeviceSummary> {
         let generation = self.lock_generation();
         let engine = self.engine().await?;
+        self.sponsor_device_in(generation, engine, ticket, listener)
+            .await
+    }
+
+    /// [`Self::sponsor_device`] for the account of `engine`, unless a lock
+    /// ran since `generation`.
+    async fn sponsor_device_in(
+        &self,
+        generation: u64,
+        engine: Arc<MobileEngine>,
+        ticket: Option<String>,
+        listener: Arc<dyn SponsorListener>,
+    ) -> Result<DeviceSummary> {
         let ticket = if let Some(t) = ticket {
             let decoded = PairingTicket::decode(&t)?;
             if let Some(hint) = &decoded.did_hint

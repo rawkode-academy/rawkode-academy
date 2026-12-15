@@ -2,123 +2,23 @@
 //! clock, the lock fan-out and its listener, the sealed session policy, and
 //! no secret result after a lock.
 
-use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use dern_core::engine::{Engine, RichItemInput};
-use dern_core::fsm::StateMachine as _;
-use dern_core::item::ItemType;
-use dern_core::keys::LocalIdentity;
-use dern_core::ports::SpacePolicy;
-use dern_core::ports::memory::MemoryNetwork;
-use dern_cue::CueEvaluator;
 use dern_mobile::test_support;
 use dern_mobile::{
-    DernClient, DeviceStatus, GeneratorParams, LockListener, LockReason, Protection,
-    SessionConfiguration, SessionPolicy, SessionProcess, SetupListener, SponsorListener,
-    UnlockOrigin,
+    AutofillTarget, DernClient, DeviceStatus, GeneratorParams, LockListener, LockReason,
+    OverrideConfirmation, SessionConfiguration, SessionPolicy, SessionProcess, SetupListener,
+    SponsorListener, UnlockOrigin,
 };
 use dern_session::ManualClock;
-use dern_store::{DeviceKeyProtector, Keyring, OAuthSession, SessionConfig, TursoTrustStore};
+use dern_store::{DeviceKeyProtector, Keyring};
 
-const DID: &str = "did:plc:sessionaliceaaaaaaaaaaaa";
-const SECRET: &str = "correct-horse-battery-staple";
-const START: u64 = ManualClock::START_BOOT;
+mod common;
 
-fn key() -> Protection {
-    Protection::DeviceKey { key: vec![7; 32] }
-}
-
-fn wrong_key() -> Protection {
-    Protection::DeviceKey { key: vec![8; 32] }
-}
-
-fn app() -> SessionConfiguration {
-    SessionConfiguration {
-        policy_default: None,
-        process: SessionProcess::App,
-    }
-}
-
-/// Sets up `home` as an enrolled device sealed with [`key`], holding one
-/// vault (returned) with a login whose password is [`SECRET`]. It unlocks
-/// offline: nothing here needs a PDS.
-async fn enrolled(home: &Path) -> String {
-    let ring = Keyring::new(home.join("keyring.json"), DeviceKeyProtector::new([7; 32]));
-    let mut contents = ring.load().unwrap();
-    let store = TursoTrustStore::open(&home.join("dern.db"), &contents.db_key)
-        .await
-        .unwrap();
-    let net = MemoryNetwork::new();
-    let (engine, _) = Engine::test_account(
-        net.client(DID, "alice.test"),
-        store,
-        dern_core::ports::SystemClock,
-        "phone",
-    )
-    .await
-    .unwrap();
-    let engine = engine.with_evaluator(Arc::new(CueEvaluator));
-    let vault = engine
-        .create_vault("Personal", SpacePolicy::Members, None)
-        .await
-        .unwrap();
-    engine
-        .put_rich_item(
-            &vault,
-            RichItemInput {
-                fields: BTreeMap::from([
-                    ("username".into(), "alice".into()),
-                    ("password".into(), SECRET.into()),
-                ]),
-                ..RichItemInput::new("Bank", ItemType::parse("#Login").unwrap())
-            },
-        )
-        .await
-        .unwrap();
-    // Opening the vault keeps a verified copy in the local store, which the
-    // client reads offline.
-    engine.open_vault(&vault).await.unwrap();
-    let identity: LocalIdentity = engine.identity().clone();
-    drop(engine);
-    contents.state = dern_core::device::DeviceState::Fresh
-        .handle(dern_core::device::DeviceEvent::InitAccount {
-            did: DID.into(),
-            device: identity.device.id(),
-        })
-        .unwrap()
-        .0;
-    contents.identity = Some(identity);
-    // A reserved name that never resolves: anything that tries the network
-    // fails and falls back to the local copy.
-    let pds = "https://pds.invalid";
-    contents.session = Some(SessionConfig {
-        pds: pds.into(),
-        identifier: "alice.test".into(),
-        password: String::new(),
-        plc: "https://plc.invalid".into(),
-        oauth: Some(OAuthSession {
-            did: DID.into(),
-            pds: pds.into(),
-            issuer: pds.into(),
-            token_endpoint: format!("{pds}/oauth/token"),
-            revocation_endpoint: None,
-            client_id: "http://localhost".into(),
-            dpop_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into(),
-            refresh_token: "rt-1".into(),
-            access_token: None,
-            expires_at: None,
-        }),
-    });
-    ring.save(&contents).unwrap();
-    vault.to_string()
-}
-
-fn home_of(dir: &tempfile::TempDir) -> String {
-    dir.path().to_string_lossy().into_owned()
-}
+use common::{
+    DID, SECOND_DID, SECRET, START, add_second_account, app, enrolled, home_of, key, wrong_key,
+};
 
 /// Records every lock reason; optionally calls back into the client.
 #[derive(Default)]
@@ -611,7 +511,84 @@ async fn secrets_started_before_a_lock_are_refused() {
                 .await
                 .map(|h| format!("{h:?}")),
         );
+
+        // Shamir: both directions carry a secret.
         client.set_release_hook(None);
+        client.unlock(key()).await.unwrap();
+        let split = client.shamir_split(SECRET.into(), 2, 3).await.unwrap();
+        let shares: Vec<String> = split.shares.iter().map(|s| s.encoded.clone()).collect();
+        lock_in_flight(&client);
+        refused(client.shamir_split(SECRET.into(), 2, 3).await.map(|s| {
+            format!(
+                "{:?}",
+                s.shares.iter().map(|s| &s.encoded).collect::<Vec<_>>()
+            )
+        }));
+        client.unlock(key()).await.unwrap();
+        refused(client.shamir_combine(shares).await.map(|s| s.secret));
+        client.set_release_hook(None);
+    }
+}
+
+#[tokio::test]
+async fn shamir_shares_split_and_combine_only_while_unlocked() {
+    let dir = tempfile::tempdir().unwrap();
+    enrolled(dir.path()).await;
+    for client in [
+        DernClient::with_session(home_of(&dir), app()).await,
+        DernClient::new(home_of(&dir)),
+    ] {
+        let locked =
+            |error: dern_mobile::DernError| assert_eq!(error.to_string(), "Dern is locked");
+        locked(client.shamir_split(SECRET.into(), 2, 3).await.unwrap_err());
+        locked(client.shamir_combine(vec![]).await.unwrap_err());
+
+        client.unlock(key()).await.unwrap();
+        let split = client
+            .shamir_split("pässwörd ✓".into(), 3, 5)
+            .await
+            .unwrap();
+        assert_eq!((split.threshold, split.total), (3, 5));
+        assert_eq!(split.commitment_hex.len(), 64);
+        assert_eq!(
+            split.shares.iter().map(|s| s.index).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5]
+        );
+        assert!(!format!("{split:?}").contains("dern-share:"));
+        let encoded: Vec<String> = split.shares.iter().map(|s| s.encoded.clone()).collect();
+
+        // Any three, with blank lines from a paste ignored; two are refused.
+        let recovered = client
+            .shamir_combine(vec![
+                encoded[4].clone(),
+                String::new(),
+                encoded[0].clone(),
+                format!("  {}\n", encoded[2]),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(recovered.secret, "pässwörd ✓");
+        assert_eq!((recovered.threshold, recovered.shares_used), (3, 3));
+        assert!(!format!("{recovered:?}").contains("pässwörd"));
+        assert!(client.shamir_combine(encoded[..2].to_vec()).await.is_err());
+        assert!(client.shamir_split(SECRET.into(), 2, 17).await.is_err());
+        assert!(client.shamir_split(SECRET.into(), 1, 3).await.is_err());
+
+        // Shares the Flutter app split in Dart.
+        let flutter: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../dern-core/tests/fixtures/flutter-shamir.json"
+        ))
+        .unwrap();
+        let first = &flutter[1];
+        let shares: Vec<String> = first["shares"].as_array().unwrap()[1..4]
+            .iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect();
+        let recovered = client.shamir_combine(shares).await.unwrap();
+        assert_eq!(recovered.secret, first["secret"].as_str().unwrap());
+
+        client.lock().await;
+        locked(client.shamir_combine(encoded).await.unwrap_err());
     }
 }
 
@@ -932,4 +909,52 @@ async fn the_legacy_client_has_no_idle_task() {
     );
     client.lock().await;
     assert_eq!(recorder.reasons(), vec![LockReason::Explicit]);
+}
+
+/// A Chrome page at `domain`, as the autofill service reports it.
+fn chrome_page(domain: &str) -> AutofillTarget {
+    AutofillTarget {
+        web_domain: Some(domain.into()),
+        web_scheme: Some("https".into()),
+        app_package: Some("com.android.chrome".into()),
+        app_cert_sha256s: vec![
+            "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83".into(),
+        ],
+        android_build_type: Some("user".into()),
+        service_identifiers: vec![],
+    }
+}
+
+#[tokio::test]
+async fn override_records_stay_with_their_account_and_go_on_every_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = enrolled(dir.path()).await;
+    add_second_account(dir.path());
+    for client in [
+        DernClient::with_session(home_of(&dir), app()).await,
+        DernClient::new(home_of(&dir)),
+    ] {
+        client.unlock(key()).await.unwrap();
+        let fill = client
+            .autofill_fill(
+                vault.clone(),
+                "Bank".into(),
+                chrome_page("example.com"),
+                Some(OverrideConfirmation::ManualFill),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fill.confirmation, Some(OverrideConfirmation::ManualFill));
+        assert_eq!(client.autofill_overrides().await.unwrap().len(), 1);
+        // Another account never sees them; its own account does again.
+        client.switch_account(SECOND_DID.into()).await.unwrap();
+        assert_eq!(client.autofill_overrides().await.unwrap(), []);
+        client.switch_account(DID.into()).await.unwrap();
+        assert_eq!(client.autofill_overrides().await.unwrap().len(), 1);
+        // A lock drops them.
+        client.lock().await;
+        client.unlock(key()).await.unwrap();
+        assert_eq!(client.autofill_overrides().await.unwrap(), []);
+        client.lock().await;
+    }
 }

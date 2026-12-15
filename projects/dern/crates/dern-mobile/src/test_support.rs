@@ -23,6 +23,12 @@ impl DernClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
+    /// Sends this client's website-icon requests through `transport`, and
+    /// empties its icon cache.
+    pub fn set_icon_transport(&self, transport: Arc<dyn crate::IconTransport>) {
+        self.icon_cache().set_transport(transport);
+    }
+
     /// How many times the idle task of a client made with
     /// [`DernClient::with_session`] has woken; 0 for a legacy client.
     #[must_use]

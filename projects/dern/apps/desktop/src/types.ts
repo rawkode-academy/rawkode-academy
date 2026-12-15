@@ -354,6 +354,13 @@ export interface DeviceTree {
 
 export type RootAuthInput = {kind: 'passkey'};
 
+/**
+ * Fresh proof that the user is present. An OS protector (Secret Service,
+ * DPAPI, Keychain) is never one: type the keyring passphrase or verify with
+ * the account's hardware security key.
+ */
+export type ReauthInput = {kind: 'passphrase'; passphrase: string} | {kind: 'hardwareKey'};
+
 export interface PairingSession {
   sessionId: string;
   mode: 'sponsor' | 'joiner' | string;

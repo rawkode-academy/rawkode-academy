@@ -618,9 +618,10 @@ pub mod tauri_commands {
     #[tauri::command]
     pub async fn export_dern_backup(
         state: State<'_, AppState>,
+        reauth: ReauthInput,
         backup_password: String,
     ) -> std::result::Result<BackupExportSummaryDto, String> {
-        dispatch_export_dern_backup(&state.backend, backup_password).await
+        dispatch_export_dern_backup(&state.backend, reauth, backup_password).await
     }
 
     #[tauri::command]

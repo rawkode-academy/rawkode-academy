@@ -959,7 +959,7 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
             }
             onCancelImport={(id) => api.cancelImport(id)}
             onInspectBackup={(b64) => api.inspectDernBackup(b64)}
-            onExportBackup={(pw) => api.exportDernBackup(pw)}
+            onExportBackup={(reauth, pw) => api.exportDernBackup(reauth, pw)}
             onOpenBackupsFolder={async () => {
               await api.openSavedFilesFolder('backups');
             }}

@@ -3,8 +3,6 @@ package academy.rawkode.dern.autofill
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
-import org.json.JSONArray
-import org.json.JSONObject
 import java.security.MessageDigest
 
 /**
@@ -200,35 +198,5 @@ object TrustedBrowsers {
         return signers.map { sig ->
             digest.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
         }
-    }
-
-    /**
-     * Formats [ALLOWLIST] in the JSON schema expected by AndroidX
-     * `CallingAppInfo.getOrigin(privilegedAllowlist)` (`apps[].info.signatures[].cert_fingerprint_sha256`
-     * in uppercase colon-separated SHA-256 hex, with separate `"release"` and
-     * `"userdebug"` signature objects).
-     */
-    fun privilegedAllowlistJson(): String {
-        val apps = JSONArray()
-        ALLOWLIST.forEach { (pkg, entry) ->
-            val signatures = JSONArray()
-            entry.signatures.forEach { sig ->
-                val colonHex = sig.sha256.chunked(2).joinToString(":") { it.uppercase() }
-                signatures.put(
-                    JSONObject()
-                        .put("build", sig.build)
-                        .put("cert_fingerprint_sha256", colonHex),
-                )
-            }
-            val info = JSONObject()
-                .put("package_name", pkg)
-                .put("signatures", signatures)
-            apps.put(
-                JSONObject()
-                    .put("type", "android")
-                    .put("info", info),
-            )
-        }
-        return JSONObject().put("apps", apps).toString()
     }
 }

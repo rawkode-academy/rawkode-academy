@@ -3,68 +3,16 @@
 
 name: dern-playRelease
 on:
-  push:
-    branches:
-    - main
-    paths:
-    - '*.cue'
-    - .github/workflows/dern-playrelease.yml
-    - cue.mod/**
-    - projects/*.cue
-    - projects/dern/*.cue
-    - projects/dern/Cargo.lock
-    - projects/dern/Cargo.lock/**
-    - projects/dern/Cargo.toml
-    - projects/dern/Cargo.toml/**
-    - projects/dern/apps/android/build.gradle.kts
-    - projects/dern/apps/android/build.gradle.kts/**
-    - projects/dern/apps/android/gradle.properties
-    - projects/dern/apps/android/gradle.properties/**
-    - projects/dern/apps/android/gradle/**
-    - projects/dern/apps/android/gradlew
-    - projects/dern/apps/android/gradlew.bat
-    - projects/dern/apps/android/gradlew.bat/**
-    - projects/dern/apps/android/gradlew/**
-    - projects/dern/apps/android/platform/build.gradle.kts
-    - projects/dern/apps/android/platform/build.gradle.kts/**
-    - projects/dern/apps/android/platform/proguard-rules.pro
-    - projects/dern/apps/android/platform/proguard-rules.pro/**
-    - projects/dern/apps/android/platform/src/main/AndroidManifest.xml
-    - projects/dern/apps/android/platform/src/main/AndroidManifest.xml/**
-    - projects/dern/apps/android/platform/src/main/kotlin/**
-    - projects/dern/apps/android/platform/src/main/res/**
-    - projects/dern/apps/android/platform/src/stub/**
-    - projects/dern/apps/android/platform/src/test/**
-    - projects/dern/apps/android/platform/src/uniffi/**
-    - projects/dern/apps/android/settings.gradle.kts
-    - projects/dern/apps/android/settings.gradle.kts/**
-    - projects/dern/apps/flutter/android/**
-    - projects/dern/apps/flutter/lib/**
-    - projects/dern/apps/flutter/pubspec.lock
-    - projects/dern/apps/flutter/pubspec.lock/**
-    - projects/dern/apps/flutter/pubspec.yaml
-    - projects/dern/apps/flutter/pubspec.yaml/**
-    - projects/dern/crates/**
-    - projects/dern/env.cue
-    - projects/dern/env.cue/**
-    - projects/dern/flake.lock
-    - projects/dern/flake.lock/**
-    - projects/dern/flake.nix
-    - projects/dern/flake.nix/**
-    - projects/dern/rustfmt.toml
-    - projects/dern/rustfmt.toml/**
-    - projects/dern/scripts/android.sh
-    - projects/dern/scripts/android.sh/**
-    - projects/dern/scripts/flutter.sh
-    - projects/dern/scripts/flutter.sh/**
-    - projects/dern/scripts/publish-play.mjs
-    - projects/dern/scripts/publish-play.mjs/**
-    - projects/dern/scripts/publish-play.sh
-    - projects/dern/scripts/publish-play.sh/**
-    - projects/dern/scripts/publish-play.test.mjs
-    - projects/dern/scripts/publish-play.test.mjs/**
   workflow_dispatch:
     inputs:
+      mode:
+        description: validate-only uploads into a Play edit, validates it and deletes it; publish commits the release
+        required: false
+        default: validate-only
+        type: choice
+        options:
+        - validate-only
+        - publish
       status:
         description: Release status (auto falls back to draft on draft Play apps)
         required: false
@@ -75,7 +23,7 @@ on:
         - completed
         - draft
       track:
-        description: Google Play track
+        description: 'Google Play track (cutover: the owner''s closed testing track for the upgrade test)'
         required: false
         default: beta
         type: choice
@@ -84,12 +32,14 @@ on:
         - alpha
         - beta
         - production
+        - cutover
 concurrency:
   group: dern-play-release
   cancel-in-progress: false
 jobs:
   playRelease:
     permissions:
+      actions: read
       contents: read
       id-token: write
     name: playRelease
@@ -191,53 +141,52 @@ jobs:
         INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
         INFISICAL_ORGANIZATION_SLUG: ${{ secrets.INFISICAL_ORGANIZATION_SLUG }}
         INFISICAL_TOKEN: ${{ secrets.INFISICAL_TOKEN }}
-    - name: Validate Gradle wrapper
-      uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c
-    - name: Setup Rust Android targets
-      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-      with:
-        targets: aarch64-linux-android,armv7-linux-androideabi
-        toolchain: stable
-    - name: Install cargo-ndk
-      run: PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" cargo install cargo-ndk --locked --version 4.1.2
-    - name: Setup Java 17
-      uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-      with:
-        distribution: temurin
-        java-version: '17'
-    - name: Install Android SDK 36 & NDK 28
+    - name: Require the device tests for a publish
       run: |-
         set -euo pipefail
-        sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-        sdkmanager_bin="$(ls -1 "$sdk_root"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
-        if [ -z "$sdkmanager_bin" ]; then
-          echo "::error::sdkmanager not found under $sdk_root/cmdline-tools" >&2
+        if [[ "$INPUT_MODE" != "publish" ]]; then
+          echo "mode $INPUT_MODE publishes nothing: the device tests are not required"
+          exit 0
+        fi
+        runs="$(curl -fsS \
+          -H "Authorization: Bearer $GITHUB_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/dern-androiddevices.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1")"
+        if [[ "$(jq -r '.total_count // 0' <<<"$runs")" -lt 1 ]]; then
+          echo "::error::No successful dern-androidDevices run on $GITHUB_SHA. Dispatch it on this ref and publish once it passes." >&2
           exit 1
         fi
-        { yes || true; } | "$sdkmanager_bin" --sdk_root="$sdk_root" --licenses >/dev/null || true
-        "$sdkmanager_bin" --sdk_root="$sdk_root" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
-        {
-          echo "ANDROID_HOME=$sdk_root"
-          echo "ANDROID_SDK_ROOT=$sdk_root"
-          echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358"
-        } >> "$GITHUB_ENV"
-        {
-          echo "$(dirname "$sdkmanager_bin")"
-          echo "$sdk_root/platform-tools"
-        } >> "$GITHUB_PATH"
-    - name: Setup Flutter
-      uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
-      with:
-        cache: false
-        channel: stable
-        flutter-version: 3.50.0
+        echo "Device tests passed on $GITHUB_SHA: $(jq -r '.workflow_runs[0].html_url' <<<"$runs")"
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        INPUT_MODE: ${{ inputs.mode || 'validate-only' }}
+    - name: Validate Gradle wrapper
+      uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c
     - name: Pass Play release inputs
       run: |-
+        set -euo pipefail
+        check() {
+          if [[ ! "$2" =~ $3 ]]; then
+            echo "::error::$1 is not set or malformed" >&2
+            exit 1
+          fi
+        }
+        check track "$INPUT_TRACK" '^(internal|alpha|beta|production|cutover)$'
+        check status "$INPUT_STATUS" '^(auto|completed|draft)$'
+        check mode "$INPUT_MODE" '^(validate-only|publish)$'
+        check DERN_VERSION_CODE_FLOOR "$DERN_VERSION_CODE_FLOOR" '^[0-9]+$'
+        check ANDROID_UPLOAD_CERT_SHA256 "$ANDROID_UPLOAD_CERT_SHA256" '^[0-9A-Fa-f:]+$'
         {
           echo "PLAY_TRACK=$INPUT_TRACK"
           echo "PLAY_RELEASE_STATUS=$INPUT_STATUS"
+          echo "PLAY_MODE=$INPUT_MODE"
+          echo "DERN_VERSION_CODE_FLOOR=$DERN_VERSION_CODE_FLOOR"
+          echo "ANDROID_UPLOAD_CERT_SHA256=$ANDROID_UPLOAD_CERT_SHA256"
         } >> "$GITHUB_ENV"
       env:
+        ANDROID_UPLOAD_CERT_SHA256: ${{ vars.ANDROID_UPLOAD_CERT_SHA256 }}
+        DERN_VERSION_CODE_FLOOR: ${{ vars.DERN_VERSION_CODE_FLOOR }}
+        INPUT_MODE: ${{ inputs.mode || 'validate-only' }}
         INPUT_STATUS: ${{ inputs.status || 'auto' }}
         INPUT_TRACK: ${{ inputs.track || 'beta' }}
     - name: playRelease
@@ -259,4 +208,4 @@ jobs:
       with:
         if-no-files-found: warn
         name: dern-play-release-aab
-        path: projects/dern/apps/flutter/build/app/outputs/bundle/release/app-release.aab
+        path: projects/dern/apps/android/app/build/outputs/bundle/release/app-release.aab

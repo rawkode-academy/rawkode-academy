@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use dern_core::export_auth::ExportFormat;
+use dern_core::export_auth::{ExportAuthorization, ExportFormat};
 use dern_core::passkey::item_passkeys;
 use dern_core::ports::{Clock as _, SpacePolicy, SystemClock};
 use dern_core::view::VaultView;
@@ -19,7 +19,7 @@ use dern_import::{
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::{DernClient, DernError, MobileEngine, Protection, Result};
+use crate::{DernClient, DernError, MobileEngine, Protection, ReauthTicket, Result};
 
 /// Supported migration and backup input formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -343,29 +343,22 @@ impl DernClient {
         backup_password: String,
     ) -> Result<Vec<u8>> {
         let protection = Zeroizing::new(protection);
-        let backup_password = Zeroizing::new(backup_password);
-        let started = self.lock_generation.start();
-        let backup = async {
-            self.reauthenticate(&protection).await?;
-            let engine = self.engine().await?;
-            let batch = collect_mobile_engine_batch(&engine).await?;
-            let options = BackupOptions {
-                account_did: Some(engine.identity().did.clone()),
-                created_at: SystemClock.now(),
-                ..BackupOptions::default()
-            };
-            tokio::task::spawn_blocking(move || {
-                let mut batch = batch;
-                let backup = export_backup(&batch, &backup_password, &options);
-                batch.zeroize();
-                backup
-            })
+        self.dern_backup_authorized_by(backup_password, self.reauthenticate(&protection))
             .await
-            .map_err(|e| DernError::new(format!("backup task failed: {e}")))?
-            .map_err(map_import_error)
-        }
-        .await;
-        self.release(started, backup).await
+    }
+
+    /// [`Self::export_dern_backup`] authorised by `reauth`, an
+    /// [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
+    pub async fn export_dern_backup_with_reauth(
+        &self,
+        reauth: ReauthTicket,
+        backup_password: String,
+    ) -> Result<Vec<u8>> {
+        self.dern_backup_authorized_by(
+            backup_password,
+            self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::Export),
+        )
+        .await
     }
 
     /// Decrypts a `.dern-backup` archive and restores its vaults, configs,
@@ -407,21 +400,97 @@ impl DernClient {
         acknowledged_risk: bool,
         exact_csv: bool,
     ) -> Result<PlaintextExportResult> {
-        let export_format = match format.trim().to_ascii_lowercase().as_str() {
-            "csv" => ExportFormat::PlaintextCsv,
-            "json" => ExportFormat::PlaintextJson,
-            other => {
-                return Err(DernError::new(format!(
-                    "unsupported plaintext export format {other:?}: use csv or json"
-                )));
-            }
-        };
+        let export_format = plaintext_format(&format)?;
+        self.export_plaintext_authorized_by(
+            export_format,
+            exact_csv,
+            self.authorize_export(export_format, protection, acknowledged_risk),
+        )
+        .await
+    }
+
+    /// [`Self::export_plaintext_reauth`] authorised by `reauth`, an
+    /// [`crate::ReauthScope::Export`] ticket whose challenge recorded the
+    /// user's risk acknowledgement ([`Self::begin_reauth`] with
+    /// `acknowledged_risk`), instead of the unlock secret and a separate
+    /// acknowledgement flag. A ticket without the acknowledgement is
+    /// refused and spent.
+    #[uniffi::method(default(exact_csv = false))]
+    pub async fn export_plaintext_with_reauth(
+        &self,
+        format: String,
+        reauth: ReauthTicket,
+        exact_csv: bool,
+    ) -> Result<PlaintextExportResult> {
+        let export_format = plaintext_format(&format)?;
+        self.export_plaintext_authorized_by(
+            export_format,
+            exact_csv,
+            self.authorize_export_with_reauth(export_format, &reauth),
+        )
+        .await
+    }
+}
+
+fn plaintext_format(format: &str) -> Result<ExportFormat> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "csv" => Ok(ExportFormat::PlaintextCsv),
+        "json" => Ok(ExportFormat::PlaintextJson),
+        other => Err(DernError::new(format!(
+            "unsupported plaintext export format {other:?}: use csv or json"
+        ))),
+    }
+}
+
+impl DernClient {
+    /// Builds a `.dern-backup` once `authorize` succeeds, under the lock
+    /// generation guard.
+    async fn dern_backup_authorized_by(
+        &self,
+        backup_password: String,
+        authorize: impl std::future::Future<Output = Result<std::sync::Arc<crate::MobileEngine>>>,
+    ) -> Result<Vec<u8>> {
+        let backup_password = Zeroizing::new(backup_password);
+        let started = self.lock_generation.start();
+        let backup = async {
+            let engine = authorize.await?;
+            let batch = collect_mobile_engine_batch(&engine).await?;
+            let options = BackupOptions {
+                account_did: Some(engine.identity().did.clone()),
+                created_at: SystemClock.now(),
+                ..BackupOptions::default()
+            };
+            tokio::task::spawn_blocking(move || {
+                let mut batch = batch;
+                let backup = export_backup(&batch, &backup_password, &options);
+                batch.zeroize();
+                backup
+            })
+            .await
+            .map_err(|e| DernError::new(format!("backup task failed: {e}")))?
+            .map_err(map_import_error)
+        }
+        .await;
+        self.release(started, backup).await
+    }
+
+    /// Exports every readable item as plaintext once `authorize` returns
+    /// the export authorisation, under the lock generation guard.
+    async fn export_plaintext_authorized_by(
+        &self,
+        export_format: ExportFormat,
+        exact_csv: bool,
+        authorize: impl std::future::Future<
+            Output = Result<(
+                ExportAuthorization,
+                u64,
+                std::sync::Arc<crate::MobileEngine>,
+            )>,
+        >,
+    ) -> Result<PlaintextExportResult> {
         let started = self.lock_generation.start();
         let exported = async {
-            let (auth, now) = self
-                .authorize_export(export_format, protection, acknowledged_risk)
-                .await?;
-            let engine = self.engine().await?;
+            let (auth, now, engine) = authorize.await?;
             let mut batch = collect_mobile_engine_batch(&engine).await?;
             let exported = match export_format {
                 // Spreadsheet-safe unless the caller explicitly asks for

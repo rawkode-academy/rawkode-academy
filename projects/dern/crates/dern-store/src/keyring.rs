@@ -626,6 +626,30 @@ pub struct KeyringContents {
     /// which app stores refuse; the policy is never looser than the
     /// `dern-session` limits whatever happens.
     pub session_policy: Option<StoredSessionPolicy>,
+    /// The public half of this device's presence key: an auth-bound P-256
+    /// key in the Android Keystore or the Secure Enclave, as an uncompressed
+    /// SEC1 point. A re-authentication proof is a signature by it, which the
+    /// platform releases only after a fresh biometric or device-credential
+    /// check. Sealed here, so enrolling or replacing it needs the unlock
+    /// secret. `None` until enrolled; a keyring written before the field
+    /// existed opens with `None`, and an older binary that re-saves the
+    /// keyring drops it, which fails closed: re-authentication then needs
+    /// the passphrase until the key is enrolled again.
+    pub presence_public_key: Option<Vec<u8>>,
+    /// Whether the user opted in to website icons, which send the hosts of
+    /// item URL bindings to the icon service. Off by default, and sealed
+    /// here so nobody can turn it on while the keyring is locked; a keyring
+    /// written before the field existed opens with it off.
+    pub website_icons: bool,
+    /// The user's choice for Watchtower's online breach check, which sends
+    /// a five-character SHA-1 prefix of each audited password, and this
+    /// device's address, to Have I Been Pwned. `None` until the user
+    /// chooses, which `dern-session` reads as its default (off). Sealed
+    /// here, per device, so nobody can turn it on while the keyring is
+    /// locked; a keyring written before the field existed opens with
+    /// `None`, and an older binary that re-saves the keyring drops it,
+    /// which falls back to the default.
+    pub watchtower_breach_check: Option<bool>,
     /// Last synchronized digests so direct field mutations and profile mutations
     /// stay consistent without breaking existing single-account callers.
     sync_state: SyncShadow,
@@ -668,6 +692,9 @@ impl Zeroize for KeyringContents {
         self.active_did.zeroize();
         self.active_did = None;
         self.session_policy = None;
+        self.presence_public_key = None;
+        self.website_icons = false;
+        self.watchtower_breach_check = None;
         self.sync_state.zeroize();
     }
 }
@@ -686,6 +713,9 @@ impl KeyringContents {
             profiles: BTreeMap::new(),
             active_did: None,
             session_policy: None,
+            presence_public_key: None,
+            website_icons: false,
+            watchtower_breach_check: None,
             sync_state,
         }
     }
@@ -1034,6 +1064,17 @@ struct ContentsWireV3 {
     unassigned_session: Option<SessionConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_policy: Option<StoredSessionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    presence_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    website_icons: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watchtower_breach_check: Option<bool>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Drop for ContentsWireV3 {
@@ -1235,6 +1276,9 @@ fn decode_v1_v2_contents(plain: &[u8]) -> Result<KeyringContents> {
         profiles,
         active_did,
         session_policy: None,
+        presence_public_key: None,
+        website_icons: false,
+        watchtower_breach_check: None,
         sync_state,
     })
 }
@@ -1298,6 +1342,9 @@ fn decode_v3_contents(plain: &[u8]) -> Result<KeyringContents> {
         profiles,
         active_did: wire.active_did.clone(),
         session_policy: wire.session_policy,
+        presence_public_key: wire.presence_public_key.clone(),
+        website_icons: wire.website_icons,
+        watchtower_breach_check: wire.watchtower_breach_check,
         sync_state,
     })
 }
@@ -1392,6 +1439,9 @@ fn save_unlocked<P: KeyProtector>(
         unassigned_state,
         unassigned_session,
         session_policy: normalized.session_policy,
+        presence_public_key: normalized.presence_public_key.clone(),
+        website_icons: normalized.website_icons,
+        watchtower_breach_check: normalized.watchtower_breach_check,
     };
     normalized.zeroize();
     drop(normalized);
@@ -1982,6 +2032,69 @@ mod tests {
     }
 
     #[test]
+    fn the_website_icon_opt_in_is_sealed_and_off_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let ring = Keyring::new(&path, PassphraseProtector::new("correct horse").unwrap());
+        // A keyring written before the opt-in existed opens with it off.
+        let contents = ring.load().unwrap();
+        assert!(!contents.website_icons);
+        ring.save(&contents).unwrap();
+        assert!(!ring.load().unwrap().website_icons);
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("website_icons")
+        );
+
+        ring.update(|contents| {
+            contents.website_icons = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(ring.load().unwrap().website_icons);
+        // Sealed: the plain file does not show it.
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("website_icons")
+        );
+        ring.update(|contents| {
+            contents.website_icons = false;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!ring.load().unwrap().website_icons);
+    }
+
+    #[test]
+    fn the_watchtower_breach_check_choice_is_sealed_and_unset_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let ring = Keyring::new(&path, PassphraseProtector::new("correct horse").unwrap());
+        // A keyring written before the choice existed opens without one.
+        let contents = ring.load().unwrap();
+        assert_eq!(contents.watchtower_breach_check, None);
+        ring.save(&contents).unwrap();
+        assert_eq!(ring.load().unwrap().watchtower_breach_check, None);
+
+        for choice in [Some(true), Some(false), None] {
+            ring.update(|contents| {
+                contents.watchtower_breach_check = choice;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ring.load().unwrap().watchtower_breach_check, choice);
+            // Sealed: the plain file does not show it.
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("watchtower_breach_check")
+            );
+        }
+    }
+
+    #[test]
     fn the_session_policy_is_sealed_and_optional() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keyring.json");
@@ -2011,5 +2124,32 @@ mod tests {
         ring.rekey(&rekeyed, |_| Ok(())).unwrap();
         let reopened = Keyring::new(&path, rekeyed).load().unwrap();
         assert_eq!(reopened.session_policy, Some(policy));
+    }
+
+    #[test]
+    fn the_presence_key_is_sealed_optional_and_survives_a_rekey() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let ring = Keyring::new(&path, PassphraseProtector::new("correct horse").unwrap());
+        // A keyring sealed before presence enrolment opens without a key.
+        let contents = ring.load().unwrap();
+        ring.save(&contents).unwrap();
+        assert_eq!(ring.load().unwrap().presence_public_key, None);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("presence_public_key"));
+
+        let key = vec![4u8; 65];
+        ring.update(|contents| {
+            contents.presence_public_key = Some(key.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ring.load().unwrap().presence_public_key, Some(key.clone()));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("presence_public_key"));
+        let rekeyed = PassphraseProtector::new("battery staple").unwrap();
+        ring.rekey(&rekeyed, |_| Ok(())).unwrap();
+        let reopened = Keyring::new(&path, rekeyed).load().unwrap();
+        assert_eq!(reopened.presence_public_key, Some(key));
     }
 }

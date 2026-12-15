@@ -1411,6 +1411,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "spki",
+ "ssh-key",
  "thiserror 2.0.21",
  "totp-rs",
  "url",
@@ -1531,6 +1532,7 @@ name = "dern-session"
 version = "0.1.0"
 dependencies = [
  "dern-core",
+ "p256",
  "psl",
  "rustix 1.1.6",
  "serde",

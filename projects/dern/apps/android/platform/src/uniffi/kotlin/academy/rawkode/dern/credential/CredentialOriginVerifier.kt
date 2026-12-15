@@ -1,15 +1,17 @@
 package academy.rawkode.dern.credential
 
-import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
 import androidx.annotation.RequiresApi
 import androidx.credentials.provider.CallingAppInfo
-import academy.rawkode.dern.autofill.TrustedBrowsers
+import academy.rawkode.dern.autofill.fillTarget
+import academy.rawkode.dern.core.AutofillTarget
+import academy.rawkode.dern.core.CallerInfo
 import academy.rawkode.dern.core.PasskeyAssertionResult
 import academy.rawkode.dern.core.PasskeyCreatedResult
-import academy.rawkode.dern.core.verifyAndroidAssetLinks
+import academy.rawkode.dern.core.passkeyAssertionClientData
+import academy.rawkode.dern.core.privilegedBrowserAllowlistJson
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -38,12 +40,6 @@ internal data class ParsedAssertionOptions(
     val allowCredentialsB64: List<String>,
     val userVerification: String,
 )
-
-internal sealed interface VerifiedPasskeyCaller {
-    data class PrivilegedWeb(val origin: String) : VerifiedPasskeyCaller
-    data class NativeApp(val packageName: String, val origin: String, val certSha256s: List<String>) : VerifiedPasskeyCaller
-    data class Rejected(val reason: String) : VerifiedPasskeyCaller
-}
 
 internal data class PasswordCallerTarget(
     val webDomain: String?,
@@ -218,8 +214,13 @@ internal object WebAuthnJson {
             .toString()
     }
 
-    fun assertionResponseJson(assertion: PasskeyAssertionResult): String {
-        val clientDataB64 = assertion.clientDataJsonB64.ifEmpty {
+    /**
+     * The assertion response. [clientDataJsonB64] is the client data the
+     * provider had Rust build for a caller that sent no hash; a caller that
+     * sent one holds its own JSON.
+     */
+    fun assertionResponseJson(assertion: PasskeyAssertionResult, clientDataJsonB64: String? = null): String {
+        val clientDataB64 = (clientDataJsonB64 ?: assertion.clientDataJsonB64).ifEmpty {
             Base64.encodeToString("{}".toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
         }
         val response = JSONObject()
@@ -242,78 +243,45 @@ internal object WebAuthnJson {
 
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 internal object CredentialOriginVerifier {
-    @Suppress("UNUSED_PARAMETER")
-    suspend fun verifyPasskeyCaller(
-        context: Context,
-        callingAppInfo: CallingAppInfo?,
-        rpId: String,
-    ): VerifiedPasskeyCaller {
-        if (callingAppInfo == null) {
-            return VerifiedPasskeyCaller.Rejected("Missing calling application identity")
-        }
-        if (callingAppInfo.isOriginPopulated()) {
-            val origin = try {
-                callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
-            } catch (e: IllegalStateException) {
-                return VerifiedPasskeyCaller.Rejected(
-                    "Untrusted caller attempted to specify an origin",
-                )
-            } catch (e: IllegalArgumentException) {
-                return VerifiedPasskeyCaller.Rejected(
-                    e.message ?: "Invalid privileged browser allowlist",
-                )
-            }
-            if (origin.isNullOrBlank()) {
-                return VerifiedPasskeyCaller.Rejected("Missing caller web origin")
-            }
-            return VerifiedPasskeyCaller.PrivilegedWeb(origin.trim())
-        }
-
-        val certs = extractSigningCertSha256s(callingAppInfo)
-        if (certs.isEmpty()) {
-            return VerifiedPasskeyCaller.Rejected(
-                "Missing APK signing certificates for ${callingAppInfo.packageName}",
-            )
-        }
-        val multiSigner = callingAppInfo.signingInfoCompat.hasMultipleSigners
-        val verification = try {
-            verifyAndroidAssetLinks(rpId, callingAppInfo.packageName, certs, multiSigner)
-        } catch (e: Exception) {
-            return VerifiedPasskeyCaller.Rejected(
-                e.message ?: "Digital Asset Links verification failed",
-            )
-        }
-        return if (verification.authorized) {
-            VerifiedPasskeyCaller.NativeApp(
-                packageName = callingAppInfo.packageName,
-                origin = verification.origin,
-                certSha256s = certs,
-            )
-        } else {
-            VerifiedPasskeyCaller.Rejected(
-                verification.reason ?: "${callingAppInfo.packageName} is not linked to $rpId",
-            )
-        }
+    /**
+     * The origin a caller stated, as AndroidX reads it with Rust's
+     * privileged-browser list; `null` when it stated none or the list
+     * refused it. Rust checks it again when it derives the origin.
+     */
+    fun statedOrigin(callingAppInfo: CallingAppInfo?): String? {
+        if (callingAppInfo == null || !callingAppInfo.isOriginPopulated()) return null
+        return runCatching { callingAppInfo.getOrigin(privilegedBrowserAllowlistJson()) }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
     }
 
-    @Suppress("UNUSED_PARAMETER")
-    fun inspectPasswordCaller(context: Context, callingAppInfo: CallingAppInfo?): PasswordCallerTarget {
+    /** The caller of a passkey request, for Rust to derive the origin from. */
+    fun passkeyCaller(callingAppInfo: CallingAppInfo?): PasskeyCaller {
+        if (callingAppInfo == null) return PasskeyCaller.Refused("Missing calling application identity")
+        return PasskeyCaller.of(
+            packageName = callingAppInfo.packageName,
+            certSha256s = extractSigningCertSha256s(callingAppInfo),
+            multipleSigners = callingAppInfo.signingInfoCompat.hasMultipleSigners,
+            originPopulated = callingAppInfo.isOriginPopulated(),
+            statedOrigin = statedOrigin(callingAppInfo),
+        )
+    }
+
+    fun inspectPasswordCaller(callingAppInfo: CallingAppInfo?): PasswordCallerTarget {
         if (callingAppInfo == null) {
             return PasswordCallerTarget(null, null, null, emptyList())
         }
+        val certs = extractSigningCertSha256s(callingAppInfo)
         if (callingAppInfo.isOriginPopulated()) {
-            val origin = runCatching {
-                callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
-            }.getOrNull()
-            if (origin.isNullOrBlank()) {
-                return PasswordCallerTarget(
+            val origin = statedOrigin(callingAppInfo)
+                ?: return PasswordCallerTarget(
                     webDomain = null,
                     webScheme = null,
                     packageName = callingAppInfo.packageName,
-                    certSha256s = extractSigningCertSha256s(callingAppInfo),
+                    certSha256s = certs,
                     untrustedOriginSpoof = true,
                 )
-            }
             val parsed = runCatching { Uri.parse(origin) }.getOrNull()
             val scheme = parsed?.scheme?.lowercase()
             val host = parsed?.host?.lowercase()
@@ -323,14 +291,14 @@ internal object CredentialOriginVerifier {
                 webDomain = domainWithPort,
                 webScheme = scheme,
                 packageName = callingAppInfo.packageName,
-                certSha256s = extractSigningCertSha256s(callingAppInfo),
+                certSha256s = certs,
             )
         }
         return PasswordCallerTarget(
             webDomain = null,
             webScheme = null,
             packageName = callingAppInfo.packageName,
-            certSha256s = extractSigningCertSha256s(callingAppInfo),
+            certSha256s = certs,
         )
     }
 
@@ -350,3 +318,41 @@ internal object CredentialOriginVerifier {
         }.distinct()
     }
 }
+
+/** Rust's description of the caller, or `null` for one refused already. */
+internal fun PasskeyCaller.callerInfo(): CallerInfo? = when (this) {
+    is PasskeyCaller.App -> CallerInfo.AndroidApp(packageName, certSha256s, multipleSigners)
+    is PasskeyCaller.Browser -> CallerInfo.AndroidBrowser(packageName, certSha256s, statedOrigin, Build.TYPE)
+    is PasskeyCaller.Refused -> null
+}
+
+/** The target of a password request, for Rust to bind the release to. */
+internal fun PasswordCallerTarget.autofillTarget(): AutofillTarget =
+    fillTarget(webDomain, webScheme, packageName, certSha256s)
+
+/**
+ * Asks Rust whether [caller] may act for [rpId] and builds the client data
+ * of an assertion over [challengeB64] with the origin Rust derived. The
+ * ceremony derives the origin again; this only refuses a caller before
+ * the sheet asks the user anything, and gives a caller that sent no client
+ * data hash the JSON to return. Throws when Rust refuses the caller.
+ */
+internal suspend fun callerClientData(rpId: String, challengeB64: String, caller: CallerInfo): CallerClientData {
+    val data = passkeyAssertionClientData(rpId, challengeB64, caller)
+    val json = String(base64UrlDecode(data.clientDataJsonB64), Charsets.UTF_8)
+    val origin = JSONObject(json).getString("origin")
+    return CallerClientData(origin, data.clientDataJsonB64, base64UrlDecode(data.clientDataHashB64))
+}
+
+/** The client data Rust built for a caller, and the origin it holds. */
+internal class CallerClientData(
+    val origin: String,
+    val clientDataJsonB64: String,
+    val clientDataHash: ByteArray,
+)
+
+internal fun base64UrlDecode(value: String): ByteArray =
+    Base64.decode(value, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
+internal fun base64UrlEncode(value: ByteArray): String =
+    Base64.encodeToString(value, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)

@@ -40,6 +40,7 @@ dern-store.workspace = true
 dern-watchtower.workspace = true
 hmac.workspace = true
 psl.workspace = true
+qrcode.workspace = true
 rand.workspace = true
 # Android has no root store that rustls-native-certs can read, so the app
 # also trusts the Mozilla roots that webpki-roots carries.
@@ -58,6 +59,8 @@ zeroize.workspace = true
 [dev-dependencies]
 dern-core = { workspace = true, features = ["test-support"] }
 dern-mobile = { path = ".", features = ["test-support"] }
+# Plays the platform presence key in the re-authentication tests.
+p256.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

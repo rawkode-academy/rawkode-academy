@@ -122,9 +122,245 @@ pub fn icon_redirect_allowed(location: &Url) -> bool {
             if ICON_REDIRECT_HOSTS.contains(&domain.to_ascii_lowercase().as_str()))
 }
 
+/// The image types an icon may be. SVG is left out: it is a document that
+/// can carry scripts and external references.
+pub const ICON_CONTENT_TYPES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+];
+
+/// One response to an icon request, as the transport read it. The
+/// transport reads at most [`MAX_ICON_BYTES`] + 1 bytes of the body, so an
+/// oversized body is seen as one.
+#[derive(Debug, Clone, Copy)]
+pub struct IconResponse<'a> {
+    /// The HTTP status code.
+    pub status: u16,
+    /// The `Location` header, if any.
+    pub location: Option<&'a str>,
+    /// The `Content-Type` header, if any.
+    pub content_type: Option<&'a str>,
+    /// The body, or its first [`MAX_ICON_BYTES`] + 1 bytes.
+    pub body: &'a [u8],
+}
+
+/// Why an icon fetch ended without an icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconRefusal {
+    /// A redirect named a host off [`ICON_REDIRECT_HOSTS`], or was not
+    /// `https`.
+    RedirectNotAllowed,
+    /// More than [`MAX_ICON_REDIRECTS`] redirects.
+    TooManyRedirects,
+    /// The service did not answer with an icon.
+    NotFound,
+    /// The answer was not one of [`ICON_CONTENT_TYPES`], or its bytes are
+    /// not that image type.
+    NotAnImage,
+    /// The body was larger than [`MAX_ICON_BYTES`].
+    TooLarge,
+}
+
+/// What to do after a response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IconStep {
+    /// Request this address next: an allowed redirect.
+    Follow(Url),
+    /// The icon's bytes.
+    Done(Vec<u8>),
+    /// Stop; there is no icon.
+    Refused(IconRefusal),
+}
+
+/// One icon fetch, sans IO: the facade sends a `GET` for [`IconFetch::url`]
+/// with no cookies, no proxy and no automatic redirects, and hands each
+/// response to [`IconFetch::on_response`] until it returns
+/// [`IconStep::Done`] or [`IconStep::Refused`]. It only ever asks for the
+/// icon service and the redirect hosts.
+#[derive(Debug, Clone)]
+pub struct IconFetch {
+    url: Url,
+    redirects: usize,
+}
+
+impl IconFetch {
+    /// A fetch of the icon service's icon for `host`.
+    #[must_use]
+    pub fn new(host: &IconHost) -> Self {
+        Self {
+            url: Url::parse(&icon_service_url(host)).expect("the service URL is valid"),
+            redirects: 0,
+        }
+    }
+
+    /// The address to request now.
+    #[must_use]
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// The next step after `response` to a request for [`IconFetch::url`].
+    pub fn on_response(&mut self, response: IconResponse<'_>) -> IconStep {
+        match response.status {
+            301 | 302 | 303 | 307 | 308 => {
+                let Some(next) = response
+                    .location
+                    .and_then(|location| self.url.join(location.trim()).ok())
+                else {
+                    return IconStep::Refused(IconRefusal::NotFound);
+                };
+                if !icon_redirect_allowed(&next) {
+                    return IconStep::Refused(IconRefusal::RedirectNotAllowed);
+                }
+                if self.redirects >= MAX_ICON_REDIRECTS {
+                    return IconStep::Refused(IconRefusal::TooManyRedirects);
+                }
+                self.redirects += 1;
+                self.url = next;
+                IconStep::Follow(self.url.clone())
+            }
+            200 => match icon_body(response.content_type, response.body) {
+                Ok(body) => IconStep::Done(body.to_vec()),
+                Err(refusal) => IconStep::Refused(refusal),
+            },
+            _ => IconStep::Refused(IconRefusal::NotFound),
+        }
+    }
+}
+
+/// `body` if it is an icon of an allowed type and size.
+fn icon_body<'a>(content_type: Option<&str>, body: &'a [u8]) -> Result<&'a [u8], IconRefusal> {
+    if body.len() > MAX_ICON_BYTES {
+        return Err(IconRefusal::TooLarge);
+    }
+    let media_type = content_type
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .ok_or(IconRefusal::NotAnImage)?;
+    if !ICON_CONTENT_TYPES.contains(&media_type.as_str()) || !looks_like_image(body) {
+        return Err(IconRefusal::NotAnImage);
+    }
+    Ok(body)
+}
+
+/// Whether `body` starts like a PNG, JPEG, GIF, WebP or ICO image.
+fn looks_like_image(body: &[u8]) -> bool {
+    body.starts_with(b"\x89PNG\r\n\x1a\n")
+        || body.starts_with(&[0xff, 0xd8, 0xff])
+        || body.starts_with(b"GIF87a")
+        || body.starts_with(b"GIF89a")
+        || (body.len() >= 12 && body.starts_with(b"RIFF") && &body[8..12] == b"WEBP")
+        || body.starts_with(&[0, 0, 1, 0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    fn ok(content_type: &str, body: &[u8]) -> IconStep {
+        let host = icon_host(["https://example.com"]).unwrap();
+        IconFetch::new(&host).on_response(IconResponse {
+            status: 200,
+            location: None,
+            content_type: Some(content_type),
+            body,
+        })
+    }
+
+    fn redirect(fetch: &mut IconFetch, location: &str) -> IconStep {
+        fetch.on_response(IconResponse {
+            status: 302,
+            location: Some(location),
+            content_type: None,
+            body: &[],
+        })
+    }
+
+    #[test]
+    fn an_icon_is_an_allowed_image_type_within_the_size_limit() {
+        assert_eq!(ok("image/png", PNG), IconStep::Done(PNG.to_vec()));
+        assert_eq!(
+            ok("IMAGE/PNG; charset=binary", PNG),
+            IconStep::Done(PNG.to_vec())
+        );
+        assert_eq!(
+            ok("image/svg+xml", b"<svg/>"),
+            IconStep::Refused(IconRefusal::NotAnImage)
+        );
+        assert_eq!(
+            ok("text/html", PNG),
+            IconStep::Refused(IconRefusal::NotAnImage)
+        );
+        // The declared type must match the bytes.
+        assert_eq!(
+            ok("image/png", b"<html>"),
+            IconStep::Refused(IconRefusal::NotAnImage)
+        );
+        let mut oversized = PNG.to_vec();
+        oversized.resize(MAX_ICON_BYTES + 1, 0);
+        assert_eq!(
+            ok("image/png", &oversized),
+            IconStep::Refused(IconRefusal::TooLarge)
+        );
+        let host = icon_host(["https://example.com"]).unwrap();
+        assert_eq!(
+            IconFetch::new(&host).on_response(IconResponse {
+                status: 404,
+                location: None,
+                content_type: Some("image/png"),
+                body: PNG,
+            }),
+            IconStep::Refused(IconRefusal::NotFound)
+        );
+    }
+
+    #[test]
+    fn redirects_follow_only_the_allowlist_and_at_most_three_times() {
+        let host = icon_host(["https://example.com"]).unwrap();
+        let mut fetch = IconFetch::new(&host);
+        assert_eq!(
+            fetch.url().as_str(),
+            "https://www.google.com/s2/favicons?domain=example.com&sz=128"
+        );
+        for _ in 0..MAX_ICON_REDIRECTS {
+            assert!(matches!(
+                redirect(&mut fetch, "https://t1.gstatic.com/faviconV2?url=x"),
+                IconStep::Follow(_)
+            ));
+        }
+        assert_eq!(
+            redirect(&mut fetch, "https://t2.gstatic.com/faviconV2"),
+            IconStep::Refused(IconRefusal::TooManyRedirects)
+        );
+
+        for refused in [
+            "https://example.com/favicon.ico",
+            "http://t0.gstatic.com/faviconV2",
+            "https://169.254.169.254/latest",
+            "//evil.example/icon.png",
+        ] {
+            let mut fetch = IconFetch::new(&host);
+            assert_eq!(
+                redirect(&mut fetch, refused),
+                IconStep::Refused(IconRefusal::RedirectNotAllowed),
+                "{refused}"
+            );
+        }
+        // A relative redirect stays on the service.
+        let mut fetch = IconFetch::new(&host);
+        assert_eq!(
+            redirect(&mut fetch, "/s2/favicons?domain=example.com&sz=64"),
+            IconStep::Follow(
+                Url::parse("https://www.google.com/s2/favicons?domain=example.com&sz=64").unwrap()
+            )
+        );
+    }
 
     fn host(urls: &[&str]) -> Option<String> {
         icon_host(urls.iter().copied()).map(|h| h.as_str().to_owned())

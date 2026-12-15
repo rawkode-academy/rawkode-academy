@@ -16,8 +16,23 @@ on:
     - projects/dern/Cargo.lock/**
     - projects/dern/Cargo.toml
     - projects/dern/Cargo.toml/**
+    - projects/dern/apps/android/app/build.gradle.kts
+    - projects/dern/apps/android/app/build.gradle.kts/**
+    - projects/dern/apps/android/app/proguard-rules.pro
+    - projects/dern/apps/android/app/proguard-rules.pro/**
+    - projects/dern/apps/android/app/src/**
     - projects/dern/apps/android/build.gradle.kts
     - projects/dern/apps/android/build.gradle.kts/**
+    - projects/dern/apps/android/core/data/build.gradle.kts
+    - projects/dern/apps/android/core/data/build.gradle.kts/**
+    - projects/dern/apps/android/core/data/src/**
+    - projects/dern/apps/android/core/security/build.gradle.kts
+    - projects/dern/apps/android/core/security/build.gradle.kts/**
+    - projects/dern/apps/android/core/security/src/**
+    - projects/dern/apps/android/core/ui/build.gradle.kts
+    - projects/dern/apps/android/core/ui/build.gradle.kts/**
+    - projects/dern/apps/android/core/ui/src/**
+    - projects/dern/apps/android/feature/**
     - projects/dern/apps/android/gradle.properties
     - projects/dern/apps/android/gradle.properties/**
     - projects/dern/apps/android/gradle/**
@@ -25,6 +40,11 @@ on:
     - projects/dern/apps/android/gradlew.bat
     - projects/dern/apps/android/gradlew.bat/**
     - projects/dern/apps/android/gradlew/**
+    - projects/dern/apps/android/lint-rules/build.gradle.kts
+    - projects/dern/apps/android/lint-rules/build.gradle.kts/**
+    - projects/dern/apps/android/lint-rules/src/**
+    - projects/dern/apps/android/lint.xml
+    - projects/dern/apps/android/lint.xml/**
     - projects/dern/apps/android/platform/build.gradle.kts
     - projects/dern/apps/android/platform/build.gradle.kts/**
     - projects/dern/apps/android/platform/proguard-rules.pro
@@ -40,6 +60,10 @@ on:
     - projects/dern/apps/android/settings.gradle.kts/**
     - projects/dern/apps/flutter/android/**
     - projects/dern/crates/**
+    - projects/dern/docs/android-conformance.md
+    - projects/dern/docs/android-conformance.md/**
+    - projects/dern/docs/client-conformance.md
+    - projects/dern/docs/client-conformance.md/**
     - projects/dern/env.cue
     - projects/dern/env.cue/**
     - projects/dern/flake.lock
@@ -48,12 +72,26 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/android-conformance.test.mjs
+    - projects/dern/scripts/android-conformance.test.mjs/**
+    - projects/dern/scripts/android-secret-release.test.mjs
+    - projects/dern/scripts/android-secret-release.test.mjs/**
     - projects/dern/scripts/android-signer.test.mjs
     - projects/dern/scripts/android-signer.test.mjs/**
     - projects/dern/scripts/android-single-copy.test.mjs
     - projects/dern/scripts/android-single-copy.test.mjs/**
+    - projects/dern/scripts/android-verify-bundle.sh
+    - projects/dern/scripts/android-verify-bundle.sh/**
+    - projects/dern/scripts/android-verify-bundle.test.mjs
+    - projects/dern/scripts/android-verify-bundle.test.mjs/**
     - projects/dern/scripts/android.sh
     - projects/dern/scripts/android.sh/**
+    - projects/dern/scripts/client-crypto.test.mjs
+    - projects/dern/scripts/client-crypto.test.mjs/**
+    - projects/dern/scripts/publish-play.mjs
+    - projects/dern/scripts/publish-play.mjs/**
+    - projects/dern/scripts/publish-play.test.mjs
+    - projects/dern/scripts/publish-play.test.mjs/**
   pull_request:
     branches:
     - main
@@ -67,8 +105,23 @@ on:
     - projects/dern/Cargo.lock/**
     - projects/dern/Cargo.toml
     - projects/dern/Cargo.toml/**
+    - projects/dern/apps/android/app/build.gradle.kts
+    - projects/dern/apps/android/app/build.gradle.kts/**
+    - projects/dern/apps/android/app/proguard-rules.pro
+    - projects/dern/apps/android/app/proguard-rules.pro/**
+    - projects/dern/apps/android/app/src/**
     - projects/dern/apps/android/build.gradle.kts
     - projects/dern/apps/android/build.gradle.kts/**
+    - projects/dern/apps/android/core/data/build.gradle.kts
+    - projects/dern/apps/android/core/data/build.gradle.kts/**
+    - projects/dern/apps/android/core/data/src/**
+    - projects/dern/apps/android/core/security/build.gradle.kts
+    - projects/dern/apps/android/core/security/build.gradle.kts/**
+    - projects/dern/apps/android/core/security/src/**
+    - projects/dern/apps/android/core/ui/build.gradle.kts
+    - projects/dern/apps/android/core/ui/build.gradle.kts/**
+    - projects/dern/apps/android/core/ui/src/**
+    - projects/dern/apps/android/feature/**
     - projects/dern/apps/android/gradle.properties
     - projects/dern/apps/android/gradle.properties/**
     - projects/dern/apps/android/gradle/**
@@ -76,6 +129,11 @@ on:
     - projects/dern/apps/android/gradlew.bat
     - projects/dern/apps/android/gradlew.bat/**
     - projects/dern/apps/android/gradlew/**
+    - projects/dern/apps/android/lint-rules/build.gradle.kts
+    - projects/dern/apps/android/lint-rules/build.gradle.kts/**
+    - projects/dern/apps/android/lint-rules/src/**
+    - projects/dern/apps/android/lint.xml
+    - projects/dern/apps/android/lint.xml/**
     - projects/dern/apps/android/platform/build.gradle.kts
     - projects/dern/apps/android/platform/build.gradle.kts/**
     - projects/dern/apps/android/platform/proguard-rules.pro
@@ -91,6 +149,10 @@ on:
     - projects/dern/apps/android/settings.gradle.kts/**
     - projects/dern/apps/flutter/android/**
     - projects/dern/crates/**
+    - projects/dern/docs/android-conformance.md
+    - projects/dern/docs/android-conformance.md/**
+    - projects/dern/docs/client-conformance.md
+    - projects/dern/docs/client-conformance.md/**
     - projects/dern/env.cue
     - projects/dern/env.cue/**
     - projects/dern/flake.lock
@@ -99,12 +161,26 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/android-conformance.test.mjs
+    - projects/dern/scripts/android-conformance.test.mjs/**
+    - projects/dern/scripts/android-secret-release.test.mjs
+    - projects/dern/scripts/android-secret-release.test.mjs/**
     - projects/dern/scripts/android-signer.test.mjs
     - projects/dern/scripts/android-signer.test.mjs/**
     - projects/dern/scripts/android-single-copy.test.mjs
     - projects/dern/scripts/android-single-copy.test.mjs/**
+    - projects/dern/scripts/android-verify-bundle.sh
+    - projects/dern/scripts/android-verify-bundle.sh/**
+    - projects/dern/scripts/android-verify-bundle.test.mjs
+    - projects/dern/scripts/android-verify-bundle.test.mjs/**
     - projects/dern/scripts/android.sh
     - projects/dern/scripts/android.sh/**
+    - projects/dern/scripts/client-crypto.test.mjs
+    - projects/dern/scripts/client-crypto.test.mjs/**
+    - projects/dern/scripts/publish-play.mjs
+    - projects/dern/scripts/publish-play.mjs/**
+    - projects/dern/scripts/publish-play.test.mjs
+    - projects/dern/scripts/publish-play.test.mjs/**
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}

@@ -1625,7 +1625,7 @@ pub(crate) fn parse_ssh_key_entry(entry: &SshKeyEntry) -> Result<(SshIdentity, S
 mod tests {
     use std::io::Cursor;
 
-    use dern_core::generate::{SshKeyOptions, generate_ssh_ed25519};
+    use dern_core::generate::{SshKeyOptions, generate_ssh_ed25519, generate_ssh_mldsa44_ed25519};
     use p256::ecdsa::signature::Verifier as _;
     use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
     use proptest::prelude::*;
@@ -1770,6 +1770,26 @@ mod tests {
             assert_eq!(sshsig.algorithm(), Algorithm::MlDsa44Ed25519);
             pk.verify("git", msg, &sshsig).unwrap();
         }
+    }
+
+    /// A key from the generator the apps use (`dern_core::generate`) loads
+    /// in the agent with the public key and fingerprint the generator
+    /// reported, and signs.
+    #[test]
+    fn generated_mldsa44_ed25519_keys_load_and_sign_in_the_agent() {
+        let generated = generate_ssh_mldsa44_ed25519(&SshKeyOptions {
+            comment: "phone@dern".into(),
+        })
+        .unwrap();
+        let parsed = SshPrivateKey::from_openssh_pem(&generated.private_key_pem).unwrap();
+        assert_eq!(parsed.algorithm(), SshKeyAlgorithm::Mldsa44Ed25519);
+        assert_eq!(parsed.public_key_line(None).unwrap(), generated.public_key);
+        assert_eq!(parsed.fingerprint_sha256(), generated.fingerprint_sha256);
+
+        let pk = PublicKey::from_openssh(&generated.public_key).unwrap();
+        let msg = b"agent challenge";
+        let sig = Signature::try_from(parsed.sign_wire(msg, 0).unwrap().as_slice()).unwrap();
+        pk.key_data().verify(msg, &sig).unwrap();
     }
 
     #[test]

@@ -13,7 +13,8 @@ displayName: "Dern"
 group:       "Applications"
 
 // Tools (Rust, Node 24, jq, cargo-deny, cargo-fuzz, Flutter, JDK 17, the
-// Android SDK and NDK, and cargo-ndk) come from flake.nix, locally and in CI.
+// Android SDK and NDK, cargo-ndk and bundletool) come from flake.nix, locally
+// and in CI.
 
 // playRelease reads the Android upload key and the Play publisher service
 // account from Infisical via GitHub OIDC (`labels: ["infisical"]`). No other
@@ -66,6 +67,13 @@ let _androidSources = [
 	"apps/android/gradlew",
 	"apps/android/gradlew.bat",
 	"apps/android/gradle/**",
+	"apps/android/core/security/build.gradle.kts",
+	"apps/android/core/security/src/**",
+	"apps/android/core/ui/build.gradle.kts",
+	"apps/android/core/ui/src/**",
+	"apps/android/lint-rules/build.gradle.kts",
+	"apps/android/lint-rules/src/**",
+	"apps/android/lint.xml",
 	"apps/android/platform/build.gradle.kts",
 	"apps/android/platform/proguard-rules.pro",
 	"apps/android/platform/src/main/AndroidManifest.xml",
@@ -76,104 +84,137 @@ let _androidSources = [
 	"apps/android/platform/src/uniffi/**",
 ]
 
+// The native app's own modules: the repository over DernClient (core/data),
+// the feature screens and the app that wires them to :platform. The Flutter
+// release never builds them, so they feed the android check only. Every
+// feature module matches, so a new one needs no change here.
+let _nativeAndroidSources = [
+	"apps/android/core/data/build.gradle.kts",
+	"apps/android/core/data/src/**",
+	"apps/android/feature/*/build.gradle.kts",
+	"apps/android/feature/*/src/**",
+	"apps/android/app/build.gradle.kts",
+	"apps/android/app/proguard-rules.pro",
+	"apps/android/app/src/**",
+]
+
 // The shared Android Kotlin and the Flutter Android shell that builds it, with
 // the scripts that bundle dern-mobile and check them.
 let _androidInputs = list.Concat([
 	_androidSources,
+	_nativeAndroidSources,
 	[
 		"apps/flutter/android/**",
 		"scripts/android.sh",
 		"scripts/android-signer.test.mjs",
 		"scripts/android-single-copy.test.mjs",
+		"scripts/android-secret-release.test.mjs",
+		"scripts/android-conformance.test.mjs",
+		"scripts/android-verify-bundle.sh",
+		"scripts/android-verify-bundle.test.mjs",
+		"scripts/client-crypto.test.mjs",
+		"docs/android-conformance.md",
+		"docs/client-conformance.md",
+		"scripts/publish-play.mjs",
+		"scripts/publish-play.test.mjs",
 	],
 ])
 
-// The Play release builds the Android App Bundle from the Flutter app with
-// dern-mobile bundled.
+// The Play release builds the native app's Android App Bundle (apps/android)
+// with dern-mobile bundled, checks it and uploads it. The Flutter app no longer
+// feeds it; its emergency releases come from the flutter-maintenance branch.
 let _playInputs = list.Concat([
 	_rust,
 	_androidSources,
+	_nativeAndroidSources,
 	[
-		"apps/flutter/pubspec.yaml",
-		"apps/flutter/pubspec.lock",
-		"apps/flutter/lib/**",
-		"apps/flutter/android/**",
 		"scripts/android.sh",
-		"scripts/flutter.sh",
+		"scripts/android-verify-bundle.sh",
+		"scripts/android-verify-bundle.test.mjs",
 		"scripts/publish-play.mjs",
 		"scripts/publish-play.test.mjs",
 		"scripts/publish-play.sh",
 	],
 ])
 
-let _androidSdkSetupStep = {
-	name: "Install Android SDK 36 & NDK 28"
-	run: """
-		set -euo pipefail
-		sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-		sdkmanager_bin="$(ls -1 "$sdk_root"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
-		if [ -z "$sdkmanager_bin" ]; then
-		  echo "::error::sdkmanager not found under $sdk_root/cmdline-tools" >&2
-		  exit 1
-		fi
-		{ yes || true; } | "$sdkmanager_bin" --sdk_root="$sdk_root" --licenses >/dev/null || true
-		"$sdkmanager_bin" --sdk_root="$sdk_root" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
-		{
-		  echo "ANDROID_HOME=$sdk_root"
-		  echo "ANDROID_SDK_ROOT=$sdk_root"
-		  echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358"
-		} >> "$GITHUB_ENV"
-		{
-		  echo "$(dirname "$sdkmanager_bin")"
-		  echo "$sdk_root/platform-tools"
-		} >> "$GITHUB_PATH"
-		"""
-	}
-
 // cuenv sets a task's env itself, so a GitHub expression there arrives
-// unexpanded. Pass the manual inputs through the job environment instead
-// (push runs have no inputs and get the defaults).
+// unexpanded. Pass the manual inputs, and the version floor and upload
+// certificate fingerprint (non-secret repository variables), through the job
+// environment instead. Each value is checked against its expected form before
+// it is written, so none can add a line to $GITHUB_ENV.
 let _playInputsStep = {
 	name: "Pass Play release inputs"
 	env: {
-		INPUT_TRACK:  "${{ inputs.track || 'beta' }}"
-		INPUT_STATUS: "${{ inputs.status || 'auto' }}"
+		INPUT_TRACK:                "${{ inputs.track || 'beta' }}"
+		INPUT_STATUS:               "${{ inputs.status || 'auto' }}"
+		INPUT_MODE:                 "${{ inputs.mode || 'validate-only' }}"
+		DERN_VERSION_CODE_FLOOR:    "${{ vars.DERN_VERSION_CODE_FLOOR }}"
+		ANDROID_UPLOAD_CERT_SHA256: "${{ vars.ANDROID_UPLOAD_CERT_SHA256 }}"
 	}
 	run: """
+		set -euo pipefail
+		check() {
+		  if [[ ! "$2" =~ $3 ]]; then
+		    echo "::error::$1 is not set or malformed" >&2
+		    exit 1
+		  fi
+		}
+		check track "$INPUT_TRACK" '^(internal|alpha|beta|production|cutover)$'
+		check status "$INPUT_STATUS" '^(auto|completed|draft)$'
+		check mode "$INPUT_MODE" '^(validate-only|publish)$'
+		check DERN_VERSION_CODE_FLOOR "$DERN_VERSION_CODE_FLOOR" '^[0-9]+$'
+		check ANDROID_UPLOAD_CERT_SHA256 "$ANDROID_UPLOAD_CERT_SHA256" '^[0-9A-Fa-f:]+$'
 		{
 		  echo "PLAY_TRACK=$INPUT_TRACK"
 		  echo "PLAY_RELEASE_STATUS=$INPUT_STATUS"
+		  echo "PLAY_MODE=$INPUT_MODE"
+		  echo "DERN_VERSION_CODE_FLOOR=$DERN_VERSION_CODE_FLOOR"
+		  echo "ANDROID_UPLOAD_CERT_SHA256=$ANDROID_UPLOAD_CERT_SHA256"
 		} >> "$GITHUB_ENV"
 		"""
+}
+
+// A publish needs the device half of the conformance suite (the Keystore,
+// the sheets' window flags, accessibility-sensitive windows and the 16 KB
+// boot) green on the very commit it ships: a successful androidDevices run
+// whose head is this run's commit. Dispatch androidDevices on the release
+// ref first when the nightly has not run on it. validate-only commits
+// nothing to a track, so it runs without one. Reads the Actions API with
+// the job's token (actions: read), before any secret is fetched.
+let _deviceEvidenceStep = {
+	name: "Require the device tests for a publish"
+	env: {
+		INPUT_MODE:   "${{ inputs.mode || 'validate-only' }}"
+		GITHUB_TOKEN: "${{ github.token }}"
 	}
+	run: """
+		set -euo pipefail
+		if [[ "$INPUT_MODE" != "publish" ]]; then
+		  echo "mode $INPUT_MODE publishes nothing: the device tests are not required"
+		  exit 0
+		fi
+		runs="$(curl -fsS \\
+		  -H "Authorization: Bearer $GITHUB_TOKEN" \\
+		  -H "Accept: application/vnd.github+json" \\
+		  "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/dern-androiddevices.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1")"
+		if [[ "$(jq -r '.total_count // 0' <<<"$runs")" -lt 1 ]]; then
+		  echo "::error::No successful dern-androidDevices run on $GITHUB_SHA. Dispatch it on this ref and publish once it passes." >&2
+		  exit 1
+		fi
+		echo "Device tests passed on $GITHUB_SHA: $(jq -r '.workflow_runs[0].html_url' <<<"$runs")"
+		"""
+}
 
 // Every action in the playRelease job runs beside the upload signing key and
 // the Play publisher credentials, so each is pinned to a full commit SHA rather
 // than a mutable tag or branch, and the pipeline sets requirePinnedActions so
 // `cuenv sync ci` refuses an unpinned one. Bump the SHA and the version comment
 // together.
-let _flutterSetupStep = {
-	name: "Setup Flutter"
-	uses: "subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc" // v2.24.0
-	with: {
-		"flutter-version": "3.50.0"
-		channel:           "stable"
-		// The release job installs a fresh SDK instead of restoring one from the
-		// Actions cache, which other workflows on main can write.
-		cache: false
-	}
-	}
-
-let _javaSetupStep = {
-	name: "Setup Java 17"
-	uses: "actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961" // v5.7.0
-	with: {
-		distribution:   "temurin"
-		"java-version": "17"
-	}
-	}
-
-// The release job restores no Rust cache: the Actions cache is shared with
+//
+// The release job sets up no toolchain of its own: Rust with the Android
+// targets, cargo-ndk, JDK 17, the Android SDK and NDK, and bundletool come
+// from the flake's dev shell, which cuenv enters for the task. It restores no
+// cache (no Rust, Gradle or Flutter cache): the Actions cache is shared with
 // every other workflow on main, so a cache entry one of them wrote could feed
 // compiled code into the signed bundle. The release builds from source.
 
@@ -184,11 +225,6 @@ let _javaSetupStep = {
 let _gradleWrapperValidationStep = {
 	name: "Validate Gradle wrapper"
 	uses: "gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c" // v6.4.1
-	}
-
-let _cargoNdkStep = {
-	name: "Install cargo-ndk"
-	run:  "PATH=\"${CARGO_HOME:-$HOME/.cargo}/bin:$PATH\" cargo install cargo-ndk --locked --version 4.1.2"
 	}
 
 // Pull request jobs run code anyone with write access can change, so they get
@@ -242,13 +278,13 @@ ci: pipelines: {
 		tasks: [_t.android]
 	}
 
-	// Publishes to Google Play: the beta track on every change to main, any
-	// track by hand. The pipeline sets no cuenv environment: the repository's
-	// `production` environment holds 1Password references and Cloudflare
-	// variables for other projects, and the release job beside the signing key
-	// must hold none of them. The task's secrets name their Infisical
-	// environment themselves, and the job keeps the GitHub `production`
-	// environment (ci.github.environment on the task).
+	// Publishes the native Android app to Google Play, by hand: validate-only
+	// by default, or publish to the chosen track. The pipeline sets no cuenv
+	// environment: the repository's `production` environment holds 1Password
+	// references and Cloudflare variables for other projects, and the release
+	// job beside the signing key must hold none of them. The task's secrets
+	// name their Infisical environment themselves, and the job keeps the
+	// GitHub `production` environment (ci.github.environment on the task).
 	playRelease: {
 		mode: "expanded"
 		provider: github: {
@@ -262,24 +298,30 @@ ci: pipelines: {
 			group:            "dern-play-release"
 			cancelInProgress: false
 	}
-	when: {
-		branch: ["main"]
-		defaultBranch: true
-			manual: {
-				track: {
-					description: "Google Play track"
-					default:     "beta"
-					type:        "choice"
-					options:     ["internal", "alpha", "beta", "production"]
-	}
-				status: {
-					description: "Release status (auto falls back to draft on draft Play apps)"
-					default:     "auto"
-					type:        "choice"
-					options:     ["auto", "completed", "draft"]
-	}
-	}
-	}
+		// Manual only until the cutover (A26): every run builds the native
+		// app, so main no longer publishes on push. The workflow file and the
+		// pipeline name are unchanged, so GITHUB_RUN_NUMBER, and with it the
+		// versionCode, keeps counting from the Flutter releases.
+		when: manual: {
+			mode: {
+				description: "validate-only uploads into a Play edit, validates it and deletes it; publish commits the release"
+				default:     "validate-only"
+				type:        "choice"
+				options:     ["validate-only", "publish"]
+			}
+			track: {
+				description: "Google Play track (cutover: the owner's closed testing track for the upgrade test)"
+				default:     "beta"
+				type:        "choice"
+				options:     ["internal", "alpha", "beta", "production", "cutover"]
+			}
+			status: {
+				description: "Release status (auto falls back to draft on draft Play apps)"
+				default:     "auto"
+				type:        "choice"
+				options:     ["auto", "completed", "draft"]
+			}
+		}
 		tasks: [_t.playRelease]
 	}
 
@@ -291,6 +333,21 @@ ci: pipelines: {
 			manual:    true
 		}
 		tasks: [_t.deny, _t.desktopTauriDeny, _t.desktopGpuiDeny]
+	}
+
+	// The device half of the Android conformance suite (Android design A24):
+	// the Keystore, the sheets' window flags, accessibility-sensitive windows
+	// and the 16 KB page-size boot, on Gradle managed devices. Nightly, since
+	// two emulators take longer than a pull request should wait, and by hand
+	// on a release ref: playRelease publishes only a commit this pipeline
+	// passed on.
+	androidDevices: _readOnly & {
+		mode: "expanded"
+		when: {
+			scheduled: "17 5 * * *"
+			manual:    true
+		}
+		tasks: [_t.androidDevices]
 	}
 }
 
@@ -338,18 +395,20 @@ tasks: {
 	// The iOS app compiles the committed Swift bindings in ios/Generated.
 	// Regenerate them from dern-mobile and fail when they differ, so a change
 	// to an export cannot leave the iOS app behind. Kotlin bindings are
-	// generated at build time and checked by the Android build.
+	// generated at build time and checked by the Android build. The Swift
+	// sources are also checked for client-side cryptography.
 	iosBindings: schema.#Task & {
-		description: "Check that ios/Generated matches the dern-mobile exports"
+		description: "Check that ios/Generated matches the dern-mobile exports and the Swift implements no cryptography"
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
+			node --test --test-name-pattern='ios|obvious' scripts/client-crypto.test.mjs
 			scripts/ios.sh --bindings-only
 			if ! git diff --exit-code -- ios/Generated || [ -n "$(git ls-files --others --exclude-standard -- ios/Generated)" ]; then
 			  echo "ios/Generated is out of date: run scripts/ios.sh --bindings-only and commit the result." >&2
 			  exit 1
 			fi
 			"""]
-		inputs: list.Concat([_rust, ["ios/Generated/**", "scripts/ios.sh"]])
+		inputs: list.Concat([_rust, ["ios/**", "scripts/ios.sh", "scripts/client-crypto.test.mjs"]])
 	}
 
 	// The Tauri backend links the workspace crates but is not a workspace
@@ -382,14 +441,15 @@ tasks: {
 		inputs: ["apps/desktop-gpui/Cargo.toml", "apps/desktop-gpui/Cargo.lock", "apps/desktop-gpui/deny.toml"]
 	}
 
-	// Lint the GPUI workspace in the dev shell, which carries its Wayland, X11
-	// and Vulkan libraries, then build and test the dern-gpui package. The
-	// root workspace jobs never see these libraries.
+	// Check the GPUI sources for client-side cryptography, lint the GPUI
+	// workspace in the dev shell, which carries its Wayland, X11 and Vulkan
+	// libraries, then build and test the dern-gpui package. The root
+	// workspace jobs never see these libraries.
 	desktopGpui: schema.#Task & {
 		description: "Lint, build and test the GPUI desktop app"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "nix develop --accept-flake-config -c cargo clippy --locked --manifest-path apps/desktop-gpui/Cargo.toml --all-targets -- -D warnings && nix build --no-link -L .#dern-gpui"]
-		inputs: ["apps/desktop-gpui/**", "flake.nix", "flake.lock"]
+		args: ["-euo", "pipefail", "-c", "node --test --test-name-pattern='gpui|obvious' scripts/client-crypto.test.mjs && nix develop --accept-flake-config -c cargo clippy --locked --manifest-path apps/desktop-gpui/Cargo.toml --all-targets -- -D warnings && nix build --no-link -L .#dern-gpui"]
+		inputs: ["apps/desktop-gpui/**", "flake.nix", "flake.lock", "scripts/client-crypto.test.mjs"]
 	}
 
 	quint: schema.#Task & {
@@ -421,20 +481,41 @@ tasks: {
 		inputs: list.Concat([_rust, ["fuzz/**", "scripts/fuzz.sh"]])
 	}
 
-	// The shared Android module, with dern-mobile bound for arm64-v8a: the
-	// signing pin, the single-copy check, the JVM security tests and lint.
+	// The Android modules, with dern-mobile bound for arm64-v8a: the signing
+	// pin, the single-copy check, no secret read outside Rust's release in the
+	// autofill and credential classes, no client-side cryptography, the JVM and
+	// Robolectric tests (including the custom Lint checks' own tests and the
+	// security conformance suite, whose map the conformance script checks) and
+	// lint with those checks. The release bundle check and the Play uploader are
+	// tested here too, so a change that breaks either fails before a release.
 	android: schema.#Task & {
-		description: "Check the Android signing pin and single copy, then test and lint the shared Android module"
+		description: "Check the Android signing pin, single copy, secret release and client-side cryptography, then test and lint the Android modules"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest lintDebug"]
+		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test scripts/android-secret-release.test.mjs && node --test scripts/android-conformance.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && node --test scripts/android-verify-bundle.test.mjs && node --test scripts/publish-play.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :core:security:test :lint-rules:test lintDebug"]
 		inputs: list.Concat([_rust, _androidInputs])
 		ci: github: steps: before: [_gradleWrapperValidationStep]
 	}
 
-	playRelease: schema.#Task & {
-		description: "Build a Play-signed AAB from the Flutter app and publish it to Google Play"
+	// The managed devices boot from the emulator and system images of the
+	// android-emulator dev shell (x86_64), so dern-mobile is bound for x86_64.
+	// Each device runs by itself with the page size it must boot with, which
+	// DeviceSecurityTest requires, so the 16 KB device cannot pass as 4 KB.
+	androidDevices: schema.#Task & {
+		description: "Run the Android device conformance tests on Gradle managed devices with 4 KB and 16 KB pages"
 		command:     "bash"
-		args:        ["-euo", "pipefail", "-c", "node --test scripts/publish-play.test.mjs && bash scripts/publish-play.sh"]
+		args: ["-euo", "pipefail", "-c", "nix develop --accept-flake-config .#android-emulator -c bash -euo pipefail -c 'scripts/android.sh --abis x86_64 && cd apps/android && ./gradlew --no-daemon -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect -Pandroid.testInstrumentationRunnerArguments.expectedPageSize=4096 pixelApi35DebugAndroidTest && ./gradlew --no-daemon -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect -Pandroid.testInstrumentationRunnerArguments.expectedPageSize=16384 pixelApi35SixteenKilobytePagesDebugAndroidTest'"]
+		inputs: list.Concat([_rust, _androidInputs, ["flake.nix", "flake.lock"]])
+		ci: github: steps: before: [_gradleWrapperValidationStep]
+	}
+
+	// Builds the native app's release bundle with Gradle from freshly built
+	// dern-mobile, checks it offline (scripts/android-verify-bundle.sh, with
+	// its fixture tests first), then validates it in a Play edit or publishes
+	// it (PLAY_MODE).
+	playRelease: schema.#Task & {
+		description: "Build an upload-signed AAB of the native Android app with Gradle, verify it, and validate or publish it on Google Play"
+		command:     "bash"
+		args:        ["-euo", "pipefail", "-c", "node --test scripts/publish-play.test.mjs && node --test scripts/android-verify-bundle.test.mjs && bash scripts/publish-play.sh"]
 		inputs:      _playInputs
 		labels:      ["infisical"]
 		env: {
@@ -443,37 +524,29 @@ tasks: {
 			ANDROID_UPLOAD_KEY_ALIAS:         _dernSecret & {secretName: "ANDROID_UPLOAD_KEY_ALIAS"}
 			ANDROID_UPLOAD_KEY_PASSWORD:      _dernSecret & {secretName: "ANDROID_UPLOAD_KEY_PASSWORD"}
 			GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: _dernSecret & {secretName: "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON"}
-	}
+		}
 		ci: github: {
 			environment: "production"
+			// The device evidence step lists the androidDevices runs; nothing
+			// else in the job reads the Actions API.
+			permissions: actions: "read"
 			steps: {
 				before: [
+					_deviceEvidenceStep,
 					_gradleWrapperValidationStep,
-					{
-						name: "Setup Rust Android targets"
-						uses: "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1" // stable branch
-						with: {
-							toolchain: "stable"
-							targets:   "aarch64-linux-android,armv7-linux-androideabi"
-						}
-					},
-					_cargoNdkStep,
-					_javaSetupStep,
-					_androidSdkSetupStep,
-					_flutterSetupStep,
 					_playInputsStep,
-]
+				]
 				after: [{
 					name: "Upload signed Android App Bundle"
 					if:   "always()"
 					uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" // v4.6.2
 					with: {
 						name:                "dern-play-release-aab"
-						path:                "projects/dern/apps/flutter/build/app/outputs/bundle/release/app-release.aab"
+						path:                "projects/dern/apps/android/app/build/outputs/bundle/release/app-release.aab"
 						"if-no-files-found": "warn"
-	}
+					}
 				}]
-	}
-	}
+			}
+		}
 	}
 }

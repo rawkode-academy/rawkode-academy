@@ -62,20 +62,18 @@ class StagedKey(
  */
 class AndroidKeystoreWrapper(
     private val activity: FragmentActivity,
-    dir: File,
+    private val dir: File,
 ) {
-    private val file = File(dir, "keyring.wrap")
+    private val file = File(dir, WRAPPED_KEY_FILE)
 
     val available: Boolean
-        get() = BiometricManager.from(activity).canAuthenticate(authenticators()) ==
-            BiometricManager.BIOMETRIC_SUCCESS
+        get() = isAvailable(activity)
 
     val strongBiometricAvailable: Boolean
-        get() = BiometricManager.from(activity).canAuthenticate(BIOMETRIC_STRONG) ==
-            BiometricManager.BIOMETRIC_SUCCESS
+        get() = isStrongBiometricAvailable(activity)
 
     val stored: Boolean
-        get() = file.exists()
+        get() = isStored(dir)
 
     suspend fun create(biometricOnly: Boolean): StagedKey {
         if (!available) {
@@ -135,7 +133,13 @@ class AndroidKeystoreWrapper(
         }
     }
 
-    suspend fun unwrap(): ByteArray {
+    /**
+     * Unwraps the stored device key after a fresh user verification. Both
+     * key kinds prompt on every call. [title] and [subtitle] tell the user
+     * what the prompt authorises (unlocking, or the operation a
+     * re-authentication is for).
+     */
+    suspend fun unwrap(title: String = UNLOCK_TITLE, subtitle: String? = null): ByteArray {
         if (!file.exists()) {
             throw IllegalStateException("Keystore key missing.")
         }
@@ -144,9 +148,9 @@ class AndroidKeystoreWrapper(
         val secretKey = keyStore().getKey(envelope.alias, null) as? SecretKey
             ?: throw IllegalStateException("Keystore key missing.")
         return if (envelope.timeBoundAuth) {
-            unwrapTimeBound(secretKey, envelope)
+            unwrapTimeBound(secretKey, envelope, title, subtitle)
         } else {
-            unwrapAuthPerOp(secretKey, envelope)
+            unwrapAuthPerOp(secretKey, envelope, title, subtitle)
         }
     }
 
@@ -199,27 +203,7 @@ class AndroidKeystoreWrapper(
     }
 
     fun deleteStoredKey() {
-        val storedAlias = runCatching {
-            if (file.exists()) parseAliasOrNull(file.readBytes()) else null
-        }.getOrNull()
-        runCatching { file.delete() }
-        runCatching { File(file.path + ".tmp").delete() }
-        runCatching {
-            val ks = keyStore()
-            if (storedAlias != null) {
-                runCatching { ks.deleteEntry(storedAlias) }
-            }
-            runCatching { ks.deleteEntry(LEGACY_ALIAS) }
-            runCatching { ks.deleteEntry(UV_ALIAS) }
-            runCatching { ks.deleteEntry(UV_TIME_BOUND_ALIAS) }
-            val aliases = ks.aliases()
-            while (aliases.hasMoreElements()) {
-                val alias = aliases.nextElement()
-                if (alias.startsWith(ALIAS_PREFIX)) {
-                    runCatching { ks.deleteEntry(alias) }
-                }
-            }
-        }
+        deleteStoredKey(dir)
     }
 
     private suspend fun sealNewDeviceKey(
@@ -333,10 +317,12 @@ class AndroidKeystoreWrapper(
     private suspend fun unwrapTimeBound(
         secretKey: SecretKey,
         envelope: WrappedEnvelope,
+        title: String,
+        subtitle: String?,
     ): ByteArray {
         authenticateWithoutCrypto(
-            title = "Unlock Dern",
-            subtitle = null,
+            title = title,
+            subtitle = subtitle,
             biometricOnly = envelope.biometricOnly,
         )
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -359,6 +345,8 @@ class AndroidKeystoreWrapper(
     private suspend fun unwrapAuthPerOp(
         secretKey: SecretKey,
         envelope: WrappedEnvelope,
+        title: String,
+        subtitle: String?,
     ): ByteArray {
         repeat(2) { attempt ->
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -367,13 +355,13 @@ class AndroidKeystoreWrapper(
             } catch (e: KeyPermanentlyInvalidatedException) {
                 throw IllegalStateException("Biometrics changed and invalidated this device key.", e)
             } catch (_: UserNotAuthenticatedException) {
-                return unwrapTimeBound(secretKey, envelope)
+                return unwrapTimeBound(secretKey, envelope, title, subtitle)
             }
             try {
                 return authenticate(
                     cipher = cipher,
-                    title = "Unlock Dern",
-                    subtitle = null,
+                    title = title,
+                    subtitle = subtitle,
                     biometricOnly = envelope.biometricOnly,
                 ).doFinal(envelope.sealed)
             } catch (e: CancellationException) {
@@ -493,8 +481,6 @@ class AndroidKeystoreWrapper(
             init(Cipher.ENCRYPT_MODE, teeKey)
         }
     }
-
-    private fun keyStore(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
 
     private fun buildKey(
         alias: String,
@@ -766,6 +752,9 @@ class AndroidKeystoreWrapper(
     }
 
     companion object {
+        /** The prompt title of a plain unlock. */
+        const val UNLOCK_TITLE = "Unlock Dern"
+        private const val WRAPPED_KEY_FILE = "keyring.wrap"
         private const val KEYSTORE = "AndroidKeyStore"
         private const val LEGACY_ALIAS = "dern-keyring"
         private const val ALIAS_PREFIX = "dern-keyring-v2"
@@ -795,6 +784,70 @@ class AndroidKeystoreWrapper(
         private fun authenticators(): Int =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) BIOMETRIC_STRONG or DEVICE_CREDENTIAL
             else BIOMETRIC_STRONG
+
+        private fun keyStore(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+
+        /** Whether a wrapped key is stored in [dir]. Needs no activity. */
+        fun isStored(dir: File): Boolean = File(dir, WRAPPED_KEY_FILE).exists()
+
+        /**
+         * Whether the key stored in [dir] is bound to strong biometrics only,
+         * so the presence key must be too. Needs no activity; `false` when no
+         * readable key is stored.
+         */
+        fun isStoredBiometricOnly(dir: File): Boolean {
+            val raw = runCatching { File(dir, WRAPPED_KEY_FILE).readBytes() }.getOrNull() ?: return false
+            if (raw.size < MAGIC_V2.size + 4 || !raw.copyOfRange(0, MAGIC_V2.size).contentEquals(MAGIC_V2)) {
+                return false
+            }
+            val aliasLen = ((raw[MAGIC_V2.size].toUByte().toInt()) shl 8) or raw[MAGIC_V2.size + 1].toUByte().toInt()
+            val flagsOffset = MAGIC_V2.size + 2 + aliasLen
+            if (aliasLen !in 1..256 || flagsOffset >= raw.size) return false
+            return (raw[flagsOffset].toUByte().toInt() and FLAG_BIOMETRIC_ONLY) != 0
+        }
+
+        /** Whether a screen lock or a strong biometric is enrolled. Any [context] will do. */
+        fun isAvailable(context: Context): Boolean =
+            BiometricManager.from(context).canAuthenticate(authenticators()) ==
+                BiometricManager.BIOMETRIC_SUCCESS
+
+        /** Whether a class 3 biometric is enrolled. Any [context] will do. */
+        fun isStrongBiometricAvailable(context: Context): Boolean =
+            BiometricManager.from(context).canAuthenticate(BIOMETRIC_STRONG) ==
+                BiometricManager.BIOMETRIC_SUCCESS
+
+        /**
+         * Deletes the wrapped key in [dir] and every Dern Keystore entry,
+         * the presence key included.
+         * Needs no activity, so a post-operation hook can run it while none
+         * is attached.
+         */
+        fun deleteStoredKey(dir: File) {
+            val file = File(dir, WRAPPED_KEY_FILE)
+            val storedAlias = runCatching {
+                if (file.exists()) parseAliasOrNull(file.readBytes()) else null
+            }.getOrNull()
+            runCatching { file.delete() }
+            runCatching { File(file.path + ".tmp").delete() }
+            runCatching {
+                val ks = keyStore()
+                if (storedAlias != null) {
+                    runCatching { ks.deleteEntry(storedAlias) }
+                }
+                runCatching { ks.deleteEntry(LEGACY_ALIAS) }
+                runCatching { ks.deleteEntry(UV_ALIAS) }
+                runCatching { ks.deleteEntry(UV_TIME_BOUND_ALIAS) }
+                val aliases = ks.aliases()
+                while (aliases.hasMoreElements()) {
+                    val alias = aliases.nextElement()
+                    if (alias.startsWith(ALIAS_PREFIX)) {
+                        runCatching { ks.deleteEntry(alias) }
+                    }
+                }
+            }
+            // The presence key vouches for this device key's user; it goes with it.
+            AndroidPresenceKey.deleteAll()
+        }
     }
 }
 

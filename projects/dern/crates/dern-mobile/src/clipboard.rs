@@ -149,6 +149,15 @@ impl From<SecretCopyKind> for ClipboardKind {
     }
 }
 
+/// How long a secret copy stays on the clipboard before Rust wipes it, in
+/// seconds: one constant in `dern-session` for every platform, not a user
+/// setting. Settings screens show this value and never their own.
+#[uniffi::export]
+#[must_use]
+pub fn sensitive_clipboard_ttl_secs() -> u64 {
+    SENSITIVE_CLIPBOARD_TTL_SECS
+}
+
 /// The live secret clip, for the countdown and "wipe now".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct ClipboardStatus {
@@ -248,6 +257,49 @@ impl DernClient {
         self.copy(kind, value, Some(generation)).await
     }
 
+    /// Copies field number `field` of custom section number `section` of
+    /// the item `item` in `vault`, counted from 0 in the order `item`
+    /// returns them. Rust reads the value, so the app never holds it, and a
+    /// custom field is an open value: it is always copied as a secret. A
+    /// passkey's private key is never copied, and a lock that lands while
+    /// the copy runs fails it as [`Self::copy_item_field`] does.
+    /// [`Self::copy_item_section_field_labelled`] also checks the position
+    /// still holds the field the app showed.
+    pub async fn copy_item_section_field(
+        &self,
+        vault: String,
+        item: String,
+        section: u32,
+        field: u32,
+    ) -> Result<ClipboardStatus> {
+        self.copy_section_field(vault, item, section, field, None)
+            .await
+    }
+
+    /// Copies custom field `field` of section `section`, as
+    /// [`Self::copy_item_section_field`] does, only while that position
+    /// still holds the field the app showed: section `section_title`, label
+    /// `field_label`. A sync or a restore that moved the item's fields since
+    /// the app read it fails the copy, rather than copying another value.
+    pub async fn copy_item_section_field_labelled(
+        &self,
+        vault: String,
+        item: String,
+        section: u32,
+        field: u32,
+        section_title: String,
+        field_label: String,
+    ) -> Result<ClipboardStatus> {
+        self.copy_section_field(
+            vault,
+            item,
+            section,
+            field,
+            Some((section_title.as_str(), field_label.as_str())),
+        )
+        .await
+    }
+
     /// Copies a secret that is not an item field: a pairing ticket,
     /// generator output, a TOTP code or a Shamir share. It is always written
     /// sensitive and local-only, and wiped after the TTL and on lock.
@@ -322,7 +374,7 @@ impl DernClient {
     /// Writes `value` to the clipboard as `kind` says. With `generation`,
     /// the lock generation read before the value was, it refuses once a
     /// lock has run since.
-    async fn copy(
+    pub(crate) async fn copy(
         &self,
         kind: ClipboardKind,
         value: Zeroizing<String>,
@@ -404,6 +456,49 @@ impl DernClient {
         let _ = std::fs::remove_file(record_path(&self.home));
     }
 
+    /// Copies custom field `field` of section `section` of `item`, as a
+    /// secret. With `expected`, only while that position holds the section
+    /// title and field label given.
+    async fn copy_section_field(
+        &self,
+        vault: String,
+        item: String,
+        section: u32,
+        field: u32,
+        expected: Option<(&str, &str)>,
+    ) -> Result<ClipboardStatus> {
+        let generation = self.lock_generation();
+        let detail = self.item(vault, item).await?;
+        let missing = || DernError::new("the item has no such custom field");
+        let section = detail
+            .sections
+            .into_iter()
+            .nth(usize::try_from(section).map_err(|_| missing())?)
+            .ok_or_else(missing)?;
+        let entry = section
+            .fields
+            .into_iter()
+            .nth(usize::try_from(field).map_err(|_| missing())?)
+            .ok_or_else(missing)?;
+        let value = Zeroizing::new(entry.value);
+        if let Some((title, label)) = expected
+            && (section.title != title || entry.label != label)
+        {
+            return Err(DernError::new(
+                "the item changed since it was opened: open it again to copy this field",
+            ));
+        }
+        if crate::items::is_passkey_section_private_key(&section.title, &entry.label) {
+            return Err(DernError::new("a passkey's private key cannot be copied"));
+        }
+        let kind = if is_secret_field(&detail.kind, &entry.label, FieldSpecification::Open) {
+            ClipboardKind::SecretField
+        } else {
+            ClipboardKind::PublicField
+        };
+        self.copy(kind, value, Some(generation)).await
+    }
+
     /// Whether the item type `kind` in `vault` declares `key` secret, read
     /// from the copy of the vault this device holds, with no network round
     /// trip. `None` when the vault's types are read but do not declare this
@@ -420,6 +515,19 @@ impl DernClient {
             .into_iter()
             .find(|spec| spec.key == key)
             .map(|spec| spec.secret)
+    }
+
+    /// Whether the field `key` of an item of type `kind` in `vault` is
+    /// secret, by the same rule a copy of it follows.
+    pub(crate) async fn field_is_secret(
+        &self,
+        vault: &str,
+        kind: &str,
+        key: &str,
+        derived: bool,
+    ) -> bool {
+        let declared_secret = self.declared_secret(vault, kind, key).await;
+        field_copy_kind(kind, key, derived, declared_secret) == ClipboardKind::SecretField
     }
 
     /// The copy of `vault` this device holds, or `None` when it holds none
@@ -524,7 +632,7 @@ mod tests {
     use dern_core::device::{DeviceEvent, DeviceState};
     use dern_core::engine::{Engine, RichItemInput};
     use dern_core::fsm::StateMachine as _;
-    use dern_core::item::ItemType;
+    use dern_core::item::{CustomField, CustomFieldKind, CustomSection, ItemType};
     use dern_core::keys::{DeviceKind, LocalIdentity};
     use dern_core::ports::memory::MemoryNetwork;
     use dern_core::ports::{Directory as _, SpacePolicy, SystemClock, VaultTransport as _};
@@ -645,6 +753,12 @@ mod tests {
         client.clipboard.lock().await.clock = Arc::clone(clock) as Arc<dyn Clock>;
         client.register_clipboard_sink(Arc::clone(sink) as Arc<dyn ClipboardSink>);
         client
+    }
+
+    #[test]
+    fn the_settings_screens_read_the_ttl_from_dern_session() {
+        assert_eq!(sensitive_clipboard_ttl_secs(), SENSITIVE_CLIPBOARD_TTL_SECS);
+        assert_eq!(sensitive_clipboard_ttl_secs(), 30);
     }
 
     #[tokio::test]
@@ -1309,6 +1423,113 @@ mod tests {
         assert_eq!(sink.clears(), 1);
         assert!(copy("Visa", "number").await.is_err());
         assert_eq!(sink.writes().len(), copies);
+    }
+
+    fn with_section(
+        mut item: RichItemInput,
+        title: &str,
+        fields: &[(&str, &str, CustomFieldKind)],
+    ) -> RichItemInput {
+        item.sections.push(CustomSection {
+            title: title.into(),
+            fields: fields
+                .iter()
+                .map(|(label, value, kind)| CustomField {
+                    label: (*label).into(),
+                    value: (*value).into(),
+                    kind: *kind,
+                })
+                .collect(),
+        });
+        item
+    }
+
+    #[tokio::test]
+    async fn a_custom_field_is_always_copied_as_a_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let sink = MockSink::new(ClipboardOwnership::Owned);
+        let (client, vault) = unlocked_client_with_items(
+            home.path(),
+            &sink,
+            vec![with_section(
+                rich_item("Forge", "#Login", &[("username", "alice")]),
+                "Extra",
+                &[
+                    ("Recovery code", "abcd-efgh", CustomFieldKind::Concealed),
+                    ("username", "alice-admin", CustomFieldKind::Text),
+                ],
+            )],
+        )
+        .await;
+        let copy = |section: u32, field: u32| {
+            let client = Arc::clone(&client);
+            let vault = vault.clone();
+            async move {
+                client
+                    .copy_item_section_field(vault, "Forge".into(), section, field)
+                    .await
+            }
+        };
+
+        copy(0, 0).await.unwrap();
+        let write = sink.last_write();
+        assert_eq!(write.value, "abcd-efgh");
+        assert!(write.sensitive && write.local_only, "concealed: {write:?}");
+        assert_eq!(write.expires_in_secs, Some(SENSITIVE_CLIPBOARD_TTL_SECS));
+
+        // A descriptive label does not make an open value public.
+        copy(0, 1).await.unwrap();
+        let write = sink.last_write();
+        assert_eq!(write.value, "alice-admin");
+        assert!(write.sensitive && write.local_only, "text: {write:?}");
+
+        assert!(copy(0, 2).await.is_err());
+        assert!(copy(1, 0).await.is_err());
+        let copies = sink.writes().len();
+        client.lock().await;
+        assert!(copy(0, 0).await.is_err());
+        assert_eq!(sink.writes().len(), copies);
+    }
+
+    #[tokio::test]
+    async fn a_labelled_custom_field_copy_refuses_a_field_that_moved() {
+        let home = tempfile::tempdir().unwrap();
+        let sink = MockSink::new(ClipboardOwnership::Owned);
+        let (client, vault) = unlocked_client_with_items(
+            home.path(),
+            &sink,
+            vec![with_section(
+                rich_item("Forge", "#Login", &[("username", "alice")]),
+                "Extra",
+                &[
+                    ("Recovery code", "abcd-efgh", CustomFieldKind::Concealed),
+                    ("PIN", "1234", CustomFieldKind::Concealed),
+                ],
+            )],
+        )
+        .await;
+        let copy = |field: u32, title: &str, label: &str| {
+            let client = Arc::clone(&client);
+            let vault = vault.clone();
+            let (title, label) = (title.to_owned(), label.to_owned());
+            async move {
+                client
+                    .copy_item_section_field_labelled(vault, "Forge".into(), 0, field, title, label)
+                    .await
+            }
+        };
+
+        copy(1, "Extra", "PIN").await.unwrap();
+        let write = sink.last_write();
+        assert_eq!(write.value, "1234");
+        assert!(write.sensitive && write.local_only, "{write:?}");
+
+        // The app showed "PIN" at 0: the item changed under it since.
+        let copies = sink.writes().len();
+        let refused = copy(0, "Extra", "PIN").await.unwrap_err();
+        assert!(refused.to_string().contains("changed"), "{refused}");
+        assert!(copy(1, "Other", "PIN").await.is_err());
+        assert_eq!(sink.writes().len(), copies, "nothing else was copied");
     }
 
     #[tokio::test]

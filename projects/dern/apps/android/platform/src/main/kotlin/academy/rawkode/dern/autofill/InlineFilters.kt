@@ -5,27 +5,6 @@ import java.util.regex.Pattern
 private const val MAX_FILTER_CANDIDATES = 4
 private const val MAX_FILTER_CODE_POINTS = 64
 
-private val SECRET_FIELD_KEYS = setOf(
-    "password",
-    "passphrase",
-    "secret",
-    "token",
-    "apikey",
-    "api_key",
-    "privatekey",
-    "private_key",
-    "key",
-    "cvc",
-    "cvv",
-    "pin",
-    "number",
-    "recoverykey",
-    "recovery_key",
-    "seed",
-    "mnemonic",
-    "totp",
-)
-
 /**
  * Builds a ReDoS-free prefix-matching regex [Pattern] from non-secret
  * candidates (for example `username` and item `name`). Android matches inline
@@ -110,26 +89,6 @@ fun resolveDelayedUsername(
         prev.username?.takeIf { it.isNotBlank() }?.let { return it }
     }
     return null
-}
-
-/** Whether [key] holds sensitive secret material that should stay masked in pickers. */
-fun isSecretFieldKey(key: String): Boolean =
-    key.trim().lowercase() in SECRET_FIELD_KEYS
-
-/**
- * Returns `true` when [appUrl] should be appended to an item's `urls` bindings
- * because neither the item's primary `url` field nor any existing URL binding
- * already carries it.
- */
-fun mergeAppUrlBinding(
-    existingPrimaryUrl: String?,
-    existingUrls: List<Pair<String, String>>,
-    appUrl: String,
-): Boolean {
-    val target = appUrl.trim()
-    if (target.isEmpty()) return false
-    if (existingPrimaryUrl?.trim() == target) return false
-    return existingUrls.none { (url, _) -> url.trim() == target }
 }
 
 private const val MAX_PROCESS_TEXT_QUERY_CHARS = 64

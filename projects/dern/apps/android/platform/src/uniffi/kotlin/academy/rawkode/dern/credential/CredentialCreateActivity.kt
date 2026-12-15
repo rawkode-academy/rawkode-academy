@@ -27,39 +27,40 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import academy.rawkode.dern.AndroidKeystoreWrapper
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.autofill.InputFieldHandle
 import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.autofill.SheetScaffold
-import academy.rawkode.dern.autofill.TrustedBrowsers
 import academy.rawkode.dern.autofill.buildVaultPickerView
 import academy.rawkode.dern.autofill.dp
 import academy.rawkode.dern.autofill.hardenSheetWindow
 import academy.rawkode.dern.autofill.infoCard
 import academy.rawkode.dern.autofill.itemAvatar
 import academy.rawkode.dern.autofill.labeledInput
-import academy.rawkode.dern.autofill.mergeLoginItem
 import academy.rawkode.dern.autofill.messageOf
+import academy.rawkode.dern.autofill.newLoginItem
 import academy.rawkode.dern.autofill.primaryButton
 import academy.rawkode.dern.autofill.renderUnlockSheet
 import academy.rawkode.dern.autofill.subtitleText
 import academy.rawkode.dern.autofill.titleText
 import academy.rawkode.dern.client
+import academy.rawkode.dern.core.CallerInfo
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.PasskeyCreateParams
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.core.autofillSaveTarget
-import academy.rawkode.dern.keyringDir
+import academy.rawkode.dern.core.passkeyRegistrationVerificationMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
  * Native View-based Android 14+ Credential Manager sheet for creating
- * WebAuthn passkeys and saving password credentials, binding Digital Asset
- * Links / privileged browser origin checks and hardware-backed
- * [android.security.keystore] BiometricPrompt CryptoObject authentication to `UV=1`.
+ * WebAuthn passkeys and saving password credentials. Rust derives the
+ * passkey's origin from the caller ([PasskeyCaller]: asset links for an
+ * app, its privileged-browser list for a browser), and `UV=1` comes from the
+ * presence key's signature over Rust's registration message behind a fresh
+ * prompt ([verifyPasskeyUser]).
  */
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 class CredentialCreateActivity : FragmentActivity() {
@@ -109,17 +110,17 @@ class CredentialCreateActivity : FragmentActivity() {
     ) {
         scaffold.showLoading()
         lifecycleScope.launch {
-            val originHint = if (providerRequest.callingAppInfo.isOriginPopulated()) {
-                runCatching {
-                    providerRequest.callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
-                }.getOrNull()
-            } else {
-                null
+            val passkeyCaller = CredentialOriginVerifier.passkeyCaller(providerRequest.callingAppInfo)
+            val caller = passkeyCaller.callerInfo()
+            if (caller == null) {
+                val reason = (passkeyCaller as? PasskeyCaller.Refused)?.reason ?: "Unknown caller"
+                failAndFinish(CreatePublicKeyCredentialDomException(SecurityError(), reason))
+                return@launch
             }
             val opts = try {
                 WebAuthnJson.parseCreate(
                     pkRequest.requestJson,
-                    originHint,
+                    (passkeyCaller as? PasskeyCaller.Browser)?.statedOrigin,
                     hasClientDataHash = pkRequest.clientDataHash != null,
                 )
             } catch (e: Exception) {
@@ -131,24 +132,23 @@ class CredentialCreateActivity : FragmentActivity() {
                 )
                 return@launch
             }
-            val check = CredentialOriginVerifier.verifyPasskeyCaller(
-                this@CredentialCreateActivity,
-                providerRequest.callingAppInfo,
-                opts.rpId,
-            )
-            val origin = when (check) {
-                is VerifiedPasskeyCaller.PrivilegedWeb -> check.origin
-                is VerifiedPasskeyCaller.NativeApp -> check.origin
-                is VerifiedPasskeyCaller.Rejected -> {
-                    failAndFinish(CreatePublicKeyCredentialDomException(SecurityError(), check.reason))
-                    return@launch
-                }
+            // Rust refuses a caller that may not act for the relying party
+            // before the sheet asks anything, and names the origin it will
+            // use; creating the passkey derives it again.
+            val origin = try {
+                callerClientData(opts.rpId, opts.challengeB64, caller).origin
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failAndFinish(CreatePublicKeyCredentialDomException(SecurityError(), messageOf(e)))
+                return@launch
             }
+            val requester = passkeyRequesterLabel(passkeyCaller, origin)
 
             fun showUnlockOrForm() {
                 lifecycleScope.launch {
                     if (client.status() == DeviceStatus.UNLOCKED) {
-                        showPasskeyConfirmSheet(opts, origin, preferredVault)
+                        showPasskeyConfirmSheet(opts, caller, requester, preferredVault)
                     } else {
                         renderUnlockSheet(
                             scaffold = scaffold,
@@ -157,7 +157,7 @@ class CredentialCreateActivity : FragmentActivity() {
                             scope = lifecycleScope,
                             reason = "To create passkey for ${opts.rpId}",
                         ) {
-                            lifecycleScope.launch { showPasskeyConfirmSheet(opts, origin, preferredVault) }
+                            lifecycleScope.launch { showPasskeyConfirmSheet(opts, caller, requester, preferredVault) }
                         }
                     }
                 }
@@ -180,7 +180,8 @@ class CredentialCreateActivity : FragmentActivity() {
 
     private suspend fun showPasskeyConfirmSheet(
         opts: ParsedCreationOptions,
-        origin: String,
+        caller: CallerInfo,
+        requester: String,
         preferredVault: String?,
     ) {
         scaffold.showLoading()
@@ -221,14 +222,14 @@ class CredentialCreateActivity : FragmentActivity() {
             val originCard = infoCard(this, colors)
             originCard.addView(
                 TextView(this).apply {
-                    text = "Verified origin"
+                    text = "Requested by"
                     setTextColor(colors.onSurfaceVariant)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 },
             )
             originCard.addView(
                 TextView(this).apply {
-                    text = origin
+                    text = requester
                     setTextColor(colors.onSurface)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 },
@@ -267,49 +268,57 @@ class CredentialCreateActivity : FragmentActivity() {
                 syncButton()
                 lifecycleScope.launch {
                     try {
-                        val keys = AndroidKeystoreWrapper(this@CredentialCreateActivity, keyringDir(this@CredentialCreateActivity))
-                        val userVerified = if (keys.available) {
-                            keys.verifyUserWithCrypto(
-                                title = "Create passkey",
-                                subtitle = "${opts.userName} · ${opts.rpId}",
-                            )
-                        } else if (opts.userVerification == "required") {
-                            failAndFinish(
-                                CreatePublicKeyCredentialDomException(
-                                    NotAllowedError(),
-                                    "Screen lock or biometrics required for passkey creation",
-                                ),
-                            )
-                            return@launch
-                        } else {
-                            false
-                        }
-                        if (!userVerified && opts.userVerification == "required") {
-                            failAndFinish(
-                                CreatePublicKeyCredentialDomException(
-                                    NotAllowedError(),
-                                    "User verification was not completed",
-                                ),
-                            )
-                            return@launch
-                        }
-                        val created = client.createPasskey(
-                            PasskeyCreateParams(
-                                vault = targetVault.reference,
-                                rpId = opts.rpId,
-                                rpName = opts.rpName,
-                                origin = origin,
-                                userHandleB64 = opts.userHandleB64,
-                                userName = opts.userName,
-                                userDisplayName = opts.userDisplayName,
-                                challengeB64 = opts.challengeB64,
-                                pubKeyCredParams = opts.pubKeyCredParams,
-                                excludeCredentialsB64 = opts.excludeCredentialsB64,
-                                itemName = itemName,
-                                attachToLogin = null,
-                                userVerified = userVerified,
-                            ),
+                        val verification = verifyPasskeyUser(
+                            activity = this@CredentialCreateActivity,
+                            client = client,
+                            message = passkeyRegistrationVerificationMessage(opts.challengeB64),
+                            title = "Create passkey",
+                            subtitle = "${opts.userName} · ${opts.rpId}",
                         )
+                        val verified = when (verification) {
+                            is UserVerification.Presence -> true
+                            is UserVerification.Unproven -> verification.verified
+                            null -> false
+                        }
+                        if (!verified && opts.userVerification == "required") {
+                            failAndFinish(
+                                CreatePublicKeyCredentialDomException(
+                                    NotAllowedError(),
+                                    if (verification == null) {
+                                        "Screen lock or biometrics required for passkey creation"
+                                    } else {
+                                        "User verification was not completed"
+                                    },
+                                ),
+                            )
+                            return@launch
+                        }
+                        val params = PasskeyCreateParams(
+                            vault = targetVault.reference,
+                            rpId = opts.rpId,
+                            rpName = opts.rpName,
+                            // Rust derives the origin from the caller.
+                            origin = "",
+                            userHandleB64 = opts.userHandleB64,
+                            userName = opts.userName,
+                            userDisplayName = opts.userDisplayName,
+                            challengeB64 = opts.challengeB64,
+                            pubKeyCredParams = opts.pubKeyCredParams,
+                            excludeCredentialsB64 = opts.excludeCredentialsB64,
+                            itemName = itemName,
+                            attachToLogin = null,
+                            userVerified = false,
+                        )
+                        val created = when (verification) {
+                            is UserVerification.Presence -> try {
+                                client.createPasskeyForCallerWithPresence(params, caller, verification.signature)
+                            } finally {
+                                verification.signature.fill(0)
+                            }
+                            is UserVerification.Unproven ->
+                                client.createPasskeyForCaller(params.copy(userVerified = verification.verified), caller)
+                            null -> client.createPasskeyForCallerWithPresence(params, caller, null)
+                        }
                         LoginIndex.clear()
                         val res = Intent()
                         PendingIntentHandler.setCreateCredentialResponse(
@@ -338,7 +347,7 @@ class CredentialCreateActivity : FragmentActivity() {
         pwRequest: CreatePasswordRequest,
         preferredVault: String?,
     ) {
-        val caller = CredentialOriginVerifier.inspectPasswordCaller(this, providerRequest.callingAppInfo)
+        val caller = CredentialOriginVerifier.inspectPasswordCaller(providerRequest.callingAppInfo)
         if (caller.untrustedOriginSpoof) {
             failAndFinish(CreateCredentialUnknownException("Untrusted caller attempted to specify an origin"))
             return
@@ -456,8 +465,7 @@ class CredentialCreateActivity : FragmentActivity() {
                 syncButton()
                 lifecycleScope.launch {
                     try {
-                        val input = mergeLoginItem(
-                            existing = null,
+                        val input = newLoginItem(
                             name = trimmedName,
                             username = username,
                             password = pwRequest.password,

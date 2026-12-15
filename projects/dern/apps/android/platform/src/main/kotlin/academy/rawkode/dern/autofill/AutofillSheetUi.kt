@@ -1,6 +1,5 @@
 package academy.rawkode.dern.autofill
 
-import android.app.AlertDialog
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
@@ -28,21 +27,16 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.FragmentActivity
-import academy.rawkode.dern.AndroidKeystoreWrapper
-import academy.rawkode.dern.DernApplication
-import academy.rawkode.dern.core.DernClient
-import academy.rawkode.dern.core.DernException
-import academy.rawkode.dern.core.ItemDetail
-import academy.rawkode.dern.core.ItemField
-import academy.rawkode.dern.core.ItemInput
-import academy.rawkode.dern.core.Protection
-import academy.rawkode.dern.core.UnlockMethod
-import academy.rawkode.dern.core.VaultSummary
-import academy.rawkode.dern.keyringDir
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
+/**
+ * Hardens a sheet window: no screenshots or recents thumbnail, no overlays
+ * drawn over it, no touches taken while obscured, no autofill of its own
+ * inputs and, on API 34 and later, no reading of its views by accessibility
+ * services that are not accessibility tools.
+ */
 internal fun FragmentActivity.hardenSheetWindow() {
     window.setFlags(
         WindowManager.LayoutParams.FLAG_SECURE,
@@ -53,46 +47,19 @@ internal fun FragmentActivity.hardenSheetWindow() {
     }
     window.decorView.filterTouchesWhenObscured = true
     window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+    window.decorView.markAccessibilityDataSensitive()
     WindowCompat.setDecorFitsSystemWindows(window, false)
 }
 
-internal fun messageOf(e: Exception): String = when (e) {
-    is DernException.SessionExpired -> e.reason
-    is DernException.Failed -> e.reason
-    else -> e.message ?: e.toString()
-}
-
-/** Merges login credentials into an existing item (preserving TOTP, notes, and extra fields). */
-internal fun mergeLoginItem(
-    existing: ItemDetail?,
-    name: String,
-    username: String,
-    password: String,
-    url: String,
-): ItemInput {
-    if (existing == null) {
-        val fields = buildList {
-            if (username.isNotBlank()) add(ItemField("username", username, false))
-            add(ItemField("password", password, false))
-            if (url.isNotBlank()) add(ItemField("url", url, false))
-        }
-        return ItemInput(name = name, kind = "#Login", fields = fields, notes = null)
+/**
+ * Restricts this view and its descendants to accessibility services that
+ * declare themselves accessibility tools (API 34 and later; earlier releases
+ * have no such restriction).
+ */
+internal fun View.markAccessibilityDataSensitive() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
     }
-    val preserved = existing.fields.filter { !it.derived }.associate { it.key to it.value }.toMutableMap()
-    preserved["password"] = password
-    if (username.isNotBlank()) {
-        val userKey = listOf("username", "email", "user").firstOrNull { preserved.containsKey(it) } ?: "username"
-        preserved[userKey] = username
-    }
-    if (url.isNotBlank() && preserved["url"].isNullOrBlank()) {
-        preserved["url"] = url
-    }
-    return ItemInput(
-        name = name,
-        kind = existing.kind,
-        fields = preserved.map { (k, v) -> ItemField(k, v, false) },
-        notes = existing.notes,
-    )
 }
 
 internal class SheetColors(context: Context) {
@@ -185,6 +152,9 @@ internal class SheetScaffold(
             ViewGroup.LayoutParams.MATCH_PARENT,
         )
         root.setOnClickListener { onCancel() }
+        // A sheet root is sensitive even when it is shown in a window that
+        // hardenSheetWindow did not reach.
+        root.markAccessibilityDataSensitive()
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(
@@ -545,6 +515,10 @@ internal fun labeledInput(
         setBackgroundColor(Color.TRANSPARENT)
         isSingleLine = true
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        // No sheet input goes into the saved instance state, where it would
+        // outlive the sheet in the activity's saved bundle: a secret never,
+        // and a login name or site names the account it belongs to.
+        isSaveEnabled = false
         applySheetInputConfiguration(isPassword, passwordVisible = false, submitsOnDone = onDone != null)
         setPadding(0, dp(context, 10), dp(context, 6), dp(context, 10))
         addTextChangedListener(
@@ -608,50 +582,6 @@ internal fun labeledInput(
     }
     wrap.addView(err)
     return InputFieldHandle(wrap, edit, err)
-}
-
-internal fun buildVaultPickerView(
-    context: Context,
-    colors: SheetColors,
-    vaults: List<VaultSummary>,
-    initialSelected: VaultSummary?,
-    onPick: (VaultSummary) -> Unit,
-): View {
-    if (vaults.isEmpty()) {
-        return subtitleText(context, colors, "You cannot write to any vault.")
-    }
-    var current = initialSelected
-    val row = LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, dp(context, 4), 0, dp(context, 4))
-    }
-    row.addView(
-        TextView(context).apply {
-            text = "Vault"
-            setTextColor(colors.onSurface)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setPadding(0, 0, dp(context, 12), 0)
-        },
-    )
-    lateinit var btn: Button
-    btn = outlinedButton(context, colors, current?.name ?: "Choose", fullWidth = false) {
-        val names = vaults.map { it.name }.toTypedArray()
-        val checked = vaults.indexOfFirst { it.reference == current?.reference }.coerceAtLeast(0)
-        AlertDialog.Builder(context)
-            .setTitle("Choose vault")
-            .setSingleChoiceItems(names, checked) { dlg, which ->
-                val picked = vaults[which]
-                current = picked
-                btn.text = picked.name
-                onPick(picked)
-                dlg.dismiss()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-    row.addView(btn)
-    return row
 }
 
 internal fun buildListRowView(
@@ -722,115 +652,6 @@ internal fun buildListRowView(
     return row
 }
 
-internal fun renderUnlockSheet(
-    scaffold: SheetScaffold,
-    app: DernApplication,
-    client: DernClient,
-    scope: CoroutineScope,
-    reason: String?,
-    promptAutomatically: Boolean = true,
-    onUnlocked: () -> Unit,
-) {
-    val activity = scaffold.activity
-    val colors = scaffold.colors
-    val method = runCatching { client.unlockMethod() }.getOrNull()
-    var busy = false
-
-    scaffold.setError(null)
-    scaffold.showContent { container ->
-        container.addView(titleText(activity, colors, "Unlock Dern"))
-        if (!reason.isNullOrEmpty()) {
-            container.addView(subtitleText(activity, colors, reason))
-        }
-
-        if (method == UnlockMethod.DEVICE_KEY) {
-            val keys = AndroidKeystoreWrapper(activity, keyringDir(activity))
-            val errorLabel = TextView(activity).apply {
-                setTextColor(colors.error)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                visibility = View.GONE
-                setPadding(0, dp(activity, 4), 0, dp(activity, 6))
-            }
-            lateinit var unlockBtn: Button
-            fun triggerBiometric() {
-                if (busy) return
-                busy = true
-                unlockBtn.isEnabled = false
-                errorLabel.visibility = View.GONE
-                scope.launch {
-                    try {
-                        val raw = keys.unwrap()
-                        try {
-                            client.unlock(Protection.DeviceKey(raw))
-                        } finally {
-                            raw.fill(0)
-                        }
-                        app.onUnlocked()
-                        LoginIndex.clear()
-                        onUnlocked()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        errorLabel.text = messageOf(e)
-                        errorLabel.visibility = View.VISIBLE
-                    } finally {
-                        busy = false
-                        unlockBtn.isEnabled = true
-                    }
-                }
-            }
-            unlockBtn = primaryButton(activity, colors, "Unlock with biometrics") {
-                triggerBiometric()
-            }
-            container.addView(errorLabel)
-            container.addView(unlockBtn)
-            if (promptAutomatically) triggerBiometric()
-        } else {
-            lateinit var passphraseInput: InputFieldHandle
-            lateinit var submitBtn: Button
-            fun submit() {
-                val pass = passphraseInput.editText.text?.toString().orEmpty()
-                if (busy || pass.isEmpty()) return
-                busy = true
-                submitBtn.isEnabled = false
-                passphraseInput.setError(null)
-                scope.launch {
-                    try {
-                        client.unlock(Protection.Passphrase(pass))
-                        passphraseInput.editText.setText("")
-                        app.onUnlocked()
-                        LoginIndex.clear()
-                        onUnlocked()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        passphraseInput.setError(messageOf(e))
-                    } finally {
-                        busy = false
-                        submitBtn.isEnabled = passphraseInput.editText.text?.isNotEmpty() == true
-                    }
-                }
-            }
-            passphraseInput = labeledInput(
-                context = activity,
-                colors = colors,
-                label = "Passphrase",
-                isPassword = true,
-                onChanged = { text ->
-                    submitBtn.isEnabled = !busy && text.isNotEmpty()
-                },
-                onDone = { submit() },
-            )
-            submitBtn = primaryButton(activity, colors, "Unlock") { submit() }.apply {
-                isEnabled = false
-            }
-            container.addView(passphraseInput.container)
-            container.addView(submitBtn)
-            passphraseInput.editText.post { passphraseInput.editText.requestFocus() }
-        }
-    }
-}
-
 /**
  * Asks before a secret field of [itemName] goes to [target], a site or app the
  * item is not saved for. Mirrors the login chooser's mismatch confirmation.
@@ -861,5 +682,125 @@ internal fun renderSecretMismatchConfirm(
         container.addView(box)
         container.addView(primaryButton(activity, colors, "Back") { onBack() })
         container.addView(outlinedButton(activity, colors, confirmLabel) { onFill() })
+    }
+}
+
+/**
+ * What the unlock sheet asks of the vault. The UniFFI build adapts a
+ * `DernClient` to it; tests drive the sheet with a fake.
+ */
+internal interface SheetUnlocker {
+    /** Whether the vault unlocks with the Keystore device key rather than a passphrase. */
+    val usesDeviceKey: Boolean
+
+    /** Unwraps the device key (behind biometrics) and unlocks with it. */
+    suspend fun unlockWithDeviceKey()
+
+    /** Unlocks with [passphrase]. */
+    suspend fun unlockWithPassphrase(passphrase: String)
+
+    /** Runs once the vault is unlocked, before the sheet's own continuation. */
+    fun onUnlocked()
+
+    /** The message the sheet shows for a failed unlock. */
+    fun describe(error: Exception): String
+}
+
+internal fun renderUnlockSheet(
+    scaffold: SheetScaffold,
+    unlocker: SheetUnlocker,
+    scope: CoroutineScope,
+    reason: String?,
+    promptAutomatically: Boolean = true,
+    onUnlocked: () -> Unit,
+) {
+    val activity = scaffold.activity
+    val colors = scaffold.colors
+    var busy = false
+
+    scaffold.setError(null)
+    scaffold.showContent { container ->
+        container.addView(titleText(activity, colors, "Unlock Dern"))
+        if (!reason.isNullOrEmpty()) {
+            container.addView(subtitleText(activity, colors, reason))
+        }
+
+        if (unlocker.usesDeviceKey) {
+            val errorLabel = TextView(activity).apply {
+                setTextColor(colors.error)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                visibility = View.GONE
+                setPadding(0, dp(activity, 4), 0, dp(activity, 6))
+            }
+            lateinit var unlockBtn: Button
+            fun triggerBiometric() {
+                if (busy) return
+                busy = true
+                unlockBtn.isEnabled = false
+                errorLabel.visibility = View.GONE
+                scope.launch {
+                    try {
+                        unlocker.unlockWithDeviceKey()
+                        unlocker.onUnlocked()
+                        onUnlocked()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        errorLabel.text = unlocker.describe(e)
+                        errorLabel.visibility = View.VISIBLE
+                    } finally {
+                        busy = false
+                        unlockBtn.isEnabled = true
+                    }
+                }
+            }
+            unlockBtn = primaryButton(activity, colors, "Unlock with biometrics") {
+                triggerBiometric()
+            }
+            container.addView(errorLabel)
+            container.addView(unlockBtn)
+            if (promptAutomatically) triggerBiometric()
+        } else {
+            lateinit var passphraseInput: InputFieldHandle
+            lateinit var submitBtn: Button
+            fun submit() {
+                val pass = passphraseInput.editText.text?.toString().orEmpty()
+                if (busy || pass.isEmpty()) return
+                busy = true
+                submitBtn.isEnabled = false
+                passphraseInput.setError(null)
+                scope.launch {
+                    try {
+                        unlocker.unlockWithPassphrase(pass)
+                        passphraseInput.editText.setText("")
+                        unlocker.onUnlocked()
+                        onUnlocked()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        passphraseInput.setError(unlocker.describe(e))
+                    } finally {
+                        busy = false
+                        submitBtn.isEnabled = passphraseInput.editText.text?.isNotEmpty() == true
+                    }
+                }
+            }
+            passphraseInput = labeledInput(
+                context = activity,
+                colors = colors,
+                label = "Passphrase",
+                isPassword = true,
+                onChanged = { text ->
+                    submitBtn.isEnabled = !busy && text.isNotEmpty()
+                },
+                onDone = { submit() },
+            )
+            submitBtn = primaryButton(activity, colors, "Unlock") { submit() }.apply {
+                isEnabled = false
+            }
+            container.addView(passphraseInput.container)
+            container.addView(submitBtn)
+            passphraseInput.editText.post { passphraseInput.editText.requestFocus() }
+        }
     }
 }
