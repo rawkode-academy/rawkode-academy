@@ -76,6 +76,10 @@ const fakes = new Map([
     'apps/android/platform/src/testUniffi/kotlin/academy/rawkode/dern/autofill/SheetReleaseTest.kt',
     'override suspend fun totpCode(vault: String, item: String): TotpCode = onTotpCode()',
   ],
+  [
+    'apps/android/feature/vaults/src/test/kotlin/academy/rawkode/dern/feature/vaults/ItemDetailFakes.kt',
+    'override suspend fun totpNow(secret: String): TotpCode {',
+  ],
 ])
 const isFake = (path, finding) => {
   const line = fakes.get(path.split(sep).join('/'))
