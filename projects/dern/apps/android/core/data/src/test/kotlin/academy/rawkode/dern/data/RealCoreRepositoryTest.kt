@@ -173,6 +173,18 @@ class RealCoreRepositoryTest {
     }
 
     @Test
+    fun rustEncodesAPairingTicketAsASquareQrMatrix() {
+        val (repository, _) = repository(client)
+        val matrix = runBlocking { repository.qrMatrix("dernpair:example-ticket") }
+        val width = matrix.width.toInt()
+        assertTrue(width >= 21)
+        assertEquals(width * width, matrix.modules.size)
+        // The top-left finder pattern: a dark ring around a light one.
+        assertTrue(matrix.modules[0] && matrix.modules[6] && matrix.modules[6 * width])
+        assertTrue(!matrix.modules[width + 1])
+    }
+
+    @Test
     fun unlockingADeviceThatIsNotSetUpIsRefusedWithRustsText() {
         val (repository, _) = repository(client)
         try {

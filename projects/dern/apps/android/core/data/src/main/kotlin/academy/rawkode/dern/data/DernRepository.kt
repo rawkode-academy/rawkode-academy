@@ -673,9 +673,13 @@ class DernRepository(
     suspend fun resolveOutboxConflict(writeId: String, keepLocal: Boolean) =
         call(CallKind.change(PostOperation.ClearLoginIndex)) { it.resolveOutboxConflict(writeId, keepLocal) }
 
-    /** A vault's conflicting item branches. */
+    /**
+     * A vault's conflicting item branches. Each branch carries the item's
+     * fields and notes, so the result is dropped when Dern locks while it
+     * loads.
+     */
     suspend fun vaultConflicts(vault: String): List<VaultConflictEntry> =
-        call(CallKind.Read) { it.vaultConflicts(vault) }
+        call(CallKind.Secret) { it.vaultConflicts(vault) }
 
     /** Keeps one branch of a conflicting item. */
     suspend fun resolveVaultConflict(vault: String, itemId: String, branchDigestHex: String) =
