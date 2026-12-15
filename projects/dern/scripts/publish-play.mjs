@@ -4,8 +4,12 @@
  *
  * Uses Node 24's built-in `node:crypto` + native `fetch` to mint a short-lived
  * OAuth 2.0 JWT assertion from a Google Play service account JSON key, upload an
- * `.aab` bundle, assign it to a track (`internal`, `alpha`, `beta`, `production`),
- * and commit the edit.
+ * `.aab` bundle, assign it to a track (`internal`, `alpha`, `beta`, `production`,
+ * `cutover`), and commit the edit.
+ *
+ * Before uploading it lists the bundles Play has seen and refuses a versionCode
+ * that is not above the highest of them. With `--validate-only` it validates
+ * the edit and deletes it instead of committing, so nothing reaches a track.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -131,15 +135,46 @@ export async function fetchAccessToken({ serviceAccount, fetchImpl = fetch }) {
 }
 
 /**
+ * The highest versionCode among the bundles in a Play edit, which lists every
+ * bundle the app has uploaded, or 0 when there is none.
+ */
+export function highestVersionCode(bundlesResponse) {
+  const bundles = Array.isArray(bundlesResponse?.bundles) ? bundlesResponse.bundles : [];
+  return bundles.reduce((highest, bundle) => {
+    const code = Number(bundle?.versionCode);
+    if (!Number.isSafeInteger(code)) {
+      throw new Error(`Play listed a bundle without a numeric versionCode: ${JSON.stringify(bundle)}`);
+    }
+    return Math.max(highest, code);
+  }, 0);
+}
+
+function parseVersionCode(value) {
+  const text = String(value ?? '');
+  const code = Number(text);
+  if (!/^[0-9]+$/.test(text) || !Number.isSafeInteger(code) || code <= 0) {
+    throw new Error(`Invalid versionCode "${text}": expected a positive whole number.`);
+  }
+  return code;
+}
+
+/**
  * Uploads an Android App Bundle to Google Play via Android Publisher API v3.
+ *
+ * `versionCode` is the bundle's own versionCode (from its manifest): the upload
+ * is refused unless it is above every bundle Play has seen, and Play must
+ * report the same code back. With `validateOnly` the edit is validated and then
+ * deleted, never committed.
  */
 export async function uploadBundleToPlay({
   packageName,
   aabBytes,
+  versionCode: expectedVersionCode,
   track = 'internal',
   status = 'auto',
   releaseName,
   releaseNotes,
+  validateOnly = false,
   accessToken,
   fetchImpl = fetch,
   logger = console,
@@ -152,6 +187,7 @@ export async function uploadBundleToPlay({
   if (!packageName || !aabBytes || aabBytes.length === 0) {
     throw new Error('packageName and non-empty aabBytes are required.');
   }
+  const expectedCode = parseVersionCode(expectedVersionCode);
 
   const pkg = encodeURIComponent(packageName);
   const trk = encodeURIComponent(track);
@@ -172,110 +208,174 @@ export async function uploadBundleToPlay({
     throw new Error(`Failed to open Play edit (${editRes.status}): ${editData.text}`);
   }
   const editId = String(editData.json.id);
+  const editUrl = `${apiBase}/edits/${encodeURIComponent(editId)}`;
 
-  // 2. Upload AAB bundle
-  const uploadRes = await fetchImpl(
-    `${uploadBase}/edits/${encodeURIComponent(editId)}/bundles?uploadType=media`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/octet-stream',
-      },
-      body: aabBytes,
-    },
-  );
-  const bundleData = await readJsonOrText(uploadRes);
-  if (!uploadRes.ok || bundleData.json?.versionCode == null) {
-    throw new Error(`Failed to upload AAB bundle (${uploadRes.status}): ${bundleData.text}`);
-  }
-  const versionCode = String(bundleData.json.versionCode);
-
-  // 3. Assign bundle to track
-  const putTrack = async (trackStatus) => {
-    const release = {
-      versionCodes: [versionCode],
-      status: trackStatus,
-      ...(releaseName ? { name: releaseName } : {}),
-      ...(releaseNotes ? { releaseNotes: [{ language: 'en-US', text: releaseNotes }] } : {}),
-    };
-
-    return fetchImpl(
-      `${apiBase}/edits/${encodeURIComponent(editId)}/tracks/${trk}`,
-      {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ track, releases: [release] }),
-      },
-    );
-  };
-
-  let effectiveStatus = status === 'auto' ? 'completed' : status;
-  let trackRes = await putTrack(effectiveStatus);
-  let trackData = await readJsonOrText(trackRes);
-
-  if (
-    !trackRes.ok &&
-    status === 'auto' &&
-    trackRes.status === 400 &&
-    /draft/i.test(trackData.text)
-  ) {
-    logger.log(
-      'Play Console rejected completed release on a draft app; retrying with status="draft".',
-    );
-    effectiveStatus = 'draft';
-    trackRes = await putTrack('draft');
-    trackData = await readJsonOrText(trackRes);
-  }
-
-  if (!trackRes.ok) {
-    throw new Error(
-      `Failed to update Play track "${track}" with status "${effectiveStatus}" (${trackRes.status}): ${trackData.text}`,
-    );
-  }
-
-  // 4. Commit edit (a custom method: `:commit`, not `/commit`)
-  const commitEdit = () =>
-    fetchImpl(`${apiBase}/edits/${encodeURIComponent(editId)}:commit`, {
-      method: 'POST',
+  // Discards the edit, so nothing in it reaches Play.
+  const deleteEdit = async () => {
+    const res = await fetchImpl(editUrl, {
+      method: 'DELETE',
       headers: { Authorization: `Bearer ${accessToken}` },
     });
+    if (!res.ok) {
+      const data = await readJsonOrText(res);
+      throw new Error(`Failed to delete Play edit ${editId} (${res.status}): ${data.text}`);
+    }
+  };
 
-  let commitRes = await commitEdit();
-  let commitData = await readJsonOrText(commitRes);
-
-  // Play can refuse a completed release on a draft app at commit rather than
-  // at the track update.
-  if (
-    !commitRes.ok &&
-    status === 'auto' &&
-    effectiveStatus !== 'draft' &&
-    commitRes.status === 400 &&
-    /draft/i.test(commitData.text)
-  ) {
-    logger.log(
-      'Play Console rejected committing a completed release on a draft app; retrying with status="draft".',
-    );
-    effectiveStatus = 'draft';
-    trackRes = await putTrack('draft');
-    trackData = await readJsonOrText(trackRes);
-    if (!trackRes.ok) {
+  // Every step after this runs inside the edit. When one fails, the
+  // uncommitted edit is deleted, so a refused or failed run leaves nothing
+  // behind in Play.
+  let editDeleted = false;
+  const discardEdit = async () => {
+    if (editDeleted) return;
+    editDeleted = true;
+    await deleteEdit();
+  };
+  try {
+    // 2. Refuse a versionCode Play has already seen, or one below it
+    const listRes = await fetchImpl(`${editUrl}/bundles`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const listData = await readJsonOrText(listRes);
+    if (!listRes.ok) {
+      throw new Error(`Failed to list the bundles Play has seen (${listRes.status}): ${listData.text}`);
+    }
+    const highest = highestVersionCode(listData.json);
+    if (expectedCode <= highest) {
       throw new Error(
-        `Failed to update Play track "${track}" with status "draft" (${trackRes.status}): ${trackData.text}`,
+        `Refusing to upload versionCode ${expectedCode}: Play has already seen versionCode ${highest}, and Play only accepts a higher one.`,
       );
     }
-    commitRes = await commitEdit();
-    commitData = await readJsonOrText(commitRes);
-  }
+    logger.log(`Uploading versionCode ${expectedCode} (highest on Play: ${highest}).`);
 
-  if (!commitRes.ok) {
-    throw new Error(`Failed to commit Play edit ${editId} (${commitRes.status}): ${commitData.text}`);
-  }
+    // 3. Upload AAB bundle
+    const uploadRes = await fetchImpl(
+      `${uploadBase}/edits/${encodeURIComponent(editId)}/bundles?uploadType=media`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: aabBytes,
+      },
+    );
+    const bundleData = await readJsonOrText(uploadRes);
+    if (!uploadRes.ok || bundleData.json?.versionCode == null) {
+      throw new Error(`Failed to upload AAB bundle (${uploadRes.status}): ${bundleData.text}`);
+    }
+    const versionCode = String(bundleData.json.versionCode);
+    if (versionCode !== String(expectedCode)) {
+      throw new Error(
+        `Play read versionCode ${versionCode} from the uploaded bundle, not ${expectedCode}.`,
+      );
+    }
 
-  return { editId, versionCode, track, status: effectiveStatus };
+    // 4. Assign bundle to track
+    const putTrack = async (trackStatus) => {
+      const release = {
+        versionCodes: [versionCode],
+        status: trackStatus,
+        ...(releaseName ? { name: releaseName } : {}),
+        ...(releaseNotes ? { releaseNotes: [{ language: 'en-US', text: releaseNotes }] } : {}),
+      };
+
+      return fetchImpl(
+        `${apiBase}/edits/${encodeURIComponent(editId)}/tracks/${trk}`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ track, releases: [release] }),
+        },
+      );
+    };
+
+    let effectiveStatus = status === 'auto' ? 'completed' : status;
+    let trackRes = await putTrack(effectiveStatus);
+    let trackData = await readJsonOrText(trackRes);
+
+    if (
+      !trackRes.ok &&
+      status === 'auto' &&
+      trackRes.status === 400 &&
+      /draft/i.test(trackData.text)
+    ) {
+      logger.log(
+        'Play Console rejected completed release on a draft app; retrying with status="draft".',
+      );
+      effectiveStatus = 'draft';
+      trackRes = await putTrack('draft');
+      trackData = await readJsonOrText(trackRes);
+    }
+
+    if (!trackRes.ok) {
+      throw new Error(
+        `Failed to update Play track "${track}" with status "${effectiveStatus}" (${trackRes.status}): ${trackData.text}`,
+      );
+    }
+
+    // 5. Commit the edit, or with validateOnly validate it (custom methods:
+    // `:commit` and `:validate`, not `/commit`)
+    const commitEdit = () =>
+      fetchImpl(`${editUrl}:${validateOnly ? 'validate' : 'commit'}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+
+    let commitRes = await commitEdit();
+    let commitData = await readJsonOrText(commitRes);
+
+    // Play can refuse a completed release on a draft app at commit rather than
+    // at the track update.
+    if (
+      !commitRes.ok &&
+      status === 'auto' &&
+      effectiveStatus !== 'draft' &&
+      commitRes.status === 400 &&
+      /draft/i.test(commitData.text)
+    ) {
+      logger.log(
+        'Play Console rejected committing a completed release on a draft app; retrying with status="draft".',
+      );
+      effectiveStatus = 'draft';
+      trackRes = await putTrack('draft');
+      trackData = await readJsonOrText(trackRes);
+      if (!trackRes.ok) {
+        throw new Error(
+          `Failed to update Play track "${track}" with status "draft" (${trackRes.status}): ${trackData.text}`,
+        );
+      }
+      commitRes = await commitEdit();
+      commitData = await readJsonOrText(commitRes);
+    }
+
+    if (validateOnly) {
+      if (!commitRes.ok) {
+        throw new Error(`Play refused to validate edit ${editId} (${commitRes.status}): ${commitData.text}`);
+      }
+      // Validated, and never committed.
+      await discardEdit();
+      return { editId, versionCode, track, status: effectiveStatus, validateOnly: true };
+    }
+
+    if (!commitRes.ok) {
+      throw new Error(`Failed to commit Play edit ${editId} (${commitRes.status}): ${commitData.text}`);
+    }
+
+    return { editId, versionCode, track, status: effectiveStatus, validateOnly: false };
+
+  } catch (err) {
+    try {
+      await discardEdit();
+    } catch (deleteErr) {
+      logger.log(deleteErr instanceof Error ? deleteErr.message : String(deleteErr));
+    }
+    throw err;
+  }
 }
 
 export function parseCliArgs(argv) {
@@ -286,6 +386,8 @@ export function parseCliArgs(argv) {
     status: 'auto',
     releaseName: undefined,
     releaseNotes: undefined,
+    versionCode: undefined,
+    validateOnly: false,
     serviceAccountFile: process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_PATH || undefined,
     dryRun: false,
     help: false,
@@ -322,6 +424,12 @@ export function parseCliArgs(argv) {
       case '--service-account-file':
         opts.serviceAccountFile = next();
         break;
+      case '--version-code':
+        opts.versionCode = next();
+        break;
+      case '--validate-only':
+        opts.validateOnly = true;
+        break;
       case '--dry-run':
         opts.dryRun = true;
         break;
@@ -340,13 +448,14 @@ export async function main(argv = process.argv.slice(2)) {
   const opts = parseCliArgs(argv);
   if (opts.help) {
     console.log(
-      'Usage: publish-play.mjs --aab <path> [--package academy.rawkode.dern] [--track internal] [--status auto|completed|draft|halted|inProgress] [--release-name <name>] [--release-notes <text>] [--service-account-file <path>] [--dry-run]',
+      'Usage: publish-play.mjs --aab <path> --version-code <n> [--validate-only] [--package academy.rawkode.dern] [--track internal] [--status auto|completed|draft|halted|inProgress] [--release-name <name>] [--release-notes <text>] [--service-account-file <path>] [--dry-run]',
     );
     return;
   }
   if (!opts.aabPath) {
     throw new Error('--aab <path> is required.');
   }
+  const versionCode = parseVersionCode(opts.versionCode);
   if (!VALID_STATUSES.has(opts.status)) {
     throw new Error(
       `Invalid --status "${opts.status}". Expected: ${Array.from(VALID_STATUSES).join(', ')}.`,
@@ -383,13 +492,21 @@ export async function main(argv = process.argv.slice(2)) {
   const result = await uploadBundleToPlay({
     packageName: opts.packageName,
     aabBytes,
+    versionCode,
     track: opts.track,
     status: opts.status,
     releaseName: opts.releaseName,
     releaseNotes: opts.releaseNotes,
+    validateOnly: opts.validateOnly,
     accessToken,
   });
 
+  if (result.validateOnly) {
+    console.log(
+      `Validated ${opts.packageName} versionCode=${result.versionCode} on track="${result.track}" (status="${result.status}"); edit ${result.editId} deleted without committing.`,
+    );
+    return;
+  }
   console.log(
     `Published ${opts.packageName} versionCode=${result.versionCode} to track="${result.track}" (status="${result.status}", editId=${result.editId}).`,
   );
