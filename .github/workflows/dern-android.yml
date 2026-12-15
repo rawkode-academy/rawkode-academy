@@ -18,6 +18,8 @@ on:
     - projects/dern/Cargo.toml/**
     - projects/dern/apps/android/app/build.gradle.kts
     - projects/dern/apps/android/app/build.gradle.kts/**
+    - projects/dern/apps/android/app/proguard-rules.pro
+    - projects/dern/apps/android/app/proguard-rules.pro/**
     - projects/dern/apps/android/app/src/**
     - projects/dern/apps/android/build.gradle.kts
     - projects/dern/apps/android/build.gradle.kts/**
@@ -78,10 +80,18 @@ on:
     - projects/dern/scripts/android-signer.test.mjs/**
     - projects/dern/scripts/android-single-copy.test.mjs
     - projects/dern/scripts/android-single-copy.test.mjs/**
+    - projects/dern/scripts/android-verify-bundle.sh
+    - projects/dern/scripts/android-verify-bundle.sh/**
+    - projects/dern/scripts/android-verify-bundle.test.mjs
+    - projects/dern/scripts/android-verify-bundle.test.mjs/**
     - projects/dern/scripts/android.sh
     - projects/dern/scripts/android.sh/**
     - projects/dern/scripts/client-crypto.test.mjs
     - projects/dern/scripts/client-crypto.test.mjs/**
+    - projects/dern/scripts/publish-play.mjs
+    - projects/dern/scripts/publish-play.mjs/**
+    - projects/dern/scripts/publish-play.test.mjs
+    - projects/dern/scripts/publish-play.test.mjs/**
   pull_request:
     branches:
     - main
@@ -97,6 +107,8 @@ on:
     - projects/dern/Cargo.toml/**
     - projects/dern/apps/android/app/build.gradle.kts
     - projects/dern/apps/android/app/build.gradle.kts/**
+    - projects/dern/apps/android/app/proguard-rules.pro
+    - projects/dern/apps/android/app/proguard-rules.pro/**
     - projects/dern/apps/android/app/src/**
     - projects/dern/apps/android/build.gradle.kts
     - projects/dern/apps/android/build.gradle.kts/**
@@ -157,10 +169,18 @@ on:
     - projects/dern/scripts/android-signer.test.mjs/**
     - projects/dern/scripts/android-single-copy.test.mjs
     - projects/dern/scripts/android-single-copy.test.mjs/**
+    - projects/dern/scripts/android-verify-bundle.sh
+    - projects/dern/scripts/android-verify-bundle.sh/**
+    - projects/dern/scripts/android-verify-bundle.test.mjs
+    - projects/dern/scripts/android-verify-bundle.test.mjs/**
     - projects/dern/scripts/android.sh
     - projects/dern/scripts/android.sh/**
     - projects/dern/scripts/client-crypto.test.mjs
     - projects/dern/scripts/client-crypto.test.mjs/**
+    - projects/dern/scripts/publish-play.mjs
+    - projects/dern/scripts/publish-play.mjs/**
+    - projects/dern/scripts/publish-play.test.mjs
+    - projects/dern/scripts/publish-play.test.mjs/**
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}

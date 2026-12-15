@@ -462,6 +462,26 @@ cuenv task android                              # both, plus the signing-pin and
 
 Without the generated bindings, `:platform` compiles its stub sources.
 
+Google Play gets the native app. The manual `playRelease` workflow runs
+`scripts/publish-play.sh`. It builds `dern-mobile` with the release profile
+for `arm64-v8a` and `armeabi-v7a` and runs `./gradlew :app:bundleRelease`. It
+checks the bundle with `scripts/android-verify-bundle.sh`: every ABI has
+`libdern_mobile.so`, every library uses 16 KB pages, the permissions and
+backup and cleartext settings are right, the real bindings are compiled in,
+the `versionCode` is above `DERN_VERSION_CODE_FLOOR`, and the bundle is signed
+with the upload key (`ANDROID_UPLOAD_CERT_SHA256`). Then
+`scripts/publish-play.mjs` uploads it. The uploader refuses a `versionCode`
+that is not above the highest one Play has seen. With `--validate-only` (the
+workflow's default `mode`), it validates the Play edit and deletes it without
+committing.
+
+```sh
+scripts/android.sh --release --abis arm64-v8a,armeabi-v7a
+(cd apps/android && ./gradlew -Pdern.buildNumber=<n> :app:bundleRelease)   # local release builds fall back to the debug key
+DERN_VERSION_CODE_FLOOR=<n> ANDROID_UPLOAD_CERT_SHA256=<fingerprint> \
+  scripts/android-verify-bundle.sh apps/android/app/build/outputs/bundle/release/app-release.aab
+```
+
 ### Flutter (`apps/flutter`)
 
 On Android, use a build with `--with-rust-android` and select Dern as the
@@ -495,7 +515,7 @@ the resulting snapshot before saving its cursor.
 ```sh
 scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, Web build (compile check only; Flutter web is unsupported)
 scripts/flutter.sh apk [--with-rust-android]    # Android APK (optionally bundles dern-mobile UniFFI)
-scripts/flutter.sh aab --with-rust-android      # Android release App Bundle for Google Play (arm64-v8a, armeabi-v7a)
+scripts/flutter.sh aab --with-rust-android      # Android release App Bundle (arm64-v8a, armeabi-v7a); Play now ships the native app
 scripts/flutter.sh ios [--with-rust-ios]        # macOS: iOS Runner build (optionally bundles DernMobileFFI)
 ```
 

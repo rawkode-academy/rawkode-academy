@@ -64,16 +64,20 @@ the flake's Linux `tauri` shell, which adds WebKitGTK (`nix develop .#tauri`).
 The backend they wrap, `crates/dern-desktop-core`, is tested by `test`.
 `android` checks the Play signing pin, that no Kotlin is copied and that
 `docs/android-conformance.md` maps every conformance row to tests that exist
-(`scripts/android-conformance.test.mjs`), builds `dern-mobile` for
-`arm64-v8a` and runs `./gradlew testDebugUnitTest :core:security:test
-:lint-rules:test lintDebug` in `apps/android`, which includes `:app`'s
-`SecurityConformanceTest` (one test per S row, over the real core).
+(`scripts/android-conformance.test.mjs`), tests the release bundle check and
+the Play uploader, builds `dern-mobile` for `arm64-v8a` and runs `./gradlew
+testDebugUnitTest :core:security:test :lint-rules:test lintDebug` in
+`apps/android`, which includes `:app`'s `SecurityConformanceTest` (one test
+per S row, over the real core).
 `androidDevices` runs nightly: from the emulator shell
 (`nix develop .#android-emulator`, x86_64 only, with the API 35 4 KB and
 16 KB system images) it builds `dern-mobile` for `x86_64` and runs
 `DeviceSecurityTest` (`app/src/androidTest`) on the Gradle managed devices
 with `./gradlew androidDevicesGroupDebugAndroidTest`; a new protection that
 only a device can show gets a test there and a row in the conformance map.
+`playRelease` runs only by hand. It builds the native app with
+`:app:bundleRelease`, checks it with `scripts/android-verify-bundle.sh`, and
+validates it on Play (`mode: validate-only`, the default) or publishes it.
 The `android`, `androidDevices` and `playRelease` jobs first check the
 committed Gradle wrapper jar against Gradle's published checksums.
 Run the first three before every commit:
