@@ -12,4 +12,16 @@ export default defineConfig({
 		inspectorPort: process.env.STUDIO_DISABLE_INSPECTOR === "1" ? false : undefined,
 	}),
 	integrations: [vue()],
+	vite: {
+		ssr: {
+			optimizeDeps: {
+				// Discovered lazily on first request otherwise, which re-optimizes
+				// deps mid-run and crashes the Workers runner on a stale chunk.
+				include: [
+					"astro/actions/runtime/entrypoints/route.js",
+					"astro/actions/runtime/entrypoints/server.js",
+				],
+			},
+		},
+	},
 });
