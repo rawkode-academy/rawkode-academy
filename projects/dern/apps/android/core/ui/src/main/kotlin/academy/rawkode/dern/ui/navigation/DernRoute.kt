@@ -30,7 +30,7 @@ sealed interface DernRoute {
     /** The editor for a new item in [vault]. */
     data class NewItem(val vault: String) : DernRoute
 
-    /** Import & Backup. */
+    /** Importing from another password manager, a developer file or a backup. */
     data object Import : DernRoute
 
     /** Settings: colour mode, theme presets and website icons. */
@@ -42,8 +42,14 @@ sealed interface DernRoute {
     /** Settings: the passkeys Dern holds. */
     data object Passkeys : DernRoute
 
-    /** Settings: imports, `.dern-backup` files and the plaintext export. */
+    /** Settings: Import & Backup, the list of the import, backup and plaintext export screens. */
     data object ImportBackup : DernRoute
+
+    /** Saving an encrypted `.dern-backup` to a file, and restoring one. */
+    data object Backup : DernRoute
+
+    /** Exporting every item, unencrypted, to a file. */
+    data object PlaintextExport : DernRoute
 
     /** Settings: recovery passkeys, enrolled devices, the outbox and members. */
     data object DevicesSync : DernRoute
