@@ -4,13 +4,11 @@ import academy.rawkode.dern.AccountRecovery
 import academy.rawkode.dern.AndroidKeystoreWrapper
 import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
-import academy.rawkode.dern.data.ClientHandle
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DeviceKeyVault
 import academy.rawkode.dern.data.DeviceName
 import academy.rawkode.dern.data.RecoveryCeremonies
 import academy.rawkode.dern.data.RecoveryCeremony
-import academy.rawkode.dern.data.SignInLauncher
 import academy.rawkode.dern.data.StagedDeviceKey
 import academy.rawkode.dern.data.UnlockPurpose
 import academy.rawkode.dern.keyringDir
@@ -41,11 +39,12 @@ class ActivityHost {
     }
 
     /** The attached, live activity, or a failure the UI can show. */
-    fun require(): FragmentActivity {
+    fun require(): FragmentActivity = current() ?: throw DernFailure.Failed(NO_ACTIVITY_TEXT)
+
+    /** The attached, live activity, or `null` when none is attached. */
+    fun current(): FragmentActivity? {
         val activity = attached?.get()
-        if (activity == null || activity.isFinishing || activity.isDestroyed) {
-            throw DernFailure.Failed(NO_ACTIVITY_TEXT)
-        }
+        if (activity == null || activity.isFinishing || activity.isDestroyed) return null
         return activity
     }
 
@@ -120,17 +119,4 @@ class SystemDeviceName(private val context: Context) : DeviceName {
         }.getOrNull()
         return configured?.trim()?.takeIf { it.isNotEmpty() } ?: Build.MODEL
     }
-}
-
-/**
- * A [SignInLauncher] that opens nothing until the Custom Tabs launcher
- * lands with the sign-in screens: it cancels the pending sign-in at once,
- * so a set-up never waits on a page nobody can see.
- */
-class UnavailableSignInLauncher(private val handle: ClientHandle) : SignInLauncher {
-    override fun open(url: String) {
-        runCatching { handle.client().cancelPendingOauth() }
-    }
-
-    override fun signInEnded() {}
 }

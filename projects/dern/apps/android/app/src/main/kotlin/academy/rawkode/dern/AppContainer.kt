@@ -4,6 +4,7 @@ import academy.rawkode.dern.adapters.AccountRecoveryCeremonies
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.adapters.ApplicationClientHandle
 import academy.rawkode.dern.adapters.ApplicationLockController
+import academy.rawkode.dern.adapters.CustomTabsSignInLauncher
 import academy.rawkode.dern.adapters.KeystoreDeviceKeyVault
 import academy.rawkode.dern.adapters.PlatformSessionUpkeep
 import academy.rawkode.dern.adapters.RepositoryRootSource
@@ -11,7 +12,6 @@ import academy.rawkode.dern.adapters.RuntimeAutofillCaches
 import academy.rawkode.dern.adapters.RuntimeSyncScheduler
 import academy.rawkode.dern.adapters.SystemDeviceName
 import academy.rawkode.dern.adapters.ThrottledSessionActivity
-import academy.rawkode.dern.adapters.UnavailableSignInLauncher
 import academy.rawkode.dern.data.ClientHandle
 import academy.rawkode.dern.data.DeviceName
 import academy.rawkode.dern.data.DernRepository
@@ -20,6 +20,7 @@ import academy.rawkode.dern.data.PendingApprovals
 import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.SessionActivity
 import academy.rawkode.dern.data.SessionPolicySettings
+import academy.rawkode.dern.data.SignInState
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootSource
 import academy.rawkode.dern.root.SessionUpkeep
@@ -54,13 +55,23 @@ class AppContainer(application: DernApplication) : RootDependencies {
     /** This device's name, to prefill set-up. */
     val deviceName: DeviceName = SystemDeviceName(application)
 
-    /** The Keystore device key, prompting on the attached activity. */
-    private val deviceKeys = KeystoreDeviceKeyVault(application, activityHost)
+    /** The sign-in waiting in the browser, for the pending sign-in card. */
+    val signInState = SignInState()
 
-    /** Opens sign-in pages; every lock forgets the pending sign-in (Rust cancelled it). */
-    private val signIn = UnavailableSignInLauncher(clientHandle).also { launcher ->
+    /** Opens sign-in pages in a Custom Tab; ends the sign-in on every lock. */
+    val signInLauncher = CustomTabsSignInLauncher(
+        application = application,
+        host = activityHost,
+        handle = clientHandle,
+        state = signInState,
+        lock = lockController,
+        scope = scope,
+    ).also { launcher ->
         lockController.registerLockHook(LockStage.SignIn, "sign-in state") { launcher.signInEnded() }
     }
+
+    /** The Keystore device key, prompting on the attached activity. */
+    private val deviceKeys = KeystoreDeviceKeyVault(application, activityHost)
 
     /** The typed repository over the client. */
     val repository = DernRepository(
@@ -69,7 +80,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
         autofillCaches = RuntimeAutofillCaches(application),
         sync = RuntimeSyncScheduler(application),
         deviceKeys = deviceKeys,
-        signIn = signIn,
+        signIn = signInLauncher,
         recovery = AccountRecoveryCeremonies(activityHost),
         approvals = approvals,
     )

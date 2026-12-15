@@ -50,6 +50,8 @@ dependencies {
     implementation(project(":core:ui"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
+    // The sign-in launcher's Custom Tabs.
+    implementation(libs.androidx.browser)
     implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.androidx.compose.material3.adaptive.navigation.suite)
     implementation(libs.androidx.fragment.ktx)
