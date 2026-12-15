@@ -3,7 +3,6 @@ package academy.rawkode.dern.feature.vaults
 import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemSummary
-import academy.rawkode.dern.core.OutboxFlushSummary
 import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SearchItemSummary
@@ -61,8 +60,6 @@ interface VaultsSource {
     /** Writes waiting to be published, of every vault. */
     suspend fun pendingWrites(): List<PendingWriteSummary>
 
-    /** Publishes the outbox now. */
-    suspend fun flushOutbox(): OutboxFlushSummary
 
     /** Creates a vault; a personal vault can never be shared. */
     suspend fun createVault(name: String, personal: Boolean): VaultSummary
@@ -113,7 +110,6 @@ class RepositoryVaultsSource(private val repository: DernRepository) : VaultsSou
 
     override suspend fun pendingWrites(): List<PendingWriteSummary> = repository.pendingWrites(null)
 
-    override suspend fun flushOutbox(): OutboxFlushSummary = repository.flushOutbox(null)
 
     override suspend fun createVault(name: String, personal: Boolean): VaultSummary =
         repository.createVault(name, personal)

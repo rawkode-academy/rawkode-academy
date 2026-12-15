@@ -1,7 +1,6 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.core.AccountCheck
-import academy.rawkode.dern.core.OutboxFlushSummary
 import academy.rawkode.dern.core.SearchItemSummary
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernFailure
@@ -53,7 +52,7 @@ sealed interface VaultDialog {
  * @property contactCard the contact card, when there is one.
  * @property contactCardLinkedName the system contact it is linked to.
  * @property pendingWrites writes waiting in the outbox.
- * @property busy a refresh or sync is running.
+ * @property busy a contact card sync is running.
  * @property selection what the wide layout's list pane shows.
  * @property dialog the open vault dialog.
  */
@@ -133,22 +132,6 @@ class VaultsHomeViewModel(
     /** Shows [selection] in the wide layout's list pane. */
     fun select(selection: ListSelection?) {
         if (!locked) mutableState.update { it.copy(selection = selection) }
-    }
-
-    /** Verifies the vaults against the PDS again, and re-reads the index and the outbox. */
-    fun refresh() = busy {
-        val vaults = guarded(lockEpoch, ::fail) { source.vaults() }?.getOrNull() ?: return@busy
-        mutableState.update { it.copy(vaults = vaults, loaded = true, verified = true) }
-        reloadDerived()
-    }
-
-    /** Publishes the outbox now ("Sync now"), then refreshes. */
-    fun syncNow() = busy {
-        val summary = guarded(lockEpoch, ::fail) { source.flushOutbox() }?.getOrNull()
-        if (summary != null) effects.trySend(VaultsEffect.Message(syncText(summary)))
-        val vaults = guarded(lockEpoch, ::fail) { source.vaults() }?.getOrNull()
-        if (vaults != null) mutableState.update { it.copy(vaults = vaults, loaded = true, verified = true) }
-        reloadDerived()
     }
 
     /** Opens the create vault dialog. */
@@ -336,20 +319,6 @@ class VaultsHomeViewModel(
 
     companion object {
         private const val MILLISECONDS_PER_SECOND = 1000L
-
-        /** The text "Sync now" reports for [summary]. */
-        fun syncText(summary: OutboxFlushSummary): String {
-            val parts = buildList {
-                add("Synced ${summary.syncedCount} ${plural(summary.syncedCount, "change")}")
-                if (summary.conflictCount > 0u) {
-                    add("${summary.conflictCount} ${plural(summary.conflictCount, "conflict")}")
-                }
-                if (summary.deferredCount > 0u) add("${summary.deferredCount} waiting for the network")
-            }
-            return parts.joinToString(", ")
-        }
-
-        private fun plural(count: UInt, noun: String) = if (count == 1u) noun else "${noun}s"
 
         /** Builds the home ViewModel over [dependencies]. */
         fun factory(dependencies: VaultsDependencies): ViewModelProvider.Factory = viewModelFactory {

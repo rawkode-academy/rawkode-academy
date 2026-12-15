@@ -20,9 +20,6 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -52,8 +49,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 /** Texts and tags of the vaults home, shared with the tests. */
 object VaultsHomeTexts {
     const val SEARCH_LABEL = "Search items"
-    const val REFRESH = "Refresh"
-    const val SYNC_NOW = "Sync now"
     const val VAULT_ACTIONS = "Vault actions"
     const val CREATE_VAULT = "Create vault"
     const val JOIN_VAULT = "Join shared vault"
@@ -104,8 +99,6 @@ fun VaultsHomeRoute(dependencies: VaultsDependencies, navigator: VaultsNavigator
             wide = wide,
             actions = VaultsHomeActions(
                 onQueryChange = viewModel::onQueryChange,
-                onRefresh = viewModel::refresh,
-                onSyncNow = viewModel::syncNow,
                 onShowList = showList,
                 onOpenItem = navigator::openItem,
                 onCreateVault = viewModel::openCreateVault,
@@ -147,8 +140,6 @@ private const val LIST_PANE_KEY = "vaults-list-pane"
 /** What the home's controls do. */
 class VaultsHomeActions(
     val onQueryChange: (String) -> Unit,
-    val onRefresh: () -> Unit,
-    val onSyncNow: () -> Unit,
     val onShowList: (vault: String?) -> Unit,
     val onOpenItem: (vault: String, itemId: String) -> Unit,
     val onCreateVault: () -> Unit,
@@ -236,22 +227,8 @@ private fun Toolbar(state: VaultsHomeUiState, actions: VaultsHomeActions) {
         modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // The shell's app bar names the tab.
+        // The shell's app bar names the tab and holds "Sync N" and Refresh.
         Spacer(Modifier.weight(1f))
-        TextButton(onClick = actions.onSyncNow, enabled = !state.busy) {
-            if (state.pendingWrites > 0) {
-                BadgedBox(badge = {
-                    Badge { Text(state.pendingWrites.toString()) }
-                }) {
-                    Text(VaultsHomeTexts.SYNC_NOW, modifier = Modifier.padding(end = 8.dp))
-                }
-            } else {
-                Text(VaultsHomeTexts.SYNC_NOW)
-            }
-        }
-        IconButton(onClick = actions.onRefresh, enabled = !state.busy) {
-            Icon(Icons.Filled.Refresh, contentDescription = VaultsHomeTexts.REFRESH)
-        }
         Box {
             IconButton(onClick = { menuOpen = true }) {
                 Icon(Icons.Filled.MoreVert, contentDescription = VaultsHomeTexts.VAULT_ACTIONS)

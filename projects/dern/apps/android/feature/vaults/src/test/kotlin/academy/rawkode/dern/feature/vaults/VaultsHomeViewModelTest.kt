@@ -92,7 +92,8 @@ class VaultsHomeViewModelTest {
         assertEquals(VaultsHomeUiState(), model.state.value)
         // Nothing reads or searches again in this session.
         model.onQueryChange("git")
-        model.refresh()
+        model.onShown()
+        model.onShown()
         assertEquals(VaultsHomeUiState(), model.state.value)
         assertEquals(0, model.indexedItemCount)
     }
@@ -143,12 +144,6 @@ class VaultsHomeViewModelTest {
         assertEquals("Me", model.state.value.contactCard?.name)
         assertEquals(3, model.state.value.activeItemCount)
         assertEquals(1, model.state.value.pendingWrites)
-
-        model.syncNow()
-
-        assertEquals(0, model.state.value.pendingWrites)
-        assertEquals(1, fakes.source.count("flushOutbox"))
-        assertEquals(VaultsEffect.Message("Synced 1 change"), model.effects().first())
     }
 
     @Test

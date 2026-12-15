@@ -145,6 +145,10 @@ interface RootDependencies {
     val generator: GeneratorDependencies?
         get() = null
 
+    /** The app bar's "Sync N" and Refresh on every tab; `null` leaves them out. */
+    val shellSync: ShellSyncSource?
+        get() = null
+
     /** What the settings screens need; `null` shows placeholders. */
     val settings: SettingsDependencies?
         get() = null

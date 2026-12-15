@@ -95,6 +95,7 @@ class MainActivity : FragmentActivity() {
         val settings = dependencies.settings
         val pendingSignIn = dependencies.pendingSignIn
         val purge = dependencies.purge
+        val shellSync = dependencies.shellSync
         setContent {
             // Collected whatever the lifecycle: the first frame after a
             // return to the foreground must already show a lock that
@@ -128,6 +129,7 @@ class MainActivity : FragmentActivity() {
                 purgeSummary = {
                     PurgeSummaryOverlay(purgeSummaryHolder.summary, epoch, onDismiss = purgeSummaryHolder::dismiss)
                 },
+                sync = shellSync,
             )
         }
         val content = findViewById<ViewGroup>(android.R.id.content)

@@ -75,6 +75,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.security.SecureRandom
@@ -129,6 +131,19 @@ class DernRepository(
      * epoch lets it ignore a call from a session that has since locked.
      */
     val sessionExpiries: Flow<Long> = expiredSignIns.asSharedFlow()
+
+    private val verifiedVaultLists = MutableSharedFlow<List<VaultSummary>>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /**
+     * Emits whenever the outbox's pending writes may have changed: a write
+     * was queued, a background sync ran or a verification finished. It
+     * carries no value: readers ask [pendingWrites] again.
+     */
+    val outboxChanges: Flow<Unit>
+        get() = merge(sync.syncChanges, verifiedVaultLists.map {})
 
     // ── The call wrapper ────────────────────────────────────────────────────
 
@@ -458,8 +473,15 @@ class DernRepository(
 
     // ── Vaults ──────────────────────────────────────────────────────────────
 
-    /** The vaults, verified against the PDS. */
-    suspend fun vaults(): List<VaultSummary> =
+    /**
+     * The vaults, verified against the PDS. Every [observeVaults] collector
+     * gets the verified list too, so a refresh from the app bar reaches the
+     * vaults home without a second verification. Nothing is replayed: a
+     * list never outlives the call's lock epoch in the flow.
+     */
+    suspend fun vaults(): List<VaultSummary> = verifyVaults().also { verifiedVaultLists.tryEmit(it) }
+
+    private suspend fun verifyVaults(): List<VaultSummary> =
         call(CallKind.change(PostOperation.ClearLoginIndex)) { it.vaults() }
 
     /** The vaults from the local cache, without the network. */
@@ -468,12 +490,13 @@ class DernRepository(
     /**
      * Local-first vaults: the cached list at once, then the verified one, and
      * the verified one again after every background sync that changed
-     * something. A failed cache read is skipped; a failed verification
-     * ends the flow with its [DernFailure].
+     * something and after every other [vaults] call. A failed cache read is
+     * skipped; a failed verification ends the flow with its [DernFailure].
      */
     fun observeVaults(): Flow<VaultList> = channelFlow {
         val reloads = Channel<Unit>(Channel.CONFLATED)
         launch { sync.syncChanges.collect { reloads.send(Unit) } }
+        launch { verifiedVaultLists.collect { send(VaultList(it, verified = true)) } }
         val cached = try {
             cachedVaults()
         } catch (e: DernFailure.Locked) {
@@ -482,8 +505,8 @@ class DernRepository(
             null
         }
         if (cached != null) send(VaultList(cached, verified = false))
-        send(VaultList(vaults(), verified = true))
-        for (unit in reloads) send(VaultList(vaults(), verified = true))
+        send(VaultList(verifyVaults(), verified = true))
+        for (unit in reloads) send(VaultList(verifyVaults(), verified = true))
     }
 
     /** Fetches one vault's latest records. */

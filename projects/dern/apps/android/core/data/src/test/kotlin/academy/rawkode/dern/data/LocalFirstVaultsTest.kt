@@ -54,4 +54,27 @@ class LocalFirstVaultsTest {
         val first = withTimeout(5_000) { repository.observeVaults().take(1).toList() }.single()
         assertEquals(true to "verified", first.verified to first.vaults.single().name)
     }
+
+    @Test
+    fun aRefreshElsewhereReachesTheObserverWithoutASecondVerification() = runBlocking {
+        var verifications = 0
+        val fakes = Fakes(
+            clientBehaviour = mapOf(
+                "cachedVaults" to { _ -> throw DernException.Failed("no cache yet") },
+                "vaults" to { _ -> verifications += 1; listOf(vault("verified-$verifications")) },
+            ),
+        )
+        val repository = fakes.repository(Dispatchers.Unconfined)
+        val changes = async { withTimeout(5_000) { repository.outboxChanges.first() } }
+        val lists = async { withTimeout(5_000) { repository.observeVaults().take(2).toList() } }
+        while (verifications < 1) kotlinx.coroutines.yield()
+
+        // The app bar's Refresh.
+        repository.vaults()
+
+        val names = lists.await().map { list -> list.verified to list.vaults.single().name }
+        assertEquals(listOf(true to "verified-1", true to "verified-2"), names)
+        assertEquals("one verification per list", 2, verifications)
+        changes.await()
+    }
 }

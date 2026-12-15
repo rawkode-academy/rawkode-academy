@@ -3,7 +3,6 @@ package academy.rawkode.dern.root
 import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemSummary
-import academy.rawkode.dern.core.OutboxFlushSummary
 import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SearchItemSummary
@@ -69,7 +68,6 @@ class FeatureRoutesTest {
         override suspend fun restoreTrashedItem(vault: String, itemId: String) = Unit
         override suspend fun purgeTrashedItem(vault: String, itemId: String) = Unit
         override suspend fun pendingWrites() = emptyList<PendingWriteSummary>()
-        override suspend fun flushOutbox() = OutboxFlushSummary(0u, 0u, 0u, emptyList(), emptyList())
         override suspend fun createVault(name: String, personal: Boolean): VaultSummary = throw DernFailure.Failed("no")
         override suspend fun checkVaultOwner(reference: String): AccountCheck = throw DernFailure.Failed("no")
         override suspend fun joinVault(reference: String, fingerprint: String): VaultSummary = throw DernFailure.Failed("no")

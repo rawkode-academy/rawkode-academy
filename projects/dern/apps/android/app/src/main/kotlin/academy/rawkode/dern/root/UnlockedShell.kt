@@ -43,6 +43,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.ui.NavDisplay
 import androidx.compose.foundation.layout.Row
@@ -71,7 +73,8 @@ data class ShellActions(
 
 /**
  * The unlocked app's frame: the tabs (a bottom bar on phones, a rail on
- * wide screens), the app bar with Back and Lock, the [banner] slot (the
+ * wide screens), the app bar with Back, "Sync N" and Refresh (over [sync],
+ * on every tab) and Lock, the [banner] slot (the
  * clipboard countdown), the session-expired banner, the [pendingSignIn]
  * slot, the snackbar host, and the session back stack drawn by
  * [routeContent].
@@ -85,8 +88,20 @@ internal fun UnlockedShell(
     banner: @Composable () -> Unit = {},
     pendingSignIn: @Composable () -> Unit = {},
     routeContent: RouteContent = { route, _ -> PlaceholderRouteScreen(route) },
+    sync: ShellSyncSource? = null,
 ) {
     val snackbars = remember(session) { SnackbarHostState() }
+    val syncModel: ShellSyncViewModel? = sync?.let { viewModel(factory = ShellSyncViewModel.factory(it)) }
+    if (syncModel != null) {
+        LaunchedEffect(syncModel) { syncModel.notices.collect { session.notice = it } }
+        // A save, a delete or a sync on another screen changes the count: read it on every move.
+        val top = session.backStack.lastOrNull()
+        LaunchedEffect(syncModel, session.backStack.size, top) { syncModel.recountSoon() }
+        LifecycleResumeEffect(syncModel) {
+            syncModel.recountSoon()
+            onPauseOrDispose {}
+        }
+    }
     val failure = session.signInMessage
     LaunchedEffect(session, failure) {
         if (failure != null) {
@@ -127,6 +142,7 @@ internal fun UnlockedShell(
                         }
                     },
                     actions = {
+                        if (syncModel != null) ShellSyncActions(syncModel)
                         IconButton(onClick = onLock) {
                             Icon(Icons.Filled.Lock, contentDescription = LOCK_ACTION_LABEL)
                         }

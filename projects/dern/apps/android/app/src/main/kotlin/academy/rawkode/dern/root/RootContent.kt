@@ -49,7 +49,8 @@ object RootTags {
  * [onboarding] is the graph a device that is not set up shows; `null`
  * shows a placeholder. [lockScreen] draws the locked root, with the modifier it is given.
  * [purgeSummary] draws the last PDS purge's summary above whichever graph
- * follows the reset, outside the session (§6.6).
+ * follows the reset, outside the session (§6.6). [sync] backs the app
+ * bar's "Sync N" and Refresh on every tab; `null` leaves them out.
  */
 @Composable
 fun DernRoot(
@@ -69,6 +70,7 @@ fun DernRoot(
     settings: SettingsDependencies? = null,
     pendingSignIn: @Composable () -> Unit = {},
     purgeSummary: @Composable () -> Unit = {},
+    sync: ShellSyncSource? = null,
 ) {
     val shielded = windowShielded || state.epoch != lockEpoch || state.root is Root.Loading
     DernTheme(appearance) {
@@ -99,6 +101,7 @@ fun DernRoot(
                                 routeContent = { route, session ->
                                     SessionRouteScreen(route, session, settings, actions, routeContent)
                                 },
+                                sync = sync,
                             )
                         }
                     }

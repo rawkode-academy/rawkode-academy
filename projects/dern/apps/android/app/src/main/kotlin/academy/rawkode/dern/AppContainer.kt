@@ -75,6 +75,8 @@ import academy.rawkode.dern.settings.RepositoryAccountSecurity
 import academy.rawkode.dern.settings.RepositorySettingsHub
 import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.root.RootSource
+import academy.rawkode.dern.root.RepositoryShellSync
+import academy.rawkode.dern.root.ShellSyncSource
 import academy.rawkode.dern.root.SessionUpkeep
 import academy.rawkode.dern.transfer.TransferDependencies
 import academy.rawkode.dern.adapters.toDernAppearance
@@ -192,6 +194,8 @@ class AppContainer internal constructor(
         WebsiteIcons(repository, preferences, lockController, BoundedIconDecoder())
 
     /** The vaults screens: the repository, the lock epoch, the contact card and website icons. */
+    override val shellSync: ShellSyncSource = RepositoryShellSync(repository, lockController.lockEpoch)
+
     override val vaults = VaultsDependencies(
         source = RepositoryVaultsSource(repository),
         lockEpoch = lockController.lockEpoch,

@@ -3,7 +3,6 @@ package academy.rawkode.dern.feature.vaults
 import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemSummary
-import academy.rawkode.dern.core.OutboxFlushSummary
 import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SearchItemSummary
@@ -182,13 +181,6 @@ class FakeVaultsSource(
     override suspend fun pendingWrites(): List<PendingWriteSummary> {
         calls += "pendingWrites"
         return pending
-    }
-
-    override suspend fun flushOutbox(): OutboxFlushSummary {
-        calls += "flushOutbox"
-        val count = pending.size.toUInt()
-        pending = emptyList()
-        return OutboxFlushSummary(count, 0u, 0u, emptyList(), emptyList())
     }
 
     override suspend fun createVault(name: String, personal: Boolean): VaultSummary {

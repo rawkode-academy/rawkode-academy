@@ -228,12 +228,8 @@ class VaultsScreensTest {
         showHome(fakes)
 
         compose.onNodeWithText(VaultsHomeTexts.pending(2)).assertExists()
-        compose.onNodeWithText(VaultsHomeTexts.SYNC_NOW).performClick()
-        compose.waitForIdle()
-
-        assertEquals(1, fakes.source.count("flushOutbox"))
-        compose.onNodeWithText(VaultsHomeTexts.pending(2)).assertDoesNotExist()
-        compose.onNodeWithText("Synced 2 changes").assertExists()
+        // "Sync N" and Refresh live in the shell's app bar, on every tab.
+        compose.onNodeWithText("Sync now").assertDoesNotExist()
     }
 
     @Test
