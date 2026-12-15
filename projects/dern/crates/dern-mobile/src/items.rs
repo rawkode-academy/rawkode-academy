@@ -611,14 +611,11 @@ impl DernClient {
             let engine = self.engine().await?;
             let vault_ref = VaultRef::parse(&vault)?;
             let versions = engine.item_history(&vault_ref, &name_or_id).await?;
-            // The types the vault declares, so a field its type marks
-            // secret is masked even when its key looks descriptive.
-            let types = engine
-                .open_cached(&vault_ref)
-                .await
-                .ok()
-                .flatten()
-                .map_or_else(Vec::new, |view| types_of(&view));
+            // What the vault's types declare, so a field its type marks
+            // secret or derived is masked even when its key looks
+            // descriptive. A copy this device cannot open masks every field.
+            let cached = engine.open_cached(&vault_ref).await.ok().flatten();
+            let declarations = FieldDeclarations::of(cached.as_ref());
             let old_v = versions
                 .iter()
                 .find(|v| v.record.version == from_version)
@@ -630,7 +627,7 @@ impl DernClient {
             Ok(diff_view_items(
                 &old_v.plaintext,
                 &new_v.plaintext,
-                &|kind: &str, key: &str| field_is_secret(&types, kind, key),
+                &|kind: &str, key: &str| declarations.is_secret(kind, key),
             ))
         }
         .await;
@@ -905,21 +902,81 @@ fn is_secret_field_key(key: &str) -> bool {
     !dern_session::fields::is_non_secret_key(key)
 }
 
-/// Whether the stored field `key` of an item of type `kind` is secret, by
-/// [`dern_session::fields::is_secret_field`] with what `types` declare.
-fn field_is_secret(types: &[ItemTypeInfo], kind: &str, key: &str) -> bool {
-    use dern_session::fields::{FieldSpecification, is_secret_field};
-    let specification = types
-        .iter()
-        .find(|info| info.kind == kind)
-        .and_then(|info| info.fields.iter().find(|spec| spec.key == key))
-        .map_or(FieldSpecification::Unknown, |spec| {
+/// What a vault's types declare about their fields, which decides whether a
+/// stored field is secret in a version diff.
+enum FieldDeclarations {
+    /// The vault's types, and the `(kind, key)` of every derived field their
+    /// CUE sources define.
+    Read {
+        types: Vec<ItemTypeInfo>,
+        derived: BTreeSet<(String, String)>,
+    },
+    /// The vault's types cannot be read: every field is secret, so a failed
+    /// lookup never lets the key allowlist make a declared secret public.
+    Unreadable,
+}
+
+impl FieldDeclarations {
+    /// The declarations of the copy of a vault this device holds, or
+    /// [`Self::Unreadable`] when it holds none.
+    fn of(view: Option<&VaultView>) -> Self {
+        let Some(view) = view else {
+            return Self::Unreadable;
+        };
+        let types = types_of(view);
+        match crate::MobileEngine::config_of(view) {
+            Some(config) => Self::read(types, config.module.values().map(String::as_str)),
+            None => Self::read(
+                types,
+                dern_cue::core_types::CORE_TYPES
+                    .iter()
+                    .map(|(_, source)| *source),
+            ),
+        }
+    }
+
+    /// `types`, with the derived fields the CUE files `sources` define.
+    fn read<'a>(types: Vec<ItemTypeInfo>, sources: impl IntoIterator<Item = &'a str>) -> Self {
+        let derived = dern_cue::parse_types(sources)
+            .into_iter()
+            .flat_map(|meta| {
+                let kind = format!("#{}", meta.name);
+                meta.fields
+                    .into_iter()
+                    .filter(|field| field.derived)
+                    .map(move |field| (kind.clone(), field.key))
+            })
+            .collect();
+        Self::Read { types, derived }
+    }
+
+    /// Whether the stored field `key` of an item of type `kind` is secret,
+    /// by [`dern_session::fields::is_secret_field`] with what is declared.
+    fn is_secret(&self, kind: &str, key: &str) -> bool {
+        use dern_session::fields::{FieldSpecification, is_secret_field};
+        let Self::Read { types, derived } = self else {
+            return true;
+        };
+        let declared_secret = types
+            .iter()
+            .find(|info| info.kind == kind)
+            .and_then(|info| info.fields.iter().find(|spec| spec.key == key))
+            .map(|spec| spec.secret);
+        let specification = if derived.contains(&(kind.to_owned(), key.to_owned())) {
             FieldSpecification::Declared {
-                secret: spec.secret,
-                derived: false,
+                secret: declared_secret.unwrap_or(false),
+                derived: true,
             }
-        });
-    is_secret_field(kind, key, specification)
+        } else {
+            declared_secret.map_or(FieldSpecification::Unknown, |secret| {
+                FieldSpecification::Declared {
+                    secret,
+                    derived: false,
+                }
+            })
+        };
+        is_secret_field(kind, key, specification)
+    }
 }
 
 /// The changes from `a` to `b`. A field is secret when
@@ -1719,8 +1776,8 @@ mod tests {
 
     #[test]
     fn a_version_diff_masks_what_the_field_policy_calls_secret() {
-        let types = core_types();
-        let secret = |kind: &str, key: &str| field_is_secret(&types, kind, key);
+        let declarations = core_declarations();
+        let secret = |kind: &str, key: &str| declarations.is_secret(kind, key);
         let flag = |entries: &[ItemVersionDiffEntry], key: &str| {
             entries
                 .iter()
@@ -1774,8 +1831,56 @@ mod tests {
             }],
             open: false,
         }];
-        assert!(field_is_secret(&declared, "#Custom", "username"));
-        assert!(!field_is_secret(&declared, "#Login", "username"));
+        let declared = FieldDeclarations::read(declared, []);
+        assert!(declared.is_secret("#Custom", "username"));
+        assert!(!declared.is_secret("#Login", "username"));
+
+        // A derived field can interpolate secrets, whatever its key.
+        let changes = diff_view_items(
+            &diff_version(
+                "#Database",
+                &[("url", "postgres://one"), ("host", "one.example")],
+                "a",
+            ),
+            &diff_version(
+                "#Database",
+                &[("url", "postgres://two"), ("host", "two.example")],
+                "a",
+            ),
+            &secret,
+        );
+        assert!(flag(&changes, "url"), "#Database.url");
+        assert!(!flag(&changes, "host"), "#Database.host");
+    }
+
+    #[test]
+    fn a_version_diff_masks_every_field_when_the_vault_types_cannot_be_read() {
+        let declarations = FieldDeclarations::of(None);
+        let changes = diff_view_items(
+            &diff_version(
+                "#Login",
+                &[("username", "alice"), ("url", "https://one.example")],
+                "a",
+            ),
+            &diff_version("#CreditCard", &[("holder", "Alice")], "a"),
+            &|kind: &str, key: &str| declarations.is_secret(kind, key),
+        );
+        for key in ["username", "url", "holder"] {
+            let entry = changes
+                .iter()
+                .find(|entry| entry.key == key)
+                .unwrap_or_else(|| panic!("no change to {key}: {changes:?}"));
+            assert!(entry.secret, "{key}");
+        }
+    }
+
+    fn core_declarations() -> FieldDeclarations {
+        FieldDeclarations::read(
+            core_types(),
+            dern_cue::core_types::CORE_TYPES
+                .iter()
+                .map(|(_, source)| *source),
+        )
     }
 
     #[test]
