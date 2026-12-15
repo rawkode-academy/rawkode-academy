@@ -57,6 +57,7 @@ class RepositoryHooksTest {
                 "setSessionPolicy", "reauthorize", "submitOauthCallback", "cancelPendingOauth",
                 "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice", "beginReauthentication",
                 "completeReauthentication", "enrolPresenceKey", "confirmAccount", "setWebsiteIconsEnabled",
+                "setWatchtowerBreachCheckEnabled",
             )
         ) {
             put(name, emptyList())
@@ -70,13 +71,14 @@ class RepositoryHooksTest {
         "checkVaultOwner", "members", "items", "archivedItems", "trashedItems", "allArchivedItems",
         "allTrashedItems", "searchItems", "item", "itemTypes", "secretFields", "isSecretField", "itemHistory",
         "itemVersionDiff", "downloadAttachment", "pendingWrites", "vaultConflicts", "listPasskeys",
-        "exportPasskeysCxf", "runWatchtower", "generateSecret", "generatorHistory", "measureSecretStrength",
+        "exportPasskeysCxf", "runWatchtowerAudit", "generateSecret", "generatorHistory", "measureSecretStrength",
         "totpNow", "validateTotpSecret", "previewImport", "inspectDernBackup", "exportDernBackup",
         "exportPlaintextReauth", "devices", "previewRevokeDevice", "recoveryPasskeys", "copyItemField",
         "copySecret", "copyPublic", "expireClipboard", "clearClipboard", "clipboardStatus",
         "exportPasskeysCxfWithReauth", "exportDernBackupWithReauth", "exportPlaintextWithReauth",
         "presenceKeyEnrolled", "presenceKeyEnrolledIs", "checkAccount", "websiteIconsEnabled", "websiteIcon",
         "qrMatrix",
+        "watchtowerBreachCheckEnabled",
     )
 
     /** Client calls after which the autofill login index must be dropped. */

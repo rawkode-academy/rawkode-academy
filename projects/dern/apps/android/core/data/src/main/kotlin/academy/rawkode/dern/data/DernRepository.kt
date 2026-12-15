@@ -105,7 +105,7 @@ class DernRepository(
     private val functions: DernFunctions = BindingsFunctions,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val random: SecureRandom = SecureRandom(),
-) : ReauthenticationAuthority, SessionPolicyStore {
+) : ReauthenticationAuthority, SessionPolicyStore, WatchtowerAudits {
     /** Emits whenever a background sync changed what the vaults hold. */
     val syncChanges: Flow<Unit>
         get() = sync.syncChanges
@@ -733,12 +733,21 @@ class DernRepository(
 
     // ── Watchtower, generator and TOTP ──────────────────────────────────────
 
-    /** Audits the vaults; [checkBreaches] sends hash prefixes to HIBP. */
-    suspend fun runWatchtower(checkBreaches: Boolean, includeArchived: Boolean): WatchtowerReportInfo =
-        call(CallKind.Read) { it.runWatchtower(checkBreaches, includeArchived) }
+    override suspend fun watchtowerBreachCheckEnabled(): Boolean =
+        call(CallKind.Read) { it.watchtowerBreachCheckEnabled() }
 
-    /** Dismisses or restores a Watchtower alert. */
-    suspend fun dismissWatchtowerAlert(dismissalId: String, dismiss: Boolean) =
+    override suspend fun setWatchtowerBreachCheckEnabled(enabled: Boolean) =
+        call(CallKind.change()) { it.setWatchtowerBreachCheckEnabled(enabled) }
+
+    /**
+     * Audits the vaults through Rust's `run_watchtower_audit`, which sends
+     * hash prefixes to HIBP only when the user's sealed choice allows it.
+     * The flag-taking `run_watchtower` is not offered here.
+     */
+    override suspend fun runWatchtower(includeArchived: Boolean): WatchtowerReportInfo =
+        call(CallKind.Read) { it.runWatchtowerAudit(includeArchived) }
+
+    override suspend fun dismissWatchtowerAlert(dismissalId: String, dismiss: Boolean) =
         call(CallKind.change()) { it.dismissWatchtowerAlert(dismissalId, dismiss) }
 
     /** Generates a secret, optionally recording it in the history. */
