@@ -1055,6 +1055,73 @@ fn ssh_mldsa44_ed25519_from_seed(seed: &[u8; 64], comment: &str) -> Result<Gener
     })
 }
 
+/// What [`check_ssh_keypair`] found in an SSH key item's key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshKeypairCheck {
+    /// The private key parses, signs, and its signature verifies under the
+    /// item's public key: a real keypair.
+    Keypair,
+    /// The public key names an algorithm Dern generates, but the private key
+    /// does not parse, or does not sign for that public key: no client can
+    /// use it. The `ssh-mldsa44-ed25519` keys the Flutter generator made are
+    /// all like this.
+    NotAKeypair,
+    /// Not something this check can judge: no public key line, an
+    /// algorithm Dern does not generate, a private key in another format
+    /// than `OpenSSH`, or one encrypted with a passphrase.
+    NotChecked,
+}
+
+/// The public key algorithms whose keys Dern generates, so the check can
+/// judge them without a false alarm on formats it does not read.
+const CHECKED_SSH_ALGORITHMS: [&str; 2] = ["ssh-ed25519", "ssh-mldsa44-ed25519"];
+
+/// Whether `private_key_pem` and `public_key` (an `OpenSSH` public key
+/// line) are one usable keypair: the private key must parse and its
+/// signature over a fixed message must verify under the public key.
+/// Only `ssh-ed25519` and `ssh-mldsa44-ed25519` with an unencrypted
+/// `OpenSSH` private key are judged; anything else is
+/// [`SshKeypairCheck::NotChecked`], never a false alarm.
+#[must_use]
+pub fn check_ssh_keypair(private_key_pem: &str, public_key: Option<&str>) -> SshKeypairCheck {
+    use ssh_key::{HashAlg, PrivateKey, PublicKey};
+
+    const NAMESPACE: &str = "dern-keypair-check";
+    const MESSAGE: &[u8] = b"dern checks that this SSH key is a usable keypair";
+
+    let Some(public_line) = public_key.map(str::trim).filter(|line| !line.is_empty()) else {
+        return SshKeypairCheck::NotChecked;
+    };
+    let algorithm = public_line.split_whitespace().next().unwrap_or_default();
+    if !CHECKED_SSH_ALGORITHMS.contains(&algorithm)
+        || !private_key_pem
+            .trim_start()
+            .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+    {
+        return SshKeypairCheck::NotChecked;
+    }
+    let Ok(public) = PublicKey::from_openssh(public_line) else {
+        return SshKeypairCheck::NotAKeypair;
+    };
+    let Ok(private) = PrivateKey::from_openssh(private_key_pem.trim().as_bytes()) else {
+        return SshKeypairCheck::NotAKeypair;
+    };
+    if private.is_encrypted() {
+        return SshKeypairCheck::NotChecked;
+    }
+    if private.public_key().key_data() != public.key_data() {
+        return SshKeypairCheck::NotAKeypair;
+    }
+    let verified = private
+        .sign(NAMESPACE, HashAlg::Sha512, MESSAGE)
+        .is_ok_and(|signature| public.verify(NAMESPACE, MESSAGE, &signature).is_ok());
+    if verified {
+        SshKeypairCheck::Keypair
+    } else {
+        SshKeypairCheck::NotAKeypair
+    }
+}
+
 /// Dispatches any [`GeneratorRequest`] and returns the zeroized secret plus strength metrics.
 pub fn generate(req: &GeneratorRequest) -> Result<GeneratedSecret> {
     match req {
@@ -1879,6 +1946,68 @@ mod tests {
             other.public_key.split(' ').count(),
             2,
             "no comment, no third field"
+        );
+    }
+
+    #[test]
+    fn generated_keys_are_keypairs() {
+        for kp in [
+            generate_ssh_ed25519(&SshKeyOptions::default()).unwrap(),
+            generate_ssh_mldsa44_ed25519(&SshKeyOptions::default()).unwrap(),
+        ] {
+            assert_eq!(
+                check_ssh_keypair(&kp.private_key_pem, Some(&kp.public_key)),
+                SshKeypairCheck::Keypair
+            );
+        }
+    }
+
+    #[test]
+    fn a_private_key_for_another_public_key_is_not_a_keypair() {
+        let one = generate_ssh_mldsa44_ed25519(&SshKeyOptions::default()).unwrap();
+        let other = generate_ssh_mldsa44_ed25519(&SshKeyOptions::default()).unwrap();
+        assert_eq!(
+            check_ssh_keypair(&one.private_key_pem, Some(&other.public_key)),
+            SshKeypairCheck::NotAKeypair
+        );
+        let ed25519 = generate_ssh_ed25519(&SshKeyOptions::default()).unwrap();
+        assert_eq!(
+            check_ssh_keypair(&ed25519.private_key_pem, Some(&one.public_key)),
+            SshKeypairCheck::NotAKeypair
+        );
+    }
+
+    #[test]
+    fn a_private_key_that_does_not_parse_is_not_a_keypair() {
+        let kp = generate_ssh_mldsa44_ed25519(&SshKeyOptions::default()).unwrap();
+        let garbled =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        assert_eq!(
+            check_ssh_keypair(garbled, Some(&kp.public_key)),
+            SshKeypairCheck::NotAKeypair
+        );
+    }
+
+    #[test]
+    fn what_the_check_cannot_judge_is_never_flagged() {
+        let kp = generate_ssh_ed25519(&SshKeyOptions::default()).unwrap();
+        // No public key line.
+        assert_eq!(
+            check_ssh_keypair(&kp.private_key_pem, None),
+            SshKeypairCheck::NotChecked
+        );
+        assert_eq!(
+            check_ssh_keypair(&kp.private_key_pem, Some("  ")),
+            SshKeypairCheck::NotChecked
+        );
+        // An algorithm Dern does not generate, or a private key in another format.
+        assert_eq!(
+            check_ssh_keypair("-----BEGIN RSA PRIVATE KEY-----\n", Some("ssh-rsa AAAA")),
+            SshKeypairCheck::NotChecked
+        );
+        assert_eq!(
+            check_ssh_keypair("PuTTY-User-Key-File-3: ssh-ed25519", Some(&kp.public_key)),
+            SshKeypairCheck::NotChecked
         );
     }
 

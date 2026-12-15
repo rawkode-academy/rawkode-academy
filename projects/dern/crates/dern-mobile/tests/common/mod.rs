@@ -41,6 +41,11 @@ pub fn app() -> SessionConfiguration {
 /// vault (returned) with a login whose password is [`SECRET`]. It unlocks
 /// offline: nothing here needs a PDS.
 pub async fn enrolled(home: &Path) -> String {
+    enrolled_with(home, Vec::new()).await
+}
+
+/// [`enrolled`], with `items` added to the vault after the login.
+pub async fn enrolled_with(home: &Path, items: Vec<RichItemInput>) -> String {
     let ring = Keyring::new(home.join("keyring.json"), DeviceKeyProtector::new([7; 32]));
     let mut contents = ring.load().unwrap();
     let store = TursoTrustStore::open(&home.join("dern.db"), &contents.db_key)
@@ -73,6 +78,9 @@ pub async fn enrolled(home: &Path) -> String {
         )
         .await
         .unwrap();
+    for item in items {
+        engine.put_rich_item(&vault, item).await.unwrap();
+    }
     // Opening the vault keeps a verified copy in the local store, which the
     // client reads offline.
     engine.open_vault(&vault).await.unwrap();

@@ -1119,6 +1119,11 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_sweep_vault(uint64_t ptr, RustB
 uint64_t uniffi_dern_mobile_fn_method_dernclient_unshare_vault(uint64_t ptr, RustBuffer vault, RustBuffer did
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CHECK_SSH_KEY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CHECK_SSH_KEY
+uint64_t uniffi_dern_mobile_fn_method_dernclient_check_ssh_key(uint64_t ptr, RustBuffer vault, RustBuffer item
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CLEAR_GENERATOR_HISTORY
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CLEAR_GENERATOR_HISTORY
 uint64_t uniffi_dern_mobile_fn_method_dernclient_clear_generator_history(uint64_t ptr
@@ -2626,6 +2631,12 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_sweep_vault(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_UNSHARE_VAULT
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_UNSHARE_VAULT
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_unshare_vault(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CHECK_SSH_KEY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CHECK_SSH_KEY
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_check_ssh_key(void
     
 );
 #endif

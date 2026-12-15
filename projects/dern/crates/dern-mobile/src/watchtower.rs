@@ -7,7 +7,8 @@ use dern_core::crypto::random;
 use dern_core::encoding::hex;
 use dern_core::generate::{
     ApiTokenFormat, ApiTokenOptions, GeneratorRequest, GeneratorStrength, PassphraseOptions,
-    PasswordOptions, PinOptions, SshKeyOptions, WordCase, generate, measure_strength,
+    PasswordOptions, PinOptions, SshKeyOptions, SshKeypairCheck, WordCase, check_ssh_keypair,
+    generate, measure_strength,
 };
 use dern_core::ports::{Clock as _, GeneratorHistoryEntry, SystemClock};
 use dern_session::watchtower::breach_check_enabled;
@@ -194,6 +195,36 @@ pub enum SshKeyAlgorithm {
     /// `Ed25519` composite signatures, the format `dern-agent` signs with.
     Mldsa44Ed25519,
 }
+
+/// Whether an `#SshKey` item's key material is a usable keypair, from
+/// [`DernClient::check_ssh_key`]. Never carries the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshKeyCheck {
+    /// The private key signs for the item's public key.
+    Keypair,
+    /// The private key does not parse or does not sign for the item's
+    /// public key: no client can use it. Every `ssh-mldsa44-ed25519` key the
+    /// Flutter generator made is like this; generate a new key pair and
+    /// replace the public key wherever it was installed.
+    NotAKeypair,
+    /// Not an `#SshKey` item, or key material this check cannot judge (no
+    /// public key, an algorithm Dern does not generate, another private
+    /// key format, or an encrypted key). Nothing to warn about.
+    NotChecked,
+}
+
+impl From<SshKeypairCheck> for SshKeyCheck {
+    fn from(check: SshKeypairCheck) -> Self {
+        match check {
+            SshKeypairCheck::Keypair => Self::Keypair,
+            SshKeypairCheck::NotAKeypair => Self::NotAKeypair,
+            SshKeypairCheck::NotChecked => Self::NotChecked,
+        }
+    }
+}
+
+/// The item type [`DernClient::check_ssh_key`] judges.
+const SSH_KEY_KIND: &str = "#SshKey";
 
 /// Live entropy and strength metrics for a generated or typed secret.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -421,6 +452,31 @@ impl DernClient {
             SshKeyAlgorithm::Mldsa44Ed25519 => GeneratorRequest::SshMldsa44Ed25519(options),
         };
         self.generate(&req, domain, record_in_history).await
+    }
+
+    /// Whether the `#SshKey` item `item` in `vault` holds a usable keypair:
+    /// its `privateKey` must sign for its `publicKey`. Rust reads the key, so
+    /// the app never holds it to ask; the answer carries no key material.
+    /// Any other item type is [`SshKeyCheck::NotChecked`]. A lock that
+    /// lands while it runs fails it with the locked error.
+    pub async fn check_ssh_key(&self, vault: String, item: String) -> Result<SshKeyCheck> {
+        let detail = self.item(vault, item).await?;
+        if detail.kind != SSH_KEY_KIND {
+            return Ok(SshKeyCheck::NotChecked);
+        }
+        let mut private_key = None;
+        let mut public_key = None;
+        for field in detail.fields {
+            match field.key.as_str() {
+                "privateKey" => private_key = Some(Zeroizing::new(field.value)),
+                "publicKey" => public_key = Some(field.value),
+                _ => drop(Zeroizing::new(field.value)),
+            }
+        }
+        let Some(private_key) = private_key else {
+            return Ok(SshKeyCheck::NotChecked);
+        };
+        Ok(check_ssh_keypair(&private_key, public_key.as_deref()).into())
     }
 
     /// Evaluates Shannon and pattern-adjusted effective entropy bits for any

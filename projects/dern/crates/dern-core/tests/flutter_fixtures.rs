@@ -10,6 +10,7 @@
 //! `dern_core::shamir::split_secret`, which `apps/flutter/test/rust_shamir_fixture_test.dart`
 //! combines in Dart, and which this file pins.
 
+use dern_core::generate::{SshKeypairCheck, check_ssh_keypair};
 use dern_core::shamir::{ShamirShare, combine_shares};
 use serde::Deserialize;
 use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
@@ -166,5 +167,10 @@ fn dart_ssh_mldsa44_ed25519_private_keys_were_never_keypairs() {
                 .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
         );
         assert!(PrivateKey::from_openssh(key.private_key_pem.as_bytes()).is_err());
+        // The check the item view runs flags every one of them.
+        assert_eq!(
+            check_ssh_keypair(&key.private_key_pem, Some(&key.public_key)),
+            SshKeypairCheck::NotAKeypair
+        );
     }
 }

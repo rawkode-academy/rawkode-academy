@@ -122,8 +122,8 @@ pub use totp::{TotpCode, totp_now, validate_totp_secret};
 pub use vaults::{AccountCheck, MemberInfo, ShareInvite};
 pub use watchtower::{
     GeneratedSecretInfo, GeneratorHistoryInfo, GeneratorParams, GeneratorStrengthInfo,
-    SshKeyAlgorithm, WatchtowerFindingInfo, WatchtowerRelatedItem, WatchtowerReportInfo,
-    WatchtowerSummaryInfo,
+    SshKeyAlgorithm, SshKeyCheck, WatchtowerFindingInfo, WatchtowerRelatedItem,
+    WatchtowerReportInfo, WatchtowerSummaryInfo,
 };
 
 uniffi::setup_scaffolding!();

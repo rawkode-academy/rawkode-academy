@@ -2037,6 +2037,15 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func unshareVault(vault: String, did: String) async throws  -> UInt64
     
     /**
+     * Whether the `#SshKey` item `item` in `vault` holds a usable keypair:
+     * its `privateKey` must sign for its `publicKey`. Rust reads the key, so
+     * the app never holds it to ask; the answer carries no key material.
+     * Any other item type is [`SshKeyCheck::NotChecked`]. A lock that
+     * lands while it runs fails it with the locked error.
+     */
+    func checkSshKey(vault: String, item: String) async throws  -> SshKeyCheck
+    
+    /**
      * Permanently clears all locally recorded generator history.
      */
     func clearGeneratorHistory() async throws 
@@ -5191,6 +5200,29 @@ open func unshareVault(vault: String, did: String)async throws  -> UInt64  {
             completeFunc: ffi_dern_mobile_rust_future_complete_u64,
             freeFunc: ffi_dern_mobile_rust_future_free_u64,
             liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether the `#SshKey` item `item` in `vault` holds a usable keypair:
+     * its `privateKey` must sign for its `publicKey`. Rust reads the key, so
+     * the app never holds it to ask; the answer carries no key material.
+     * Any other item type is [`SshKeyCheck::NotChecked`]. A lock that
+     * lands while it runs fails it with the locked error.
+     */
+open func checkSshKey(vault: String, item: String)async throws  -> SshKeyCheck  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_check_ssh_key(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeSshKeyCheck_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -17696,6 +17728,97 @@ public func FfiConverterTypeSshKeyAlgorithm_lift(_ buf: RustBuffer) throws -> Ss
 
 
 /**
+ * Whether an `#SshKey` item's key material is a usable keypair, from
+ * [`DernClient::check_ssh_key`]. Never carries the key.
+ */
+
+public enum SshKeyCheck: Equatable, Hashable {
+    
+    /**
+     * The private key signs for the item's public key.
+     */
+    case keypair
+    /**
+     * The private key does not parse or does not sign for the item's
+     * public key: no client can use it. Every `ssh-mldsa44-ed25519` key the
+     * Flutter generator made is like this; generate a new key pair and
+     * replace the public key wherever it was installed.
+     */
+    case notAKeypair
+    /**
+     * Not an `#SshKey` item, or key material this check cannot judge (no
+     * public key, an algorithm Dern does not generate, another private
+     * key format, or an encrypted key). Nothing to warn about.
+     */
+    case notChecked
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SshKeyCheck: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSshKeyCheck: FfiConverterRustBuffer {
+    typealias SwiftType = SshKeyCheck
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SshKeyCheck {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .keypair
+        
+        case 2: return .notAKeypair
+        
+        case 3: return .notChecked
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SshKeyCheck, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .keypair:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .notAKeypair:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notChecked:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSshKeyCheck_lift(_ buf: RustBuffer) throws -> SshKeyCheck {
+    return try FfiConverterTypeSshKeyCheck.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSshKeyCheck_lower(_ value: SshKeyCheck) -> RustBuffer {
+    return FfiConverterTypeSshKeyCheck.lower(value)
+}
+
+
+
+/**
  * How the stored keyring is sealed, so the app asks for the right thing.
  */
 
@@ -19977,6 +20100,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_unshare_vault() != 21973) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_check_ssh_key() != 36527) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_clear_generator_history() != 51022) {
