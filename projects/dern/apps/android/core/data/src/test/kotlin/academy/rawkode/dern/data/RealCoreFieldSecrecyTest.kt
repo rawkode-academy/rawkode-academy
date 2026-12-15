@@ -7,6 +7,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.File
 
 /**
@@ -15,7 +18,14 @@ import java.io.File
  * key is secret, a card number is secret whatever the key list says, and a
  * derived field such as `#Database.url` is secret even though `url` is a
  * descriptive key.
+ *
+ * Run in the same Robolectric sandbox as the other real-core tests: the host
+ * library's callback tables are process-wide, so loading the bindings in a
+ * second class loader (a plain JUnit test's) would point Rust's lock
+ * listener at bindings the sandboxed tests never see.
  */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], manifest = Config.NONE)
 class RealCoreFieldSecrecyTest {
     @Before
     fun hostLibraryIsBuilt() {
