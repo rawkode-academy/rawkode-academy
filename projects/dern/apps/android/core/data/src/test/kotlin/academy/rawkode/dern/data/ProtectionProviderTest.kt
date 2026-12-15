@@ -138,6 +138,9 @@ class ProtectionProviderTest {
         var wrongPassphrases = 0
         var enrolmentFailure: Exception? = null
 
+        /** What [presenceKeyEnrolled] answers instead of comparing, to stand in for a stale answer. */
+        var enrolledAnswer: Boolean? = null
+
         override suspend fun unlockMethod(): UnlockMethod? {
             unlockMethodFailure?.let { throw it }
             return method
@@ -171,7 +174,8 @@ class ProtectionProviderTest {
             return ReauthTicket(ByteArray(32) { 7 }, challenge.scope).also { issued += it }
         }
 
-        override suspend fun presenceKeyEnrolled(): Boolean = enrolledKey != null
+        override suspend fun presenceKeyEnrolled(publicKey: ByteArray): Boolean =
+            enrolledAnswer ?: (enrolledKey?.contentEquals(publicKey) == true)
 
         override suspend fun enrolPresenceKey(current: Protection, publicKey: ByteArray) {
             enrolmentFailure?.let { throw it }
@@ -553,6 +557,7 @@ class ProtectionProviderTest {
     fun aSignatureFromAKeyThatWasNotEnrolledCannotMakeATicket() {
         val signer = FakePresenceSigner()
         val rust = RustTickets(UnlockMethod.DEVICE_KEY, enrolledKey = FakePresenceSigner.newKeyPair().public.encoded)
+            .apply { enrolledAnswer = true }
         val provider = ProtectionProvider(FakeVault(), signer, rust)
         var ran = false
         try {
@@ -653,6 +658,30 @@ class ProtectionProviderTest {
         blocking { provider.withReauthentication(ReauthenticationScope.ChangeProtection, null) { } }
         assertArrayEquals(signer.keyPair.public.encoded, rust.enrolledKey)
         assertEquals(1, vault.prompts.size)
+        assertEquals(1, rust.issued.size)
+    }
+
+    @Test
+    fun aKeyringStillHoldingAnOlderPresenceKeyEnrolsTheKeystoreKeyBeforeSigning() {
+        // The keyring holds the presence key of an earlier device key.
+        val signer = FakePresenceSigner()
+        val rust = RustTickets(UnlockMethod.DEVICE_KEY, enrolledKey = signer.keyPair.public.encoded)
+        val vault = FakeVault()
+        val provider = ProtectionProvider(vault, signer, rust)
+        // A protection change replaces the Keystore key, but enrolling it fails.
+        signer.keyPair = FakePresenceSigner.newKeyPair()
+        signer.created = true
+        rust.enrolmentFailure = DernFailure.Failed("no")
+        blocking { provider.withNewProtection(ProtectionChoice.DeviceKey(biometricOnly = false)) { } }
+        assertFalse("the Keystore no longer reports the key as new", signer.created)
+        assertFalse(rust.enrolledKey.contentEquals(signer.keyPair.public.encoded))
+
+        // The next gated call notices the keyring holds another key and enrols this one first.
+        rust.enrolmentFailure = null
+        blocking { provider.withReauthentication(ReauthenticationScope.ExportBackup, null) { } }
+        assertArrayEquals(signer.keyPair.public.encoded, rust.enrolledKey)
+        assertEquals("one device-key prompt to enrol it", 1, vault.prompts.size)
+        assertEquals("one signature, accepted", 1, rust.proofs.size)
         assertEquals(1, rust.issued.size)
     }
 

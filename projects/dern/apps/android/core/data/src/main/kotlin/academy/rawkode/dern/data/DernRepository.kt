@@ -210,8 +210,9 @@ class DernRepository(
     override suspend fun completeReauthentication(nonce: ByteArray, proof: ReauthProof): ReauthTicket =
         call(CallKind.change()) { it.completeReauth(nonce, proof) }
 
-    /** Whether the keyring holds a presence key. */
-    override suspend fun presenceKeyEnrolled(): Boolean = call(CallKind.Read) { it.presenceKeyEnrolled() }
+    /** Whether the keyring's presence key is [publicKey]. */
+    override suspend fun presenceKeyEnrolled(publicKey: ByteArray): Boolean =
+        call(CallKind.Read) { it.presenceKeyEnrolledIs(publicKey) }
 
     /** Seals [publicKey] as this device's presence key; [current] must open the keyring. */
     override suspend fun enrolPresenceKey(current: Protection, publicKey: ByteArray) =

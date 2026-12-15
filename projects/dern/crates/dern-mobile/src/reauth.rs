@@ -314,6 +314,22 @@ impl DernClient {
         let unlocked = guard.as_ref().ok_or_else(locked)?;
         Ok(unlocked.contents.presence_public_key.is_some())
     }
+
+    /// Whether the keyring's presence key is `public_key` (an X.509
+    /// `SubjectPublicKeyInfo` or a SEC1 point). `false` when it holds no
+    /// key or another one: the platform made a new key that was never
+    /// enrolled, and its signatures would be refused until it is. A
+    /// malformed key is refused. Needs the app unlocked.
+    #[allow(clippy::needless_pass_by_value)] // UniFFI passes Vec arguments by value.
+    pub async fn presence_key_enrolled_is(&self, public_key: Vec<u8>) -> Result<bool> {
+        let key = PresenceKey::from_bytes(&public_key).map_err(presence_error)?;
+        let guard = self.unlocked_guard().await;
+        let unlocked = guard.as_ref().ok_or_else(locked)?;
+        Ok(
+            unlocked.contents.presence_public_key.as_deref()
+                == Some(key.to_sec1_bytes().as_slice()),
+        )
+    }
 }
 
 impl DernClient {

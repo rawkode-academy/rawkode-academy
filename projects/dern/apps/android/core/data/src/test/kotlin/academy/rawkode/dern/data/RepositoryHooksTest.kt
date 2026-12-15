@@ -75,7 +75,7 @@ class RepositoryHooksTest {
         "exportPlaintextReauth", "devices", "previewRevokeDevice", "recoveryPasskeys", "copyItemField",
         "copySecret", "copyPublic", "expireClipboard", "clearClipboard", "clipboardStatus",
         "exportPasskeysCxfWithReauth", "exportDernBackupWithReauth", "exportPlaintextWithReauth",
-        "presenceKeyEnrolled", "checkAccount",
+        "presenceKeyEnrolled", "presenceKeyEnrolledIs", "checkAccount",
     )
 
     /** Client calls after which the autofill login index must be dropped. */

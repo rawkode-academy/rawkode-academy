@@ -86,7 +86,7 @@ class SessionPolicySettingsTest {
             return ReauthTicket(ByteArray(32) { 7 }, ReauthScope.LOOSEN_POLICY)
         }
 
-        override suspend fun presenceKeyEnrolled(): Boolean = true
+        override suspend fun presenceKeyEnrolled(publicKey: ByteArray): Boolean = true
 
         override suspend fun enrolPresenceKey(current: Protection, publicKey: ByteArray) = error("already enrolled")
     }

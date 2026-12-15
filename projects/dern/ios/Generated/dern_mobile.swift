@@ -1750,6 +1750,15 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func presenceKeyEnrolled() async throws  -> Bool
     
     /**
+     * Whether the keyring's presence key is `public_key` (an X.509
+     * `SubjectPublicKeyInfo` or a SEC1 point). `false` when it holds no
+     * key or another one: the platform made a new key that was never
+     * enrolled, and its signatures would be refused until it is. A
+     * malformed key is refused. Needs the app unlocked.
+     */
+    func presenceKeyEnrolledIs(publicKey: Data) async throws  -> Bool
+    
+    /**
      * Unlocks like [`DernClient::unlock_from`] and, with the same secret,
      * seals `public_key` as this device's presence key when the keyring
      * holds no key or another one. This is how a keyring sealed before
@@ -4300,6 +4309,29 @@ open func presenceKeyEnrolled()async throws  -> Bool  {
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_presence_key_enrolled(
                         self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether the keyring's presence key is `public_key` (an X.509
+     * `SubjectPublicKeyInfo` or a SEC1 point). `false` when it holds no
+     * key or another one: the platform made a new key that was never
+     * enrolled, and its signatures would be refused until it is. A
+     * malformed key is refused. Needs the app unlocked.
+     */
+open func presenceKeyEnrolledIs(publicKey: Data)async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_presence_key_enrolled_is(
+                        self.uniffiCloneHandle(),FfiConverterData.lower(publicKey)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_i8,
@@ -19466,6 +19498,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_presence_key_enrolled() != 28024) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_presence_key_enrolled_is() != 57508) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_unlock_enrolling_presence_key() != 46154) {

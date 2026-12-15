@@ -446,12 +446,45 @@ async fn a_keyring_sealed_before_presence_enrolment_opens_and_enrols_on_unlock()
     let client = DernClient::with_session(home_of(&dir), app()).await;
     client.unlock(key()).await.unwrap();
     assert!(!client.presence_key_enrolled().await.unwrap());
+    assert!(
+        !client
+            .presence_key_enrolled_is(signer.public_key())
+            .await
+            .unwrap()
+    );
     client.lock().await;
     client
         .unlock_enrolling_presence_key(key(), UnlockOrigin::App, signer.public_key())
         .await
         .unwrap();
     assert!(client.presence_key_enrolled().await.unwrap());
+    // The key matches whether it is given as SubjectPublicKeyInfo or SEC1.
+    assert!(
+        client
+            .presence_key_enrolled_is(signer.public_key())
+            .await
+            .unwrap()
+    );
+    let sec1 = signer
+        .0
+        .verifying_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .to_vec();
+    assert!(client.presence_key_enrolled_is(sec1).await.unwrap());
+    // Another key the platform made is not the enrolled one.
+    assert!(
+        !client
+            .presence_key_enrolled_is(PresenceSigner::new(9).public_key())
+            .await
+            .unwrap()
+    );
+    assert!(
+        client
+            .presence_key_enrolled_is(vec![1, 2, 3])
+            .await
+            .is_err()
+    );
 
     // Sealed in the keyring: a new process sees it after a plain unlock.
     drop(client);

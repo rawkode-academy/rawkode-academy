@@ -142,8 +142,11 @@ interface ReauthenticationAuthority {
     /** Answers the challenge [nonce] with [proof]; Rust checks it and returns a single-use ticket. */
     suspend fun completeReauthentication(nonce: ByteArray, proof: ReauthProof): ReauthTicket
 
-    /** Whether the keyring holds a presence key. */
-    suspend fun presenceKeyEnrolled(): Boolean
+    /**
+     * Whether the keyring's presence key is [publicKey]: `false` when it
+     * holds none or another one, whose signatures Rust would refuse.
+     */
+    suspend fun presenceKeyEnrolled(publicKey: ByteArray): Boolean
 
     /** Seals [publicKey] as the presence key; [current] must open the keyring. */
     suspend fun enrolPresenceKey(current: Protection, publicKey: ByteArray)
@@ -303,16 +306,18 @@ class ProtectionProvider(
 
     /**
      * A ticket for [scope] from a presence-key signature over Rust's
-     * challenge. The key is enrolled first when the keyring has none or the
-     * Keystore made a new one, behind a device-key prompt (enrolling needs
-     * the unlock secret); a key the platform invalidated is enrolled again
-     * once, then signs a new challenge.
+     * challenge. The key is enrolled first unless the keyring holds exactly
+     * this Keystore key, behind a device-key prompt (enrolling needs the
+     * unlock secret): the keyring may hold none, or an older key after an
+     * enrolment that failed once the Keystore had replaced it. A key the
+     * platform invalidated is enrolled again once, then signs a new
+     * challenge.
      */
     private suspend fun presenceTicket(scope: ReauthenticationScope, acknowledgedRisk: Boolean): ReauthTicket {
         val biometricOnly = deviceKeys.biometricOnly
         val purpose = UnlockPurpose.Reauthenticate(scope)
         val key = deviceKey { presence.publicKey(biometricOnly) }
-        if (key.created || !authority.presenceKeyEnrolled()) enrolPresenceKey(purpose, key.encoded)
+        if (key.created || !authority.presenceKeyEnrolled(key.encoded)) enrolPresenceKey(purpose, key.encoded)
         val signed = try {
             signChallenge(scope, acknowledgedRisk, biometricOnly)
         } catch (_: PresenceKeyInvalidated) {
