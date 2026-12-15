@@ -1310,6 +1310,20 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func registerClipboardSink(sink: ClipboardSink) 
     
     /**
+     * Copies the field `field` (an id from [`DernClient::autofill_fields`])
+     * of the item `item` in `vault` for `target`, with the release rule of
+     * [`DernClient::autofill_fill_field`] and the clipboard policy of
+     * [`DernClient::copy_item_field`]: a secret value is copied only when
+     * the item's addresses fit the target, or after the user's
+     * `confirmation`, which is then recorded, and is written sensitive and
+     * wiped after Rust's TTL and on lock. The value never reaches the app,
+     * which shows the returned status. A lock that lands while it runs
+     * fails it with the locked error and copies nothing. Needs a
+     * registered [`crate::ClipboardSink`].
+     */
+    func autofillCopyField(vault: String, item: String, field: String, target: AutofillTarget?, confirmation: OverrideConfirmation?) async throws  -> ClipboardStatus
+    
+    /**
      * The fields of the item `item` in `vault` the user can pick to fill
      * or return by hand, without their values: a secret shows only a
      * mask. A passkey's private key is never listed.
@@ -3018,6 +3032,34 @@ open func registerClipboardSink(sink: ClipboardSink)  {try! rustCall() {
         FfiConverterTypeClipboardSink_lower(sink),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Copies the field `field` (an id from [`DernClient::autofill_fields`])
+     * of the item `item` in `vault` for `target`, with the release rule of
+     * [`DernClient::autofill_fill_field`] and the clipboard policy of
+     * [`DernClient::copy_item_field`]: a secret value is copied only when
+     * the item's addresses fit the target, or after the user's
+     * `confirmation`, which is then recorded, and is written sensitive and
+     * wiped after Rust's TTL and on lock. The value never reaches the app,
+     * which shows the returned status. A lock that lands while it runs
+     * fails it with the locked error and copies nothing. Needs a
+     * registered [`crate::ClipboardSink`].
+     */
+open func autofillCopyField(vault: String, item: String, field: String, target: AutofillTarget?, confirmation: OverrideConfirmation?)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_autofill_copy_field(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterString.lower(field),FfiConverterOptionTypeAutofillTarget.lower(target),FfiConverterOptionTypeOverrideConfirmation.lower(confirmation)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
 }
     
     /**
@@ -19458,6 +19500,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_register_clipboard_sink() != 39953) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_autofill_copy_field() != 47867) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_autofill_fields() != 53413) {

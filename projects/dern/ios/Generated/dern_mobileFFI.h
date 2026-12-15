@@ -619,6 +619,11 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_expire_clipboard(uint64_t ptr
 void uniffi_dern_mobile_fn_method_dernclient_register_clipboard_sink(uint64_t ptr, uint64_t sink, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_AUTOFILL_COPY_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_AUTOFILL_COPY_FIELD
+uint64_t uniffi_dern_mobile_fn_method_dernclient_autofill_copy_field(uint64_t ptr, RustBuffer vault, RustBuffer item, RustBuffer field, RustBuffer target, RustBuffer confirmation
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_AUTOFILL_FIELDS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_AUTOFILL_FIELDS
 uint64_t uniffi_dern_mobile_fn_method_dernclient_autofill_fields(uint64_t ptr, RustBuffer vault, RustBuffer item
@@ -1984,6 +1989,12 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_expire_clipboard(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REGISTER_CLIPBOARD_SINK
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REGISTER_CLIPBOARD_SINK
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_register_clipboard_sink(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_AUTOFILL_COPY_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_AUTOFILL_COPY_FIELD
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_autofill_copy_field(void
     
 );
 #endif

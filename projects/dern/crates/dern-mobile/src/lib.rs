@@ -85,7 +85,8 @@ pub use autofill::{
     autofill_save_target, autofill_unpinned_app_matches,
 };
 pub use clipboard::{
-    ClipboardOwnership, ClipboardSink, ClipboardSinkRecord, ClipboardStatus, SecretCopyKind,
+    ClipboardOwnership, ClipboardSink, ClipboardSinkError, ClipboardSinkRecord, ClipboardStatus,
+    SecretCopyKind,
 };
 pub use fill::{
     AutofillOverride, AutofillTarget, CardFill, FillCredential, FillFieldChoice, IdentityFill,

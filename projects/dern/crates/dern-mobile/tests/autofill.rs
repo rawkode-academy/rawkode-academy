@@ -20,7 +20,8 @@ use dern_core::ports::SpacePolicy;
 use dern_core::ports::memory::MemoryNetwork;
 use dern_cue::CueEvaluator;
 use dern_mobile::{
-    AutofillTarget, CallerInfo, DernClient, IconHttpResponse, IconTransport, OverrideConfirmation,
+    AutofillTarget, CallerInfo, ClipboardOwnership, ClipboardSink, ClipboardSinkError,
+    ClipboardSinkRecord, DernClient, IconHttpResponse, IconTransport, OverrideConfirmation,
     PasskeyAssertionParams, Protection, ServiceIdentifier, ServiceIdentifierKind,
 };
 use dern_store::{DeviceKeyProtector, Keyring, OAuthSession, SessionConfig, TursoTrustStore};
@@ -587,6 +588,89 @@ async fn hand_picked_fields_are_masked_and_secrets_bound_to_the_target() {
     assert!(code.bytes().all(|b| b.is_ascii_digit()));
     assert_eq!(client.autofill_overrides().await.unwrap().len(), 3);
     assert!(pick("field:missing", None, None).await.is_err());
+}
+
+/// The platform clipboard, recording what it was given.
+#[derive(Default)]
+struct RecordingClipboard {
+    writes: Mutex<Vec<(String, bool)>>,
+}
+
+impl ClipboardSink for RecordingClipboard {
+    fn write(
+        &self,
+        value: String,
+        sensitive: bool,
+        _local_only: bool,
+        _expires_in_secs: Option<u64>,
+    ) -> Result<Option<String>, ClipboardSinkError> {
+        self.writes.lock().unwrap().push((value, sensitive));
+        Ok(Some("clip".into()))
+    }
+
+    fn ownership(
+        &self,
+        _record: ClipboardSinkRecord,
+    ) -> Result<ClipboardOwnership, ClipboardSinkError> {
+        Ok(ClipboardOwnership::Unknown)
+    }
+
+    fn clear(&self) -> Result<(), ClipboardSinkError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_hand_picked_copy_is_bound_to_the_target_and_copied_by_rust() {
+    let (_dir, client, vault) = unlocked().await;
+    let clipboard = Arc::new(RecordingClipboard::default());
+    client.register_clipboard_sink(clipboard.clone());
+    let copy = |field: &str, target: Option<AutofillTarget>, c: Option<OverrideConfirmation>| {
+        client.autofill_copy_field(vault.clone(), "GitHub".into(), field.into(), target, c)
+    };
+    let other = Some(app("com.example.chat", OTHER_CERT));
+
+    // A secret for a target it does not fit, or for no target, is refused
+    // without a confirmation, and nothing reaches the clipboard.
+    not_filled(copy("field:password", other.clone(), None).await);
+    not_filled(copy("field:password", None, None).await);
+    assert!(clipboard.writes.lock().unwrap().is_empty());
+
+    // A non-secret value is copied as public, with no countdown.
+    let status = copy("field:username", other, None).await.unwrap();
+    assert_eq!(status.expires_in_secs, None);
+    // A confirmed secret is copied sensitive, on Rust's TTL, and recorded.
+    let status = copy(
+        "field:password",
+        None,
+        Some(OverrideConfirmation::ProcessText),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        status.expires_in_secs,
+        Some(dern_session::clipboard::SENSITIVE_CLIPBOARD_TTL_SECS)
+    );
+    assert_eq!(
+        *clipboard.writes.lock().unwrap(),
+        vec![("alice".to_owned(), false), (PASSWORD.to_owned(), true)]
+    );
+    assert_eq!(client.autofill_overrides().await.unwrap().len(), 1);
+
+    // A lock that lands while the value is read copies nothing.
+    let weak = Arc::downgrade(&client);
+    client.set_release_hook(Some(Arc::new(move || {
+        let weak = weak.clone();
+        Box::pin(async move {
+            if let Some(client) = weak.upgrade() {
+                client.lock().await;
+            }
+        })
+    })));
+    let error = not_filled(copy("field:password", Some(page("github.com", "https")), None).await);
+    assert_eq!(error, "Dern is locked");
+    client.set_release_hook(None);
+    assert_eq!(clipboard.writes.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

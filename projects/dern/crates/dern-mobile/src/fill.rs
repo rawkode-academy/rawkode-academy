@@ -596,6 +596,38 @@ impl DernClient {
         self.release(started, value).await
     }
 
+    /// Copies the field `field` (an id from [`DernClient::autofill_fields`])
+    /// of the item `item` in `vault` for `target`, with the release rule of
+    /// [`DernClient::autofill_fill_field`] and the clipboard policy of
+    /// [`DernClient::copy_item_field`]: a secret value is copied only when
+    /// the item's addresses fit the target, or after the user's
+    /// `confirmation`, which is then recorded, and is written sensitive and
+    /// wiped after Rust's TTL and on lock. The value never reaches the app,
+    /// which shows the returned status. A lock that lands while it runs
+    /// fails it with the locked error and copies nothing. Needs a
+    /// registered [`crate::ClipboardSink`].
+    pub async fn autofill_copy_field(
+        &self,
+        vault: String,
+        item: String,
+        field: String,
+        target: Option<AutofillTarget>,
+        confirmation: Option<OverrideConfirmation>,
+    ) -> Result<crate::ClipboardStatus> {
+        let started = self.lock_generation.start();
+        let generation = started.value();
+        let released = self
+            .release_field(&vault, &item, &field, target.as_ref(), confirmation)
+            .await;
+        let (value, sensitive) = self.release(started, released).await?;
+        let kind = if sensitive {
+            dern_session::clipboard::ClipboardKind::SecretField
+        } else {
+            dern_session::clipboard::ClipboardKind::PublicField
+        };
+        self.copy(kind, value, Some(generation)).await
+    }
+
     /// The releases this process made on the user's confirmation for the
     /// active account since the last lock, newest last. They name items and
     /// targets, so they are read only while unlocked, never for another
@@ -827,6 +859,22 @@ impl DernClient {
         target: Option<&AutofillTarget>,
         confirmation: Option<OverrideConfirmation>,
     ) -> Result<String> {
+        let (value, _) = self
+            .release_field(vault, item, field, target, confirmation)
+            .await?;
+        Ok((*value).clone())
+    }
+
+    /// The value of the field `field` of `item` once the release rule lets
+    /// it go to `target`, and whether it is secret.
+    async fn release_field(
+        &self,
+        vault: &str,
+        item: &str,
+        field: &str,
+        target: Option<&AutofillTarget>,
+        confirmation: Option<OverrideConfirmation>,
+    ) -> Result<(Zeroizing<String>, bool)> {
         let generation = self.lock_generation();
         let engine = self.engine().await?;
         let detail = Self::item_detail_in(&engine, vault, item).await?;
@@ -843,9 +891,9 @@ impl DernClient {
             None
         };
         let value = if picked.totp {
-            totp_now((*picked.value).clone())?.code
+            Zeroizing::new(totp_now((*picked.value).clone())?.code)
         } else {
-            (*picked.value).clone()
+            picked.value
         };
         if let Some(confirmation) = relied {
             self.record_override(
@@ -856,7 +904,7 @@ impl DernClient {
                 confirmation,
             );
         }
-        Ok(value)
+        Ok((value, picked.choice.sensitive))
     }
 
     /// Records a release of `detail`, an item of the account `did`, unless

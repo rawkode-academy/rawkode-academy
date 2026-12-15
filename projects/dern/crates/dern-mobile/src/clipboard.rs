@@ -322,7 +322,7 @@ impl DernClient {
     /// Writes `value` to the clipboard as `kind` says. With `generation`,
     /// the lock generation read before the value was, it refuses once a
     /// lock has run since.
-    async fn copy(
+    pub(crate) async fn copy(
         &self,
         kind: ClipboardKind,
         value: Zeroizing<String>,
