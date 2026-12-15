@@ -28,8 +28,9 @@ import kotlinx.coroutines.launch
  * Floating text-selection action ("Replace with Dern") handled via
  * `Intent.ACTION_PROCESS_TEXT`. Uses any highlighted text as an initial search
  * query across cached vaults and lets the user pick any field from any item,
- * returning `EXTRA_PROCESS_TEXT` in-place (or copying via [DernClipboard]
- * with sensitive auto-clear when the caller marks the selection read-only).
+ * returning `EXTRA_PROCESS_TEXT` in-place, or copying through Rust's
+ * clipboard (`autofill_copy_field`, Rust's TTL and lock wipe) when the caller
+ * marks the selection read-only.
  */
 class ProcessTextActivity : FragmentActivity() {
     private lateinit var app: DernApplication
@@ -184,7 +185,7 @@ class ProcessTextActivity : FragmentActivity() {
             modeBox.addView(
                 TextView(this).apply {
                     text = if (readOnly) {
-                        "Selected text is read-only — picking a field copies it securely (clears in 60s)."
+                        "Selected text is read-only — picking a field copies it securely, and Dern clears it from the clipboard soon after."
                     } else {
                         "Replaces selected text directly without using the clipboard."
                     }
@@ -364,20 +365,39 @@ class ProcessTextActivity : FragmentActivity() {
     /**
      * Returns or copies the field [choice] of [entry]. Rust releases a secret
      * only when the item fits the calling app, or on [confirmation], which it
-     * records.
+     * records. A read-only copy in the native app goes through Rust's
+     * clipboard ([DernClient.autofillCopyField]): Rust classifies the value,
+     * sets the TTL and wipes it on lock, and the value never reaches Kotlin.
      */
     private fun deliverField(entry: ManualItemEntry, choice: FillFieldChoice, confirmation: OverrideConfirmation?) {
         lifecycleScope.launch {
-            val value = try {
-                client.autofillFillField(entry.vault, entry.name, choice.id, callerTarget(), confirmation)
+            try {
+                when {
+                    !readOnly -> returnValue(
+                        client.autofillFillField(entry.vault, entry.name, choice.id, callerTarget(), confirmation),
+                    )
+                    app.rustOwnsSession -> {
+                        val status = client.autofillCopyField(
+                            entry.vault,
+                            entry.name,
+                            choice.id,
+                            callerTarget(),
+                            confirmation,
+                        )
+                        copied(status.expiresInSecs?.toLong())
+                    }
+                    else -> legacyCopy(
+                        entry.name,
+                        choice,
+                        client.autofillFillField(entry.vault, entry.name, choice.id, callerTarget(), confirmation),
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 scaffold.setQuiet(false)
                 scaffold.setError(messageOf(e))
-                return@launch
             }
-            deliverValue(entry.name, choice, value)
         }
     }
 
@@ -385,28 +405,42 @@ class ProcessTextActivity : FragmentActivity() {
     private fun callerTarget(): AutofillTarget? =
         callerPackage?.takeIf { it.isNotBlank() }?.let { fillTarget(null, null, it, callerCerts) }
 
-    private fun deliverValue(itemName: String, choice: FillFieldChoice, value: String) {
-        if (!readOnly) {
-            setResult(
-                Activity.RESULT_OK,
-                Intent().putExtra(Intent.EXTRA_PROCESS_TEXT, value),
-            )
-            finish()
-        } else {
-            DernClipboard.copy(
-                context = this,
-                value = value,
-                sensitive = choice.sensitive,
-                label = "$itemName · ${choice.label}",
-                showPreTiramisuToast = true,
-            )
-            Toast.makeText(
-                this,
-                if (choice.sensitive) "Copied (clears in 60s)" else "Copied to clipboard",
-                Toast.LENGTH_SHORT,
-            ).show()
-            setResult(Activity.RESULT_CANCELED)
-            finish()
-        }
+    private fun returnValue(value: String) {
+        setResult(
+            Activity.RESULT_OK,
+            Intent().putExtra(Intent.EXTRA_PROCESS_TEXT, value),
+        )
+        finish()
+    }
+
+    /** Tells the user what was copied: a countdown of Rust's TTL for a secret. */
+    private fun copied(expiresInSecs: Long?) {
+        Toast.makeText(
+            this,
+            if (expiresInSecs != null) "Copied (clears in ${expiresInSecs}s)" else "Copied to clipboard",
+            Toast.LENGTH_SHORT,
+        ).show()
+        setResult(Activity.RESULT_CANCELED)
+        finish()
+    }
+
+    /**
+     * The Flutter app's copy, until it is deleted: its legacy client has no
+     * clipboard sink, so Kotlin's clipboard keeps the policy it shipped with.
+     */
+    private fun legacyCopy(itemName: String, choice: FillFieldChoice, value: String) {
+        DernClipboard.copy(
+            context = this,
+            value = value,
+            sensitive = choice.sensitive,
+            label = "$itemName · ${choice.label}",
+            showPreTiramisuToast = true,
+        )
+        copied(if (choice.sensitive) LEGACY_CLEAR_SECS else null)
+    }
+
+    private companion object {
+        /** DernClipboard.copy's own TTL, which only the Flutter app's copy still uses. */
+        const val LEGACY_CLEAR_SECS = 60L
     }
 }
