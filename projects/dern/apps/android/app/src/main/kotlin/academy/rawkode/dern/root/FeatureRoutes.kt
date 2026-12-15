@@ -35,6 +35,7 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
             onOpenItem = { vault, item -> session.open(DernRoute.Item(vault, item)) },
         )
         generator != null && route == DernRoute.Generator -> GeneratorRoute(generator)
+        route == DernRoute.Passkeys -> PasskeysRoute(dependencies.passkeys)
         else -> PlaceholderRouteScreen(route)
     }
 }

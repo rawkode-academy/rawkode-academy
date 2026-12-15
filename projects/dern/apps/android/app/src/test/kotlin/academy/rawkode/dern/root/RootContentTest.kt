@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import academy.rawkode.dern.ui.navigation.DernRoute
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -73,6 +74,32 @@ class RootContentTest {
         session.sessionExpired = true
         compose.waitForIdle()
         compose.onNodeWithText(SESSION_EXPIRED_TEXT).assertExists()
+    }
+
+    @Test
+    fun thePasskeysRouteOpensOnTheSessionBackStack() {
+        val session = SessionHolder(0, "did:plc:first")
+        session.selectTab(DernRoute.Settings)
+        val dependencies = FakeRootDependencies()
+        compose.setContent {
+            DernRoot(
+                state = RootUiState(Root.Unlocked(session), 0),
+                lockEpoch = 0,
+                windowShielded = false,
+                captureAllowed = false,
+                sessionActivity = SessionActivity.None,
+                onLock = {},
+                routeContent = { route, holder -> FeatureRouteScreen(route, holder, dependencies) },
+            )
+        }
+
+        // The settings hub's Passkeys entry pushes this route.
+        compose.runOnIdle { session.open(DernRoute.Passkeys) }
+        compose.waitForIdle()
+
+        assertEquals(listOf(DernRoute.Settings, DernRoute.Passkeys), session.backStack.toList())
+        // The test application supplies no passkeys service, so the route shows its placeholder.
+        compose.onNodeWithText("Your passkeys appear here.").assertExists()
     }
 
     @Test

@@ -38,6 +38,8 @@ import academy.rawkode.dern.feature.generator.RepositoryGeneratorSource
 import academy.rawkode.dern.feature.vaults.PreferencesContactCardLinkStore
 import academy.rawkode.dern.feature.vaults.RepositoryVaultsSource
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
+import academy.rawkode.dern.feature.passkeys.PasskeysService
+import academy.rawkode.dern.feature.passkeys.RepositoryPasskeysService
 import academy.rawkode.dern.adapters.BoundedIconDecoder
 import androidx.compose.ui.graphics.ImageBitmap
 import academy.rawkode.dern.data.SessionActivity
@@ -178,6 +180,13 @@ class AppContainer(application: DernApplication) : RootDependencies {
 
     /** How the lock screen opens the keyring, a fresh prompt or a Rust-checked passphrase every time. */
     override val unlockSource = ProtectionUnlockSource(repository, deviceKeys, protection)
+    /**
+     * The Passkeys screen's operations: deleting and the CXF export take a
+     * fresh Rust re-authentication ticket, and the export goes straight to
+     * a document the user picked.
+     */
+    override val passkeys: PasskeysService =
+        RepositoryPasskeysService(repository, protection, documentIo, lockController)
 
     /** The idle timeout: tightened at once, loosened only after re-authentication. */
     val sessionPolicySettings = SessionPolicySettings(repository, protection)

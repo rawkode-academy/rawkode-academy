@@ -3,6 +3,7 @@ package academy.rawkode.dern.root
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.data.LockController
+import academy.rawkode.dern.feature.passkeys.PasskeysService
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.SignInState
 import academy.rawkode.dern.data.WatchtowerAudits
@@ -136,6 +137,10 @@ interface RootDependencies {
 
     /** The pending sign-in card's actions; `null` hides the card. */
     val pendingSignIn: PendingSignIn?
+        get() = null
+
+    /** What the Passkeys screen calls; `null` shows a placeholder instead. */
+    val passkeys: PasskeysService?
         get() = null
 
     /** An application that supplies its own dependencies, as tests do. */
