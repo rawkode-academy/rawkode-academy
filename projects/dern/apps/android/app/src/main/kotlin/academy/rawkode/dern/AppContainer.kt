@@ -19,6 +19,7 @@ import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PendingApprovals
 import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.SessionActivity
+import academy.rawkode.dern.data.SessionPolicySettings
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootSource
 import academy.rawkode.dern.root.SessionUpkeep
@@ -75,6 +76,9 @@ class AppContainer(application: DernApplication) : RootDependencies {
 
     /** New protections, unlock protections and re-authentication, a fresh prompt every time. */
     val protection = ProtectionProvider(deviceKeys, repository)
+
+    /** The idle timeout: tightened at once, loosened only after re-authentication. */
+    val sessionPolicySettings = SessionPolicySettings(repository, protection)
 
     /** The device status and active account the root graph follows. */
     override val rootSource: RootSource = RepositoryRootSource(repository) { application.awaitSessionEvents() }

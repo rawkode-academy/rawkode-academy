@@ -101,7 +101,7 @@ class DernRepository(
     private val functions: DernFunctions = BindingsFunctions,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val random: SecureRandom = SecureRandom(),
-) : ReauthenticationAuthority {
+) : ReauthenticationAuthority, SessionPolicyStore {
     /** Emits whenever a background sync changed what the vaults hold. */
     val syncChanges: Flow<Unit>
         get() = sync.syncChanges
@@ -209,7 +209,7 @@ class DernRepository(
     suspend fun sessionState(): SessionState = call(CallKind.Read) { it.sessionState() }
 
     /** The session policy in force. */
-    suspend fun sessionPolicy(): SessionPolicy = call(CallKind.Read) { it.sessionPolicy() }
+    override suspend fun sessionPolicy(): SessionPolicy = call(CallKind.Read) { it.sessionPolicy() }
 
     /** The range Rust clamps the policy to. */
     suspend fun sessionPolicyLimits(): SessionPolicyLimits =
@@ -219,7 +219,7 @@ class DernRepository(
      * Changes the session policy. Loosening it needs [reauthentication]
      * (Rust checks); the caller runs the client-side re-authentication first.
      */
-    suspend fun setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?): SessionPolicy =
+    override suspend fun setSessionPolicy(policy: SessionPolicy, reauthentication: Protection?): SessionPolicy =
         call(CallKind.change()) { it.setSessionPolicy(policy, reauthentication) }
 
     /** Re-seals the keyring with [protection], after opening it with [current]. */
