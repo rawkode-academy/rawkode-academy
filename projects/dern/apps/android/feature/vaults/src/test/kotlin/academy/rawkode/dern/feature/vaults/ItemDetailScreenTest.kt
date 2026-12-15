@@ -197,6 +197,27 @@ class ItemDetailScreenTest {
     }
 
     @Test
+    fun anUnusableSshKeyIsFlaggedAndReplacedAfterTheConfirmation() {
+        compose.onAllNodesWithText(ItemDetailTexts.UNUSABLE_SSH_KEY).assertCountEquals(0)
+        fakes.source.detail = sshKeyDetail()
+        fakes.source.sshKeyCheck = academy.rawkode.dern.core.SshKeyCheck.NOT_A_KEYPAIR
+        compose.runOnUiThread { viewModel.reload() }
+        compose.waitForIdle()
+
+        compose.onNodeWithText(ItemDetailTexts.UNUSABLE_SSH_KEY).assertExists()
+        compose.onNodeWithText(ItemDetailTexts.NEW_SSH_KEY).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(ItemDetailTexts.NEW_SSH_KEY_TITLE).assertExists()
+        assertTrue(fakes.source.saved.isEmpty())
+
+        compose.onNodeWithText(ItemDetailTexts.GENERATE).performClick()
+        compose.waitForIdle()
+
+        assertEquals(1, fakes.source.saved.size)
+        compose.onAllNodesWithText(ItemDetailTexts.UNUSABLE_SSH_KEY).assertCountEquals(0)
+    }
+
+    @Test
     fun secondaryFieldsAreCollapsedUntilAsked() {
         compose.onAllNodesWithText("recoveryEmail").assertCountEquals(0)
 

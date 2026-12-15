@@ -1,11 +1,14 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.core.AttachmentSummary
+import academy.rawkode.dern.core.GeneratedSecretInfo
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemHistoryVersion
 import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.ItemVersionDiffEntry
 import academy.rawkode.dern.core.RichItemInput
+import academy.rawkode.dern.core.SshKeyAlgorithm
+import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.core.TotpCode
 import academy.rawkode.dern.data.ContactPicker
 import academy.rawkode.dern.data.DernRepository
@@ -62,6 +65,16 @@ interface ItemDetailSource {
 
     /** Saves the item through the offline outbox and reads it back (the contact card sync). */
     suspend fun saveItem(vault: String, itemId: String, input: RichItemInput): ItemDetail
+
+    /** Whether the `#SshKey` item holds a usable keypair, as Rust judges it; no key material in the answer. */
+    suspend fun checkSshKey(vault: String, itemId: String): SshKeyCheck
+
+    /**
+     * A new OpenSSH keypair from Rust's generator (WP-C7), to replace one
+     * that never worked. Not recorded in the generator history: the item's
+     * own history keeps it.
+     */
+    suspend fun generateSshKey(algorithm: SshKeyAlgorithm, comment: String): GeneratedSecretInfo
 }
 
 /** [ItemDetailSource] over the app's [DernRepository]. */
@@ -120,6 +133,11 @@ class RepositoryItemDetailSource(private val repository: DernRepository) : ItemD
         repository.queueOfflineWrite(vault, itemId, "save", input)
         return repository.item(vault, itemId)
     }
+
+    override suspend fun checkSshKey(vault: String, itemId: String): SshKeyCheck = repository.checkSshKey(vault, itemId)
+
+    override suspend fun generateSshKey(algorithm: SshKeyAlgorithm, comment: String): GeneratedSecretInfo =
+        repository.generateSshKey(algorithm, comment, domain = null, recordInHistory = false)
 }
 
 /**

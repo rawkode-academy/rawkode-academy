@@ -70,7 +70,7 @@ class RepositoryHooksTest {
         "sensitiveClipboardTtlSeconds", "account",
         "listAccounts", "trustAnchor", "previewPurgePds", "previewPurgePdsWithSignIn", "cachedVaults",
         "checkVaultOwner", "members", "items", "archivedItems", "trashedItems", "allArchivedItems",
-        "allTrashedItems", "searchItems", "item", "itemTypes", "secretFields", "isSecretField", "itemHistory",
+        "allTrashedItems", "searchItems", "item", "checkSshKey", "itemTypes", "secretFields", "isSecretField", "itemHistory",
         "itemVersionDiff", "downloadAttachment", "pendingWrites", "vaultConflicts", "listPasskeys",
         "exportPasskeysCxf", "runWatchtowerAudit", "generateSecret", "generateSshKey", "generatorHistory",
         "measureSecretStrength",

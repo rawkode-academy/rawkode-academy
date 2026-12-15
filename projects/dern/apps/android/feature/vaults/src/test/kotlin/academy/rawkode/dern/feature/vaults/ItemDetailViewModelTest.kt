@@ -4,6 +4,8 @@ import academy.rawkode.dern.core.FieldTier
 import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemVersionDiffEntry
 import academy.rawkode.dern.core.SecretCopyKind
+import academy.rawkode.dern.core.SshKeyAlgorithm
+import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.data.BoundedBytes
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.security.SecretInput
@@ -397,5 +399,76 @@ class ItemDetailViewModelTest {
 
         assertNull(fakes.links.link)
         assertEquals(0, fakes.picker.picks)
+    }
+
+    // ── SSH key ───────────────────────────────────────────────────────────
+
+    @Test
+    fun aUsableOrUncheckedKeyShowsNoWarningAndOtherItemsAreNotChecked() {
+        val login = FakeItemDetail()
+        assertNull(model(login).state.value.item!!.sshKey)
+        assertFalse("checkSshKey" in login.source.calls)
+
+        val usable = FakeItemDetail(FakeItemDetailSource(sshKeyDetail()).apply { sshKeyCheck = SshKeyCheck.KEYPAIR })
+        assertFalse(model(usable).state.value.item!!.unusableSshKey)
+        val unchecked = FakeItemDetail(FakeItemDetailSource(sshKeyDetail()))
+        assertFalse(model(unchecked).state.value.item!!.unusableSshKey)
+    }
+
+    @Test
+    fun anUnusableKeyIsReplacedOnlyAfterTheConfirmationAndKeepsEverythingElse() {
+        val fakes = FakeItemDetail(FakeItemDetailSource(sshKeyDetail()).apply { sshKeyCheck = SshKeyCheck.NOT_A_KEYPAIR })
+        val model = model(fakes)
+        val effects = mutableListOf<ItemDetailEffect>()
+        CoroutineScope(dispatcher).launch { model.effect.collect { effects += it } }
+        assertTrue(model.state.value.item!!.unusableSshKey)
+
+        model.requestNewSshKey()
+        assertTrue(model.state.value.confirmNewSshKey)
+        assertFalse("nothing generated before the confirmation", "generateSshKey" in fakes.source.calls)
+
+        model.confirmNewSshKey()
+
+        assertEquals(listOf(SshKeyAlgorithm.MLDSA44_ED25519 to "alice@laptop"), fakes.source.generatedSshKeys)
+        val saved = fakes.source.saved.single()
+        assertEquals(NEW_PRIVATE_KEY, saved.fields.single { it.key == "privateKey" }.value)
+        assertEquals("ssh-mldsa44-ed25519 AAAANEW alice@laptop", saved.fields.single { it.key == "publicKey" }.value)
+        assertTrue("the new key has no passphrase", saved.fields.none { it.key == "passphrase" })
+        assertEquals(listOf("Forge", "#SshKey", NOTES, listOf("work")), listOf(saved.name, saved.kind, saved.notes, saved.tags))
+        assertEquals(fakes.source.detail.urls, saved.urls)
+        assertEquals(fakes.source.detail.sections, saved.sections)
+        assertTrue(ItemDetailEffect.Message(ItemDetailTexts.NEW_SSH_KEY_SAVED) in effects)
+        assertFalse("the reloaded item is a keypair", model.state.value.item!!.unusableSshKey)
+    }
+
+    @Test
+    fun dismissingKeepsTheKeyAndAUsableKeyIsNeverReplaced() {
+        val unusable = FakeItemDetail(FakeItemDetailSource(sshKeyDetail()).apply { sshKeyCheck = SshKeyCheck.NOT_A_KEYPAIR })
+        val model = model(unusable)
+        model.requestNewSshKey()
+        model.dismissNewSshKey()
+        model.confirmNewSshKey()
+        assertTrue(unusable.source.saved.isEmpty())
+
+        val usable = FakeItemDetail(FakeItemDetailSource(sshKeyDetail()).apply { sshKeyCheck = SshKeyCheck.KEYPAIR })
+        val other = model(usable)
+        other.requestNewSshKey()
+        other.confirmNewSshKey()
+        assertFalse(other.state.value.confirmNewSshKey)
+        assertTrue(usable.source.saved.isEmpty())
+    }
+
+    @Test
+    fun aClassicKeyIsReplacedByAClassicKey() {
+        val detail = sshKeyDetail().let { item ->
+            item.copy(fields = item.fields.map { if (it.key == "publicKey") ItemField("publicKey", "ssh-ed25519 AAAAOLD", false) else it })
+        }
+        val fakes = FakeItemDetail(FakeItemDetailSource(detail).apply { sshKeyCheck = SshKeyCheck.NOT_A_KEYPAIR })
+        val model = model(fakes)
+
+        model.requestNewSshKey()
+        model.confirmNewSshKey()
+
+        assertEquals(listOf(SshKeyAlgorithm.ED25519 to ""), fakes.source.generatedSshKeys)
     }
 }

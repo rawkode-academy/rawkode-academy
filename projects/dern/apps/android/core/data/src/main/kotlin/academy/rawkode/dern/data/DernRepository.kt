@@ -57,6 +57,7 @@ import academy.rawkode.dern.core.SetupListener
 import academy.rawkode.dern.core.SignInListener
 import academy.rawkode.dern.core.SponsorListener
 import academy.rawkode.dern.core.SshKeyAlgorithm
+import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.core.TotpCode
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.UnlockOrigin
@@ -602,6 +603,13 @@ class DernRepository(
 
     /** One item, decrypted. Dropped when Dern locks while it loads. */
     suspend fun item(vault: String, nameOrId: String): ItemDetail = call(CallKind.Secret) { it.item(vault, nameOrId) }
+
+    /**
+     * Whether the `#SshKey` item [nameOrId] holds a usable keypair. Rust
+     * reads the key; the answer carries none of it.
+     */
+    suspend fun checkSshKey(vault: String, nameOrId: String): SshKeyCheck =
+        call(CallKind.Read) { it.checkSshKey(vault, nameOrId) }
 
     /** The item types a vault's CUE defines. */
     suspend fun itemTypes(vault: String): List<ItemTypeInfo> = call(CallKind.Read) { it.itemTypes(vault) }

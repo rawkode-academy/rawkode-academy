@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenuItem
@@ -86,6 +87,17 @@ object ItemDetailTexts {
     const val SAVE = "Save"
     const val DELETE_ATTACHMENT_TITLE = "Delete attachment?"
     const val NOT_FOUND = "This item could not be opened."
+    const val UNUSABLE_SSH_KEY =
+        "This key was never usable: its private key does not match its public key, so nothing can sign with it. " +
+            "Generate a new key, then replace the public key on your servers."
+    const val NEW_SSH_KEY = "Generate a new key"
+    const val NEW_SSH_KEY_TITLE = "Replace this key pair?"
+    const val NEW_SSH_KEY_MESSAGE =
+        "Dern generates a new key pair and saves it in this item. The old keys stay in the version history. " +
+            "Servers that have the old public key will not accept the new key until you add its public key there."
+    const val GENERATE = "Generate"
+    const val NEW_SSH_KEY_SAVED = "New key saved. Add its public key to your servers."
+    const val UNUSABLE_SSH_KEY_TAG = "item-detail-unusable-ssh-key"
     const val DETAIL_TAG = "item-detail"
 
     /** The Trash confirmation's text for [name]. */
@@ -139,6 +151,9 @@ interface ItemDetailActions {
     fun requestDeleteAttachment(attachment: AttachmentSummary)
     fun dismissDeleteAttachment()
     fun confirmDeleteAttachment()
+    fun requestNewSshKey()
+    fun dismissNewSshKey()
+    fun confirmNewSshKey()
 }
 
 /**
@@ -194,6 +209,7 @@ fun ItemDetailScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (item.needsRotation) RotationWarning()
+            if (item.unusableSshKey) UnusableSshKeyWarning(state.busy, actions)
             Text(item.kind.removePrefix("#"), style = MaterialTheme.typography.labelLarge)
             ItemFields(item, state, actions)
             if (item.urls.isNotEmpty()) UrlList(item.urls, actions)
@@ -238,6 +254,15 @@ fun ItemDetailScreen(
             onConfirm = actions::confirmDeleteAttachment,
             onDismissRequest = actions::dismissDeleteAttachment,
             destructive = true,
+        )
+    }
+    if (state.confirmNewSshKey) {
+        ConfirmDialog(
+            title = ItemDetailTexts.NEW_SSH_KEY_TITLE,
+            message = ItemDetailTexts.NEW_SSH_KEY_MESSAGE,
+            confirmLabel = ItemDetailTexts.GENERATE,
+            onConfirm = actions::confirmNewSshKey,
+            onDismissRequest = actions::dismissNewSshKey,
         )
     }
     state.history?.let { history -> ItemHistorySheet(history, actions) }
@@ -325,6 +350,26 @@ private fun RotationWarning() {
         ) {
             Icon(Icons.Filled.Warning, contentDescription = null)
             Text(ItemDetailTexts.ROTATION_WARNING, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+/** An `#SshKey` whose key pair Rust found unusable, with the one-step replacement. */
+@Composable
+private fun UnusableSshKeyWarning(busy: Boolean, actions: ItemDetailActions) {
+    Card(
+        modifier = Modifier.testTag(ItemDetailTexts.UNUSABLE_SSH_KEY_TAG),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        ),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Warning, contentDescription = null)
+                Text(ItemDetailTexts.UNUSABLE_SSH_KEY, style = MaterialTheme.typography.bodyMedium)
+            }
+            Button(onClick = actions::requestNewSshKey, enabled = !busy) { Text(ItemDetailTexts.NEW_SSH_KEY) }
         }
     }
 }

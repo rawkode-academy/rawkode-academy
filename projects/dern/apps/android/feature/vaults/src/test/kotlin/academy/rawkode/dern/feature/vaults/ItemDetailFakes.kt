@@ -6,6 +6,8 @@ import academy.rawkode.dern.core.CustomFieldEntry
 import academy.rawkode.dern.core.CustomSectionEntry
 import academy.rawkode.dern.core.FieldSpec
 import academy.rawkode.dern.core.FieldTier
+import academy.rawkode.dern.core.GeneratedSecretInfo
+import academy.rawkode.dern.core.GeneratorStrengthInfo
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemHistoryVersion
@@ -14,6 +16,8 @@ import academy.rawkode.dern.core.ItemVersionDiffEntry
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SecretCopyKind
+import academy.rawkode.dern.core.SshKeyAlgorithm
+import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.core.TotpCode
 import academy.rawkode.dern.core.UnlockOrigin
 import academy.rawkode.dern.core.UrlBindingEntry
@@ -32,6 +36,18 @@ const val CARD_NUMBER = "4111 1111 1111 1111"
 const val RECOVERY_CODE = "abcd-efgh-ijkl"
 const val TOTP_SECRET = "JBSWY3DPEHPK3PXP"
 const val NOTES = "the vault door code is 1234"
+const val OLD_PRIVATE_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nnever-a-keypair\n-----END OPENSSH PRIVATE KEY-----\n"
+const val NEW_PRIVATE_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nnew-keypair\n-----END OPENSSH PRIVATE KEY-----\n"
+
+/** An `#SshKey` item as the Flutter generator left it: a post-quantum public key and a private key that never matched it. */
+fun sshKeyDetail() = loginDetail(
+    kind = "#SshKey",
+    fields = listOf(
+        ItemField("privateKey", OLD_PRIVATE_KEY, false),
+        ItemField("publicKey", "ssh-mldsa44-ed25519 AAAAOLD alice@laptop", false),
+        ItemField("passphrase", "old passphrase", false),
+    ),
+)
 
 /** A login with a password, a TOTP secret, a URL, a custom section, notes and one attachment. */
 fun loginDetail(
@@ -191,6 +207,27 @@ class FakeItemDetailSource(var detail: ItemDetail = loginDetail()) : ItemDetailS
         calls += "save"
         saved += input
         return detail.copy(name = input.name)
+    }
+
+    /** What Rust says of the `#SshKey` item; replaced by a usable pair once a new key is saved. */
+    var sshKeyCheck: SshKeyCheck = SshKeyCheck.NOT_CHECKED
+    val generatedSshKeys = mutableListOf<Pair<SshKeyAlgorithm, String>>()
+
+    override suspend fun checkSshKey(vault: String, itemId: String): SshKeyCheck {
+        calls += "checkSshKey"
+        return if (saved.isEmpty()) sshKeyCheck else SshKeyCheck.KEYPAIR
+    }
+
+    override suspend fun generateSshKey(algorithm: SshKeyAlgorithm, comment: String): GeneratedSecretInfo {
+        calls += "generateSshKey"
+        generatedSshKeys += algorithm to comment
+        return GeneratedSecretInfo(
+            kind = "sshKey",
+            value = NEW_PRIVATE_KEY,
+            publicValue = "ssh-mldsa44-ed25519 AAAANEW $comment".trim(),
+            fingerprint = "SHA256:new",
+            strength = GeneratorStrengthInfo(256.0, 256.0, 256.0, "strong", 0u),
+        )
     }
 
     companion object {

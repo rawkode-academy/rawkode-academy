@@ -6,6 +6,7 @@ import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemHistoryVersion
 import academy.rawkode.dern.core.ItemVersionDiffEntry
 import academy.rawkode.dern.core.SecretCopyKind
+import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.BoundedBytes
 import academy.rawkode.dern.data.DernFailure
@@ -76,6 +77,8 @@ data class DetailSection(val title: String, val fields: List<DetailSectionField>
  *
  * @property secretKeys the keys of the stored fields Rust calls secret.
  * @property defaultContactCard the item is the stored default contact card.
+ * @property sshKey for an `#SshKey` item, whether Rust found a usable
+ *   keypair; `null` for other items or when the check could not run.
  */
 data class ItemDetailView(
     val vault: String,
@@ -93,10 +96,15 @@ data class ItemDetailView(
     val attachments: List<AttachmentSummary>,
     val secretKeys: Set<String>,
     val defaultContactCard: Boolean,
+    val sshKey: SshKeyCheck? = null,
 ) {
     /** The item is a contact card candidate, with its actions. */
     val isIdentity: Boolean
         get() = kind == IDENTITY_KIND
+
+    /** The item's key pair was never usable: the screen warns and offers a new one. */
+    val unusableSshKey: Boolean
+        get() = sshKey == SshKeyCheck.NOT_A_KEYPAIR
 }
 
 /** A live TOTP code, or why there is none. */
@@ -139,6 +147,7 @@ data class HistoryState(
  * @property pendingDownload the attachment waiting for the user to confirm saving it unencrypted.
  * @property pendingDelete the attachment waiting for the user to confirm its removal.
  * @property addingAttachment the add attachment sheet is open.
+ * @property confirmNewSshKey the user asked to replace an unusable key pair and must confirm.
  */
 data class ItemDetailUiState(
     val loading: Boolean = true,
@@ -150,6 +159,7 @@ data class ItemDetailUiState(
     val pendingDelete: AttachmentSummary? = null,
     val addingAttachment: Boolean = false,
     val history: HistoryState? = null,
+    val confirmNewSshKey: Boolean = false,
 )
 
 /** A one-shot outcome of the item detail. */
@@ -345,6 +355,43 @@ class ItemDetailViewModel(
         }
     }
 
+    // ── SSH key ───────────────────────────────────────────────────────────
+
+    /** Asks the user to confirm replacing the item's unusable key pair. Nothing changes yet. */
+    override fun requestNewSshKey() {
+        if (!locked && mutableState.value.item?.unusableSshKey == true) {
+            mutableState.update { it.copy(confirmNewSshKey = true) }
+        }
+    }
+
+    /** The user kept the key as it is. */
+    override fun dismissNewSshKey() {
+        mutableState.update { it.copy(confirmNewSshKey = false) }
+    }
+
+    /**
+     * The user confirmed: Rust generates a new key pair of the same
+     * algorithm, keeping the old key's comment, and the item is saved with
+     * it through the outbox. The old values stay in the item's history.
+     * The new key has no passphrase, so a passphrase field for the old one
+     * is left out. Only an item Rust called unusable is replaced.
+     */
+    override fun confirmNewSshKey() {
+        if (!mutableState.value.confirmNewSshKey) return
+        mutableState.update { it.copy(confirmNewSshKey = false) }
+        if (mutableState.value.item?.unusableSshKey != true) return
+        busy {
+            guarded(lockEpoch, ::fail) {
+                val existing = source.item(vault, itemId)
+                val publicKey = existing.fields.firstOrNull { it.key == PUBLIC_KEY_FIELD }?.value.orEmpty()
+                val generated = source.generateSshKey(SshKeys.algorithmOf(publicKey), SshKeys.commentOf(publicKey))
+                source.saveItem(vault, itemId, SshKeys.replaced(existing, generated))
+            }?.getOrNull() ?: return@busy
+            effects.trySend(ItemDetailEffect.Message(ItemDetailTexts.NEW_SSH_KEY_SAVED))
+            reload()
+        }
+    }
+
     // ── History ───────────────────────────────────────────────────────────
 
     /** Opens the version history. Only versions and dates are kept, never their values. */
@@ -534,7 +581,19 @@ class ItemDetailViewModel(
         }
         val secretKeys = source.secretKeys(detail)
         val link = dependencies.contactCardLinks.load()
-        return detail.view(tiers, secretKeys, link?.vault == vault && link.itemId == itemId)
+        val sshKey = if (detail.kind == SSH_KEY_KIND) {
+            try {
+                source.checkSshKey(vault, itemId)
+            } catch (e: DernFailure.Locked) {
+                throw e
+            } catch (_: DernFailure) {
+                // The warning is advice: an item that could not be checked shows none.
+                null
+            }
+        } else {
+            null
+        }
+        return detail.view(tiers, secretKeys, link?.vault == vault && link.itemId == itemId, sshKey)
     }
 
     private suspend fun refreshCodes() {
@@ -612,7 +671,12 @@ class ItemDetailViewModel(
     }
 }
 
-private fun ItemDetail.view(tiers: Map<String, FieldTier>, secretKeys: Set<String>, defaultContactCard: Boolean) =
+private fun ItemDetail.view(
+    tiers: Map<String, FieldTier>,
+    secretKeys: Set<String>,
+    defaultContactCard: Boolean,
+    sshKey: SshKeyCheck?,
+) =
     ItemDetailView(
         vault = vault,
         itemId = itemId,
@@ -644,6 +708,7 @@ private fun ItemDetail.view(tiers: Map<String, FieldTier>, secretKeys: Set<Strin
         attachments = attachments,
         secretKeys = secretKeys,
         defaultContactCard = defaultContactCard,
+        sshKey = sshKey,
     )
 
 /** The versions, newest first, each with the one before it; their values are dropped here. */
