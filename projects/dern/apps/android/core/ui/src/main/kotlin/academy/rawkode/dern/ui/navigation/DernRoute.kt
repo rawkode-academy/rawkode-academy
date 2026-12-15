@@ -32,6 +32,24 @@ sealed interface DernRoute {
 
     /** Import & Backup. */
     data object Import : DernRoute
+
+    /** Settings: colour mode, theme presets and website icons. */
+    data object Appearance : DernRoute
+
+    /** Settings: the account, the keyring's protection, auto-lock and privacy, autofill. */
+    data object AccountSecurity : DernRoute
+
+    /** Settings: the passkeys Dern holds. */
+    data object Passkeys : DernRoute
+
+    /** Settings: imports, `.dern-backup` files and the plaintext export. */
+    data object ImportBackup : DernRoute
+
+    /** Settings: recovery passkeys, enrolled devices, the outbox and members. */
+    data object DevicesSync : DernRoute
+
+    /** Deleting the account's Dern data from its PDS, from the Danger Zone. */
+    data object PdsPurge : DernRoute
 }
 
 /** The unlocked app's top-level destinations, in the order the navigation shows them. */

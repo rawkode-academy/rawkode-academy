@@ -71,6 +71,7 @@ class RepositoryOnboardingServiceTest {
         override fun isSecretField(kind: String, key: String): Boolean = error("unused")
         override fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo = error("unused")
         override fun sessionPolicyLimits(): SessionPolicyLimits = error("unused")
+        override fun sensitiveClipboardTtlSeconds(): ULong = error("unused")
         override fun qrMatrix(text: String): RustQrMatrix {
             encoded += text
             return RustQrMatrix(2u, listOf(true, false, false, true))

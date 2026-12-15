@@ -65,6 +65,12 @@ internal fun PlaceholderRouteScreen(route: DernRoute) {
         is DernRoute.VaultItems -> RootPlaceholder("Items", "This vault's items appear here.")
         is DernRoute.Item -> RootPlaceholder("Item", "The item's details appear here.")
         is DernRoute.NewItem -> RootPlaceholder("New item", "The item editor appears here.")
-        DernRoute.Import -> RootPlaceholder("Import & Backup", "Import from 1Password and other managers here.")
+        DernRoute.Import -> RootPlaceholder("Import", "Import from 1Password and other managers here.")
+        DernRoute.Appearance -> RootPlaceholder("Appearance", "Colour mode and theme.")
+        DernRoute.AccountSecurity -> RootPlaceholder("Account & Security", "Lock timeout, autofill and account reset.")
+        DernRoute.Passkeys -> RootPlaceholder("Passkeys", "Your passkeys appear here.")
+        DernRoute.ImportBackup -> RootPlaceholder("Import & Backup", "Import from other password managers and back up.")
+        DernRoute.DevicesSync -> RootPlaceholder("Devices & Sync", "Enrolled devices, pairing and the outbox.")
+        DernRoute.PdsPurge -> RootPlaceholder("Delete all Dern data", "Delete this account's Dern records from its PDS.")
     }
 }
