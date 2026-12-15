@@ -109,4 +109,23 @@ class RealCoreFieldSecrecyTest {
         val keys = runBlocking { failing.secretKeys(item("#Login", "username" to false)) }
         assertEquals(setOf("username"), keys)
     }
+
+    @Test
+    fun theEditorAsksAboutATypesKeysBeforeAnyValueExists() {
+        val keys = runBlocking {
+            secrecy.secretKeys("vault", "#SshKey", listOf("privateKey", "publicKey", "passphrase", "username"))
+        }
+        // publicKey is not on Rust's short list of descriptive keys: it is typed as a secret.
+        assertEquals(setOf("privateKey", "publicKey", "passphrase"), keys)
+    }
+
+    @Test
+    fun theEditorTypesEveryKeyAsSecretWithoutTheDeclarations() {
+        val unreadable = FieldSecrecy(
+            declaredSecretFields = { _, _ -> throw DernFailure.Failed("offline") },
+            isSecretField = { kind, key -> BindingsFunctions.isSecretField(kind, key) },
+        )
+        val keys = runBlocking { unreadable.secretKeys("vault", "#Login", listOf("username", "url")) }
+        assertEquals(setOf("username", "url"), keys)
+    }
 }

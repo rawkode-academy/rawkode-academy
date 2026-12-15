@@ -26,16 +26,25 @@ class FieldSecrecy(
 
     /** The keys of [item]'s fields that are secret. */
     suspend fun secretKeys(item: ItemDetail): Set<String> {
+        val derived = item.fields.filter { it.derived }.mapTo(LinkedHashSet()) { it.key }
+        val secret = secretKeys(item.vault, item.kind, item.fields.map { it.key })
+        return item.fields.map { it.key }.filterTo(LinkedHashSet()) { it in derived || it in secret }
+    }
+
+    /**
+     * Which of [keys] an item of [kind] in [vault] holds as secrets: the
+     * editor asks before it shows a field, so a secret is typed into a
+     * secret field. When the declarations cannot be read, every key is.
+     */
+    suspend fun secretKeys(vault: String, kind: String, keys: Collection<String>): Set<String> {
         val declared = try {
-            declaredSecretFields(item.vault, item.kind).toSet()
+            declaredSecretFields(vault, kind).toSet()
         } catch (e: CancellationException) {
             throw e
         } catch (_: DernFailure) {
-            return item.fields.mapTo(LinkedHashSet()) { it.key }
+            return keys.toCollection(LinkedHashSet())
         }
-        return item.fields
-            .filter { it.derived || it.key in declared || ruledSecret(item.kind, it.key) }
-            .mapTo(LinkedHashSet()) { it.key }
+        return keys.filterTo(LinkedHashSet()) { it in declared || ruledSecret(kind, it) }
     }
 
     /** Rust's rule for [key]; a field Rust cannot answer for is secret. */
