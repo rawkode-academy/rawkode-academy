@@ -103,6 +103,7 @@ let _androidInputs = list.Concat([
 		"scripts/android.sh",
 		"scripts/android-signer.test.mjs",
 		"scripts/android-single-copy.test.mjs",
+		"scripts/android-secret-release.test.mjs",
 		"scripts/client-crypto.test.mjs",
 	],
 ])
@@ -444,13 +445,14 @@ tasks: {
 	}
 
 	// The Android modules, with dern-mobile bound for arm64-v8a: the signing
-	// pin, the single-copy check, no client-side cryptography, the JVM and
+	// pin, the single-copy check, no secret read outside Rust's release in the
+	// autofill and credential classes, no client-side cryptography, the JVM and
 	// Robolectric tests (including the custom Lint checks' own tests) and lint
 	// with those checks.
 	android: schema.#Task & {
-		description: "Check the Android signing pin, single copy and client-side cryptography, then test and lint the Android modules"
+		description: "Check the Android signing pin, single copy, secret release and client-side cryptography, then test and lint the Android modules"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :core:security:test :lint-rules:test lintDebug"]
+		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test scripts/android-secret-release.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :core:security:test :lint-rules:test lintDebug"]
 		inputs: list.Concat([_rust, _androidInputs])
 		ci: github: steps: before: [_gradleWrapperValidationStep]
 	}

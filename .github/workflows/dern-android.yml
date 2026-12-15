@@ -65,6 +65,8 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/android-secret-release.test.mjs
+    - projects/dern/scripts/android-secret-release.test.mjs/**
     - projects/dern/scripts/android-signer.test.mjs
     - projects/dern/scripts/android-signer.test.mjs/**
     - projects/dern/scripts/android-single-copy.test.mjs
@@ -135,6 +137,8 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/android-secret-release.test.mjs
+    - projects/dern/scripts/android-secret-release.test.mjs/**
     - projects/dern/scripts/android-signer.test.mjs
     - projects/dern/scripts/android-signer.test.mjs/**
     - projects/dern/scripts/android-single-copy.test.mjs
