@@ -1,5 +1,14 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.core.SecretCopyKind
+import academy.rawkode.dern.data.SensitiveClipboard
+import academy.rawkode.dern.recovery.PASTED_SHARES_LABEL
+import academy.rawkode.dern.recovery.RecoveredSecret
+import academy.rawkode.dern.recovery.RecoveryShares
+import academy.rawkode.dern.recovery.SplitShares
+import academy.rawkode.dern.security.SecretInput
+import academy.rawkode.dern.ui.navigation.DernRoute
+import academy.rawkode.dern.ui.qr.QrMatrix
 import academy.rawkode.dern.ui.secure.PRIVACY_SHIELD_LABEL
 import academy.rawkode.dern.ui.secure.SessionActivity
 import androidx.compose.material3.Text
@@ -9,7 +18,8 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import academy.rawkode.dern.ui.navigation.DernRoute
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -24,7 +34,12 @@ class RootContentTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private fun show(state: RootUiState, lockEpoch: Long, windowShielded: Boolean = false) {
+    private fun show(
+        state: RootUiState,
+        lockEpoch: Long,
+        windowShielded: Boolean = false,
+        dependencies: RootDependencies? = null,
+    ) {
         compose.setContent {
             DernRoot(
                 state = state,
@@ -33,8 +48,60 @@ class RootContentTest {
                 captureAllowed = false,
                 sessionActivity = SessionActivity.None,
                 onLock = {},
+                routeContent = { route, holder ->
+                    if (dependencies == null) {
+                        PlaceholderRouteScreen(route)
+                    } else {
+                        FeatureRouteScreen(route, holder, dependencies)
+                    }
+                },
             )
         }
+    }
+
+    /** Recovery shares that are never called: the test only navigates. */
+    private object UnusedRecoveryShares : RecoveryShares {
+        override suspend fun split(secret: SecretInput, threshold: Int, total: Int): SplitShares = error("not called")
+        override suspend fun recover(pasted: SecretInput): RecoveredSecret = error("not called")
+        override suspend fun qrMatrix(share: String): QrMatrix = error("not called")
+    }
+
+    private object UnusedClipboard : SensitiveClipboard {
+        override val expiry: StateFlow<Long?> = MutableStateFlow(null)
+        override suspend fun copyField(vault: String, item: String, field: String) = error("not called")
+        override suspend fun copySecret(kind: SecretCopyKind, value: String) = error("not called")
+        override suspend fun copyPublic(value: String) = error("not called")
+        override suspend fun clearNow() = error("not called")
+        override suspend fun refresh() = error("not called")
+    }
+
+    @Test
+    fun theRecoverySharesRouteOpensTheShamirScreenOnTopOfSettings() {
+        val session = SessionHolder(0, "did:plc:first").also { it.selectTab(DernRoute.Settings) }
+        val dependencies = object : RootDependencies by FakeRootDependencies() {
+            override val sensitiveClipboard = UnusedClipboard
+            override val recoveryShares = UnusedRecoveryShares
+        }
+        show(RootUiState(Root.Unlocked(session), 0), lockEpoch = 0, dependencies = dependencies)
+
+        // The settings hub's Recovery shares entry pushes this route.
+        compose.runOnIdle { session.open(DernRoute.RecoveryShares) }
+        compose.waitForIdle()
+
+        assertEquals(listOf(DernRoute.Settings, DernRoute.RecoveryShares), session.backStack.toList())
+        compose.onNodeWithText(PASTED_SHARES_LABEL).assertExists()
+    }
+
+    @Test
+    fun withoutItsServicesTheRecoverySharesRouteShowsItsPlaceholder() {
+        val session = SessionHolder(0, "did:plc:first").also { it.selectTab(DernRoute.Settings) }
+        show(RootUiState(Root.Unlocked(session), 0), lockEpoch = 0, dependencies = FakeRootDependencies())
+
+        compose.runOnIdle { session.open(DernRoute.RecoveryShares) }
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Split a secret into shares and recover it here.").assertExists()
+        compose.onNodeWithText(PASTED_SHARES_LABEL).assertDoesNotExist()
     }
 
     @Test
@@ -80,18 +147,7 @@ class RootContentTest {
     fun thePasskeysRouteOpensOnTheSessionBackStack() {
         val session = SessionHolder(0, "did:plc:first")
         session.selectTab(DernRoute.Settings)
-        val dependencies = FakeRootDependencies()
-        compose.setContent {
-            DernRoot(
-                state = RootUiState(Root.Unlocked(session), 0),
-                lockEpoch = 0,
-                windowShielded = false,
-                captureAllowed = false,
-                sessionActivity = SessionActivity.None,
-                onLock = {},
-                routeContent = { route, holder -> FeatureRouteScreen(route, holder, dependencies) },
-            )
-        }
+        show(RootUiState(Root.Unlocked(session), 0), lockEpoch = 0, dependencies = FakeRootDependencies())
 
         // The settings hub's Passkeys entry pushes this route.
         compose.runOnIdle { session.open(DernRoute.Passkeys) }

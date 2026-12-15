@@ -5,6 +5,7 @@ import academy.rawkode.dern.feature.generator.GeneratorRoute
 import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
 import academy.rawkode.dern.feature.vaults.VaultsNavigator
+import academy.rawkode.dern.recovery.ShamirScreen
 import academy.rawkode.dern.transfer.TransferRoute
 import academy.rawkode.dern.transfer.isTransferRoute
 import academy.rawkode.dern.ui.navigation.DernRoute
@@ -30,6 +31,8 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
     val generator = dependencies.generator
     val transfer = dependencies.transfer
     val devices = dependencies.devices
+    val recoveryShares = dependencies.recoveryShares
+    val clipboard = dependencies.sensitiveClipboard
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
         vaults != null && route == DernRoute.Vaults -> VaultsHomeRoute(vaults, navigator)
@@ -43,6 +46,8 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
         route == DernRoute.Passkeys -> PasskeysRoute(dependencies.passkeys)
         transfer != null && route.isTransferRoute -> TransferRoute(route, transfer, session::open)
         devices != null && route == DernRoute.DevicesSync -> DevicesAndSyncScreen(devices)
+        recoveryShares != null && clipboard != null && route == DernRoute.RecoveryShares ->
+            ShamirScreen(recoveryShares, clipboard)
         else -> PlaceholderRouteScreen(route)
     }
 }
@@ -81,6 +86,7 @@ internal fun PlaceholderRouteScreen(route: DernRoute) {
         DernRoute.Backup -> RootPlaceholder("Backup", "Save an encrypted backup to a file, and restore one.")
         DernRoute.PlaintextExport -> RootPlaceholder("Plaintext export", "Export every item, unencrypted, to a file.")
         DernRoute.DevicesSync -> RootPlaceholder("Devices & Sync", "Enrolled devices, pairing and the outbox.")
+        DernRoute.RecoveryShares -> RootPlaceholder("Recovery shares", "Split a secret into shares and recover it here.")
         DernRoute.PdsPurge -> RootPlaceholder("Delete all Dern data", "Delete this account's Dern records from its PDS.")
     }
 }

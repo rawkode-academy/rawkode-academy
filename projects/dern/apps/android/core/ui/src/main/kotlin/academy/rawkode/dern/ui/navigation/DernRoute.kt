@@ -56,6 +56,9 @@ sealed interface DernRoute {
 
     /** Deleting the account's Dern data from its PDS, from the Danger Zone. */
     data object PdsPurge : DernRoute
+
+    /** Recovery shares (Shamir M-of-N): split a secret, recover it. Opened from Settings. */
+    data object RecoveryShares : DernRoute
 }
 
 /** The unlocked app's top-level destinations, in the order the navigation shows them. */

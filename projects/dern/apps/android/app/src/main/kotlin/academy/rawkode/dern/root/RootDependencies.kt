@@ -13,6 +13,7 @@ import academy.rawkode.dern.feature.lock.UnlockSource
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
 import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.settings.SettingsDependencies
+import academy.rawkode.dern.recovery.RecoveryShares
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.data.SessionActivity
 import academy.rawkode.dern.transfer.TransferDependencies
@@ -151,6 +152,10 @@ interface RootDependencies {
 
     /** What Devices & Sync needs; `null` shows its placeholder. */
     val devices: DevicesDependencies?
+        get() = null
+
+    /** Splitting and recovering recovery shares in Rust; `null` keeps the screen's placeholder. */
+    val recoveryShares: RecoveryShares?
         get() = null
 
     /** An application that supplies its own dependencies, as tests do. */

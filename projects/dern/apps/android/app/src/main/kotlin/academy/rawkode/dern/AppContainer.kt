@@ -45,6 +45,8 @@ import academy.rawkode.dern.feature.passkeys.PasskeysService
 import academy.rawkode.dern.feature.passkeys.RepositoryPasskeysService
 import academy.rawkode.dern.feature.devices.DevicesDependencies
 import academy.rawkode.dern.feature.devices.RepositoryDevicesBackend
+import academy.rawkode.dern.recovery.RecoveryShares
+import academy.rawkode.dern.recovery.RepositoryRecoveryShares
 import academy.rawkode.dern.adapters.BoundedIconDecoder
 import androidx.compose.ui.graphics.ImageBitmap
 import academy.rawkode.dern.data.SessionActivity
@@ -154,6 +156,9 @@ class AppContainer(application: DernApplication) : RootDependencies {
     /** The only copy API: Rust decides what is a secret and when it is wiped. */
     override val sensitiveClipboard: SensitiveClipboard =
         RustSensitiveClipboard(repository, lockController) { SystemClock.elapsedRealtime() }
+
+    /** Recovery shares: the split, the combine and the QR codes, all in Rust. */
+    override val recoveryShares: RecoveryShares = RepositoryRecoveryShares(repository)
 
     /**
      * Website icons from Rust, off unless the user opted in; decoded icons

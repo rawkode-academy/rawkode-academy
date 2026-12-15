@@ -48,8 +48,8 @@ enum class SettingsPane(val route: DernRoute, val title: String, val subtitle: S
     Passkeys(DernRoute.Passkeys, "Passkeys", "Post-quantum ML-DSA and WebAuthn credentials"),
     ImportBackup(DernRoute.ImportBackup, "Import & Backup", "1Password, Bitwarden, KeePass and .dern-backup"),
     DevicesSync(DernRoute.DevicesSync, "Devices & Sync", "Enrolled devices, pairing, outbox and members"),
-    // Recovery shares (Shamir) join the hub once dern-mobile exports them
-    // (A32). Travel Mode is not built (D4).
+    RecoveryShares(DernRoute.RecoveryShares, "Recovery shares", "Split a secret into M-of-N shares and recover it"),
+    // Travel Mode is not built (D4).
     ;
 
     companion object {
