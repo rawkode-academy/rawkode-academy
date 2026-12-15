@@ -15,17 +15,19 @@ from datetime import datetime, timezone
 import requests
 import boto3
 from botocore.exceptions import NoCredentialsError, ClientError
-import yt_dlp
 import ffmpeg
 from cuid2 import Cuid
 import json
 import time
 from content_api import (
     D1Client,
+    VIDEO_CHANNELS_DATABASE_ID,
     enqueue_transcode,
     find_video_by_youtube_id,
+    get_video,
     insert_video_sql,
     invalidate_cache,
+    map_youtube_channel,
     video_row,
     write_video,
 )
@@ -182,6 +184,59 @@ class YouTubeToR2:
             region_name='auto'
         )
 
+    def local_video_info(self, youtube_id, video_path, d1_client, title=None, description=None):
+        """
+        What the importer knows about a recording the user already has: no YouTube
+        call. A live stream's platform-videos row exists from when it was scheduled,
+        so its title and description come from there; --title / --description cover
+        a video with no row. The duration is measured from the file.
+        """
+        existing = get_video(d1_client, self.row_id) if d1_client else None
+        title = title or (existing or {}).get('title')
+        if not title:
+            raise Exception(
+                f"No platform-videos row exists for {youtube_id}, so there is no title. Pass --title (and optionally --description-file)."
+            )
+        probe = ffmpeg.probe(video_path)
+        duration = int(float(probe['format'].get('duration', 0)))
+        published = (existing or {}).get('publishedAt')
+        upload_date = datetime.fromtimestamp(published, timezone.utc).strftime('%Y%m%d') if published else datetime.now(timezone.utc).strftime('%Y%m%d')
+        return {
+            'id': youtube_id,
+            'title': title,
+            'description': description if description is not None else (existing or {}).get('description', ''),
+            'duration': duration,
+            'upload_date': upload_date,
+            'thumbnails': [],
+        }
+
+    def has_object(self, key):
+        """Whether the content bucket already holds this key."""
+        try:
+            self.content_client.head_object(Bucket=self.content_bucket, Key=key)
+            return True
+        except ClientError as e:
+            if e.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey', 'NotFound'):
+                return False
+            raise
+
+    def thumbnail_from_frame(self, video_path, output_dir, duration):
+        """A still from 10% into the video, for a recording whose YouTube thumbnail we don't have."""
+        output_path = os.path.join(output_dir, 'thumbnail.jpg')
+        at = max(1, int(duration * 0.1))
+        try:
+            (
+                ffmpeg
+                .input(video_path, ss=at)
+                .output(output_path, vframes=1, **{'q:v': 2})
+                .overwrite_output()
+                .run(capture_stdout=True, capture_stderr=True)
+            )
+        except ffmpeg.Error as e:
+            logger.error(f"Could not take a thumbnail from the video: {e.stderr.decode()[:500] if e.stderr else e}")
+            return None
+        return output_path
+
     def fetch_metadata_only(self, youtube_id, cookies_from_browser=None):
         """Fetch YouTube video metadata without downloading the video."""
         url = f"https://www.youtube.com/watch?v={youtube_id}"
@@ -217,6 +272,7 @@ class YouTubeToR2:
             ydl_opts['cookiefile'] = cookies_file
             logger.info(f"Using cookies file: {cookies_file}")
 
+        import yt_dlp  # only the download path needs it; --local-video never does
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 logger.info(f"Fetching metadata for YouTube video: {youtube_id}")
@@ -230,6 +286,7 @@ class YouTubeToR2:
 
     def download_video(self, youtube_id, output_dir, max_retries=3, cookies_from_browser=None):
         """Download YouTube video in highest quality with retry logic."""
+        import yt_dlp  # only the download path needs it; --local-video never does
         url = f"https://www.youtube.com/watch?v={youtube_id}"
 
         # Check for cookies file
@@ -610,7 +667,7 @@ class YouTubeToR2:
         logger.info(f"Queueing transcode job for {video_cuid}")
         return enqueue_transcode(video_cuid)
 
-    def build_video_row(self, cuid, youtube_id, video_info):
+    def build_video_row(self, cuid, video_info):
         """The platform-videos row; description_doc is the TipTap document."""
         # upload_date is YYYYMMDD (UTC); publishedAt is Unix seconds
         upload_date = video_info.get('upload_date', '')
@@ -625,10 +682,9 @@ class YouTubeToR2:
             video_info.get('description', ''),
             video_info.get('duration', 0),
             published_at,
-            youtube_id=youtube_id,
         )
 
-    def process_video(self, youtube_id, resume=True, skip_cloud_run=False, force_cloud_run=False, local_video_path=None, cookies_from_browser=None, d1_client=None):
+    def process_video(self, youtube_id, resume=True, skip_cloud_run=False, force_cloud_run=False, local_video_path=None, cookies_from_browser=None, d1_client=None, channels_client=None, title=None, description=None):
         """Download video, extract audio, and upload all assets."""
         # Initialize state management
         state = ProcessingState(youtube_id)
@@ -643,7 +699,7 @@ class YouTubeToR2:
         else:
             # A live stream already has a row from when it was scheduled; the
             # recording belongs to that row, not a new one.
-            existing = find_video_by_youtube_id(d1_client, youtube_id) if d1_client else None
+            existing = find_video_by_youtube_id(channels_client, youtube_id) if channels_client else None
             if existing:
                 video_cuid = existing
                 logger.info(f"Using existing platform-videos row {video_cuid} for {youtube_id}")
@@ -651,6 +707,7 @@ class YouTubeToR2:
                 video_cuid = str(cuid_generator.generate())
                 logger.info(f"Generated CUID: {video_cuid}")
             state.set_cuid(video_cuid)
+        self.row_id = video_cuid
 
         with tempfile.TemporaryDirectory() as temp_dir:
             try:
@@ -662,8 +719,8 @@ class YouTubeToR2:
                         if not os.path.exists(local_video_path):
                             raise FileNotFoundError(f"Local video file not found: {local_video_path}")
 
-                        # Fetch metadata from YouTube
-                        video_info = self.fetch_metadata_only(youtube_id, cookies_from_browser=cookies_from_browser)
+                        # No YouTube call: the scheduled row and the file itself say what this is
+                        video_info = self.local_video_info(youtube_id, local_video_path, d1_client, title, description)
 
                         # Copy local file to temp directory and ensure MKV format
                         import shutil
@@ -709,10 +766,23 @@ class YouTubeToR2:
 
                 # Download thumbnail
                 if not state.is_step_completed('thumbnail_downloaded'):
-                    thumbnail_path = self.download_thumbnail(video_info, temp_dir)
-                    if thumbnail_path:
-                        state.set_artifact('thumbnail_path', thumbnail_path)
-                        state.mark_step_completed('thumbnail_downloaded')
+                    if local_video_path and not video_info.get('thumbnails'):
+                        # A recording has no YouTube thumbnail to fetch; keep one already uploaded (the scheduled
+                        # stream's), otherwise take a frame.
+                        if self.has_object(f"videos/{video_cuid}/thumbnail.webp"):
+                            logger.info("thumbnail.webp already exists in the content bucket; keeping it")
+                            thumbnail_path = None
+                            state.mark_step_completed('thumbnail_downloaded')
+                            state.mark_step_completed('thumbnail_webp_uploaded_content')
+                        else:
+                            thumbnail_path = self.thumbnail_from_frame(video_path, temp_dir, video_info.get('duration', 0))
+                            if thumbnail_path:
+                                state.mark_step_completed('thumbnail_downloaded')
+                    else:
+                        thumbnail_path = self.download_thumbnail(video_info, temp_dir)
+                        if thumbnail_path:
+                            state.set_artifact('thumbnail_path', thumbnail_path)
+                            state.mark_step_completed('thumbnail_downloaded')
                 else:
                     logger.info("Skipping thumbnail download - already completed")
                     thumbnail_path = None
@@ -778,7 +848,7 @@ class YouTubeToR2:
                     operation_name = state.get_artifact('cloud_run_operation')
 
                 # Create the platform-videos row, then tell the website
-                row = self.build_video_row(video_cuid, youtube_id, video_info)
+                row = self.build_video_row(video_cuid, video_info)
                 sql_insert = insert_video_sql(row)
                 if d1_client is None:
                     logger.info("Skipping D1 write as requested; apply the SQL below yourself")
@@ -787,6 +857,9 @@ class YouTubeToR2:
                     state.mark_step_completed('d1_written')
                 else:
                     logger.info("Skipping D1 write - already completed")
+
+                if channels_client is not None and state.is_step_completed('d1_written'):
+                    map_youtube_channel(channels_client, video_cuid, youtube_id)
 
                 if d1_client is not None and state.is_step_completed('d1_written') and not state.is_step_completed('cache_invalidated'):
                     if invalidate_cache([f"videos:{video_cuid}"]):
@@ -832,6 +905,8 @@ def main():
     parser.add_argument('--force-transcode', '--force-transcode', action='store_true', help='Force transcode job trigger even if already completed')
     parser.add_argument('--skip-d1', action='store_true',
                         help='Do not create the platform-videos row (or invalidate the website cache); only print the SQL')
+    parser.add_argument('--title', help='Title for a --local-video import that has no platform-videos row yet')
+    parser.add_argument('--description-file', help='Plain-text description for a --local-video import that has no row yet')
     parser.add_argument('--local-video', help='Path to local video file (skip YouTube download, fetch metadata only)')
     parser.add_argument('--cookies-from-browser', choices=['chrome', 'firefox', 'safari', 'edge', 'opera', 'brave', 'chromium', 'vivaldi'],
                         help='Browser to extract cookies from (overrides YOUTUBE_COOKIES_BROWSER env var)')
@@ -898,8 +973,10 @@ def main():
 
     # D1 (platform-videos) credentials, unless only printing the SQL
     d1_client = None
+    channels_client = None
     if not args.skip_d1:
         d1_client = D1Client.from_env()
+        channels_client = D1Client.from_env(VIDEO_CHANNELS_DATABASE_ID)
         if d1_client is None:
             missing_vars.extend(v for v in ('CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN') if not os.environ.get(v))
         if not os.environ.get('CACHE_INVALIDATION_TOKEN'):
@@ -925,7 +1002,10 @@ def main():
             force_cloud_run=args.force_transcode,
             local_video_path=args.local_video,
             cookies_from_browser=args.cookies_from_browser,
-            d1_client=d1_client
+            d1_client=d1_client,
+            channels_client=channels_client,
+            title=args.title,
+            description=Path(args.description_file).read_text() if args.description_file else None
         )
 
         print(f"\nSuccess!")

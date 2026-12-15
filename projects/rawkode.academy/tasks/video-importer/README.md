@@ -89,10 +89,10 @@ direnv allow
 
 ```bash
 # Secrets from 1Password via env.cue
-cuenv exec -e production -- uv run python youtube_to_r2.py YOUTUBE_VIDEO_ID
+cuenv task import -e production -- YOUTUBE_VIDEO_ID
 
 # Upload only; print the SQL instead of writing D1
-cuenv exec -e production -- uv run python youtube_to_r2.py YOUTUBE_VIDEO_ID --skip-d1
+cuenv task import -e production -- YOUTUBE_VIDEO_ID --skip-d1
 
 # Unit tests (standard library only)
 python -I -m unittest discover -s . -p 'test_*.py'
