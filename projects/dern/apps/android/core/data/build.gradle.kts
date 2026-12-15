@@ -37,7 +37,8 @@ kotlin {
 
 // The real-core tests load the host build of dern-mobile through JNA. Every
 // scripts/android.sh run leaves it in the Cargo target directory, next to
-// the bindings it generated, so the two always come from the same sources.
+// the bindings it generated, so the two always come from the same sources,
+// with the enrolled_keyring example the session tests unlock offline.
 val dernTargetDirectory: File = providers.environmentVariable("CARGO_TARGET_DIR").orNull
     ?.let(::File)
     ?: rootDir.resolve("../../target")
@@ -54,6 +55,10 @@ tasks.withType<Test>().configureEach {
     systemProperty(
         "uniffi.component.dern_mobile.libraryOverride",
         dernTargetDirectory.resolve("debug/$hostLibraryName").canonicalPath,
+    )
+    systemProperty(
+        "dern.enrolledKeyring",
+        dernTargetDirectory.resolve("debug/examples/enrolled_keyring").canonicalPath,
     )
 }
 

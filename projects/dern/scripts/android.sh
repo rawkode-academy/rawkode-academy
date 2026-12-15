@@ -18,7 +18,7 @@
 # gitignored; without the bindings :platform compiles its stub sources.
 # Every run also builds the host library into $CARGO_TARGET_DIR/debug,
 # which :core:data's Robolectric tests load through JNA to run against the
-# real core.
+# real core, and the enrolled_keyring example those tests unlock offline.
 # Needs cargo-ndk and an NDK (ANDROID_NDK_HOME, or the newest under the SDK),
 # except with --bindings-only.
 set -euo pipefail
@@ -52,7 +52,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '2,23p' "$0"
+      sed -n '2,24p' "$0"
       exit 0
       ;;
     *)
@@ -74,11 +74,13 @@ generate_bindings() {
 }
 
 # Builds dern-mobile for this machine (debug) and prints the library's path.
-# :core:data's real-core tests load it through JNA.
+# :core:data's real-core tests load it through JNA, and run the
+# enrolled_keyring example to get a device that unlocks without a PDS.
 build_host_library() {
   (
     cd "$repo_root"
     cargo build -p dern-mobile --features bindgen --lib >&2
+    cargo build -p dern-mobile --example enrolled_keyring >&2
   )
   if [[ "$(uname -s)" == "Darwin" ]]; then
     echo "$target_dir/debug/libdern_mobile.dylib"
