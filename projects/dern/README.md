@@ -462,23 +462,24 @@ cuenv task android                              # both, plus the signing-pin and
 
 Without the generated bindings, `:platform` compiles its stub sources.
 
-Google Play gets the native app. The manual `playRelease` workflow runs
-`scripts/publish-play.sh`. It builds `dern-mobile` with the release profile
+Google Play gets the native app. The `playRelease` workflow runs
+`scripts/publish-play.sh` on every push to `main` that touches the app and
+publishes to the beta track; a manual run picks the track and status. It builds `dern-mobile` with the release profile
 for `arm64-v8a` and `armeabi-v7a` and runs `./gradlew :app:bundleRelease`. It
 checks the bundle with `scripts/android-verify-bundle.sh`: every ABI has
 `libdern_mobile.so`, every library uses 16 KB pages, the permissions and
 backup and cleartext settings are right, the real bindings are compiled in,
-the `versionCode` is above `DERN_VERSION_CODE_FLOOR`, and the bundle is signed
-with the upload key (`ANDROID_UPLOAD_CERT_SHA256`). Then
-`scripts/publish-play.mjs` uploads it. The uploader refuses a `versionCode`
-that is not above the highest one Play has seen. With `--validate-only` (the
-workflow's default `mode`), it validates the Play edit and deletes it without
-committing.
+and the bundle is signed by exactly the upload key, whose certificate it reads
+from the upload keystore. Then `scripts/publish-play.mjs` uploads it. The
+uploader refuses a `versionCode` that is not above the highest one Play has
+seen. The `versionCode` is the workflow's run number plus 100, which continues
+from the Flutter releases. With `mode: validate-only` (manual runs only), it
+validates the Play edit and deletes it without committing.
 
 ```sh
 scripts/android.sh --release --abis arm64-v8a,armeabi-v7a
 (cd apps/android && ./gradlew -Pdern.buildNumber=<n> :app:bundleRelease)   # local release builds fall back to the debug key
-DERN_VERSION_CODE_FLOOR=<n> ANDROID_UPLOAD_CERT_SHA256=<fingerprint> \
+DERN_KEYSTORE_PATH=<upload.jks> DERN_KEYSTORE_PASSWORD=<password> DERN_KEY_ALIAS=<alias> \
   scripts/android-verify-bundle.sh apps/android/app/build/outputs/bundle/release/app-release.aab
 ```
 

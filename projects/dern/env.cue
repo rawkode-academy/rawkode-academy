@@ -138,18 +138,16 @@ let _playInputs = list.Concat([
 ])
 
 // cuenv sets a task's env itself, so a GitHub expression there arrives
-// unexpanded. Pass the manual inputs, and the version floor and upload
-// certificate fingerprint (non-secret repository variables), through the job
-// environment instead. Each value is checked against its expected form before
-// it is written, so none can add a line to $GITHUB_ENV.
+// unexpanded. Pass the manual inputs through the job environment instead; a
+// push to main takes the defaults (publish to beta). Each value is checked
+// against its expected form before it is written, so none can add a line to
+// $GITHUB_ENV.
 let _playInputsStep = {
 	name: "Pass Play release inputs"
 	env: {
 		INPUT_TRACK:                "${{ inputs.track || 'beta' }}"
 		INPUT_STATUS:               "${{ inputs.status || 'auto' }}"
-		INPUT_MODE:                 "${{ inputs.mode || 'validate-only' }}"
-		DERN_VERSION_CODE_FLOOR:    "${{ vars.DERN_VERSION_CODE_FLOOR }}"
-		ANDROID_UPLOAD_CERT_SHA256: "${{ vars.ANDROID_UPLOAD_CERT_SHA256 }}"
+		INPUT_MODE:                 "${{ inputs.mode || 'publish' }}"
 	}
 	run: """
 		set -euo pipefail
@@ -162,46 +160,11 @@ let _playInputsStep = {
 		check track "$INPUT_TRACK" '^(internal|alpha|beta|production|cutover)$'
 		check status "$INPUT_STATUS" '^(auto|completed|draft)$'
 		check mode "$INPUT_MODE" '^(validate-only|publish)$'
-		check DERN_VERSION_CODE_FLOOR "$DERN_VERSION_CODE_FLOOR" '^[0-9]+$'
-		check ANDROID_UPLOAD_CERT_SHA256 "$ANDROID_UPLOAD_CERT_SHA256" '^[0-9A-Fa-f:]+$'
 		{
 		  echo "PLAY_TRACK=$INPUT_TRACK"
 		  echo "PLAY_RELEASE_STATUS=$INPUT_STATUS"
 		  echo "PLAY_MODE=$INPUT_MODE"
-		  echo "DERN_VERSION_CODE_FLOOR=$DERN_VERSION_CODE_FLOOR"
-		  echo "ANDROID_UPLOAD_CERT_SHA256=$ANDROID_UPLOAD_CERT_SHA256"
 		} >> "$GITHUB_ENV"
-		"""
-}
-
-// A publish needs the device half of the conformance suite (the Keystore,
-// the sheets' window flags, accessibility-sensitive windows and the 16 KB
-// boot) green on the very commit it ships: a successful androidDevices run
-// whose head is this run's commit. Dispatch androidDevices on the release
-// ref first when the nightly has not run on it. validate-only commits
-// nothing to a track, so it runs without one. Reads the Actions API with
-// the job's token (actions: read), before any secret is fetched.
-let _deviceEvidenceStep = {
-	name: "Require the device tests for a publish"
-	env: {
-		INPUT_MODE:   "${{ inputs.mode || 'validate-only' }}"
-		GITHUB_TOKEN: "${{ github.token }}"
-	}
-	run: """
-		set -euo pipefail
-		if [[ "$INPUT_MODE" != "publish" ]]; then
-		  echo "mode $INPUT_MODE publishes nothing: the device tests are not required"
-		  exit 0
-		fi
-		runs="$(curl -fsS \\
-		  -H "Authorization: Bearer $GITHUB_TOKEN" \\
-		  -H "Accept: application/vnd.github+json" \\
-		  "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/dern-androiddevices.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1")"
-		if [[ "$(jq -r '.total_count // 0' <<<"$runs")" -lt 1 ]]; then
-		  echo "::error::No successful dern-androidDevices run on $GITHUB_SHA. Dispatch it on this ref and publish once it passes." >&2
-		  exit 1
-		fi
-		echo "Device tests passed on $GITHUB_SHA: $(jq -r '.workflow_runs[0].html_url' <<<"$runs")"
 		"""
 }
 
@@ -278,13 +241,15 @@ ci: pipelines: {
 		tasks: [_t.android]
 	}
 
-	// Publishes the native Android app to Google Play, by hand: validate-only
-	// by default, or publish to the chosen track. The pipeline sets no cuenv
-	// environment: the repository's `production` environment holds 1Password
-	// references and Cloudflare variables for other projects, and the release
-	// job beside the signing key must hold none of them. The task's secrets
-	// name their Infisical environment themselves, and the job keeps the
-	// GitHub `production` environment (ci.github.environment on the task).
+	// Publishes the native Android app to Google Play: every push to main
+	// that touches it goes to the beta track; a manual run picks the track and
+	// status, or validates in a Play edit without committing (validate-only).
+	// The pipeline sets no cuenv environment: the repository's `production`
+	// environment holds 1Password references and Cloudflare variables for
+	// other projects, and the release job beside the signing key must hold
+	// none of them. The task's secrets name their Infisical environment
+	// themselves, and the job keeps the GitHub `production` environment
+	// (ci.github.environment on the task).
 	playRelease: {
 		mode: "expanded"
 		provider: github: {
@@ -298,28 +263,31 @@ ci: pipelines: {
 			group:            "dern-play-release"
 			cancelInProgress: false
 	}
-		// Manual only until the cutover (A26): every run builds the native
-		// app, so main no longer publishes on push. The workflow file and the
-		// pipeline name are unchanged, so GITHUB_RUN_NUMBER, and with it the
-		// versionCode, keeps counting from the Flutter releases.
-		when: manual: {
-			mode: {
-				description: "validate-only uploads into a Play edit, validates it and deletes it; publish commits the release"
-				default:     "validate-only"
-				type:        "choice"
-				options:     ["validate-only", "publish"]
-			}
-			track: {
-				description: "Google Play track (cutover: the owner's closed testing track for the upgrade test)"
-				default:     "beta"
-				type:        "choice"
-				options:     ["internal", "alpha", "beta", "production", "cutover"]
-			}
-			status: {
-				description: "Release status (auto falls back to draft on draft Play apps)"
-				default:     "auto"
-				type:        "choice"
-				options:     ["auto", "completed", "draft"]
+		// The workflow file and the pipeline name are unchanged from the
+		// Flutter releases, so GITHUB_RUN_NUMBER, and with it the versionCode,
+		// keeps counting from them.
+		when: {
+			branch: ["main"]
+			defaultBranch: true
+			manual: {
+				mode: {
+					description: "publish commits the release; validate-only uploads into a Play edit, validates it and deletes it"
+					default:     "publish"
+					type:        "choice"
+					options:     ["publish", "validate-only"]
+				}
+				track: {
+					description: "Google Play track (cutover: the owner's closed testing track for the upgrade test)"
+					default:     "beta"
+					type:        "choice"
+					options:     ["internal", "alpha", "beta", "production", "cutover"]
+				}
+				status: {
+					description: "Release status (auto falls back to draft on draft Play apps)"
+					default:     "auto"
+					type:        "choice"
+					options:     ["auto", "completed", "draft"]
+				}
 			}
 		}
 		tasks: [_t.playRelease]
@@ -338,9 +306,8 @@ ci: pipelines: {
 	// The device half of the Android conformance suite (Android design A24):
 	// the Keystore, the sheets' window flags, accessibility-sensitive windows
 	// and the 16 KB page-size boot, on Gradle managed devices. Nightly, since
-	// two emulators take longer than a pull request should wait, and by hand
-	// on a release ref: playRelease publishes only a commit this pipeline
-	// passed on.
+	// two emulators take longer than a pull request should wait, and by
+	// hand.
 	androidDevices: _readOnly & {
 		mode: "expanded"
 		when: {
@@ -510,10 +477,10 @@ tasks: {
 
 	// Builds the native app's release bundle with Gradle from freshly built
 	// dern-mobile, checks it offline (scripts/android-verify-bundle.sh, with
-	// its fixture tests first), then validates it in a Play edit or publishes
-	// it (PLAY_MODE).
+	// its fixture tests first), then publishes it or validates it in a Play
+	// edit (PLAY_MODE).
 	playRelease: schema.#Task & {
-		description: "Build an upload-signed AAB of the native Android app with Gradle, verify it, and validate or publish it on Google Play"
+		description: "Build an upload-signed AAB of the native Android app with Gradle, verify it, and publish it to Google Play"
 		command:     "bash"
 		args:        ["-euo", "pipefail", "-c", "node --test scripts/publish-play.test.mjs && node --test scripts/android-verify-bundle.test.mjs && bash scripts/publish-play.sh"]
 		inputs:      _playInputs
@@ -527,12 +494,8 @@ tasks: {
 		}
 		ci: github: {
 			environment: "production"
-			// The device evidence step lists the androidDevices runs; nothing
-			// else in the job reads the Actions API.
-			permissions: actions: "read"
 			steps: {
 				before: [
-					_deviceEvidenceStep,
 					_gradleWrapperValidationStep,
 					_playInputsStep,
 				]

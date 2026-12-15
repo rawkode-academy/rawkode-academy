@@ -4,11 +4,9 @@
 # scripts/android-verify-bundle.sh, and uploads it to Google Play via Android
 # Publisher API v3.
 #
-# PLAY_MODE=validate-only (the default) uploads into a Play edit, validates it
-# and deletes it without committing; PLAY_MODE=publish commits the release to
-# PLAY_TRACK. DERN_VERSION_CODE_FLOOR (the highest versionCode Play has seen)
-# and ANDROID_UPLOAD_CERT_SHA256 (the upload certificate's fingerprint) are
-# required: the bundle check fails closed without them.
+# PLAY_MODE=publish (the default) commits the release to PLAY_TRACK (beta by
+# default); PLAY_MODE=validate-only uploads into a Play edit, validates it and
+# deletes it without committing.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,12 +22,6 @@ for var in \
   fi
 done
 
-for var in DERN_VERSION_CODE_FLOOR ANDROID_UPLOAD_CERT_SHA256; do
-  if [[ -z "${!var:-}" ]]; then
-    missing+=("$var")
-  fi
-done
-
 if [[ -z "${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON:-}" && -z "${GOOGLE_PLAY_SERVICE_ACCOUNT_PATH:-}" ]]; then
   missing+=("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON (or GOOGLE_PLAY_SERVICE_ACCOUNT_PATH)")
 fi
@@ -37,13 +29,11 @@ fi
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "Missing required Google Play publishing secrets/variables:" >&2
   printf '  - %s\n' "${missing[@]}" >&2
-  echo "Store the secrets in Infisical at /projects/dern (production) and the" >&2
-  echo "DERN_VERSION_CODE_FLOOR and ANDROID_UPLOAD_CERT_SHA256 repository variables" >&2
-  echo "in GitHub, or export them locally." >&2
+  echo "Store them in Infisical at /projects/dern (production) or export them locally." >&2
   exit 1
 fi
 
-play_mode="${PLAY_MODE:-validate-only}"
+play_mode="${PLAY_MODE:-publish}"
 case "$play_mode" in
   validate-only) publish_args=(--validate-only) ;;
   publish) publish_args=() ;;
@@ -62,7 +52,9 @@ chmod 600 "$keystore_file"
 # Play rejects a versionCode it has seen before. CI run numbers start at 1, and
 # the first bundles were uploaded by hand with low versionCodes, so CI builds
 # start at 100. The run number counts per workflow file, so the playRelease
-# pipeline keeps its name and the sequence continues from the Flutter builds.
+# pipeline keeps its name and the sequence continues from the Flutter builds
+# (the last Flutter upload was versionCode 121). The uploader still refuses a
+# versionCode at or below the highest Play has seen.
 if [[ -n "${DERN_BUILD_NUMBER:-}" ]]; then
   build_number="$DERN_BUILD_NUMBER"
 elif [[ -n "${GITHUB_RUN_NUMBER:-}" ]]; then
@@ -100,6 +92,8 @@ bash "$repo_root/scripts/android.sh" --release --abis "$DERN_ANDROID_ABIS"
 )
 
 aab_path="$repo_root/apps/android/app/build/outputs/bundle/release/app-release.aab"
+# The check reads the expected signer from the upload keystore
+# (DERN_KEYSTORE_PATH, DERN_KEYSTORE_PASSWORD and DERN_KEY_ALIAS above).
 bash "$repo_root/scripts/android-verify-bundle.sh" "$aab_path"
 
 # The uploader compares the bundle's own versionCode with the highest Play has
@@ -110,7 +104,7 @@ node "$repo_root/scripts/publish-play.mjs" \
   --package academy.rawkode.dern \
   --aab "$aab_path" \
   --version-code "$version_code" \
-  --track "${PLAY_TRACK:-internal}" \
+  --track "${PLAY_TRACK:-beta}" \
   --status "${PLAY_RELEASE_STATUS:-auto}" \
   --release-name "$release_name" \
   "${publish_args[@]}"

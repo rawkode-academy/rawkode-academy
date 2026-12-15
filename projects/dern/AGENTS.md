@@ -78,9 +78,12 @@ by itself (`./gradlew pixelApi35DebugAndroidTest` and
 `-Pandroid.testInstrumentationRunnerArguments.expectedPageSize=4096` or
 `16384`, which the test requires); a new protection that
 only a device can show gets a test there and a row in the conformance map.
-`playRelease` runs only by hand. It builds the native app with
-`:app:bundleRelease`, checks it with `scripts/android-verify-bundle.sh`, and
-validates it on Play (`mode: validate-only`, the default) or publishes it.
+`playRelease` runs on every push to `main` that touches the app and by
+hand. It builds the native app with `:app:bundleRelease`, checks it with
+`scripts/android-verify-bundle.sh` (the expected signer comes from the upload
+keystore) and publishes it to the beta track; a manual run picks the track
+and status, or `mode: validate-only` to validate a Play edit without
+committing.
 The `android`, `androidDevices` and `playRelease` jobs first check the
 committed Gradle wrapper jar against Gradle's published checksums.
 Run the first three before every commit:
