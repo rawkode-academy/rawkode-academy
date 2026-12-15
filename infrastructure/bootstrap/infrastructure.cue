@@ -123,6 +123,7 @@ _permissionNames: {
 	dynamicURLRedirectsRead: "Dynamic URL Redirects Read"
 	secretsStoreRead: "Secrets Store Read"
 	d1Read: "D1 Read"
+	workersScriptsRead: "Workers Scripts Read"
 }
 
 // Permission group IDs by name, read from Cloudflare.
@@ -652,7 +653,7 @@ infrastructure: {
 		}
 
 		// What plans read Cloudflare with: every zone's records and settings,
-		// the zones' redirect rulesets, and the collector's analytics lake. R2 read is account-wide, so a
+		// the zones' redirect rulesets, Worker scripts (the DNS stack manages some), and the collector's analytics lake. R2 read is account-wide, so a
 		// plan can read every bucket's objects, the analytics events included.
 		read_only_token: account_token.#Resource & {
 			configuration: {
@@ -675,6 +676,7 @@ infrastructure: {
 						{id: _permissions.dynamicURLRedirectsRead},
 						{id: _permissions.secretsStoreRead},
 						{id: _permissions.d1Read},
+						{id: _permissions.workersScriptsRead},
 					]
 				}]
 			}
