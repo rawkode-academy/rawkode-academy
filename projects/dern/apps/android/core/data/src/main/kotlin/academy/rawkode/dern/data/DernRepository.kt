@@ -253,10 +253,21 @@ class DernRepository(
         }
     }
 
-    private suspend fun <T> signingIn(block: suspend () -> T): T = try {
-        block()
-    } finally {
-        signIn.signInEnded()
+    /**
+     * Runs an OAuth-bearing [block] and ends the sign-in whatever happens.
+     * When the launcher refused the sign-in page (not `https`), the
+     * operation fails with that refusal rather than Rust's cancellation.
+     */
+    private suspend fun <T> signingIn(block: suspend () -> T): T {
+        // A refusal left over from an earlier sign-in is not this one's.
+        signIn.takeRefusal()
+        return try {
+            block()
+        } catch (e: DernFailure) {
+            throw signIn.takeRefusal() ?: e
+        } finally {
+            signIn.signInEnded()
+        }
     }
 
     private fun signInListener(): SignInListener = object : SignInListener {

@@ -5,10 +5,13 @@ import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
+import academy.rawkode.dern.autofill.ChromeChannelStatus
 import academy.rawkode.dern.core.UnlockOrigin
 import android.net.Uri
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 // The services the repository and the screens need from the platform. :app
 // implements each one as a small adapter over the Kotlin in :platform, so
@@ -142,18 +145,52 @@ fun interface RecoveryCeremonies {
 interface SignInLauncher {
     /**
      * Opens [url] in a Custom Tab. Refuses anything but `https` with a
-     * host. Called from Rust's worker threads.
+     * host: a refused URL cancels the pending sign-in, and [takeRefusal]
+     * then names why. Called from Rust's worker threads.
      */
     fun open(url: String)
 
     /** The sign-in ended, whatever its outcome: stop the keep-alive and clear the pending URL. */
     fun signInEnded()
+
+    /**
+     * Why [open] last refused a sign-in page, once: the failure the user
+     * sees instead of the cancellation Rust reports. `null` when nothing
+     * was refused since the last call.
+     */
+    fun takeRefusal(): DernFailure? = null
+}
+
+/**
+ * The sign-in waiting for the user in the browser. The pending sign-in
+ * card and the shell banner show while [pendingSignInUrl] is set; the
+ * launcher publishes it and clears it when the sign-in ends or Dern locks.
+ */
+class SignInState {
+    private val pending = MutableStateFlow<String?>(null)
+
+    /** The page the user is signing in on, or `null` when no sign-in is pending. */
+    val pendingSignInUrl: StateFlow<String?> = pending.asStateFlow()
+
+    /** A sign-in is waiting on [url]. */
+    fun publish(url: String) {
+        pending.value = url
+    }
+
+    /** No sign-in is pending any more. */
+    fun clear() {
+        pending.value = null
+    }
 }
 
 /** A document's bytes, read through a stream that stops at the size cap. */
 class BoundedBytes(val displayName: String?, val bytes: ByteArray)
 
-/** The Storage Access Framework, for imports and exports. */
+/**
+ * The Storage Access Framework, for imports and exports. Exports go
+ * through [exportToDocument], which orders the steps and deletes the
+ * document when they do not all complete.
+ */
 interface DocumentIo {
     /**
      * Asks the user where to create [name]. Returns `null` when the user
@@ -161,14 +198,23 @@ interface DocumentIo {
      */
     suspend fun pickForCreate(name: String, mimeType: String, localOnly: Boolean): Uri?
 
-    /** Writes [bytes] to [uri], truncating whatever it held. */
+    /** Writes [bytes] to [uri], truncating whatever it held (mode `"wt"`). */
     suspend fun write(uri: Uri, bytes: ByteArray)
 
     /** Deletes a document this app just created, after a failed or abandoned export. */
     suspend fun delete(uri: Uri)
 
-    /** Asks the user for a document of one of [mimeTypes] and reads it, at most 50 MB. */
+    /**
+     * Asks the user for a document of one of [mimeTypes] and reads it. A
+     * document longer than [MAXIMUM_DOCUMENT_BYTES] is refused whatever
+     * size its provider reports. Returns `null` when the user cancels.
+     */
     suspend fun pickForOpen(mimeTypes: List<String>): BoundedBytes?
+
+    companion object {
+        /** The largest document Dern reads: 50 MB. */
+        const val MAXIMUM_DOCUMENT_BYTES: Int = 50 * 1024 * 1024
+    }
 }
 
 /** A contact the user picked from the system contacts. */
@@ -195,6 +241,27 @@ data class SystemContact(
 fun interface ContactPicker {
     /** Asks the user for a contact; `null` when the user cancels. */
     suspend fun pickContact(): SystemContact?
+}
+
+/** Whether this device offers autofill, and whether Dern is the service. */
+data class AutofillServiceStatus(val supported: Boolean, val enabled: Boolean)
+
+/** The system settings the Autofill & Passkeys card opens. */
+interface AutofillSettingsIntents {
+    /** Whether autofill is supported and Dern is the selected service. */
+    fun autofillStatus(): AutofillServiceStatus
+
+    /** Asks the system to make Dern the autofill service. `false` when nothing opened. */
+    fun requestSetAutofillService(): Boolean
+
+    /** Opens the passkey and password provider settings, else the autofill ones. */
+    fun openCredentialProviderSettings(): Boolean
+
+    /** The installed Chrome channels with a verified signing certificate, and their third-party autofill mode. */
+    fun chromeChannels(): List<ChromeChannelStatus>
+
+    /** Opens the autofill settings of the verified Chrome channel [packageName]. */
+    fun openChromeAutofillSettings(packageName: String): Boolean
 }
 
 /** The name the user gave this device. */
