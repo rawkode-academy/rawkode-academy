@@ -118,17 +118,17 @@ class RepositoryOnboardingServiceTest {
 
     @Test
     fun pairingTicketCopyIsSensitive() {
-        runBlocking { service().copyPairingTicket("dern-pair:example") }
+        runBlocking { service().copyPairingTicket("dernpair:example") }
 
-        assertEquals(listOf(SecretCopyKind.PAIRING_TICKET to "dern-pair:example"), clipboard.secrets)
+        assertEquals(listOf(SecretCopyKind.PAIRING_TICKET to "dernpair:example"), clipboard.secrets)
         assertTrue(clipboard.publics.isEmpty())
     }
 
     @Test
     fun theTicketsQrCodeIsTheMatrixRustEncoded() {
-        val qr = runBlocking { service().pairingTicketQr("dern-pair:example") }
+        val qr = runBlocking { service().pairingTicketQr("dernpair:example") }
 
-        assertEquals(listOf("dern-pair:example"), functions.encoded)
+        assertEquals(listOf("dernpair:example"), functions.encoded)
         assertEquals(2, qr.size)
         assertTrue(qr[0, 0])
         assertFalse(qr[1, 0])

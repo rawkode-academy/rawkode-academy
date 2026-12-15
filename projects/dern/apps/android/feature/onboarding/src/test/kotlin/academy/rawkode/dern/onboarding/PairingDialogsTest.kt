@@ -139,7 +139,7 @@ class PairingDialogsTest {
     fun theTicketDialogShowsTheQrCodeMasksTheTicketAndCopiesItAsASecret() {
         val service = FakeOnboardingService().apply {
             gate = CompletableDeferred()
-            ticketToShow = "dern-pair:example"
+            ticketToShow = "dernpair:example"
         }
         val viewModel = show(service)
         compose.runOnIdle {
@@ -152,10 +152,10 @@ class PairingDialogsTest {
         compose.onNodeWithTag(PairingDialogTags.TICKET).assertExists()
         compose.onNodeWithTag(PairingDialogTags.TICKET_QR).assertExists()
         // Masked until Reveal.
-        compose.onNodeWithText("dern-pair:example").assertDoesNotExist()
+        compose.onNodeWithText("dernpair:example").assertDoesNotExist()
         compose.onNodeWithText(COPY_TICKET_TEXT).performClick()
         compose.waitForIdle()
-        assertEquals(listOf("dern-pair:example"), service.copiedTickets)
+        assertEquals(listOf("dernpair:example"), service.copiedTickets)
 
         // Hide keeps the pairing going; the screen offers the ticket again.
         compose.onNodeWithText(HIDE_TICKET_TEXT).performClick()

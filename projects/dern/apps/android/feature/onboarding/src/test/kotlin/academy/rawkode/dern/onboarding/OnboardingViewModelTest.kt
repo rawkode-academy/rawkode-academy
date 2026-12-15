@@ -269,20 +269,20 @@ class OnboardingViewModelTest {
     @Test
     fun pairingShowsRustsTicketWithItsQrCodeAndCopiesItAsASecret() {
         service.gate = CompletableDeferred()
-        service.ticketToShow = "dern-pair:example"
+        service.ticketToShow = "dernpair:example"
         fill(OnboardingEvent.OpenPair)
         viewModel.onEvent(OnboardingEvent.Submit(secret("correct horse"), secret("correct horse")))
 
         val ticket = viewModel.state.value.pairingTicket
         assertNotNull(ticket)
-        assertEquals("dern-pair:example", ticket!!.text)
+        assertEquals("dernpair:example", ticket!!.text)
         assertNotNull(ticket.qr)
         assertTrue(viewModel.state.value.pairingTicketVisible)
-        assertFalse(ticket.toString().contains("dern-pair"))
+        assertFalse(ticket.toString().contains("dernpair"))
         assertNull(service.setUps.single().ticket)
 
         viewModel.onEvent(OnboardingEvent.CopyPairingTicket)
-        assertEquals(listOf("dern-pair:example"), service.copiedTickets)
+        assertEquals(listOf("dernpair:example"), service.copiedTickets)
 
         viewModel.onEvent(OnboardingEvent.HidePairingTicket)
         assertFalse(viewModel.state.value.pairingTicketVisible)

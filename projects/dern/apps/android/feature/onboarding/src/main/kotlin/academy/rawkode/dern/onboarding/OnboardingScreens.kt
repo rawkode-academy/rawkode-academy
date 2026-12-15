@@ -450,7 +450,7 @@ internal const val BACK_TEXT = "Back"
 internal const val HANDLE_LABEL = "Handle or DID"
 internal const val DEVICE_NAME_LABEL = "Device name"
 internal const val TICKET_LABEL = "Pairing ticket (optional)"
-internal const val TICKET_SUPPORTING_TEXT = "Starts with dern-pair:"
+internal const val TICKET_SUPPORTING_TEXT = "Starts with dernpair:"
 internal const val BACKUP_PASSKEY_TITLE = "Add a backup passkey (optional)"
 internal const val BACKUP_PASSKEY_SUBTITLE =
     "After verifying the first passkey, save another with a different provider or a security key. " +

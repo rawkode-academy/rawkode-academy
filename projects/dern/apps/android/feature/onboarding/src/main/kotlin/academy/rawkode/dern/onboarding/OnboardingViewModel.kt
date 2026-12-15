@@ -55,7 +55,7 @@ data class SetUpForm(
     val route: OnboardingRoute,
     val handle: String = "",
     val deviceName: String = "",
-    /** The other device's `dern-pair:` ticket; empty asks Rust for one to show instead. */
+    /** The other device's `dernpair:` ticket; empty asks Rust for one to show instead. */
     val ticket: String = "",
     /** Create only: enrol a second passkey, so either one can recover the account. */
     val backupPasskey: Boolean = false,
