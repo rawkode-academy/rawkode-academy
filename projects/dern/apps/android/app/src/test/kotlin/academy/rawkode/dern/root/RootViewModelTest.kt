@@ -235,6 +235,66 @@ class RootViewModelTest {
     }
 
     @Test
+    fun aRepositoryReportOfAnExpiredSignInShowsTheBannerAndSigningInAgainKeepsTheRoot() {
+        source.status = DeviceStatus.UNLOCKED
+        val root = rootViewModel()
+        idle()
+        val session = root.session!!
+        val probe = ProbeViewModel.of(session)
+        val readsBefore = source.statusReads
+
+        source.expiries.tryEmit(lock.lockEpoch.value)
+        idle()
+        assertTrue(session.sessionExpired)
+
+        root.signInAgain()
+        idle()
+
+        assertEquals(1, source.reauthorizations)
+        assertFalse("success hides the banner", session.sessionExpired)
+        assertSame("the root never changed", session, (root.state.value.root as Root.Unlocked).session)
+        assertTrue(session.isActive)
+        assertFalse("the session's state was kept", probe.cleared)
+        assertEquals("no status read, no new graph", readsBefore, source.statusReads)
+    }
+
+    @Test
+    fun aFailedSignInKeepsTheBannerAndSaysWhy() {
+        source.status = DeviceStatus.UNLOCKED
+        val root = rootViewModel()
+        idle()
+        val session = root.session!!
+        root.onSessionExpired()
+        source.reauthorizeFailure = DernFailure.Failed("The sign-in was cancelled.")
+
+        root.signInAgain()
+        idle()
+
+        assertTrue(session.sessionExpired)
+        assertEquals("The sign-in was cancelled.", session.signInMessage)
+        assertFalse(session.signingIn)
+        assertSame(session, (root.state.value.root as Root.Unlocked).session)
+    }
+
+    @Test
+    fun anExpiryFromBeforeTheLastLockShowsNothing() {
+        source.status = DeviceStatus.UNLOCKED
+        val root = rootViewModel()
+        idle()
+        val staleEpoch = lock.lockEpoch.value
+        lock.lockNow(academy.rawkode.dern.core.LockReason.EXPLICIT)
+        idle()
+        root.refresh()
+        idle()
+        val session = root.session!!
+
+        source.expiries.tryEmit(staleEpoch)
+        idle()
+
+        assertFalse(session.sessionExpired)
+    }
+
+    @Test
     fun clearingTheRootEndsTheSession() {
         source.status = DeviceStatus.UNLOCKED
         val root = rootViewModel()

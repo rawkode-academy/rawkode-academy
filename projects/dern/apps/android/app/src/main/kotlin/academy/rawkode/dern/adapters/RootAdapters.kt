@@ -5,11 +5,14 @@ import academy.rawkode.dern.OAuthKeepAliveService
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.SensitiveClipboard
+import academy.rawkode.dern.data.SignInState
+import academy.rawkode.dern.root.PendingSignIn
 import academy.rawkode.dern.root.RootSource
 import academy.rawkode.dern.root.SessionUpkeep
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 
 /**
@@ -44,6 +47,27 @@ class RepositoryRootSource(
     override suspend fun activeAccountDid(): String = repository.account().did
 
     override suspend fun switchAccount(did: String): String = repository.switchAccount(did).did
+
+    override val sessionExpiries: Flow<Long> = repository.sessionExpiries
+
+    override suspend fun reauthorize() {
+        repository.reauthorize()
+    }
+}
+
+/** [PendingSignIn] over the repository and the Custom Tabs launcher. */
+class RepositoryPendingSignIn(
+    private val repository: DernRepository,
+    private val launcher: CustomTabsSignInLauncher,
+    override val state: SignInState,
+) : PendingSignIn {
+    override fun reopen() = launcher.reopen()
+
+    override suspend fun cancel() = repository.cancelPendingOauth()
+
+    override suspend fun submitCallback(callbackUrl: String) {
+        repository.submitOauthCallback(callbackUrl)
+    }
 }
 
 /**

@@ -1,6 +1,7 @@
 package academy.rawkode.dern.root
 
 import academy.rawkode.dern.ui.navigation.DernRoute
+import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
 import academy.rawkode.dern.ui.secure.SessionActivity
@@ -61,6 +62,10 @@ fun DernRoot(
     onboarding: (@Composable () -> Unit)? = null,
     lockScreen: @Composable (Modifier) -> Unit = { Box(it.fillMaxSize()) },
     routeContent: RouteContent = { route, _ -> PlaceholderRouteScreen(route) },
+    onSignInAgain: (() -> Unit)? = null,
+    onSwitchAccount: (String) -> Unit = {},
+    settings: SettingsDependencies? = null,
+    pendingSignIn: @Composable () -> Unit = {},
 ) {
     val shielded = windowShielded || state.epoch != lockEpoch || state.root is Root.Loading
     DernTheme(appearance) {
@@ -81,11 +86,16 @@ fun DernRoot(
                         }
                         Root.Locked -> lockScreen(Modifier.testTag(RootTags.LOCK_SCREEN))
                         is Root.Unlocked -> SessionScope(root.session) {
+                            val actions = ShellActions(onLock, onSignInAgain, onSwitchAccount)
                             UnlockedShell(
                                 session = root.session,
                                 onLock = onLock,
+                                onSignInAgain = onSignInAgain,
                                 banner = clipboardBanner,
-                                routeContent = routeContent,
+                                pendingSignIn = pendingSignIn,
+                                routeContent = { route, session ->
+                                    SessionRouteScreen(route, session, settings, actions, routeContent)
+                                },
                             )
                         }
                     }

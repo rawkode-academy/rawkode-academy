@@ -37,6 +37,12 @@ class SessionHolder(val epoch: Long, val did: String) : ViewModelStoreOwner {
      */
     var sessionExpired: Boolean by mutableStateOf(false)
 
+    /** True while signing in again runs. */
+    var signingIn: Boolean by mutableStateOf(false)
+
+    /** Why signing in again failed, until the shell showed it. */
+    var signInMessage: String? by mutableStateOf(null)
+
     /**
      * Ends the session: clears every session ViewModel (each drops its
      * decrypted state in `onCleared`) and empties the back stack. Main

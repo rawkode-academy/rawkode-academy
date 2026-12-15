@@ -11,6 +11,7 @@ import academy.rawkode.dern.root.OnboardingDependencies
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootViewModel
 import academy.rawkode.dern.signin.PendingSignInCard
+import academy.rawkode.dern.root.ShellPendingSignInCard
 import academy.rawkode.dern.ui.secure.SessionActivity
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.ui.secure.hardenView
@@ -81,6 +82,8 @@ class MainActivity : FragmentActivity() {
         val storedAppearance = dependencies.appearance
         val onboarding = dependencies.onboarding
         val unlock = dependencies.unlockSource
+        val settings = dependencies.settings
+        val pendingSignIn = dependencies.pendingSignIn
         setContent {
             // Collected whatever the lifecycle: the first frame after a
             // return to the foreground must already show a lock that
@@ -105,6 +108,10 @@ class MainActivity : FragmentActivity() {
                     LockRoute(source = unlock, onUnlocked = rootViewModel::refresh, modifier = modifier)
                 },
                 routeContent = { route, session -> FeatureRouteScreen(route, session, dependencies) },
+                onSignInAgain = rootViewModel::signInAgain,
+                onSwitchAccount = { did -> rootViewModel.switchAccount(did) },
+                settings = settings,
+                pendingSignIn = { if (pendingSignIn != null) ShellPendingSignInCard(pendingSignIn) },
             )
         }
         val content = findViewById<ViewGroup>(android.R.id.content)

@@ -10,9 +10,11 @@ import academy.rawkode.dern.onboarding.OnboardingService
 import academy.rawkode.dern.feature.lock.UnlockSource
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
 import academy.rawkode.dern.feature.generator.GeneratorDependencies
+import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.data.SessionActivity
 import android.content.Context
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -29,6 +31,34 @@ interface RootSource {
 
     /** Makes [did] the active account; returns the DID now active. */
     suspend fun switchAccount(did: String): String
+
+    /**
+     * The lock epoch of every repository call that failed because the
+     * stored sign-in expired. The vaults stay open; the shell offers to
+     * sign in again.
+     */
+    val sessionExpiries: Flow<Long>
+
+    /** Signs the active account in again in the browser (Rust's `reauthorize`); the keyring stays unlocked. */
+    suspend fun reauthorize()
+}
+
+/**
+ * The sign-in waiting in the browser, for the pending sign-in card: open
+ * the page again, cancel it, or hand Rust the address the browser ended on.
+ */
+interface PendingSignIn {
+    /** The sign-in page waiting, if any. */
+    val state: SignInState
+
+    /** Opens the waiting sign-in page again. */
+    fun reopen()
+
+    /** Cancels the waiting sign-in. */
+    suspend fun cancel()
+
+    /** Hands Rust the address the browser ended on; Rust validates it. */
+    suspend fun submitCallback(callbackUrl: String)
 }
 
 /** The session upkeep the main activity runs on the platform's behalf. */
@@ -98,6 +128,14 @@ interface RootDependencies {
 
     /** What the generator tab needs; `null` shows its placeholder. */
     val generator: GeneratorDependencies?
+        get() = null
+
+    /** What the settings screens need; `null` shows placeholders. */
+    val settings: SettingsDependencies?
+        get() = null
+
+    /** The pending sign-in card's actions; `null` hides the card. */
+    val pendingSignIn: PendingSignIn?
         get() = null
 
     /** An application that supplies its own dependencies, as tests do. */

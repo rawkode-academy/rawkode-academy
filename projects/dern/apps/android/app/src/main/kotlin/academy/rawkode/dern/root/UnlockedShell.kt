@@ -1,5 +1,11 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.settings.AccountSecurityScreen
+import academy.rawkode.dern.signin.PendingSignInCard
+import academy.rawkode.dern.settings.AppearanceScreen
+import academy.rawkode.dern.settings.SettingsDependencies
+import academy.rawkode.dern.settings.SettingsHubScreen
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.navigation.DernTab
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
@@ -28,7 +34,9 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -37,6 +45,8 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.ui.NavDisplay
 import androidx.compose.foundation.layout.Row
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 /** The content description of the app bar's lock button. */
 const val LOCK_ACTION_LABEL = "Lock"
@@ -48,10 +58,22 @@ const val BACK_ACTION_LABEL = "Back"
 const val SESSION_EXPIRED_TEXT = "Your sign-in expired. Sign in again to sync."
 
 /**
+ * What the unlocked shell's screens call on the root: locking, signing in
+ * again, switching account. Each goes through [RootViewModel], which ends
+ * the session before a switch and never changes the root for a sign-in.
+ */
+data class ShellActions(
+    val onLock: () -> Unit,
+    val onSignInAgain: (() -> Unit)? = null,
+    val onSwitchAccount: (String) -> Unit = {},
+)
+
+/**
  * The unlocked app's frame: the tabs (a bottom bar on phones, a rail on
  * wide screens), the app bar with Back and Lock, the [banner] slot (the
- * clipboard countdown), the session-expired banner slot, the snackbar host,
- * and the session back stack, whose entries [routeContent] draws.
+ * clipboard countdown), the session-expired banner, the [pendingSignIn]
+ * slot, the snackbar host, and the session back stack drawn by
+ * [routeContent].
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -60,9 +82,17 @@ internal fun UnlockedShell(
     onLock: () -> Unit,
     onSignInAgain: (() -> Unit)? = null,
     banner: @Composable () -> Unit = {},
+    pendingSignIn: @Composable () -> Unit = {},
     routeContent: RouteContent = { route, _ -> PlaceholderRouteScreen(route) },
 ) {
     val snackbars = remember(session) { SnackbarHostState() }
+    val failure = session.signInMessage
+    LaunchedEffect(session, failure) {
+        if (failure != null) {
+            snackbars.showSnackbar(failure)
+            session.signInMessage = null
+        }
+    }
     val currentTab = DernTab.of(session.backStack.firstOrNull())
     NavigationSuiteScaffold(
         modifier = Modifier.testTag(RootTags.UNLOCKED),
@@ -100,8 +130,9 @@ internal fun UnlockedShell(
             Column(Modifier.padding(padding).fillMaxSize()) {
                 banner()
                 if (session.sessionExpired) {
-                    SessionExpiredBanner(onSignInAgain)
+                    SessionExpiredBanner(if (session.signingIn) null else onSignInAgain)
                 }
+                pendingSignIn()
                 CompositionLocalProvider(LocalSnackbarHostState provides snackbars) {
                     NavDisplay(
                         backStack = session.backStack,
@@ -140,6 +171,39 @@ internal fun SessionExpiredBanner(onSignInAgain: (() -> Unit)?) {
     }
 }
 
+/**
+ * The screen for [route] with the settings screens wired over [settings];
+ * every other route is [routeContent]'s. Settings panes open on the session
+ * back stack; on a wide screen the hub draws them beside its list.
+ */
+@Composable
+internal fun SessionRouteScreen(
+    route: DernRoute,
+    session: SessionHolder,
+    settings: SettingsDependencies?,
+    actions: ShellActions,
+    routeContent: RouteContent,
+) {
+    if (settings == null) return routeContent(route, session)
+    val pane: @Composable (DernRoute) -> Unit = { paneRoute ->
+        when (paneRoute) {
+            DernRoute.Appearance -> AppearanceScreen(settings)
+            DernRoute.AccountSecurity -> AccountSecurityScreen(
+                dependencies = settings,
+                onSwitchAccount = actions.onSwitchAccount,
+                onSignInAgain = { actions.onSignInAgain?.invoke() },
+                onOpenPurge = { session.open(DernRoute.PdsPurge) },
+            )
+            else -> routeContent(paneRoute, session)
+        }
+    }
+    when (route) {
+        DernRoute.Settings -> SettingsHubScreen(settings, onOpen = session::open, paneContent = pane)
+        DernRoute.Appearance, DernRoute.AccountSecurity -> pane(route)
+        else -> routeContent(route, session)
+    }
+}
+
 private val DernTab.icon: ImageVector
     get() = when (this) {
         DernTab.Vaults -> Icons.Filled.Home
@@ -147,3 +211,31 @@ private val DernTab.icon: ImageVector
         DernTab.Generator -> Icons.Filled.Build
         DernTab.Settings -> Icons.Filled.Settings
     }
+
+/**
+ * The pending sign-in card while signing in again: open the page again,
+ * cancel, or paste the address the browser ended on. Rust validates the
+ * address; a refusal reaches the waiting sign-in, which reports it.
+ */
+@Composable
+fun ShellPendingSignInCard(pendingSignIn: PendingSignIn) {
+    val scope = rememberCoroutineScope()
+    PendingSignInCard(
+        state = pendingSignIn.state,
+        onReopen = pendingSignIn::reopen,
+        onCancel = { scope.launch { ignoringFailure { pendingSignIn.cancel() } } },
+        onSubmitCallback = { url -> scope.launch { ignoringFailure { pendingSignIn.submitCallback(url) } } },
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    )
+}
+
+private suspend fun ignoringFailure(block: suspend () -> Unit) {
+    try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: DernFailure) {
+        // The waiting reauthorize call fails with Rust's reason, and the
+        // shell shows that.
+    }
+}

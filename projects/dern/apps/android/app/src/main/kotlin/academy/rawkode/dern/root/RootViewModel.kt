@@ -70,6 +70,9 @@ class RootViewModel(
         viewModelScope.launch {
             lock.lockEpoch.collect(::onEpoch)
         }
+        viewModelScope.launch {
+            source.sessionExpiries.collect(::onSessionExpired)
+        }
         refresh()
     }
 
@@ -123,9 +126,38 @@ class RootViewModel(
         }
     }
 
-    /** A repository call failed with [DernFailure.SessionExpired]: show the banner, keep the root. */
-    fun onSessionExpired() {
-        session?.sessionExpired = true
+    /**
+     * A repository call started in lock epoch [epoch] failed with
+     * [DernFailure.SessionExpired]: show the banner, keep the root. A
+     * failure from before the last lock belongs to a session that is gone.
+     */
+    fun onSessionExpired(epoch: Long = lock.lockEpoch.value) {
+        val current = session ?: return
+        if (current.isActive && current.epoch == epoch) current.sessionExpired = true
+    }
+
+    /**
+     * Signs the active account in again from the banner or Account &
+     * Security. The keyring stays unlocked and the root does not change;
+     * success hides the banner, and a failure shows in the session.
+     */
+    fun signInAgain() {
+        val current = session ?: return
+        if (!current.isActive || current.signingIn) return
+        current.signingIn = true
+        current.signInMessage = null
+        viewModelScope.launch {
+            try {
+                source.reauthorize()
+                current.sessionExpired = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DernFailure) {
+                if (current.isActive) current.signInMessage = e.userMessage
+            } finally {
+                current.signingIn = false
+            }
+        }
     }
 
     override fun onCleared() {

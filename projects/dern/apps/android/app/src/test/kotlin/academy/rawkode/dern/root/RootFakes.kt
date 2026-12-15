@@ -19,6 +19,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -98,6 +100,20 @@ class FakeRootSource(
         switches += did
         this.did = did
         return did
+    }
+
+    /** The repository's expired-sign-in reports, by lock epoch. */
+    val expiries = MutableSharedFlow<Long>(extraBufferCapacity = 8)
+
+    override val sessionExpiries: Flow<Long> = expiries
+
+    /** When set, the next sign-in fails with it. */
+    @Volatile var reauthorizeFailure: DernFailure? = null
+    @Volatile var reauthorizations = 0
+
+    override suspend fun reauthorize() {
+        reauthorizations++
+        reauthorizeFailure?.let { reauthorizeFailure = null; throw it }
     }
 }
 

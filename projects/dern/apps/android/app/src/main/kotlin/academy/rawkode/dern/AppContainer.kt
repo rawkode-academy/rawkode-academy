@@ -46,7 +46,15 @@ import academy.rawkode.dern.data.SignInState
 import academy.rawkode.dern.onboarding.OnboardingService
 import academy.rawkode.dern.onboarding.RepositoryOnboardingService
 import academy.rawkode.dern.root.OnboardingDependencies
+import academy.rawkode.dern.adapters.ContainerSettingsDependencies
+import academy.rawkode.dern.adapters.RepositoryPendingSignIn
+import academy.rawkode.dern.adapters.StoredAppearanceSettings
+import academy.rawkode.dern.data.KeyringProtection
+import academy.rawkode.dern.root.PendingSignIn
 import academy.rawkode.dern.root.RootDependencies
+import academy.rawkode.dern.settings.RepositoryAccountSecurity
+import academy.rawkode.dern.settings.RepositorySettingsHub
+import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.root.RootSource
 import academy.rawkode.dern.root.SessionUpkeep
 import academy.rawkode.dern.adapters.toDernAppearance
@@ -198,6 +206,25 @@ class AppContainer(application: DernApplication) : RootDependencies {
         // after the upgrade until the owner decides otherwise (open
         // question 6). WebsiteIcons.migrateLegacyOptIn is kept unwired.
     )
+
+    /** The settings screens' view of the repository, the protection helpers and the platform. */
+    override val settings: SettingsDependencies = ContainerSettingsDependencies(
+        hub = RepositorySettingsHub(repository),
+        appearance = StoredAppearanceSettings(preferences, appearance, websiteIcons),
+        accountSecurity = RepositoryAccountSecurity(
+            repository = repository,
+            protection = protection,
+            keyringProtection = KeyringProtection(protection, repository),
+            sessionPolicy = sessionPolicySettings,
+            deviceKeys = deviceKeys,
+        ),
+        autofill = autofillSettings,
+        lock = lockController,
+        clipboard = sensitiveClipboard,
+    )
+
+    /** The pending sign-in card's actions, for signing in again while unlocked. */
+    override val pendingSignIn: PendingSignIn = RepositoryPendingSignIn(repository, signInLauncher, signInState)
 
     /** The deadline and clipboard checks the main activity runs on start and resume. */
     override val sessionUpkeep: SessionUpkeep =
