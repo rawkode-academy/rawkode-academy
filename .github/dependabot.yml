@@ -33,6 +33,11 @@ updates:
       # update package-lock.json.
       - "/projects/dern/apps/desktop"
       - "/projects/dern/apps/extension"
+      # Tartan is outside the Bun workspace too, and #2023 bumped its
+      # package.json without the lockfile, which broke the container build.
+      - "/projects/tartan/docs"
+      - "/projects/tartan/mcp"
+      - "/projects/tartan/web"
     schedule:
       interval: "weekly"
     # Ignore releases younger than three days. Security updates are exempt.
