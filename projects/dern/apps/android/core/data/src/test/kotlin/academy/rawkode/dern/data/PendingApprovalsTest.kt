@@ -1,5 +1,6 @@
 package academy.rawkode.dern.data
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -87,7 +88,24 @@ class PendingApprovalsTest {
         val repository = fakes.repository(kotlinx.coroutines.Dispatchers.Unconfined)
         val answer = worker.submit<Boolean> { fakes.approvals.request(ApprovalPrompt("654321")) }
         awaitPending(fakes.approvals)
-        repository.lock()
+        runBlocking { repository.lock() }
         assertFalse(answer.get(5, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun theRepositorysLockReturnsOnlyOnceRustsListenerRefusedTheApproval() {
+        val fakes = Fakes()
+        fakes.lock.queueLocks = true
+        val repository = fakes.repository(kotlinx.coroutines.Dispatchers.Unconfined)
+        val answer = worker.submit<Boolean> { fakes.approvals.request(ApprovalPrompt("654321")) }
+        awaitPending(fakes.approvals)
+
+        runBlocking { repository.lock() }
+
+        // One lock path: the refusal came from the approvals lock hook, after
+        // the epoch moved, not from an early call in the repository.
+        assertEquals(1L, fakes.lock.lockEpoch.value)
+        assertFalse(answer.get(5, TimeUnit.SECONDS))
+        assertNull(fakes.approvals.current.value)
     }
 }

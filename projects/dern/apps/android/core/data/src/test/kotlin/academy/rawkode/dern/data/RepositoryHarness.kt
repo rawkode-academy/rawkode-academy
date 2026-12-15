@@ -219,7 +219,27 @@ class FakeLockController(private val recorder: Recorder) : LockController {
         screenCaptureAllowed.value = allowed
     }
 
+    /** When true, [lockNow] only queues the request, as the session-event queue does, until [awaitLockRequests]. */
+    var queueLocks = false
+    private var queuedLocks = 0
+
     override fun lockNow(reason: LockReason) {
+        if (queueLocks) {
+            queuedLocks += 1
+            return
+        }
+        runLock()
+    }
+
+    override suspend fun awaitLockRequests() {
+        while (queuedLocks > 0) {
+            queuedLocks -= 1
+            runLock()
+        }
+    }
+
+    /** Rust locked and its listener runs: the epoch first, then the hooks. */
+    private fun runLock() {
         epoch.value += 1
         recorder.hooks += "lockNow"
         lockHooks.runAll { it.run() }

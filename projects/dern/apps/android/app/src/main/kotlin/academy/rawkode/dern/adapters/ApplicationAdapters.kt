@@ -40,6 +40,12 @@ class ApplicationLockController(private val application: DernApplication) : Lock
         application.lockNow(reason)
     }
 
+    override suspend fun awaitLockRequests() {
+        // The lock request is a session event; Rust calls the listener
+        // before the event completes.
+        application.awaitSessionEvents()
+    }
+
     override fun registerLockHook(stage: LockStage, name: String, hook: () -> Unit): AutoCloseable =
         application.lockHooks.register(stage, name, hook)
 

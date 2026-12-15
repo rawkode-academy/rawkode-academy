@@ -41,8 +41,21 @@ interface LockController {
     /** Allows or forbids screenshots of the main window until the next lock. */
     fun allowScreenCapture(allowed: Boolean)
 
-    /** Asks Rust to lock now, for [reason]. Safe on any thread; the fan-out follows from Rust. */
+    /**
+     * Asks Rust to lock now, for [reason]. Safe on any thread; the fan-out
+     * follows from Rust. The request is queued behind the lifecycle events
+     * reported before it, so this returns before Rust locks: until Rust runs
+     * it, Rust's lock generation guard is what refuses a secret result, and
+     * [lockEpoch] moves only when Rust's listener runs. A caller that must
+     * see the lock done awaits [awaitLockRequests].
+     */
     fun lockNow(reason: LockReason)
+
+    /**
+     * Returns once every lock asked for so far ran in Rust and its
+     * listener moved [lockEpoch] and ran the hooks.
+     */
+    suspend fun awaitLockRequests() {}
 
     /**
      * Runs [hook] on every lock at [stage], after the epoch moved. A hook

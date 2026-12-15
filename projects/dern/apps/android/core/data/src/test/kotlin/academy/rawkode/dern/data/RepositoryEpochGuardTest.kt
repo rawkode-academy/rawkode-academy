@@ -64,7 +64,7 @@ class RepositoryEpochGuardTest {
     fun aLockBeforeTheCallDoesNotDropALaterResult() {
         val fakes = Fakes()
         val repository = fakes.repository(Dispatchers.Unconfined)
-        repository.lock()
+        runBlocking { repository.lock() }
         val result = runBlocking { repository.generatorHistory(10u) }
         assertTrue(result.isEmpty())
     }

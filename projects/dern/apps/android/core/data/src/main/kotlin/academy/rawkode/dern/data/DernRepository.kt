@@ -219,13 +219,13 @@ class DernRepository(
         call(CallKind.change()) { it.enrolPresenceKey(current, publicKey) }
 
     /**
-     * Locks now: asks Rust to lock, and Rust's listener runs the fan-out
-     * (the epoch first, then the hooks, pending approvals among them). The
-     * approval is also refused here at once, before Rust answers.
+     * Locks now through the one lock path: asks Rust to lock and returns
+     * once Rust locked and its listener ran the fan-out (the epoch first,
+     * then the hooks, pending approvals among them).
      */
-    fun lock() {
-        approvals.rejectAll()
+    suspend fun lock() {
         lock.lockNow(LockReason.EXPLICIT)
+        lock.awaitLockRequests()
     }
 
     /** The session now; a passed deadline locks here. */

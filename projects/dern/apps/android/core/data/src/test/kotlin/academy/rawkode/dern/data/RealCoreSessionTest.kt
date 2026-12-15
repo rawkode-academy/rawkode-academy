@@ -317,7 +317,7 @@ class RealCoreSessionTest {
         val (repository, _) = repository()
         runBlocking { repository.unlock(deviceKey()) }
 
-        repository.lock()
+        runBlocking { repository.lock() }
 
         assertEquals(DeviceStatus.LOCKED, state().status)
         assertEquals(listOf(LockReason.EXPLICIT), reasons.toList())

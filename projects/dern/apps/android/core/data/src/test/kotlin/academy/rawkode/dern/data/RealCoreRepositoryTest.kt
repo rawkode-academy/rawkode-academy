@@ -155,7 +155,7 @@ class RealCoreRepositoryTest {
     @Test
     fun everyLockReachesTheListenerAndMovesTheEpoch() {
         val (repository, lock) = repository(client)
-        repository.lock()
+        runBlocking { repository.lock() }
         runBlocking { client.osLocked() }
         assertEquals(2L, lock.epoch.value)
         assertEquals(listOf(LockReason.EXPLICIT, LockReason.OS_LOCKED), listenerReasons.toList())

@@ -223,7 +223,11 @@ open class DernApplication : Application(), ForeignActivityLaunches {
 
     /**
      * Locks now. With Rust owning the session this only asks Rust to lock:
-     * Rust runs its fan-out and then the lock listener runs Kotlin's. A
+     * Rust runs its fan-out and then the lock listener runs Kotlin's. The
+     * request joins the session-event queue, so it returns before Rust
+     * locks; until Rust runs it, Rust's generation guard is what refuses a
+     * secret result, and [lockEpoch] moves when the listener runs.
+     * [awaitSessionEvents] returns once it has. A
      * legacy lock bumps [lockEpoch] first, so every collector and the
      * repository's lock-epoch guard see the lock before anything else
      * happens, runs [lockHooks], and then locks the native client.
