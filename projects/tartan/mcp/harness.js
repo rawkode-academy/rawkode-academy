@@ -34,10 +34,10 @@ export async function connectRemote(origin, token, server) {
 		client,
 		url,
 
-		authorize: (access, user_code) =>
+		credentials: (access) =>
 			client.callTool({
-				name: "authorize_git",
-				arguments: { repository, access, user_code },
+				name: "get_git_credentials",
+				arguments: { repository, access },
 			}),
 		clone: () =>
 			client.callTool({ name: "get_clone_info", arguments: { repository } }),

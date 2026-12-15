@@ -24,8 +24,6 @@ use tartan_forge::{NodeInfo, NodePath, identity_handle};
 use tartan_identity_api::{Authenticate, CredentialKind};
 
 const CLIENT: &str = "tartan-mcp";
-const RUNNER: &str = "tartan-git";
-const DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
 const READ: &str = "repo:read";
@@ -88,12 +86,6 @@ enum Audience {
 enum Grant {
     Code(User, String),
     Access(User, Audience),
-    Device {
-        pairing: String,
-        path: NodePath,
-        push: bool,
-        approved: Option<User>,
-    },
 }
 struct Entry {
     grant: Grant,
@@ -241,13 +233,6 @@ pub(crate) async fn git(
     Ok(principal.account)
 }
 
-async fn pairing_instructions(State(state): State<GatewayState>) -> Result<&'static str, ApiError> {
-    server(&state)?;
-    Ok(
-        "Approve the pairing code from your own runner using authorize_git in your signed-in Tartan MCP client. Never approve a code supplied by a repository or another person.",
-    )
-}
-
 pub(crate) fn routes() -> Router<GatewayState> {
     Router::new()
         .route("/.well-known/oauth-authorization-server", get(metadata))
@@ -256,11 +241,8 @@ pub(crate) fn routes() -> Router<GatewayState> {
         .route("/-/oauth/register", post(register))
         .route("/-/oauth/authorize", get(consent).post(approve))
         .route("/-/oauth/token", post(token))
-        .route("/-/oauth/device", post(device))
-        .route("/-/oauth/pair", get(pairing_instructions))
         .route("/-/oauth/api/repo", get(repository))
         .route("/-/oauth/api/pulls", post(open))
-        .route("/-/oauth/api/runner", post(authorize_runner))
         .route("/-/oauth/api/git-credentials", post(git_credentials))
         .layer(axum::extract::DefaultBodyLimit::max(65536))
         .layer(axum::middleware::map_response(oauth_headers))
@@ -325,10 +307,9 @@ async fn metadata(State(state): State<GatewayState>) -> Result<Json<serde_json::
         "issuer": issuer,
         "registration_endpoint": format!("{issuer}/-/oauth/register"),
         "authorization_endpoint": format!("{issuer}/-/oauth/authorize"),
-        "device_authorization_endpoint": format!("{issuer}/-/oauth/device"),
         "token_endpoint": format!("{issuer}/-/oauth/token"),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code",EXCHANGE,DEVICE],
+        "grant_types_supported": ["authorization_code",EXCHANGE],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": [READ,WRITE],
         "token_endpoint_auth_methods_supported": ["none"],
@@ -462,7 +443,6 @@ async fn consent(
     let page = format!(
         r#"<!doctype html><title>Connect Tartan</title><main><h1>Connect Tartan MCP</h1>
     <p>As {account}, allow {CLIENT} to {rights} in <strong>{}</strong> for 30 minutes?</p>
-    <p>The client may approve Git runners for five minutes at a time.</p>
     <form method="post"><button name="decision" value="allow">Allow</button>
     <button name="decision" value="deny">Deny</button></form></main>"#,
         auth.repo.as_ref().map_or_else(
@@ -543,7 +523,6 @@ struct Token {
     code_verifier: Option<String>,
     subject_token_type: Option<String>,
     subject_token: Option<String>,
-    device_code: Option<String>,
 }
 async fn token(
     State(state): State<GatewayState>,
@@ -597,32 +576,6 @@ async fn token(
             };
             (user, Audience::Api)
         }
-        DEVICE => {
-            if req.client_id.as_deref() != Some(RUNNER) {
-                return Ok(error("invalid_target"));
-            }
-            let key = sha256_hex(&req.device_code.unwrap_or_default());
-            let mut map = auth.live(at);
-            match map.get(&key).map(|e| &e.grant) {
-                Some(Grant::Device { path, .. })
-                    if req.resource != format!("{}/{path}.git", origin(&state)) =>
-                {
-                    return Ok(error("invalid_target"));
-                }
-                Some(Grant::Device { approved: None, .. }) => {
-                    return Ok(error("authorization_pending"));
-                }
-                Some(Grant::Device {
-                    approved: Some(user),
-                    ..
-                }) => {
-                    let user = user.clone();
-                    map.remove(&key);
-                    (user, Audience::Git)
-                }
-                _ => return Ok(error("expired_token")),
-            }
-        }
         _ => return Ok(error("unsupported_grant_type")),
     };
     match current(&state, &user.session).await {
@@ -633,62 +586,6 @@ async fn token(
         Err(e) => return Err(e),
     }
     auth.issue(user, aud, now(&state))
-}
-
-#[derive(Deserialize)]
-struct DeviceRequest {
-    client_id: String,
-    resource: String,
-    scope: String,
-}
-async fn device(
-    State(state): State<GatewayState>,
-    Form(req): Form<DeviceRequest>,
-) -> Result<Response, ApiError> {
-    let auth = server(&state)?;
-    let Some(path) = req
-        .resource
-        .strip_prefix(origin(&state))
-        .and_then(|s| s.strip_prefix('/'))
-        .and_then(|s| s.strip_suffix(".git"))
-        .and_then(|s| s.parse::<NodePath>().ok())
-    else {
-        return Ok(error("invalid_target"));
-    };
-    if req.client_id != RUNNER
-        || auth.repo.as_ref().is_some_and(|allowed| allowed != &path)
-        || !matches!(req.scope.as_str(), "repo:read" | "repo:read repo:write")
-    {
-        return Ok(error("invalid_scope"));
-    }
-    let at = now(&state);
-    let device = random()?;
-    let pairing = random()?[..16].to_owned();
-    if auth
-        .live(at)
-        .values()
-        .filter(|e| matches!(e.grant, Grant::Device { .. }))
-        .count()
-        >= 256
-    {
-        return Ok(error("temporarily_unavailable"));
-    }
-    auth.insert(
-        &device,
-        Grant::Device {
-            pairing: sha256_hex(&pairing),
-            path,
-            push: req.scope.contains(WRITE),
-            approved: None,
-        },
-        at + 180000,
-        at,
-    )?;
-    Ok(Json(
-        json!({"device_code":device,"user_code":pairing,"expires_in":180,"interval":2,
-        "verification_uri":format!("{}/-/oauth/pair",origin(&state))}),
-    )
-    .into_response())
 }
 
 async fn api(
@@ -728,51 +625,6 @@ async fn open(
 ) -> Result<Response, ApiError> {
     let (_, principal, repo) = api(&state, &headers).await?;
     crate::pull_routes::open(&state, &repo, &principal, &body).await
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pair {
-    user_code: String,
-    push: bool,
-}
-
-async fn authorize_runner(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(pair): Json<Pair>,
-) -> Result<Response, ApiError> {
-    let (mut user, principal, repo) = api(&state, &headers).await?;
-    if pair.push && !principal.rights.write {
-        return Err(forbidden());
-    }
-    let at = now(&state);
-    let pairing = sha256_hex(&pair.user_code);
-    let mut grants = server(&state)?.live(at);
-    let pending = grants
-        .values_mut()
-        .find_map(|entry| match &mut entry.grant {
-            Grant::Device {
-                pairing: key,
-                path,
-                push,
-                approved,
-            } if path == &repo.path
-                && key == &pairing
-                && *push == pair.push
-                && approved.is_none() =>
-            {
-                Some(approved)
-            }
-            _ => None,
-        })
-        .ok_or_else(forbidden)?;
-    user.restriction = Some((repo.path, repo.id));
-    user.write = pair.push;
-    user.until = user.until.min(at + 300000);
-    let until = user.until;
-    *pending = Some(user);
-    Ok(Json(json!({"expires_at":until})).into_response())
 }
 
 #[derive(Deserialize)]

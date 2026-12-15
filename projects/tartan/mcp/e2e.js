@@ -7,7 +7,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { text, buffer } from "node:stream/consumers";
-import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { ingress } from "./https-fixture.js";
 import { endpoint } from "./server.js";
@@ -119,50 +118,36 @@ try {
 	});
 	assert.equal(other.structuredContent.clone_url, origin + "/acme/other.git");
 	const clone = await read.clone();
-	assert.deepEqual(clone.structuredContent.clone_argv, [
-		"tartan-runner",
-		"clone",
-		repository,
-	]);
+	assert.equal(clone.structuredContent.clone_url, origin + "/" + repository + ".git");
+	// Plain git with a minted token; no runner.
 	async function run(operation) {
-		const child = spawn(
-			process.execPath,
-			[
-				join(import.meta.dirname, "runner.js"),
-				operation,
-				repository,
-				...(operation === "push" ? [fields.head] : []),
-			],
-			{
-				cwd: operation === "clone" ? root : join(root, "api"),
-				env: { ...env, ...remote.env },
-				stdio: ["ignore", "pipe", "pipe"],
-			},
+		const push = operation === "push";
+		const minted = await (push ? write : read).credentials(
+			push ? "push" : "read",
 		);
+		const { token, clone_url: url, expires_in } = minted.structuredContent;
+		assert.match(token, /^tartan_oauth_git_/);
+		assert.equal(expires_in, push ? 120 : 300);
+		if (push)
+			assert.match(
+				(await read.credentials("push")).structuredContent.error,
+				/FORBIDDEN/,
+			);
+		const header = "http.extraHeader=Authorization: Bearer " + token;
+		const args =
+			operation === "clone"
+				? ["-c", header, "clone", "-q", "--", url, "api"]
+				: operation === "fetch"
+					? ["-c", header, "fetch", "-q", "--", url]
+					: ["-c", header, "push", "-q", "--", url, "HEAD:refs/heads/" + fields.head];
+		const child = spawn("git", args, {
+			cwd: operation === "clone" ? root : join(root, "api"),
+			env: { ...env, ...remote.env },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 		const status = once(child, "exit");
 		const log = text(child.stderr);
-		try {
-			const output = createInterface({ input: child.stdout });
-			const line = (await output[Symbol.asyncIterator]().next()).value;
-			assert.ok(line, "runner must display pairing code");
-			assert.ok(!line.includes("tartan_oauth_"));
-			const { access, user_code } = JSON.parse(line);
-			const push = operation === "push";
-			assert.equal(access, push ? "push" : "read");
-			if (push)
-				assert.match(
-					(await read.authorize(access, user_code)).structuredContent.error,
-					/FORBIDDEN/,
-				);
-			const approved = await (push ? write : read).authorize(access, user_code);
-			assert.equal(approved.structuredContent.access, access);
-			assert.ok(!JSON.stringify(approved).includes("tartan_oauth_"));
-			assert.equal((await write.authorize(access, user_code)).isError, true);
-			assert.equal((await status)[0], 0);
-			assert.ok(!(await log).includes("tartan_oauth_"));
-		} finally {
-			child.kill();
-		}
+		assert.equal((await status)[0], 0, await log);
 	}
 	await run("clone");
 	await run("fetch");

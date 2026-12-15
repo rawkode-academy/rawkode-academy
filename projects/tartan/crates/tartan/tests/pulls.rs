@@ -296,65 +296,25 @@ async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
         .await
         .expect("exchange response");
     let url = format!("{}/-/oauth", forge.base);
-    let git = format!("{origin}/acme/api.git");
-    let request = forge
-        .http
-        .post(format!("{url}/device"))
-        .form(&[
-            ("client_id", "tartan-git"),
-            ("scope", "repo:read"),
-            ("resource", &git),
-        ])
-        .send()
-        .await
-        .expect("request device pairing")
-        .json::<serde_json::Value>()
-        .await
-        .expect("device response");
-    let poll = async || {
-        forge
-            .http
-            .post(format!("{url}/token"))
-            .form(&[
-                ("client_id", "tartan-git"),
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                (
-                    "device_code",
-                    request["device_code"].as_str().expect("device code"),
-                ),
-                ("resource", &git),
-            ])
-            .send()
-            .await
-            .expect("poll device")
-    };
-    let pending = poll()
-        .await
-        .json::<serde_json::Value>()
-        .await
-        .expect("pending response");
-    assert_eq!(pending["error"], "authorization_pending");
     let api = api["access_token"].as_str().expect("API access");
-    let approve = async |path: &str| {
+    let mint = async |push: bool, path: &str| {
         forge
             .http
-            .post(format!("{url}/api/runner"))
+            .post(format!("{url}/api/git-credentials"))
             .header("X-Tartan-Repository", path)
             .bearer_auth(api)
-            .json(&json!({"push":false,"user_code":request["user_code"]}))
+            .json(&json!({"push":push}))
             .send()
             .await
-            .expect("approve pairing")
+            .expect("mint Git credentials")
     };
-    assert_eq!(approve("acme/other").await.status(), 403);
-    assert_eq!(approve("acme/api").await.status(), 200);
-    let access = poll()
+    let access = mint(false, "acme/api")
         .await
         .json::<serde_json::Value>()
         .await
         .expect("Git grant response");
+    assert_eq!(access["expires_in"], 300);
     let key = access["access_token"].as_str().expect("Git access");
-    assert_eq!(poll().await.status(), 400);
     let status = async |secret: &str, repo: &str| {
         forge
             .http
@@ -395,17 +355,6 @@ async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
     };
     assert_eq!(repo(key).await, 401);
     assert_eq!(repo(api).await, 200);
-    let mint = async |push: bool, path: &str| {
-        forge
-            .http
-            .post(format!("{url}/api/git-credentials"))
-            .header("X-Tartan-Repository", path)
-            .bearer_auth(api)
-            .json(&json!({"push":push}))
-            .send()
-            .await
-            .expect("mint Git credentials")
-    };
     // A token minted for another repository is bound to it and refused here.
     let elsewhere = mint(false, "acme/other").await;
     assert_eq!(elsewhere.status(), 200);

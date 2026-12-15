@@ -37,8 +37,6 @@ async function fixture(t) {
 				}),
 			);
 		}
-		if (req.url === "/-/oauth/api/runner")
-			return res.end(JSON.stringify({ expires_at: 1, secret: api }));
 		const input = JSON.parse(await text(req));
 		assert.deepEqual(input, {
 			base: "main",
@@ -75,17 +73,12 @@ test("three tools, correct hints, fixed routes and no secrets in results", async
 		[
 			["get_clone_info", true],
 			["get_git_credentials", false],
-			["authorize_git", false],
 			["open_draft_pull_request", false],
 		],
 	);
 	const clone = await f.clone();
 	const pull = await f.open();
-	assert.deepEqual(clone.structuredContent.clone_argv, [
-		"tartan-runner",
-		"clone",
-		repository,
-	]);
+	assert.equal(clone.structuredContent.clone_url, f.origin + "/acme/api.git");
 	assert.equal(
 		pull.structuredContent.api_url,
 		f.origin + "/-/api/tree/acme/api/-/pulls/5",
@@ -176,7 +169,7 @@ test("never return unsafe metadata, redirected responses or upstream diagnostics
 	assert.ok(!f.calls.some(([, path]) => path === "/other"));
 });
 
-test("no manual credentials or unexpected runner fields", async (t) => {
+test("no manual credentials accepted", async (t) => {
 	const f = await fixture(t);
 	const res = await fetch(f.url, {
 		method: "POST",
@@ -188,7 +181,4 @@ test("no manual credentials or unexpected runner fields", async (t) => {
 			.get("www-authenticate")
 			.includes("/.well-known/oauth-protected-resource/mcp"),
 	);
-	const grant = await f.authorize("read", "x".repeat(16));
-	assert.equal(grant.isError, true);
-	assert.ok(!JSON.stringify(grant).includes(api));
 });
