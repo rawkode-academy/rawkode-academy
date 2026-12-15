@@ -10,6 +10,8 @@ use dern_core::generate::{
     PasswordOptions, PinOptions, SshKeyOptions, WordCase, generate, measure_strength,
 };
 use dern_core::ports::{Clock as _, GeneratorHistoryEntry, SystemClock};
+use dern_session::watchtower::breach_check_enabled;
+use dern_store::Keyring;
 use dern_watchtower::{
     OAuthSessionStatus, VaultAuditInput, WatchtowerCategory, WatchtowerConfig, WatchtowerEngine,
     WatchtowerFinding, WatchtowerInput, WatchtowerReport, WatchtowerSeverity,
@@ -17,7 +19,7 @@ use dern_watchtower::{
 use futures_util::future::join_all;
 use zeroize::Zeroizing;
 
-use crate::{DernClient, DernError, Result};
+use crate::{DernClient, DernError, Result, locked};
 
 /// Aggregate counts and health score (`0..=100`) returned by Watchtower.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -307,6 +309,68 @@ impl DernClient {
             })
             .await;
         Ok(map_report(report))
+    }
+
+    /// Whether Watchtower's online breach check is on for this device: the
+    /// user's sealed choice, or `dern-session`'s default (off) until they
+    /// choose. Needs the app unlocked.
+    pub async fn watchtower_breach_check_enabled(&self) -> Result<bool> {
+        let guard = self.unlocked_guard().await;
+        let unlocked = guard.as_ref().ok_or_else(locked)?;
+        Ok(breach_check_enabled(
+            unlocked.contents.watchtower_breach_check,
+        ))
+    }
+
+    /// Turns Watchtower's online breach check on or off for this device and
+    /// seals the choice in the keyring. Needs the app unlocked. With the
+    /// check on, [`Self::run_watchtower_audit`] sends the first five hex
+    /// characters of each audited password's SHA-1, and this device's
+    /// address, to Have I Been Pwned.
+    pub async fn set_watchtower_breach_check_enabled(&self, enabled: bool) -> Result<()> {
+        let generation = self.lock_generation();
+        if self.unlocked_guard().await.is_none() {
+            return Err(locked());
+        }
+        let protection = self
+            .protection
+            .lock()
+            .map_err(|_| DernError::new("protection lock poisoned"))?
+            .clone()
+            .ok_or_else(locked)?;
+        if !self.unlocked_since(generation) {
+            return Err(locked());
+        }
+        let path = self.keyring_path();
+        let protector = protection.protector()?;
+        tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, protector).update(|contents| {
+                contents.watchtower_breach_check = Some(enabled);
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| DernError::new(format!("keyring update task failed: {e}")))??;
+        let mut guard = self.unlocked.lock().await;
+        if !self.unlocked_since(generation) {
+            return Err(locked());
+        }
+        let unlocked = guard.as_mut().ok_or_else(locked)?;
+        unlocked.contents.watchtower_breach_check = Some(enabled);
+        Ok(())
+    }
+
+    /// Runs Watchtower as [`Self::run_watchtower`] does, with the breach
+    /// check this device's sealed choice allows: off unless the user turned
+    /// it on with [`Self::set_watchtower_breach_check_enabled`]. Native
+    /// clients call this, so no client flag can send a hash prefix the user
+    /// did not agree to.
+    pub async fn run_watchtower_audit(
+        &self,
+        include_archived: bool,
+    ) -> Result<WatchtowerReportInfo> {
+        let check_breaches = self.watchtower_breach_check_enabled().await?;
+        self.run_watchtower(check_breaches, include_archived).await
     }
 
     /// Dismisses or restores a Watchtower finding in `AccountIndex` synced

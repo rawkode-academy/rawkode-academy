@@ -5,8 +5,9 @@
 //! deadlines, lock reasons and the lock generation, the wrong-secret
 //! attempt limiter, clipboard policy, re-authentication ticket scopes and the presence keys that prove them,
 //! secret-field classification, attachment file names, the website-icon
-//! host policy and fetch steps, the autofill release rule, and the trusted
-//! browsers and passkey caller origins. `dern-mobile` (Android and
+//! host policy and fetch steps, the autofill release rule, the trusted
+//! browsers and passkey caller origins, and Watchtower's breach-check
+//! default. `dern-mobile` (Android and
 //! iOS) and the desktop core enforce it; every client displays what it
 //! returns.
 //!
@@ -27,6 +28,7 @@ pub mod policy;
 pub mod presence;
 pub mod reason;
 pub mod reauth;
+pub mod watchtower;
 
 pub use clock::{Clock, ManualClock, Moment, SystemClock};
 pub use generation::{Generation, Guard, Locked};

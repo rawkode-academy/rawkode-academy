@@ -2059,6 +2059,31 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      */
     func runWatchtower(checkBreaches: Bool, includeArchived: Bool) async throws  -> WatchtowerReportInfo
     
+    /**
+     * Runs Watchtower as [`Self::run_watchtower`] does, with the breach
+     * check this device's sealed choice allows: off unless the user turned
+     * it on with [`Self::set_watchtower_breach_check_enabled`]. Native
+     * clients call this, so no client flag can send a hash prefix the user
+     * did not agree to.
+     */
+    func runWatchtowerAudit(includeArchived: Bool) async throws  -> WatchtowerReportInfo
+    
+    /**
+     * Turns Watchtower's online breach check on or off for this device and
+     * seals the choice in the keyring. Needs the app unlocked. With the
+     * check on, [`Self::run_watchtower_audit`] sends the first five hex
+     * characters of each audited password's SHA-1, and this device's
+     * address, to Have I Been Pwned.
+     */
+    func setWatchtowerBreachCheckEnabled(enabled: Bool) async throws 
+    
+    /**
+     * Whether Watchtower's online breach check is on for this device: the
+     * user's sealed choice, or `dern-session`'s default (off) until they
+     * choose. Needs the app unlocked.
+     */
+    func watchtowerBreachCheckEnabled() async throws  -> Bool
+    
 }
 /**
  * The Dern client for one app install.
@@ -5232,6 +5257,73 @@ open func runWatchtower(checkBreaches: Bool, includeArchived: Bool)async throws 
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeWatchtowerReportInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Runs Watchtower as [`Self::run_watchtower`] does, with the breach
+     * check this device's sealed choice allows: off unless the user turned
+     * it on with [`Self::set_watchtower_breach_check_enabled`]. Native
+     * clients call this, so no client flag can send a hash prefix the user
+     * did not agree to.
+     */
+open func runWatchtowerAudit(includeArchived: Bool)async throws  -> WatchtowerReportInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_run_watchtower_audit(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(includeArchived)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeWatchtowerReportInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Turns Watchtower's online breach check on or off for this device and
+     * seals the choice in the keyring. Needs the app unlocked. With the
+     * check on, [`Self::run_watchtower_audit`] sends the first five hex
+     * characters of each audited password's SHA-1, and this device's
+     * address, to Have I Been Pwned.
+     */
+open func setWatchtowerBreachCheckEnabled(enabled: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_set_watchtower_breach_check_enabled(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(enabled)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether Watchtower's online breach check is on for this device: the
+     * user's sealed choice, or `dern-session`'s default (off) until they
+     * choose. Needs the app unlocked.
+     */
+open func watchtowerBreachCheckEnabled()async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_watchtower_breach_check_enabled(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -19815,6 +19907,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_run_watchtower() != 27731) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_run_watchtower_audit() != 48534) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_set_watchtower_breach_check_enabled() != 33459) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_watchtower_breach_check_enabled() != 50593) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_setuplistener_open_sign_in() != 12035) {

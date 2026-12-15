@@ -641,6 +641,15 @@ pub struct KeyringContents {
     /// here so nobody can turn it on while the keyring is locked; a keyring
     /// written before the field existed opens with it off.
     pub website_icons: bool,
+    /// The user's choice for Watchtower's online breach check, which sends
+    /// a five-character SHA-1 prefix of each audited password, and this
+    /// device's address, to Have I Been Pwned. `None` until the user
+    /// chooses, which `dern-session` reads as its default (off). Sealed
+    /// here, per device, so nobody can turn it on while the keyring is
+    /// locked; a keyring written before the field existed opens with
+    /// `None`, and an older binary that re-saves the keyring drops it,
+    /// which falls back to the default.
+    pub watchtower_breach_check: Option<bool>,
     /// Last synchronized digests so direct field mutations and profile mutations
     /// stay consistent without breaking existing single-account callers.
     sync_state: SyncShadow,
@@ -685,6 +694,7 @@ impl Zeroize for KeyringContents {
         self.session_policy = None;
         self.presence_public_key = None;
         self.website_icons = false;
+        self.watchtower_breach_check = None;
         self.sync_state.zeroize();
     }
 }
@@ -705,6 +715,7 @@ impl KeyringContents {
             session_policy: None,
             presence_public_key: None,
             website_icons: false,
+            watchtower_breach_check: None,
             sync_state,
         }
     }
@@ -1057,6 +1068,8 @@ struct ContentsWireV3 {
     presence_public_key: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "is_false")]
     website_icons: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watchtower_breach_check: Option<bool>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
@@ -1265,6 +1278,7 @@ fn decode_v1_v2_contents(plain: &[u8]) -> Result<KeyringContents> {
         session_policy: None,
         presence_public_key: None,
         website_icons: false,
+        watchtower_breach_check: None,
         sync_state,
     })
 }
@@ -1330,6 +1344,7 @@ fn decode_v3_contents(plain: &[u8]) -> Result<KeyringContents> {
         session_policy: wire.session_policy,
         presence_public_key: wire.presence_public_key.clone(),
         website_icons: wire.website_icons,
+        watchtower_breach_check: wire.watchtower_breach_check,
         sync_state,
     })
 }
@@ -1426,6 +1441,7 @@ fn save_unlocked<P: KeyProtector>(
         session_policy: normalized.session_policy,
         presence_public_key: normalized.presence_public_key.clone(),
         website_icons: normalized.website_icons,
+        watchtower_breach_check: normalized.watchtower_breach_check,
     };
     normalized.zeroize();
     drop(normalized);
@@ -2049,6 +2065,33 @@ mod tests {
         })
         .unwrap();
         assert!(!ring.load().unwrap().website_icons);
+    }
+
+    #[test]
+    fn the_watchtower_breach_check_choice_is_sealed_and_unset_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let ring = Keyring::new(&path, PassphraseProtector::new("correct horse").unwrap());
+        // A keyring written before the choice existed opens without one.
+        let contents = ring.load().unwrap();
+        assert_eq!(contents.watchtower_breach_check, None);
+        ring.save(&contents).unwrap();
+        assert_eq!(ring.load().unwrap().watchtower_breach_check, None);
+
+        for choice in [Some(true), Some(false), None] {
+            ring.update(|contents| {
+                contents.watchtower_breach_check = choice;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ring.load().unwrap().watchtower_breach_check, choice);
+            // Sealed: the plain file does not show it.
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("watchtower_breach_check")
+            );
+        }
     }
 
     #[test]
