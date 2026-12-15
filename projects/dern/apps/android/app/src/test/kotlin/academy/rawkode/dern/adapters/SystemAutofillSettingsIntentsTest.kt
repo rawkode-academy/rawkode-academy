@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import academy.rawkode.dern.root.RecordingForeignActivities
 import androidx.fragment.app.FragmentActivity
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -21,7 +22,8 @@ import org.robolectric.annotation.Config
 @Config(application = Application::class)
 class SystemAutofillSettingsIntentsTest {
     private val application: Application = ApplicationProvider.getApplicationContext()
-    private val host = ActivityHost()
+    private val foreignActivities = RecordingForeignActivities()
+    private val host = ActivityHost(foreignActivities)
     private val intents = SystemAutofillSettingsIntents(application, host)
 
     private fun attachedActivity(): FragmentActivity =
@@ -36,6 +38,26 @@ class SystemAutofillSettingsIntentsTest {
         val started = shadowOf(activity).nextStartedActivity
         assertEquals(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, started.action)
         assertEquals(Uri.parse("package:${application.packageName}"), started.data)
+    }
+
+    @Test
+    fun everySettingsPageIsAnnouncedAsAForeignActivityBeforeItOpens() {
+        attachedActivity()
+
+        assertTrue(intents.requestSetAutofillService())
+        assertTrue(intents.openCredentialProviderSettings())
+
+        // Announced once per page, and never ended early: the page opened.
+        assertEquals(listOf("expect", "expect"), foreignActivities.calls)
+    }
+
+    @Test
+    fun anAnnouncementEndsAtOnceWhenNothingOpened() {
+        attachedActivity()
+
+        assertFalse(intents.openChromeAutofillSettings("com.android.chrome"))
+
+        assertEquals(listOf("expect", "stop"), foreignActivities.calls)
     }
 
     @Test
@@ -67,6 +89,8 @@ class SystemAutofillSettingsIntentsTest {
         assertFalse(intents.openCredentialProviderSettings())
         assertFalse(intents.openChromeAutofillSettings("com.android.chrome"))
         assertEquals(null, shadowOf(application).nextStartedActivity)
+        // Nothing announced either: no window covers the app.
+        assertTrue(foreignActivities.calls.isEmpty())
     }
 
     @Test

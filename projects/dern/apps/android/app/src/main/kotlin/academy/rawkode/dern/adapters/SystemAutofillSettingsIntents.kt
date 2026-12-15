@@ -17,6 +17,14 @@ import androidx.core.net.toUri
  * reads the application context, so the card can refresh on resume; the
  * settings pages open from the attached activity and report `false` when
  * none is attached or nothing could open.
+ *
+ * Every settings page is announced to [ActivityHost.foreignActivities]
+ * first, like the pickers and the sign-in tab: the page covers the main
+ * activity, and its stop is not a trip to the background, so the card's
+ * refresh on resume lands on the unlocked screen. The exemption is the
+ * same bounded one (one stop, within its window, the idle deadline still
+ * running, screen-off still locking), and it ends at once when nothing
+ * opened.
  */
 class SystemAutofillSettingsIntents(
     private val application: Context,
@@ -31,18 +39,18 @@ class SystemAutofillSettingsIntents(
 
     override fun requestSetAutofillService(): Boolean {
         val activity = host.current() ?: return false
-        return start(activity, setAutofillServiceIntent(activity.packageName)) ||
-            start(activity, Intent(Settings.ACTION_SETTINGS))
+        return announced { openAutofillServiceSettings(activity) }
     }
 
     override fun openCredentialProviderSettings(): Boolean {
         val activity = host.current() ?: return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-            start(activity, Intent(CREDENTIAL_PROVIDER_SETTINGS))
-        ) {
-            return true
+        return announced {
+            (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    start(activity, Intent(CREDENTIAL_PROVIDER_SETTINGS))
+                ) ||
+                openAutofillServiceSettings(activity)
         }
-        return requestSetAutofillService()
     }
 
     override fun chromeChannels(): List<ChromeChannelStatus> =
@@ -53,7 +61,24 @@ class SystemAutofillSettingsIntents(
         val channel = packageName.trim()
         if (channel.isEmpty()) return false
         // The helper opens only Chrome channels whose signing certificate it verified.
-        return runCatching { ChromeAutofillHelper.openChromeAutofillSettings(activity, channel) }.getOrDefault(false)
+        return announced {
+            runCatching { ChromeAutofillHelper.openChromeAutofillSettings(activity, channel) }.getOrDefault(false)
+        }
+    }
+
+    private fun openAutofillServiceSettings(activity: Context): Boolean =
+        start(activity, setAutofillServiceIntent(activity.packageName)) ||
+            start(activity, Intent(Settings.ACTION_SETTINGS))
+
+    /**
+     * Announces the settings page [open] starts over the main activity,
+     * right before it starts, and ends the announcement when nothing opened.
+     */
+    private inline fun announced(open: () -> Boolean): Boolean {
+        host.foreignActivities?.expectForeignActivity()
+        val opened = open()
+        if (!opened) host.foreignActivities?.stopExpectingForeignActivity()
+        return opened
     }
 
     private fun start(context: Context, intent: Intent): Boolean = try {
