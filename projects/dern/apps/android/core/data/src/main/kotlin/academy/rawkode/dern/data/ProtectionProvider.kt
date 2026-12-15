@@ -242,10 +242,19 @@ class ProtectionProvider(
      * enrols this device's presence key with the same prompt, so a keyring
      * sealed before presence keys existed gets one on its first unlock. A
      * presence key the Keystore cannot make never stops the unlock: the next
-     * re-authentication enrols one.
+     * re-authentication enrols one. When [stillWanted] says no once the
+     * protection is in hand, the unlock fails with [DernFailure.Locked]
+     * before Rust sees it.
      */
-    suspend fun unlock(method: UnlockMethod, passphrase: SecretInput?): AccountInfo =
+    suspend fun unlock(
+        method: UnlockMethod,
+        passphrase: SecretInput?,
+        stillWanted: () -> Boolean = { true },
+    ): AccountInfo =
         withUnlockProtection(method, passphrase) { protection ->
+            // A lock that landed while the prompt was up wins: the protection
+            // never reaches Rust, and the device key is zeroed on the way out.
+            if (!stillWanted()) throw DernFailure.Locked()
             val presenceKey = if (method == UnlockMethod.DEVICE_KEY) presencePublicKeyOrNull() else null
             authority.unlock(protection, presenceKey)
         }

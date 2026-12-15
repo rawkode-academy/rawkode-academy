@@ -1,7 +1,10 @@
 package academy.rawkode.dern.adapters
 
+import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.UnlockMethod
+import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DeviceKeyVault
+import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.ReauthenticationAuthority
 import academy.rawkode.dern.data.ReauthenticationMethod
@@ -18,11 +21,17 @@ import kotlinx.coroutines.CancellationException
  *
  * The method is the keyring's own when Rust names it; otherwise the device
  * key only when one is stored, as the Flutter dispatcher chose.
+ *
+ * A lock wins over an unlock in flight: when [lock]'s epoch moves while
+ * the prompt is up, the protection never reaches Rust, and when it moves
+ * while Rust unlocks, Rust is asked to lock again. Either way the lock
+ * screen stays and the unlock fails with [DernFailure.Locked].
  */
 class ProtectionUnlockSource(
     private val authority: ReauthenticationAuthority,
     private val deviceKeys: DeviceKeyVault,
     private val protection: ProtectionProvider,
+    private val lock: LockController,
 ) : UnlockSource {
     override suspend fun unlockMethod(): UnlockMethod {
         val stored = try {
@@ -39,6 +48,11 @@ class ProtectionUnlockSource(
     }
 
     override suspend fun unlock(method: UnlockMethod, passphrase: SecretInput?) {
-        protection.unlock(method, passphrase)
+        val epoch = lock.lockEpoch.value
+        protection.unlock(method, passphrase, stillWanted = { lock.lockEpoch.value == epoch })
+        if (lock.lockEpoch.value != epoch) {
+            lock.lockNow(LockReason.EXPLICIT)
+            throw DernFailure.Locked()
+        }
     }
 }

@@ -222,7 +222,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
     val protection = ProtectionProvider(deviceKeys, presence, repository)
 
     /** How the lock screen opens the keyring, a fresh prompt or a Rust-checked passphrase every time. */
-    override val unlockSource = ProtectionUnlockSource(repository, deviceKeys, protection)
+    override val unlockSource = ProtectionUnlockSource(repository, deviceKeys, protection, lockController)
     /**
      * The Passkeys screen's operations: deleting and the CXF export take a
      * fresh Rust re-authentication ticket, and the export goes straight to
