@@ -34,11 +34,11 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
     AccountPrompts(w)
     w.pending?.let { (ids, episodes) ->
         val label = if (episodes) "played" else "read"
-        AlertDialog(onDismissRequest = { w.pending = null },
+        AlertDialog(shape = MaterialTheme.shapes.large, onDismissRequest = { w.pending = null },
             title = { Text("Mark ${ids.size} items $label?") },
             text = { Text("Includes matches beyond the loaded page.") },
             dismissButton = { TextButton({ w.pending = null }) { Text("Cancel") } },
-            confirmButton = { Button({
+            confirmButton = { Button(shape = MaterialTheme.shapes.small, onClick = {
                 w.pending = null
                 w.edit {
                     ids.forEach { id ->
@@ -98,17 +98,16 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
             if (filter.shelf == Shelf.Settings) {
                 Settings(w, playback)
             } else if (story != null) {
-                LazyColumn(contentPadding = PaddingValues(20.dp)) {
+                Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.TopCenter) {
+                LazyColumn(Modifier.widthIn(max = 720.dp), contentPadding = PaddingValues(20.dp)) {
                     item {
                         ArticleHeader(story.feed, story.title)
                         StoryActions(w.selected?.takeIf { it.id == story.id } ?: story, library.queue, w, playback)
                         library.stories.firstOrNull { it.id != story.id && it.item?.isRead == false && !it.audio }?.let { next ->
-                            TextButton({ model.open(next) }) { Text("Next unread · ${next.title}") }
+                            ActionChip("Next unread · ${next.title}") { model.open(next) }
                         }
                         if (story.audio) w.chapters.forEach { chapter ->
-                            TextButton({ playback.seek(chapter.startMs.toLong()) }, enabled = playback.activeId == story.id) {
-                                Text(chapter.title)
-                            }
+                            ActionChip(chapter.title, playback.activeId == story.id) { playback.seek(chapter.startMs.toLong()) }
                         }
                         Spacer(Modifier.height(16.dp))
                     }
@@ -117,6 +116,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                             Text(state.text.orEmpty(), style = MaterialTheme.typography.bodyLarge)
                         }
                     }
+                }
                 }
             } else {
                 val rows = library.stories
@@ -140,7 +140,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                 FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     listOf(Shelf.Articles, Shelf.Videos, Shelf.Saved, Shelf.Downloads).forEach { shelf ->
-                                        FilledTonalButton({ model.refresh(Filter(shelf)) }) { Text(shelf.title) }
+                                        FilledTonalButton({ model.refresh(Filter(shelf)) }, shape = MaterialTheme.shapes.small) { Text(shelf.title) }
                                     }
                                 }
                             }
@@ -258,7 +258,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                 },
                                 Modifier.padding(24.dp),
                             )
-                            if (show) Button({
+                            if (show) Button(shape = MaterialTheme.shapes.small, onClick = {
                                 if (filter.unread || filter.playedOnly || filter.query.isNotBlank()) {
                                     model.refresh(Filter(Shelf.Library, filter.source))
                                 } else w.refreshFeeds(requireNotNull(filter.source).id)

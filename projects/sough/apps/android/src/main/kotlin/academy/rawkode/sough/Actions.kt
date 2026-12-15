@@ -5,7 +5,9 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -18,14 +20,22 @@ internal fun Strip(content: @Composable RowScope.() -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(6.dp), content = content)
 }
 
+/** Secondary action: an outlined chip, so toolbars read as one family. */
+@Composable
+internal fun ActionChip(label: String, enabled: Boolean = true, icon: ImageVector? = null, onClick: () -> Unit) {
+    AssistChip(onClick, { Text(label) }, enabled = enabled,
+        leadingIcon = icon?.let { { Icon(it, null, Modifier.size(18.dp)) } })
+}
+
 @Composable
 internal fun Confirm(label: String, detail: String, enabled: Boolean = true, action: () -> Unit) {
     var open by remember { mutableStateOf(false) }
-    TextButton({ open = true }, enabled = enabled) { Text(label) }
+    ActionChip(label, enabled) { open = true }
     if (open) AlertDialog(
+        shape = MaterialTheme.shapes.large,
         onDismissRequest = { open = false },
         title = { Text(label) }, text = { Text(detail) },
-        confirmButton = { Button({ open = false; action() }, enabled = enabled) { Text(label) } },
+        confirmButton = { Button({ open = false; action() }, enabled = enabled, shape = MaterialTheme.shapes.small) { Text(label) } },
         dismissButton = { TextButton({ open = false }) { Text("Cancel") } },
     )
 }
@@ -35,7 +45,7 @@ internal fun <T> Choice(label: String, value: T, values: List<T>, showValue: Boo
     var show by remember { mutableStateOf(false) }
     Box {
         AssistChip({ show = true }, { Text(if (showValue) "$label · $value" else label) },
-            trailingIcon = { Icon(androidx.compose.material.icons.Icons.Default.ArrowDropDown, null) })
+            trailingIcon = { Icon(Icons.Default.ArrowDropDown, null) })
         DropdownMenu(show, { show = false }) {
             values.forEach { choice ->
                 DropdownMenuItem({ Text(choice.toString()) }, { show = false; update(choice) })
@@ -52,11 +62,11 @@ internal fun Link(url: String?, w: WorkspaceModel) {
     fun launch(intent: Intent) {
         runCatching { context.startActivity(intent) }.onFailure { w.message = "No app could open the link." }
     }
-    TextButton({ launch(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)) }) { Text("Open link") }
-    TextButton({
+    ActionChip("Open link", icon = Icons.Default.Info) { launch(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)) }
+    ActionChip("Share", icon = Icons.Default.Share) {
         launch(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
             .putExtra(Intent.EXTRA_TEXT, url), "Share"))
-    }) { Text("Share") }
+    }
 }
 
 @Composable
@@ -69,6 +79,7 @@ internal fun SourceEditor(source: Source?, w: WorkspaceModel, close: () -> Unit)
     var download by remember { mutableStateOf(feed?.autoDownload == true) }
     val folder = source?.folder == true
     AlertDialog(
+        shape = MaterialTheme.shapes.large,
         onDismissRequest = close,
         title = { Text(source?.title ?: "Add feed") },
         text = {
@@ -100,7 +111,7 @@ internal fun SourceEditor(source: Source?, w: WorkspaceModel, close: () -> Unit)
             }
         },
         confirmButton = {
-            if (!folder) Button({
+            if (!folder) Button(shape = MaterialTheme.shapes.small, onClick = {
                 if (feed == null) w.subscribe(name, groups, kind)
                 else w.edit { updateSubscription(feed.id, SubscriptionUpdate(name, groups, download, speed, kind)) }
                 close()
@@ -121,40 +132,37 @@ internal fun StoryActions(row: Story, queue: List<Story>, w: WorkspaceModel, pla
     val save = w.saved.find { it.id == id }
     val index = queue.indexOfFirst { it.id == id }
     Strip {
-        TextButton({ w.edit { toggleBookmark(id, save?.bookmark != true) } }, enabled = !w.busy) {
-            Text(if (save?.bookmark == true) "Remove bookmark" else "Bookmark")
-        }
-        TextButton({ w.edit { readLater(id, save?.readLater != true) } }, enabled = !w.busy) {
-            Text(if (save?.readLater == true) "Remove from later" else "Read later")
-        }
+        ActionChip(if (save?.bookmark == true) "Remove bookmark" else "Bookmark", !w.busy, if (save?.bookmark == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder) { w.edit { toggleBookmark(id, save?.bookmark != true) } }
+        ActionChip(if (save?.readLater == true) "Remove from later" else "Read later", !w.busy, Icons.Default.DateRange) { w.edit { readLater(id, save?.readLater != true) } }
         Link(item?.link ?: row.saved?.link, w)
         if (item != null) {
-            TextButton({ w.edit { markItemRead(id, !item.isRead) } }, enabled = !w.busy) {
-                Text(if (item.isRead) "Mark unread" else "Mark read")
-            }
+            ActionChip(if (item.isRead) "Mark unread" else "Mark read", !w.busy, Icons.Default.Check) { w.edit { markItemRead(id, !item.isRead) } }
         }
     }
     if (row.audio && item != null) Strip {
-        TextButton({ player.toggle(id) }, enabled = player.connected) {
-            Text(if (player.activeId == id && player.playing) "Pause" else "Play")
+        val playing = player.activeId == id && player.playing
+        Button({ player.toggle(id) }, enabled = player.connected, shape = MaterialTheme.shapes.small) {
+            Icon(if (playing) PauseIcon else Icons.Default.PlayArrow, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (playing) "Pause" else "Play")
         }
         if (index < 0) {
-            TextButton({ w.edit { enqueueItem(id, true) } }, enabled = !w.busy) { Text("Play next") }
-            TextButton({ w.edit { enqueueItem(id, false) } }, enabled = !w.busy) { Text("Queue") }
+            ActionChip("Play next", !w.busy) { w.edit { enqueueItem(id, true) } }
+            ActionChip("Queue", !w.busy, Icons.Default.Add) { w.edit { enqueueItem(id, false) } }
         } else {
-            TextButton({ w.edit { removeFromQueue(id) } }, enabled = !w.busy) { Text("Remove from queue") }
+            ActionChip("Remove from queue", !w.busy, Icons.Default.Close) { w.edit { removeFromQueue(id) } }
         }
         if (item.downloadedPath == null) {
-            TextButton({ w.runAction { downloadEpisode(id) } }, enabled = !w.busy) { Text("Download") }
+            ActionChip("Download", !w.busy, Icons.Default.KeyboardArrowDown) { w.runAction { downloadEpisode(id) } }
         } else Confirm("Delete download", row.title, !w.busy && player.activeId != id) {
             w.runAction { deleteDownload(id) }
         }
-        TextButton({
+        ActionChip(if (item.isPlayed) "Mark unplayed" else "Mark played", !w.busy, Icons.Default.Check) {
             if (id == player.activeId) player.markPlayed()
             else w.edit {
                 updatePlaybackProgress(id, if (item.isPlayed) item.positionMs else 0uL, item.durationMs, !item.isPlayed)
             }
-        }, enabled = !w.busy) { Text(if (item.isPlayed) "Mark unplayed" else "Mark played") }
+        }
     }
 }
 
@@ -168,8 +176,8 @@ internal fun QueueActions(id: String, queue: List<Story>, w: WorkspaceModel) {
         }
     }
     Strip {
-        TextButton({ move(index - 1) }, enabled = !w.busy && index > 0) { Text("Move up") }
-        TextButton({ move(index + 1) }, enabled = !w.busy && index < ids.lastIndex) { Text("Move down") }
-        TextButton({ w.edit { removeFromQueue(id) } }, enabled = !w.busy) { Text("Remove") }
+        ActionChip("Move up", !w.busy && index > 0, Icons.Default.KeyboardArrowUp) { move(index - 1) }
+        ActionChip("Move down", !w.busy && index < ids.lastIndex, Icons.Default.KeyboardArrowDown) { move(index + 1) }
+        ActionChip("Remove", !w.busy, Icons.Default.Delete) { w.edit { removeFromQueue(id) } }
     }
 }

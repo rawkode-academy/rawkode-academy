@@ -29,6 +29,7 @@ internal fun AccountPrompts(w: WorkspaceModel) {
     w.authUrl?.let { url ->
         var callback by remember(url) { mutableStateOf("") }
         AlertDialog(
+            shape = MaterialTheme.shapes.large,
             onDismissRequest = { w.finishAuth(null) }, title = { Text("Finish sign-in") },
             text = {
                 Column {
@@ -40,12 +41,13 @@ internal fun AccountPrompts(w: WorkspaceModel) {
                     w.message?.let { Text(it) }
                 }
             },
-            confirmButton = { Button({ w.finishAuth(callback.trim()) }, enabled = callback.isNotBlank()) { Text("Continue") } },
+            confirmButton = { Button({ w.finishAuth(callback.trim()) }, enabled = callback.isNotBlank(), shape = MaterialTheme.shapes.small) { Text("Continue") } },
             dismissButton = { TextButton({ w.finishAuth(null) }) { Text("Cancel") } },
         )
     }
     w.importPreview?.let { (xml, summary) ->
         AlertDialog(
+            shape = MaterialTheme.shapes.large,
             onDismissRequest = { w.importPreview = null }, title = { Text("Import subscriptions") },
             text = {
                 Text("${summary.newFeeds} new · ${summary.duplicateFeeds} duplicates\n" +
@@ -53,7 +55,7 @@ internal fun AccountPrompts(w: WorkspaceModel) {
                     Modifier.verticalScroll(rememberScrollState()))
             },
             confirmButton = {
-                Button({
+                Button(shape = MaterialTheme.shapes.small, onClick = {
                     w.importPreview = null
                     w.edit { w.app.feedRefresh.serially { importOpml(xml, true) } }
                 }, enabled = !w.busy && summary.newFeeds > 0u) { Text("Import and refresh") }
@@ -62,6 +64,7 @@ internal fun AccountPrompts(w: WorkspaceModel) {
         )
     }
     if (w.lookback) AlertDialog(
+        shape = MaterialTheme.shapes.large,
         onDismissRequest = { w.catchUp(null) },
         title = { Text("Where should unread items begin?") },
         text = { Column { CatchUp(w) } },
@@ -282,9 +285,10 @@ private fun Notebook(w: WorkspaceModel) {
     Link(link, w)
     review?.let { text ->
         AlertDialog(
+            shape = MaterialTheme.shapes.large,
             onDismissRequest = { review = null }, title = { Text("Send this text to Google NotebookLM?") },
             text = { Text(text, Modifier.verticalScroll(rememberScrollState())) },
-            confirmButton = { Button({
+            confirmButton = { Button(shape = MaterialTheme.shapes.small, onClick = {
                 review = null
                 link = null
                 activity.authoriseNotebook { token ->

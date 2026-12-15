@@ -86,6 +86,7 @@ internal fun Briefings(w: WorkspaceModel, player: Playback) {
         }, enabled = canGenerate) { Text("Review briefing") }
         review?.let { articles ->
             AlertDialog(
+                shape = MaterialTheme.shapes.large,
                 onDismissRequest = { review = null },
                 title = { Text("Generate a paid briefing?") },
                 text = {
@@ -96,7 +97,7 @@ internal fun Briefings(w: WorkspaceModel, player: Playback) {
                         articles.forEach { Text(it); HorizontalDivider() }
                     }
                 },
-                confirmButton = { Button({
+                confirmButton = { Button(shape = MaterialTheme.shapes.small, onClick = {
                     review = null
                     jobs.phone(articles, hosts, instructions)
                 }, enabled = canGenerate) { Text("Generate") } },

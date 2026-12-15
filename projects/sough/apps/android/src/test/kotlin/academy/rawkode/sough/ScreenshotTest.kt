@@ -4,6 +4,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -87,6 +91,16 @@ class ScreenshotTest {
 
     @Composable private fun Reader() = Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState())) {
         ArticleHeader("The New Stack", "Kubernetes 1.36 finally ships in-place pod resize to everyone")
+        Strip {
+            Button({}, shape = MaterialTheme.shapes.small) {
+                androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Default.PlayArrow, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp)); Text("Play")
+            }
+            ActionChip("Bookmark", icon = androidx.compose.material.icons.Icons.Default.FavoriteBorder) {}
+            ActionChip("Read later", icon = androidx.compose.material.icons.Icons.Default.DateRange) {}
+            ActionChip("Share", icon = androidx.compose.material.icons.Icons.Default.Share) {}
+        }
+        Spacer(Modifier.height(16.dp))
         Text(List(6) { "Pods can now change their CPU and memory without a restart, which removes one of the oldest reasons teams over-provisioned. " }.joinToString(""),
             style = MaterialTheme.typography.bodyLarge)
     }
