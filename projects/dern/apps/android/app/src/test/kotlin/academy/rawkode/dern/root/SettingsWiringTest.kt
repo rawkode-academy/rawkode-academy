@@ -171,6 +171,9 @@ private class ShellSettings(override val lock: FakeLockController) : SettingsDep
         override suspend fun idleTimeoutSeconds() = 300uL
         override suspend fun idleTimeoutLoosens(seconds: ULong) = seconds > 300uL
         override suspend fun setIdleTimeout(seconds: ULong, passphrase: SecretInput?) = seconds
+        override suspend fun backgroundGraceSeconds() = 0uL
+        override suspend fun keepUnlockedInBackgroundLoosens(keep: Boolean) = keep
+        override suspend fun setKeepUnlockedInBackground(keep: Boolean, passphrase: SecretInput?) = 0uL
         override suspend fun sensitiveClipboardTtlSeconds() = 30uL
     }
 

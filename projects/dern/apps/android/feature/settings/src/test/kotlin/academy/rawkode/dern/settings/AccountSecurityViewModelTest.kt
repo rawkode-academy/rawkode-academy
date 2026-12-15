@@ -169,6 +169,85 @@ class AccountSecurityViewModelTest {
         assertEquals(emptyList<Pair<ULong, String?>>(), dependencies.accountSecurity.timeoutChanges)
     }
 
+    // ── Keep unlocked briefly in background ─────────────────────────────────
+
+    @Test
+    fun keepingUnlockedInBackgroundIsOffAsRustSays() {
+        val viewModel = viewModel()
+
+        assertEquals(0uL, viewModel.state.value.backgroundGraceSeconds)
+    }
+
+    @Test
+    fun keepingUnlockedInBackgroundCannotBeTurnedOnWithoutReauthentication() {
+        val viewModel = viewModel()
+
+        viewModel.onKeepUnlockedInBackgroundToggled(true)
+        idle()
+
+        assertEquals(AccountSecurityDialog.KeepUnlockedInBackground, viewModel.state.value.dialog)
+        assertEquals("nothing reaches Rust before the proof", emptyList<Pair<Boolean, String?>>(), dependencies.accountSecurity.graceChanges)
+
+        viewModel.confirmKeepUnlockedInBackground(secret("my passphrase"))
+        idle()
+
+        assertEquals(listOf<Pair<Boolean, String?>>(true to "my passphrase"), dependencies.accountSecurity.graceChanges)
+        assertEquals("the switch shows Rust's grace", 300uL, viewModel.state.value.backgroundGraceSeconds)
+        assertNull(viewModel.state.value.dialog)
+    }
+
+    @Test
+    fun aRefusedProofKeepsDernLockingInTheBackground() {
+        val viewModel = viewModel()
+        viewModel.onKeepUnlockedInBackgroundToggled(true)
+        idle()
+        dependencies.accountSecurity.failure = DernFailure.Failed("Wrong passphrase. 4 attempts left.")
+        val passphrase = secret("wrong")
+
+        viewModel.confirmKeepUnlockedInBackground(passphrase)
+        idle()
+
+        assertEquals("Wrong passphrase. 4 attempts left.", viewModel.state.value.dialogError)
+        assertEquals(0uL, viewModel.state.value.backgroundGraceSeconds)
+        assertTrue(passphrase.isWiped)
+    }
+
+    @Test
+    fun turningKeepUnlockedOffAppliesAtOnce() {
+        dependencies.accountSecurity.grace = 300uL
+        val viewModel = viewModel()
+
+        viewModel.onKeepUnlockedInBackgroundToggled(false)
+        idle()
+
+        assertNull(viewModel.state.value.dialog)
+        assertEquals(listOf<Pair<Boolean, String?>>(false to null), dependencies.accountSecurity.graceChanges)
+        assertEquals(0uL, viewModel.state.value.backgroundGraceSeconds)
+    }
+
+    @Test
+    fun aKeepUnlockedProofWithoutItsDialogIsWipedAndIgnored() {
+        val viewModel = viewModel()
+        val passphrase = secret("my passphrase")
+
+        viewModel.confirmKeepUnlockedInBackground(passphrase)
+        idle()
+
+        assertTrue(passphrase.isWiped)
+        assertTrue(dependencies.accountSecurity.graceChanges.isEmpty())
+    }
+
+    @Test
+    fun theGraceShownFollowsTheIdleTimeoutRustStored() {
+        dependencies.accountSecurity.grace = 300uL
+        val viewModel = viewModel()
+
+        viewModel.onIdleTimeoutPicked(60uL)
+        idle()
+
+        assertEquals(60uL, viewModel.state.value.backgroundGraceSeconds)
+    }
+
     // ── Keyring protection ──────────────────────────────────────────────────
 
     @Test

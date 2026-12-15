@@ -159,6 +159,26 @@ class AccountSecurityScreenTest {
     }
 
     @Test
+    fun keepingUnlockedInBackgroundIsOffAndTurnsOnOnlyAfterTheProof() {
+        show()
+        val toggle = compose.onNodeWithTag(AccountSecurityLabels.KEEP_UNLOCKED_TAG).performScrollTo()
+        toggle.assertIsOff()
+        compose.onNodeWithText(AccountSecurityLabels.KEEP_UNLOCKED_OFF).assertExists()
+
+        toggle.performClick()
+        compose.waitForIdle()
+        assertTrue(dependencies.accountSecurity.graceChanges.isEmpty())
+
+        type(secretFields().single(), "my passphrase")
+        compose.onNodeWithText("Continue").performClick()
+        compose.waitForIdle()
+
+        assertEquals(listOf<Pair<Boolean, String?>>(true to "my passphrase"), dependencies.accountSecurity.graceChanges)
+        compose.onNodeWithTag(AccountSecurityLabels.KEEP_UNLOCKED_TAG).assertIsOn()
+        compose.onNodeWithText(AccountSecurityLabels.keepUnlockedOn(300uL)).assertExists()
+    }
+
+    @Test
     fun aPassphraseChangeSendsTheCurrentProofAndTheNewPassphrase() {
         show()
         compose.onNodeWithText(AccountSecurityLabels.CHANGE_PROTECTION).performScrollTo().performClick()

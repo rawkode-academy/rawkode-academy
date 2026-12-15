@@ -18,9 +18,10 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 /**
- * The idle-timeout setting: tightening applies at once, loosening only
- * after a fresh re-authentication whose Rust ticket goes with it, and the
- * background grace is never changed by it.
+ * The idle-timeout and background settings: tightening applies at once,
+ * loosening only after a fresh re-authentication whose Rust ticket goes
+ * with it; the background grace is off by default, turned on only behind
+ * that proof, and changed by the idle timeout only while it is on.
  */
 class SessionPolicySettingsTest {
     private class FakeStore(var policy: SessionPolicy = SessionPolicy(300uL, 0uL)) : SessionPolicyStore {
@@ -32,11 +33,15 @@ class SessionPolicySettingsTest {
             // The ticket is zeroed once the call returns: record a copy.
             writes += policy to reauthentication?.let { ReauthTicket(it.id.copyOf(), it.scope) }
             // As Rust does: a looser policy without a ticket for its scope is refused.
-            if (policy.idleTtlSecs > this.policy.idleTtlSecs && reauthentication?.scope != ReauthScope.LOOSEN_POLICY) {
+            val looser = policy.idleTtlSecs > this.policy.idleTtlSecs ||
+                policy.backgroundGraceSecs > this.policy.backgroundGraceSecs
+            if (looser && reauthentication?.scope != ReauthScope.LOOSEN_POLICY) {
                 throw DernFailure.Failed("needs re-authentication")
             }
-            this.policy = policy
-            return policy
+            // As Rust does: the grace is clamped to at most the idle timeout.
+            val stored = policy.copy(backgroundGraceSecs = minOf(policy.backgroundGraceSecs, policy.idleTtlSecs))
+            this.policy = stored
+            return stored
         }
     }
 
@@ -185,5 +190,86 @@ class SessionPolicySettingsTest {
         assertEquals(300uL, store.policy.idleTtlSecs)
         assertFalse(runBlocking { settings(store, UnlockMethod.DEVICE_KEY).loosens(300uL) })
         assertNull(store.writes.firstOrNull())
+    }
+
+    @Test
+    fun keepingUnlockedInBackgroundIsOffByDefault() {
+        val store = FakeStore()
+        val settings = settings(store, UnlockMethod.DEVICE_KEY)
+
+        assertFalse(SessionPolicySettings.keepsUnlockedInBackground(runBlocking { settings.current() }))
+        assertTrue(runBlocking { settings.backgroundLoosens(true) })
+        assertFalse(runBlocking { settings.backgroundLoosens(false) })
+    }
+
+    @Test
+    fun turningKeepUnlockedOnPromptsForLoosenPolicyAndGraceIsTheIdleTimeout() {
+        val store = FakeStore()
+        val signer = FakePresenceSigner()
+        val authority = FakeAuthority(UnlockMethod.DEVICE_KEY)
+
+        val stored = runBlocking {
+            settings(store, UnlockMethod.DEVICE_KEY, signer, authority).setKeepUnlockedInBackground(true, null)
+        }
+
+        assertEquals(SessionPolicy(300uL, 300uL), stored)
+        assertTrue(SessionPolicySettings.keepsUnlockedInBackground(stored))
+        assertEquals(listOf<UnlockPurpose>(UnlockPurpose.Reauthenticate(ReauthenticationScope.LoosenPolicy)), signer.prompts)
+        assertEquals(ReauthScope.LOOSEN_POLICY, store.writes.single().second?.scope)
+    }
+
+    @Test
+    fun turningKeepUnlockedOnWithoutReauthenticationIsImpossible() {
+        val store = FakeStore()
+
+        try {
+            runBlocking {
+                settings(store, UnlockMethod.DEVICE_KEY, FakePresenceSigner(cancel = true)).setKeepUnlockedInBackground(true, null)
+            }
+            fail("expected the cancelled prompt to fail")
+        } catch (_: DernFailure) {
+            // The prompt was cancelled.
+        }
+        try {
+            val wrong = SecretInput.adopt("wrong".toCharArray())
+            runBlocking { settings(store, UnlockMethod.PASSPHRASE).setKeepUnlockedInBackground(true, wrong) }
+            fail("expected a wrong passphrase to be refused")
+        } catch (_: DernFailure) {
+            // Rust refused the proof; no ticket.
+        }
+
+        assertTrue(store.writes.isEmpty())
+        assertEquals(0uL, store.policy.backgroundGraceSecs)
+    }
+
+    @Test
+    fun turningKeepUnlockedOffAppliesAtOnceWithoutAPrompt() {
+        val store = FakeStore(SessionPolicy(900uL, 900uL))
+        val signer = FakePresenceSigner()
+        val passphrase = SecretInput.adopt("not needed".toCharArray())
+
+        val stored = runBlocking {
+            settings(store, UnlockMethod.PASSPHRASE, signer).setKeepUnlockedInBackground(false, passphrase)
+        }
+
+        assertEquals(SessionPolicy(900uL, 0uL), stored)
+        assertEquals(listOf(SessionPolicy(900uL, 0uL) to null), store.writes)
+        assertTrue(signer.prompts.isEmpty())
+        assertTrue(passphrase.isWiped)
+    }
+
+    @Test
+    fun whileKeepingUnlockedTheGraceFollowsTheIdleTimeout() {
+        val store = FakeStore(SessionPolicy(300uL, 300uL))
+        val signer = FakePresenceSigner()
+        val settings = settings(store, UnlockMethod.DEVICE_KEY, signer)
+
+        // Shorter: tighter in both, so no prompt.
+        assertEquals(SessionPolicy(60uL, 60uL), runBlocking { settings.setIdleTimeout(60uL, null) })
+        assertTrue(signer.prompts.isEmpty())
+        // Longer: one proof covers both.
+        assertEquals(SessionPolicy(900uL, 900uL), runBlocking { settings.setIdleTimeout(900uL, null) })
+        assertEquals(1, signer.prompts.size)
+        assertEquals(ReauthScope.LOOSEN_POLICY, store.writes.last().second?.scope)
     }
 }

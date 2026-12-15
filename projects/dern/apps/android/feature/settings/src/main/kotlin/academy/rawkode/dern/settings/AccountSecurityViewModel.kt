@@ -36,6 +36,9 @@ sealed interface AccountSecurityDialog {
     /** A longer idle timeout of [seconds] needs the user to prove who they are first. */
     data class LoosenIdleTimeout(val seconds: ULong) : AccountSecurityDialog
 
+    /** Keeping Dern unlocked briefly in the background needs the user to prove who they are first. */
+    data object KeepUnlockedInBackground : AccountSecurityDialog
+
     /** Change how Dern unlocks. */
     data object ChangeProtection : AccountSecurityDialog
 }
@@ -59,6 +62,7 @@ data class AccountSecurityUiState(
     val deviceKeyAvailable: Boolean = false,
     val strongBiometricAvailable: Boolean = false,
     val idleTimeoutSeconds: ULong? = null,
+    val backgroundGraceSeconds: ULong? = null,
     val clipboardExpirySeconds: ULong? = null,
     val screenshotsAllowed: Boolean = false,
     val autofill: AutofillCardState? = null,
@@ -108,6 +112,7 @@ class AccountSecurityViewModel(
             val trustAnchor = attempt { source.trustAnchor() }
             val method = attempt { source.reauthenticationMethod() }
             val timeout = attempt { source.idleTimeoutSeconds() }
+            val grace = attempt { source.backgroundGraceSeconds() }
             val expiry = attempt { source.sensitiveClipboardTtlSeconds() }
             mutableState.update {
                 it.copy(
@@ -118,6 +123,7 @@ class AccountSecurityViewModel(
                     deviceKeyAvailable = source.deviceKeyAvailable,
                     strongBiometricAvailable = source.strongBiometricAvailable,
                     idleTimeoutSeconds = timeout ?: it.idleTimeoutSeconds,
+                    backgroundGraceSeconds = grace ?: it.backgroundGraceSeconds,
                     clipboardExpirySeconds = expiry ?: it.clipboardExpirySeconds,
                 )
             }
@@ -182,7 +188,56 @@ class AccountSecurityViewModel(
 
     private suspend fun applyIdleTimeout(seconds: ULong, passphrase: SecretInput?) {
         val stored = source.setIdleTimeout(seconds, passphrase)
-        mutableState.update { it.copy(idleTimeoutSeconds = stored, message = "Dern locks after ${describeSeconds(stored)} without activity.") }
+        // The background grace follows the idle timeout while it is on: show Rust's.
+        val grace = attempt { source.backgroundGraceSeconds() }
+        mutableState.update {
+            it.copy(
+                idleTimeoutSeconds = stored,
+                backgroundGraceSeconds = grace ?: it.backgroundGraceSeconds,
+                message = "Dern locks after ${describeSeconds(stored)} without activity.",
+            )
+        }
+    }
+
+    // ── Keep unlocked briefly in background ─────────────────────────────────
+
+    /**
+     * The "keep unlocked briefly in background" switch. Off applies at
+     * once; on is a loosening, so it asks the user to prove who they are
+     * first, and Rust takes it only with the ticket that proof earns.
+     */
+    fun onKeepUnlockedInBackgroundToggled(keep: Boolean) {
+        val grace = mutableState.value.backgroundGraceSeconds ?: return
+        if (keep == grace > 0uL) return
+        launchOperation {
+            if (source.keepUnlockedInBackgroundLoosens(keep)) {
+                openDialog(AccountSecurityDialog.KeepUnlockedInBackground)
+            } else {
+                applyKeepUnlockedInBackground(keep, passphrase = null)
+            }
+        }
+    }
+
+    /** The re-authentication for keeping Dern unlocked in the background: [passphrase] for a passphrase keyring, `null` for the prompt. */
+    fun confirmKeepUnlockedInBackground(passphrase: SecretInput?) {
+        if (mutableState.value.dialog != AccountSecurityDialog.KeepUnlockedInBackground || mutableState.value.busy) {
+            passphrase?.wipe()
+            return
+        }
+        launchOperation(inDialog = true) {
+            applyKeepUnlockedInBackground(true, passphrase)
+            closeDialog()
+        }
+    }
+
+    private suspend fun applyKeepUnlockedInBackground(keep: Boolean, passphrase: SecretInput?) {
+        val stored = source.setKeepUnlockedInBackground(keep, passphrase)
+        val text = if (stored > 0uL) {
+            "Dern stays unlocked for up to ${describeSeconds(stored)} after you leave it."
+        } else {
+            "Dern locks as soon as you leave it."
+        }
+        mutableState.update { it.copy(backgroundGraceSeconds = stored, message = text) }
     }
 
     // ── Keyring protection ──────────────────────────────────────────────────

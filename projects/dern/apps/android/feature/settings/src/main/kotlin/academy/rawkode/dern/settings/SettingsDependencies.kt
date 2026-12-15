@@ -118,6 +118,23 @@ interface AccountSecuritySource {
      */
     suspend fun setIdleTimeout(seconds: ULong, passphrase: SecretInput?): ULong
 
+    /**
+     * How long Dern stays unlocked once in the background, in seconds, as
+     * Rust's policy says: 0, the default, locks as soon as it is left.
+     */
+    suspend fun backgroundGraceSeconds(): ULong
+
+    /** Whether turning "keep unlocked briefly in background" to [keep] loosens the policy, so it needs a re-authentication. */
+    suspend fun keepUnlockedInBackgroundLoosens(keep: Boolean): Boolean
+
+    /**
+     * Turns "keep unlocked briefly in background" on (up to the idle
+     * timeout) or off. On needs [passphrase] (or the system prompt) for a
+     * Rust `LOOSEN_POLICY` ticket; off needs nothing. Returns the
+     * background grace Rust stored, in seconds.
+     */
+    suspend fun setKeepUnlockedInBackground(keep: Boolean, passphrase: SecretInput?): ULong
+
     /** How long a secret copy stays on the clipboard, in seconds: Rust's value. */
     suspend fun sensitiveClipboardTtlSeconds(): ULong
 }
@@ -173,6 +190,13 @@ class RepositoryAccountSecurity(
 
     override suspend fun setIdleTimeout(seconds: ULong, passphrase: SecretInput?): ULong =
         sessionPolicy.setIdleTimeout(seconds, passphrase).idleTtlSecs
+
+    override suspend fun backgroundGraceSeconds(): ULong = sessionPolicy.current().backgroundGraceSecs
+
+    override suspend fun keepUnlockedInBackgroundLoosens(keep: Boolean): Boolean = sessionPolicy.backgroundLoosens(keep)
+
+    override suspend fun setKeepUnlockedInBackground(keep: Boolean, passphrase: SecretInput?): ULong =
+        sessionPolicy.setKeepUnlockedInBackground(keep, passphrase).backgroundGraceSecs
 
     override suspend fun sensitiveClipboardTtlSeconds(): ULong = repository.sensitiveClipboardTtlSeconds()
 }

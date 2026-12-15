@@ -63,6 +63,8 @@ class FakeLockController : LockController {
 class FakeAccountSecurity : AccountSecuritySource {
     var method = ReauthenticationMethod.Passphrase
     var timeout = 300uL
+    var grace = 0uL
+    val graceChanges = mutableListOf<Pair<Boolean, String?>>()
     var failure: DernFailure? = null
     /** Each protection change: the current passphrase typed, and the new protection described. */
     val changes = mutableListOf<Pair<String?, String>>()
@@ -102,7 +104,19 @@ class FakeAccountSecurity : AccountSecuritySource {
         timeoutChanges += seconds to passphrase?.use { String(it) }
         failure?.let { throw it }
         timeout = seconds
+        if (grace > 0uL) grace = seconds
         return seconds
+    }
+
+    override suspend fun backgroundGraceSeconds() = grace
+
+    override suspend fun keepUnlockedInBackgroundLoosens(keep: Boolean) = keep && grace == 0uL
+
+    override suspend fun setKeepUnlockedInBackground(keep: Boolean, passphrase: SecretInput?): ULong {
+        graceChanges += keep to passphrase?.use { String(it) }
+        failure?.let { throw it }
+        grace = if (keep) timeout else 0uL
+        return grace
     }
 
     override suspend fun sensitiveClipboardTtlSeconds() = 30uL

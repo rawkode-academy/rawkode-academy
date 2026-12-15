@@ -202,6 +202,38 @@ class RealCoreSessionTest {
     }
 
     @Test
+    fun keepingUnlockedInBackgroundIsRustsPolicyAndTurnsOnOnlyWithATicket() {
+        val (repository, _) = repository()
+        runBlocking { repository.unlock(deviceKey()) }
+        val signer = FixturePresenceSigner()
+        val settings = SessionPolicySettings(repository, ProtectionProvider(FixtureVault(), signer, repository))
+
+        // Rust refuses a grace without the LOOSEN_POLICY ticket.
+        try {
+            runBlocking { repository.setSessionPolicy(SessionPolicy(300uL, 300uL), null) }
+            fail("expected Rust to refuse a background grace without re-authentication")
+        } catch (_: DernFailure) {
+            // Refused.
+        }
+        assertEquals(SessionPolicy(300uL, 0uL), runBlocking { repository.sessionPolicy() })
+
+        val stored = runBlocking { settings.setKeepUnlockedInBackground(true, null) }
+        assertEquals(SessionPolicy(300uL, 300uL), stored)
+        assertEquals(stored, runBlocking { repository.sessionPolicy() })
+        assertEquals(listOf<UnlockPurpose>(UnlockPurpose.Reauthenticate(ReauthenticationScope.LoosenPolicy)), signer.prompts)
+
+        runBlocking { client.appBackgrounded() }
+        assertEquals("kept unlocked in the background", DeviceStatus.UNLOCKED, state().status)
+        runBlocking { client.appForegrounded() }
+
+        // Off needs no proof.
+        assertEquals(SessionPolicy(300uL, 0uL), runBlocking { settings.setKeepUnlockedInBackground(false, null) })
+        assertEquals(1, signer.prompts.size)
+        runBlocking { client.appBackgrounded() }
+        assertEquals(DeviceStatus.LOCKED, state().status)
+    }
+
+    @Test
     fun theOptInGraceIsCountedFromBackgroundingAndCappedAtFiveMinutesHere() {
         val (repository, _) = repository()
         runBlocking { repository.unlock(deviceKey()) }

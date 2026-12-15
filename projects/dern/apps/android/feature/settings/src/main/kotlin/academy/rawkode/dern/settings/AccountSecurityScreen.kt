@@ -61,6 +61,16 @@ object AccountSecurityLabels {
     const val AUTOFILL_NOT_ENABLED = "Not enabled"
     const val AUTOFILL_UNSUPPORTED = "Not supported on this device"
     const val LONGER_TIMEOUT_TEXT = "Keeping Dern unlocked longer needs you to confirm it is you."
+    const val KEEP_UNLOCKED = "Keep unlocked briefly in background"
+    const val KEEP_UNLOCKED_OFF = "Off: Dern locks as soon as you leave it."
+    const val KEEP_UNLOCKED_TEXT =
+        "Dern will stay unlocked for a while after you switch to another app, up to the idle timeout. " +
+            "It still locks when the screen turns off."
+
+    const val KEEP_UNLOCKED_TAG = "account-security-keep-unlocked"
+
+    /** The switch's subtitle while Rust keeps Dern unlocked for [seconds] in the background. */
+    fun keepUnlockedOn(seconds: ULong) = "Up to ${describeSeconds(seconds)} after you leave Dern."
 
     const val SCREENSHOTS_TAG = "account-security-screenshots"
     const val AUTOFILL_CARD_TAG = "account-security-autofill"
@@ -196,8 +206,29 @@ private fun AutoLockSection(state: AccountSecurityUiState, viewModel: AccountSec
                 )
             }
         }
+        val grace = state.backgroundGraceSeconds
+        val keeping = grace != null && grace > 0uL
+        ListItem(
+            modifier = Modifier
+                .testTag(AccountSecurityLabels.KEEP_UNLOCKED_TAG)
+                .toggleable(
+                    value = keeping,
+                    enabled = grace != null && !state.busy,
+                    role = Role.Switch,
+                    onValueChange = viewModel::onKeepUnlockedInBackgroundToggled,
+                ),
+            headlineContent = { Text(AccountSecurityLabels.KEEP_UNLOCKED) },
+            supportingContent = {
+                Text(if (grace != null && grace > 0uL) AccountSecurityLabels.keepUnlockedOn(grace) else AccountSecurityLabels.KEEP_UNLOCKED_OFF)
+            },
+            trailingContent = { Switch(checked = keeping, enabled = grace != null && !state.busy, onCheckedChange = null) },
+        )
         Text(
-            "Dern also locks when the screen turns off and when you leave the app.",
+            if (keeping) {
+                "Dern also locks when the screen turns off."
+            } else {
+                "Dern also locks when the screen turns off and when you leave the app."
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -321,9 +352,23 @@ private fun Dialogs(state: AccountSecurityUiState, viewModel: AccountSecurityVie
         )
         is AccountSecurityDialog.LoosenIdleTimeout -> ReauthenticationDialog(
             title = ReauthenticationScope.LoosenPolicy.title,
-            message = "${AccountSecurityLabels.LONGER_TIMEOUT_TEXT} Dern will lock after ${describeSeconds(dialog.seconds)} without activity.",
+            message = "${AccountSecurityLabels.LONGER_TIMEOUT_TEXT} Dern will lock after ${describeSeconds(dialog.seconds)} without activity" +
+                if ((state.backgroundGraceSeconds ?: 0uL) > 0uL) {
+                    " and stay unlocked for up to ${describeSeconds(dialog.seconds)} after you leave it."
+                } else {
+                    "."
+                },
             passphraseRequired = state.reauthenticationMethod == ReauthenticationMethod.Passphrase,
             onConfirm = viewModel::confirmLongerIdleTimeout,
+            onDismissRequest = viewModel::dismissDialog,
+            errorMessage = state.dialogError,
+            busy = state.busy,
+        )
+        AccountSecurityDialog.KeepUnlockedInBackground -> ReauthenticationDialog(
+            title = ReauthenticationScope.LoosenPolicy.title,
+            message = "${AccountSecurityLabels.LONGER_TIMEOUT_TEXT} ${AccountSecurityLabels.KEEP_UNLOCKED_TEXT}",
+            passphraseRequired = state.reauthenticationMethod == ReauthenticationMethod.Passphrase,
+            onConfirm = viewModel::confirmKeepUnlockedInBackground,
             onDismissRequest = viewModel::dismissDialog,
             errorMessage = state.dialogError,
             busy = state.busy,
