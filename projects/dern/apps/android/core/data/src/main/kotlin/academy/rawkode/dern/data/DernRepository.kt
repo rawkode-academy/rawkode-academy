@@ -54,6 +54,7 @@ import academy.rawkode.dern.core.ShareInvite
 import academy.rawkode.dern.core.SetupListener
 import academy.rawkode.dern.core.SignInListener
 import academy.rawkode.dern.core.SponsorListener
+import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.TotpCode
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.UnlockOrigin
@@ -61,6 +62,7 @@ import academy.rawkode.dern.core.VaultConflictEntry
 import academy.rawkode.dern.core.VaultItemSummary
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.core.WatchtowerReportInfo
+import academy.rawkode.dern.security.SecretInput
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -754,6 +756,19 @@ class DernRepository(
     suspend fun generateSecret(params: GeneratorParams, domain: String?, recordInHistory: Boolean): GeneratedSecretInfo =
         call(CallKind.Secret) { it.generateSecret(params, domain, recordInHistory) }
 
+    /**
+     * Generates an OpenSSH keypair of [algorithm] in Rust (`ssh-ed25519`, or
+     * the post-quantum `ssh-mldsa44-ed25519`), optionally recording it in
+     * the history. The private key PEM is the result's `value`.
+     */
+    suspend fun generateSshKey(
+        algorithm: SshKeyAlgorithm,
+        comment: String,
+        domain: String?,
+        recordInHistory: Boolean,
+    ): GeneratedSecretInfo =
+        call(CallKind.Secret) { it.generateSshKey(algorithm, comment, domain, recordInHistory) }
+
     /** Recently generated secrets. */
     suspend fun generatorHistory(limit: UInt?): List<GeneratorHistoryInfo> =
         call(CallKind.Secret) { it.generatorHistory(limit) }
@@ -764,6 +779,17 @@ class DernRepository(
     /** How strong a secret is (Rust's meter). */
     suspend fun measureSecretStrength(secret: String): GeneratorStrengthInfo =
         call(CallKind.Read) { it.measureSecretStrength(secret) }
+
+    /**
+     * How strong a typed secret is (Rust's meter). [secret] becomes a
+     * `String` only at the UniFFI boundary and is wiped afterwards.
+     */
+    suspend fun measureSecretStrength(secret: SecretInput): GeneratorStrengthInfo =
+        try {
+            call(CallKind.Read) { client -> secret.use { client.measureSecretStrength(String(it)) } }
+        } finally {
+            secret.wipe()
+        }
 
     /** The current TOTP code. */
     suspend fun totpNow(totp: String): TotpCode = function(CallKind.Secret) { it.totpNow(totp) }

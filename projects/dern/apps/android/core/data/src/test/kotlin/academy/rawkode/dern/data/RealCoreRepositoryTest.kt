@@ -17,6 +17,7 @@ import academy.rawkode.dern.core.ReauthScope
 import academy.rawkode.dern.core.ReauthTicket
 import academy.rawkode.dern.core.SessionConfiguration
 import academy.rawkode.dern.core.SessionProcess
+import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.UnlockOrigin
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.security.SecretInput
@@ -121,6 +122,47 @@ class RealCoreRepositoryTest {
         private val duringCall: suspend () -> ItemDetail,
     ) : DernClientInterface by real {
         override suspend fun item(vault: String, name: String): ItemDetail = duringCall()
+    }
+
+    @Test
+    fun rustGeneratesBothSshKeyKindsIncludingThePostQuantumHybrid() {
+        val (repository, _) = repository(client)
+        val classic = runBlocking { repository.generateSshKey(SshKeyAlgorithm.ED25519, "alice@phone", null, false) }
+        val hybrid = runBlocking {
+            repository.generateSshKey(SshKeyAlgorithm.MLDSA44_ED25519, "alice@phone", null, false)
+        }
+
+        assertEquals("sshKey", classic.kind)
+        assertTrue(classic.publicValue.orEmpty().startsWith("ssh-ed25519 "))
+        assertEquals("sshKey", hybrid.kind)
+        assertTrue(hybrid.publicValue.orEmpty().startsWith("ssh-mldsa44-ed25519 "))
+        assertTrue(hybrid.publicValue.orEmpty().endsWith(" alice@phone"))
+        assertTrue(hybrid.value.startsWith("-----BEGIN OPENSSH PRIVATE KEY-----"))
+        assertTrue(hybrid.fingerprint.orEmpty().startsWith("SHA256:"))
+        assertTrue("two keys, two fingerprints", hybrid.fingerprint != classic.fingerprint)
+    }
+
+    @Test
+    fun recordingAGeneratedKeyWhileLockedIsRefused() {
+        val (repository, _) = repository(client)
+        try {
+            runBlocking { repository.generateSshKey(SshKeyAlgorithm.MLDSA44_ED25519, "", null, true) }
+            fail("expected Locked")
+        } catch (_: DernFailure.Locked) {
+        }
+    }
+
+    @Test
+    fun rustMeasuresATypedSecretAndTheTypedCharactersAreWiped() {
+        val (repository, _) = repository(client)
+        val characters = "correct horse battery staple".toCharArray()
+        val secret = SecretInput.adopt(characters)
+
+        val strength = runBlocking { repository.measureSecretStrength(secret) }
+
+        assertTrue(strength.effectiveBits > 0.0)
+        assertTrue(secret.isWiped)
+        assertTrue(characters.all { it == '\u0000' })
     }
 
     @Test

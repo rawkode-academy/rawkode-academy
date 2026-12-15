@@ -15,6 +15,7 @@ import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.UnlockOrigin
+import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,6 +71,7 @@ private fun sample(type: Class<*>): Any? = when (type) {
     Protection::class.java -> Protection.Passphrase("correct horse")
     PasskeySetup::class.java -> PasskeySetup.Recover
     GeneratorParams::class.java -> GeneratorParams.SshKey("test")
+    SecretInput::class.java -> SecretInput.adopt("typed secret".toCharArray())
     ReauthChallenge::class.java -> ReauthChallenge(
         nonce = ByteArray(32),
         scope = ReauthScope.EXPORT,
