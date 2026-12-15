@@ -67,6 +67,24 @@ const dex = (name, classes) => {
 }
 
 const dernClient = 'package academy.rawkode.dern.core;\npublic class DernClient {}\n'
+// What JNA and UniFFI look up by name at run time, as the generated bindings
+// and JNA declare it, and as R8 leaves it under the keep rules.
+const jna = {
+  'com.sun.jna.Native': 'package com.sun.jna;\npublic final class Native { public static void register(Class<?> type, String library) {} }\n',
+  'com.sun.jna.Pointer': 'package com.sun.jna;\npublic class Pointer { protected long peer; }\n',
+  'com.sun.jna.Structure': 'package com.sun.jna;\npublic abstract class Structure { protected java.util.List<String> getFieldOrder() { return null; } }\n',
+  'com.sun.jna.Callback': 'package com.sun.jna;\npublic interface Callback {}\n',
+}
+const bindings = (rustBufferFields, nativeName) => ({
+  ...jna,
+  'academy.rawkode.dern.core.DernClient': dernClient,
+  'academy.rawkode.dern.core.UniffiLib': `package academy.rawkode.dern.core;\npublic final class UniffiLib { public native long ${nativeName}(long size); public native void ffi_dern_mobile_rustbuffer_free(long buffer); }\n`,
+  'academy.rawkode.dern.core.IntegrityCheckingUniffiLib': 'package academy.rawkode.dern.core;\npublic final class IntegrityCheckingUniffiLib { public native int ffi_dern_mobile_uniffi_contract_version(); }\n',
+  'academy.rawkode.dern.core.RustBuffer': `package academy.rawkode.dern.core;\npublic class RustBuffer extends com.sun.jna.Structure { ${rustBufferFields.map(([type, name]) => `public ${type} ${name};`).join(' ')} }\n`,
+  'academy.rawkode.dern.core.UniffiCallbackInterfaceLockListenerMethod0': 'package academy.rawkode.dern.core;\npublic interface UniffiCallbackInterfaceLockListenerMethod0 extends com.sun.jna.Callback { void callback(long handle); }\n',
+  'academy.rawkode.dern.core.uniffiCallbackInterfaceLockListener': 'package academy.rawkode.dern.core;\npublic final class uniffiCallbackInterfaceLockListener { public static final class uniffiFree implements com.sun.jna.Callback { public void callback(long handle) {} } }\n',
+})
+const keptRustBuffer = [['long', 'capacity'], ['long', 'len'], ['com.sun.jna.Pointer', 'data']]
 const mainActivity = 'package academy.rawkode.dern;\npublic class MainActivity {}\n'
 const flutterActivity = 'package io.flutter.embedding.android;\npublic class FlutterActivity {}\n'
 
@@ -173,11 +191,17 @@ before(() => {
     libraries[`${abi}/jna4k`] = library(abi, 4096, 'libjnidispatch.so')
   }
 
-  dexFiles.real = dex('real', { 'academy.rawkode.dern.core.DernClient': dernClient, 'academy.rawkode.dern.MainActivity': mainActivity })
+  dexFiles.real = dex('real', { ...bindings(keptRustBuffer, 'ffi_dern_mobile_rustbuffer_alloc'), 'academy.rawkode.dern.MainActivity': mainActivity })
   dexFiles.stub = dex('stub', { 'academy.rawkode.dern.MainActivity': mainActivity })
   dexFiles.flutter = dex('flutter', {
-    'academy.rawkode.dern.core.DernClient': dernClient,
+    ...bindings(keptRustBuffer, 'ffi_dern_mobile_rustbuffer_alloc'),
     'io.flutter.embedding.android.FlutterActivity': flutterActivity,
+  })
+  // What R8 does to the bindings without the keep rules: fields and native
+  // methods renamed.
+  dexFiles.renamed = dex('renamed', {
+    ...bindings([['long', 'a'], ['long', 'b'], ['com.sun.jna.Pointer', 'c']], 'a'),
+    'academy.rawkode.dern.MainActivity': mainActivity,
   })
 
   for (const name of ['upload', 'other']) {
@@ -236,6 +260,13 @@ test('fails when backup or cleartext traffic is allowed', () => {
 
 test('fails when the DernClient class is missing (stub bindings)', () => {
   assertFails(bundle({ dex: 'stub' }), /lack academy\.rawkode\.dern\.core\.DernClient/)
+})
+
+test('fails when R8 renamed what JNA and UniFFI look up by name', () => {
+  const { status, output } = verify(bundle({ dex: 'renamed' }))
+  assert.equal(status, 1, output)
+  assert.match(output, /lack Lacademy\/rawkode\/dern\/core\/RustBuffer;\.capacity under its own name/)
+  assert.match(output, /lack Lacademy\/rawkode\/dern\/core\/UniffiLib;\.ffi_dern_mobile_rustbuffer_alloc under its own name/)
 })
 
 test('fails when the dex files contain Flutter classes', () => {

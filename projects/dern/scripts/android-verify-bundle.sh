@@ -17,13 +17,18 @@
 #     false;
 #   - the dex files lack academy.rawkode.dern.core.DernClient (the real UniFFI
 #     bindings) or contain any io.flutter class;
+#   - R8 renamed or removed a name JNA and UniFFI resolve by reflection or
+#     from native code: the native methods UniffiLib and
+#     IntegrityCheckingUniffiLib register by name, RustBuffer's fields that
+#     @Structure.FieldOrder lists, and the JNA classes and members
+#     libjnidispatch.so looks up;
 #   - the versionCode is not above DERN_VERSION_CODE_FLOOR;
 #   - the bundle is not signed by exactly the expected upload certificate.
 # Prints every failure, then exits 1 if there was one.
 set -euo pipefail
 
 if [[ $# -ne 1 || "$1" == -* ]]; then
-  sed -n '2,23p' "$0" >&2
+  sed -n '2,27p' "$0" >&2
   exit 2
 fi
 aab="$1"
@@ -164,10 +169,21 @@ if [[ ${#dex_files[@]} -eq 0 ]]; then
   fail "the bundle has no dex files"
 else
   classes="$work/classes.txt"
+  members="$work/members.txt"
+  : >"$classes"
+  : >"$members"
   for dex in "${dex_files[@]}"; do
-    if ! "$dexdump" "$dex" 2>/dev/null | sed -n "s/^ *Class descriptor *: '\(.*\)'$/\1/p" >>"$classes"; then
+    if ! dump="$("$dexdump" "$dex" 2>/dev/null)"; then
       fail "dexdump could not read ${dex#"$work/"}"
+      continue
     fi
+    sed -n "s/^ *Class descriptor *: '\(.*\)'$/\1/p" <<<"$dump" >>"$classes"
+    # "<class> <member>" for every field and method, as dexdump lists them
+    # under "#n : (in <class>)".
+    awk '
+      /^ *#[0-9]+ *: \(in L[^)]*\)$/ { owner = $0; sub(/^.*\(in /, "", owner); sub(/\)$/, "", owner); next }
+      owner != "" && /^ *name *: '"'"'/ { name = $0; sub(/^[^'"'"']*'"'"'/, "", name); sub(/'"'"'$/, "", name); print owner " " name; owner = "" }
+    ' <<<"$dump" >>"$members"
   done
   if ! grep -qxF 'Lacademy/rawkode/dern/core/DernClient;' "$classes"; then
     fail "the dex files lack academy.rawkode.dern.core.DernClient: the UniFFI bindings are not compiled in"
@@ -175,6 +191,27 @@ else
   if grep -q '^Lio/flutter/' "$classes"; then
     fail "the dex files contain io.flutter classes"
   fi
+  # Names JNA and UniFFI find at run time, so R8 must leave them as they
+  # are. A missing one is a release that installs and then cannot reach
+  # its core.
+  reflected_members=(
+    'Lacademy/rawkode/dern/core/UniffiLib; ffi_dern_mobile_rustbuffer_alloc'
+    'Lacademy/rawkode/dern/core/UniffiLib; ffi_dern_mobile_rustbuffer_free'
+    'Lacademy/rawkode/dern/core/IntegrityCheckingUniffiLib; ffi_dern_mobile_uniffi_contract_version'
+    'Lacademy/rawkode/dern/core/RustBuffer; capacity'
+    'Lacademy/rawkode/dern/core/RustBuffer; len'
+    'Lacademy/rawkode/dern/core/RustBuffer; data'
+    'Lcom/sun/jna/Native; register'
+    'Lcom/sun/jna/Pointer; peer'
+    'Lcom/sun/jna/Structure; getFieldOrder'
+    'Lacademy/rawkode/dern/core/UniffiCallbackInterfaceLockListenerMethod0; callback'
+    'Lacademy/rawkode/dern/core/uniffiCallbackInterfaceLockListener$uniffiFree; callback'
+  )
+  for member in "${reflected_members[@]}"; do
+    if ! grep -qxF "$member" "$members"; then
+      fail "the dex files lack ${member/ /.} under its own name: R8 renamed or removed what JNA and UniFFI look up at run time"
+    fi
+  done
 fi
 
 # Upload signature: exactly one signer, the expected certificate.
