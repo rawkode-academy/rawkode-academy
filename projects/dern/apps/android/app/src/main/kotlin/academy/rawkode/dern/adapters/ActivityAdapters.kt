@@ -70,24 +70,30 @@ class AccountRecoveryCeremonies(private val host: ActivityHost) : RecoveryCeremo
 
 /**
  * [DeviceKeyVault] over [AndroidKeystoreWrapper] for the keyring in
- * `filesDir/dern`, bound to the attached activity for every call: the
- * wrapper's BiometricPrompt needs one. Each [unwrap] prompts again, with
- * the purpose as the prompt's title; nothing is cached here.
+ * `filesDir/dern`. Only [create] and [unwrap] bind to the attached
+ * activity, because only their BiometricPrompt needs one; whether a key
+ * is stored, what the device can enrol and deleting the key read the
+ * [application] context, so they work while no activity is attached. Each
+ * [unwrap] prompts again, with the purpose as the prompt's title; nothing
+ * is cached here.
  */
-class KeystoreDeviceKeyVault(private val host: ActivityHost) : DeviceKeyVault {
+class KeystoreDeviceKeyVault(
+    private val application: Context,
+    private val host: ActivityHost,
+) : DeviceKeyVault {
     private fun wrapper(): AndroidKeystoreWrapper {
         val activity = host.require()
         return AndroidKeystoreWrapper(activity, keyringDir(activity))
     }
 
     override val stored: Boolean
-        get() = wrapper().stored
+        get() = AndroidKeystoreWrapper.isStored(keyringDir(application))
 
     override val available: Boolean
-        get() = wrapper().available
+        get() = AndroidKeystoreWrapper.isAvailable(application)
 
     override val strongBiometricAvailable: Boolean
-        get() = wrapper().strongBiometricAvailable
+        get() = AndroidKeystoreWrapper.isStrongBiometricAvailable(application)
 
     override suspend fun create(biometricOnly: Boolean): StagedDeviceKey {
         val staged = wrapper().create(biometricOnly)
@@ -102,7 +108,7 @@ class KeystoreDeviceKeyVault(private val host: ActivityHost) : DeviceKeyVault {
         wrapper().unwrap(purpose.title, purpose.subtitle)
 
     override fun deleteStoredKey() {
-        wrapper().deleteStoredKey()
+        AndroidKeystoreWrapper.deleteStoredKey(keyringDir(application))
     }
 }
 

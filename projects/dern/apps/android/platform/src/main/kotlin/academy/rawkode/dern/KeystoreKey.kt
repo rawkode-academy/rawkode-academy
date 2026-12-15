@@ -62,20 +62,18 @@ class StagedKey(
  */
 class AndroidKeystoreWrapper(
     private val activity: FragmentActivity,
-    dir: File,
+    private val dir: File,
 ) {
-    private val file = File(dir, "keyring.wrap")
+    private val file = File(dir, WRAPPED_KEY_FILE)
 
     val available: Boolean
-        get() = BiometricManager.from(activity).canAuthenticate(authenticators()) ==
-            BiometricManager.BIOMETRIC_SUCCESS
+        get() = isAvailable(activity)
 
     val strongBiometricAvailable: Boolean
-        get() = BiometricManager.from(activity).canAuthenticate(BIOMETRIC_STRONG) ==
-            BiometricManager.BIOMETRIC_SUCCESS
+        get() = isStrongBiometricAvailable(activity)
 
     val stored: Boolean
-        get() = file.exists()
+        get() = isStored(dir)
 
     suspend fun create(biometricOnly: Boolean): StagedKey {
         if (!available) {
@@ -205,27 +203,7 @@ class AndroidKeystoreWrapper(
     }
 
     fun deleteStoredKey() {
-        val storedAlias = runCatching {
-            if (file.exists()) parseAliasOrNull(file.readBytes()) else null
-        }.getOrNull()
-        runCatching { file.delete() }
-        runCatching { File(file.path + ".tmp").delete() }
-        runCatching {
-            val ks = keyStore()
-            if (storedAlias != null) {
-                runCatching { ks.deleteEntry(storedAlias) }
-            }
-            runCatching { ks.deleteEntry(LEGACY_ALIAS) }
-            runCatching { ks.deleteEntry(UV_ALIAS) }
-            runCatching { ks.deleteEntry(UV_TIME_BOUND_ALIAS) }
-            val aliases = ks.aliases()
-            while (aliases.hasMoreElements()) {
-                val alias = aliases.nextElement()
-                if (alias.startsWith(ALIAS_PREFIX)) {
-                    runCatching { ks.deleteEntry(alias) }
-                }
-            }
-        }
+        deleteStoredKey(dir)
     }
 
     private suspend fun sealNewDeviceKey(
@@ -504,8 +482,6 @@ class AndroidKeystoreWrapper(
         }
     }
 
-    private fun keyStore(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-
     private fun buildKey(
         alias: String,
         strongBox: Boolean,
@@ -778,6 +754,7 @@ class AndroidKeystoreWrapper(
     companion object {
         /** The prompt title of a plain unlock. */
         const val UNLOCK_TITLE = "Unlock Dern"
+        private const val WRAPPED_KEY_FILE = "keyring.wrap"
         private const val KEYSTORE = "AndroidKeyStore"
         private const val LEGACY_ALIAS = "dern-keyring"
         private const val ALIAS_PREFIX = "dern-keyring-v2"
@@ -807,6 +784,51 @@ class AndroidKeystoreWrapper(
         private fun authenticators(): Int =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) BIOMETRIC_STRONG or DEVICE_CREDENTIAL
             else BIOMETRIC_STRONG
+
+        private fun keyStore(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+
+        /** Whether a wrapped key is stored in [dir]. Needs no activity. */
+        fun isStored(dir: File): Boolean = File(dir, WRAPPED_KEY_FILE).exists()
+
+        /** Whether a screen lock or a strong biometric is enrolled. Any [context] will do. */
+        fun isAvailable(context: Context): Boolean =
+            BiometricManager.from(context).canAuthenticate(authenticators()) ==
+                BiometricManager.BIOMETRIC_SUCCESS
+
+        /** Whether a class 3 biometric is enrolled. Any [context] will do. */
+        fun isStrongBiometricAvailable(context: Context): Boolean =
+            BiometricManager.from(context).canAuthenticate(BIOMETRIC_STRONG) ==
+                BiometricManager.BIOMETRIC_SUCCESS
+
+        /**
+         * Deletes the wrapped key in [dir] and every Dern Keystore entry.
+         * Needs no activity, so a post-operation hook can run it while none
+         * is attached.
+         */
+        fun deleteStoredKey(dir: File) {
+            val file = File(dir, WRAPPED_KEY_FILE)
+            val storedAlias = runCatching {
+                if (file.exists()) parseAliasOrNull(file.readBytes()) else null
+            }.getOrNull()
+            runCatching { file.delete() }
+            runCatching { File(file.path + ".tmp").delete() }
+            runCatching {
+                val ks = keyStore()
+                if (storedAlias != null) {
+                    runCatching { ks.deleteEntry(storedAlias) }
+                }
+                runCatching { ks.deleteEntry(LEGACY_ALIAS) }
+                runCatching { ks.deleteEntry(UV_ALIAS) }
+                runCatching { ks.deleteEntry(UV_TIME_BOUND_ALIAS) }
+                val aliases = ks.aliases()
+                while (aliases.hasMoreElements()) {
+                    val alias = aliases.nextElement()
+                    if (alias.startsWith(ALIAS_PREFIX)) {
+                        runCatching { ks.deleteEntry(alias) }
+                    }
+                }
+            }
+        }
     }
 }
 

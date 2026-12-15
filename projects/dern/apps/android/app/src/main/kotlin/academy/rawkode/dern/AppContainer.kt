@@ -54,7 +54,7 @@ class AppContainer(application: DernApplication) : RootDependencies {
     val deviceName: DeviceName = SystemDeviceName(application)
 
     /** The Keystore device key, prompting on the attached activity. */
-    private val deviceKeys = KeystoreDeviceKeyVault(activityHost)
+    private val deviceKeys = KeystoreDeviceKeyVault(application, activityHost)
 
     /** The typed repository over the client. */
     val repository = DernRepository(
