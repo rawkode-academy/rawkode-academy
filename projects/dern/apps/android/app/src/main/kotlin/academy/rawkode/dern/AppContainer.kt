@@ -30,6 +30,7 @@ import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PendingApprovals
 import academy.rawkode.dern.data.PreferencesStore
 import academy.rawkode.dern.data.ProtectionProvider
+import academy.rawkode.dern.data.RepositorySponsorBackend
 import academy.rawkode.dern.data.RustSensitiveClipboard
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.WatchtowerAudits
@@ -42,6 +43,8 @@ import academy.rawkode.dern.feature.vaults.RepositoryVaultsSource
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
 import academy.rawkode.dern.feature.passkeys.PasskeysService
 import academy.rawkode.dern.feature.passkeys.RepositoryPasskeysService
+import academy.rawkode.dern.feature.devices.DevicesDependencies
+import academy.rawkode.dern.feature.devices.RepositoryDevicesBackend
 import academy.rawkode.dern.adapters.BoundedIconDecoder
 import androidx.compose.ui.graphics.ImageBitmap
 import academy.rawkode.dern.data.SessionActivity
@@ -55,6 +58,7 @@ import academy.rawkode.dern.adapters.RepositoryPendingSignIn
 import academy.rawkode.dern.adapters.StoredAppearanceSettings
 import academy.rawkode.dern.data.KeyringProtection
 import academy.rawkode.dern.root.PendingSignIn
+import academy.rawkode.dern.data.SponsorSessions
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.settings.RepositoryAccountSecurity
 import academy.rawkode.dern.settings.RepositorySettingsHub
@@ -215,6 +219,24 @@ class AppContainer(application: DernApplication) : RootDependencies {
         reauthenticator = ProtectionReauthenticator(protection),
         documents = documentIo,
         lock = lockController,
+    )
+
+    /**
+     * Adding a device from this phone: one session at a time, started only
+     * behind a fresh `AddDevice` re-authentication, cancelled on every lock.
+     */
+    val sponsorSessions = SponsorSessions(
+        backend = RepositorySponsorBackend(repository, protection),
+        approvals = approvals,
+        lock = lockController,
+        scope = scope,
+    )
+
+    /** What Devices & Sync needs. */
+    override val devices = DevicesDependencies(
+        backend = RepositoryDevicesBackend(repository, protection),
+        sponsors = sponsorSessions,
+        clipboard = sensitiveClipboard,
     )
 
     /** The device status and active account the root graph follows. */

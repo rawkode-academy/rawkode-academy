@@ -1,5 +1,6 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.feature.devices.DevicesAndSyncScreen
 import academy.rawkode.dern.feature.generator.GeneratorRoute
 import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
@@ -28,6 +29,7 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
     val watchtower = dependencies.watchtowerAudits
     val generator = dependencies.generator
     val transfer = dependencies.transfer
+    val devices = dependencies.devices
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
         vaults != null && route == DernRoute.Vaults -> VaultsHomeRoute(vaults, navigator)
@@ -40,6 +42,7 @@ internal fun FeatureRouteScreen(route: DernRoute, session: SessionHolder, depend
         generator != null && route == DernRoute.Generator -> GeneratorRoute(generator)
         route == DernRoute.Passkeys -> PasskeysRoute(dependencies.passkeys)
         transfer != null && route.isTransferRoute -> TransferRoute(route, transfer, session::open)
+        devices != null && route == DernRoute.DevicesSync -> DevicesAndSyncScreen(devices)
         else -> PlaceholderRouteScreen(route)
     }
 }

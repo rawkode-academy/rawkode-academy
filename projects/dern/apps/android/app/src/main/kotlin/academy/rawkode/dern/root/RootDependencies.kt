@@ -3,6 +3,7 @@ package academy.rawkode.dern.root
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.data.LockController
+import academy.rawkode.dern.feature.devices.DevicesDependencies
 import academy.rawkode.dern.feature.passkeys.PasskeysService
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.SignInState
@@ -146,6 +147,10 @@ interface RootDependencies {
 
     /** What the import, backup and plaintext export screens need; `null` shows placeholders. */
     val transfer: TransferDependencies?
+        get() = null
+
+    /** What Devices & Sync needs; `null` shows its placeholder. */
+    val devices: DevicesDependencies?
         get() = null
 
     /** An application that supplies its own dependencies, as tests do. */
