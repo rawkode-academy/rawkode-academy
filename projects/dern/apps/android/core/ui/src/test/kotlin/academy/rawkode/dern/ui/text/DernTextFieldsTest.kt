@@ -148,6 +148,59 @@ class DernTextFieldsTest {
     }
 
     @Test
+    fun aKeptStateHoldsItsValueWhileTheFieldIsHiddenAndRefillsTheNextOne() {
+        val state = SecretFieldState(keepWhileHidden = true)
+        var shown by mutableStateOf(true)
+        setContent { if (shown) SecretTextField(state = state, label = "Password") }
+        val first = secretEditTexts().single()
+        typeInto(first, "hunter2")
+
+        shown = false
+        compose.waitForIdle()
+        assertEquals("the hidden field is wiped", 0, first.text.length)
+        assertEquals(7, state.length)
+        assertEquals("hunter2", state.read().use { String(it) })
+
+        shown = true
+        compose.waitForIdle()
+        val second = secretEditTexts().single()
+        assertEquals("hunter2", second.text.toString())
+
+        state.clear()
+        compose.waitForIdle()
+        assertEquals(0, second.text.length)
+        assertTrue(state.read().isEmpty)
+    }
+
+    @Test
+    fun aReplacedValueIsNotAnEditButTypingIs() {
+        val state = SecretFieldState(keepWhileHidden = true)
+        state.replace("from the vault")
+        assertEquals(14, state.length)
+        setContent { SecretTextField(state = state, label = "Password") }
+        val field = secretEditTexts().single()
+        assertEquals("from the vault", field.text.toString())
+        assertEquals(SecretFieldMode.Masked, field.mode)
+        val beforeTyping = activityReports
+
+        compose.runOnUiThread { state.replace("generated") }
+        compose.waitForIdle()
+        assertEquals("generated", field.text.toString())
+        assertFalse("a replaced value is not the user's edit", state.edited)
+        assertEquals("a replaced value is not activity", beforeTyping, activityReports)
+
+        typeInto(field, "!")
+        assertTrue(state.edited)
+    }
+
+    @Test
+    fun anUnkeptStateDropsAValueSetBeforeItsFieldExists() {
+        val state = SecretFieldState()
+        state.replace("never shown")
+        assertTrue(state.read().isEmpty)
+    }
+
+    @Test
     fun aMultilineSecretFieldIsUnmaskedWithoutAShowButton() {
         val state = SecretFieldState()
         setContent { SecretTextField(state = state, label = "Notes", multiline = true) }

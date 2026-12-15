@@ -18,6 +18,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,10 +35,20 @@ import androidx.lifecycle.compose.LifecycleEventEffect
  * The handle a screen holds on a [SecretTextField]. It exposes only the
  * length; the value comes out once, as a [SecretInput], through [read].
  * Never keep it in saved state.
+ *
+ * With [keepWhileHidden] the value outlives the field: when the field
+ * leaves the composition (a collapsed group, a recreated activity) its
+ * text moves into a wipeable buffer here and back into the next field
+ * attached. An editor holds such states in its session-scoped ViewModel
+ * and [clear]s them on save, on a lock and when it is cleared. Without it,
+ * the value goes with the field, wiped.
  */
 @Stable
-class SecretFieldState {
+class SecretFieldState(private val keepWhileHidden: Boolean = false) {
     private var editText: DernSecretEditText? = null
+
+    // The value while no field shows it; only with keepWhileHidden.
+    private var held: CharArray? = null
 
     /** The number of characters typed. */
     var length: Int by mutableIntStateOf(0)
@@ -50,16 +61,50 @@ class SecretFieldState {
     var revision: Int by mutableIntStateOf(0)
         private set
 
+    /**
+     * True once the user changed the text (typing, pasting, deleting);
+     * [replace] and [clear] do not count. An editor asks before leaving.
+     */
+    var edited: Boolean by mutableStateOf(false)
+        private set
+
     /** True while the field is empty. */
     val isEmpty: Boolean
         get() = length == 0
 
     /** The current value; the caller wipes it (see [SecretInput.use]). Empty when the field is gone. */
-    fun read(): SecretInput = editText?.readSecret() ?: SecretInput.empty()
+    fun read(): SecretInput =
+        editText?.readSecret() ?: held?.let { SecretInput.adopt(it.copyOf()) } ?: SecretInput.empty()
+
+    /**
+     * Puts [value] in the field, as a value read from the vault or one Rust
+     * generated, without counting it as the user's edit. Before a field is
+     * attached, the value waits here only with [keepWhileHidden].
+     */
+    fun replace(value: CharSequence) {
+        val characters = CharArray(value.length)
+        for (index in characters.indices) characters[index] = value[index]
+        val field = editText
+        when {
+            field != null -> {
+                field.replaceSecret(characters)
+                characters.fill('\u0000')
+            }
+            keepWhileHidden -> {
+                held?.fill('\u0000')
+                held = characters
+                length = characters.size
+            }
+            else -> characters.fill('\u0000')
+        }
+    }
 
     /** Overwrites and empties the field, as after a submit, a failure or a lock. */
     fun clear() {
         editText?.wipe()
+        held?.fill('\u0000')
+        held = null
+        length = 0
     }
 
     internal fun attach(field: DernSecretEditText) {
@@ -68,12 +113,26 @@ class SecretFieldState {
             length = it
             revision++
         }
+        field.onEdited = { edited = true }
+        held?.let { characters ->
+            field.replaceSecret(characters)
+            characters.fill('\u0000')
+        }
+        held = null
         length = field.text?.length ?: 0
     }
 
+    /** Detaches [field], keeping its value first when this state outlives it. The caller wipes [field]. */
     internal fun detach(field: DernSecretEditText) {
-        if (editText === field) {
-            editText = null
+        if (editText !== field) return
+        editText = null
+        field.onEdited = {}
+        field.onLengthChanged = {}
+        if (keepWhileHidden) {
+            held?.fill('\u0000')
+            held = field.readSecret().use { it.copyOf() }
+            length = held?.size ?: 0
+        } else {
             length = 0
         }
     }
@@ -103,39 +162,43 @@ fun SecretTextField(
     isError: Boolean = false,
     supportingText: String? = null,
 ) {
-    val lockEpoch = LocalWindowProtection.current.lockEpoch
-    var revealed by remember(lockEpoch) { mutableStateOf(false) }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { revealed = false }
-    val mode = when {
-        multiline -> SecretFieldMode.Multiline
-        revealed -> SecretFieldMode.Revealed
-        else -> SecretFieldMode.Masked
-    }
-    SecretEditTextFrame(
-        label = label,
-        modifier = modifier,
-        isError = isError,
-        supportingText = supportingText,
-        trailing = if (multiline) {
-            null
-        } else {
-            {
-                TextButton(onClick = { revealed = !revealed }, enabled = enabled) {
-                    Text(if (revealed) "Hide" else "Show")
+    // One View and one reveal per state: a field that moves to another
+    // state (a list that changed) starts afresh, masked, attached to it.
+    key(state) {
+        val lockEpoch = LocalWindowProtection.current.lockEpoch
+        var revealed by remember(lockEpoch) { mutableStateOf(false) }
+        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { revealed = false }
+        val mode = when {
+            multiline -> SecretFieldMode.Multiline
+            revealed -> SecretFieldMode.Revealed
+            else -> SecretFieldMode.Masked
+        }
+        SecretEditTextFrame(
+            label = label,
+            modifier = modifier,
+            isError = isError,
+            supportingText = supportingText,
+            trailing = if (multiline) {
+                null
+            } else {
+                {
+                    TextButton(onClick = { revealed = !revealed }, enabled = enabled) {
+                        Text(if (revealed) "Hide" else "Show")
+                    }
                 }
-            }
-        },
-    ) {
-        SecretEditText(
-            mode = mode,
-            hint = label,
-            enabled = enabled,
-            onCreated = state::attach,
-            onReleased = {
-                it.wipe()
-                state.detach(it)
             },
-        )
+        ) {
+            SecretEditText(
+                mode = mode,
+                hint = label,
+                enabled = enabled,
+                onCreated = state::attach,
+                onReleased = {
+                    state.detach(it)
+                    it.wipe()
+                },
+            )
+        }
     }
 }
 
