@@ -1,35 +1,26 @@
 package academy.rawkode.dern.data
 
 import academy.rawkode.dern.core.LockReason
-import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /** [WebsiteIcons]: Rust's opt-in decides, nothing is asked while off, and the cache never outlives a lock. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE)
 class WebsiteIconsTest {
-    private val context: Context
-        get() = RuntimeEnvironment.getApplication()
-
-    private fun preferences(): PreferencesStore = PreferencesStore.open(context)
-
     /** Decodes the fake icon bytes into a label, as ImageDecoder would into a bitmap. */
     private val decoder = IconDecoder { bytes -> "icon:${bytes.size}" }
 
     private fun icons(fakes: Fakes, capacity: Int = WebsiteIcons.DEFAULT_CAPACITY) = WebsiteIcons(
         repository = fakes.repository(Dispatchers.Unconfined),
-        preferences = preferences(),
         lock = fakes.lock,
         decoder = decoder,
         capacity = capacity,
@@ -79,7 +70,7 @@ class WebsiteIconsTest {
     @Test
     fun undecodableBytesShowAMonogram() {
         val fakes = fakes(enabled = true)
-        val icons = WebsiteIcons(fakes.repository(Dispatchers.Unconfined), preferences(), fakes.lock, IconDecoder<String> {
+        val icons = WebsiteIcons(fakes.repository(Dispatchers.Unconfined), fakes.lock, IconDecoder<String> {
             throw IllegalArgumentException("not an image")
         })
 
@@ -153,61 +144,5 @@ class WebsiteIconsTest {
 
         assertEquals(2, icons.cachedCount)
         assertEquals(4, fakes.recorder.clientNames().count { it == "websiteIcon" })
-    }
-
-    @Test
-    fun aTrueLegacyOptInMovesIntoRustOnceAndIsDeleted() {
-        preferences().apply {
-            // The Flutter build's explicit opt-in.
-            context.getSharedPreferences(PreferencesStore.NAME, Context.MODE_PRIVATE).edit()
-                .putBoolean(PreferencesStore.SHOW_WEBSITE_ICONS_OPT_IN, true).commit()
-        }
-        val enabledArguments = mutableListOf<Any?>()
-        val fakes = fakes(
-            enabled = false,
-            extra = mapOf("setWebsiteIconsEnabled" to { arguments -> enabledArguments += arguments[0] }),
-        )
-        val icons = icons(fakes)
-
-        runBlocking { icons.migrateLegacyOptIn() }
-        runBlocking { icons.migrateLegacyOptIn() }
-
-        assertEquals(listOf<Any?>(true), enabledArguments)
-        assertFalse(preferences().hasLegacyWebsiteIconsOptIn())
-        assertEquals(true, icons.enabled.value)
-    }
-
-    @Test
-    fun aFalseOrMissingLegacyOptInLeavesRustAtItsDefault() {
-        context.getSharedPreferences(PreferencesStore.NAME, Context.MODE_PRIVATE).edit()
-            .putBoolean(PreferencesStore.SHOW_WEBSITE_ICONS_OPT_IN, false).commit()
-        val fakes = fakes(enabled = false)
-        val icons = icons(fakes)
-
-        runBlocking { icons.migrateLegacyOptIn() }
-        runBlocking { icons.migrateLegacyOptIn() }
-
-        assertEquals(emptyList<String>(), fakes.recorder.clientNames())
-        assertFalse(preferences().hasLegacyWebsiteIconsOptIn())
-    }
-
-    @Test
-    fun aRefusedMigrationKeepsTheOptInForTheNextUnlock() {
-        context.getSharedPreferences(PreferencesStore.NAME, Context.MODE_PRIVATE).edit()
-            .putBoolean(PreferencesStore.SHOW_WEBSITE_ICONS_OPT_IN, true).commit()
-        val fakes = fakes(
-            enabled = false,
-            extra = mapOf("setWebsiteIconsEnabled" to { _ -> throw IllegalStateException("locked") }),
-        )
-        val icons = icons(fakes)
-
-        try {
-            runBlocking { icons.migrateLegacyOptIn() }
-            fail("the refusal reaches the caller")
-        } catch (_: DernFailure) {
-            // Expected.
-        }
-
-        assertTrue(preferences().legacyWebsiteIconsOptIn())
     }
 }

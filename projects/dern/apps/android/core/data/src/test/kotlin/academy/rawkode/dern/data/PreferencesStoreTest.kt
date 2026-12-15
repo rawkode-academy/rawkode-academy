@@ -44,50 +44,27 @@ class PreferencesStoreTest {
                 "\"contactUri\":\"content://com.android.contacts/contacts/lookup/0r1/1\"}",
             store.contactCardPreferencesJson(),
         )
-        assertTrue(store.hasLegacyWebsiteIconsOptIn())
-        assertTrue(store.legacyWebsiteIconsOptIn())
+        // The Flutter build's icon opt-in is left as it was, and nothing reads it.
+        assertTrue(stored().getBoolean(PreferencesStore.SHOW_WEBSITE_ICONS_OPT_IN, false))
     }
 
     @Test
     fun aLegacyShowWebsiteIconsAloneLeavesIconsOffAndIsRemoved() {
         val store = storeFrom("flutter-legacy-icons-only.xml")
 
-        assertFalse(store.hasLegacyWebsiteIconsOptIn())
-        assertFalse(store.legacyWebsiteIconsOptIn())
         assertFalse(stored().contains(PreferencesStore.LEGACY_SHOW_WEBSITE_ICONS))
         // The rest of the file is untouched.
         assertEquals(StoredAppearance("nord", null, "system"), store.appearance.value)
     }
 
     @Test
-    fun anExplicitFalseOptInIsNoConsent() {
-        stored().edit().putBoolean(PreferencesStore.SHOW_WEBSITE_ICONS_OPT_IN, false).commit()
-        val store = PreferencesStore.open(context)
-
-        assertTrue(store.hasLegacyWebsiteIconsOptIn())
-        assertFalse(store.legacyWebsiteIconsOptIn())
-    }
-
-    @Test
     fun aMistypedValueReadsAsUnset() {
         stored().edit()
-            .putString(PreferencesStore.SHOW_WEBSITE_ICONS_OPT_IN, "true")
             .putInt(PreferencesStore.THEME_PRESET, 3)
             .commit()
         val store = PreferencesStore.open(context)
 
-        assertFalse(store.legacyWebsiteIconsOptIn())
         assertNull(store.appearance.value.themePreset)
-    }
-
-    @Test
-    fun forgettingTheOptInDeletesTheKey() {
-        val store = storeFrom("flutter-opted-in.xml")
-
-        store.forgetLegacyWebsiteIconsOptIn()
-
-        assertFalse(store.hasLegacyWebsiteIconsOptIn())
-        assertFalse(stored().contains(PreferencesStore.SHOW_WEBSITE_ICONS_OPT_IN))
     }
 
     @Test

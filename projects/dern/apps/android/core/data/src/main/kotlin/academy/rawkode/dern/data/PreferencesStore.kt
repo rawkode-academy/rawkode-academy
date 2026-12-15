@@ -1,6 +1,5 @@
 package academy.rawkode.dern.data
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,9 +28,9 @@ data class StoredAppearance(
  * Nothing secret is stored here. Website icons are a consent that lives
  * sealed in the keyring (`set_website_icons_enabled`), off after the
  * upgrade; the only consent key here is the Flutter build's
- * `showWebsiteIconsOptIn`, which the native app leaves where it is and does
- * not move into Rust (design-core S17) until the owner decides otherwise
- * (`WebsiteIcons.migrateLegacyOptIn`, unwired). The older
+ * `showWebsiteIconsOptIn`, which the native app neither reads nor moves
+ * into Rust: the owner decided icons start off after the upgrade, whatever
+ * the Flutter build stored (design-core S17, WP-C5). The older
  * `showWebsiteIcons` key was written alongside every
  * appearance change, so it is no evidence of consent: it is ignored and
  * removed when the store opens.
@@ -73,30 +72,6 @@ class PreferencesStore(private val preferences: SharedPreferences) {
     /** Stores the contact card's settings document; `null` or blank removes it. */
     fun saveContactCardPreferencesJson(json: String?) {
         preferences.edit().putOrRemove(CONTACT_CARD_PREFERENCES_JSON, json?.takeIf { it.isNotBlank() }).apply()
-    }
-
-    /** Whether the Flutter build's explicit icon opt-in key is still stored, whatever its value. */
-    fun hasLegacyWebsiteIconsOptIn(): Boolean = preferences.contains(SHOW_WEBSITE_ICONS_OPT_IN)
-
-    /**
-     * Whether the user explicitly opted in to website icons in the Flutter
-     * build: only a stored `true` under `showWebsiteIconsOptIn` counts.
-     */
-    fun legacyWebsiteIconsOptIn(): Boolean =
-        try {
-            preferences.getBoolean(SHOW_WEBSITE_ICONS_OPT_IN, false)
-        } catch (_: ClassCastException) {
-            false
-        }
-
-    /**
-     * Deletes the legacy opt-in once Rust holds the choice. Written at
-     * once, not queued: a key left behind would be moved into Rust again
-     * after the user turned icons off.
-     */
-    @SuppressLint("ApplySharedPref")
-    fun forgetLegacyWebsiteIconsOptIn() {
-        preferences.edit().remove(SHOW_WEBSITE_ICONS_OPT_IN).commit()
     }
 
     private fun readAppearance() = StoredAppearance(

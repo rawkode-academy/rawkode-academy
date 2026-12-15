@@ -36,7 +36,8 @@ import java.util.Collections
 /**
  * Website icons against the real core (S17): the opt-in is Rust's, sealed
  * in the keyring and off by default; with it off no `website_icon` call is
- * made; and the Flutter build's explicit opt-in moves into Rust once.
+ * made; and the Flutter build's explicit opt-in is not moved into Rust,
+ * so icons stay off after the upgrade (the owner's decision).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE)
@@ -121,7 +122,7 @@ class RealCoreWebsiteIconsTest {
             approvals = PendingApprovals(lock),
             io = Dispatchers.IO,
         )
-        return WebsiteIcons(repository, PreferencesStore.open(context), lock, IconDecoder { "icon" })
+        return WebsiteIcons(repository, lock, IconDecoder { "icon" })
     }
 
     private fun storeLegacyOptIn(value: Boolean) {
@@ -143,10 +144,11 @@ class RealCoreWebsiteIconsTest {
     fun aLegacyShowWebsiteIconsAloneLeavesRustOff() {
         context.getSharedPreferences(PreferencesStore.NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(PreferencesStore.LEGACY_SHOW_WEBSITE_ICONS, true).commit()
+        // The app opens its preferences at start; that drops the key written without consent.
+        PreferencesStore.open(context)
         val icons = icons()
 
-        runBlocking { icons.migrateLegacyOptIn() }
-
+        assertNull(runBlocking { icons.icon("at://did:plc:example/academy.rawkode.dern.vault/self", "item") })
         assertFalse(runBlocking { client.websiteIconsEnabled() })
         assertFalse(
             context.getSharedPreferences(PreferencesStore.NAME, Context.MODE_PRIVATE)
@@ -155,44 +157,18 @@ class RealCoreWebsiteIconsTest {
     }
 
     @Test
-    fun anExplicitOptInMovesIntoTheKeyringOnceAndIsDeleted() {
+    fun theFlutterBuildsExplicitOptInIsNotMovedAndIconsStayOff() {
         storeLegacyOptIn(true)
         val icons = icons()
 
-        runBlocking { icons.migrateLegacyOptIn() }
-
-        assertTrue(runBlocking { client.websiteIconsEnabled() })
-        assertFalse(PreferencesStore.open(context).hasLegacyWebsiteIconsOptIn())
-        // Sealed in the keyring: it survives a lock and an unlock.
-        lock.lockNow(LockReason.EXPLICIT)
-        runBlocking { client.unlockFrom(Protection.DeviceKey(ByteArray(32) { 7 }), UnlockOrigin.APP) }
-        assertTrue(runBlocking { client.websiteIconsEnabled() })
-    }
-
-    @Test
-    fun aFalseOptInLeavesRustOffAndIsDeleted() {
-        storeLegacyOptIn(false)
-        val icons = icons()
-
-        runBlocking { icons.migrateLegacyOptIn() }
+        assertNull(runBlocking { icons.icon("at://did:plc:example/academy.rawkode.dern.vault/self", "item") })
 
         assertFalse(runBlocking { client.websiteIconsEnabled() })
-        assertFalse(PreferencesStore.open(context).hasLegacyWebsiteIconsOptIn())
-        assertEquals(emptyList<String>(), calls.toList())
-    }
-
-    @Test
-    fun aLockedMigrationKeepsTheOptIn() {
-        storeLegacyOptIn(true)
-        lock.lockNow(LockReason.EXPLICIT)
-        val icons = icons()
-
-        try {
-            runBlocking { icons.migrateLegacyOptIn() }
-        } catch (_: DernFailure) {
-            // Locked: Rust refuses.
-        }
-
-        assertTrue(PreferencesStore.open(context).legacyWebsiteIconsOptIn())
+        assertEquals(listOf("websiteIconsEnabled"), calls.toList())
+        // Not read and not deleted: the key is the Flutter build's, left where it was.
+        assertTrue(
+            context.getSharedPreferences(PreferencesStore.NAME, Context.MODE_PRIVATE)
+                .getBoolean(PreferencesStore.SHOW_WEBSITE_ICONS_OPT_IN, false),
+        )
     }
 }

@@ -24,7 +24,6 @@ fun interface IconDecoder<T : Any> {
  */
 class WebsiteIcons<T : Any>(
     private val repository: DernRepository,
-    private val preferences: PreferencesStore,
     private val lock: LockController,
     private val decoder: IconDecoder<T>,
     private val capacity: Int = DEFAULT_CAPACITY,
@@ -46,26 +45,6 @@ class WebsiteIcons<T : Any>(
             enabledState.value = null
             clear()
         }
-    }
-
-    /**
-     * Not called: design-core S17 and WP-C5 keep icons off after the
-     * upgrade, whatever the Flutter build stored, and the owner has not
-     * decided otherwise (open question 6). Kept for that decision.
-     *
-     * Moves the Flutter build's explicit opt-in into Rust, once: a stored
-     * `true` turns icons on in the keyring, and then the preference key is
-     * deleted; a `false` key is just deleted, leaving Rust's default (off).
-     * Needs the app unlocked; when Rust refuses, the key stays for the next
-     * unlock.
-     */
-    suspend fun migrateLegacyOptIn() {
-        if (!preferences.hasLegacyWebsiteIconsOptIn()) return
-        if (preferences.legacyWebsiteIconsOptIn()) {
-            repository.setWebsiteIconsEnabled(true)
-            enabledState.value = true
-        }
-        preferences.forgetLegacyWebsiteIconsOptIn()
     }
 
     /** Reads the opt-in from Rust. */

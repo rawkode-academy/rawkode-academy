@@ -191,7 +191,7 @@ class AppContainer internal constructor(
      * stay in memory and go on every lock.
      */
     val websiteIcons: WebsiteIcons<ImageBitmap> =
-        WebsiteIcons(repository, preferences, lockController, BoundedIconDecoder())
+        WebsiteIcons(repository, lockController, BoundedIconDecoder())
 
     /** The vaults screens: the repository, the lock epoch, the contact card and website icons. */
     override val shellSync: ShellSyncSource = RepositoryShellSync(repository, lockController.lockEpoch)
@@ -308,9 +308,8 @@ class AppContainer internal constructor(
         repository = repository,
         sessionEventsApplied = { application.awaitSessionEvents() },
         // No unlocked upkeep: the Flutter build's icon opt-in is not moved
-        // into the keyring (design-core S17, WP-C5), so icons start off
-        // after the upgrade until the owner decides otherwise (open
-        // question 6). WebsiteIcons.migrateLegacyOptIn is kept unwired.
+        // into the keyring (design-core S17, WP-C5; the owner's decision),
+        // so icons start off after the upgrade until the user turns them on.
     )
 
     /** The settings screens' view of the repository, the protection helpers and the platform. */
