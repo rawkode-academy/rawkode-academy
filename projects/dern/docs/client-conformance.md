@@ -262,10 +262,19 @@ OS version, the build and the date in the evidence cell.
   app login (also an imported one) is offered only behind the pinning
   confirmation, and a launcher app's signing certificate is what gets
   pinned; a password generated for an unrecognised field fills it.
-- **A7** Only when the nightly `androidDevices` pipeline did not pass for
-  the release commit: `./gradlew connectedDebugAndroidTest` with
-  `DeviceSecurityTest` on a phone with 16 KB pages enabled (developer
-  options) and on one with 4 KB pages, both API 34 or later.
+- **A7** Before the first production release, on real phones beside the
+  emulators of `androidDevices`: `./gradlew connectedDebugAndroidTest
+  -Pandroid.testInstrumentationRunnerArguments.expectedPageSize=16384`
+  (`DeviceSecurityTest`) on a phone with 16 KB pages enabled (developer
+  options), and with `expectedPageSize=4096` on one with 4 KB pages, both
+  API 34 or later and at least one with a class-3 biometric enrolled (the
+  per-use device key). This does not replace `androidDevices`: `playRelease`
+  publishes only a commit that pipeline passed on.
+- **A8** Before the first production release, and after any change to the
+  R8 rules: `scripts/android-release-smoke.sh` with the bundle of a
+  validate-only `playRelease` run (the `dern-play-release-aab` artifact) on
+  an arm64 phone without Dern installed. The shrunk release must start and
+  reach its core.
 
 ### iOS device
 

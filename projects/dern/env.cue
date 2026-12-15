@@ -174,6 +174,37 @@ let _playInputsStep = {
 		"""
 }
 
+// A publish needs the device half of the conformance suite (the Keystore,
+// the sheets' window flags, accessibility-sensitive windows and the 16 KB
+// boot) green on the very commit it ships: a successful androidDevices run
+// whose head is this run's commit. Dispatch androidDevices on the release
+// ref first when the nightly has not run on it. validate-only commits
+// nothing to a track, so it runs without one. Reads the Actions API with
+// the job's token (actions: read), before any secret is fetched.
+let _deviceEvidenceStep = {
+	name: "Require the device tests for a publish"
+	env: {
+		INPUT_MODE:   "${{ inputs.mode || 'validate-only' }}"
+		GITHUB_TOKEN: "${{ github.token }}"
+	}
+	run: """
+		set -euo pipefail
+		if [[ "$INPUT_MODE" != "publish" ]]; then
+		  echo "mode $INPUT_MODE publishes nothing: the device tests are not required"
+		  exit 0
+		fi
+		runs="$(curl -fsS \\
+		  -H "Authorization: Bearer $GITHUB_TOKEN" \\
+		  -H "Accept: application/vnd.github+json" \\
+		  "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/dern-androiddevices.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1")"
+		if [[ "$(jq -r '.total_count // 0' <<<"$runs")" -lt 1 ]]; then
+		  echo "::error::No successful dern-androidDevices run on $GITHUB_SHA. Dispatch it on this ref and publish once it passes." >&2
+		  exit 1
+		fi
+		echo "Device tests passed on $GITHUB_SHA: $(jq -r '.workflow_runs[0].html_url' <<<"$runs")"
+		"""
+}
+
 // Every action in the playRelease job runs beside the upload signing key and
 // the Play publisher credentials, so each is pinned to a full commit SHA rather
 // than a mutable tag or branch, and the pipeline sets requirePinnedActions so
@@ -307,8 +338,9 @@ ci: pipelines: {
 	// The device half of the Android conformance suite (Android design A24):
 	// the Keystore, the sheets' window flags, accessibility-sensitive windows
 	// and the 16 KB page-size boot, on Gradle managed devices. Nightly, since
-	// two emulators take longer than a pull request should wait; the device
-	// checklist in docs/client-conformance.md covers a runner without KVM.
+	// two emulators take longer than a pull request should wait, and by hand
+	// on a release ref: playRelease publishes only a commit this pipeline
+	// passed on.
 	androidDevices: _readOnly & {
 		mode: "expanded"
 		when: {
@@ -495,8 +527,12 @@ tasks: {
 		}
 		ci: github: {
 			environment: "production"
+			// The device evidence step lists the androidDevices runs; nothing
+			// else in the job reads the Actions API.
+			permissions: actions: "read"
 			steps: {
 				before: [
+					_deviceEvidenceStep,
 					_gradleWrapperValidationStep,
 					_playInputsStep,
 				]

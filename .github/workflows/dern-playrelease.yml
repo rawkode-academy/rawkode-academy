@@ -39,6 +39,7 @@ concurrency:
 jobs:
   playRelease:
     permissions:
+      actions: read
       contents: read
       id-token: write
     name: playRelease
@@ -140,6 +141,25 @@ jobs:
         INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
         INFISICAL_ORGANIZATION_SLUG: ${{ secrets.INFISICAL_ORGANIZATION_SLUG }}
         INFISICAL_TOKEN: ${{ secrets.INFISICAL_TOKEN }}
+    - name: Require the device tests for a publish
+      run: |-
+        set -euo pipefail
+        if [[ "$INPUT_MODE" != "publish" ]]; then
+          echo "mode $INPUT_MODE publishes nothing: the device tests are not required"
+          exit 0
+        fi
+        runs="$(curl -fsS \
+          -H "Authorization: Bearer $GITHUB_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/dern-androiddevices.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1")"
+        if [[ "$(jq -r '.total_count // 0' <<<"$runs")" -lt 1 ]]; then
+          echo "::error::No successful dern-androidDevices run on $GITHUB_SHA. Dispatch it on this ref and publish once it passes." >&2
+          exit 1
+        fi
+        echo "Device tests passed on $GITHUB_SHA: $(jq -r '.workflow_runs[0].html_url' <<<"$runs")"
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        INPUT_MODE: ${{ inputs.mode || 'validate-only' }}
     - name: Validate Gradle wrapper
       uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c
     - name: Pass Play release inputs
