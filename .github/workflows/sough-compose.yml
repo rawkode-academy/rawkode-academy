@@ -130,6 +130,7 @@ jobs:
       uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9
       with:
         cache: gradle
+        path: ~/.m2/repository/org/robolectric
     - name: Setup Gradle
       uses: gradle/actions/setup-gradle@v4
       with:

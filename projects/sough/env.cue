@@ -117,11 +117,16 @@ let _gradleSetupStep = {
 // Gradle's downloads (~/.gradle/caches and ~/.gradle/wrapper) on the Namespace
 // cache volume, so the compose job stops refetching every dependency from
 // Maven Central. setup-gradle's own Actions cache is off there, so the volume
-// is the job's only Gradle cache. Not added to playRelease.
+// is the job's only Gradle cache. The volume also keeps the android-all jars
+// Robolectric fetches at test time into ~/.m2, outside Gradle. Not added to
+// playRelease.
 let _gradleCacheStep = {
 	name: "Cache Gradle on Namespace volume"
 	uses: "namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9" // v1.7.0
-	with: cache: "gradle"
+	with: {
+		cache: "gradle"
+		path:  "~/.m2/repository/org/robolectric"
+	}
 }
 
 let _gradleSetupWithoutCacheStep = _gradleSetupStep & {
@@ -314,7 +319,7 @@ tasks: {
 					_cargoNdkStep,
 					_javaSetupStep,
 					_androidSdkSetupStep,
-					_gradleSetupStep,
+					_gradleSetupWithoutCacheStep,
 					_playInputsStep,
 				]
 				after: [{
