@@ -19217,6 +19217,18 @@ public func autofillUnpinnedAppMatches(entries: [LoginEntry], appPackage: String
 })
 }
 /**
+ * How long a secret copy stays on the clipboard before Rust wipes it, in
+ * seconds: one constant in `dern-session` for every platform, not a user
+ * setting. Settings screens show this value and never their own.
+ */
+public func sensitiveClipboardTtlSecs() -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_sensitive_clipboard_ttl_secs(uniffiCallStatus
+    )
+})
+}
+/**
  * Reads the authenticated header of a `.dern-backup` archive without running
  * `Argon2id` or unlocking the client.
  */
@@ -19421,6 +19433,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_autofill_unpinned_app_matches() != 55365) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_sensitive_clipboard_ttl_secs() != 17607) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_inspect_dern_backup() != 20498) {

@@ -86,7 +86,7 @@ pub use autofill::{
 };
 pub use clipboard::{
     ClipboardOwnership, ClipboardSink, ClipboardSinkError, ClipboardSinkRecord, ClipboardStatus,
-    SecretCopyKind,
+    SecretCopyKind, sensitive_clipboard_ttl_secs,
 };
 pub use fill::{
     AutofillOverride, AutofillTarget, CardFill, FillCredential, FillFieldChoice, IdentityFill,

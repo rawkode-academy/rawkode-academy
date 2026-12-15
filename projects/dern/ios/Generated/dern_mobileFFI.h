@@ -1319,6 +1319,12 @@ RustBuffer uniffi_dern_mobile_fn_func_autofill_save_target(RustBuffer web_domain
 RustBuffer uniffi_dern_mobile_fn_func_autofill_unpinned_app_matches(RustBuffer entries, RustBuffer app_package, RustBuffer app_cert_sha256s, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_SENSITIVE_CLIPBOARD_TTL_SECS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_SENSITIVE_CLIPBOARD_TTL_SECS
+uint64_t uniffi_dern_mobile_fn_func_sensitive_clipboard_ttl_secs(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_INSPECT_DERN_BACKUP
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_INSPECT_DERN_BACKUP
 RustBuffer uniffi_dern_mobile_fn_func_inspect_dern_backup(RustBuffer backup_bytes, RustCallStatus *_Nonnull out_status
@@ -1662,6 +1668,12 @@ uint16_t uniffi_dern_mobile_checksum_func_autofill_save_target(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_AUTOFILL_UNPINNED_APP_MATCHES
 uint16_t uniffi_dern_mobile_checksum_func_autofill_unpinned_app_matches(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_SENSITIVE_CLIPBOARD_TTL_SECS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_SENSITIVE_CLIPBOARD_TTL_SECS
+uint16_t uniffi_dern_mobile_checksum_func_sensitive_clipboard_ttl_secs(void
     
 );
 #endif

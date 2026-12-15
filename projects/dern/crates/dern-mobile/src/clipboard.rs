@@ -149,6 +149,15 @@ impl From<SecretCopyKind> for ClipboardKind {
     }
 }
 
+/// How long a secret copy stays on the clipboard before Rust wipes it, in
+/// seconds: one constant in `dern-session` for every platform, not a user
+/// setting. Settings screens show this value and never their own.
+#[uniffi::export]
+#[must_use]
+pub fn sensitive_clipboard_ttl_secs() -> u64 {
+    SENSITIVE_CLIPBOARD_TTL_SECS
+}
+
 /// The live secret clip, for the countdown and "wipe now".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct ClipboardStatus {
@@ -658,6 +667,12 @@ mod tests {
         client.clipboard.lock().await.clock = Arc::clone(clock) as Arc<dyn Clock>;
         client.register_clipboard_sink(Arc::clone(sink) as Arc<dyn ClipboardSink>);
         client
+    }
+
+    #[test]
+    fn the_settings_screens_read_the_ttl_from_dern_session() {
+        assert_eq!(sensitive_clipboard_ttl_secs(), SENSITIVE_CLIPBOARD_TTL_SECS);
+        assert_eq!(sensitive_clipboard_ttl_secs(), 30);
     }
 
     #[tokio::test]
