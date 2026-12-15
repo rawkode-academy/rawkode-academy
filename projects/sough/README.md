@@ -269,7 +269,7 @@ GitHub Actions workflows in `.github/workflows/sough-*.yml` are generated from
 
 - `pullRequest` / `default` / `devnet` / `advisories`: Rust formatting, Clippy, tests, devnet integration, and `cargo-deny`.
 - `compose`: On pull requests, runs the Rust fixture and JVM tests, renders screenshots with Robolectric and builds the debug APK.
-- `playRelease`: Runs on pushes to `main` (touching Sough mobile/Rust paths) and via `workflow_dispatch` (track/status choice inputs). Builds the Compose app, signs a multi-ABI (`arm64-v8a`, `armeabi-v7a`) `.aab` and uploads (to the beta track by default) it via [`scripts/publish-play.mjs`](scripts/publish-play.mjs).
+- `playRelease`: Runs on pushes to `main` (touching Sough mobile/Rust paths) and via `workflow_dispatch` (track/status choice inputs). Builds the Compose app, signs a multi-ABI (`arm64-v8a`, `armeabi-v7a`) `.aab` and uploads (to the internal testing track by default) it via [`scripts/publish-play.mjs`](scripts/publish-play.mjs).
 
 To enable automated Google Play uploads:
 

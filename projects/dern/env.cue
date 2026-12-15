@@ -139,13 +139,13 @@ let _playInputs = list.Concat([
 
 // cuenv sets a task's env itself, so a GitHub expression there arrives
 // unexpanded. Pass the manual inputs through the job environment instead; a
-// push to main takes the defaults (publish to beta). Each value is checked
+// push to main takes the defaults (publish to internal testing). Each value is checked
 // against its expected form before it is written, so none can add a line to
 // $GITHUB_ENV.
 let _playInputsStep = {
 	name: "Pass Play release inputs"
 	env: {
-		INPUT_TRACK:                "${{ inputs.track || 'beta' }}"
+		INPUT_TRACK:                "${{ inputs.track || 'internal' }}"
 		INPUT_STATUS:               "${{ inputs.status || 'auto' }}"
 		INPUT_MODE:                 "${{ inputs.mode || 'publish' }}"
 	}
@@ -242,7 +242,7 @@ ci: pipelines: {
 	}
 
 	// Publishes the native Android app to Google Play: every push to main
-	// that touches it goes to the beta track; a manual run picks the track and
+	// that touches it goes to the internal testing track; a manual run picks the track and
 	// status, or validates in a Play edit without committing (validate-only).
 	// The pipeline sets no cuenv environment: the repository's `production`
 	// environment holds 1Password references and Cloudflare variables for
@@ -278,7 +278,7 @@ ci: pipelines: {
 				}
 				track: {
 					description: "Google Play track (cutover: the owner's closed testing track for the upgrade test)"
-					default:     "beta"
+					default:     "internal"
 					type:        "choice"
 					options:     ["internal", "alpha", "beta", "production", "cutover"]
 				}
