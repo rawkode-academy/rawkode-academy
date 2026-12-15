@@ -1050,3 +1050,61 @@ async fn a_ticket_is_refused_after_a_switch_to_another_account() {
         client.switch_account(did.clone()).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn an_enrolled_presence_key_refuses_user_verification_on_the_apps_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = PresenceSigner::new(3);
+    let (client, vault) = unlocked_with_presence(&dir, &signer).await;
+    let assertion = |user_verified: bool| PasskeyAssertionParams {
+        vault: None,
+        rp_id: "example.com".into(),
+        origin: String::new(),
+        challenge_b64: String::new(),
+        allow_credentials_b64: Vec::new(),
+        client_data_hash_b64: Some(dern_core::encoding::b64(&[8u8; 32])),
+        item_name_or_id: None,
+        user_verified,
+    };
+    let create = |user_verified: bool| PasskeyCreateParams {
+        vault: vault.clone(),
+        rp_id: "example.com".into(),
+        rp_name: None,
+        origin: String::new(),
+        user_handle_b64: dern_core::encoding::b64(b"alice"),
+        user_name: "alice".into(),
+        user_display_name: None,
+        challenge_b64: dern_core::encoding::b64(b"a registration challenge"),
+        pub_key_cred_params: vec![-7],
+        exclude_credentials_b64: Vec::new(),
+        item_name: Some("example".into()),
+        attach_to_login: None,
+        user_verified,
+    };
+
+    // A key that cannot sign, or an enrolment check the app could not
+    // answer, must not turn into the app's word for user verification.
+    let error = client
+        .assert_passkey_for_caller(assertion(true), CallerInfo::InApp)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("presence key"), "{error}");
+    let error = client
+        .create_passkey_for_caller(create(true), CallerInfo::InApp)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("presence key"), "{error}");
+    let stored = client
+        .list_passkeys(None, Some("example.com".into()))
+        .await
+        .unwrap();
+    assert_eq!(stored, Vec::new());
+
+    // Without the flag the calls go on, unverified; the assertion then
+    // fails only because this vault holds no passkey for the site.
+    let error = client
+        .assert_passkey_for_caller(assertion(false), CallerInfo::InApp)
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("presence key"), "{error}");
+}

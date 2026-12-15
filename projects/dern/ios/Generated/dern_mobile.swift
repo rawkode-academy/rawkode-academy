@@ -1634,7 +1634,10 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * [`DernClient::assert_passkey`] for `caller`: the origin is derived
      * in Rust from the verified caller, and `params.origin` is ignored. A
      * caller that may not act for `params.rp_id` is refused before
-     * anything is signed.
+     * anything is signed. `params.user_verified` is the client's word, so
+     * once the keyring holds a presence key a `true` is refused: user
+     * verification must then come through
+     * [`DernClient::assert_passkey_for_caller_with_presence`].
      */
     func assertPasskeyForCaller(params: PasskeyAssertionParams, caller: CallerInfo) async throws  -> PasskeyAssertionResult
     
@@ -1669,7 +1672,10 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * [`DernClient::create_passkey`] for `caller`: the origin is derived
      * in Rust from the verified caller, and `params.origin` is ignored. A
      * caller that may not act for `params.rp_id` is refused before
-     * anything is created.
+     * anything is created. `params.user_verified` is the client's word, so
+     * once the keyring holds a presence key a `true` is refused: user
+     * verification must then come through
+     * [`DernClient::create_passkey_for_caller_with_presence`].
      */
     func createPasskeyForCaller(params: PasskeyCreateParams, caller: CallerInfo) async throws  -> PasskeyCreatedResult
     
@@ -4006,7 +4012,10 @@ open func assertPasskey(params: PasskeyAssertionParams)async throws  -> PasskeyA
      * [`DernClient::assert_passkey`] for `caller`: the origin is derived
      * in Rust from the verified caller, and `params.origin` is ignored. A
      * caller that may not act for `params.rp_id` is refused before
-     * anything is signed.
+     * anything is signed. `params.user_verified` is the client's word, so
+     * once the keyring holds a presence key a `true` is refused: user
+     * verification must then come through
+     * [`DernClient::assert_passkey_for_caller_with_presence`].
      */
 open func assertPasskeyForCaller(params: PasskeyAssertionParams, caller: CallerInfo)async throws  -> PasskeyAssertionResult  {
     return
@@ -4097,7 +4106,10 @@ open func createPasskey(params: PasskeyCreateParams)async throws  -> PasskeyCrea
      * [`DernClient::create_passkey`] for `caller`: the origin is derived
      * in Rust from the verified caller, and `params.origin` is ignored. A
      * caller that may not act for `params.rp_id` is refused before
-     * anything is created.
+     * anything is created. `params.user_verified` is the client's word, so
+     * once the keyring holds a presence key a `true` is refused: user
+     * verification must then come through
+     * [`DernClient::create_passkey_for_caller_with_presence`].
      */
 open func createPasskeyForCaller(params: PasskeyCreateParams, caller: CallerInfo)async throws  -> PasskeyCreatedResult  {
     return
@@ -19592,7 +19604,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey() != 10490) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_for_caller() != 24110) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_for_caller() != 34809) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey_for_caller_with_presence() != 45232) {
@@ -19604,7 +19616,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey() != 52382) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey_for_caller() != 57922) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey_for_caller() != 42604) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_create_passkey_for_caller_with_presence() != 54512) {

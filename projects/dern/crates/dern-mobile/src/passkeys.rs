@@ -366,6 +366,21 @@ async fn delete_passkey_in<N: Network, T: TrustStore, C: Clock>(
 }
 
 impl DernClient {
+    /// Refuses a user-verified flag on the client's word (S14) once the
+    /// keyring holds a presence key: on such a device a verified user is
+    /// one the presence key's signature vouches for, so a key that cannot
+    /// sign, or a failed enrolment check, never falls back to a bool.
+    /// Without a presence key (the Flutter app never enrols one) the flag
+    /// is taken as before.
+    async fn refuse_unproven_user_verification(&self, user_verified: bool) -> Result<()> {
+        if user_verified && self.presence_key_enrolled().await? {
+            return Err(DernError::new(
+                "this device has a presence key: user verification must be its signature, not the app's word",
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether an assertion over `client_data_hash_b64` is user-verified:
     /// not without `presence_signature`, yes with a valid one over
     /// [`dern_session::presence::user_verification_message`] of the hash,
@@ -505,12 +520,17 @@ impl DernClient {
     /// [`DernClient::create_passkey`] for `caller`: the origin is derived
     /// in Rust from the verified caller, and `params.origin` is ignored. A
     /// caller that may not act for `params.rp_id` is refused before
-    /// anything is created.
+    /// anything is created. `params.user_verified` is the client's word, so
+    /// once the keyring holds a presence key a `true` is refused: user
+    /// verification must then come through
+    /// [`DernClient::create_passkey_for_caller_with_presence`].
     pub async fn create_passkey_for_caller(
         &self,
         mut params: PasskeyCreateParams,
         caller: CallerInfo,
     ) -> Result<PasskeyCreatedResult> {
+        self.refuse_unproven_user_verification(params.user_verified)
+            .await?;
         params.origin = caller_origin(&params.rp_id, caller).await?;
         self.create_passkey(params).await
     }
@@ -518,12 +538,17 @@ impl DernClient {
     /// [`DernClient::assert_passkey`] for `caller`: the origin is derived
     /// in Rust from the verified caller, and `params.origin` is ignored. A
     /// caller that may not act for `params.rp_id` is refused before
-    /// anything is signed.
+    /// anything is signed. `params.user_verified` is the client's word, so
+    /// once the keyring holds a presence key a `true` is refused: user
+    /// verification must then come through
+    /// [`DernClient::assert_passkey_for_caller_with_presence`].
     pub async fn assert_passkey_for_caller(
         &self,
         mut params: PasskeyAssertionParams,
         caller: CallerInfo,
     ) -> Result<PasskeyAssertionResult> {
+        self.refuse_unproven_user_verification(params.user_verified)
+            .await?;
         params.origin = caller_origin(&params.rp_id, caller).await?;
         self.assert_passkey(params).await
     }
