@@ -24,8 +24,13 @@ import java.io.File
 internal fun createNativeRuntime(context: Context, dataDir: File, sink: SessionLockSink?): DernNativeRuntime =
     UniffiDernNativeRuntime(context.applicationContext, dataDir, sink)
 
+/** A runtime that holds the process's [DernClient]; the sheets' tests supply a fake one. */
+internal interface ClientRuntime {
+    val client: DernClient
+}
+
 val DernApplication.client: DernClient
-    get() = (runtime as UniffiDernNativeRuntime).client
+    get() = (runtime as ClientRuntime).client
 
 /**
  * Locks for [reason]. With Rust owning the session this only asks Rust to
@@ -45,7 +50,7 @@ private class UniffiDernNativeRuntime(
     private val context: Context,
     dataDir: File,
     private val sink: SessionLockSink?,
-) : DernNativeRuntime {
+) : DernNativeRuntime, ClientRuntime {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val clipboardScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -54,7 +59,7 @@ private class UniffiDernNativeRuntime(
      * calls the lock listener on every lock); without one, the legacy
      * client the Flutter app drives.
      */
-    val client: DernClient by lazy {
+    override val client: DernClient by lazy {
         dataDir.mkdirs()
         if (sink == null) {
             DernClient(dataDir.path)

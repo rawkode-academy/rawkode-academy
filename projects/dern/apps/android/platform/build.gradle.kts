@@ -33,17 +33,23 @@ android {
     }
 
     sourceSets {
+        // scripts/android.sh generates the UniFFI bindings here. Without
+        // them the stub sources compile instead, and every native call
+        // reports that dern-mobile is unavailable.
+        val uniffiDir = file("build/generated/uniffi")
+        val haveBindings = uniffiDir.exists() && uniffiDir.walkTopDown().any { it.isFile && it.extension == "kt" }
         getByName("main") {
-            // scripts/android.sh generates the UniFFI bindings here. Without
-            // them the stub sources compile instead, and every native call
-            // reports that dern-mobile is unavailable.
-            val uniffiDir = file("build/generated/uniffi")
-            if (uniffiDir.exists() && uniffiDir.walkTopDown().any { it.isFile && it.extension == "kt" }) {
+            if (haveBindings) {
                 kotlin.directories.add(uniffiDir.path)
                 kotlin.directories.add("src/uniffi/kotlin")
             } else {
                 kotlin.directories.add("src/stub/kotlin")
             }
+        }
+        getByName("test") {
+            // The sheets' tests drive the real activities over a fake
+            // DernClient, so they need the bindings' types.
+            if (haveBindings) kotlin.directories.add("src/testUniffi/kotlin")
         }
     }
 }
