@@ -41,9 +41,28 @@ class ActivityHost(val foreignActivities: ForeignActivityLaunches? = null) {
     @Volatile
     private var attached: WeakReference<FragmentActivity>? = null
 
-    /** Makes [activity] the current one. */
+    /** Launches whose result has not arrived yet; main thread only. */
+    private val pendingResults = mutableListOf<PendingResult>()
+
+    /**
+     * Makes [activity] the current one. A launch still waiting for its
+     * result is registered on [activity] too: when the activity that
+     * started a picker is recreated while the picker is open, the result
+     * goes to the new activity's registry, which hands it on here.
+     */
     fun attach(activity: FragmentActivity) {
         attached = WeakReference(activity)
+        pendingResults.toList().forEach { it.registerOn(activity) }
+    }
+
+    /** Tracks [pending] until [forget]; call on the main thread. */
+    internal fun track(pending: PendingResult) {
+        pendingResults += pending
+    }
+
+    /** Stops tracking [pending]; call on the main thread. */
+    internal fun forget(pending: PendingResult) {
+        pendingResults -= pending
     }
 
     /** Forgets [activity] if it is the current one. */

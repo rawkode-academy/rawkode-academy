@@ -12,6 +12,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import android.os.Looper
 import androidx.fragment.app.FragmentActivity
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -132,6 +133,31 @@ class SafDocumentIoTest {
         // stop does not lock the session the export runs in.
         assertEquals(listOf("expect"), foreignActivities.calls)
         answer(activity, Activity.RESULT_OK, Intent().setData(document))
+
+        assertEquals(document, picked.getCompleted())
+        assertEquals(listOf("expect", "stop"), foreignActivities.calls)
+    }
+
+    @Test
+    fun aResultDeliveredToARecreatedActivityStillReachesThePicker() {
+        val first = Robolectric.buildActivity(FragmentActivity::class.java).setup()
+        host.attach(first.get())
+        val picked = startOnMain { io(FakeDocuments()).pickForCreate("vault.csv", "text/csv", localOnly = true) }
+        val launched = shadowOf(first.get()).nextStartedActivityForResult
+
+        // The activity is recreated while the picker is open; the result
+        // goes to the new activity's registry.
+        val state = Bundle()
+        first.saveInstanceState(state).pause().stop().destroy()
+        host.detach(first.get())
+        val second = Robolectric.buildActivity(FragmentActivity::class.java).create(state).start()
+        host.attach(second.get())
+        second.get().activityResultRegistry.dispatchResult(
+            launched.requestCode,
+            Activity.RESULT_OK,
+            Intent().setData(document),
+        )
+        shadowOf(Looper.getMainLooper()).idle()
 
         assertEquals(document, picked.getCompleted())
         assertEquals(listOf("expect", "stop"), foreignActivities.calls)
