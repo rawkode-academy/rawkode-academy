@@ -9,6 +9,7 @@ import academy.rawkode.dern.adapters.CustomTabsSignInLauncher
 import academy.rawkode.dern.adapters.KeystoreDeviceKeyVault
 import academy.rawkode.dern.adapters.KeystorePresenceSigner
 import academy.rawkode.dern.adapters.PlatformSessionUpkeep
+import academy.rawkode.dern.adapters.ProtectionUnlockSource
 import academy.rawkode.dern.adapters.RepositoryRootSource
 import academy.rawkode.dern.adapters.RuntimeAutofillCaches
 import academy.rawkode.dern.adapters.RuntimeSyncScheduler
@@ -139,6 +140,9 @@ class AppContainer(application: DernApplication) : RootDependencies {
 
     /** New protections, unlock protections and re-authentication tickets, a fresh prompt every time. */
     val protection = ProtectionProvider(deviceKeys, presence, repository)
+
+    /** How the lock screen opens the keyring, a fresh prompt or a Rust-checked passphrase every time. */
+    override val unlockSource = ProtectionUnlockSource(repository, deviceKeys, protection)
 
     /** The idle timeout: tightened at once, loosened only after re-authentication. */
     val sessionPolicySettings = SessionPolicySettings(repository, protection)

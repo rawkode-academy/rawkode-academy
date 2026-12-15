@@ -45,7 +45,7 @@ object RootTags {
  * locked root ([RootUiState.epoch] behind [lockEpoch]).
  *
  * [onboarding] is the graph a device that is not set up shows; `null`
- * shows a placeholder.
+ * shows a placeholder. [lockScreen] draws the locked root, with the modifier it is given.
  */
 @Composable
 fun DernRoot(
@@ -58,6 +58,7 @@ fun DernRoot(
     clipboardBanner: @Composable () -> Unit = {},
     appearance: DernAppearance = DernAppearance(),
     onboarding: (@Composable () -> Unit)? = null,
+    lockScreen: @Composable (Modifier) -> Unit = { Box(it.fillMaxSize()) },
 ) {
     val shielded = windowShielded || state.epoch != lockEpoch || state.root is Root.Loading
     DernTheme(appearance) {
@@ -76,7 +77,7 @@ fun DernRoot(
                         Root.NotSetUp -> Box(Modifier.fillMaxSize().testTag(RootTags.ONBOARDING)) {
                             if (onboarding == null) OnboardingPlaceholder() else onboarding()
                         }
-                        Root.Locked -> LockScreen()
+                        Root.Locked -> lockScreen(Modifier.testTag(RootTags.LOCK_SCREEN))
                         is Root.Unlocked -> SessionScope(root.session) {
                             UnlockedShell(session = root.session, onLock = onLock, banner = clipboardBanner)
                         }
@@ -113,16 +114,6 @@ private fun SessionScope(session: SessionHolder, content: @Composable () -> Unit
 @Composable
 private fun OnboardingPlaceholder() {
     RootPlaceholder(title = "Welcome to Dern", body = "Set up this device to get started.")
-}
-
-/** The lock screen. Unlocking with the passphrase or the device key replaces this placeholder. */
-@Composable
-private fun LockScreen() {
-    RootPlaceholder(
-        title = "Dern is locked",
-        body = "Unlock to see your vaults.",
-        modifier = Modifier.testTag(RootTags.LOCK_SCREEN),
-    )
 }
 
 /** A screen still to be built: its title and a line of text. */

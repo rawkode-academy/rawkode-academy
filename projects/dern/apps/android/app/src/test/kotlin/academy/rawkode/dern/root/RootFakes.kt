@@ -5,10 +5,13 @@ import academy.rawkode.dern.LockStage
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.LockReason
+import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.UnlockOrigin
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.SessionActivity
+import academy.rawkode.dern.feature.lock.UnlockSource
+import academy.rawkode.dern.security.SecretInput
 import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -111,6 +114,34 @@ class FakeSessionUpkeep : SessionUpkeep {
     }
 }
 
+/**
+ * Opens the keyring as Rust would for [root]: [passphrase] or the device
+ * key, after which the status reads unlocked. Anything else fails with
+ * Rust's wrong-passphrase text.
+ */
+class FakeUnlockSource(
+    private val root: FakeRootSource,
+    var method: UnlockMethod = UnlockMethod.PASSPHRASE,
+    private val passphrase: String = "correct horse",
+) : UnlockSource {
+    val unlocks = mutableListOf<UnlockMethod>()
+
+    override suspend fun unlockMethod(): UnlockMethod = method
+
+    override suspend fun unlock(method: UnlockMethod, passphrase: SecretInput?) {
+        unlocks += method
+        val typed = passphrase?.use { String(it) }
+        if (method == UnlockMethod.PASSPHRASE && typed != this.passphrase) {
+            throw DernFailure.Failed(WRONG_PASSPHRASE_TEXT)
+        }
+        root.status = DeviceStatus.UNLOCKED
+    }
+
+    companion object {
+        const val WRONG_PASSPHRASE_TEXT = "wrong passphrase or corrupted keyring"
+    }
+}
+
 /** Fake root dependencies; tests replace them before launching the activity. */
 class FakeRootDependencies : RootDependencies {
     override val activityHost = ActivityHost()
@@ -119,6 +150,7 @@ class FakeRootDependencies : RootDependencies {
     override val sessionActivity = SessionActivity { activityReports++ }
     override val rootSource = FakeRootSource()
     override val sessionUpkeep = FakeSessionUpkeep()
+    override val unlockSource = FakeUnlockSource(rootSource)
 }
 
 /**

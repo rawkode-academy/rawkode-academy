@@ -6,6 +6,7 @@ import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.SignInState
 import academy.rawkode.dern.onboarding.OnboardingService
+import academy.rawkode.dern.feature.lock.UnlockSource
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.data.SessionActivity
 import android.content.Context
@@ -68,6 +69,9 @@ interface RootDependencies {
 
     /** The deadline and clipboard checks on start and resume, the keep-alive on destroy. */
     val sessionUpkeep: SessionUpkeep
+
+    /** How the lock screen opens the keyring: the passphrase or the device key, through Rust. */
+    val unlockSource: UnlockSource
 
     /** The stored appearance the theme follows; `null` keeps the default. */
     val appearance: StateFlow<DernAppearance>?

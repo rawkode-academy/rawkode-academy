@@ -2,6 +2,7 @@ package academy.rawkode.dern
 
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.clipboard.SensitiveClipboardBanner
+import academy.rawkode.dern.feature.lock.LockRoute
 import academy.rawkode.dern.onboarding.OnboardingGraph
 import academy.rawkode.dern.onboarding.OnboardingViewModel
 import academy.rawkode.dern.root.DernRoot
@@ -78,6 +79,7 @@ class MainActivity : FragmentActivity() {
         val clipboard = dependencies.sensitiveClipboard
         val storedAppearance = dependencies.appearance
         val onboarding = dependencies.onboarding
+        val unlock = dependencies.unlockSource
         setContent {
             // Collected whatever the lifecycle: the first frame after a
             // return to the foreground must already show a lock that
@@ -96,6 +98,11 @@ class MainActivity : FragmentActivity() {
                 clipboardBanner = { if (clipboard != null) SensitiveClipboardBanner(clipboard) },
                 appearance = appearance,
                 onboarding = onboarding?.let { { OnboardingRoot(it) } },
+                // A successful unlock reads the status again, which starts
+                // a new session holder for the unlocked account.
+                lockScreen = { modifier ->
+                    LockRoute(source = unlock, onUnlocked = rootViewModel::refresh, modifier = modifier)
+                },
             )
         }
         val content = findViewById<ViewGroup>(android.R.id.content)

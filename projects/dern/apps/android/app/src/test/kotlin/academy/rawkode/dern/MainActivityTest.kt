@@ -2,6 +2,11 @@ package academy.rawkode.dern
 
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.LockReason
+import academy.rawkode.dern.core.UnlockMethod
+import academy.rawkode.dern.feature.lock.LockTags
+import academy.rawkode.dern.root.FakeUnlockSource
+import academy.rawkode.dern.ui.text.DernSecretEditText
+import android.view.inputmethod.EditorInfo
 import academy.rawkode.dern.root.FakeRootDependencies
 import academy.rawkode.dern.root.LOCK_ACTION_LABEL
 import academy.rawkode.dern.root.ProbeViewModel
@@ -316,6 +321,74 @@ class MainActivityTest {
         assertEquals(listOf(LockReason.EXPLICIT), dependencies.lockController.lockReasons)
         assertTrue(probe.cleared)
         assertTrue(lockScreenShown())
+    }
+
+    // ── Lock screen ─────────────────────────────────────────────────────────
+
+    private fun passphraseField(activity: MainActivity): DernSecretEditText {
+        val found = mutableListOf<DernSecretEditText>()
+        fun walk(view: View) {
+            if (view is DernSecretEditText) found += view
+            if (view is ViewGroup) for (index in 0 until view.childCount) walk(view.getChildAt(index))
+        }
+        walk(activity.window.decorView)
+        return found.single()
+    }
+
+    @Test
+    fun aSuccessfulUnlockStartsANewSessionHolder() {
+        val scenario = launch(DeviceStatus.UNLOCKED)
+        val root = scenario.root()
+        val before = root.session!!
+        val probe = ProbeViewModel.of(before)
+        dependencies.rootSource.status = DeviceStatus.LOCKED
+        dependencies.lockController.lockNow(LockReason.EXPLICIT)
+        idle()
+        assertTrue(lockScreenShown())
+        assertFalse(before.isActive)
+        assertTrue(probe.cleared)
+
+        val activity = scenario.activity()
+        val field = passphraseField(activity)
+        compose.runOnIdle { field.onCreateInputConnection(EditorInfo())!!.commitText("correct horse", 1) }
+        compose.onNodeWithTag(LockTags.UNLOCK).performClick()
+        idle()
+
+        assertEquals(listOf(UnlockMethod.PASSPHRASE), dependencies.unlockSource.unlocks)
+        assertTrue(unlockedShown())
+        val after = root.session!!
+        assertNotSame("a new holder, not the locked one", before, after)
+        assertTrue(after.isActive)
+        assertFalse("nothing of the old session's ViewModels comes back", ProbeViewModel.of(after).cleared)
+        assertEquals(listOf<DernRoute>(DernRoute.Vaults), after.backStack.toList())
+    }
+
+    @Test
+    fun aWrongPassphraseStaysOnTheLockScreenWithRustsMessage() {
+        val scenario = launch(DeviceStatus.LOCKED)
+        val field = passphraseField(scenario.activity())
+        compose.runOnIdle { field.onCreateInputConnection(EditorInfo())!!.commitText("wrong", 1) }
+
+        compose.onNodeWithTag(LockTags.UNLOCK).performClick()
+        idle()
+
+        assertTrue(lockScreenShown())
+        compose.onNodeWithText(FakeUnlockSource.WRONG_PASSPHRASE_TEXT).assertExists()
+        assertEquals(0, field.text.length)
+        assertNull(scenario.root().session)
+    }
+
+    @Test
+    fun aDeviceKeyUnlockOpensTheUnlockedGraph() {
+        dependencies.unlockSource.method = UnlockMethod.DEVICE_KEY
+        val scenario = launch(DeviceStatus.LOCKED)
+
+        compose.onNodeWithTag(LockTags.DEVICE_KEY).performClick()
+        idle()
+
+        assertEquals(listOf(UnlockMethod.DEVICE_KEY), dependencies.unlockSource.unlocks)
+        assertTrue(unlockedShown())
+        assertTrue(scenario.root().session!!.isActive)
     }
 
     @Test
