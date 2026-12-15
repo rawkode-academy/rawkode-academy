@@ -334,12 +334,14 @@ class OnboardingViewModelTest {
     }
 
     @Test
-    fun closingThePurgeSheetCancelsItsSignIn() {
+    fun closingThePurgeSheetLeavesTheSignInToTheSheet() {
         viewModel.onEvent(OnboardingEvent.OpenPurge)
         assertTrue(viewModel.state.value.purgeSheetOpen)
         viewModel.onEvent(OnboardingEvent.ClosePurge)
         assertFalse(viewModel.state.value.purgeSheetOpen)
-        assertEquals(1, service.cancelledSignIns.size)
+        // The sheet cancels its own sign-in; a late cancel from here could
+        // end the next sign-in the user starts.
+        assertTrue(service.cancelledSignIns.isEmpty())
     }
 
     @Test

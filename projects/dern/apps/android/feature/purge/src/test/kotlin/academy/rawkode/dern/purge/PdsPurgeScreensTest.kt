@@ -31,6 +31,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.junit.Assert.assertEquals
@@ -157,13 +158,15 @@ class PdsPurgeScreensTest {
             }
         }
 
+        service.browser = CompletableDeferred()
         compose.onNodeWithTag(PurgeTags.HANDLE).performTextInput("alice.example")
-        compose.onNodeWithTag(PurgeTags.INSPECT).assertIsEnabled()
+        compose.onNodeWithTag(PurgeTags.INSPECT).assertIsEnabled().performClick()
         compose.onNodeWithTag(PurgeTags.CLOSE).performClick()
         compose.waitForIdle()
 
         compose.onNodeWithTag(PurgeTags.SHEET).assertDoesNotExist()
         assertEquals(1, service.cancelledSignIns.size)
+        service.browser?.complete(Unit)
     }
 
     @Test
@@ -200,7 +203,13 @@ class RecordingPurgeService : PurgeService {
 
     override suspend fun reauthenticationMethod() = method
     override suspend fun preview(): PdsPurgeSummary = purgeSummary()
-    override suspend fun previewWithSignIn(handle: String): PdsPurgeSummary = purgeSummary()
+    /** When set, the preview's sign-in waits in the browser until it completes. */
+    var browser: CompletableDeferred<Unit>? = null
+
+    override suspend fun previewWithSignIn(handle: String): PdsPurgeSummary {
+        browser?.await()
+        return purgeSummary()
+    }
 
     override suspend fun purge(confirmDid: String, passphrase: SecretInput?): PdsPurgeSummary {
         passphrase?.let { inputs += it }
@@ -211,7 +220,7 @@ class RecordingPurgeService : PurgeService {
 
     override suspend fun purgeWithSignIn(handle: String, confirmDid: String): PdsPurgeSummary = purgeSummary()
 
-    override suspend fun cancelPendingSignIn() {
+    override fun cancelPendingSignIn() {
         cancelledSignIns += Unit
     }
 

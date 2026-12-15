@@ -43,8 +43,11 @@ interface PurgeService {
     /** Deletes the Dern data of the account behind [handle], signing in first, and resets this device. */
     suspend fun purgeWithSignIn(handle: String, confirmDid: String): PdsPurgeSummary
 
-    /** Cancels the sign-in waiting in the browser, if any. */
-    suspend fun cancelPendingSignIn()
+    /**
+     * Cancels the sign-in waiting in the browser, if any, before it
+     * returns: a sign-in started afterwards is never the one it cancels.
+     */
+    fun cancelPendingSignIn()
 
     /** Hands Rust the address the browser ended on; Rust checks its state and port. */
     suspend fun submitSignInCallback(callbackUrl: String)
@@ -76,8 +79,8 @@ class RepositoryPurgeService(
     override suspend fun purgeWithSignIn(handle: String, confirmDid: String): PdsPurgeSummary =
         repository.purgePdsWithSignIn(handle.trim(), confirmDid)
 
-    override suspend fun cancelPendingSignIn() {
-        repository.cancelPendingOauth()
+    override fun cancelPendingSignIn() {
+        repository.cancelPendingOauthNow()
     }
 
     override suspend fun submitSignInCallback(callbackUrl: String) {

@@ -144,7 +144,11 @@ sealed interface OnboardingEvent {
     /** "Reset existing Dern data on PDS". */
     data object OpenPurge : OnboardingEvent
 
-    /** The purge sheet closed: a sign-in it started ends with it. */
+    /**
+     * The purge sheet closed. The sheet cancels a sign-in it started
+     * itself, while it closes; a second cancel from here could land after
+     * the user started another sign-in, and end that one.
+     */
     data object ClosePurge : OnboardingEvent
 
     data object DismissMessage : OnboardingEvent
@@ -225,10 +229,7 @@ class OnboardingViewModel(private val service: OnboardingService) : ViewModel() 
             OnboardingEvent.OpenPurge -> mutableState.update {
                 if (it.route == OnboardingRoute.Welcome && !it.busy) it.copy(purgeSheetOpen = true) else it
             }
-            OnboardingEvent.ClosePurge -> {
-                mutableState.update { it.copy(purgeSheetOpen = false) }
-                launchQuietly { service.cancelPendingSignIn() }
-            }
+            OnboardingEvent.ClosePurge -> mutableState.update { it.copy(purgeSheetOpen = false) }
             OnboardingEvent.DismissMessage -> mutableState.update { it.copy(error = null, notice = null) }
         }
     }

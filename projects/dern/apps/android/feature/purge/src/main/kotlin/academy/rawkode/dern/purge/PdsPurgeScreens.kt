@@ -75,7 +75,8 @@ internal const val RETRY_TEXT = "Try again"
 
 /**
  * The PDS purge as a bottom sheet, for the welcome screen. Closing it, by
- * the close button, Back or a tap outside, cancels a sign-in it started.
+ * the close button, Back or a tap outside, cancels a sign-in it started;
+ * so does its view model being cleared any other way.
  * [signInCard] is the pending sign-in card, with the sheet's cancel and
  * callback actions.
  */

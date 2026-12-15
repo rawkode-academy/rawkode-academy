@@ -20,6 +20,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * The purge sheet's view model over the real repository and protection
@@ -237,12 +239,53 @@ class PdsPurgeViewModelTest {
         assertTrue("every sign-in ends", harness.signInsEnded.size >= 2)
     }
 
-    @Test
-    fun closingTheSignedOutSheetCancelsItsPendingSignIn() {
+    /** A signed-out sheet whose preview sign-in waits in the browser until [browser] opens. */
+    private fun signingIn(browser: CountDownLatch): PdsPurgeViewModel {
+        client.during["previewPurgePdsWithSignIn"] = { browser.await(5, TimeUnit.SECONDS) }
         val model = viewModel(PurgeMode.SignedOut)
+        model.onEvent(PdsPurgeEvent.HandleChanged("alice.example"))
+        model.onEvent(PdsPurgeEvent.Inspect)
+        settleUntil { client.calls.contains("previewPurgePdsWithSignIn") }
+        return model
+    }
+
+    private fun cancels() = client.calls.count { it == "cancelPendingOauth" }
+
+    @Test
+    fun closingTheSignedOutSheetCancelsItsPendingSignInBeforeItReturns() {
+        val browser = CountDownLatch(1)
+        val model = signingIn(browser)
+        model.onEvent(PdsPurgeEvent.Close)
+        // At once, not later: a cancel that landed after the user started
+        // another sign-in would end that one instead.
+        assertEquals(1, cancels())
+        sheetOwner.viewModelStore.clear()
+        assertEquals("the sheet cancels once", 1, cancels())
+        browser.countDown()
+    }
+
+    @Test
+    fun aSheetClearedWithoutClosingStillCancelsItsPendingSignIn() {
+        val browser = CountDownLatch(1)
+        signingIn(browser)
+        // The activity is recreated under the sheet: no Close, only a clear.
+        sheetOwner.viewModelStore.clear()
+        assertEquals(1, cancels())
+        browser.countDown()
+    }
+
+    @Test
+    fun closingTheSignedOutSheetWithNoSignInOfItsOwnCancelsNothing() {
+        val model = viewModel(PurgeMode.SignedOut)
+        model.onEvent(PdsPurgeEvent.HandleChanged("alice.example"))
+        model.onEvent(PdsPurgeEvent.Inspect)
+        settle(model) { it.plan != null }
+        // The preview's sign-in returned: any sign-in pending now is
+        // someone else's, such as one the welcome screen started.
         model.onEvent(PdsPurgeEvent.Close)
         sheetOwner.viewModelStore.clear()
-        settleUntil { client.calls.contains("cancelPendingOauth") }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, cancels())
     }
 
     @Test

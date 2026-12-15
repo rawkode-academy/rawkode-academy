@@ -54,7 +54,7 @@ class RepositoryHooksTest {
         // Mutations that change no vault, item or passkey and need no hook.
         for (
             name in listOf(
-                "setSessionPolicy", "reauthorize", "submitOauthCallback", "cancelPendingOauth",
+                "setSessionPolicy", "reauthorize", "submitOauthCallback", "cancelPendingOauth", "cancelPendingOauthNow",
                 "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice", "beginReauthentication",
                 "completeReauthentication", "enrolPresenceKey", "confirmAccount", "setWebsiteIconsEnabled",
                 "setWatchtowerBreachCheckEnabled",

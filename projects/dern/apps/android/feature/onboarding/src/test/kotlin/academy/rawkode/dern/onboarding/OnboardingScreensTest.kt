@@ -18,6 +18,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.robolectric.Shadows.shadowOf
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -67,7 +68,7 @@ class OnboardingScreensTest {
     }
 
     @Test
-    fun resetOnThePdsOpensThePurgeSheetAndClosingItCancelsItsSignIn() {
+    fun resetOnThePdsOpensThePurgeSheetAndClosingItLeavesTheSignInToTheSheet() {
         val service = FakeOnboardingService()
         show(service, purgeSheet = { onClose -> TextButton(onClick = onClose) { Text("Purge sheet") } })
 
@@ -75,7 +76,8 @@ class OnboardingScreensTest {
         compose.onNodeWithText("Purge sheet").performClick()
 
         compose.onNodeWithText("Purge sheet").assertDoesNotExist()
-        assertEquals(1, service.cancelledSignIns.size)
+        // The sheet cancels its own sign-in as it closes (PdsPurgeViewModel).
+        assertTrue(service.cancelledSignIns.isEmpty())
     }
 
     @Test

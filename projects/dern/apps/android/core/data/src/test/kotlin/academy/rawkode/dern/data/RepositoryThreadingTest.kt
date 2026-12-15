@@ -34,7 +34,7 @@ class RepositoryThreadingTest {
                 visited += method.kotlinName
                 val calls = synchronized(fakes.recorder.clientCalls) { fakes.recorder.clientCalls.toList() }
                 if (calls.isEmpty()) withoutCalls += method.kotlinName
-                calls.filter { it.thread !in ioThreads }
+                calls.filter { it.thread !in ioThreads && CALLER_THREAD_CALLS[method.kotlinName] != it.name }
                     .forEach { offDispatcher += "${method.kotlinName} -> ${it.name} on ${it.thread.name}" }
             }
         }
@@ -59,5 +59,13 @@ class RepositoryThreadingTest {
     private companion object {
         const val IO_THREAD = "dern-io-test"
         const val CALLER_THREAD = "dern-main-test"
+
+        /**
+         * The one call that runs on its caller's thread, on purpose: Rust's
+         * `cancel_pending_oauth` only takes a short lock, never I/O, and it
+         * must have ended the pending sign-in before the caller goes on, so
+         * a cancel never lands on a sign-in started after it.
+         */
+        val CALLER_THREAD_CALLS = mapOf("cancelPendingOauthNow" to "cancelPendingOauth")
     }
 }

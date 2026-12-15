@@ -307,6 +307,21 @@ class DernRepository(
     }
 
     /**
+     * Cancels the pending sign-in at once, on the calling thread: when it
+     * returns, Rust has ended the sign-in that was pending, so no sign-in
+     * started afterwards can be the one it cancels.
+     */
+    fun cancelPendingOauthNow() {
+        try {
+            handle.client().cancelPendingOauth()
+        } catch (_: Exception) {
+            // No client, or nothing pending: nothing to cancel.
+        } finally {
+            signIn.signInEnded()
+        }
+    }
+
+    /**
      * Runs an OAuth-bearing [block] and ends the sign-in whatever happens.
      * When the launcher refused the sign-in page (not `https`), the
      * operation fails with that refusal rather than Rust's cancellation.

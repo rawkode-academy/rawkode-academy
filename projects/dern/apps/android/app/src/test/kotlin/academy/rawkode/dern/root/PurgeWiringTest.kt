@@ -48,7 +48,7 @@ class PurgeWiringTest {
         override suspend fun previewWithSignIn(handle: String) = summary()
         override suspend fun purge(confirmDid: String, passphrase: SecretInput?) = summary()
         override suspend fun purgeWithSignIn(handle: String, confirmDid: String) = summary()
-        override suspend fun cancelPendingSignIn() {}
+        override fun cancelPendingSignIn() {}
         override suspend fun submitSignInCallback(callbackUrl: String) {}
     }
 

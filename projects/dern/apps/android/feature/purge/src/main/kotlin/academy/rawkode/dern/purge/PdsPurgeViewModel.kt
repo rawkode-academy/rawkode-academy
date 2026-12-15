@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Which purge the sheet runs. */
 enum class PurgeMode {
@@ -132,7 +133,9 @@ sealed interface PdsPurgeEvent {
  * - The purge runs in [runner]'s scope, which outlives the session the
  *   purge ends, and its summary (counts only) goes to [runner] before the
  *   sheet hears of it, so it shows after the reset.
- * - Closing the sheet cancels a sign-in it is waiting on.
+ * - Closing the sheet, or clearing it by any other way out (an activity
+ *   recreated under it), cancels a sign-in it started and is still waiting
+ *   on, at once: a sign-in started after it closed is never cancelled.
  * - Every lock drops what the sheet shows.
  */
 class PdsPurgeViewModel(
@@ -142,6 +145,13 @@ class PdsPurgeViewModel(
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(PdsPurgeUiState(mode))
     private var inspection: Job? = null
+
+    /** The sign-ins this sheet started that have not returned yet. */
+    private val signInsInFlight = AtomicInteger(0)
+
+    /** The sheet closed: it starts no sign-in, and cancels its own once. */
+    @Volatile
+    private var closed = false
 
     /** The sheet's state. */
     val state: StateFlow<PdsPurgeUiState> = mutableState.asStateFlow()
@@ -175,9 +185,25 @@ class PdsPurgeViewModel(
             is PdsPurgeEvent.SubmitSignInCallback -> runner.launch {
                 quietly { service.submitSignInCallback(event.callbackUrl) }
             }
-            PdsPurgeEvent.CancelSignIn -> cancelSignIn()
-            PdsPurgeEvent.Close -> if (mutableState.value.mode == PurgeMode.SignedOut) cancelSignIn()
+            PdsPurgeEvent.CancelSignIn -> if (!closed) cancelOwnSignIn()
+            PdsPurgeEvent.Close -> close()
         }
+    }
+
+    override fun onCleared() {
+        // Cleared without Close, as when the activity is recreated under
+        // the sheet: the sign-in it started ends with it all the same.
+        close()
+    }
+
+    private fun close() {
+        if (closed) return
+        closed = true
+        if (mutableState.value.mode != PurgeMode.SignedOut) return
+        cancelOwnSignIn()
+        // Dropping the preview's Rust call also ends a sign-in it had not
+        // registered yet, and only its own.
+        inspection?.cancel()
     }
 
     private fun loadSignedInPlan() {
@@ -209,7 +235,7 @@ class PdsPurgeViewModel(
         mutableState.update { it.copy(inspecting = true, errorMessage = null) }
         inspection = viewModelScope.launch {
             try {
-                val plan = PurgePlan.of(service.previewWithSignIn(handle))
+                val plan = PurgePlan.of(owningSignIn { service.previewWithSignIn(handle) })
                 mutableState.update { it.copy(inspecting = false, plan = plan) }
             } catch (e: CancellationException) {
                 throw e
@@ -237,7 +263,7 @@ class PdsPurgeViewModel(
                     PurgeMode.SignedIn -> service.purge(confirmDid, if (current.passphraseRequired) passphrase else null)
                     PurgeMode.SignedOut -> {
                         passphrase?.wipe()
-                        service.purgeWithSignIn(handle, confirmDid)
+                        owningSignIn { service.purgeWithSignIn(handle, confirmDid) }
                     }
                 }
                 // The summary first: the reset may already have cleared this
@@ -254,9 +280,32 @@ class PdsPurgeViewModel(
         }
     }
 
-    private fun cancelSignIn() {
-        // The runner's scope: the sheet's own ends as it closes.
-        runner.launch { quietly { service.cancelPendingSignIn() } }
+    /**
+     * Runs [block], a call that signs in, as one of this sheet's own
+     * sign-ins; none starts once the sheet closed, as nothing would cancel it.
+     */
+    private suspend fun <T> owningSignIn(block: suspend () -> T): T {
+        signInsInFlight.incrementAndGet()
+        try {
+            if (closed) throw CancellationException("the purge sheet closed")
+            return block()
+        } finally {
+            signInsInFlight.decrementAndGet()
+        }
+    }
+
+    /**
+     * Cancels the sign-in this sheet is waiting on, synchronously, and only
+     * while one of its own is in flight: Rust holds one pending sign-in, and
+     * a cancel that landed later could end someone else's.
+     */
+    private fun cancelOwnSignIn() {
+        if (signInsInFlight.get() == 0) return
+        try {
+            service.cancelPendingSignIn()
+        } catch (_: Exception) {
+            // A sign-in that already ended has nothing to cancel.
+        }
     }
 
     private suspend fun quietly(block: suspend () -> Unit) {
@@ -265,7 +314,7 @@ class PdsPurgeViewModel(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // A sign-in that already ended has nothing to cancel.
+            // A sign-in that already ended takes no callback.
         }
     }
 
