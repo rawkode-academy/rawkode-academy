@@ -263,6 +263,8 @@ impl DernClient {
     /// custom field is an open value: it is always copied as a secret. A
     /// passkey's private key is never copied, and a lock that lands while
     /// the copy runs fails it as [`Self::copy_item_field`] does.
+    /// [`Self::copy_item_section_field_labelled`] also checks the position
+    /// still holds the field the app showed.
     pub async fn copy_item_section_field(
         &self,
         vault: String,
@@ -270,29 +272,32 @@ impl DernClient {
         section: u32,
         field: u32,
     ) -> Result<ClipboardStatus> {
-        let generation = self.lock_generation();
-        let detail = self.item(vault, item).await?;
-        let missing = || DernError::new("the item has no such custom field");
-        let section = detail
-            .sections
-            .into_iter()
-            .nth(usize::try_from(section).map_err(|_| missing())?)
-            .ok_or_else(missing)?;
-        let entry = section
-            .fields
-            .into_iter()
-            .nth(usize::try_from(field).map_err(|_| missing())?)
-            .ok_or_else(missing)?;
-        let value = Zeroizing::new(entry.value);
-        if crate::items::is_passkey_section_private_key(&section.title, &entry.label) {
-            return Err(DernError::new("a passkey's private key cannot be copied"));
-        }
-        let kind = if is_secret_field(&detail.kind, &entry.label, FieldSpecification::Open) {
-            ClipboardKind::SecretField
-        } else {
-            ClipboardKind::PublicField
-        };
-        self.copy(kind, value, Some(generation)).await
+        self.copy_section_field(vault, item, section, field, None)
+            .await
+    }
+
+    /// Copies custom field `field` of section `section`, as
+    /// [`Self::copy_item_section_field`] does, only while that position
+    /// still holds the field the app showed: section `section_title`, label
+    /// `field_label`. A sync or a restore that moved the item's fields since
+    /// the app read it fails the copy, rather than copying another value.
+    pub async fn copy_item_section_field_labelled(
+        &self,
+        vault: String,
+        item: String,
+        section: u32,
+        field: u32,
+        section_title: String,
+        field_label: String,
+    ) -> Result<ClipboardStatus> {
+        self.copy_section_field(
+            vault,
+            item,
+            section,
+            field,
+            Some((section_title.as_str(), field_label.as_str())),
+        )
+        .await
     }
 
     /// Copies a secret that is not an item field: a pairing ticket,
@@ -449,6 +454,49 @@ impl DernClient {
         // Cleared, or someone else's clip now: nothing left to wipe.
         state.record = None;
         let _ = std::fs::remove_file(record_path(&self.home));
+    }
+
+    /// Copies custom field `field` of section `section` of `item`, as a
+    /// secret. With `expected`, only while that position holds the section
+    /// title and field label given.
+    async fn copy_section_field(
+        &self,
+        vault: String,
+        item: String,
+        section: u32,
+        field: u32,
+        expected: Option<(&str, &str)>,
+    ) -> Result<ClipboardStatus> {
+        let generation = self.lock_generation();
+        let detail = self.item(vault, item).await?;
+        let missing = || DernError::new("the item has no such custom field");
+        let section = detail
+            .sections
+            .into_iter()
+            .nth(usize::try_from(section).map_err(|_| missing())?)
+            .ok_or_else(missing)?;
+        let entry = section
+            .fields
+            .into_iter()
+            .nth(usize::try_from(field).map_err(|_| missing())?)
+            .ok_or_else(missing)?;
+        let value = Zeroizing::new(entry.value);
+        if let Some((title, label)) = expected
+            && (section.title != title || entry.label != label)
+        {
+            return Err(DernError::new(
+                "the item changed since it was opened: open it again to copy this field",
+            ));
+        }
+        if crate::items::is_passkey_section_private_key(&section.title, &entry.label) {
+            return Err(DernError::new("a passkey's private key cannot be copied"));
+        }
+        let kind = if is_secret_field(&detail.kind, &entry.label, FieldSpecification::Open) {
+            ClipboardKind::SecretField
+        } else {
+            ClipboardKind::PublicField
+        };
+        self.copy(kind, value, Some(generation)).await
     }
 
     /// Whether the item type `kind` in `vault` declares `key` secret, read
@@ -1441,6 +1489,47 @@ mod tests {
         client.lock().await;
         assert!(copy(0, 0).await.is_err());
         assert_eq!(sink.writes().len(), copies);
+    }
+
+    #[tokio::test]
+    async fn a_labelled_custom_field_copy_refuses_a_field_that_moved() {
+        let home = tempfile::tempdir().unwrap();
+        let sink = MockSink::new(ClipboardOwnership::Owned);
+        let (client, vault) = unlocked_client_with_items(
+            home.path(),
+            &sink,
+            vec![with_section(
+                rich_item("Forge", "#Login", &[("username", "alice")]),
+                "Extra",
+                &[
+                    ("Recovery code", "abcd-efgh", CustomFieldKind::Concealed),
+                    ("PIN", "1234", CustomFieldKind::Concealed),
+                ],
+            )],
+        )
+        .await;
+        let copy = |field: u32, title: &str, label: &str| {
+            let client = Arc::clone(&client);
+            let vault = vault.clone();
+            let (title, label) = (title.to_owned(), label.to_owned());
+            async move {
+                client
+                    .copy_item_section_field_labelled(vault, "Forge".into(), 0, field, title, label)
+                    .await
+            }
+        };
+
+        copy(1, "Extra", "PIN").await.unwrap();
+        let write = sink.last_write();
+        assert_eq!(write.value, "1234");
+        assert!(write.sensitive && write.local_only, "{write:?}");
+
+        // The app showed "PIN" at 0: the item changed under it since.
+        let copies = sink.writes().len();
+        let refused = copy(0, "Extra", "PIN").await.unwrap_err();
+        assert!(refused.to_string().contains("changed"), "{refused}");
+        assert!(copy(1, "Other", "PIN").await.is_err());
+        assert_eq!(sink.writes().len(), copies, "nothing else was copied");
     }
 
     #[tokio::test]

@@ -1289,8 +1289,19 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * custom field is an open value: it is always copied as a secret. A
      * passkey's private key is never copied, and a lock that lands while
      * the copy runs fails it as [`Self::copy_item_field`] does.
+     * [`Self::copy_item_section_field_labelled`] also checks the position
+     * still holds the field the app showed.
      */
     func copyItemSectionField(vault: String, item: String, section: UInt32, field: UInt32) async throws  -> ClipboardStatus
+    
+    /**
+     * Copies custom field `field` of section `section`, as
+     * [`Self::copy_item_section_field`] does, only while that position
+     * still holds the field the app showed: section `section_title`, label
+     * `field_label`. A sync or a restore that moved the item's fields since
+     * the app read it fails the copy, rather than copying another value.
+     */
+    func copyItemSectionFieldLabelled(vault: String, item: String, section: UInt32, field: UInt32, sectionTitle: String, fieldLabel: String) async throws  -> ClipboardStatus
     
     /**
      * Copies a value that is not a secret, such as a URL or an account's
@@ -2999,6 +3010,8 @@ open func copyItemField(vault: String, item: String, field: String)async throws 
      * custom field is an open value: it is always copied as a secret. A
      * passkey's private key is never copied, and a lock that lands while
      * the copy runs fails it as [`Self::copy_item_field`] does.
+     * [`Self::copy_item_section_field_labelled`] also checks the position
+     * still holds the field the app showed.
      */
 open func copyItemSectionField(vault: String, item: String, section: UInt32, field: UInt32)async throws  -> ClipboardStatus  {
     return
@@ -3006,6 +3019,29 @@ open func copyItemSectionField(vault: String, item: String, section: UInt32, fie
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_copy_item_section_field(
                         self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterUInt32.lower(section),FfiConverterUInt32.lower(field)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeClipboardStatus_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Copies custom field `field` of section `section`, as
+     * [`Self::copy_item_section_field`] does, only while that position
+     * still holds the field the app showed: section `section_title`, label
+     * `field_label`. A sync or a restore that moved the item's fields since
+     * the app read it fails the copy, rather than copying another value.
+     */
+open func copyItemSectionFieldLabelled(vault: String, item: String, section: UInt32, field: UInt32, sectionTitle: String, fieldLabel: String)async throws  -> ClipboardStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_copy_item_section_field_labelled(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterUInt32.lower(section),FfiConverterUInt32.lower(field),FfiConverterString.lower(sectionTitle),FfiConverterString.lower(fieldLabel)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -19631,7 +19667,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_copy_item_field() != 9491) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_copy_item_section_field() != 44531) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_item_section_field() != 19589) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_copy_item_section_field_labelled() != 17741) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_copy_public() != 9333) {
