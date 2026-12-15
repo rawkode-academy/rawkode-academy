@@ -43,7 +43,7 @@ How a row is proved:
 | ID | Protection | Proved by |
 | --- | --- | --- |
 | S1 | Idle auto-lock on the boot clock, with a wake at Rust's next deadline | `SecurityConformanceTest.idleLockFiresWithNoCallArrivingAndTheWakeAlarmFollowsRust`, `RealCoreSessionTest.afterTheDeadlineTheNextRepositoryCallIsLockedWithoutAnyAlarm`, `RealCoreSessionTest.aBackgroundTripDoesNotExtendTheDeadline`, `SessionLockPathTest.theWakeUpAlarmFollowsRustsNextWake`, `crates/dern-mobile/tests/session.rs::the_idle_task_locks_with_no_call_arriving` |
-| S2 | Lock on background and screen-off | `SecurityConformanceTest.screenOffAndGoingToTheBackgroundLockAtOnce`, `SessionLockPathTest.screenOffTellsRustTheOsLocked`, `DeviceSecurityTest.theAppStartsAndLoadsItsCoreOnFourAndSixteenKilobytePages`, device check **A1** |
+| S2 | Lock on background and screen-off | `SecurityConformanceTest.screenOffAndGoingToTheBackgroundLockAtOnce`, `SessionLockPathTest.screenOffTellsRustTheOsLocked`, `RealCoreSessionTest.keepingUnlockedInBackgroundIsRustsPolicyAndTurnsOnOnlyWithATicket`, `SystemAutofillSettingsIntentsTest.everySettingsPageIsAnnouncedAsAForeignActivityBeforeItOpens`, `DeviceSecurityTest.theAppStartsAndLoadsItsCoreOnFourAndSixteenKilobytePages`, device check **A1** |
 | S3 | A sheet's unlock never opens the main app | `SecurityConformanceTest.aSheetUnlockNeverOpensTheMainApp`, `RealCoreSessionTest.aSheetUnlockArmsTheBackgroundDeadlineAndSheetActivityNeverExtendsIt` |
 | S4 | A lock during an unlock wins | `SecurityConformanceTest.aLockDuringAnUnlockWins`, `ProtectionUnlockSourceTest.aLockWhileThePromptIsUpKeepsTheDeviceKeyFromRust`, `ProtectionUnlockSourceTest.aLockWhileRustUnlocksLocksRustAgain`, `RootViewModelTest.anUnlockedAnswerThatArrivesAfterALockIsDropped` |
 | S5 | No secret result after a lock | `SecurityConformanceTest.noSecretIsShownOrReturnedAfterALock`, `RepositoryEpochGuardTest.aLockDuringTheCallDropsEverySecretResultAndOnlyThose`, `RealCoreRepositoryTest.rustDropsAnItemWhenALockRunsDuringTheCall` |
@@ -75,7 +75,7 @@ How a row is proved:
 
 | ID | Requirement | Proved by |
 | --- | --- | --- |
-| M1 | Idle lock 300 s by default, 30-3600 s, on the boot clock, kept across background trips | `SecurityConformanceTest.idleLockFiresWithNoCallArrivingAndTheWakeAlarmFollowsRust`, `RealCoreSessionTest.theDefaultIsFiveMinutesIdleAndNoBackgroundGrace`, `RealCoreSessionTest.aBackgroundTripDoesNotExtendTheDeadline` |
+| M1 | Idle lock 300 s by default, 30-3600 s, on the boot clock, kept across background trips | `SecurityConformanceTest.idleLockFiresWithNoCallArrivingAndTheWakeAlarmFollowsRust`, `RealCoreSessionTest.theDefaultIsFiveMinutesIdleAndNoBackgroundGrace`, `RealCoreSessionTest.aBackgroundTripDoesNotExtendTheDeadline`, `SessionPolicySettingsTest.keepingUnlockedInBackgroundIsOffByDefault` |
 | M2 | Lock on screen-off | `SecurityConformanceTest.screenOffAndGoingToTheBackgroundLockAtOnce`, device check **A1** |
 | M3 | A sheet never extends the main app's deadline | `SecurityConformanceTest.aSheetUnlockNeverOpensTheMainApp`, `RealCoreSessionTest.aSheetUnlockArmsTheBackgroundDeadlineAndSheetActivityNeverExtendsIt` |
 | M4 | Clipboard: sensitive flag, timed wipe, wipe on lock, wipe after process death | `SecurityConformanceTest.pairingTicketCopyIsSensitive`, `ClipboardSinkModeTest.theTimerAsksRustToExpireTheClipAtItsTtlAndArmsTheAlarm`, `ClipboardWipeTest.unreadableClipIsClearedAfterProcessRestart` |
