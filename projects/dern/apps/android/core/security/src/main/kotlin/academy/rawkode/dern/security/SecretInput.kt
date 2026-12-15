@@ -34,6 +34,21 @@ class SecretInput private constructor(private var characters: CharArray?) : Auto
         }
     }
 
+    /**
+     * Whether [other] holds the same characters, as a new passphrase and its
+     * confirmation must. Neither secret is used up or copied, and the
+     * comparison takes the same time wherever the first difference is. A
+     * wiped secret matches nothing.
+     */
+    fun sameCharactersAs(other: SecretInput): Boolean {
+        val mine = characters ?: return false
+        val theirs = other.characters ?: return false
+        if (mine.size != theirs.size) return false
+        var difference = 0
+        for (index in mine.indices) difference = difference or (mine[index].code xor theirs[index].code)
+        return difference == 0
+    }
+
     /** Overwrites the characters and drops them. Safe to call more than once. */
     fun wipe() {
         characters?.fill('\u0000')

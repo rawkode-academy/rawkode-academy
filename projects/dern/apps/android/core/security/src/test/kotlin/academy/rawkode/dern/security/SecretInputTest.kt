@@ -57,4 +57,26 @@ class SecretInputTest {
         assertEquals("SecretInput(wiped)", secret.toString())
         assertEquals(0, secret.length)
     }
+
+    @Test
+    fun comparingTwoSecretsUsesNeitherUp() {
+        val passphrase = SecretInput.adopt("correct horse".toCharArray())
+        val confirmation = SecretInput.adopt("correct horse".toCharArray())
+
+        assertTrue(passphrase.sameCharactersAs(confirmation))
+        assertFalse(passphrase.isWiped)
+        assertFalse(confirmation.isWiped)
+        assertEquals("correct horse", passphrase.use { String(it) })
+    }
+
+    @Test
+    fun differentOrWipedSecretsDoNotMatch() {
+        val passphrase = SecretInput.adopt("correct horse".toCharArray())
+
+        assertFalse(passphrase.sameCharactersAs(SecretInput.adopt("correct horsE".toCharArray())))
+        assertFalse(passphrase.sameCharactersAs(SecretInput.adopt("correct".toCharArray())))
+        val wiped = SecretInput.adopt("correct horse".toCharArray()).also { it.wipe() }
+        assertFalse(passphrase.sameCharactersAs(wiped))
+        assertFalse(wiped.sameCharactersAs(passphrase))
+    }
 }
