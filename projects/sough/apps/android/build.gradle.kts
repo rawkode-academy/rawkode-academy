@@ -33,6 +33,12 @@ android {
         buildConfig = true
     }
     testOptions.unitTests.isIncludeAndroidResources = true
+    // Robolectric downloads its android-all jars at test time, outside Gradle's
+    // repositories; fetch them from Google's Maven Central mirror too.
+    testOptions.unitTests.all {
+        it.systemProperty("robolectric.dependency.repo.id", "google-maven-central")
+        it.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
+    }
     signingConfigs {
         create("upload") {
             val path = System.getenv("SOUGH_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
