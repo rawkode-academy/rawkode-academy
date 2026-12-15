@@ -1,0 +1,23 @@
+{
+	"name": "@rawkodeacademy/worker-telemetry",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./scrub": "./src/scrub.ts"
+	},
+	"scripts": {
+		"test": "bun test",
+		"check": "tsc --noEmit"
+	},
+	"dependencies": {
+		"@sentry/cloudflare": "11.27.0"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "4.20260602.1",
+		"typescript": "5.9.3",
+		"wrangler": "4.152.0",
+		"@types/bun": "1.4.4"
+	}
+}

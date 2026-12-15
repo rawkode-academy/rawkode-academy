@@ -1,0 +1,19 @@
+{
+	"name": "rawkode-tools-telemetry-collector",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"test": "tsc --noEmit && bun test && node test/e2e.mjs"
+	},
+	"dependencies": {
+		"@rawkodeacademy/worker-telemetry": "workspace:*"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "4.20260602.1",
+		"@types/bun": "1.4.4",
+		"esbuild": "0.28.2",
+		"miniflare": "4.20260529.0",
+		"typescript": "5.9.3",
+		"wrangler": "4.152.0"
+	}
+}

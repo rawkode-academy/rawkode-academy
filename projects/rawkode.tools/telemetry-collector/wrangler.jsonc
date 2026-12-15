@@ -1,0 +1,25 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "rawkode-tools-telemetry-collector",
+	"main": "./src/index.ts",
+	"compatibility_date": "2025-05-01",
+	"workers_dev": false,
+	"preview_urls": false,
+	"routes": [],
+	"pipelines": [
+		{ "binding": "ERRORS", "stream": "2c72947f9a264a78941a3ead4b2723be" },
+		{ "binding": "LOGS", "stream": "361af530308943f8bcdbdd5ccf34b733" }
+	],
+	"observability": {
+		"enabled": true,
+		"logs": { "enabled": true, "invocation_logs": false },
+		"traces": { "enabled": false }
+	},
+	"ratelimits": [
+		{
+			"name": "QUOTA",
+			"namespace_id": "20260101",
+			"simple": { "limit": 300, "period": 60 }
+		}
+	]
+}

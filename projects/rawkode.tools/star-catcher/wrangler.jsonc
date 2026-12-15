@@ -17,7 +17,15 @@
 	"triggers": {
 		"crons": ["0 6 * * *"]
 	},
+	"version_metadata": { "binding": "CF_VERSION_METADATA" },
 	"services": [
-		{ "binding": "ANALYTICS", "service": "rawkode-tools-observability-collector" }
+		{ "binding": "ANALYTICS", "service": "rawkode-tools-observability-collector" },
+		// Errors and logs, via the telemetry collector.
+		{
+			"binding": "TELEMETRY",
+			"service": "rawkode-tools-telemetry-collector",
+			"entrypoint": "Ingest",
+			"props": { "project": "star-catcher" }
+		}
 	]
 }
