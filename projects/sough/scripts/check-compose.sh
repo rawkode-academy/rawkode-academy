@@ -14,6 +14,7 @@ gradle -p apps/android -Psough.release=true -Psough.versionCode=125 bundleReleas
 aab=apps/android/build/outputs/bundle/release/android-release.aab
 test -s "$aab"
 unzip -Z1 "$aab" >apps/android/build/release-contents.txt
-grep -Fx 'base/lib/arm64-v8a/libsough_mobile.so' apps/android/build/release-contents.txt
-grep -Fx 'base/lib/armeabi-v7a/libsough_mobile.so' apps/android/build/release-contents.txt
-unzip -p "$aab" base/manifest/AndroidManifest.xml | strings | grep -Fq 'academy.rawkode.sough'
+grep -Fx 'base/lib/arm64-v8a/libsough_mobile.so' apps/android/build/release-contents.txt || { echo "arm64 engine missing from bundle" >&2; cat apps/android/build/release-contents.txt >&2; exit 1; }
+grep -Fx 'base/lib/armeabi-v7a/libsough_mobile.so' apps/android/build/release-contents.txt || { echo "armv7 engine missing from bundle" >&2; exit 1; }
+unzip -p "$aab" base/manifest/AndroidManifest.xml >apps/android/build/release-manifest.pb
+grep -aFq 'academy.rawkode.sough' apps/android/build/release-manifest.pb || { echo "package id missing from bundle manifest" >&2; strings apps/android/build/release-manifest.pb | head -20 >&2; exit 1; }
