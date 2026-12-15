@@ -15,7 +15,6 @@ on:
     - projects/sough/Cargo.toml
     - projects/sough/Cargo.toml/**
     - projects/sough/apps/android/**
-    - projects/sough/apps/flutter/android/app/src/**
     - projects/sough/clippy.toml
     - projects/sough/clippy.toml/**
     - projects/sough/crates/**
@@ -99,7 +98,7 @@ jobs:
     - name: Setup Rust Android target
       uses: dtolnay/rust-toolchain@stable
       with:
-        targets: aarch64-linux-android
+        targets: aarch64-linux-android,armv7-linux-androideabi
     - name: Install cargo-ndk
       run: PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" cargo install cargo-ndk --locked --version 4.1.2
     - name: Setup Java 17

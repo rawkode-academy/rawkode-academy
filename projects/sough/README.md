@@ -25,16 +25,14 @@ time, saved references, playback queue, and listener preferences to a personal
   curated fallback and developer themes (Sough, Catppuccin, Rosé Pine, Nord,
   Tokyo Night, Gruvbox, Dracula, Solarized, Everforest).
 
-A separate [native Android preview](apps/android/README.md) exercises Kotlin and Compose against the same Rust engine.
+The Android app is native Kotlin and Compose over the same Rust engine; see [apps/android](apps/android/README.md). There is no Flutter app.
 
 ## Architecture
 
 ```text
-           ┌───────── apps/flutter (Material You UI · Android Auto Media3) ─────────┐
-           └───────────────────┬───────────────────────────────┬────────────────────┘
-                               │                               │
-                    MethodChannel / EventChannel       Android MediaLibraryService
-                               │                       (ExoPlayer + Car Browse)
+           ┌───── apps/android (Compose UI · Android Auto Media3) ─────┐
+           └──────────────────────────┬────────────────────────────────┘
+                                      │ UniFFI (Kotlin)
                     ┌──────────▼──────────┐                    │
                     │    sough-mobile     │◄───────────────────┘
                     │ UniFFI `SoughClient`│
@@ -119,9 +117,8 @@ supports personal Google accounts only. For a controlled test build:
    Google Play services resolves the client from this identity. No client
    secret, API key or refresh token belongs in Sough.
 4. From this directory run
-   `SOUGH_NOTEBOOK_PROJECT=my-project-id scripts/flutter.sh apk --with-rust-android`
-   (or use `aab` for release). The script passes the public project ID via
-   `--dart-define=SOUGH_NOTEBOOK_PROJECT=my-project-id`. Leave it unset
+   `gradle -p apps/android -Psough.notebookProject=my-project-id assembleDebug`
+   (the Play build reads `SOUGH_NOTEBOOK_PROJECT`). Leave it unset
    for public builds until OAuth and quota access are verified.
 
 ## Audio briefings on Android
@@ -256,14 +253,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-### Flutter, Android APK & App Bundle
+### Android
 
 ```sh
-scripts/flutter.sh all                        # analyze, flutter test, web CSP bundle
-scripts/flutter.sh apk                        # Android debug APK (stub bridge + Media3/Auto)
-scripts/flutter.sh apk --with-rust-android    # Android APK bundling sough-mobile UniFFI
-scripts/flutter.sh aab --with-rust-android    # Android App Bundle (.aab) with Rust UniFFI
+scripts/check-compose.sh                      # Rust fixture, JVM tests and screenshots, debug APK
+gradle -p apps/android assembleDebug          # side-by-side preview (academy.rawkode.sough.compose)
 ```
+
+The Play bundle is built by `scripts/publish-play.sh` with `-Psough.release=true`.
 
 ### CI (`cuenv`) & Google Play Publishing
 
@@ -271,8 +268,8 @@ GitHub Actions workflows in `.github/workflows/sough-*.yml` are generated from
 [`env.cue`](env.cue) via `cuenv sync -A` from the repository root:
 
 - `pullRequest` / `default` / `devnet` / `advisories`: Rust formatting, Clippy, tests, devnet integration, and `cargo-deny`.
-- `flutter`: Runs `scripts/flutter.sh all` (analyze, widget tests, Web bundle) and builds `arm64-v8a` release APKs with bundled `sough-mobile` UniFFI bindings.
-- `playRelease`: Runs on pushes to `main` (touching Sough mobile/Rust paths) and via `workflow_dispatch` (track/status choice inputs). Signs a multi-ABI (`arm64-v8a`, `armeabi-v7a`) `.aab` and uploads it via [`scripts/publish-play.mjs`](scripts/publish-play.mjs).
+- `compose`: On pull requests, runs the Rust fixture and JVM tests, renders screenshots with Robolectric and builds the debug APK.
+- `playRelease`: Runs on pushes to `main` (touching Sough mobile/Rust paths) and via `workflow_dispatch` (track/status choice inputs). Builds the Compose app, signs a multi-ABI (`arm64-v8a`, `armeabi-v7a`) `.aab` and uploads (to the beta track by default) it via [`scripts/publish-play.mjs`](scripts/publish-play.mjs).
 
 To enable automated Google Play uploads:
 

@@ -45,7 +45,7 @@
           )
         );
 
-      # Keep in step with apps/flutter/android/app/build.gradle.kts and the CI SDK step in env.cue.
+      # Keep in step with apps/android/build.gradle.kts and the CI SDK step in env.cue.
       androidPlatform = "36";
       androidBuildTools = "36.0.0";
       androidNdk = "28.2.13676358";
@@ -92,7 +92,6 @@
                   pkgs.cargo-ndk
                   pkgs.pkg-config
                   pkgs.jq
-                  pkgs.flutter
                   pkgs.jdk17
                 ]
                 ++ lib.optionals androidSupported [ androidSdk ];
