@@ -13,6 +13,10 @@ time, saved references, playback queue, and listener preferences to a personal
   requiring an account; sign in with an ATProto handle at any time to sync
   your library across devices via your PDS personal space
   (`at:space/<did>/academy.rawkode.sough.library/library`).
+- **Discover feeds:** On Today, Episodes or Library, tap the search icon to
+  browse suggested Linux and cloud-native sources. Tap a source for up to six
+  recent stories, then **Subscribe** to add it. Previews fetch directly from
+  the publisher and do not change your library or sync to your PDS.
 - **OPML import & export:** Preview OPML 1.0/2.0 outlines (nested folders,
   podcast hints, duplicate detection) before importing, and export your library
   back to standard OPML 2.0 XML.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use crate::feed_parser::parse_feed;
+use crate::feed_parser::{ParsedFeed, parse_feed};
 use crate::model::{
     AutoPodcast, DownloadedEpisode, FeedItem, FeedKind, Folder, ItemClass, ItemCounts, ItemFilter,
     ItemState, ItemWithState, PendingMutation, PlaybackQueue, QueueEntry, RefreshSummary,
@@ -174,6 +174,16 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
     /// Lists active feed and podcast subscriptions.
     pub async fn list_subscriptions(&self) -> Result<Vec<Subscription>> {
         self.store.list_subscriptions(false).await
+    }
+
+    /// Fetches and parses a feed without changing the library or the sync outbox.
+    pub async fn preview_feed(&self, raw_url: &str) -> Result<ParsedFeed> {
+        let url = canonicalize_feed_url(raw_url)?;
+        let FeedFetchResult::Updated { bytes, .. } = self.fetcher.fetch(&url, None, None).await?
+        else {
+            return Err(Error::Protocol("unexpected 304 on feed preview".into()));
+        };
+        parse_feed(&bytes, &url)
     }
 
     /// Subscribes to a feed URL, immediately fetching and parsing its initial items.
@@ -1320,6 +1330,39 @@ mod tests {
         <description>Syncing RSS cleanly.</description>
       </item>
     </channel></rss>"#;
+
+    #[tokio::test]
+    async fn preview_fetches_items_without_changing_the_library() {
+        let fetcher = Arc::new(MemoryFeedFetcher::new());
+        let url = "https://dispatch.example/rss.xml";
+        fetcher.register(url, RSS_BLOG.to_vec()).await;
+        let engine = SoughEngine::new(
+            Arc::new(MemoryStore::new()),
+            fetcher,
+            FixedClock::new(1_800_000_000),
+        );
+        engine
+            .set_transport(Some(Arc::new(MemorySpaceTransport::new("did:plc:alice"))))
+            .await;
+        let preview = engine.preview_feed(url).await.unwrap();
+        assert_eq!(preview.title, "Engineering Dispatch");
+        assert_eq!(preview.items[0].title, "Local-first Sync");
+        assert_eq!(
+            engine.list_subscriptions().await.unwrap(),
+            [] as [Subscription; 0]
+        );
+        assert_eq!(
+            engine.list_items(&ItemFilter::default()).await.unwrap(),
+            [] as [ItemWithState; 0]
+        );
+        assert_eq!(engine.sync_space().await.unwrap().pushed, 0);
+        assert!(
+            engine
+                .preview_feed("mailto:dispatch@example.com")
+                .await
+                .is_err()
+        );
+    }
 
     const PODCAST_FEED: &[u8] = br#"<?xml version="1.0"?>
     <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
