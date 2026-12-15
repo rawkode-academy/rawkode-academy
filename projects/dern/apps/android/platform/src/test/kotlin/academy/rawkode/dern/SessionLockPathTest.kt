@@ -77,6 +77,11 @@ class FakeSessionRuntime : DernNativeRuntime {
         calls += "awaitSessionEvents"
     }
 
+    override fun expireClipboard(onDone: () -> Unit) {
+        calls += "expireClipboard"
+        onDone()
+    }
+
     /** Rust finished its fan-out and calls the listener. */
     fun rustLocked() {
         sink!!.onLocked()
@@ -352,6 +357,19 @@ class SessionLockPathTest {
         kotlinx.coroutines.runBlocking { app.awaitSessionEvents() }
 
         assertEquals(listOf("awaitSessionEvents"), fake.calls.toList())
+    }
+
+    @Test
+    fun theClipboardAlarmHasRustExpireTheClip() {
+        // Rust's record of the clip survives process death; the alarm only
+        // carries the copy time, and Rust decides through the sink.
+        val intent = Intent(app, AutoLockReceiver::class.java)
+            .setAction(AutoLockReceiver.ACTION_CLEAR_CLIPBOARD)
+            .putExtra("academy.rawkode.dern.extra.COPIED_WALL_TIME_MS", 1L)
+
+        AutoLockReceiver().onReceive(app, intent)
+
+        assertEquals(listOf("expireClipboard"), fake.calls.toList())
     }
 
     private fun alarms() = shadowOf(app.getSystemService(AlarmManager::class.java))

@@ -7,6 +7,7 @@ import java.io.File
 // Without dern-mobile there is no client to lock; a lock still runs the
 // Kotlin fan-out through the sink, as a session client's listener would.
 internal fun createNativeRuntime(
+    @Suppress("UNUSED_PARAMETER") context: Context,
     @Suppress("UNUSED_PARAMETER") dataDir: File,
     sink: SessionLockSink?,
 ): DernNativeRuntime =

@@ -21,8 +21,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.File
 
-internal fun createNativeRuntime(dataDir: File, sink: SessionLockSink?): DernNativeRuntime =
-    UniffiDernNativeRuntime(dataDir, sink)
+internal fun createNativeRuntime(context: Context, dataDir: File, sink: SessionLockSink?): DernNativeRuntime =
+    UniffiDernNativeRuntime(context.applicationContext, dataDir, sink)
 
 val DernApplication.client: DernClient
     get() = (runtime as UniffiDernNativeRuntime).client
@@ -42,10 +42,12 @@ fun DernApplication.lockNow(reason: LockReason) {
 }
 
 private class UniffiDernNativeRuntime(
+    private val context: Context,
     dataDir: File,
     private val sink: SessionLockSink?,
 ) : DernNativeRuntime {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val clipboardScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
      * With a [sink], a `withSession` client (Rust owns the deadlines and
@@ -69,6 +71,10 @@ private class UniffiDernNativeRuntime(
                     }
                 },
             )
+            // Rust owns the clipboard policy; DernClipboard only writes,
+            // answers ownership and clears. Its timer and alarm ask Rust to
+            // expire the clip.
+            session.registerClipboardSink(DernClipboardSink(context) { expireClipboard {} })
             session
         }
     }
@@ -121,6 +127,26 @@ private class UniffiDernNativeRuntime(
         val applied = CompletableDeferred<Unit>()
         sessionEvents.trySend { applied.complete(Unit) }
         applied.await()
+    }
+
+    override fun expireClipboard(onDone: () -> Unit) {
+        if (sink == null) {
+            onDone()
+            return
+        }
+        // Not a session event: a wipe must not wait behind a queued lock,
+        // and Rust's clipboard mutex orders it against copies and locks.
+        clipboardScope.launch {
+            try {
+                client.expireClipboard()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // The record stays on disk; the next start or lock retries.
+            } finally {
+                onDone()
+            }
+        }
     }
 
     override fun checkSession(onChecked: (Long?) -> Unit) {

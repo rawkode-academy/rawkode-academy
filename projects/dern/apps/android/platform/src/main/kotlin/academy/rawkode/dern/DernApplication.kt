@@ -73,6 +73,17 @@ interface DernNativeRuntime {
     }
 
     /**
+     * Has a session client wipe its secret clip when its deadline passed
+     * (Rust's `expireClipboard`, which asks the clipboard sink who owns the
+     * clip and clears through it), then runs [onDone], on any thread. The
+     * clipboard alarm and the sink's own timer call it. A legacy client
+     * runs [onDone] at once: [DernClipboard] keeps its own deadline.
+     */
+    fun expireClipboard(onDone: () -> Unit) {
+        onDone()
+    }
+
+    /**
      * Returns once every session event reported so far reached Rust, so a
      * status read after it sees them: the main activity coming to the
      * foreground after a sheet unlock locks before the root reads the
@@ -131,9 +142,12 @@ open class DernApplication : Application(), ForeignActivityLaunches {
         createRuntime(File(filesDir, "dern"), sink)
     }
 
-    /** Builds the runtime; a session client calls [sink] on every lock. Tests replace it. */
+    /**
+     * Builds the runtime; a session client calls [sink] on every lock and
+     * registers [DernClipboard] as Rust's clipboard sink. Tests replace it.
+     */
     protected open fun createRuntime(dataDir: File, sink: SessionLockSink?): DernNativeRuntime =
-        createNativeRuntime(dataDir, sink)
+        createNativeRuntime(this, dataDir, sink)
 
     private val _lockEpoch = MutableStateFlow(0L)
 
@@ -264,6 +278,16 @@ open class DernApplication : Application(), ForeignActivityLaunches {
      * a session that a reported foreground or screen-off is about to lock.
      */
     suspend fun awaitSessionEvents() = runtime.awaitSessionEvents()
+
+    /**
+     * Has Rust wipe the secret clip if its deadline passed, then runs
+     * [onDone]. With Rust owning the session, Rust's record decides (it
+     * survives process death); a legacy client's clip is [DernClipboard]'s
+     * own, which [onDone] callers clear themselves.
+     */
+    fun expireClipboard(onDone: () -> Unit = {}) {
+        if (rustOwnsSession) runtime.expireClipboard(onDone) else onDone()
+    }
 
     /**
      * The app is about to open a picker, a sign-in Custom Tab or a
