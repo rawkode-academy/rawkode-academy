@@ -56,7 +56,7 @@ every client shows the value Rust returns.
 | Lock on screen-off, OS lock, protected data unavailable, system sleep | Always on; not a setting | `SessionState::{os_locked, system_sleep}` (no policy field) |
 | Wrong-secret backoff | 5 free attempts, then 30 s doubling to 1 h | `dern_session::attempts` |
 | Re-auth ticket lifetime | 60 s on the boot clock, single use, void after a lock | `dern_session::reauth::TICKET_TTL_SECS` |
-| HIBP breach check | Off by default | client default (WP for each client's Watchtower) |
+| HIBP breach check | Off by default; the user's choice is sealed in the keyring, per device. An audit asks HIBP only when that choice allows it | `dern_session::watchtower::BREACH_CHECK_DEFAULT`; `run_watchtower_audit`, `set_watchtower_breach_check_enabled` (Android: `RealCoreWatchtowerTest`) |
 | Website icons | Off by default (opt-in); the old Flutter pref is not migrated | WP-C5 |
 
 ## Open items
@@ -181,7 +181,7 @@ feature's name. "Q3" refers to the open owner question in design-core §8.
 | Attachments | `upload_attachment`, `download_attachment`, `delete_attachment` | port; upgrade to real files (Flutter is text-only, no download) | yes | S20 |
 | Item editor: CUE types, generate in field, IME rules, URL bindings including `androidapp://`, custom sections, tags, notes, `#Env` editor, SSH keypair | `item_types`, `put_rich_item`, `generate_secret`, `generate_ssh_key` | port | partial | `ssh-ed25519` and `ssh-mldsa44-ed25519` keypairs from Rust (`generate_ssh_key`). Flutter's Dart ML-DSA generator wrote random bytes, not a keypair: its public key lines parse, its private keys do not (`crates/dern-core/tests/flutter_fixtures.rs`). Affected users need a plan; see [Open items](#open-items) |
 | Contact card: link and sync from a system contact | `put_rich_item` | port (the contact picker intent needs no permission) | no | Preferences are not secret |
-| Watchtower: HIBP toggle, include archived, severities, open item, dismiss | `run_watchtower`, `dismiss_watchtower_alert` | port | yes | HIBP off by default (owner decision) |
+| Watchtower: HIBP toggle, include archived, severities, open item, dismiss | `run_watchtower_audit`, `watchtower_breach_check_enabled`, `set_watchtower_breach_check_enabled`, `dismiss_watchtower_alert` | port (Android: `:feature:watchtower`) | yes | HIBP off by default (owner decision), sealed per device; native clients never pass a breach flag (`run_watchtower` stays for Flutter) |
 | Generator: kinds, regenerate and record, history (masked, sensitive copy, clear), save and reset defaults, strength checker | `generate_secret`, `generator_history`, `measure_secret_strength` | port (strength checker in Rust, IME-protected) | partial (no defaults, no checker) | S5, S15 |
 | Settings: appearance, themes, Material You, website-icon opt-in | new `set_website_icons_enabled`, `website_icon` | port (Compose dynamic colour) | no | S17; icons off by default |
 | Account and security: accounts, switch, trust anchor copy (not sensitive), idle timeout, clipboard expiry display and "wipe now", lock now, allow screenshots until lock, Danger Zone purge | `list_accounts`, `switch_account`, `trust_anchor`, new `session_state`, `set_session_policy` | port | yes (timeout), no (clipboard chip) | The idle timeout becomes persisted, sealed in the keyring |
