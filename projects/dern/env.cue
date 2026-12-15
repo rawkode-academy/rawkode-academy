@@ -84,17 +84,14 @@ let _androidSources = [
 ]
 
 // The native app's own modules: the repository over DernClient (core/data),
-// the screens (feature/*) and the app that wires them to :platform. The
-// Flutter release never builds them, so they feed the android check only.
+// the feature screens and the app that wires them to :platform. The Flutter
+// release never builds them, so they feed the android check only. Every
+// feature module matches, so a new one needs no change here.
 let _nativeAndroidSources = [
 	"apps/android/core/data/build.gradle.kts",
 	"apps/android/core/data/src/**",
-	"apps/android/feature/onboarding/build.gradle.kts",
-	"apps/android/feature/onboarding/src/**",
-	"apps/android/feature/lock/build.gradle.kts",
-	"apps/android/feature/lock/src/**",
-	"apps/android/feature/vaults/build.gradle.kts",
-	"apps/android/feature/vaults/src/**",
+	"apps/android/feature/*/build.gradle.kts",
+	"apps/android/feature/*/src/**",
 	"apps/android/app/build.gradle.kts",
 	"apps/android/app/src/**",
 ]
