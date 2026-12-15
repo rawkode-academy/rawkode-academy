@@ -44,6 +44,24 @@ class RootContentTest {
     }
 
     @Test
+    fun aDeviceNotSetUpShowsTheOnboardingGraphItIsGiven() {
+        compose.setContent {
+            DernRoot(
+                state = RootUiState(Root.NotSetUp, 0),
+                lockEpoch = 0,
+                windowShielded = false,
+                captureAllowed = false,
+                sessionActivity = SessionActivity.None,
+                onLock = {},
+                onboarding = { Text("Onboarding graph") },
+            )
+        }
+        compose.onNodeWithTag(RootTags.ONBOARDING).assertExists()
+        compose.onNodeWithText("Onboarding graph").assertExists()
+        compose.onNodeWithText("Welcome to Dern").assertDoesNotExist()
+    }
+
+    @Test
     fun theUnlockedGraphShowsTheSessionsTopRoute() {
         val session = SessionHolder(0, "did:plc:first")
         show(RootUiState(Root.Unlocked(session), 0), lockEpoch = 0)

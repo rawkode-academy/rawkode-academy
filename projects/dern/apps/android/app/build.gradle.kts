@@ -48,6 +48,7 @@ dependencies {
     implementation(project(":platform"))
     implementation(project(":core:data"))
     implementation(project(":core:ui"))
+    implementation(project(":feature:onboarding"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     // The sign-in launcher's Custom Tabs.

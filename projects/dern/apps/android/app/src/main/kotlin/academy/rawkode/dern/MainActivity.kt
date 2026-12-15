@@ -2,9 +2,13 @@ package academy.rawkode.dern
 
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.clipboard.SensitiveClipboardBanner
+import academy.rawkode.dern.onboarding.OnboardingGraph
+import academy.rawkode.dern.onboarding.OnboardingViewModel
 import academy.rawkode.dern.root.DernRoot
+import academy.rawkode.dern.root.OnboardingDependencies
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootViewModel
+import academy.rawkode.dern.signin.PendingSignInCard
 import academy.rawkode.dern.ui.secure.SessionActivity
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.ui.secure.hardenView
@@ -16,6 +20,7 @@ import android.view.ViewGroup
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +48,14 @@ class MainActivity : FragmentActivity() {
 
     private val rootViewModel: RootViewModel by viewModels { RootViewModel.factory(dependencies) }
 
+    // Activity-scoped like the root, so a set-up in flight survives the
+    // root moving on; it holds no secret beyond a pairing ticket, which it
+    // drops when the pairing ends or Dern locks. Created only when the
+    // dependencies wire onboarding.
+    private val onboardingViewModel: OnboardingViewModel by viewModels {
+        OnboardingViewModel.factory(checkNotNull(dependencies.onboarding).service)
+    }
+
     /** Resumed: false shields the window. */
     private var isResumedForShield by mutableStateOf(false)
 
@@ -64,6 +77,7 @@ class MainActivity : FragmentActivity() {
         val lock = dependencies.lockController
         val clipboard = dependencies.sensitiveClipboard
         val storedAppearance = dependencies.appearance
+        val onboarding = dependencies.onboarding
         setContent {
             // Collected whatever the lifecycle: the first frame after a
             // return to the foreground must already show a lock that
@@ -81,6 +95,7 @@ class MainActivity : FragmentActivity() {
                 onLock = { lock.lockNow(LockReason.EXPLICIT) },
                 clipboardBanner = { if (clipboard != null) SensitiveClipboardBanner(clipboard) },
                 appearance = appearance,
+                onboarding = onboarding?.let { { OnboardingRoot(it) } },
             )
         }
         val content = findViewById<ViewGroup>(android.R.id.content)
@@ -94,6 +109,23 @@ class MainActivity : FragmentActivity() {
                 lock.screenCaptureAllowed.collect { allowed -> hardenWindow(window, allowed) }
             }
         }
+    }
+
+    /** The onboarding graph, with the pending sign-in card; a set-up that ended makes the root read the status. */
+    @Composable
+    private fun OnboardingRoot(onboarding: OnboardingDependencies) {
+        OnboardingGraph(
+            viewModel = onboardingViewModel,
+            onSetUpEnded = rootViewModel::refresh,
+            signInCard = { onCancel, onSubmitCallback ->
+                PendingSignInCard(
+                    state = onboarding.signInState,
+                    onReopen = onboarding::reopenSignIn,
+                    onCancel = onCancel,
+                    onSubmitCallback = onSubmitCallback,
+                )
+            },
+        )
     }
 
     override fun onStart() {

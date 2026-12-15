@@ -43,6 +43,9 @@ object RootTags {
  * resumed, or not the focused window in multi-window), while the root waits
  * for its first status, and between a lock and the first frame of the
  * locked root ([RootUiState.epoch] behind [lockEpoch]).
+ *
+ * [onboarding] is the graph a device that is not set up shows; `null`
+ * shows a placeholder.
  */
 @Composable
 fun DernRoot(
@@ -54,6 +57,7 @@ fun DernRoot(
     onLock: () -> Unit,
     clipboardBanner: @Composable () -> Unit = {},
     appearance: DernAppearance = DernAppearance(),
+    onboarding: (@Composable () -> Unit)? = null,
 ) {
     val shielded = windowShielded || state.epoch != lockEpoch || state.root is Root.Loading
     DernTheme(appearance) {
@@ -69,7 +73,9 @@ fun DernRoot(
                 ShieldedContent(shielded = shielded, modifier = Modifier.fillMaxSize()) {
                     when (val root = state.root) {
                         Root.Loading -> Box(Modifier.fillMaxSize())
-                        Root.NotSetUp -> OnboardingGraph()
+                        Root.NotSetUp -> Box(Modifier.fillMaxSize().testTag(RootTags.ONBOARDING)) {
+                            if (onboarding == null) OnboardingPlaceholder() else onboarding()
+                        }
                         Root.Locked -> LockScreen()
                         is Root.Unlocked -> SessionScope(root.session) {
                             UnlockedShell(session = root.session, onLock = onLock, banner = clipboardBanner)
@@ -103,14 +109,10 @@ private fun SessionScope(session: SessionHolder, content: @Composable () -> Unit
     CompositionLocalProvider(LocalViewModelStoreOwner provides session, content = content)
 }
 
-/** The onboarding graph. Its screens (welcome, create, pair, recover) replace this placeholder. */
+/** What the root shows for a device that is not set up when no onboarding graph is wired, as in the root's tests. */
 @Composable
-private fun OnboardingGraph() {
-    RootPlaceholder(
-        title = "Welcome to Dern",
-        body = "Set up this device to get started.",
-        modifier = Modifier.testTag(RootTags.ONBOARDING),
-    )
+private fun OnboardingPlaceholder() {
+    RootPlaceholder(title = "Welcome to Dern", body = "Set up this device to get started.")
 }
 
 /** The lock screen. Unlocking with the passphrase or the device key replaces this placeholder. */

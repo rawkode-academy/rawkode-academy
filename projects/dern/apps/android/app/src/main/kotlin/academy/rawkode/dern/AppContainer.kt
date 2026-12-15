@@ -35,6 +35,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import academy.rawkode.dern.data.SessionActivity
 import academy.rawkode.dern.data.SessionPolicySettings
 import academy.rawkode.dern.data.SignInState
+import academy.rawkode.dern.onboarding.OnboardingService
+import academy.rawkode.dern.onboarding.RepositoryOnboardingService
+import academy.rawkode.dern.root.OnboardingDependencies
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootSource
 import academy.rawkode.dern.root.SessionUpkeep
@@ -139,6 +142,21 @@ class AppContainer(application: DernApplication) : RootDependencies {
 
     /** The idle timeout: tightened at once, loosened only after re-authentication. */
     val sessionPolicySettings = SessionPolicySettings(repository, protection)
+
+    /** Create, pair and recover for the onboarding graph, with the pending sign-in card. */
+    override val onboarding: OnboardingDependencies = object : OnboardingDependencies {
+        override val service: OnboardingService = RepositoryOnboardingService(
+            repository = repository,
+            protection = protection,
+            deviceKeys = deviceKeys,
+            deviceName = deviceName,
+            clipboard = sensitiveClipboard,
+            lock = lockController,
+        )
+        override val signInState: SignInState = this@AppContainer.signInState
+
+        override fun reopenSignIn() = signInLauncher.reopen()
+    }
 
     /** The device status and active account the root graph follows. */
     override val rootSource: RootSource = RepositoryRootSource(
