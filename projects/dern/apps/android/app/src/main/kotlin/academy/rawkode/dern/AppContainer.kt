@@ -4,16 +4,23 @@ import academy.rawkode.dern.adapters.AccountRecoveryCeremonies
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.adapters.ApplicationClientHandle
 import academy.rawkode.dern.adapters.ApplicationLockController
+import academy.rawkode.dern.adapters.ContentResolverDocuments
 import academy.rawkode.dern.adapters.CustomTabsSignInLauncher
 import academy.rawkode.dern.adapters.KeystoreDeviceKeyVault
 import academy.rawkode.dern.adapters.PlatformSessionUpkeep
 import academy.rawkode.dern.adapters.RepositoryRootSource
 import academy.rawkode.dern.adapters.RuntimeAutofillCaches
 import academy.rawkode.dern.adapters.RuntimeSyncScheduler
+import academy.rawkode.dern.adapters.SafDocumentIo
+import academy.rawkode.dern.adapters.SystemAutofillSettingsIntents
+import academy.rawkode.dern.adapters.SystemContactPicker
 import academy.rawkode.dern.adapters.SystemDeviceName
 import academy.rawkode.dern.adapters.ThrottledSessionActivity
+import academy.rawkode.dern.data.AutofillSettingsIntents
 import academy.rawkode.dern.data.ClientHandle
+import academy.rawkode.dern.data.ContactPicker
 import academy.rawkode.dern.data.DeviceName
+import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PendingApprovals
@@ -69,6 +76,15 @@ class AppContainer(application: DernApplication) : RootDependencies {
     ).also { launcher ->
         lockController.registerLockHook(LockStage.SignIn, "sign-in state") { launcher.signInEnded() }
     }
+
+    /** Imports and exports through the Storage Access Framework. */
+    val documentIo: DocumentIo = SafDocumentIo(activityHost, ContentResolverDocuments(application.contentResolver))
+
+    /** The system contact picker, for the contact card. */
+    val contactPicker: ContactPicker = SystemContactPicker(activityHost, application.contentResolver)
+
+    /** The autofill and passkey provider settings, for the Autofill & Passkeys card. */
+    val autofillSettings: AutofillSettingsIntents = SystemAutofillSettingsIntents(application, activityHost)
 
     /** The Keystore device key, prompting on the attached activity. */
     private val deviceKeys = KeystoreDeviceKeyVault(application, activityHost)
