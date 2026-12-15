@@ -50,6 +50,8 @@ import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.core.SessionPolicy
 import academy.rawkode.dern.core.SessionPolicyLimits
 import academy.rawkode.dern.core.SessionState
+import academy.rawkode.dern.core.ShamirSecretInfo
+import academy.rawkode.dern.core.ShamirSplitInfo
 import academy.rawkode.dern.core.ShareInvite
 import academy.rawkode.dern.core.SetupListener
 import academy.rawkode.dern.core.SignInListener
@@ -823,6 +825,31 @@ class DernRepository(
     /** A TOTP secret, normalised; fails when it is invalid. */
     suspend fun validateTotpSecret(totp: String): String = function(CallKind.Secret) { it.validateTotpSecret(totp) }
 
+    // ── Recovery shares (Shamir M-of-N, all of it in Rust) ──────────────────
+
+    /**
+     * Splits [secret] into [total] shares, any [threshold] of which recover
+     * it (Rust checks `2 <= threshold <= total <= 16`). The shares are
+     * secrets: the result is dropped after a lock. [secret] is wiped here.
+     */
+    suspend fun splitRecoveryShares(secret: SecretInput, threshold: Int, total: Int): ShamirSplitInfo {
+        val text = secret.use { String(it) }
+        return call(CallKind.Secret) { it.shamirSplit(text, threshold.toUInt(), total.toUInt()) }
+    }
+
+    /**
+     * Recovers a secret from [shares], the pasted `dern-share:` texts, one
+     * per line (from this app, another Dern client or the Flutter app).
+     * Rust checks every share and the split's commitment. The recovered
+     * secret is dropped after a lock. [shares] is wiped here.
+     */
+    suspend fun recoverSecretFromShares(shares: SecretInput): ShamirSecretInfo {
+        val lines = shares.use { characters ->
+            String(characters).lines().map(String::trim).filter(String::isNotEmpty)
+        }
+        return call(CallKind.Secret) { it.shamirCombine(lines) }
+    }
+
     // ── Import, export and backup ───────────────────────────────────────────
 
     /** Parses import data and previews what would change. Errors never quote the input. */
@@ -966,7 +993,7 @@ class DernRepository(
     suspend fun copyItemField(vault: String, item: String, field: String): ClipboardStatus =
         call(CallKind.Read) { it.copyItemField(vault, item, field) }
 
-    /** Copies a secret the app holds (a TOTP code, a generated value, a pairing ticket). */
+    /** Copies a secret the app holds (a TOTP code, a generated value, a pairing ticket, a recovery share). */
     suspend fun copySecret(kind: SecretCopyKind, value: String): ClipboardStatus =
         call(CallKind.Read) { it.copySecret(kind, value) }
 

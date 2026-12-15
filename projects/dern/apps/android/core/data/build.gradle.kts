@@ -60,6 +60,13 @@ tasks.withType<Test>().configureEach {
         "dern.enrolledKeyring",
         dernTargetDirectory.resolve("debug/examples/enrolled_keyring").canonicalPath,
     )
+    // Recovery shares the Flutter app split in Dart, committed once before
+    // Flutter is deleted (design-core WP-C7): the real-core test combines
+    // them through the repository.
+    systemProperty(
+        "dern.flutterShamirFixture",
+        rootDir.resolve("../../crates/dern-core/tests/fixtures/flutter-shamir.json").canonicalPath,
+    )
 }
 
 dependencies {

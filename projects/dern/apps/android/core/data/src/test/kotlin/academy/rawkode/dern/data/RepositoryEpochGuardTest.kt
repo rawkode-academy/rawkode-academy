@@ -20,7 +20,8 @@ class RepositoryEpochGuardTest {
     private val secretMethods = setOf(
         "item", "saveItem", "restoreItemVersion", "itemHistory", "itemVersionDiff", "downloadAttachment",
         "generateSecret", "generateSshKey", "generatorHistory", "totpNow", "validateTotpSecret", "exportPlaintext",
-        "exportPasskeysCxf", "exportDernBackup", "websiteIcon", "vaultConflicts", "qrMatrix",
+        "exportPasskeysCxf", "exportDernBackup", "websiteIcon", "vaultConflicts", "splitRecoveryShares",
+        "recoverSecretFromShares", "qrMatrix",
     )
 
     @Test

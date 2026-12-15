@@ -79,7 +79,7 @@ class RepositoryHooksTest {
         "copySecret", "copyPublic", "expireClipboard", "clearClipboard", "clipboardStatus",
         "exportPasskeysCxfWithReauth", "exportDernBackupWithReauth", "exportPlaintextWithReauth",
         "presenceKeyEnrolled", "presenceKeyEnrolledIs", "checkAccount", "websiteIconsEnabled", "websiteIcon",
-        "qrMatrix",
+        "shamirSplit", "shamirCombine", "qrMatrix",
         "watchtowerBreachCheckEnabled",
     )
 

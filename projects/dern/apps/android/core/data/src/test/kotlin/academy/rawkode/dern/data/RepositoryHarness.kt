@@ -69,6 +69,7 @@ private fun allocate(type: Class<*>): Any =
 /** Concrete values for the abstract and validated types the repository takes. */
 private fun sample(type: Class<*>): Any? = when (type) {
     Protection::class.java -> Protection.Passphrase("correct horse")
+    SecretInput::class.java -> SecretInput.adopt("correct horse".toCharArray())
     PasskeySetup::class.java -> PasskeySetup.Recover
     GeneratorParams::class.java -> GeneratorParams.SshKey("test")
     SecretInput::class.java -> SecretInput.adopt("typed secret".toCharArray())
