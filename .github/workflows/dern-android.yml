@@ -30,6 +30,9 @@ on:
     - projects/dern/apps/android/core/ui/build.gradle.kts
     - projects/dern/apps/android/core/ui/build.gradle.kts/**
     - projects/dern/apps/android/core/ui/src/**
+    - projects/dern/apps/android/feature/onboarding/build.gradle.kts
+    - projects/dern/apps/android/feature/onboarding/build.gradle.kts/**
+    - projects/dern/apps/android/feature/onboarding/src/**
     - projects/dern/apps/android/gradle.properties
     - projects/dern/apps/android/gradle.properties/**
     - projects/dern/apps/android/gradle/**
@@ -102,6 +105,9 @@ on:
     - projects/dern/apps/android/core/ui/build.gradle.kts
     - projects/dern/apps/android/core/ui/build.gradle.kts/**
     - projects/dern/apps/android/core/ui/src/**
+    - projects/dern/apps/android/feature/onboarding/build.gradle.kts
+    - projects/dern/apps/android/feature/onboarding/build.gradle.kts/**
+    - projects/dern/apps/android/feature/onboarding/src/**
     - projects/dern/apps/android/gradle.properties
     - projects/dern/apps/android/gradle.properties/**
     - projects/dern/apps/android/gradle/**
