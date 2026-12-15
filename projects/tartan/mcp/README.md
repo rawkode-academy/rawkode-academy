@@ -18,7 +18,7 @@ on every operation. Each Git token authorizes only the requested repository.
 ## Hosting
 
 The all-in-one image starts the MCP adapter when `TARTAN_MCP_REDIRECT_URI`
-is set. The Fly configuration includes OpenAI's stable callback for clients
+is set. `TARTAN_MCP_REDIRECT_URI` takes one or more comma-separated callbacks. The Fly configuration lists the stable callbacks of ChatGPT and Claude (claude.ai and claude.com) for clients
 using issuer identification. Tartan advertises RFC 9207 support and returns
 `iss` with the authorization response. Registration accepts only the exact
 configured redirect and returns the public client ID `tartan-mcp`. The client

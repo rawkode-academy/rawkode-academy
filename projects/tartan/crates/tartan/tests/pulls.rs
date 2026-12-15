@@ -27,6 +27,18 @@ async fn login(forge: &Forge, origin: &str, session: &str, scope: &str) -> Strin
             .expect("register client")
     };
     assert_eq!(register("https://wrong.example/").await.status(), 400);
+    // Every configured callback registers and is echoed back; a mixed set does not.
+    let other = register("https://other.example/cb").await;
+    assert_eq!(other.status(), 201);
+    let other = other.json::<serde_json::Value>().await.expect("other");
+    assert_eq!(other["redirect_uris"], json!(["https://other.example/cb"]));
+    let mixed = http
+        .post(format!("{}/-/oauth/register", forge.base))
+        .json(&json!({"redirect_uris":["https://other.example/cb","https://wrong.example/"]}))
+        .send()
+        .await
+        .expect("mixed registration");
+    assert_eq!(mixed.status(), 400);
     let response = register(redirect).await;
     assert_eq!(response.status(), 201);
     let client = response
