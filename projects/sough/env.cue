@@ -111,7 +111,7 @@ let _androidSdkSetupStep = {
 let _playInputsStep = {
 	name: "Pass Play release inputs"
 	env: {
-		INPUT_TRACK:  "${{ inputs.track || 'internal' }}"
+		INPUT_TRACK:  "${{ inputs.track || 'beta' }}"
 		INPUT_STATUS: "${{ inputs.status || 'auto' }}"
 	}
 	run: """
@@ -205,7 +205,7 @@ ci: pipelines: {
 			manual: {
 				track: {
 					description: "Google Play track"
-					default:     "internal"
+					default:     "beta"
 					type:        "choice"
 					options: ["internal", "alpha", "beta", "production"]
 				}
