@@ -4,15 +4,15 @@ go 1.27.0
 
 require (
 	github.com/cilium/cilium v1.21.0-pre.5
-	github.com/fluxcd/flux2/v2 v2.10.1
-	github.com/fluxcd/kustomize-controller/api v1.10.2
-	github.com/fluxcd/source-controller/api v1.10.2
+	github.com/fluxcd/flux2/v2 v2.10.2
+	github.com/fluxcd/kustomize-controller/api v1.10.3
+	github.com/fluxcd/source-controller/api v1.10.3
 	github.com/infisical/go-sdk v0.9.2
 	github.com/scaleway/scaleway-sdk-go v1.42.0
-	github.com/siderolabs/talos/pkg/machinery v1.14.7
+	github.com/siderolabs/talos/pkg/machinery v1.14.8
 	github.com/spf13/cobra v1.10.2
-	golang.org/x/crypto v0.60.0
-	google.golang.org/grpc v1.85.0
+	golang.org/x/crypto v0.61.0
+	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
 	helm.sh/helm/v4 v4.3.3
@@ -78,7 +78,7 @@ require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/dylibso/observe-sdk/go v0.0.0-20240819160327-2d926c5d788a // indirect
 	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
-	github.com/envoyproxy/go-control-plane/envoy v1.40.0 // indirect
+	github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419 // indirect
 	github.com/envoyproxy/protoc-gen-validate v1.3.3 // indirect
 	github.com/evanphx/json-patch/v5 v5.9.11 // indirect
 	github.com/exponent-io/jsonpath v0.0.0-20210407135951-1de76d718b3f // indirect
@@ -232,12 +232,12 @@ require (
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
 	golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/term v0.48.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	golang.org/x/tools v0.53.0 // indirect
 	gomodules.xyz/jsonpatch/v2 v2.5.0 // indirect
