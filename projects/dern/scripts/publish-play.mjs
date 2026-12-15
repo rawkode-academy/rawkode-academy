@@ -469,9 +469,10 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (opts.dryRun) {
     if (rawCreds) {
-      const sa = parseServiceAccount(rawCreds);
+      // Parse to fail early on malformed credentials, but log nothing from them.
+      parseServiceAccount(rawCreds);
       console.log(
-        `[dry-run] Would upload ${opts.aabPath} (${aabBytes.length} bytes) to ${opts.packageName} track="${opts.track}" status="${opts.status}" as ${sa.clientEmail}.`,
+        `[dry-run] Would upload ${opts.aabPath} (${aabBytes.length} bytes) to ${opts.packageName} track="${opts.track}" status="${opts.status}" with the provided service account.`,
       );
     } else {
       console.log(
