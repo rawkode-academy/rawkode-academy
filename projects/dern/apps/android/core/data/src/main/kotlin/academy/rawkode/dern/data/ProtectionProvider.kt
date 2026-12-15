@@ -5,6 +5,8 @@ import academy.rawkode.dern.core.ReauthScope
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 /** How a new keyring protection is chosen in set-up, pairing, recovery and a protection change. */
 sealed interface ProtectionChoice {
@@ -137,7 +139,8 @@ interface ReauthenticationAuthority {
  * - a passphrase becomes a `String` only for the UniFFI call, and its
  *   characters are wiped whatever the result;
  * - a new device key is committed only when the call succeeded, and rolled
- *   back when it threw.
+ *   back when it threw; the call runs to completion even when its caller is
+ *   cancelled, so a cancellation never rolls back a key Rust sealed with.
  */
 class ProtectionProvider(
     private val deviceKeys: DeviceKeyVault,
@@ -146,7 +149,9 @@ class ProtectionProvider(
     /**
      * Runs [block] with a new protection: a staged device key, committed
      * once [block] returns and rolled back if it throws, or the chosen
-     * passphrase.
+     * passphrase. With a device key, [block] is not cancellable: it runs to
+     * completion even when the caller is cancelled, which then sees the
+     * cancellation only after the commit or rollback.
      */
     suspend fun <T> withNewProtection(choice: ProtectionChoice, block: suspend (Protection) -> T): T =
         when (choice) {
@@ -159,15 +164,23 @@ class ProtectionProvider(
             }
             is ProtectionChoice.DeviceKey -> {
                 val staged = deviceKey { deviceKeys.create(choice.biometricOnly) }
-                try {
-                    val result = block(Protection.DeviceKey(staged.key))
-                    staged.commit()
-                    result
-                } catch (e: Throwable) {
-                    staged.rollback()
-                    throw e
-                } finally {
-                    staged.key.fill(0)
+                // Once Rust may have re-sealed the keyring with the staged key,
+                // only the call's own outcome may decide between commit and
+                // rollback. A caller cancelled mid-call (a lock clearing the
+                // session, the user leaving the screen) would otherwise throw
+                // after a successful re-seal and roll back the key the keyring
+                // is now sealed with, locking the device out of its keyring.
+                withContext(NonCancellable) {
+                    try {
+                        val result = block(Protection.DeviceKey(staged.key))
+                        staged.commit()
+                        result
+                    } catch (e: Throwable) {
+                        staged.rollback()
+                        throw e
+                    } finally {
+                        staged.key.fill(0)
+                    }
                 }
             }
         }

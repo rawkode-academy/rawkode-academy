@@ -4,8 +4,11 @@ import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.ReauthScope
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.security.SecretInput
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -130,18 +133,63 @@ class ProtectionProviderTest {
     }
 
     @Test
-    fun aCancelledSetUpRollsTheStagedKeyBack() {
+    fun aCallerCancelledAfterRustResealedStillCommitsTheStagedKey() = runBlocking {
         val vault = FakeVault()
         val provider = ProtectionProvider(vault, FakeAuthority(UnlockMethod.DEVICE_KEY))
-        try {
-            blocking {
-                provider.withNewProtection(ProtectionChoice.DeviceKey(biometricOnly = false)) {
-                    throw CancellationException("left the screen")
+        val rustStarted = CompletableDeferred<Unit>()
+        val rustMayFinish = CompletableDeferred<Unit>()
+        var resealed = false
+        val caller = launch {
+            provider.withNewProtection(ProtectionChoice.DeviceKey(biometricOnly = false)) {
+                // As DernRepository.call runs the UniFFI call.
+                withContext(Dispatchers.IO) {
+                    rustStarted.complete(Unit)
+                    rustMayFinish.await()
+                    resealed = true
                 }
             }
-            fail("the cancellation must propagate")
-        } catch (_: CancellationException) {
         }
+        rustStarted.await()
+        // A lock clears the session store, or the user leaves the screen.
+        caller.cancel()
+        rustMayFinish.complete(Unit)
+        caller.join()
+
+        assertTrue("the caller still sees its cancellation", caller.isCancelled)
+        assertTrue("Rust finished the re-seal", resealed)
+        val staged = vault.staged.single()
+        assertEquals("the key the keyring is sealed with is kept", 1, staged.committed)
+        assertEquals(0, staged.rolledBack)
+        assertTrue(staged.key.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun aCallerCancelledWhileRustFailsStillRollsTheStagedKeyBack() = runBlocking {
+        val vault = FakeVault()
+        val provider = ProtectionProvider(vault, FakeAuthority(UnlockMethod.DEVICE_KEY))
+        val rustStarted = CompletableDeferred<Unit>()
+        val rustMayFinish = CompletableDeferred<Unit>()
+        var failure: DernFailure? = null
+        val caller = launch {
+            try {
+                provider.withNewProtection(ProtectionChoice.DeviceKey(biometricOnly = false)) {
+                    withContext(Dispatchers.IO) {
+                        rustStarted.complete(Unit)
+                        rustMayFinish.await()
+                        throw DernFailure.Failed("Rust refused")
+                    }
+                }
+            } catch (e: DernFailure) {
+                failure = e
+            }
+        }
+        rustStarted.await()
+        caller.cancel()
+        rustMayFinish.complete(Unit)
+        caller.join()
+
+        assertEquals("Rust refused", failure?.userMessage)
+
         val staged = vault.staged.single()
         assertEquals(0, staged.committed)
         assertEquals(1, staged.rolledBack)
