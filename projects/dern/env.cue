@@ -190,6 +190,16 @@ let _gradleWrapperValidationStep = {
 	uses: "gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c" // v6.4.1
 	}
 
+// Gradle's downloads (~/.gradle/caches and ~/.gradle/wrapper) on the Namespace
+// cache volume, so the Android jobs stop refetching every dependency from Maven
+// Central. gradle/verification-metadata.xml still checks every artifact by
+// hash. Never added to playRelease, which builds without caches (see above).
+let _gradleCacheStep = {
+	name: "Cache Gradle on Namespace volume"
+	uses: "namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9" // v1.7.0
+	with: cache: "gradle"
+}
+
 // Pull request jobs run code anyone with write access can change, so they get
 // the same read-only token as the repository's pullRequest pipelines.
 let _readOnly = {
@@ -460,7 +470,7 @@ tasks: {
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test scripts/android-secret-release.test.mjs && node --test scripts/android-conformance.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && node --test scripts/android-verify-bundle.test.mjs && node --test scripts/publish-play.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :core:security:test :lint-rules:test lintDebug"]
 		inputs: list.Concat([_rust, _androidInputs])
-		ci: github: steps: before: [_gradleWrapperValidationStep]
+		ci: github: steps: before: [_gradleCacheStep, _gradleWrapperValidationStep]
 	}
 
 	// The managed devices boot from the emulator and system images of the
@@ -472,7 +482,7 @@ tasks: {
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", "nix develop --accept-flake-config .#android-emulator -c bash -euo pipefail -c 'scripts/android.sh --abis x86_64 && cd apps/android && ./gradlew --no-daemon -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect -Pandroid.testInstrumentationRunnerArguments.expectedPageSize=4096 pixelApi35DebugAndroidTest && ./gradlew --no-daemon -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect -Pandroid.testInstrumentationRunnerArguments.expectedPageSize=16384 pixelApi35SixteenKilobytePagesDebugAndroidTest'"]
 		inputs: list.Concat([_rust, _androidInputs, ["flake.nix", "flake.lock"]])
-		ci: github: steps: before: [_gradleWrapperValidationStep]
+		ci: github: steps: before: [_gradleCacheStep, _gradleWrapperValidationStep]
 	}
 
 	// Builds the native app's release bundle with Gradle from freshly built

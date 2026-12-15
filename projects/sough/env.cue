@@ -114,6 +114,20 @@ let _gradleSetupStep = {
 	with: "gradle-version": "9.5.0"
 }
 
+// Gradle's downloads (~/.gradle/caches and ~/.gradle/wrapper) on the Namespace
+// cache volume, so the compose job stops refetching every dependency from
+// Maven Central. setup-gradle's own Actions cache is off there, so the volume
+// is the job's only Gradle cache. Not added to playRelease.
+let _gradleCacheStep = {
+	name: "Cache Gradle on Namespace volume"
+	uses: "namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9" // v1.7.0
+	with: cache: "gradle"
+}
+
+let _gradleSetupWithoutCacheStep = _gradleSetupStep & {
+	with: "cache-disabled": true
+}
+
 let _javaSetupStep = {
 	name: "Setup Java 17"
 	uses: "actions/setup-java@v5"
@@ -255,7 +269,8 @@ tasks: {
 				_cargoNdkStep,
 				_javaSetupStep,
 				_androidSdkSetupStep,
-				_gradleSetupStep,
+				_gradleCacheStep,
+				_gradleSetupWithoutCacheStep,
 			]
 			after: [{
 				name: "Archive debug APK and test results"
