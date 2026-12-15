@@ -1,6 +1,7 @@
 package academy.rawkode.dern.root
 
 import academy.rawkode.dern.ui.navigation.DernRoute
+import academy.rawkode.dern.ui.navigation.LeaveGuards
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +43,19 @@ class SessionHolder(val epoch: Long, val did: String) : ViewModelStoreOwner {
 
     /** Why signing in again failed, until the shell showed it. */
     var signInMessage: String? by mutableStateOf(null)
+
+    /**
+     * A notice for the shell's snackbar from a screen that just left, such
+     * as the editor's "Saved on this device. Sync pending". Never a secret.
+     */
+    var notice: String? by mutableStateOf(null)
+
+    /**
+     * The screens holding navigation away from themselves (an editor with
+     * unsaved changes). The shell's Back, the back gesture and the tabs go
+     * through [LeaveGuards.leave]; a lock and [end] never ask.
+     */
+    val leaveGuards: LeaveGuards = LeaveGuards()
 
     /**
      * Ends the session: clears every session ViewModel (each drops its

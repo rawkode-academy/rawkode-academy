@@ -4,6 +4,8 @@ import academy.rawkode.dern.feature.devices.DevicesAndSyncScreen
 import academy.rawkode.dern.feature.generator.GeneratorRoute
 import academy.rawkode.dern.feature.vaults.ItemDetailNavigator
 import academy.rawkode.dern.feature.vaults.ItemDetailRoute
+import academy.rawkode.dern.feature.vaults.ItemEditorNavigator
+import academy.rawkode.dern.feature.vaults.ItemEditorRoute
 import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
 import academy.rawkode.dern.feature.vaults.VaultsNavigator
@@ -43,6 +45,7 @@ internal fun FeatureRouteScreen(
     val recoveryShares = dependencies.recoveryShares
     val clipboard = dependencies.sensitiveClipboard
     val itemDetail = dependencies.itemDetail
+    val itemEditor = dependencies.itemEditor
     val purge = dependencies.purge
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
@@ -53,6 +56,18 @@ internal fun FeatureRouteScreen(
             itemId = route.itemId,
             dependencies = itemDetail,
             navigator = remember(session, route) { SessionItemDetailNavigator(session, route) },
+        )
+        itemEditor != null && route is DernRoute.NewItem -> ItemEditorRoute(
+            vault = route.vault,
+            itemId = null,
+            dependencies = itemEditor,
+            navigator = remember(session, route) { SessionItemEditorNavigator(session, route) },
+        )
+        itemEditor != null && route is DernRoute.EditItem -> ItemEditorRoute(
+            vault = route.vault,
+            itemId = route.itemId,
+            dependencies = itemEditor,
+            navigator = remember(session, route) { SessionItemEditorNavigator(session, route) },
         )
         watchtower != null && route == DernRoute.Watchtower -> WatchtowerRoute(
             audits = watchtower,
@@ -96,6 +111,30 @@ internal class SessionItemDetailNavigator(
     override fun close() {
         // Only this item's own entry leaves; a screen opened on top stays.
         if (session.backStack.lastOrNull() == route) session.back()
+    }
+
+    override fun onSessionExpired() {
+        if (session.isActive) session.sessionExpired = true
+    }
+}
+
+/**
+ * The item editor's navigation on [session]: it leaves only its own entry
+ * ([route], a new item or an edit), and a save's notice goes to the shell,
+ * which outlives the editor.
+ */
+internal class SessionItemEditorNavigator(
+    private val session: SessionHolder,
+    private val route: DernRoute,
+) : ItemEditorNavigator {
+    override fun close() {
+        if (session.backStack.lastOrNull() == route) session.back()
+    }
+
+    override fun saved(notice: String) {
+        if (!session.isActive) return
+        session.notice = notice
+        close()
     }
 
     override fun onSessionExpired() {

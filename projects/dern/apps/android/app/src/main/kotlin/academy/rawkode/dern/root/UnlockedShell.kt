@@ -8,6 +8,7 @@ import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.settings.SettingsHubScreen
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.navigation.DernTab
+import academy.rawkode.dern.ui.navigation.LocalLeaveGuards
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -93,6 +94,13 @@ internal fun UnlockedShell(
             session.signInMessage = null
         }
     }
+    val notice = session.notice
+    LaunchedEffect(session, notice) {
+        if (notice != null) {
+            snackbars.showSnackbar(notice)
+            session.notice = null
+        }
+    }
     val currentTab = DernTab.of(session.backStack.firstOrNull())
     NavigationSuiteScaffold(
         modifier = Modifier.testTag(RootTags.UNLOCKED),
@@ -100,7 +108,7 @@ internal fun UnlockedShell(
             DernTab.entries.forEach { tab ->
                 item(
                     selected = tab == currentTab,
-                    onClick = { session.selectTab(tab.route) },
+                    onClick = { session.leaveGuards.leave { session.selectTab(tab.route) } },
                     icon = { Icon(tab.icon, contentDescription = null) },
                     label = { Text(tab.label) },
                 )
@@ -113,7 +121,7 @@ internal fun UnlockedShell(
                     title = { Text(currentTab?.label ?: "Dern") },
                     navigationIcon = {
                         if (session.backStack.size > 1) {
-                            IconButton(onClick = { session.back() }) {
+                            IconButton(onClick = { session.leaveGuards.leave { session.back() } }) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = BACK_ACTION_LABEL)
                             }
                         }
@@ -133,10 +141,13 @@ internal fun UnlockedShell(
                     SessionExpiredBanner(if (session.signingIn) null else onSignInAgain)
                 }
                 pendingSignIn()
-                CompositionLocalProvider(LocalSnackbarHostState provides snackbars) {
+                CompositionLocalProvider(
+                    LocalSnackbarHostState provides snackbars,
+                    LocalLeaveGuards provides session.leaveGuards,
+                ) {
                     NavDisplay(
                         backStack = session.backStack,
-                        onBack = { session.back() },
+                        onBack = { session.leaveGuards.leave { session.back() } },
                         entryDecorators = listOf(rememberSessionEntryDecorator(session)),
                         entryProvider = { route -> NavEntry(route) { routeContent(it, session) } },
                     )

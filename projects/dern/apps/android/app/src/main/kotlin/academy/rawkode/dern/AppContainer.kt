@@ -16,6 +16,7 @@ import academy.rawkode.dern.adapters.RepositoryRootSource
 import academy.rawkode.dern.adapters.RuntimeAutofillCaches
 import academy.rawkode.dern.adapters.RuntimeSyncScheduler
 import academy.rawkode.dern.adapters.SafDocumentIo
+import academy.rawkode.dern.adapters.SavedSettingsItemSecretGenerator
 import academy.rawkode.dern.adapters.SystemAutofillSettingsIntents
 import academy.rawkode.dern.adapters.SystemContactPicker
 import academy.rawkode.dern.adapters.SystemDeviceName
@@ -39,6 +40,8 @@ import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.feature.generator.PreferencesGeneratorDefaults
 import academy.rawkode.dern.feature.generator.RepositoryGeneratorSource
 import academy.rawkode.dern.feature.vaults.ItemDetailDependencies
+import academy.rawkode.dern.feature.vaults.ItemEditorDependencies
+import academy.rawkode.dern.feature.vaults.RepositoryItemEditorSource
 import academy.rawkode.dern.feature.vaults.PreferencesContactCardLinkStore
 import academy.rawkode.dern.feature.vaults.RepositoryItemDetailSource
 import academy.rawkode.dern.feature.vaults.RepositoryVaultsSource
@@ -191,6 +194,17 @@ class AppContainer(application: DernApplication) : RootDependencies {
         lock = lockController,
         contactPicker = contactPicker,
         contactCardLinks = PreferencesContactCardLinkStore(preferences),
+    )
+
+    /**
+     * The item editor: field secrecy from Rust, "Generate" and the one-step
+     * SSH keypair (Ed25519 or ML-DSA-44 + Ed25519) in Rust with the saved
+     * generator options, and saves queued in the offline outbox.
+     */
+    override val itemEditor = ItemEditorDependencies(
+        source = RepositoryItemEditorSource(repository),
+        generator = SavedSettingsItemSecretGenerator(repository, PreferencesGeneratorDefaults(preferences)),
+        lockEpoch = lockController.lockEpoch,
     )
 
     /** The generator tab: Rust generates and measures, the defaults live in the preferences. */

@@ -13,6 +13,7 @@ import academy.rawkode.dern.data.SessionActivity
 import academy.rawkode.dern.feature.lock.UnlockSource
 import academy.rawkode.dern.security.SecretInput
 import academy.rawkode.dern.feature.generator.GeneratorDependencies
+import academy.rawkode.dern.feature.vaults.ItemEditorDependencies
 import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -169,6 +170,7 @@ class FakeRootDependencies : RootDependencies {
     override val sessionUpkeep = FakeSessionUpkeep()
     override val unlockSource = FakeUnlockSource(rootSource)
     override var generator: GeneratorDependencies? = null
+    override var itemEditor: ItemEditorDependencies? = null
 }
 
 /**
