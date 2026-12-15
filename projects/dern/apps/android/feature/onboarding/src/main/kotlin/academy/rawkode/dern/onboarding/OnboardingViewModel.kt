@@ -47,9 +47,9 @@ enum class KeyringProtection {
 }
 
 /**
- * What a set-up screen holds. Nothing here is secret: the passphrase stays
- * in its field until submit, and a pairing ticket the user pastes is the
- * other device's, which shows it on screen.
+ * What a set-up screen holds. The passphrase stays in its field until
+ * submit. A pairing ticket the user pastes holds the pairing secret, so it
+ * never prints: [toString] hides it.
  */
 data class SetUpForm(
     val route: OnboardingRoute,
@@ -62,7 +62,13 @@ data class SetUpForm(
     val protection: KeyringProtection = KeyringProtection.Passphrase,
     /** A device key bound to the enrolled strong biometrics: re-pair when they change. */
     val biometricOnly: Boolean = false,
-)
+) {
+    // The ticket holds the pairing secret: never in a log or a crash report.
+    override fun toString(): String =
+        "SetUpForm(route=$route, handle=$handle, deviceName=$deviceName, " +
+            "ticket=${if (ticket.isEmpty()) "none" else "hidden"}, backupPasskey=$backupPasskey, " +
+            "protection=$protection, biometricOnly=$biometricOnly)"
+}
 
 /**
  * The ticket this device shows while it waits for an enrolled device. It
@@ -102,7 +108,10 @@ sealed interface OnboardingEvent {
 
     data class DeviceNameChanged(val deviceName: String) : OnboardingEvent
 
-    data class TicketChanged(val ticket: String) : OnboardingEvent
+    /** A pasted ticket holds the pairing secret, so it never prints. */
+    class TicketChanged(val ticket: String) : OnboardingEvent {
+        override fun toString(): String = "TicketChanged"
+    }
 
     data class BackupPasskeyChanged(val enabled: Boolean) : OnboardingEvent
 

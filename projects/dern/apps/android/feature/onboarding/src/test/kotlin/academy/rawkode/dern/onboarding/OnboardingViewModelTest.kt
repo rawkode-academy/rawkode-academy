@@ -299,15 +299,20 @@ class OnboardingViewModelTest {
     @Test
     fun aTicketTheUserBroughtGoesToRust() {
         fill(OnboardingEvent.OpenPair)
-        viewModel.onEvent(OnboardingEvent.TicketChanged("  dern-pair:from-the-other-device "))
+        val pasted = OnboardingEvent.TicketChanged("  dernpair:from-the-other-device ")
+        assertFalse(pasted.toString().contains("dernpair"))
+        viewModel.onEvent(pasted)
+        val form = viewModel.state.value.form
+        assertEquals("  dernpair:from-the-other-device ", form!!.ticket)
+        assertFalse(form.toString().contains("dernpair"))
         viewModel.onEvent(OnboardingEvent.Submit(secret("correct horse"), secret("correct horse")))
-        assertEquals("dern-pair:from-the-other-device", service.setUps.single().ticket)
+        assertEquals("dernpair:from-the-other-device", service.setUps.single().ticket)
     }
 
     @Test
     fun aLockDuringPairingDropsTheTicketAndStartsOnboardingAgain() {
         service.gate = CompletableDeferred()
-        service.ticketToShow = "dern-pair:example"
+        service.ticketToShow = "dernpair:example"
         fill(OnboardingEvent.OpenPair)
         viewModel.onEvent(OnboardingEvent.Submit(secret("correct horse"), secret("correct horse")))
         assertNotNull(viewModel.state.value.pairingTicket)
