@@ -13,6 +13,10 @@
 // :core:security is plain Kotlin with no Android dependency (secret input
 // buffers). :core:ui is the Compose design system and its secure primitives.
 // :lint-rules holds the custom Lint checks every Android module runs.
+//
+// :feature:* are the screens. A feature depends only on :core:data,
+// :core:ui and :core:security, never on :app or another feature; :app
+// wires each one into the root.
 pluginManagement {
     repositories {
         google()
@@ -35,5 +39,6 @@ include(":platform")
 include(":core:security")
 include(":core:ui")
 include(":core:data")
+include(":feature:onboarding")
 include(":app")
 include(":lint-rules")
