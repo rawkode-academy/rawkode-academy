@@ -27,10 +27,12 @@ data class StoredAppearance(
  * document the generator and contact card screens own).
  *
  * Nothing secret is stored here. Website icons are a consent that lives
- * sealed in the keyring (`set_website_icons_enabled`); the only consent key
- * here is the Flutter build's `showWebsiteIconsOptIn`, which the first
- * unlock moves into Rust (`WebsiteIcons.migrateLegacyOptIn`) and then
- * deletes. The older `showWebsiteIcons` key was written alongside every
+ * sealed in the keyring (`set_website_icons_enabled`), off after the
+ * upgrade; the only consent key here is the Flutter build's
+ * `showWebsiteIconsOptIn`, which the native app leaves where it is and does
+ * not move into Rust (design-core S17) until the owner decides otherwise
+ * (`WebsiteIcons.migrateLegacyOptIn`, unwired). The older
+ * `showWebsiteIcons` key was written alongside every
  * appearance change, so it is no evidence of consent: it is ignored and
  * removed when the store opens.
  */

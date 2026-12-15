@@ -18,8 +18,8 @@ import kotlinx.coroutines.launch
  * ([sessionEventsApplied]): opening the app after a sheet unlock reports
  * the foreground, which locks under the default policy, and the root must
  * never show the unlocked graph in between. An unlocked status runs
- * [unlockedUpkeep] first (the one-time move of the icon opt-in into
- * Rust); its failure never keeps the root from opening.
+ * [unlockedUpkeep] first, when one is given; its failure never keeps the
+ * root from opening.
  */
 class RepositoryRootSource(
     private val repository: DernRepository,
@@ -60,7 +60,7 @@ class PlatformSessionUpkeep(
 ) : SessionUpkeep {
     override fun onForeground() {
         // An overdue clip the sink wrote asks Rust to expire it; a clip
-        // DernClipboard.copy wrote (the autofill sheets) clears here.
+        // the Flutter build's DernClipboard.copy left behind clears here.
         DernClipboard.clearIfExpired(context)
         scope.launch {
             ignoringFailures { repository.sessionState() }

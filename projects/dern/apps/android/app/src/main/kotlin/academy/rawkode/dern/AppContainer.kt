@@ -144,9 +144,10 @@ class AppContainer(application: DernApplication) : RootDependencies {
     override val rootSource: RootSource = RepositoryRootSource(
         repository = repository,
         sessionEventsApplied = { application.awaitSessionEvents() },
-        // The first unlock after the upgrade moves the Flutter build's icon
-        // opt-in into the keyring; later unlocks find no key and do nothing.
-        unlockedUpkeep = { websiteIcons.migrateLegacyOptIn() },
+        // No unlocked upkeep: the Flutter build's icon opt-in is not moved
+        // into the keyring (design-core S17, WP-C5), so icons start off
+        // after the upgrade until the owner decides otherwise (open
+        // question 6). WebsiteIcons.migrateLegacyOptIn is kept unwired.
     )
 
     /** The deadline and clipboard checks the main activity runs on start and resume. */
