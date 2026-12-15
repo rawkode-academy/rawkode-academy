@@ -8,10 +8,10 @@ use tokio::sync::RwLock;
 
 use crate::feed_parser::parse_feed;
 use crate::model::{
-    AutoPodcast, DownloadedEpisode, FeedItem, FeedKind, Folder, ItemCounts, ItemFilter, ItemState,
-    ItemWithState, PendingMutation, PlaybackQueue, QueueEntry, RefreshSummary, Subscription,
-    SubscriptionPatch, SyncSummary, UserPreferences, canonicalize_feed_url, feed_id_for_url,
-    folder_id_for_name,
+    AutoPodcast, DownloadedEpisode, FeedItem, FeedKind, Folder, ItemClass, ItemCounts, ItemFilter,
+    ItemState, ItemWithState, PendingMutation, PlaybackQueue, QueueEntry, RefreshSummary,
+    Subscription, SubscriptionPatch, SyncSummary, UserPreferences, canonicalize_feed_url,
+    feed_id_for_url, folder_id_for_name,
 };
 use crate::opml::{OpmlPreview, export_opml, parse_opml, preview_opml};
 use crate::ports::{Clock, FeedFetchResult, FeedFetcher, LocalStore, SpaceTransport};
@@ -222,7 +222,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         };
         self.store.upsert_subscription(&sub).await?;
         let items = to_feed_items(&feed_id, parsed.items);
-        let _ = self.cache(&feed_id, &items).await?;
+        let _ = self.cache(&sub, &items).await?;
         let rec = subscription_to_record(&sub);
         queue_change(
             self.store.as_ref(),
@@ -521,7 +521,8 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         Ok(summary)
     }
 
-    async fn cache(&self, feed: &str, items: &[FeedItem]) -> Result<u32> {
+    async fn cache(&self, sub: &Subscription, items: &[FeedItem]) -> Result<u32> {
+        let feed = &sub.id;
         let now = self.clock.now_secs();
         let boundary = self.caught_up_through().await?.unwrap_or(-1);
         let mut keep: HashSet<_> = crate::sync::saves(self.store.as_ref())
@@ -549,12 +550,17 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
             serde_json::from_str(&self.store.meta(&key).await?.unwrap_or_else(|| "{}".into()))
                 .map_err(|e| Error::malformed("first seen", e))?;
         let mut rows = Vec::new();
+        let mut history = Vec::new();
         for mut item in items.iter().cloned() {
             if item.published_at <= 0 {
                 item.published_at = *seen.entry(item.id.clone()).or_insert(now);
             }
-            if item.published_at > boundary || keep.contains(&item.id) {
+            if item.published_at > boundary {
                 rows.push(item);
+            } else if sub.kind.classify(item.is_audio()) == ItemClass::Podcast
+                || keep.contains(&item.id)
+            {
+                history.push(item);
             }
         }
         if !seen.is_empty() {
@@ -567,20 +573,38 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         } else {
             self.store.upsert_items(feed, &rows).await?
         };
+        // Backfill without reporting historical episodes as new arrivals.
+        if !history.is_empty() {
+            self.store.upsert_items(feed, &history).await?;
+        }
         self.store
             .prune(feed, boundary.min(now - 86400), &keep)
             .await?;
+        if !items.is_empty() && matches!(sub.kind, FeedKind::Podcast | FeedKind::Mixed) {
+            self.store
+                .set_meta(&format!("episode-history-v1:{feed}"), Some("1"))
+                .await?;
+        }
         Ok(count)
     }
 
     async fn refresh_one(&self, mut sub: Subscription, summary: &mut RefreshSummary) -> Result<()> {
         let now = self.clock.now_secs();
+        // Older clients discarded episodes at the catch-up boundary. A 304
+        // cannot repair that cache. Request the full feed once per show.
+        let backfill = matches!(sub.kind, FeedKind::Podcast | FeedKind::Mixed)
+            && self.caught_up_through().await?.is_some()
+            && self
+                .store
+                .meta(&format!("episode-history-v1:{}", sub.id))
+                .await?
+                .is_none();
         let res = self
             .fetcher
             .fetch(
                 &sub.feed_url,
-                sub.etag.as_deref(),
-                sub.last_modified.as_deref(),
+                sub.etag.as_deref().filter(|_| !backfill),
+                sub.last_modified.as_deref().filter(|_| !backfill),
             )
             .await?;
 
@@ -596,7 +620,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         sub = current;
         match res {
             FeedFetchResult::NotModified => {
-                self.cache(&sub.id, &[]).await?;
+                self.cache(&sub, &[]).await?;
                 sub.last_fetched_at = Some(now);
                 self.store.upsert_subscription(&sub).await?;
             }
@@ -624,7 +648,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
                 sub.last_fetched_at = Some(now);
                 self.store.upsert_subscription(&sub).await?;
                 let items = to_feed_items(&sub.id, parsed.items);
-                let new_count = self.cache(&sub.id, &items).await?;
+                let new_count = self.cache(&sub, &items).await?;
                 summary.feeds_updated = summary.feeds_updated.saturating_add(1);
                 summary.new_items = summary.new_items.saturating_add(new_count);
             }
@@ -1098,6 +1122,127 @@ fn detect_kind(feed_url: &str, parsed: FeedKind) -> FeedKind {
 mod tests {
     use super::*;
     use crate::ports::memory::{FixedClock, MemoryFeedFetcher, MemorySpaceTransport, MemoryStore};
+
+    struct ConditionalShow;
+
+    #[async_trait::async_trait]
+    impl FeedFetcher for ConditionalShow {
+        async fn fetch(
+            &self,
+            _: &str,
+            etag: Option<&str>,
+            modified: Option<&str>,
+        ) -> Result<FeedFetchResult> {
+            if etag.is_some() || modified.is_some() {
+                return Ok(FeedFetchResult::NotModified);
+            }
+            Ok(FeedFetchResult::Updated {
+                bytes: br#"<rss version="2.0"><channel><title>Backfill</title>
+                    <item><guid>old</guid><title>Old</title><pubDate>Thu, 01 Jan 2026 00:00:00 GMT</pubDate>
+                    <enclosure type="audio/mpeg" url="https://example.org/one.mp3" length="500"/></item>
+                    </channel></rss>"#.to_vec(),
+                etag: Some("unchanged".into()),
+                last_modified: Some("Thu, 01 Jan 2026 00:00:00 GMT".into()),
+            })
+        }
+
+        async fn download_to_file(&self, _: &str, _: &Path) -> Result<(u64, String)> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_show_recovers_once_even_when_the_publisher_has_not_changed() {
+        let now = crate::model::parse_rfc3339("2026-01-09T00:00:00Z").unwrap();
+        let store = Arc::new(MemoryStore::new());
+        let e = SoughEngine::new(
+            store.clone(),
+            Arc::new(ConditionalShow),
+            FixedClock::new(now),
+        );
+        let sub = e
+            .subscribe_feed("https://example.org/show", vec![])
+            .await
+            .unwrap();
+        e.catch_up_through(now).await.unwrap();
+        // Reproduce the previous installation with validators but no cached episodes.
+        store
+            .set_meta(&format!("episode-history-v1:{}", sub.id), None)
+            .await
+            .unwrap();
+        let mut legacy = sub.clone();
+        legacy.kind = FeedKind::Article;
+        store.upsert_subscription(&legacy).await.unwrap();
+        store.prune(&sub.id, now, &HashSet::new()).await.unwrap();
+        store.upsert_subscription(&sub).await.unwrap();
+        let show = ItemFilter {
+            feed_id: Some(sub.id.clone()),
+            ..ItemFilter::default()
+        };
+        assert_eq!(e.list_items(&show).await.unwrap().len(), 0);
+        assert_eq!(e.refresh_feed(&sub.id).await.unwrap().feeds_updated, 1);
+        assert_eq!(e.refresh_feed(&sub.id).await.unwrap().feeds_updated, 0);
+        assert_eq!(e.list_items(&show).await.unwrap().len(), 1);
+        assert_eq!(e.count_new_items().await.unwrap().episodes, 0);
+    }
+
+    #[tokio::test]
+    async fn subscribing_after_catchup_keeps_episodes_out_of_the_inbox_but_in_the_show() {
+        let url = "https://example.org/podcast";
+        let fetch = Arc::new(MemoryFeedFetcher::new());
+        let rss = |title: &str| {
+            format!(r#"<rss version="2.0"><channel><title>History</title>
+            <item><guid>{title}</guid><title>{title}</title><pubDate>Fri, 02 Jan 2026 00:00:00 GMT</pubDate>
+            <enclosure url="https://example.org/audio.mp3" type="audio/mpeg" length="20"/></item>
+            </channel></rss>"#).into_bytes()
+        };
+        fetch.register(url, rss("Archive")).await;
+        let now = crate::model::parse_rfc3339("2026-01-09T00:00:00Z").unwrap();
+        let e = SoughEngine::new(
+            Arc::new(MemoryStore::new()),
+            fetch.clone(),
+            FixedClock::new(now),
+        );
+        e.catch_up_through(now - 7 * 86400).await.unwrap();
+        let sub = e.subscribe_feed(url, vec![]).await.unwrap();
+        let mut show = ItemFilter {
+            feed_id: Some(sub.id.clone()),
+            ..ItemFilter::default()
+        };
+        let first = e.list_items(&show).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(!first[0].state.is_played);
+        e.update_playback_progress(&first[0].item.id, 0, None, Some(true))
+            .await
+            .unwrap();
+        fetch.register(url, rss("Another")).await;
+        let refresh = e.refresh_feed(&sub.id).await.unwrap();
+        assert_eq!(refresh.errors.len(), 0);
+        assert_eq!(refresh.new_items, 0);
+        let rows = e.list_items(&show).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|r| r.item.title == "Archive" && r.state.is_played)
+        );
+        assert_eq!(e.count_new_items().await.unwrap().episodes, 0);
+        assert_eq!(e.list_items(&ItemFilter::default()).await.unwrap().len(), 0);
+        show.unread_only = true;
+        assert_eq!(e.list_items(&show).await.unwrap().len(), 0);
+        assert_eq!(e.caught_up_through().await.unwrap(), Some(now - 7 * 86400));
+        assert_eq!(e.list_queue_items().await.unwrap().len(), 0);
+        let older = rows.iter().find(|r| r.item.title == "Another").unwrap();
+        assert!(!older.state.is_played);
+        let queued = e.enqueue_item(&older.item.id, false).await.unwrap();
+        assert_eq!(queued[0].item.id, older.item.id);
+        e.update_playback_progress(&older.item.id, 1500, Some(60_000), None)
+            .await
+            .unwrap();
+        let resumed = e.list_queue_items().await.unwrap();
+        assert_eq!(resumed[0].state.position_ms, 1500);
+        assert!(!resumed[0].state.is_played);
+        assert_eq!(e.count_new_items().await.unwrap().episodes, 0);
+    }
 
     #[tokio::test]
     async fn inclusive_boundary_and_first_seen_survive_refresh() {

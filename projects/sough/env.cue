@@ -186,6 +186,12 @@ ci: pipelines: {
 		tasks: [_t.flutterWebAndTests, _t.androidApk]
 	}
 
+	compose: _readOnly & {
+		when: pullRequest: true
+		mode: "expanded"
+		tasks: [_t.composeDebug]
+	}
+
 	playRelease: {
 		mode:        "expanded"
 		environment: "production"
@@ -266,6 +272,48 @@ tasks: {
 				with: {
 					name:                "sough-flutter-web"
 					path:                "projects/sough/apps/flutter/build/web"
+					"if-no-files-found": "error"
+				}
+			}]
+		}
+	}
+
+	composeDebug: schema.#Task & {
+		description: "Test the native Android reader and build a debug APK"
+		command: "bash"
+		args: ["scripts/check-compose.sh"]
+		inputs: list.Concat([_rust, [
+			"apps/android/**",
+			"apps/flutter/android/app/src/**",
+			"scripts/android-engine.sh",
+			"scripts/check-compose.sh",
+		]])
+		ci: github: steps: {
+			before: [
+				{
+					name: "Setup Rust Android target"
+					uses: "dtolnay/rust-toolchain@stable"
+					with: targets: "aarch64-linux-android"
+				},
+				_cargoNdkStep,
+				_javaSetupStep,
+				_androidSdkSetupStep,
+				{
+					name: "Setup Gradle"
+					uses: "gradle/actions/setup-gradle@v4"
+					with: "gradle-version": "9.5.0"
+				},
+			]
+			after: [{
+				name: "Archive debug APK and test results"
+				uses: "actions/upload-artifact@v4"
+				with: {
+					name: "sough-compose-debug"
+					path: """
+						projects/sough/apps/android/build/outputs/apk/debug/*.apk
+						projects/sough/apps/android/build/test-results/testDebugUnitTest/*.xml
+						projects/sough/apps/android/build/test-results/screens/*.png
+						"""
 					"if-no-files-found": "error"
 				}
 			}]

@@ -25,6 +25,8 @@ time, saved references, playback queue, and listener preferences to a personal
   curated fallback and developer themes (Sough, Catppuccin, Rosé Pine, Nord,
   Tokyo Night, Gruvbox, Dracula, Solarized, Everforest).
 
+A separate [native Android preview](apps/android/README.md) exercises Kotlin and Compose against the same Rust engine.
+
 ## Architecture
 
 ```text

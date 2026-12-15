@@ -168,7 +168,10 @@ impl LocalStore for MemoryStore {
             .collect();
         rows.sort_unstable_by(|a, b| b.cmp(a));
         for (index, (t, id)) in rows.into_iter().enumerate() {
-            if index >= 1000 || t <= through {
+            let episode = g.subscriptions.get(feed).is_some_and(|sub| {
+                sub.kind.classify(g.items[&id].is_audio()) == ItemClass::Podcast
+            });
+            if index >= 1000 || (!episode && t <= through) {
                 g.items.remove(&id);
                 if g.item_states
                     .get(&id)
@@ -194,10 +197,11 @@ impl LocalStore for MemoryStore {
             let Some(sub) = g.subscriptions.get(&item.feed_id) else {
                 continue;
             };
-            if sub.deleted
-                || (!matches!(filter.scope, ItemScope::Downloaded | ItemScope::Bookmarks)
-                    && !g.visible(item))
-            {
+            let include_history =
+                matches!(filter.scope, ItemScope::Downloaded | ItemScope::Bookmarks)
+                    || (filter.includes_episode_history()
+                        && sub.kind.classify(item.is_audio()) == ItemClass::Podcast);
+            if sub.deleted || !(g.visible(item) || include_history) {
                 continue;
             }
             if let Some(fid) = &filter.feed_id

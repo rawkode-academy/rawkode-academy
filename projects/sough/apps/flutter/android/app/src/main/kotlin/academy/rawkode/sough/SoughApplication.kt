@@ -15,6 +15,7 @@ class SoughApplication : Application() {
     internal val feedsRefreshed = MutableSharedFlow<Unit>()
     internal val briefings by lazy { AutoBriefings(this) }
     internal val playedEpisodes = MutableSharedFlow<String>()
+    internal val queueChanged = MutableSharedFlow<Unit>()
 
     val soughDataDir: File by lazy {
         File(filesDir, "sough").apply { mkdirs() }
