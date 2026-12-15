@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<!-- dern_appearance_prefs as the Flutter build's DernBridgePlugin wrote it: an explicit icon opt-in. -->
+<map>
+    <string name="themePreset">catppuccin</string>
+    <string name="darkFlavor">frappe</string>
+    <string name="themeMode">dark</string>
+    <boolean name="showWebsiteIconsOptIn" value="true" />
+    <string name="generatorPrefsJson">{&quot;defaultKind&quot;:&quot;passphrase&quot;,&quot;passwordLength&quot;:24,&quot;uppercase&quot;:true,&quot;lowercase&quot;:true,&quot;digits&quot;:true,&quot;symbols&quot;:false,&quot;excludeAmbiguous&quot;:true,&quot;customCharset&quot;:&quot;&quot;,&quot;passphraseWords&quot;:6,&quot;passphraseSeparator&quot;:&quot;-&quot;,&quot;passphraseCase&quot;:&quot;lower&quot;,&quot;passphraseNumber&quot;:false,&quot;passphraseSymbol&quot;:false,&quot;pinLength&quot;:6,&quot;pinAvoidTrivial&quot;:true,&quot;tokenFormat&quot;:&quot;hex&quot;,&quot;tokenByteLen&quot;:32,&quot;tokenPrefix&quot;:&quot;&quot;,&quot;sshAlgorithm&quot;:&quot;ed25519&quot;,&quot;sshComment&quot;:&quot;&quot;}</string>
+    <string name="contactCardPrefsJson">{&quot;vault&quot;:&quot;at://did:plc:example/academy.rawkode.dern.vault/self&quot;,&quot;item&quot;:&quot;3kexample&quot;,&quot;contactUri&quot;:&quot;content://com.android.contacts/contacts/lookup/0r1/1&quot;}</string>
+</map>

@@ -25,6 +25,7 @@ import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PendingApprovals
+import academy.rawkode.dern.data.PreferencesStore
 import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.RustSensitiveClipboard
 import academy.rawkode.dern.data.SensitiveClipboard
@@ -34,11 +35,17 @@ import academy.rawkode.dern.data.SignInState
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootSource
 import academy.rawkode.dern.root.SessionUpkeep
+import academy.rawkode.dern.adapters.toDernAppearance
+import academy.rawkode.dern.ui.theme.DernAppearance
 import android.content.Context
 import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 
 /**
  * The native app's object graph, built by hand: the adapters over
@@ -62,6 +69,14 @@ class AppContainer(application: DernApplication) : RootDependencies {
 
     /** Pairing codes waiting for the user. */
     val approvals = PendingApprovals(lockController)
+
+    /** The appearance, generator and contact card preferences, under the Flutter build's keys. */
+    val preferences = PreferencesStore.open(application)
+
+    /** The stored appearance, as the theme reads it. */
+    override val appearance: StateFlow<DernAppearance> = preferences.appearance
+        .map { it.toDernAppearance() }
+        .stateIn(scope, SharingStarted.Eagerly, preferences.appearance.value.toDernAppearance())
 
     /** This device's name, to prefill set-up. */
     val deviceName: DeviceName = SystemDeviceName(application)

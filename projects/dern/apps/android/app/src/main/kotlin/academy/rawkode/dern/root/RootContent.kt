@@ -5,6 +5,7 @@ import academy.rawkode.dern.ui.secure.LocalWindowProtection
 import academy.rawkode.dern.ui.secure.SessionActivity
 import academy.rawkode.dern.ui.secure.ShieldedContent
 import academy.rawkode.dern.ui.secure.WindowProtection
+import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.ui.theme.DernTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,9 +53,10 @@ fun DernRoot(
     sessionActivity: SessionActivity,
     onLock: () -> Unit,
     clipboardBanner: @Composable () -> Unit = {},
+    appearance: DernAppearance = DernAppearance(),
 ) {
     val shielded = windowShielded || state.epoch != lockEpoch || state.root is Root.Loading
-    DernTheme {
+    DernTheme(appearance) {
         WithoutInstanceState {
             CompositionLocalProvider(
                 LocalWindowProtection provides WindowProtection(

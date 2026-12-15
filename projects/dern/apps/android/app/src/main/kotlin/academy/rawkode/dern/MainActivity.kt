@@ -6,6 +6,7 @@ import academy.rawkode.dern.root.DernRoot
 import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootViewModel
 import academy.rawkode.dern.ui.secure.SessionActivity
+import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.ui.secure.hardenView
 import academy.rawkode.dern.ui.secure.hardenWindow
 import android.os.Build
@@ -62,6 +63,7 @@ class MainActivity : FragmentActivity() {
 
         val lock = dependencies.lockController
         val clipboard = dependencies.sensitiveClipboard
+        val storedAppearance = dependencies.appearance
         setContent {
             // Collected whatever the lifecycle: the first frame after a
             // return to the foreground must already show a lock that
@@ -69,6 +71,7 @@ class MainActivity : FragmentActivity() {
             val state by rootViewModel.state.collectAsState()
             val epoch by lock.lockEpoch.collectAsState()
             val captureAllowed by lock.screenCaptureAllowed.collectAsState()
+            val appearance = storedAppearance?.collectAsState()?.value ?: DernAppearance()
             DernRoot(
                 state = state,
                 lockEpoch = epoch,
@@ -77,6 +80,7 @@ class MainActivity : FragmentActivity() {
                 sessionActivity = uiSessionActivity,
                 onLock = { lock.lockNow(LockReason.EXPLICIT) },
                 clipboardBanner = { if (clipboard != null) SensitiveClipboardBanner(clipboard) },
+                appearance = appearance,
             )
         }
         val content = findViewById<ViewGroup>(android.R.id.content)

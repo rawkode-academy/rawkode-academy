@@ -4,8 +4,10 @@ import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.SensitiveClipboard
+import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.data.SessionActivity
 import android.content.Context
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * What the root needs to pick a graph: the device's status and the active
@@ -52,6 +54,10 @@ interface RootDependencies {
 
     /** The deadline and clipboard checks on start and resume, the keep-alive on destroy. */
     val sessionUpkeep: SessionUpkeep
+
+    /** The stored appearance the theme follows; `null` keeps the default. */
+    val appearance: StateFlow<DernAppearance>?
+        get() = null
 
     /** The copy API, whose countdown the unlocked shell shows; `null` hides the banner. */
     val sensitiveClipboard: SensitiveClipboard?
