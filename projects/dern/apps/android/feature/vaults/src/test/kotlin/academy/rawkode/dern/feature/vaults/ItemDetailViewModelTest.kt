@@ -106,7 +106,7 @@ class ItemDetailViewModelTest {
                 "field:password",
                 "field:username",
                 // A custom field by position, always a secret in Rust.
-                "section:0:0",
+                "section:0:0:Extra:Recovery code",
                 // The live code, as a secret.
                 "secret:${SecretCopyKind.TOTP_CODE}:123456",
                 // A URL is public.

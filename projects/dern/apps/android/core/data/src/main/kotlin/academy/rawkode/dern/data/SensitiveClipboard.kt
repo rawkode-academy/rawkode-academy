@@ -34,11 +34,19 @@ interface SensitiveClipboard {
 
     /**
      * Copies field [field] of an item's custom section [section], counted
-     * from 0. Rust reads the value and always copies it as a secret. The
-     * default refuses, so a clipboard that cannot do this never copies in
-     * clear.
+     * from 0, while that position still holds section [sectionTitle] and
+     * label [label], the field the user saw. Rust reads the value and
+     * always copies it as a secret. The default refuses, so a clipboard
+     * that cannot do this never copies in clear.
      */
-    suspend fun copySectionField(vault: String, item: String, section: Int, field: Int) {
+    suspend fun copySectionField(
+        vault: String,
+        item: String,
+        section: Int,
+        field: Int,
+        sectionTitle: String,
+        label: String,
+    ) {
         throw DernFailure.Failed("Copying a custom field is not available.")
     }
 
@@ -78,8 +86,14 @@ class RustSensitiveClipboard(
     override suspend fun copyField(vault: String, item: String, field: String) =
         copy { repository.copyItemField(vault, item, field) }
 
-    override suspend fun copySectionField(vault: String, item: String, section: Int, field: Int) =
-        copy { repository.copyItemSectionField(vault, item, section, field) }
+    override suspend fun copySectionField(
+        vault: String,
+        item: String,
+        section: Int,
+        field: Int,
+        sectionTitle: String,
+        label: String,
+    ) = copy { repository.copyItemSectionField(vault, item, section, field, sectionTitle, label) }
 
     override suspend fun copySecret(kind: SecretCopyKind, value: String) =
         copy { repository.copySecret(kind, value) }

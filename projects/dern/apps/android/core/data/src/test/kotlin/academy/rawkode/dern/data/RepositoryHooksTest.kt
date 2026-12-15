@@ -76,7 +76,7 @@ class RepositoryHooksTest {
         "measureSecretStrength",
         "totpNow", "validateTotpSecret", "previewImport", "inspectDernBackup", "exportDernBackup",
         "exportPlaintextReauth", "devices", "previewRevokeDevice", "recoveryPasskeys", "copyItemField",
-        "copyItemSectionField",
+        "copyItemSectionField", "copyItemSectionFieldLabelled",
         "copySecret", "copyPublic", "expireClipboard", "clearClipboard", "clipboardStatus",
         "exportPasskeysCxfWithReauth", "exportDernBackupWithReauth", "exportPlaintextWithReauth",
         "presenceKeyEnrolled", "presenceKeyEnrolledIs", "checkAccount", "websiteIconsEnabled", "websiteIcon",

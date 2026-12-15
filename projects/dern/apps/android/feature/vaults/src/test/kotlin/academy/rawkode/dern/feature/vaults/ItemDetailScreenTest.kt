@@ -180,7 +180,7 @@ class ItemDetailScreenTest {
                 "field:password",
                 "secret:${SecretCopyKind.TOTP_CODE}:123456",
                 "public:https://forge.example",
-                "section:0:0",
+                "section:0:0:Extra:Recovery code",
             ),
             fakes.clipboard.copies,
         )

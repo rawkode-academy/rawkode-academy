@@ -227,8 +227,15 @@ class RecordingClipboard : SensitiveClipboard {
         copies += "field:$field"
     }
 
-    override suspend fun copySectionField(vault: String, item: String, section: Int, field: Int) {
-        copies += "section:$section:$field"
+    override suspend fun copySectionField(
+        vault: String,
+        item: String,
+        section: Int,
+        field: Int,
+        sectionTitle: String,
+        label: String,
+    ) {
+        copies += "section:$section:$field:$sectionTitle:$label"
     }
 
     override suspend fun copySecret(kind: SecretCopyKind, value: String) {

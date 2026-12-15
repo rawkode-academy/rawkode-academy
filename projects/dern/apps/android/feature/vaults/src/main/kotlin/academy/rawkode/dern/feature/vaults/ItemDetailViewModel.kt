@@ -57,6 +57,7 @@ data class DetailField(
 data class DetailSectionField(
     val section: Int,
     val index: Int,
+    val sectionTitle: String,
     val label: String,
     val value: String,
     val kind: String,
@@ -252,9 +253,12 @@ class ItemDetailViewModel(
         dependencies.clipboard.copyField(vault, itemId, field.key)
     }
 
-    /** Copies a custom field: Rust reads it by position and copies it as a secret. */
+    /**
+     * Copies a custom field: Rust reads it by position, checks the position
+     * still holds this section and label, and copies it as a secret.
+     */
     override fun copySectionField(field: DetailSectionField) = copy("Copied ${field.label}") {
-        dependencies.clipboard.copySectionField(vault, itemId, field.section, field.index)
+        dependencies.clipboard.copySectionField(vault, itemId, field.section, field.index, field.sectionTitle, field.label)
     }
 
     /** Copies a live TOTP code, as a secret. */
@@ -633,7 +637,7 @@ private fun ItemDetail.view(tiers: Map<String, FieldTier>, secretKeys: Set<Strin
             DetailSection(
                 title = section.title,
                 fields = section.fields.mapIndexed { index, field ->
-                    DetailSectionField(sectionIndex, index, field.label, field.value, field.kind)
+                    DetailSectionField(sectionIndex, index, section.title, field.label, field.value, field.kind)
                 },
             )
         },

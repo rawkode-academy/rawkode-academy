@@ -44,12 +44,13 @@ class SensitiveClipboardTest {
 
     @Test
     fun aCustomFieldCopyGoesToRustByPositionWithoutTheValue() {
-        val fakes = Fakes(clientBehaviour = mapOf("copyItemSectionField" to { _ -> status(30) }))
+        val fakes = Fakes(clientBehaviour = mapOf("copyItemSectionFieldLabelled" to { _ -> status(30) }))
         val clipboard = clipboard(fakes)
 
-        runBlocking { clipboard.copySectionField("vault", "item", section = 1, field = 2) }
+        runBlocking { clipboard.copySectionField("vault", "item", section = 1, field = 2, "Extra", "PIN") }
 
-        assertEquals(listOf("copyItemSectionField"), fakes.recorder.clientNames())
+        // By position and the label the user saw, so Rust refuses a field that moved.
+        assertEquals(listOf("copyItemSectionFieldLabelled"), fakes.recorder.clientNames())
         assertEquals(now + 30_000L, clipboard.expiry.value)
     }
 
@@ -64,7 +65,7 @@ class SensitiveClipboardTest {
             override suspend fun refresh() {}
         }
         try {
-            runBlocking { plain.copySectionField("vault", "item", 0, 0) }
+            runBlocking { plain.copySectionField("vault", "item", 0, 0, "Extra", "PIN") }
             fail("expected a refusal")
         } catch (_: DernFailure.Failed) {
         }
