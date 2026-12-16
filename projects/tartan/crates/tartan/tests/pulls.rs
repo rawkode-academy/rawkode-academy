@@ -367,6 +367,36 @@ async fn check_grants(forge: &Forge, origin: &str, reader: &str) {
     };
     assert_eq!(repo(key).await, 401);
     assert_eq!(repo(api).await, 200);
+    // The API grant reads the tree and calls extension tools, and nothing else.
+    let tree = async |method: reqwest::Method, path: &str, secret: &str| {
+        forge
+            .http
+            .request(method, format!("{}/-/api{path}", forge.base))
+            .bearer_auth(secret)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("tree request")
+            .status()
+    };
+    use reqwest::Method;
+    for path in [
+        "/tree/acme/api/-/events?latest=true&n=1",
+        "/tree/acme/api/-/config/status",
+        "/tree/acme/api/-/tools",
+    ] {
+        assert_eq!(tree(Method::GET, path, api).await, 200, "{path}");
+        assert_eq!(tree(Method::GET, path, key).await, 401, "{path}");
+    }
+    for (method, path) in [
+        (Method::POST, "/tree/acme/api/-/extensions/x.y/actions/run"),
+        (Method::POST, "/tree/acme"),
+        (Method::GET, "/me"),
+        (Method::GET, "/tokens"),
+        (Method::PUT, "/subscribers/agent"),
+    ] {
+        assert_eq!(tree(method, path, api).await, 403, "{path}");
+    }
     // A token minted for another repository is bound to it and refused here.
     let elsewhere = mint(false, "acme/other").await;
     assert_eq!(elsewhere.status(), 200);

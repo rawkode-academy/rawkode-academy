@@ -2,6 +2,7 @@
 //! Grants are ephemeral: restarting this gateway revokes all of them.
 use crate::{
     Access, ApiError, GatewayState, Principal,
+    access::PrincipalKind,
     auth::{percent_encode, random_secret, sha256_hex},
 };
 use axum::{
@@ -28,6 +29,8 @@ const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
 const READ: &str = "repo:read";
 const WRITE: &str = "repo:write";
+/// The prefix of the short-lived API tokens the MCP adapter exchanges its grant for.
+pub(crate) const API_PREFIX: &str = "tartan_oauth_api_";
 
 pub(crate) struct Server {
     repo: Option<NodePath>,
@@ -168,6 +171,7 @@ impl Server {
             Audience::Git => ("git", 300),
         };
         let secret = format!("tartan_oauth_{prefix}_{}", random()?);
+        debug_assert!(aud != Audience::Api || secret.starts_with(API_PREFIX));
         let expires = user.until.min(now + lifetime * 1000);
         if expires <= now {
             return Ok(error("invalid_grant"));
@@ -247,6 +251,24 @@ pub(crate) async fn git(
         return Err(forbidden());
     }
     Ok(principal.account)
+}
+
+/// The principal of an MCP API token on the tree API: the signed-in account's current rights,
+/// narrowed to the granted scope and never administration. A fixed-repository installation
+/// limits it to that repository. The `/-/api` middleware admits it only for repository reads,
+/// renders and extension tool calls.
+pub(crate) async fn principal(state: &GatewayState, secret: &str) -> Result<Principal, ApiError> {
+    let user = server(state)?.access(secret, Audience::Api, now(state))?;
+    let mut principal = current(state, &user.session).await?;
+    principal.rights.write &= user.write;
+    principal.rights.participate &= user.write;
+    principal.rights.admin = false;
+    principal.kind = PrincipalKind::Token {
+        id: CLIENT.to_owned(),
+        repos: user.restriction.map(|(path, _)| vec![path.to_string()]),
+        tool_grant: None,
+    };
+    Ok(principal)
 }
 
 pub(crate) fn routes() -> Router<GatewayState> {
@@ -453,9 +475,9 @@ async fn consent(
     }
     let auth = server(&state)?;
     let rights = if write {
-        "read and push Git branches and open drafts"
+        "read, call extension tools, push Git branches and open drafts"
     } else {
-        "read and clone"
+        "read, clone and call read-only extension tools"
     };
     let account = principal
         .account

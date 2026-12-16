@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { text, buffer } from "node:stream/consumers";
 import { once } from "node:events";
 import { ingress } from "./https-fixture.js";
+import { z } from "zod";
 import { endpoint } from "./server.js";
 import { connectRemote, fields, listen, repository } from "./harness.js";
 
@@ -176,6 +177,32 @@ try {
 		(await write.open({ ...fields, title: "Another" })).structuredContent.error,
 		/CONFLICT/,
 	);
+	// Tree reads, extension tools and MCP Events through the real gateway.
+	const events = await read.client.callTool({
+		name: "read_events",
+		arguments: { repository, latest: true, limit: 5 },
+	});
+	assert.equal(events.isError, false, JSON.stringify(events));
+	assert.match(events.structuredContent.source, /^repo:/);
+	const listed = await read.client.callTool({
+		name: "list_extension_tools",
+		arguments: { repository },
+	});
+	assert.equal(listed.isError, false, JSON.stringify(listed));
+	assert.ok(Array.isArray(listed.structuredContent.tools));
+	const poll = (cursor) =>
+		read.client.request(
+			{
+				method: "events/poll",
+				params: { name: "repository.event", arguments: { repository }, cursor },
+			},
+			z.any(),
+		);
+	const first = await poll(null);
+	assert.deepEqual(first.events, []);
+	const again = await poll(first.cursor);
+	assert.equal(again.truncated, false);
+	assert.deepEqual(again.events, []);
 	assert.equal(principals.size, 1);
 	console.log([...principals][0]);
 	console.error(

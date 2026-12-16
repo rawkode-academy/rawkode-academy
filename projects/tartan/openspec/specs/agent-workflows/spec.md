@@ -123,9 +123,9 @@ map emits `projects.indexed` with the commit, count and problem count.
 A writer's session MAY issue a token limited to read access to one exact repository
 and one additional mutation. The forge MUST check the repository, project, extension,
 tool, installation identity, component digest and current rights on use. Existing
-tokens without a grant retain their scopes. An MCP allowlist MAY reduce these rights.
+tokens without a grant retain their scopes.
 
-#### Scenario: A tool-specific token is used outside MCP
+#### Scenario: A tool-specific token is used directly
 
 - **GIVEN** a token for Delivery's claim tool in a project
 - **WHEN** a program calls the project's claim tool directly
@@ -145,3 +145,29 @@ tokens without a grant retain their scopes. An MCP allowlist MAY reduce these ri
 - **WHEN** a writer creates a grant from the web UI
 - **THEN** the configuration references an environment variable
 - **AND** only the separate one-time secret display contains the token
+
+### Requirement: Hosted MCP
+
+The forge MUST serve MCP only at its own `/mcp` endpoint with OAuth. An MCP grant MUST reach
+repository reads, extension renders and extension tool calls through the tree API, with the
+account's current rights narrowed to the granted scope and never administration. The server
+SHOULD offer MCP Events with poll delivery over the repository and extension event feeds.
+
+#### Scenario: A read grant calls a write tool
+
+- **GIVEN** a client granted `repo:read`
+- **WHEN** it calls an extension tool that declares `write` access
+- **THEN** the forge refuses the call
+- **AND** read tools run read-only even under a `repo:write` grant
+
+#### Scenario: A grant reaches beyond the repository
+
+- **WHEN** an MCP grant calls account, token, subscriber or administration routes
+- **THEN** the forge refuses it whatever the account may do in the browser
+
+#### Scenario: An agent polls events
+
+- **WHEN** a client polls `repository.event` with no cursor
+- **THEN** it receives no events and a cursor at the newest event
+- **AND** later polls return events after that cursor, oldest first
+- **AND** a changed event source resumes from now with `truncated` set

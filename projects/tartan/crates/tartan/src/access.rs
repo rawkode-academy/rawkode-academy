@@ -567,7 +567,17 @@ pub async fn authenticate(
     let bearer = headers
         .get(header::AUTHORIZATION)
         .map(|value| value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")));
+    let mut oauth = false;
     let (found, by_cookie) = match bearer {
+        Some(Some(secret)) if secret.starts_with(crate::mcp_oauth::API_PREFIX) => {
+            match crate::mcp_oauth::principal(&state, secret).await {
+                Ok(principal) => {
+                    oauth = true;
+                    (Some(principal), false)
+                }
+                Err(error) => return error.into_response(),
+            }
+        }
         Some(Some(secret)) => {
             let kind = if secret.starts_with(TOKEN_PREFIX) {
                 CredentialKind::Token
@@ -579,7 +589,7 @@ pub async fn authenticate(
             match access.lookup(&state.client, secret, kind).await {
                 // A bad bearer credential is refused even when a good cookie comes with it.
                 Ok(None) => return ApiError::Unauthorized.into_response(),
-                Ok(found) => (found, false),
+                Ok(found) => (found.map(|a| access.principal(a)), false),
                 Err(error) => return error.into_response(),
             }
         }
@@ -589,13 +599,13 @@ pub async fn authenticate(
                 .lookup(&state.client, secret, CredentialKind::BrowserSession)
                 .await
             {
-                Ok(found) => (found, true),
+                Ok(found) => (found.map(|a| access.principal(a)), true),
                 Err(error) => return error.into_response(),
             },
             None => (None, false),
         },
     };
-    let principal = found.map(|authenticated| access.principal(authenticated));
+    let principal = found;
 
     let path = request
         .extensions()
@@ -635,6 +645,25 @@ pub async fn authenticate(
     } else {
         classify(&method, &path)
     };
+    // MCP grants reach repository reads, renders and extension tools; nothing else, whatever
+    // the account may do in the browser.
+    if oauth {
+        let call = match target.as_ref().map(|target| &target.resource) {
+            Some(Resource::ExtensionCall { call, .. }) => Some(call.as_str()),
+            _ => None,
+        };
+        let is_get = method == Method::GET || method == Method::HEAD;
+        let admitted = tree
+            && matches!(class, RouteClass::Read | RouteClass::Write)
+            && (if is_get {
+                call.is_none()
+            } else {
+                matches!(call, Some("tools" | "render"))
+            });
+        if !admitted {
+            return forbidden("MCP access reaches only repository reads and extension tools");
+        }
+    }
     let param = |name: &str| {
         params.as_ref().and_then(|params| {
             params

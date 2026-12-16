@@ -1,6 +1,7 @@
 # Tartan MCP with OAuth
 
-Connect your MCP client to Tartan once and name the repository in each tool call. Sign in to Tartan in
+Connect your MCP client to Tartan once and name the repository in each tool call. This is
+Tartan's only MCP server. Sign in to Tartan in
 the browser and approve the requested permissions. The workspace's plain `git`
 can then clone, fetch and push as the same Tartan account with a short-lived
 token the MCP server mints. No personal access token or shared MCP secret is
@@ -12,8 +13,38 @@ prompts, logs, files, Git URLs and tool results.
 For the Fly deployment, use `https://code.rawkode.academy/mcp` with Streamable
 HTTP and OAuth dynamic client registration. Sign in to Tartan and confirm
 the account and permissions. Request `repo:read` for clone and fetch. Add
-`repo:write` for push and draft creation. Tartan checks current account rights
+`repo:write` for push, draft creation and participate or write extension tools. Tartan checks current account rights
 on every operation. Each Git token authorizes only the requested repository.
+
+## Tools
+
+| Tool | Scope | What it does |
+| --- | --- | --- |
+| `get_repository_context` | `repo:read` | HEAD, configuration status and enabled installations |
+| `find_projects` | `repo:read` | cuenv projects by name, display name, group or root |
+| `get_commit_impact` | `repo:read` | The project roots a commit's changed paths fall under |
+| `read_events` | `repo:read` | A resumable page of repository or extension events |
+| `list_extension_tools` | `repo:read` | The installed extensions' tools, access levels and input schemas |
+| `call_extension_tool` | `repo:read`, `repo:write` for participate and write tools | Calls a listed tool, pinned to its installed package; reads run read-only |
+| `get_clone_info` | `repo:read` | The verified clone URL |
+| `get_git_credentials` | `repo:read`, `repo:write` to push | A short-lived Git-only token |
+| `open_draft_pull_request` | `repo:write` | A same-repository draft after a push |
+
+The repository, project and extension tools call the tree API (`/-/api/tree/<repo>/-/…`) with the
+exchanged API token. The gateway admits that token only for repository reads, extension renders and
+extension tool calls, with the account's current rights narrowed to the granted scope and never
+administration.
+
+## Events
+
+The server advertises the MCP Events extension (`io.modelcontextprotocol/events`) and serves
+`events/list` and `events/poll`. `repository.event` takes `{repository}` and carries each event's
+type, sequence number and trimmed data. `extension.event` takes `{repository, extension, project?}`
+and carries only the type and sequence number, because extension data can be private. A poll with no
+cursor starts from now. The opaque cursor wraps the feed's `source` and `after`, so a poll holds no
+state in the adapter. When the source changes, the next poll resumes from now with `truncated: true`.
+Push (`events/stream`) and webhook delivery are not offered: the adapter answers each request with
+JSON and keeps no subscriptions.
 
 ## Hosting
 
