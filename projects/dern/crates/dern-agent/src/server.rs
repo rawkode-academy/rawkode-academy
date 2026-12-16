@@ -1223,9 +1223,16 @@ fn from_oauth_grant(g: &OAuthGrant) -> OAuthSession {
     }
 }
 
-fn allow_insecure_local(pds: Option<&str>, plc: &str) -> bool {
-    let devnet_env = std::env::var_os("DERN_DEVNET").is_some_and(|v| !v.is_empty());
-    devnet_env || pds.is_some_and(is_loopback_http) || is_loopback_http(plc)
+fn devnet_env_enabled() -> bool {
+    std::env::var_os("DERN_DEVNET").is_some_and(|v| !v.is_empty())
+}
+
+fn allow_insecure_xrpc(pds: Option<&str>) -> bool {
+    devnet_env_enabled() || pds.is_some_and(is_loopback_http)
+}
+
+fn allow_insecure_plc(plc: &str) -> bool {
+    devnet_env_enabled() || is_loopback_http(plc)
 }
 
 async fn build_network(
@@ -1233,9 +1240,14 @@ async fn build_network(
     store: AgentKeyringStore,
     protector: Arc<dyn KeyProtector>,
 ) -> Result<AtprotoNetwork> {
-    let insecure_local = allow_insecure_local(Some(&session_cfg.pds), &session_cfg.plc);
-    let xrpc = Xrpc::new().with_insecure_local(insecure_local);
-    let resolver = Arc::new(PlcResolver::new(&session_cfg.plc).with_insecure_local(insecure_local));
+    let insecure_xrpc = allow_insecure_xrpc(Some(&session_cfg.pds));
+    let insecure_plc = allow_insecure_plc(&session_cfg.plc);
+    let xrpc = Xrpc::new().with_insecure_local(insecure_xrpc);
+    let resolver = Arc::new(
+        PlcResolver::new(&session_cfg.plc)
+            .with_insecure_plc(insecure_plc)
+            .with_insecure_local(insecure_xrpc),
+    );
     let session = if let Some(oauth) = &session_cfg.oauth {
         let grant_sink: GrantSink = Arc::new(move |grant: OAuthGrant| {
             let store = store.clone();

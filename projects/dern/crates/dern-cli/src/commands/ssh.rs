@@ -636,6 +636,17 @@ async fn git_config(
     Ok(0)
 }
 
+fn git_config_command(key: &str, value: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["config", "--global", key, value]);
+    for (env_k, _) in std::env::vars_os() {
+        if is_dern_var(&env_k.to_string_lossy()) {
+            cmd.env_remove(&env_k);
+        }
+    }
+    cmd
+}
+
 fn apply_git_config(identity: &SshIdentity, allowed_signers: Option<&Path>) -> Result<()> {
     let mut pairs = vec![
         ("gpg.format", "ssh".to_owned()),
@@ -647,8 +658,7 @@ fn apply_git_config(identity: &SshIdentity, allowed_signers: Option<&Path>) -> R
         pairs.push(("gpg.ssh.allowedSignersFile", path.display().to_string()));
     }
     for (k, v) in pairs {
-        let status = std::process::Command::new("git")
-            .args(["config", "--global", k, &v])
+        let status = git_config_command(k, &v)
             .status()
             .with_context(|| format!("running `git config --global {k}`"))?;
         if !status.success() {
@@ -1709,5 +1719,25 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
 
         server.shutdown();
         srv_handle.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn git_config_command_scrubs_dern_env_vars() {
+        let cmd = super::git_config_command("gpg.format", "ssh");
+        // Verify all DERN_* variables are explicitly scheduled for removal.
+        let removals: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for (k, _) in std::env::vars_os() {
+            let ks = k.to_string_lossy();
+            if super::is_dern_var(&ks) {
+                assert!(
+                    removals.iter().any(|r| r == ks.as_ref()),
+                    "missing removal for {ks}"
+                );
+            }
+        }
     }
 }
