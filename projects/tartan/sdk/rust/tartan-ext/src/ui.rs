@@ -375,9 +375,27 @@ pub struct Collection<'a> {
 	/// Subdirectory and the Markdown filename in each of its child folders.
 	pub nested: Option<(&'a str, &'a str)>,
 	pub newest_first: bool,
+	/// Also list folders that open branches add, read at each branch's tip.
+	pub branches: bool,
+	/// A Markdown checklist in each folder whose done and total items are shown.
+	pub progress: Option<&'a str>,
+}
+
+/// An index of the level-3 headings under the `section` heading of `file`, across the folders
+/// of the collections at the paths in `from`.
+pub struct Outline<'a> {
+	pub label: &'a str,
+	pub file: &'a str,
+	pub section: &'a str,
+	pub from: &'a [&'a str],
 }
 
 pub fn markdown_library(title: &str, collections: &[Collection<'_>]) -> Node {
+	markdown_library_with_outline(title, collections, None)
+}
+
+/// A [`markdown_library`] with an [`Outline`] view beside its collections.
+pub fn markdown_library_with_outline(title: &str, collections: &[Collection<'_>], outline: Option<&Outline<'_>>) -> Node {
 	let groups = collections.iter().map(|c| {
 		let mut group = json!({
 			"label": c.label, "path": c.path, "index": c.index, "newestFirst": c.newest_first
@@ -388,9 +406,22 @@ pub fn markdown_library(title: &str, collections: &[Collection<'_>]) -> Node {
 		if let Some((path, index)) = c.nested {
 			group["nested"] = json!({ "path": path, "index": index });
 		}
+		if c.branches {
+			group["branches"] = json!(true);
+		}
+		if let Some(file) = c.progress {
+			group["progress"] = json!(file);
+		}
 		group
 	}).collect();
-	node("markdownLibrary", vec![("title", json!(title)), ("collections", Value::Array(groups))])
+	let mut fields = vec![("title", json!(title)), ("collections", Value::Array(groups))];
+	if let Some(o) = outline {
+		fields.push((
+			"outline",
+			json!({ "label": o.label, "file": o.file, "section": o.section, "from": o.from }),
+		));
+	}
+	node("markdownLibrary", fields)
 }
 
 /// A board column.
@@ -1100,6 +1131,11 @@ mod tests {
 					action("create", None, None),
 				),
 				markdown_library("Docs", &[Collection { label: "Guides", path: "docs", index: "intro.md", ..Default::default() }]),
+				markdown_library_with_outline(
+					"Specs",
+					&[Collection { label: "Changes", path: "changes", index: "proposal.md", branches: true, progress: Some("tasks.md"), ..Default::default() }],
+					Some(&Outline { label: "Decisions", file: "design.md", section: "Decisions", from: &["changes"] }),
+				),
 				board(
 					&[Column { id: "todo", title: "To do", tone: None }, Column { id: "done", title: "Done", tone: Some(Tone::Success) }],
 					&[Lane { id: "alice", title: "Alice", header: Some(person("did:plc:ewvi7nxzyoun6zhxrhs64oiz")) }],

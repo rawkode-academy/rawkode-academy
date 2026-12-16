@@ -1,5 +1,6 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, expect, test, vi } from "vitest";
+import { ApiError } from "../../../lib/api.ts";
 import { client } from "../../../lib/client.ts";
 import type { NodeOf } from "../../../lib/tartan-ui.ts";
 import UiRenderer from "../UiRenderer.vue";
@@ -99,4 +100,102 @@ test("project installations read project files through the parent repository", a
 	expect(blob).toHaveBeenCalledWith("acme", "api", "abcdef123",
 		"projects/tartan/openspec/specs/access-tokens/spec.md", expect.anything());
 	expect(w.get("article a").attributes("href")).toBe("/acme/api/-/blob/abcdef123/projects/tartan/openspec/specs/access-tokens/spec.md");
+});
+
+const inFlight: NodeOf<"markdownLibrary"> = {
+	t: "markdownLibrary",
+	title: "OpenSpec",
+	collections: [
+		{ label: "Changes", path: "openspec/changes", index: "proposal.md", exclude: "archive",
+			branches: true, progress: "tasks.md" },
+		{ label: "Archive", path: "openspec/changes/archive", index: "proposal.md", newestFirst: true },
+	],
+	outline: { label: "Decisions", file: "design.md", section: "Decisions",
+		from: ["openspec/changes", "openspec/changes/archive"] },
+};
+// Trees and files per commit: `main` on the default branch, `feat1` on branch `add-search`.
+const trees: Record<string, Record<string, string[]>> = {
+	main: {
+		"openspec/changes": ["archive", "improve-search"],
+		"openspec/changes/improve-search": ["design.md", "proposal.md", "tasks.md"],
+		"openspec/changes/archive": ["2026-01-01-old"],
+	},
+	feat1: {
+		"openspec/changes": ["archive", "add-search", "improve-search"],
+		"openspec/changes/add-search": ["proposal.md", "tasks.md"],
+	},
+};
+const contents: Record<string, string> = {
+	"main:openspec/changes/improve-search/tasks.md": "- [x] one\n- [ ] two\n- [ ] three\n",
+	"main:openspec/changes/improve-search/design.md": "## Decisions\n\n### Use one index\n\nText.\n\n## Risks\n",
+	"main:openspec/changes/improve-search/proposal.md": "# Improve search",
+	"main:openspec/changes/archive/2026-01-01-old/design.md": "## Decisions\n### Keep it simple\n",
+	"feat1:openspec/changes/add-search/tasks.md": "- [x] a\n- [x] b\n",
+	"feat1:openspec/changes/add-search/proposal.md": "# Add search",
+};
+
+async function openInFlight(url = "/") {
+	const r = router();
+	r.addRoute({ path: "/:org*/:repo/-/blob/:rest*", name: "code-blob", component: { template: "<div />" } });
+	await r.push(url);
+	vi.spyOn(client.code, "refs").mockResolvedValue({ head: { name: "trunk", sha: "main" } });
+	const branches = vi.spyOn(client.code, "listRefs").mockResolvedValue({ more: false, refs: [
+		{ name: "add-search", sha: "feat1" }, { name: "trunk", sha: "main" }, { name: "same", sha: "main" },
+	] });
+	const tree = vi.spyOn(client.code, "tree").mockImplementation(async (_org, _repo, sha, path) => {
+		const names = trees[sha]?.[path];
+		if (!names) throw new ApiError(404, null, "Not found", "GET", path);
+		return { path, ref: sha, sha, entries: names.map(name => ({
+			name, sha, size: 0, mode: "", type: name.endsWith(".md") ? "blob" : "tree",
+		})) };
+	});
+	const blob = vi.spyOn(client.code, "blob").mockImplementation(async (_org, _repo, sha, path) => {
+		const text = contents[sha + ":" + path];
+		if (text == null) throw new ApiError(404, null, "Not found", "GET", path);
+		return { path, ref: sha, sha, name: path, size: text.length, contents: text };
+	});
+	const w = mount(UiRenderer, {
+		props: { doc: { v: 2, root: inFlight }, ctx: fakeContext({ repo: "api" }) },
+		global: { plugins: [r] },
+	});
+	await vi.dynamicImportSettled();
+	await flushPromises();
+	return { w, r, tree, blob, branches };
+}
+
+test("lists changes proposed on open branches and reads them at the branch tip", async () => {
+	const { w, r, blob, branches } = await openInFlight();
+	expect(branches).toHaveBeenCalledTimes(1);
+	const items = w.findAll("aside nav a");
+	expect(items.map(a => a.text())).toEqual(["improve search1/3", "add searchProposed on add-search2/2"]);
+	expect(items[0]!.find("[aria-label]").attributes("aria-label")).toBe("1 of 3 tasks done");
+	expect(w.get("article progress").attributes("value")).toBe("1");
+	await items[1]!.trigger("click");
+	await flushPromises();
+	expect(r.currentRoute.value.query).toMatchObject({ folder: "add-search", ref: "add-search" });
+	expect(w.get("[data-testid=proposed-note]").text()).toContain("Proposed on add-search");
+	expect(w.get("header").text()).toContain("add-search · feat1");
+	expect(blob).toHaveBeenLastCalledWith("acme", "api", "feat1", "openspec/changes/add-search/proposal.md", expect.anything());
+	expect(w.get("article a[href*=\"/-/blob/\"]").attributes("href")).toBe("/acme/api/-/blob/feat1/openspec/changes/add-search/proposal.md");
+});
+
+test("a shared ref only selects a proposal that the listing found", async () => {
+	const { w } = await openInFlight("/?folder=add-search&ref=elsewhere");
+	expect(w.text()).toContain("Folder unavailable");
+});
+
+test("the outline lists decisions across collections and opens at the heading", async () => {
+	const { w, r } = await openInFlight();
+	await w.findAll("header a").find(a => a.text() === "Decisions")!.trigger("click");
+	await flushPromises();
+	expect(w.findAll("section h2").map(h => h.text())).toEqual(["improve searchChanges", "2026-01-01 · oldArchive"]);
+	expect(w.findAll("section li").map(li => li.text())).toEqual(["Use one index", "Keep it simple"]);
+	await w.get("input").setValue("simple");
+	expect(w.findAll("section li").map(li => li.text())).toEqual(["Keep it simple"]);
+	await w.get("section li a").trigger("click");
+	await flushPromises();
+	expect(r.currentRoute.value.query).toMatchObject({
+		collection: "openspec/changes/archive", folder: "2026-01-01-old", file: "design.md", heading: "Keep it simple",
+	});
+	expect(r.currentRoute.value.query.outline).toBeUndefined();
 });

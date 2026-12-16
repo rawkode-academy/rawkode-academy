@@ -960,8 +960,21 @@
 								}
 							},
 							"exclude": { "type": "string" },
-							"newestFirst": { "type": "boolean" }
+							"newestFirst": { "type": "boolean" },
+							"branches": { "type": "boolean" },
+							"progress": { "type": "string", "minLength": 1 }
 						}
+					}
+				},
+				"outline": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["label", "file", "section", "from"],
+					"properties": {
+						"label": { "type": "string" },
+						"file": { "type": "string", "minLength": 1 },
+						"section": { "type": "string", "minLength": 1 },
+						"from": { "type": "array", "items": { "type": "string" } }
 					}
 				}
 			}

@@ -13,6 +13,9 @@ interface AnalyticsService {
 
 interface Env extends TelemetryEnv {
 	ANALYTICS: AnalyticsService;
+	// Optional. Unauthenticated GitHub requests share a 60-per-hour limit per
+	// egress IP, and Workers share egress IPs, so they intermittently get 403.
+	GITHUB_TOKEN?: string;
 }
 
 const REPOSITORIES = [
@@ -28,7 +31,7 @@ export default withTelemetry<Env, ExportedHandler<Env>>({
 		ctx: ExecutionContext,
 	): Promise<void> {
 		for (const repo of REPOSITORIES) {
-			const stars = await fetchStarCount(repo);
+			const stars = await fetchStarCount(repo, env.GITHUB_TOKEN);
 			if (stars !== null) {
 				ctx.waitUntil(
 					env.ANALYTICS.trackMetric("github.stars", stars, { repository: repo }),
@@ -40,12 +43,24 @@ export default withTelemetry<Env, ExportedHandler<Env>>({
 	},
 });
 
-async function fetchStarCount(repo: string): Promise<number | null> {
+async function fetchStarCount(
+	repo: string,
+	token: string | undefined,
+): Promise<number | null> {
+	const headers: Record<string, string> = {
+		"User-Agent": "star-catcher",
+		Accept: "application/vnd.github+json",
+	};
+	if (token) headers.Authorization = `Bearer ${token}`;
+
 	const response = await fetch(`https://api.github.com/repos/${repo}`, {
-		headers: { "User-Agent": "star-catcher" },
+		headers,
 	});
 	if (!response.ok) {
-		console.error(`GitHub API error for ${repo}:`, response.status);
+		const remaining = response.headers.get("x-ratelimit-remaining");
+		console.error(
+			`GitHub API error for ${repo}: ${response.status} (authenticated: ${Boolean(token)}, rate limit remaining: ${remaining ?? "unknown"})`,
+		);
 		return null;
 	}
 	const data = (await response.json()) as { stargazers_count: number };
