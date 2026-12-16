@@ -522,8 +522,29 @@ import (
 		// Workflows are intentionally NOT bound in the shared base. A Cloudflare
 		// Workflow can only be owned by a single worker, and in our CQRS layout
 		// the write-model owns and invokes them (read models never mutate). The
-		// binding is emitted only on _writeModelWorker below.
+		// binding is emitted only when _writeModelWorker sets _ownsWorkflows. They
+		// are declared here, in the single env/exports comprehension, rather than
+		// unified in from the write model: CUE (closed definitions) rejects
+		// merging two structs of dynamic fields.
+		_ownsWorkflows: bool | *false
+		if _ownsWorkflows && len(_bindings.workflows) > 0 {
+			exports: {
+				for wf in _bindings.workflows {
+					(wf.className): {type: "workflow", name: wf.name}
+				}
+			}
+		}
 		env: {
+			if _ownsWorkflows {
+				for wf in _bindings.workflows {
+					(wf.binding): {
+						type:       "workflow"
+						name:       wf.name
+						worker:     wf.scriptName | *_writeModelWorkerName
+						exportName: wf.className
+					}
+				}
+			}
 			for db in _bindings.d1Databases {
 				(db.binding): {
 					type: "d1"
@@ -580,23 +601,7 @@ import (
 	_writeModelWorker: _baseWorker & {
 		name:       _writeModelWorkerName
 		entrypoint: "./write-model/main.ts"
-		if len(_bindings.workflows) > 0 {
-			env: {
-				for wf in _bindings.workflows {
-					(wf.binding): {
-						type:       "workflow"
-						name:       wf.name
-						worker:     wf.scriptName | *_writeModelWorkerName
-						exportName: wf.className
-					}
-				}
-			}
-			exports: {
-				for wf in _bindings.workflows {
-					(wf.className): {type: "workflow", name: wf.name}
-				}
-			}
-		}
+		_ownsWorkflows: true
 	}
 
 	_httpWorker: _baseWorker & {
