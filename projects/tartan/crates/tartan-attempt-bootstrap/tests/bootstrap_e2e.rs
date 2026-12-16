@@ -48,6 +48,12 @@ fn create_test_bare_repo(root: &Path) -> (PathBuf, String, String) {
     run_git(&bare, &["init", "--bare", "-q"]);
     run_git(&work, &["init", "-q", "-b", "main"]);
     fs::write(work.join(".gitignore"), "cue.mod/gen/\n").expect("gitignore");
+    fs::create_dir_all(work.join("cue.mod")).expect("cue.mod");
+    fs::write(
+        work.join("cue.mod/module.cue"),
+        "module: \"example.test\"\n",
+    )
+    .expect("module");
     fs::write(work.join("README.md"), "base\n").expect("readme");
     run_git(&work, &["add", "."]);
     run_git(&work, &["commit", "-q", "-m", "base"]);
@@ -475,4 +481,94 @@ fn rejects_unsafe_launch_spec_inputs() {
     let mut placeholder_ref = valid;
     placeholder_ref.ref_name = "current".to_owned();
     assert!(placeholder_ref.validate().is_err());
+}
+
+#[test]
+fn skips_prebaked_cue_gen_for_non_cue_repo_without_dirtying_git() {
+    let tmp = TempDir::new().expect("tempdir");
+    let work = tmp.path().join("seed-non-cue");
+    let bare = tmp.path().join("non-cue.git");
+    fs::create_dir_all(&work).expect("work");
+    fs::create_dir_all(&bare).expect("bare");
+    run_git(&bare, &["init", "--bare", "-q"]);
+    run_git(&work, &["init", "-q", "-b", "main"]);
+    fs::write(work.join("README.md"), "plain repo without cue.mod\n").expect("readme");
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-q", "-m", "init"]);
+    let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(
+        &work,
+        &["remote", "add", "origin", bare.to_str().expect("utf8")],
+    );
+    run_git(&work, &["push", "-q", "origin", "main"]);
+
+    let prebaked_gen = tmp.path().join("prebaked-cue-gen");
+    fs::create_dir_all(prebaked_gen.join("registry.terraform.io/hashicorp/random")).expect("dir");
+    fs::write(
+        prebaked_gen.join("registry.terraform.io/hashicorp/random/schema.cue"),
+        "package random\n",
+    )
+    .expect("schema");
+
+    let fake_cuenv = tmp.path().join("fake-cuenv.sh");
+    write_executable_script(
+        &fake_cuenv,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+RFD=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --report-fd) RFD="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+test ! -e "cue.mod/gen"
+test -z "$(git status --porcelain)"
+printf '{"ok":true}' >&"$RFD"
+"#,
+    );
+
+    let spec = BootstrapLaunchSpec {
+        clone_url: bare.display().to_string(),
+        head_sha,
+        base_sha: None,
+        no_base_reason: Some("initial".to_owned()),
+        base_mode: BaseCompareMode::Revision,
+        on_unresolvable: UnresolvableBasePolicy::Fail,
+        project_root: ".".to_owned(),
+        pipeline_name: "default".to_owned(),
+        run_id: "run_non_cue".to_owned(),
+        attempt_id: "att_non_cue".to_owned(),
+        ref_name: "refs/heads/main".to_owned(),
+        event: "manual".to_owned(),
+    };
+
+    let out = Command::new(BOOTSTRAP_BIN)
+        .args([
+            "--spec-json",
+            &serde_json::to_string(&spec).expect("json"),
+            "--work-dir",
+            tmp.path().join("work").to_str().expect("utf8"),
+            "--control-dir",
+            tmp.path().join("control").to_str().expect("utf8"),
+            "--runtime-dir",
+            tmp.path().join("runtime").to_str().expect("utf8"),
+            "--cuenv-bin",
+            fake_cuenv.to_str().expect("utf8"),
+            "--prebaked-cue-gen",
+            prebaked_gen.to_str().expect("utf8"),
+            "--no-drop-privs",
+        ])
+        .output()
+        .expect("run bootstrap");
+
+    assert!(
+        out.status.success(),
+        "bootstrap failed on non-CUE repo: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: BootstrapEnvelope = serde_json::from_slice(&out.stdout).expect("envelope");
+    assert_eq!(envelope.exit_code, 0);
+    assert!(envelope.head_sha_verified);
 }

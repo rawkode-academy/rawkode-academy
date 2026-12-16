@@ -287,7 +287,8 @@ fn summarize_iam_error(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim();
     if trimmed.len() > 256 {
-        format!("{}...", &trimmed[..256])
+        let end = trimmed.floor_char_boundary(256);
+        format!("{}...", &trimmed[..end])
     } else {
         trimmed.to_owned()
     }

@@ -87,6 +87,9 @@ struct ExecutionTracker {
     /// Launch specs stored by `attempt_id` BEFORE calling `CreateInstance` so crash / ambiguous-create
     /// recovery (`find_by_attempt` -> `observe`) can still execute the bootstrapper.
     specs_by_attempt: HashMap<String, BootstrapLaunchSpec>,
+    /// Mapping from `instance_id` -> `attempt_id` so completed / reaped instances prune their
+    /// stored launch specs and prevent unbounded memory growth.
+    attempt_by_instance: HashMap<String, String>,
     /// Per-instance `RunCommandSync` execution state.
     commands: HashMap<String, CommandExecutionState>,
 }
@@ -368,6 +371,9 @@ impl NamespaceRunnerBackend {
         if let Some(CommandExecutionState::Running { task }) = guard.commands.remove(instance_id) {
             task.abort();
         }
+        if let Some(attempt_id) = guard.attempt_by_instance.remove(instance_id) {
+            guard.specs_by_attempt.remove(&attempt_id);
+        }
     }
 }
 
@@ -386,7 +392,6 @@ impl RunnerBackend for NamespaceRunnerBackend {
         }
 
         let spec = self.build_launch_spec(req);
-        let bootstrap_args = self.build_bootstrap_args(&spec)?;
 
         // Persist launch spec by attempt_id before calling CreateInstance so ambiguous-create
         // recovery (`find_by_attempt` -> `observe`) has the launch spec ready.
@@ -410,6 +415,10 @@ impl RunnerBackend for NamespaceRunnerBackend {
         labels.insert(LABEL_RUN_ID.to_owned(), req.run_id.clone());
         labels.insert(LABEL_ATTEMPT_ID.to_owned(), req.attempt_id.clone());
 
+        // Keep container PID 1 in idle standby mode so it never races with `CommandService/RunCommandSync`,
+        // which executes `tartan-attempt-bootstrap --spec-b64 ...` strictly once and captures the
+        // structured `BootstrapEnvelope` stdout.
+        let standby_secs = req.deadline_secs.saturating_add(60);
         let payload = CreateInstancePayload {
             shape: self.options.shape.clone(),
             deadline: deadline_rfc3339,
@@ -419,7 +428,11 @@ impl RunnerBackend for NamespaceRunnerBackend {
                 name: RUNNER_CONTAINER_NAME.to_owned(),
                 image_ref: req.runner_image.clone(),
                 command: vec![self.options.bootstrap_bin.clone()],
-                args: bootstrap_args,
+                args: vec![
+                    "--standby".to_owned(),
+                    "--standby-max-secs".to_owned(),
+                    standby_secs.to_string(),
+                ],
                 // Explicitly no writable shared cache volumes and no secret/token env vars.
                 volumes: Vec::new(),
                 env: BTreeMap::new(),
@@ -439,6 +452,13 @@ impl RunnerBackend for NamespaceRunnerBackend {
             return Err(BackendError::Permanent(
                 "Namespace CreateInstance returned empty instance_id".to_owned(),
             ));
+        }
+
+        {
+            let mut guard = self.tracker.lock().await;
+            guard
+                .attempt_by_instance
+                .insert(meta.instance_id.clone(), req.attempt_id.clone());
         }
 
         let created_at_ms = meta
@@ -510,6 +530,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
         };
 
         if let Some(cmd_result) = finished_cmd {
+            self.abort_and_forget(instance_id).await;
             let phase = match cmd_result {
                 Ok(resp) => decode_command_response(&resp),
                 Err(BackendError::NotFound(reason)) => InstancePhase::Lost { reason },
@@ -636,21 +657,27 @@ impl RunnerBackend for NamespaceRunnerBackend {
             // "RUNNING" | "READY" | other active states: kick off `RunCommandSync` once if we
             // have the launch spec and haven't already started it.
             _ => {
-                let maybe_args = {
+                let maybe_spec = {
                     let guard = self.tracker.lock().await;
                     if guard.commands.contains_key(instance_id) {
                         None
                     } else {
-                        meta.labels
-                            .get(LABEL_ATTEMPT_ID)
-                            .and_then(|att_id| guard.specs_by_attempt.get(att_id))
-                            .cloned()
+                        meta.labels.get(LABEL_ATTEMPT_ID).and_then(|att_id| {
+                            guard
+                                .specs_by_attempt
+                                .get(att_id)
+                                .cloned()
+                                .map(|spec| (att_id.clone(), spec))
+                        })
                     }
                 };
-                if let Some(spec) = maybe_args {
+                if let Some((att_id, spec)) = maybe_spec {
                     let args = self.build_bootstrap_args(&spec)?;
                     let mut guard = self.tracker.lock().await;
                     if !guard.commands.contains_key(instance_id) {
+                        guard
+                            .attempt_by_instance
+                            .insert(instance_id.to_owned(), att_id);
                         let task = self.spawn_command_runner(instance_id.to_owned(), args);
                         guard.commands.insert(
                             instance_id.to_owned(),
@@ -846,7 +873,8 @@ fn classify_rpc_error(
             let text = String::from_utf8_lossy(raw);
             let trimmed = text.trim();
             if trimmed.len() > 256 {
-                format!("{}...", &trimmed[..256])
+                let end = trimmed.floor_char_boundary(256);
+                format!("{}...", &trimmed[..end])
             } else {
                 trimmed.to_owned()
             }

@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -19,6 +20,15 @@ use tartan_attempt_bootstrap::{
     about = "Tamper-resistant ephemeral CI attempt bootstrapper for Tartan runner instances"
 )]
 struct Cli {
+    /// Idle standby mode for container PID 1: waits without touching workspace or running user
+    /// code while the runner backend invokes the actual attempt via `CommandService/RunCommandSync`.
+    #[arg(long)]
+    standby: bool,
+
+    /// Maximum seconds to stay alive in `--standby` mode before exiting cleanly.
+    #[arg(long, default_value_t = 3660)]
+    standby_max_secs: u64,
+
     /// Launch spec encoded as raw JSON.
     #[arg(long, conflicts_with_all = ["spec_b64", "spec_file"])]
     spec_json: Option<String>,
@@ -171,6 +181,10 @@ impl Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.standby {
+        std::thread::sleep(Duration::from_secs(cli.standby_max_secs.clamp(1, 7200)));
+        return ExitCode::SUCCESS;
+    }
     let envelope = match cli.resolve_spec() {
         Ok(spec) => run_attempt(&spec, &cli.options()),
         Err(error) => BootstrapEnvelope {

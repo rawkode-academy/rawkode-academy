@@ -661,6 +661,15 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     );
     let container = &payload["containers"][0];
     assert_eq!(container["image_ref"], PINNED_IMAGE);
+    assert_eq!(container["args"][0], "--standby");
+    assert!(
+        !container["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .any(|v| v == "--spec-b64"),
+        "CreateInstance PID 1 must run in --standby mode so it never races with RunCommandSync"
+    );
     assert_eq!(container["volumes"], json!([]));
     assert_eq!(container["env"], json!(BTreeMap::<String, String>::new()));
     let payload_text = payload.to_string();
@@ -990,4 +999,90 @@ JSON
     );
     assert_eq!(outcome.state_str(), "passed");
     backend.reap(&handle.instance_id).await.expect("reap");
+}
+
+#[tokio::test]
+async fn multibyte_utf8_error_truncation_never_panics() {
+    // 255 ASCII bytes + a 4-byte emoji ("🚀") puts byte 256 right inside the multi-byte char.
+    let multibyte_body = format!("{}{}", "a".repeat(255), "🚀".repeat(16));
+    let body_iam = multibyte_body.clone();
+    let body_compute = multibyte_body;
+
+    let app = Router::new()
+        .route(
+            "/namespace.cloud.iam.v1beta.TokenService/IssueTenantTokenWithOIDC",
+            post(move || {
+                let body = body_iam.clone();
+                async move { (StatusCode::BAD_REQUEST, body) }
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/ListInstances",
+            post(move || {
+                let body = body_compute.clone();
+                async move { (StatusCode::BAD_REQUEST, body) }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let token_file = tmp.path().join("oidc.jwt");
+    std::fs::write(
+        &token_file,
+        make_jwt("wl", "federation.namespaceapis.com", 1_760_000_600),
+    )
+    .expect("write");
+    let clock = Arc::new(FakeClock::new(1_760_000_000_000));
+
+    // Exercise IAM error truncation.
+    let oidc_auth = WorkloadAuth::from_config(
+        &NamespaceAuthConfig::Oidc {
+            audience: "federation.namespaceapis.com".to_owned(),
+            provider: OidcTokenProviderConfig::File {
+                path: token_file.display().to_string(),
+            },
+        },
+        &|_| None,
+        clock.clone(),
+    )
+    .expect("auth");
+    let ns_auth = NamespaceAuth::new(&url, "t1", oidc_auth, clock.clone()).expect("ns");
+    let iam_err = ns_auth.bearer_token().await.expect_err("expected error");
+    assert!(matches!(iam_err, BackendError::Permanent(_)));
+
+    // Exercise Compute RPC error truncation.
+    let cfg = NamespaceBackendConfig {
+        region_endpoint: url.clone(),
+        iam_endpoint: url,
+        tenant_id: "t1".to_owned(),
+        egress_allowlist: Vec::new(),
+        auth: NamespaceAuthConfig::StaticToken {
+            token_env: "UNUSED".to_owned(),
+        },
+    };
+    let static_ns_auth = Arc::new(
+        NamespaceAuth::new(
+            &cfg.iam_endpoint,
+            &cfg.tenant_id,
+            WorkloadAuth::StaticToken {
+                token: "tok".to_owned(),
+            },
+            clock.clone(),
+        )
+        .expect("auth"),
+    );
+    let backend = NamespaceRunnerBackend::new(
+        "forge-utf8",
+        &cfg,
+        static_ns_auth,
+        clock,
+        NamespaceBackendOptions::default(),
+    )
+    .expect("backend");
+    let rpc_err = backend.list_managed().await.expect_err("expected error");
+    assert!(matches!(rpc_err, BackendError::Permanent(_)));
 }

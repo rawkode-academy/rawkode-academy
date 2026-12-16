@@ -1122,6 +1122,15 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
             now_ms - 1_000,
         )
         .await;
+    ns_state
+        .inject_leaked_instance(
+            "orphan-mismatched-instance",
+            &repo_id,
+            &run_live.run.run_id,
+            &live_detail.attempts[0].attempt_id,
+            now_ms + 600_000,
+        )
+        .await;
 
     let sweep = sweep_orphans_once(
         ci_runtime.runner.as_ref(),
@@ -1131,8 +1140,8 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
     )
     .await
     .expect("orphan sweep");
-    assert_eq!(sweep.scanned, 4);
-    assert_eq!(sweep.reaped.len(), 3);
+    assert_eq!(sweep.scanned, 5);
+    assert_eq!(sweep.reaped.len(), 4);
     let reaped_ids: Vec<&str> = sweep
         .reaped
         .iter()
@@ -1141,6 +1150,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
     assert!(reaped_ids.contains(&"orphan-unknown"));
     assert!(reaped_ids.contains(&"orphan-terminal"));
     assert!(reaped_ids.contains(&"orphan-expired"));
+    assert!(reaped_ids.contains(&"orphan-mismatched-instance"));
     assert_eq!(ns_state.live_instance_ids().await, vec![live_instance_id]);
 
     // 10. Stop/drain failback drill -> cancels live attempt, active_slots == 0, 0 managed instances!

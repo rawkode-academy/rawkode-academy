@@ -204,6 +204,15 @@ async fn classify_orphan(
                 ));
             }
 
+            if let Some(expected_instance_id) = attempt.instance_id.as_deref()
+                && expected_instance_id != handle.instance_id
+            {
+                return OrphanDecision::Reap(format!(
+                    "attempt {} is bound to instance {} rather than {}",
+                    attempt.attempt_id, expected_instance_id, handle.instance_id
+                ));
+            }
+
             let start_ms = attempt.dispatched_at_ms.unwrap_or(attempt.created_at_ms);
             let deadline_ms = i64::try_from(detail.run.deadline_secs)
                 .unwrap_or(900)

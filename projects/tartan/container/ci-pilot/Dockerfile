@@ -123,14 +123,27 @@ COPY --from=nix-and-cue-gen --chown=root:root /nix /nix
 COPY --from=npm-cache --chown=root:root /opt/tartan-cache/npm /opt/tartan-cache/npm
 COPY --from=nix-and-cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cache/cue-gen
 
-RUN chmod -R a-w /opt/tartan-cache/npm /opt/tartan-cache/cue-gen
+# Configure Nix for unprivileged read-only local store evaluation (`hooks.onEnter.nix` as UID 1000)
+# without requiring a running `nix-daemon`.
+RUN mkdir -p /etc/nix \
+	&& printf 'experimental-features = nix-command flakes\naccept-flake-config = true\nsandbox = false\nbuild-users-group =\n' > /etc/nix/nix.conf \
+	&& chmod 0644 /etc/nix/nix.conf \
+	&& chmod -R a+rX /nix/var/nix/db /nix/var/nix/profiles \
+	&& chmod -R a-w /opt/tartan-cache/npm /opt/tartan-cache/cue-gen
 
 ENV PATH="/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin" \
+	NIX_REMOTE="local?read-only=true" \
 	NIX_SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt" \
 	SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
 
-# Bootstrap runs as UID 0 to keep /run/tartan-control/context.json root-owned (0444) and drops
-# privileges to runner (UID 1000 / GID 1000) before spawning `cuenv ci`.
+# Verify unprivileged runner (UID 1000) can invoke Nix against the pre-baked read-only store.
+RUN su -s /bin/bash runner -c 'nix --version'
+
+# Container PID 1 starts in `--standby` mode so `CommandService/RunCommandSync` invokes the actual
+# attempt (`tartan-attempt-bootstrap --spec-b64 ...`) strictly once; bootstrap runs as UID 0 to
+# keep /run/tartan-control/context.json root-owned (0444) and drops privileges (UID/GID 1000,
+# supplementary groups cleared) before spawning `cuenv ci`.
 USER root
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/tartan-attempt-bootstrap"]
+CMD ["--standby"]

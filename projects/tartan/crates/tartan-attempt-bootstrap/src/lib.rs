@@ -39,6 +39,7 @@ const SAFE_PASSTHROUGH_ENV_VARS: &[&str] = &[
     "NIX_SSL_CERT_FILE",
     "NIX_PATH",
     "NIX_PROFILES",
+    "NIX_REMOTE",
     "LANG",
     "LC_ALL",
     "TZ",
@@ -346,9 +347,19 @@ fn run_attempt_inner(
     *head_sha_verified = checkout_info.head_sha_verified;
     *base_sha_resolved = checkout_info.base_sha_resolved;
 
-    // 2. Restore optional pre-baked cue.mod/gen (gitignored Terraform provider schemas).
+    // 2. Restore optional pre-baked cue.mod/gen (gitignored Terraform provider schemas) only when
+    //    the repository actually has a `cue.mod/` directory and `cue.mod/gen` is gitignored so
+    //    non-CUE repositories never fail `verify_git_clean`.
     if let Some(gen_src) = &opts.prebaked_cue_gen
         && gen_src.exists()
+        && opts.work_dir.join("cue.mod").is_dir()
+        && is_git_ignored(
+            &opts.git_bin,
+            &opts.work_dir,
+            &home_dir,
+            opts,
+            "cue.mod/gen/probe",
+        )
     {
         let gen_dst = opts.work_dir.join("cue.mod").join("gen");
         copy_dir_no_symlinks(gen_src, &gen_dst).with_context(|| {
@@ -600,6 +611,24 @@ fn verify_git_clean(
     Ok(())
 }
 
+fn is_git_ignored(
+    git_bin: &Path,
+    work_dir: &Path,
+    home_dir: &Path,
+    opts: &BootstrapOptions,
+    rel_path: &str,
+) -> bool {
+    let git_env = build_git_env(opts, home_dir);
+    run_git_status(
+        git_bin,
+        work_dir,
+        &git_env,
+        &["check-ignore", "-q", rel_path],
+    )
+    .map(|out| out.success)
+    .unwrap_or(false)
+}
+
 struct GitOutput {
     success: bool,
     stdout: String,
@@ -792,6 +821,11 @@ fn spawn_cuenv_with_report_fd(
         .stderr(Stdio::piped());
 
     if let Some((uid, gid)) = drop_target {
+        // Clear root's supplementary groups (e.g. GID 0) on the spawning thread before fork/exec
+        // so the unprivileged child inherits an empty supplementary group list (zero `unsafe`).
+        #[cfg(target_os = "linux")]
+        rustix::thread::set_thread_groups(&[])
+            .map_err(|err| anyhow!("clear supplementary groups before privilege drop: {err}"))?;
         cmd.uid(uid).gid(gid);
     }
 
