@@ -38,6 +38,7 @@ participants: ["did:plc:bcdefghijklmnopqrstuvwxy"]
 | `owners` | identity references of the forge's administrators: at least one, each listed once |
 | `readers` | who else may read private repositories: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
 | `participants` | who may also open issues, comment and decide reviews assigned to them: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
+| `ci` | optional native CI settings: concurrency cap, deadline, allowed repositories, digest-pinned runner image, `cuenv_pin`, and runner backend with pluggable OIDC workload identity (see [Native CI](/ci/)) |
 
 ### Sign-in providers
 
@@ -99,7 +100,7 @@ Until group and repository membership exist, only owners may make other changes.
 
 A module comes from the source whose prefix matches the most whole elements of its path, and its repository there is the source's prefix followed by the module path. A registry on `localhost` or `127.0.0.1` is reached over plain HTTP unless it says `+secure`.
 
-The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners`, `readers` and `participants`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` or `participants` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
+The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants` and `ci`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` or `participants` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
 
 ## Identity and sign-in
 

@@ -1,0 +1,113 @@
+---
+title: Native CI
+description: Per-repository CI run ledger, advisory checks, global stop/drain switch, and pluggable OIDC workload identity configuration.
+sidebar:
+  order: 9.6
+---
+
+Tartan's native CI runs in two Rivet actors:
+
+- **`CiControl`** (one per forge, keyed by `forge_id`): owns the global stop/drain switch (`admissions_enabled`, `drain_cancel_inflight`), the forge-wide `max_concurrent` limit, and expirable concurrency lease slots.
+- **`CiLedger`** (one per repository, keyed by immutable `repo_id`): stores `ci_runs`, `ci_attempts`, `ci_checks`, and `ci_ingest_cursor` in per-repository SQLite, validates runner reports, stores bounded reports in object storage (`ci/reports/<repo_id>/<run_id>/<attempt_id>.json`), and emits transactional events.
+
+Checks are **strictly advisory** (`advisory: true`). Native CI never blocks Git pushes and never grants runner workloads access to the [Delivery](/delivery/) report tool.
+
+## Ledger invariants and fencing
+
+- **Immutable repository identity**: every run, attempt, and check is keyed by immutable `repo_id`, never by mutable path.
+- **Explicit base semantics**: every run records full lowercase `head_sha` and **mutually exclusive** `base_sha` or `no_base_reason` (never both, never neither).
+- **Idempotent ingestion and out-of-order safety**: push and manual runs deduplicate on `dedupe_key`. Older push sequence numbers (`host_seq <= ci_checks.head_seq`) never regress `ci_checks` or overwrite newer checks.
+- **Dropped-wake recovery**: `Repo` wakes `CiLedger` fire-and-forget after recording ref events; `CiLedger` also reconciles against `Repo`'s event log from `last_repo_event_seq` so dropped wakes recover automatically.
+- **Persist-before-create**: before invoking a runner backend's `create`, `CiLedger` commits `state = 'dispatching'`, `attempt_id`, `lease_token`, and `lease_expires_at_ms`. On crash or ambiguous create recovery, reconciliation always calls `find_by_attempt(attempt_id)` before retrying or failing.
+- **Reruns**: rerunning a run creates a new `ci_attempts` row on the same `run_id` and `head_sha` and cancels any prior active attempt.
+- **Stale-success fencing**: `ci_checks` updates only when `lease_token` matches, `run.head_sha == ci_checks.head_sha`, `run.run_id == ci_checks.active_run_id`, and `attempt.attempt_number == run.latest_attempt`. A superseded attempt can never green a newer head.
+
+## Strict report validation
+
+Exit code `0` alone never greens a check. Every zero-exit attempt must produce a schema v1 JSON report (`<= 1 MiB`) whose `schema_version` is `"1"`, `status` is `"success"`, and whose `context.sha`, `project_name`, `pipeline`, `context.metadata.run_id`, and `context.metadata.attempt_id` match the ledger:
+
+| Outcome | Meaning |
+| --- | --- |
+| `passed` | Exit `0` with a valid, matching report (`selection: "executed"`) executing at least one task and zero failed tasks |
+| `passed_no_work` | Exit `0` with a valid, matching report explicitly setting `selection: "no_affected_tasks"`, `tasks: []`, and `context.no_base` absent (with a base commit present) |
+| `report_invalid` | Exit `0` with a missing, oversized (`> 1 MiB`), corrupt, unsupported-version, mismatched, or contradictory report — fails the check |
+| `failed` | Non-zero runner exit code |
+| `timed_out` | Attempt exceeded `deadline_secs` and was cancelled and reaped |
+| `cancelled` | Attempt was cancelled explicitly, by a rerun, or by admissions drain |
+| `infra_error` | Runner backend failure (quota exceeded, lost instance, or expired dispatch lease) |
+
+## HTTP API
+
+Repository routes live under `/-/api/tree/<repo>/-/ci/` and inherit repository token scoping:
+
+| Method & path | Access | Purpose |
+| --- | --- | --- |
+| `POST /-/api/tree/<repo>/-/ci/dispatch` | writer | Manually dispatch a run (`project`, `pipeline`, `ref_name`, `head_sha`, mutually exclusive `base_sha` or `no_base_reason`, optional `idempotency_key`) |
+| `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/rerun` | writer | Create a new attempt on the same `run_id` / `head_sha` and cancel any prior active attempt |
+| `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/cancel` | writer | Cancel any active attempt on `<run_id>` |
+| `GET /-/api/tree/<repo>/-/ci/runs` | reader | List runs (optional filters: `ref`, `project`, `pipeline`, `head_sha`, `limit`) |
+| `GET /-/api/tree/<repo>/-/ci/runs/<run_id>` | reader | Read one run and all of its attempts |
+| `GET /-/api/tree/<repo>/-/ci/checks` | reader | List advisory checks (optional filters: `ref`, `project`, `pipeline`) |
+| `GET /-/api/ci/admissions` | owner | Read global admissions state, concurrency cap, and active slot count |
+| `PUT /-/api/ci/admissions` | owner | Toggle global `admissions_enabled`, optional `drain_cancel_inflight`, and optional `max_concurrent` |
+
+### Global stop / drain switch
+
+Owners can pause new dispatches — and optionally cancel every in-flight attempt — without restarting the forge:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $OWNER_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"admissions_enabled": false, "drain_cancel_inflight": true}' \
+  https://code.example.com/-/api/ci/admissions
+```
+
+## Deployment configuration and pluggable OIDC
+
+Configure native CI in the optional `ci:` block of `TARTAN_CONFIG` (`package forge`; see [Deploying](/deploying/#the-deployment-configuration)). Validation is closed-schema and refuses literal secrets in CUE — tokens and private keys must come only from environment variables, local sockets, or mounted files.
+
+```cue
+package forge
+
+ci: {
+	max_concurrent:        2
+	default_deadline_secs: 900
+	allowed_repos: ["rawkode-academy/*"]
+	runner_image: "ghcr.io/rawkode-academy/tartan-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cuenv_pin:    "v0.27.1"
+	backend: namespace: {
+		region_endpoint: "https://eu.compute.namespaceapis.com"
+		iam_endpoint:    "https://iam.namespaceapis.com"
+		tenant_id:       "tenant_example"
+		egress_allowlist: ["code.rawkode.academy:443"]
+		auth: {
+			kind:     "oidc"
+			audience: "federation.namespaceapis.com"
+			provider: {
+				kind:   "fly"
+				socket: "/.fly/api"
+			}
+		}
+	}
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `max_concurrent` | Forge-wide concurrency limit (`>= 1`, default `1`) |
+| `default_deadline_secs` | Default attempt deadline in seconds (`60..=3600`, default `900`) |
+| `allowed_repos` | Repositories enabled for CI (exact `repo_id`, exact path, `<group>/*`, or `*`) |
+| `runner_image` | Digest-pinned container image (`@sha256:<64 hex>`), required when `backend` is enabled |
+| `cuenv_pin` | Non-empty pinned `cuenv` version or digest, required when `backend` is enabled |
+| `backend` | `"disabled"` (default) or a `namespace` struct (`region_endpoint`, `iam_endpoint`, `tenant_id`, `egress_allowlist`, `auth`) |
+
+### Workload OIDC providers
+
+`backend.namespace.auth` accepts `kind: "oidc"` (default audience `"federation.namespaceapis.com"`) with four pluggable providers, or development-only `kind: "static_token"` (`token_env` env var name only):
+
+| Provider `kind` | Fields | How Tartan obtains the JWT |
+| --- | --- | --- |
+| `fly` | `socket` (default `"/.fly/api"`) | In-process HTTP/1.1 `POST /v1/tokens/oidc` over the Fly local Unix socket |
+| `file` | `path` | Reads a projected token file on each fetch to pick up rotations (e.g. Kubernetes projected tokens) |
+| `http` | `url`, `method` (`"GET"` or `"POST"`), optional `audience_param`, `audience_field`, `response_field`, `auth_env` | Calls a workload metadata or token HTTP endpoint |
+| `self_issuer` | `issuer`, `subject`, `key_file_env`, optional `ttl_secs` (`1..=300`, default `300`) | Mints short-lived ES256 JWTs directly from a mode-`0600` private JWKS file and exposes public JWKS / OIDC discovery helpers |
