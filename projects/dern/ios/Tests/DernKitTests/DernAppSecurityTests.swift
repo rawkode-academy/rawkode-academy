@@ -98,6 +98,19 @@ final class SceneShieldTests: XCTestCase {
         XCTAssertEqual(view.coverWindow?.isHidden, true)
     }
 
+    func testLockNowIncrementsLockGenerationAndDetectsPolicyLoosening() throws {
+        let model = DernAppModel()
+        let before = model.lockGeneration
+        model.lockNow()
+        XCTAssertEqual(model.lockGeneration, before &+ 1)
+
+        // Default sessionPolicy is 300s idle and lockOnBackground = true.
+        XCTAssertFalse(model.isLooseningAutoLockPolicy(timeoutSeconds: 60, lockOnBackground: true))
+        XCTAssertFalse(model.isLooseningAutoLockPolicy(timeoutSeconds: 0, lockOnBackground: true))
+        XCTAssertTrue(model.isLooseningAutoLockPolicy(timeoutSeconds: 900, lockOnBackground: true))
+        XCTAssertTrue(model.isLooseningAutoLockPolicy(timeoutSeconds: 300, lockOnBackground: false))
+    }
+
     func testLockedVaultIsNeverCovered() throws {
         let (view, scene, _) = try attachProbe()
         view.update(isUnlocked: false, covered: false, onCaptureChange: { _ in })

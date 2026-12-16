@@ -7,6 +7,7 @@ import Security
 /// until keyring save succeeds, preventing orphaned keys on crash or failure.
 public final class StagedDeviceKey: @unchecked Sendable {
     public private(set) var keyData: Data
+    public let biometryCurrentSetOnly: Bool
     private let onCommit: @Sendable () throws -> Void
     private let onRollback: @Sendable () -> Void
     private let lock = NSLock()
@@ -14,10 +15,12 @@ public final class StagedDeviceKey: @unchecked Sendable {
 
     public init(
         keyData: Data,
+        biometryCurrentSetOnly: Bool = false,
         onCommit: @escaping @Sendable () throws -> Void,
         onRollback: @escaping @Sendable () -> Void
     ) {
         self.keyData = keyData
+        self.biometryCurrentSetOnly = biometryCurrentSetOnly
         self.onCommit = onCommit
         self.onRollback = onRollback
     }
@@ -177,10 +180,15 @@ public final class SecureEnclaveVault: DeviceKeySealing, @unchecked Sendable {
         requireCurrentBiometry: Bool,
         reason: String = "Protect Dern keys on this device"
     ) async throws -> StagedDeviceKey {
+        if requireCurrentBiometry && !strongBiometryAvailable {
+            throw SecureEnclaveError.biometryUnavailable(
+                "Enable Face ID or Touch ID before requiring current biometry."
+            )
+        }
         let context = LAContext()
         context.localizedReason = reason
         var authError: NSError?
-        let useBiometryCurrentSet = requireCurrentBiometry && strongBiometryAvailable
+        let useBiometryCurrentSet = requireCurrentBiometry
         let policy: LAPolicy = useBiometryCurrentSet
             ? .deviceOwnerAuthenticationWithBiometrics
             : .deviceOwnerAuthentication
@@ -258,6 +266,7 @@ public final class SecureEnclaveVault: DeviceKeySealing, @unchecked Sendable {
 
             return StagedDeviceKey(
                 keyData: rawKey,
+                biometryCurrentSetOnly: useBiometryCurrentSet,
                 onCommit: { [self] in
                     try Self.saveEnvelopeToKeychain(encoded, accessGroup: group)
                     if self.fileManager.fileExists(atPath: targetURL.path) {
