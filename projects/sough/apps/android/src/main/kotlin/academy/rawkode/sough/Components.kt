@@ -68,6 +68,8 @@ internal fun ItemRow(
         verticalAlignment = Alignment.Top) {
         Box(Modifier.padding(top = 7.dp).size(8.dp).clip(CircleShape)
             .background(if (unread) MaterialTheme.colorScheme.primary else Color.Transparent))
+        Spacer(Modifier.width(10.dp))
+        Artwork(artworkUrl, audio)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(feed, style = MaterialTheme.typography.labelMedium,
@@ -86,11 +88,9 @@ internal fun ItemRow(
                 Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Spacer(Modifier.width(12.dp))
-        Artwork(artworkUrl, audio)
         trailing?.let { Spacer(Modifier.width(4.dp)); it() }
     }
-    HorizontalDivider(Modifier.padding(start = 36.dp), color = MaterialTheme.colorScheme.outlineVariant)
+    HorizontalDivider(Modifier.padding(start = 34.dp), color = MaterialTheme.colorScheme.outlineVariant)
     }
 }
 
