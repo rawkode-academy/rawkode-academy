@@ -126,6 +126,7 @@ _permissionNames: {
 	secretsStoreRead: "Secrets Store Read"
 	d1Read: "D1 Read"
 	workersScriptsRead: "Workers Scripts Read"
+	turnstileSitesRead: "Turnstile Sites Read"
 }
 
 // Permission group IDs by name, read from Cloudflare.
@@ -656,7 +657,7 @@ infrastructure: {
 		}
 
 		// What plans read Cloudflare with: every zone's records and settings,
-		// the zones' redirect rulesets, Worker scripts (the DNS stack manages some), and the collector's analytics lake. R2 read is account-wide, so a
+		// the zones' redirect rulesets, Worker scripts (the DNS stack manages some), Turnstile widgets (the website's enquiry form), and the collector's analytics lake. R2 read is account-wide, so a
 		// plan can read every bucket's objects, the analytics events included.
 		read_only_token: account_token.#Resource & {
 			configuration: {
@@ -680,6 +681,7 @@ infrastructure: {
 						{id: _permissions.secretsStoreRead},
 						{id: _permissions.d1Read},
 						{id: _permissions.workersScriptsRead},
+						{id: _permissions.turnstileSitesRead},
 					]
 				}]
 			}
