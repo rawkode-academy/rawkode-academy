@@ -1,0 +1,47 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"compatibility_date": "2025-04-05",
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_id": "83625427-47af-40ea-907e-d6682a93036a",
+			"database_name": "achievements",
+			"migrations_dir": "../data-model/migrations"
+		}
+	],
+	"keep_vars": false,
+	"minify": true,
+	"name": "platform-achievements-read-model",
+	"main": "./main.ts",
+	"services": [
+		{
+			"binding": "ANALYTICS",
+			"service": "rawkode-tools-observability-collector"
+		}
+	],
+	"workers_dev": true,
+	"placement": {
+		"mode": "smart"
+	},
+	"observability": {
+		"enabled": true,
+		"head_sampling_rate": 1,
+		"traces": {
+			"enabled": true,
+			"destinations": [
+				"grafana-traces"
+			]
+		},
+		"logs": {
+			"enabled": true,
+			"invocation_logs": true,
+			"head_sampling_rate": 1,
+			"destinations": [
+				"grafana-logs"
+			]
+		}
+	}
+}

@@ -15,8 +15,9 @@ node_modules/
 # BEGIN cuenv codegen
 README.md
 biome.json
+cloudflare.config.ts
+data-model/wrangler.jsonc
 drizzle.config.ts
-http/wrangler.jsonc
 package.json
 tsconfig.json
 # END cuenv codegen

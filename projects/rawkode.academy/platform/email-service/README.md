@@ -13,17 +13,17 @@ This service includes: http
 bun install
 
 # Run development server (read-model)
-bunx wrangler dev --config ./read-model/wrangler.jsonc
+bun x cf dev -m read-model
 
 # Generate database migrations
 bunx drizzle-kit generate
 
 # Apply migrations
-bunx wrangler d1 migrations apply DB --config ./read-model/wrangler.jsonc
+bun x wrangler d1 migrations apply DB --local --config ./data-model/wrangler.jsonc
 ```
 
 ## Deployment
 
 ```bash
-bunx wrangler deploy --config ./read-model/wrangler.jsonc
+bun x cf deploy -m read-model
 ```

@@ -1,0 +1,47 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"compatibility_date": "2025-04-05",
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_id": "e1527293-b2d5-4c7f-8d23-5e8bac24f206",
+			"database_name": "platform-supporters",
+			"migrations_dir": "../data-model/migrations"
+		}
+	],
+	"keep_vars": false,
+	"minify": true,
+	"name": "platform-supporters-read-model",
+	"main": "./main.ts",
+	"services": [
+		{
+			"binding": "ANALYTICS",
+			"service": "rawkode-tools-observability-collector"
+		}
+	],
+	"workers_dev": true,
+	"placement": {
+		"mode": "smart"
+	},
+	"observability": {
+		"enabled": true,
+		"head_sampling_rate": 1,
+		"traces": {
+			"enabled": true,
+			"destinations": [
+				"grafana-traces"
+			]
+		},
+		"logs": {
+			"enabled": true,
+			"invocation_logs": true,
+			"head_sampling_rate": 1,
+			"destinations": [
+				"grafana-logs"
+			]
+		}
+	}
+}

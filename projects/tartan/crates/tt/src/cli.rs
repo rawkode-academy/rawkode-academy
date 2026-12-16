@@ -40,8 +40,6 @@ pub enum Command {
     Token(TokenArgs),
     /// Manage the forge's groups and repositories.
     Repo(RepoArgs),
-    /// Serve this repository's tools over Model Context Protocol (stdio, read-only by default).
-    Mcp(McpArgs),
     /// Read a resumable page of events as JSON.
     Events(EventsArgs),
     /// Resolve and verify ATProto identities.
@@ -60,24 +58,12 @@ pub struct Target {
     /// The forge's origin (default: TT_FORGE, then the default forge).
     #[arg(long)]
     pub forge: Option<String>,
-    /// Scope extension discovery and calls to this stable cuenv project name.
+    /// Read the events of this stable cuenv project's extension installation.
     #[arg(long)]
     pub project: Option<String>,
     /// Read a Tartan access token from this environment variable. Otherwise use public access.
     #[arg(long, value_name = "VARIABLE")]
     pub token_env: Option<String>,
-}
-
-/// `tt mcp` options.
-#[derive(Debug, Args)]
-pub struct McpArgs {
-    /// Repository, forge, project and caller.
-    #[command(flatten)]
-    pub target: Target,
-    /// Permit one mutating tool, for example issues.tartan.rawkode.academy/comment.
-    /// Repeat for multiple tools. The token must independently have permission.
-    #[arg(long, value_name = "EXTENSION/TOOL", requires = "token_env")]
-    pub allow_write: Vec<String>,
 }
 
 /// `tt events` options.
@@ -468,8 +454,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "login", "logout", "status", "token", "repo", "mcp", "events", "identity", "sign",
-                "admin"
+                "login", "logout", "status", "token", "repo", "events", "identity", "sign", "admin"
             ]
         );
     }

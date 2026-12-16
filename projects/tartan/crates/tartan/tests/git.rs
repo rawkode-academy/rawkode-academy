@@ -185,101 +185,66 @@ async fn api(http: &reqwest::Client, base: &str, path: &str, body: Value) -> Val
     body
 }
 
-/// The real CLI, Git storage and gateway must agree on the shapes of the context,
+/// Git storage and the gateway must agree on the shapes the hosted MCP server reads: context,
 /// event cursor, project index, tool catalogue and tree-only impact result.
 async fn agent_reads_private_repository(base: &str, sha: &str) {
-    use tokio::io::AsyncWriteExt as _;
-
-    let home = tempfile::tempdir().expect("agent home");
-    let mut agent = Command::new(common::tt::tt_binary())
-        .env_clear()
-        .env("HOME", home.path())
-        .env("TARTAN_TOKEN", token())
-        .args([
-            "mcp",
-            "acme/platform/api",
-            "--forge",
-            base,
-            "--token-env",
-            "TARTAN_TOKEN",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start MCP server");
-    let mut stdin = agent.stdin.take().expect("stdin");
-    let mut frames = vec![
-        ("initialize", json!({"protocolVersion":"2025-11-25"})),
-        ("tools/list", json!({})),
-    ];
-    for (name, arguments) in [
-        ("tartan_context", json!({})),
-        ("tartan_projects", json!({})),
-        ("tartan_impact", json!({"sha":sha})),
-        ("tartan_events", json!({"latest":true,"limit":3})),
-    ] {
-        frames.push(("tools/call", json!({"name":name,"arguments":arguments})));
-    }
-    for (id, (method, params)) in frames.into_iter().enumerate() {
-        let rpc = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        stdin
-            .write_all(format!("{rpc}\n").as_bytes())
-            .await
-            .expect("MCP request");
-    }
-    drop(stdin);
-    let output = tokio::time::timeout(DEADLINE, agent.wait_with_output())
+    let http = reqwest::Client::new();
+    let get = async |resource: &str| -> Value {
+        let path = format!("/-/api/tree/acme/platform/api/-/{resource}");
+        let response = tokio::time::timeout(
+            DEADLINE,
+            http.get(format!("{base}{path}"))
+                .bearer_auth(token())
+                .send(),
+        )
         .await
-        .expect("MCP response")
-        .expect("exit");
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout).expect("UTF-8");
-    assert!(!text.contains(token()));
-    let replies: Vec<Value> = text
-        .lines()
-        .map(|s| serde_json::from_str(s).expect("JSON-RPC"))
-        .collect();
-    assert_eq!(replies.len(), 6, "{text}");
-    for (id, reply) in replies.iter().enumerate() {
-        assert_eq!(reply["id"], id);
-        assert!(
-            reply.get("error").is_none() && reply["result"]["isError"] != true,
-            "{reply}"
-        );
-    }
-    let catalogue = replies[1]["result"]["tools"].to_string();
+        .expect("gateway answers in time")
+        .expect("gateway answers");
+        let status = response.status();
+        let body: Value = response.json().await.expect("json");
+        assert!(status.is_success(), "{path}: {status} {body}");
+        body
+    };
+    let refs = get("code/refs").await;
+    let status = get("config/status").await;
+    let head = refs["head"]["sha"].as_str().expect("HEAD sha");
+    assert_eq!(status["applied"]["commit"], head, "{status}");
+    assert_eq!(status["projects"]["commit"], head, "{status}");
+    assert_eq!(status["projects"]["state"], "ready", "{status}");
+    assert!(get("extensions").await.is_array());
+    let tools = get("tools").await;
     assert!(
-        catalogue.contains("issues.tartan.rawkode.academy/list"),
-        "{catalogue}"
+        tools
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| {
+                tool["extension"] == "issues.tartan.rawkode.academy"
+                    && tool["name"] == "list"
+                    && tool["access"] == "read"
+                    && tool["pin"].is_string()
+                    && tool["input"]["type"] == "object"
+            })),
+        "{tools}"
     );
-    assert!(!catalogue.contains("issues.tartan.rawkode.academy/create"));
-    let answer = |index: usize| &replies[index]["result"]["structuredContent"];
-    assert_eq!(answer(2)["configurationAtHead"], true, "{}", answer(2));
-    assert_eq!(answer(2)["projectsAtHead"], true, "{}", answer(2));
+    let projects = get("projects").await;
+    assert_eq!(projects[0]["name"], "web", "{projects}");
+    let impact = get(&format!("commits/{sha}/impact")).await;
+    assert_eq!(impact["projectMapCommit"], sha);
     assert_eq!(
-        answer(3)["projects"][0]["name"],
-        "web",
-        "projects: {}, impact: {}, events: {}",
-        answer(3),
-        answer(4),
-        answer(5)
-    );
-    assert_eq!(answer(4)["projectMapCommit"], sha);
-    assert_eq!(
-        answer(4)["projects"][0]["files"]["paths"],
+        impact["projects"][0]["files"]["paths"],
         json!(["web/env.cue"])
     );
     assert_eq!(
-        answer(4)["unassigned"]["paths"],
+        impact["unassigned"]["paths"],
         json!(["cue.mod/module.cue", "tartan.cue"])
     );
+    let events = get("events?latest=true&n=3").await;
     assert!(
-        answer(5)["source"]
+        events["source"]
             .as_str()
             .is_some_and(|s| s.starts_with("repo:"))
     );
-    assert_eq!(answer(5)["events"].as_array().map(Vec::len), Some(3));
+    assert_eq!(events["events"].as_array().map(Vec::len), Some(3));
+    assert!(events["after"].is_u64());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -19,11 +19,11 @@ read-model/schema.gql
 # BEGIN cuenv codegen
 README.md
 biome.json
+cloudflare.config.ts
+data-model/wrangler.jsonc
 drizzle.config.ts
 package.json
 read-model/main.ts
 read-model/publish.ts
-read-model/wrangler.jsonc
 tsconfig.json
-write-model/wrangler.jsonc
 # END cuenv codegen

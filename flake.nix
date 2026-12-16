@@ -9,6 +9,10 @@
       url = "path:./flakes/bun";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    node = {
+      url = "path:./flakes/node";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     nix = {
       url = "path:./flakes/nix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -19,6 +23,7 @@
     {
       nixpkgs,
       bun,
+      node,
       nix,
       ...
     }:
@@ -39,6 +44,7 @@
               default = pkgs.mkShell {
                 inputsFrom = [
                   bun.devShells.${system}.default
+                  node.devShells.${system}.default
                   nix.devShells.${system}.default
                 ];
               };
