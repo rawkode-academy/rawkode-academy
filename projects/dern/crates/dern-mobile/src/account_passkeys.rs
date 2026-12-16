@@ -187,6 +187,18 @@ impl DernClient {
             .try_lock()
             .map_err(|_| DernError::new("Finish the existing recovery operation first."))
     }
+
+    async fn require_same_unlocked_engine(
+        &self,
+        generation: u64,
+        engine: &Arc<MobileEngine>,
+    ) -> Result<()> {
+        let current = self.engine().await?;
+        if !self.unlocked_since(generation) || !Arc::ptr_eq(engine, &current) {
+            return Err(DernError::new("The active session changed. Please retry."));
+        }
+        Ok(())
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -216,6 +228,7 @@ impl DernClient {
         provider: Arc<dyn RecoveryProvider>,
     ) -> Result<RecoveryPasskeyResult> {
         let _operation = self.claim_recovery()?;
+        let generation = self.lock_generation();
         let engine = self.engine().await?;
         let mut edit = engine.recovery_edit(&settings.rp_id).await?;
         edit.check_revision(&revision)?;
@@ -261,9 +274,8 @@ impl DernClient {
         } else {
             None
         };
-        if !Arc::ptr_eq(&engine, &self.engine().await?) {
-            return Err(DernError::new("The active session changed. Please retry."));
-        }
+        self.require_same_unlocked_engine(generation, &engine)
+            .await?;
         let failed_vaults = match (target, new) {
             (Some(id), replacement) => unrotated_vaults(
                 engine
@@ -290,9 +302,12 @@ impl DernClient {
         provider: Arc<dyn RecoveryProvider>,
     ) -> Result<crate::RevokeDeviceResult> {
         let _operation = self.claim_recovery()?;
+        let generation = self.lock_generation();
         let engine = self.engine().await?;
         let challenge = settings.challenge(&engine.identity().did)?;
         let (assertion, _, output) = request(provider, &settings, &challenge, false).await?;
+        self.require_same_unlocked_engine(generation, &engine)
+            .await?;
         let keys = engine
             .authorise_passkey(Proof {
                 challenge,
@@ -316,14 +331,19 @@ impl DernClient {
             return Err(DernError::new("invalid credential count"));
         }
         let _operation = self.claim_recovery()?;
+        let generation = self.lock_generation();
         let engine = self.engine().await?;
         let challenge = || settings.challenge(&engine.identity().did);
         let c = challenge()?;
         let (assertion, _, output) = request(provider.clone(), &settings, &c, false).await?;
+        self.require_same_unlocked_engine(generation, &engine)
+            .await?;
         let mut factors = Vec::new();
         for _ in 0..count {
             let next = challenge()?;
             let (a, key, prf) = request(provider.clone(), &settings, &next, true).await?;
+            self.require_same_unlocked_engine(generation, &engine)
+                .await?;
             factors.push(next.finish(&key, &a, prf)?);
         }
         let outcome = engine

@@ -196,10 +196,10 @@ object DernClipboard {
      * when the clipboard refuses, so Rust keeps its record and retries.
      */
     fun clearForSink(context: Context) {
-        forgetSecretClip(context.applicationContext)
         val clipboard = context.getSystemService(ClipboardManager::class.java)
             ?: throw IllegalStateException("no clipboard service")
         clipboard.clearPrimaryClip()
+        forgetSecretClip(context.applicationContext)
     }
 
     /** Forgets the live secret clip's digest, timer and alarm without touching the clipboard. */

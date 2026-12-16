@@ -958,3 +958,31 @@ async fn override_records_stay_with_their_account_and_go_on_every_lock() {
         client.lock().await;
     }
 }
+
+#[tokio::test]
+async fn a_lock_mid_passkey_ceremony_refuses_to_return_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = enrolled(dir.path()).await;
+    let client = DernClient::with_session(home_of(&dir), app()).await;
+    client.unlock(key()).await.unwrap();
+
+    lock_in_flight(&client);
+    let created = client
+        .create_passkey(dern_mobile::PasskeyCreateParams {
+            vault,
+            rp_id: "example.com".into(),
+            rp_name: None,
+            origin: "https://example.com".into(),
+            user_handle_b64: dern_core::encoding::b64(b"alice"),
+            user_name: "alice".into(),
+            user_display_name: None,
+            challenge_b64: dern_core::encoding::b64(b"challenge"),
+            pub_key_cred_params: vec![-7],
+            exclude_credentials_b64: Vec::new(),
+            item_name: Some("passkey".into()),
+            attach_to_login: None,
+            user_verified: false,
+        })
+        .await;
+    assert_eq!(created.unwrap_err().to_string(), "Dern is locked");
+}

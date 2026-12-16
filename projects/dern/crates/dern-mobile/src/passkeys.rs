@@ -201,8 +201,13 @@ impl DernClient {
         &self,
         params: PasskeyCreateParams,
     ) -> Result<PasskeyCreatedResult> {
-        let engine = self.engine().await?;
-        create_passkey_with(engine.as_ref(), params).await
+        let started = self.lock_generation.start();
+        let res = async {
+            let engine = self.passkey_engine_since(started).await?;
+            create_passkey_with(engine.as_ref(), params).await
+        }
+        .await;
+        self.release(started, res).await
     }
 
     /// Lists stored passkeys across all readable cached/known vaults (or a
@@ -224,8 +229,13 @@ impl DernClient {
         &self,
         params: PasskeyAssertionParams,
     ) -> Result<PasskeyAssertionResult> {
-        let engine = self.engine().await?;
-        assert_passkey_with(engine.as_ref(), params, true).await
+        let started = self.lock_generation.start();
+        let res = async {
+            let engine = self.passkey_engine_since(started).await?;
+            assert_passkey_with(engine.as_ref(), params, true).await
+        }
+        .await;
+        self.release(started, res).await
     }
 
     /// Exports passkey credentials from `vault` (or all vaults when `None`) as
@@ -284,15 +294,19 @@ impl DernClient {
     /// the call rather than quietly asserting without verification.
     pub async fn assert_passkey_with_presence(
         &self,
-        params: PasskeyAssertionParams,
+        mut params: PasskeyAssertionParams,
         presence_signature: Option<Vec<u8>>,
     ) -> Result<PasskeyAssertionResult> {
-        let mut params = params;
-        params.user_verified = self
-            .assertion_user_verified(params.client_data_hash_b64.as_deref(), presence_signature)
-            .await?;
-        let engine = self.engine().await?;
-        assert_passkey_with(engine.as_ref(), params, true).await
+        let started = self.lock_generation.start();
+        let res = async {
+            params.user_verified = self
+                .assertion_user_verified(params.client_data_hash_b64.as_deref(), presence_signature)
+                .await?;
+            let engine = self.passkey_engine_since(started).await?;
+            assert_passkey_with(engine.as_ref(), params, true).await
+        }
+        .await;
+        self.release(started, res).await
     }
 
     /// Imports passkey credentials from a FIDO Alliance CXF JSON document into
@@ -366,6 +380,20 @@ async fn delete_passkey_in<N: Network, T: TrustStore, C: Clock>(
 }
 
 impl DernClient {
+    async fn passkey_engine_since(
+        &self,
+        started: dern_session::Guard,
+    ) -> Result<std::sync::Arc<crate::MobileEngine>> {
+        if !self.unlocked_since(started.value()) {
+            return Err(crate::locked());
+        }
+        let engine = self.engine().await?;
+        if !self.unlocked_since(started.value()) {
+            return Err(crate::locked());
+        }
+        Ok(engine)
+    }
+
     /// Refuses a user-verified flag on the client's word (S14) once the
     /// keyring holds a presence key: on such a device a verified user is
     /// one the presence key's signature vouches for, so a key that cannot
@@ -529,10 +557,16 @@ impl DernClient {
         mut params: PasskeyCreateParams,
         caller: CallerInfo,
     ) -> Result<PasskeyCreatedResult> {
-        self.refuse_unproven_user_verification(params.user_verified)
-            .await?;
-        params.origin = caller_origin(&params.rp_id, caller).await?;
-        self.create_passkey(params).await
+        let started = self.lock_generation.start();
+        let res = async {
+            self.refuse_unproven_user_verification(params.user_verified)
+                .await?;
+            params.origin = caller_origin(&params.rp_id, caller).await?;
+            let engine = self.passkey_engine_since(started).await?;
+            create_passkey_with(engine.as_ref(), params).await
+        }
+        .await;
+        self.release(started, res).await
     }
 
     /// [`DernClient::assert_passkey`] for `caller`: the origin is derived
@@ -547,10 +581,16 @@ impl DernClient {
         mut params: PasskeyAssertionParams,
         caller: CallerInfo,
     ) -> Result<PasskeyAssertionResult> {
-        self.refuse_unproven_user_verification(params.user_verified)
-            .await?;
-        params.origin = caller_origin(&params.rp_id, caller).await?;
-        self.assert_passkey(params).await
+        let started = self.lock_generation.start();
+        let res = async {
+            self.refuse_unproven_user_verification(params.user_verified)
+                .await?;
+            params.origin = caller_origin(&params.rp_id, caller).await?;
+            let engine = self.passkey_engine_since(started).await?;
+            assert_passkey_with(engine.as_ref(), params, true).await
+        }
+        .await;
+        self.release(started, res).await
     }
 
     /// [`DernClient::create_passkey_for_caller`] with the user-verified flag
@@ -567,11 +607,17 @@ impl DernClient {
         caller: CallerInfo,
         presence_signature: Option<Vec<u8>>,
     ) -> Result<PasskeyCreatedResult> {
-        params.origin = caller_origin(&params.rp_id, caller).await?;
-        params.user_verified = self
-            .registration_user_verified(&params.challenge_b64, presence_signature)
-            .await?;
-        self.create_passkey(params).await
+        let started = self.lock_generation.start();
+        let res = async {
+            params.origin = caller_origin(&params.rp_id, caller).await?;
+            params.user_verified = self
+                .registration_user_verified(&params.challenge_b64, presence_signature)
+                .await?;
+            let engine = self.passkey_engine_since(started).await?;
+            create_passkey_with(engine.as_ref(), params).await
+        }
+        .await;
+        self.release(started, res).await
     }
 
     /// [`DernClient::assert_passkey_for_caller`] with the user-verified flag
@@ -584,11 +630,17 @@ impl DernClient {
         caller: CallerInfo,
         presence_signature: Option<Vec<u8>>,
     ) -> Result<PasskeyAssertionResult> {
-        params.origin = caller_origin(&params.rp_id, caller).await?;
-        params.user_verified = self
-            .assertion_user_verified(params.client_data_hash_b64.as_deref(), presence_signature)
-            .await?;
-        self.assert_passkey(params).await
+        let started = self.lock_generation.start();
+        let res = async {
+            params.origin = caller_origin(&params.rp_id, caller).await?;
+            params.user_verified = self
+                .assertion_user_verified(params.client_data_hash_b64.as_deref(), presence_signature)
+                .await?;
+            let engine = self.passkey_engine_since(started).await?;
+            assert_passkey_with(engine.as_ref(), params, true).await
+        }
+        .await;
+        self.release(started, res).await
     }
 }
 
@@ -696,6 +748,14 @@ pub async fn verify_android_asset_links(
     }
     let normalized_certs = normalize_cert_list(&cert_sha256s)?;
     let origin = android_apk_key_hash_origin(normalized_certs[0].clone())?;
+    if !is_safe_public_host(Some(&rp)) {
+        return Ok(AssetLinksResult {
+            authorized: false,
+            origin,
+            matched_fingerprint: None,
+            reason: Some("assetlinks.json host is not a public domain".to_owned()),
+        });
+    }
     let cache_key = (
         rp.clone(),
         pkg.clone(),
@@ -751,29 +811,37 @@ pub async fn verify_android_asset_links(
 }
 
 async fn fetch_asset_links_body(url: &str) -> std::result::Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(ASSET_LINKS_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 4 {
-                return attempt.error("too many redirects fetching assetlinks.json");
+    let client = dern_atproto::public_http_client()?;
+    let mut current =
+        url::Url::parse(url).map_err(|e| format!("invalid assetlinks URL {url}: {e}"))?;
+    let mut resp = None;
+    for hop in 0..=4 {
+        validate_asset_links_url(&current)?;
+        let candidate = client
+            .get(current.clone())
+            .timeout(ASSET_LINKS_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("failed to fetch {url}: {e}"))?;
+        validate_asset_links_url(candidate.url())?;
+        if candidate.status().is_redirection() {
+            if hop == 4 {
+                return Err("too many redirects fetching assetlinks.json".into());
             }
-            let next = attempt.url();
-            if next.scheme() != "https" || !is_safe_public_host(next.host_str()) {
-                return attempt.error("disallowed redirect target for assetlinks.json");
-            }
-            attempt.follow()
-        }))
-        .build()
-        .map_err(|e| format!("building HTTP client for assetlinks: {e}"))?;
-
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("failed to fetch {url}: {e}"))?;
-    if resp.url().scheme() != "https" || !is_safe_public_host(resp.url().host_str()) {
-        return Err("assetlinks.json resolved to an untrusted origin".into());
+            let location = candidate
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "redirect missing Location header for assetlinks.json".to_owned())?;
+            current = current
+                .join(location)
+                .map_err(|e| format!("invalid redirect target for assetlinks.json: {e}"))?;
+            continue;
+        }
+        resp = Some(candidate);
+        break;
     }
+    let mut resp = resp.ok_or_else(|| "too many redirects fetching assetlinks.json".to_owned())?;
     if !resp.status().is_success() {
         return Err(format!("{url} returned HTTP {}", resp.status().as_u16()));
     }
@@ -785,7 +853,6 @@ async fn fetch_asset_links_body(url: &str) -> std::result::Result<String, String
     }
     // Read chunk by chunk so a body with no Content-Length is cut off at
     // the limit rather than buffered whole.
-    let mut resp = resp;
     let mut body = Vec::new();
     while let Some(chunk) = resp
         .chunk()
@@ -798,6 +865,17 @@ async fn fetch_asset_links_body(url: &str) -> std::result::Result<String, String
         return Err("assetlinks.json is not valid UTF-8".into());
     };
     Ok(json_str.to_owned())
+}
+
+fn validate_asset_links_url(url: &url::Url) -> std::result::Result<(), String> {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !is_safe_public_host(url.host_str())
+    {
+        return Err("assetlinks.json resolved to an untrusted origin".into());
+    }
+    Ok(())
 }
 
 /// Appends `chunk` to `body`, or fails without copying it when `body` would
@@ -847,13 +925,25 @@ fn is_safe_public_host(host: Option<&str>) -> bool {
     };
     let lower = h.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost"
-        || lower.ends_with(".localhost")
+        || lower == "metadata"
+        || lower == "metadata.google.internal"
+        || [
+            ".localhost",
+            ".local",
+            ".internal",
+            ".lan",
+            ".home",
+            ".arpa",
+            ".onion",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
         || lower.parse::<IpAddr>().is_ok()
         || (lower.starts_with('[') && lower.ends_with(']'))
     {
         return false;
     }
-    psl::domain_str(&lower).is_some()
+    psl::domain(lower.as_bytes()).is_some_and(|domain| domain.suffix().is_known())
 }
 
 fn normalize_sha256_hex(raw: &str) -> Option<String> {
@@ -1773,5 +1863,47 @@ mod tests {
         let full = vec![b'x'; ASSET_LINKS_MAX_BYTES];
         append_within_limit(&mut exact, &full, ASSET_LINKS_MAX_BYTES).unwrap();
         assert!(append_within_limit(&mut exact, b"x", ASSET_LINKS_MAX_BYTES).is_err());
+    }
+
+    #[test]
+    fn asset_links_rejects_local_internal_metadata_and_userinfo_urls() {
+        for bad in [
+            "localhost",
+            "app.localhost",
+            "printer.local",
+            "metadata.google.internal",
+            "service.internal",
+            "router.lan",
+            "nas.home",
+            "10.0.0.1.in-addr.arpa",
+            "example.onion",
+            "127.0.0.1",
+            "169.254.169.254",
+            "[::1]",
+            "corp.intranet",
+        ] {
+            assert!(!is_safe_public_host(Some(bad)), "should reject {bad}");
+        }
+        assert!(is_safe_public_host(Some("example.com")));
+        assert!(is_safe_public_host(Some("login.example.co.uk")));
+        assert!(
+            validate_asset_links_url(
+                &url::Url::parse("https://user:pass@example.com/.well-known/assetlinks.json")
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            validate_asset_links_url(
+                &url::Url::parse("http://example.com/.well-known/assetlinks.json").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            validate_asset_links_url(
+                &url::Url::parse("https://example.com/.well-known/assetlinks.json").unwrap()
+            )
+            .is_ok()
+        );
     }
 }

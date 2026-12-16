@@ -1108,3 +1108,44 @@ async fn an_enrolled_presence_key_refuses_user_verification_on_the_apps_word() {
         .unwrap_err();
     assert!(!error.to_string().contains("presence key"), "{error}");
 }
+
+#[tokio::test]
+async fn session_client_refuses_unreauthenticated_legacy_sensitive_entrypoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = PresenceSigner::new(3);
+    let (client, vault) = unlocked_with_presence(&dir, &signer).await;
+
+    refused_as_reauth(
+        &client
+            .confirm_account(DID.into(), "ab".repeat(32))
+            .await
+            .unwrap_err(),
+    );
+    refused_as_reauth(
+        &client
+            .share_vault(vault.clone(), SECOND_DID.into(), "owner".into(), None)
+            .await
+            .unwrap_err(),
+    );
+    refused_as_reauth(
+        &client
+            .share_item(
+                vault,
+                "Bank".into(),
+                SECOND_DID.into(),
+                "owner".into(),
+                None,
+            )
+            .await
+            .unwrap_err(),
+    );
+    refused_as_reauth(
+        &client
+            .add_device(None, Arc::new(NoSponsor))
+            .await
+            .unwrap_err(),
+    );
+    refused_as_reauth(&client.run_watchtower(true, false).await.unwrap_err());
+    // Session clients must audit via run_watchtower_audit instead.
+    assert!(client.run_watchtower_audit(false).await.is_ok());
+}

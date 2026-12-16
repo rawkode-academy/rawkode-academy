@@ -21,7 +21,7 @@ class RepositoryEpochGuardTest {
         "item", "saveItem", "restoreItemVersion", "itemHistory", "itemVersionDiff", "downloadAttachment",
         "generateSecret", "generateSshKey", "generatorHistory", "totpNow", "validateTotpSecret", "exportPlaintext",
         "exportPasskeysCxf", "exportDernBackup", "websiteIcon", "vaultConflicts", "splitRecoveryShares",
-        "recoverSecretFromShares", "qrMatrix",
+        "recoverSecretFromShares", "qrMatrix", "createPasskey",
     )
 
     @Test

@@ -34,6 +34,7 @@ pub fn import_firefox_csv(csv_data: &str) -> Result<ImportBatch> {
 
 /// Auto-detects the browser CSV dialect from headers and imports the rows.
 pub fn import_browser_csv(csv_data: &str) -> Result<ImportBatch> {
+    crate::model::ImportLimits::default().check_metadata_len(csv_data.len(), "browser CSV")?;
     let cleaned = csv_data.strip_prefix('\u{feff}').unwrap_or(csv_data);
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
@@ -59,6 +60,8 @@ pub fn import_browser_csv(csv_data: &str) -> Result<ImportBatch> {
 }
 
 fn parse_generic_browser_csv(csv_data: &str, source: ImportSource) -> Result<ImportBatch> {
+    let limits = crate::model::ImportLimits::default();
+    limits.check_metadata_len(csv_data.len(), "browser CSV")?;
     let cleaned = csv_data.strip_prefix('\u{feff}').unwrap_or(csv_data);
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
@@ -79,6 +82,7 @@ fn parse_generic_browser_csv(csv_data: &str, source: ImportSource) -> Result<Imp
     let login_kind = ItemType::parse("#Login")?;
 
     for (idx, record) in reader.records().enumerate() {
+        limits.check_entry_count(idx + 1, "browser CSV rows")?;
         let row = record.map_err(|e| ImportError::malformed("browser CSV row", e))?;
         let item = parse_browser_csv_row(
             idx,
@@ -215,5 +219,20 @@ fn derive_name_from_url_or_user(url: Option<&str>, user: Option<&str>, idx: usiz
         (Some(h), None) => h,
         (None, Some(u)) => u.to_owned(),
         (None, None) => format!("Browser Login {}", idx + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn browser_csv_rejects_rows_exceeding_entry_limit() {
+        let mut csv = String::from("name,url,username,password,note\n");
+        for i in 0..=crate::model::ImportLimits::default().max_archive_entries {
+            writeln!(csv, "Site {i},https://example.com,u,p,").unwrap();
+        }
+        assert!(import_chrome_csv(&csv).is_err());
     }
 }

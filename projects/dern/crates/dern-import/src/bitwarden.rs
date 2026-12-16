@@ -281,6 +281,8 @@ impl Drop for BwField {
 
 /// Imports an unencrypted Bitwarden or Vaultwarden JSON export.
 pub fn import_bitwarden_json(json_str: &str) -> Result<ImportBatch> {
+    let limits = crate::model::ImportLimits::default();
+    limits.check_metadata_len(json_str.len(), "Bitwarden JSON")?;
     let export: BwExport =
         serde_json::from_str(json_str).map_err(|e| ImportError::malformed("Bitwarden JSON", e))?;
     if export.encrypted {
@@ -288,6 +290,7 @@ pub fn import_bitwarden_json(json_str: &str) -> Result<ImportBatch> {
             "encrypted Bitwarden JSON exports require an unencrypted JSON export".into(),
         ));
     }
+    limits.check_entry_count(export.items.len(), "Bitwarden JSON items")?;
 
     let folders: HashMap<String, String> = export
         .folders
@@ -781,6 +784,8 @@ fn insert_bw_opt(
 
 /// Imports a Bitwarden / Vaultwarden CSV export.
 pub fn import_bitwarden_csv(csv_data: &str) -> Result<ImportBatch> {
+    let limits = crate::model::ImportLimits::default();
+    limits.check_metadata_len(csv_data.len(), "Bitwarden CSV")?;
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(csv_data.as_bytes());
@@ -793,6 +798,7 @@ pub fn import_bitwarden_csv(csv_data: &str) -> Result<ImportBatch> {
 
     let mut batch = ImportBatch::new(ImportSource::BitwardenCsv);
     for (idx, record) in reader.records().enumerate() {
+        limits.check_entry_count(idx + 1, "Bitwarden CSV rows")?;
         let row = record.map_err(|e| ImportError::malformed("Bitwarden CSV row", e))?;
         let col = |name: &str| -> Option<String> {
             headers

@@ -338,13 +338,18 @@ impl DernClient {
 
     /// Lists multi-writer competing branches for items in `vault`.
     pub async fn vault_conflicts(&self, vault: String) -> Result<Vec<VaultConflictEntry>> {
-        let engine = self.engine().await?;
-        let vref = VaultRef::parse(&vault)?;
-        let conflicts = engine.list_conflicts(&vref).await?;
-        Ok(conflicts
-            .iter()
-            .map(|c| summarize_vault_conflict(&vref, c))
-            .collect())
+        let started = self.lock_generation.start();
+        let res = async {
+            let engine = self.engine().await?;
+            let vref = VaultRef::parse(&vault)?;
+            let conflicts = engine.list_conflicts(&vref).await?;
+            Ok(conflicts
+                .iter()
+                .map(|c| summarize_vault_conflict(&vref, c))
+                .collect())
+        }
+        .await;
+        self.release(started, res).await
     }
 
     /// Resolves a vault item's concurrent conflict by promoting the branch
@@ -409,6 +414,7 @@ fn branch_of(v: &ViewItem, is_winner: bool) -> ConflictBranch {
             .plaintext
             .fields
             .iter()
+            .filter(|(k, _)| !dern_session::fields::is_unrevealable(v.plaintext.kind.as_str(), k))
             .map(|(k, val)| ItemField {
                 key: k.clone(),
                 value: val.clone(),
@@ -445,4 +451,44 @@ fn decode_hex_32(raw: &str) -> Result<[u8; 32]> {
             .map_err(|e| DernError::new(format!("invalid hex digest: {e}")))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dern_core::encoding::Bytes;
+    use dern_core::item::{ItemPlaintext, ItemType};
+    use dern_core::keys::DeviceKeys;
+    use dern_core::records::{AuthorRef, ItemRecord};
+
+    #[test]
+    fn branch_of_strips_unrevealable_passkey_private_key() {
+        let mut pt = ItemPlaintext::new("site", ItemType::parse("#Passkey").unwrap());
+        pt.fields
+            .insert("privateKey".into(), "pkcs8-secret-material".into());
+        pt.fields.insert("rpId".into(), "example.com".into());
+        let dev = DeviceKeys::generate();
+        let vi = ViewItem {
+            record: ItemRecord {
+                ty: "academy.rawkode.dern.item".into(),
+                vault: "at:space/did:plc:alice/academy.rawkode.dern.vault/v1".into(),
+                item_id: "item-1".into(),
+                version: 1,
+                prev: None,
+                created_at: None,
+                author: AuthorRef {
+                    did: "did:plc:alice".into(),
+                    device: dev.id(),
+                },
+                epoch: 0,
+                nonce: Bytes(vec![0; 24]),
+                ct: Bytes(Vec::new()),
+                sig: Bytes(Vec::new()),
+            },
+            plaintext: pt,
+        };
+        let branch = branch_of(&vi, true);
+        assert_eq!(branch.fields.len(), 1);
+        assert_eq!(branch.fields[0].key, "rpId");
+    }
 }
