@@ -156,3 +156,41 @@ internal fun ArticleHeader(feed: String, title: String) {
         Text(title, style = MaterialTheme.typography.headlineMedium)
     }
 }
+
+/**
+ * Swipe actions for a list row. The row always springs back: the lists reorder
+ * or fade the item themselves once the action lands. A null action disables
+ * that direction.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SwipeRow(
+    start: SwipeAction?, end: SwipeAction?, content: @Composable () -> Unit,
+) {
+    if (start == null && end == null) return content()
+    val state = rememberSwipeToDismissBoxState(confirmValueChange = { value ->
+        when (value) {
+            SwipeToDismissBoxValue.StartToEnd -> start?.run()
+            SwipeToDismissBoxValue.EndToStart -> end?.run()
+            SwipeToDismissBoxValue.Settled -> Unit
+        }
+        false
+    })
+    SwipeToDismissBox(state, enableDismissFromStartToEnd = start != null, enableDismissFromEndToStart = end != null,
+        backgroundContent = {
+            val action = when (state.dismissDirection) {
+                SwipeToDismissBoxValue.StartToEnd -> start
+                SwipeToDismissBoxValue.EndToStart -> end
+                else -> null
+            }
+            if (action != null) Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primaryContainer)
+                .padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = if (state.dismissDirection == SwipeToDismissBoxValue.StartToEnd) Arrangement.Start else Arrangement.End) {
+                Icon(action.icon, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                Spacer(Modifier.width(8.dp))
+                Text(action.label, color = MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.labelLarge)
+            }
+        }) { Surface(color = MaterialTheme.colorScheme.background) { content() } }
+}
+
+internal class SwipeAction(val label: String, val icon: ImageVector, val run: () -> Unit)
