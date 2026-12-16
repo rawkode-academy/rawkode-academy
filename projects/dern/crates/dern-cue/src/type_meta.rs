@@ -85,9 +85,14 @@ pub struct CueTypeMeta {
 #[must_use]
 pub fn parse_types<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<CueTypeMeta> {
     let mut by_name: BTreeMap<String, CueTypeMeta> = BTreeMap::new();
+    let mut embeds_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for src in files {
-        for parsed in parse_file(src) {
+        for (parsed, embeds) in parse_file(src) {
+            embeds_by_name
+                .entry(parsed.name.clone())
+                .or_default()
+                .extend(embeds);
             match by_name.get_mut(&parsed.name) {
                 Some(existing) => {
                     if existing.description.is_none() {
@@ -97,7 +102,17 @@ pub fn parse_types<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<CueTypeM
                     for field in parsed.fields {
                         if let Some(prev) = existing.fields.iter_mut().find(|f| f.key == field.key)
                         {
-                            *prev = field;
+                            prev.required |= field.required;
+                            prev.secret |= field.secret;
+                            prev.multiline |= field.multiline;
+                            prev.derived |= field.derived;
+                            if field.explicit_tier {
+                                prev.tier = field.tier;
+                                prev.explicit_tier = true;
+                            }
+                            if field.hint.is_some() {
+                                prev.hint = field.hint;
+                            }
                         } else {
                             existing.fields.push(field);
                         }
@@ -110,6 +125,28 @@ pub fn parse_types<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<CueTypeM
         }
     }
 
+    // Propagate `open` across embedded definitions (e.g. `#MyEnv: #Env & { ... }`).
+    loop {
+        let mut changed = false;
+        let open_names: std::collections::BTreeSet<String> = by_name
+            .iter()
+            .filter(|(_, m)| m.open)
+            .map(|(n, _)| n.clone())
+            .collect();
+        for (name, embeds) in &embeds_by_name {
+            if embeds.iter().any(|e| open_names.contains(e))
+                && let Some(meta) = by_name.get_mut(name)
+                && !meta.open
+            {
+                meta.open = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     let mut out: Vec<CueTypeMeta> = by_name.into_values().collect();
     out.sort_by(|a, b| match (a.name == "Secret", b.name == "Secret") {
         (true, false) => std::cmp::Ordering::Less,
@@ -119,7 +156,7 @@ pub fn parse_types<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<CueTypeM
     out
 }
 
-fn parse_file(src: &str) -> Vec<CueTypeMeta> {
+fn parse_file(src: &str) -> Vec<(CueTypeMeta, Vec<String>)> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -161,9 +198,9 @@ fn parse_file(src: &str) -> Vec<CueTypeMeta> {
             }
             if at_line_start
                 && b == b'#'
-                && let Some((def, next_i)) = try_parse_definition(src, i, &pending_doc)
+                && let Some((def, embeds, next_i)) = try_parse_definition(src, i, &pending_doc)
             {
-                out.push(def);
+                out.push((def, embeds));
                 pending_doc.clear();
                 i = next_i;
                 at_line_start = false;
@@ -198,7 +235,7 @@ fn try_parse_definition(
     src: &str,
     hash_idx: usize,
     doc_lines: &[String],
-) -> Option<(CueTypeMeta, usize)> {
+) -> Option<(CueTypeMeta, Vec<String>, usize)> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = hash_idx + 1;
@@ -216,13 +253,36 @@ fn try_parse_definition(
     if i >= len || bytes[i] != b':' {
         return None;
     }
-    i += 1;
+    let (fields, embeds, open, next_i) = parse_definition_rhs(src, i + 1);
 
-    // Scan the rest of the definition expression at depth 0 until newline/EOF,
-    // or through matching `{ ... }` struct bodies.
+    let description = if doc_lines.is_empty() {
+        None
+    } else {
+        Some(doc_lines.join(" "))
+    };
+
+    Some((
+        CueTypeMeta {
+            name,
+            description,
+            fields,
+            open,
+        },
+        embeds,
+        next_i,
+    ))
+}
+
+fn parse_definition_rhs(src: &str, mut i: usize) -> (Vec<CueFieldMeta>, Vec<String>, bool, usize) {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+
+    // Scan the rest of the definition expression at depth 0, continuing across
+    // newlines only when no expression token has appeared yet or right after `&`/`|`.
     let mut fields = Vec::new();
+    let mut embeds = Vec::new();
     let mut open = false;
-    let mut saw_brace_body = false;
+    let mut allow_newline = true;
 
     while i < len {
         let b = bytes[i];
@@ -232,20 +292,38 @@ fn try_parse_definition(
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             i = find_line_end(bytes, i + 2);
-            break;
+            if !allow_newline {
+                break;
+            }
+            continue;
         }
         if b == b'\n' || b == b'\r' {
+            if allow_newline {
+                i += 1;
+                continue;
+            }
             break;
+        }
+        if b == b'&' || b == b'|' {
+            allow_newline = true;
+            i += 1;
+            continue;
         }
         if b == b'[' {
             open = true;
+            allow_newline = false;
             i = skip_balanced(bytes, i, b'[', b']');
             continue;
         }
         if b == b'{' {
-            saw_brace_body = true;
+            allow_newline = false;
             let body_end = skip_balanced(bytes, i, b'{', b'}');
-            let body = &src[(i + 1)..body_end.saturating_sub(1).max(i + 1)];
+            let inner_end = if body_end > i + 1 && bytes.get(body_end - 1) == Some(&b'}') {
+                body_end - 1
+            } else {
+                body_end
+            };
+            let body = &src[(i + 1)..inner_end.max(i + 1)];
             let (parsed_fields, body_open) = parse_struct_body(body);
             fields.extend(parsed_fields);
             open |= body_open;
@@ -253,28 +331,29 @@ fn try_parse_definition(
             continue;
         }
         if b == b'"' || b == b'\'' {
+            allow_newline = false;
             i = skip_string(bytes, i);
             continue;
         }
+        if b == b'#'
+            && i + 1 < len
+            && (bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'_')
+        {
+            allow_newline = false;
+            let ref_start = i + 1;
+            let mut j = ref_start;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            embeds.push(src[ref_start..j].to_owned());
+            i = j;
+            continue;
+        }
+        allow_newline = false;
         i += 1;
     }
 
-    let description = if doc_lines.is_empty() {
-        None
-    } else {
-        Some(doc_lines.join(" "))
-    };
-    let _ = saw_brace_body;
-
-    Some((
-        CueTypeMeta {
-            name,
-            description,
-            fields,
-            open,
-        },
-        i,
-    ))
+    (fields, embeds, open, i)
 }
 
 fn parse_struct_body(body: &str) -> (Vec<CueFieldMeta>, bool) {
@@ -361,7 +440,7 @@ fn parse_field_statement(stmt: &str) -> Option<CueFieldMeta> {
 
     let (key, next_i) = if bytes.first() == Some(&b'"') {
         let end = skip_string(bytes, 0);
-        if end < 2 {
+        if end < 2 || bytes.get(end - 1) != Some(&b'"') {
             return None;
         }
         (unescape_basic_string(&stmt[1..(end - 1)]), end)
@@ -614,10 +693,30 @@ fn contains_string_interpolation(expr: &str) -> bool {
         if bytes[i] == b'"' || bytes[i] == b'\'' {
             let end = skip_string(bytes, i);
             let slice = &expr[i..end];
-            if slice.contains("\\(") {
+            if has_cue_interpolation_escape(slice) {
                 return true;
             }
             i = end;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_cue_interpolation_escape(slice: &str) -> bool {
+    let b = slice.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            let mut j = i + 1;
+            while j < b.len() && b[j] == b'#' {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'(' {
+                return true;
+            }
+            i = (i + 2).min(b.len());
             continue;
         }
         i += 1;
@@ -918,5 +1017,45 @@ package vault
         assert!(parsed.iter().any(|t| t.name == "Deep"));
         // Every definition after the deep one is still found.
         assert!(parsed.iter().any(|t| t.name == "After"));
+    }
+
+    #[test]
+    fn additive_merge_raw_interpolation_embedded_open_and_unclosed_utf8_safe() {
+        let base = r"
+#Env: {
+    [string]: string
+}
+#Base: {
+    token: string @dern(secret, secondary)
+    note?: string @dern(multiline)
+}
+";
+        let overlay = r##"
+#Base: {
+    token: string @dern(hint="rotated")
+}
+#MyEnv:
+    #Env & {
+        raw_derived: #"prefix \#(items.foo.token)"#
+    }
+"##;
+        let parsed = parse_types([base, overlay]);
+        let base_meta = parsed.iter().find(|t| t.name == "Base").unwrap();
+        let token = base_meta.fields.iter().find(|f| f.key == "token").unwrap();
+        assert!(token.secret);
+        assert_eq!(token.tier, FieldTier::Secondary);
+        assert_eq!(token.hint.as_deref(), Some("rotated"));
+
+        let my_env = parsed.iter().find(|t| t.name == "MyEnv").unwrap();
+        assert!(my_env.open);
+        let raw_derived = my_env
+            .fields
+            .iter()
+            .find(|f| f.key == "raw_derived")
+            .unwrap();
+        assert!(raw_derived.derived);
+
+        // Unclosed UTF-8 block or quoted field key must not panic.
+        let _ = parse_types(["#Broken: {\n\t\"clé: string\n", "#Broken2: {\n\tx: \"é"]);
     }
 }

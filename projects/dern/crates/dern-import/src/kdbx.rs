@@ -937,13 +937,14 @@ fn decode_hex_32(hex: &str, what: &'static str) -> Result<Zeroizing<[u8; 32]>> {
 
 fn decode_hex_bytes(hex: &str, what: &'static str) -> Result<Vec<u8>> {
     let clean = hex.trim();
-    if !clean.len().is_multiple_of(2) {
-        return Err(ImportError::malformed(what, "odd hex length"));
+    if !clean.len().is_multiple_of(2) || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ImportError::malformed(what, "invalid hex bytes"));
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
-    for i in (0..clean.len()).step_by(2) {
-        let byte = u8::from_str_radix(&clean[i..i + 2], 16)
-            .map_err(|e| ImportError::malformed(what, e))?;
+    for pair in clean.as_bytes().as_chunks::<2>().0 {
+        let pair_str =
+            std::str::from_utf8(pair.as_slice()).map_err(|e| ImportError::malformed(what, e))?;
+        let byte = u8::from_str_radix(pair_str, 16).map_err(|e| ImportError::malformed(what, e))?;
         out.push(byte);
     }
     Ok(out)
@@ -1749,5 +1750,11 @@ mod tests {
         assert!(!dbg.contains("secret-kf"));
         assert!(dbg.contains("has_password: true"));
         assert!(dbg.contains("has_keyfile: true"));
+    }
+
+    #[test]
+    fn decode_hex_bytes_rejects_multibyte_utf8_without_panicking() {
+        let res = decode_hex_bytes("aéb", "test hex");
+        assert!(matches!(res, Err(ImportError::Malformed { .. })));
     }
 }
