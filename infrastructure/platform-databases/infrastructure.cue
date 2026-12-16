@@ -44,6 +44,11 @@ infrastructure: {
 			configuration: {
 				account_id: _account
 				name:       "platform-show-seasons"
+				// The provider (v5.28 to v5.30) plans an update on every run when this is
+				// absent, with file_size, num_tables and version "known after apply"
+				// (cloudflare/terraform-provider-cloudflare#7522, fixed upstream after 5.30.0).
+				// Set it to what the database holds. Drop this once the provider is upgraded.
+				read_replication: mode: "disabled"
 			}
 		}
 	}
