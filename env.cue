@@ -83,7 +83,7 @@ _cuenvBinary?: string
 config: ci: cuenv: {
 	source: "release"
 	if _cuenvBinary == _|_ {
-		version: "0.89.0"
+		version: "0.91.0"
 	}
 	if _cuenvBinary != _|_ {
 		version: _cuenvBinary

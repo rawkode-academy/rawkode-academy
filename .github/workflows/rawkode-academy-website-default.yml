@@ -93,7 +93,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.89.0"
+        cuenv_version="0.91.0"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi
@@ -146,6 +146,8 @@ jobs:
         } >> "$GITHUB_ENV"
       env:
         INFISICAL_MACHINE_IDENTITY_ID: ${{ endsWith(github.workflow, '-infrastructure-apply') && vars.INFISICAL_READ_WRITE_IDENTITY_ID || endsWith(github.workflow, '-infrastructure-plan') && vars.INFISICAL_READ_ONLY_IDENTITY_ID || vars.INFISICAL_MACHINE_IDENTITY_ID }}
+    - name: Install 1Password CLI
+      uses: 1password/install-cli-action@1a3160d5e9de1ae0803eaa08a88746f5ae3daa50
     - name: Install Bun dependencies
       run: cuenv exec -- bun install --frozen-lockfile
     - name: cuenv:contributor:bun.workspace.setup
