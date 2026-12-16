@@ -1,6 +1,6 @@
 ---
 title: OpenSpec
-description: Browse specifications and changes from the repository's default branch.
+description: Browse specifications, changes in flight and design decisions.
 sidebar:
   order: 11
 ---
@@ -10,23 +10,36 @@ Open the **OpenSpec** tab on a repository or project to read specifications. Fil
 | View | Files |
 | --- | --- |
 | Specs | `openspec/specs/<capability>/spec.md` |
-| Changes | `openspec/changes/<change>/`, excluding the archive |
+| Changes | `openspec/changes/<change>/`, excluding the archive, on the default branch and on open branches |
 | Archive | `openspec/changes/archive/<change>/`, newest date prefix first |
+| Decisions | The `### ` headings under `## Decisions` in each change's `design.md`, current and archived |
 
 Paths are relative to the installation. On the Academy monorepo's Tartan project the reader looks under `projects/tartan/openspec/`. A repository installation reads `openspec/` at the repository root.
 
-A change opens its proposal when present. Select a Markdown file such as `design.md` or `tasks.md`, or a delta under `specs/<capability>/spec.md`. Copy the page URL to share a selection. The tab reads one default-branch commit at a time. Reopen it to pick up new commits. A shared selection opens against the latest default branch.
+## Changes in flight
+
+**Changes** also lists a change that a branch adds before it reaches the default branch, marked **Proposed on** with the branch name. Its files are read at that branch's tip, so a proposal can be read while it is under review. The tab checks up to 50 branches and skips branches at the default branch's commit. A change that exists on the default branch is always shown from there.
+
+Each change shows how many items of its `tasks.md` checklist are done, such as `3/7`, beside its name and above its documents.
+
+## Decisions
+
+**Decisions** lists every decision recorded in the changes' `design.md` files, grouped by change, from the default branch. Filter by change or decision name. Selecting a decision opens `design.md` at that heading.
+
+## Reading a change
+
+A change opens its proposal when present. Select a Markdown file such as `design.md` or `tasks.md`, or a delta under `specs/<capability>/spec.md`. Copy the page URL to share a selection. The tab reads one default-branch commit at a time. Reopen it to pick up new commits. A shared selection opens against the latest tip of its branch.
 
 ## Install
 
-The forge and web client must support the `markdownLibrary` UI node. The local development script publishes the module. For other deployments, [build and publish the extension](/extensions/#building-and-publishing) from `extensions/openspec` and include `tartan.rawkode.academy/openspec@v0.1.0` in the deployment's modules.
+The forge and web client must support the `markdownLibrary` UI node. The local development script publishes the module. For other deployments, [build and publish the extension](/extensions/#building-and-publishing) from `extensions/openspec` and include `tartan.rawkode.academy/openspec@v0.2.0` in the deployment's modules.
 
 Add this entry to the repository's [configuration](/configuration/) or the [project configuration](/projects/#configuring-a-project) in the directory that contains `openspec/`.
 
 ```cue
 package tartan
 
-extensions: "openspec.tartan.rawkode.academy": {version: "0.1.0", settings: {}}
+extensions: "openspec.tartan.rawkode.academy": {version: "0.2.0", settings: {}}
 ```
 
 Anyone with repository read access can use the tab. The reader uses the same Git API and Markdown sanitization as the code browser. It makes no edits and requires no OpenSpec CLI or background indexing.

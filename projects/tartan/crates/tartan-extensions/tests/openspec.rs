@@ -72,7 +72,18 @@ async fn openspec_tab_renders_the_repository_layout() -> Result<()> {
     assert_eq!(groups[1]["path"], "openspec/changes");
     assert_eq!(groups[1]["exclude"], "archive");
     assert_eq!(groups[1]["nested"]["index"], "spec.md");
+    assert_eq!(groups[1]["branches"], true);
+    assert_eq!(groups[1]["progress"], "tasks.md");
     assert_eq!(groups[2]["path"], "openspec/changes/archive");
+    assert_eq!(groups[2].get("branches"), None);
+    let outline = &doc["root"]["outline"];
+    assert_eq!(outline["label"], "Decisions");
+    assert_eq!(outline["file"], "design.md");
+    assert_eq!(outline["section"], "Decisions");
+    assert_eq!(
+        outline["from"],
+        serde_json::json!(["openspec/changes", "openspec/changes/archive"])
+    );
 
     context.extra = Some(r#"{"project":{"name":"tartan","root":"projects/tartan"}}"#.into());
     let page = component
@@ -84,6 +95,10 @@ async fn openspec_tab_renders_the_repository_layout() -> Result<()> {
     assert_eq!(groups[1]["path"], "projects/tartan/openspec/changes");
     assert_eq!(
         groups[2]["path"],
+        "projects/tartan/openspec/changes/archive"
+    );
+    assert_eq!(
+        doc["root"]["outline"]["from"][1],
         "projects/tartan/openspec/changes/archive"
     );
     Ok(())

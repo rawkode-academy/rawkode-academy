@@ -31,12 +31,15 @@ impl Extension for OpenSpec {
                 index: "spec.md",
                 ..Default::default()
             },
+            // Changes in flight: on the default branch, and proposed on open branches.
             Collection {
                 label: "Changes",
                 path: &changes,
                 index: "proposal.md",
                 exclude: Some("archive"),
                 nested: Some(("specs", "spec.md")),
+                branches: true,
+                progress: Some("tasks.md"),
                 ..Default::default()
             },
             Collection {
@@ -48,7 +51,19 @@ impl Extension for OpenSpec {
                 ..Default::default()
             },
         ];
-        Ok(ui::doc(ui::markdown_library("OpenSpec", &collections)).to_string())
+        // Every design decision, current and archived, in one list.
+        let decisions = ui::Outline {
+            label: "Decisions",
+            file: "design.md",
+            section: "Decisions",
+            from: &[changes.as_str(), archive.as_str()],
+        };
+        Ok(ui::doc(ui::markdown_library_with_outline(
+            "OpenSpec",
+            &collections,
+            Some(&decisions),
+        ))
+        .to_string())
     }
 }
 

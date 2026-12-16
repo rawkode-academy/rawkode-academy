@@ -99,6 +99,19 @@ export interface MarkdownCollection {
 	nested?: { path: string; index: string };
 	exclude?: string;
 	newestFirst?: boolean;
+	/** Also list folders that open branches add, read at each branch's tip. */
+	branches?: boolean;
+	/** A Markdown checklist in each folder whose done and total items are shown. */
+	progress?: string;
+}
+
+/** An index of the level-3 headings under one section of a file, across collections' folders. */
+export interface MarkdownOutline {
+	label: string;
+	file: string;
+	section: string;
+	/** Paths of the collections to read. */
+	from: string[];
 }
 
 export interface BoardColumn { id: string; title: string; tone?: Tone }
@@ -265,7 +278,7 @@ export type UiNode =
 	| TextareaNode
 	| SelectNode
 	| CheckboxNode
-	| { t: "markdownLibrary"; title: string; collections: MarkdownCollection[] }
+	| { t: "markdownLibrary"; title: string; collections: MarkdownCollection[]; outline?: MarkdownOutline }
 	| BoardNode
 	| PropertyEditorNode
 	| MarkdownEditorNode
