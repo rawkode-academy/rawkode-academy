@@ -77,7 +77,7 @@ async fn openspec_tab_renders_the_repository_layout() -> Result<()> {
     assert_eq!(groups[2]["path"], "openspec/changes/archive");
     assert_eq!(groups[2].get("branches"), None);
     let outline = &doc["root"]["outline"];
-    assert_eq!(outline["label"], "Decisions");
+    assert_eq!(outline["label"], "Design decisions");
     assert_eq!(outline["file"], "design.md");
     assert_eq!(outline["section"], "Decisions");
     assert_eq!(

@@ -15,7 +15,7 @@ test("a reader opens the installed OpenSpec tab and follows a proposed change", 
 	expect(router.currentRoute.value.query.file).toBe("specs/health/spec.md");
 	expect(wrapper.find("aside nav [aria-label='1 of 2 tasks done']").exists()).toBe(true);
 
-	await wrapper.findAll("nav[aria-label=Collections] a").find(a => a.text() === "Decisions")!.trigger("click");
+	await wrapper.findAll("nav[aria-label=Collections] a").find(a => a.text() === "Design decisions")!.trigger("click");
 	await settleUntil(() => wrapper.text().includes("Readiness is a separate endpoint"));
 	await wrapper.findAll("section li a").find(a => a.text() === "Readiness is a separate endpoint")!.trigger("click");
 	await settleUntil(() => wrapper.text().includes("Health stays cheap"));

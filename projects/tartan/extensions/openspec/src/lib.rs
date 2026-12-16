@@ -53,7 +53,7 @@ impl Extension for OpenSpec {
         ];
         // Every design decision, current and archived, in one list.
         let decisions = ui::Outline {
-            label: "Decisions",
+            label: "Design decisions",
             file: "design.md",
             section: "Decisions",
             from: &[changes.as_str(), archive.as_str()],
