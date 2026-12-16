@@ -49,5 +49,9 @@
 		"typescript": "6.0.3",
 		"vitest": "5.1.2",
 		"vue-tsc": "3.4.1"
+	},
+	"overrides": {
+		"@emnapi/core": "2.0.0-beta.3",
+		"@emnapi/runtime": "2.0.0-beta.3"
 	}
 }
