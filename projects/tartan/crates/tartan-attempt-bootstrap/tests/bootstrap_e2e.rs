@@ -47,7 +47,12 @@ fn create_test_bare_repo(root: &Path) -> (PathBuf, String, String) {
 
     run_git(&bare, &["init", "--bare", "-q"]);
     run_git(&work, &["init", "-q", "-b", "main"]);
-    fs::write(work.join(".gitignore"), "cue.mod/gen/\n").expect("gitignore");
+    // Match rawkode-academy monorepo's per-provider `.gitignore` rule (not a blanket `cue.mod/gen/`).
+    fs::write(
+        work.join(".gitignore"),
+        "/cue.mod/gen/registry.terraform.io/hashicorp/random/\n",
+    )
+    .expect("gitignore");
     fs::create_dir_all(work.join("cue.mod")).expect("cue.mod");
     fs::write(
         work.join("cue.mod/module.cue"),
@@ -84,7 +89,8 @@ fn pristine_checkout_sanitized_env_prebaked_gen_and_report_fd_pass() {
     let tmp = TempDir::new().expect("tempdir");
     let (bare, base_sha, head_sha) = create_test_bare_repo(tmp.path());
 
-    // Pre-baked cue.mod/gen directory and offline npm cache directory.
+    // Pre-baked cue.mod/gen directory containing BOTH a gitignored provider (must be restored)
+    // and an unignored provider (must be skipped so git status stays clean).
     let prebaked_gen = tmp.path().join("prebaked-cue-gen");
     fs::create_dir_all(prebaked_gen.join("registry.terraform.io/hashicorp/random"))
         .expect("prebaked dir");
@@ -93,6 +99,13 @@ fn pristine_checkout_sanitized_env_prebaked_gen_and_report_fd_pass() {
         "package random\n",
     )
     .expect("schema file");
+    fs::create_dir_all(prebaked_gen.join("registry.terraform.io/unignored/other"))
+        .expect("unignored dir");
+    fs::write(
+        prebaked_gen.join("registry.terraform.io/unignored/other/schema.cue"),
+        "package other\n",
+    )
+    .expect("unignored schema file");
     let npm_cache = tmp.path().join("npm-cache");
     fs::create_dir_all(&npm_cache).expect("npm cache");
 
@@ -116,10 +129,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Verify HEAD and clean working tree (even with pre-baked cue.mod/gen restored).
+# Verify HEAD and clean working tree (per-provider ignored cue.mod/gen restored, unignored skipped).
 test "$(git rev-parse HEAD)" = "{head_sha}"
 test -z "$(git status --porcelain)"
 test -f "cue.mod/gen/registry.terraform.io/hashicorp/random/schema.cue"
+test ! -e "cue.mod/gen/registry.terraform.io/unignored/other/schema.cue"
 
 # Verify context.json is readable and mode 0444.
 cp "$CTX" "{ctx_copy}"

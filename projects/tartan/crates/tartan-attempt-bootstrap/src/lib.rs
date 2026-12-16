@@ -8,9 +8,9 @@
 //! environment, independently observes the child exit code / signal, caps the report channel at
 //! `1 MiB`, and emits a single structured JSON [`BootstrapEnvelope`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -348,29 +348,34 @@ fn run_attempt_inner(
     *base_sha_resolved = checkout_info.base_sha_resolved;
 
     // 2. Restore optional pre-baked cue.mod/gen (gitignored Terraform provider schemas) only when
-    //    the repository actually has a `cue.mod/` directory and `cue.mod/gen` is gitignored so
-    //    non-CUE repositories never fail `verify_git_clean`.
+    //    the repository has a `cue.mod/` directory, copying strictly those files that `git
+    //    check-ignore -z --stdin` confirms are ignored (handles both blanket `cue.mod/gen/` and
+    //    monorepo per-provider `.gitignore` rules such as
+    //    `/cue.mod/gen/registry.terraform.io/hashicorp/random/`).
     if let Some(gen_src) = &opts.prebaked_cue_gen
         && gen_src.exists()
         && opts.work_dir.join("cue.mod").is_dir()
-        && is_git_ignored(
+    {
+        let gen_dst = opts.work_dir.join("cue.mod").join("gen");
+        let restored = restore_gitignored_cue_gen(
+            gen_src,
+            &gen_dst,
             &opts.git_bin,
             &opts.work_dir,
             &home_dir,
             opts,
-            "cue.mod/gen/probe",
         )
-    {
-        let gen_dst = opts.work_dir.join("cue.mod").join("gen");
-        copy_dir_no_symlinks(gen_src, &gen_dst).with_context(|| {
+        .with_context(|| {
             format!(
                 "restore pre-baked cue.mod/gen from {} to {}",
                 gen_src.display(),
                 gen_dst.display()
             )
         })?;
-        verify_git_clean(&opts.git_bin, &opts.work_dir, &home_dir, opts)
-            .context("verify git status stays clean after restoring cue.mod/gen")?;
+        if restored > 0 {
+            verify_git_clean(&opts.git_bin, &opts.work_dir, &home_dir, opts)
+                .context("verify git status stays clean after restoring cue.mod/gen")?;
+        }
     }
 
     // 3. Write read-only (0444) generic M2 context.json inside control_dir.
@@ -611,22 +616,73 @@ fn verify_git_clean(
     Ok(())
 }
 
-fn is_git_ignored(
+fn git_check_ignored_paths(
     git_bin: &Path,
     work_dir: &Path,
     home_dir: &Path,
     opts: &BootstrapOptions,
-    rel_path: &str,
-) -> bool {
+    rel_paths: &[String],
+) -> Result<HashSet<String>> {
+    if rel_paths.is_empty() {
+        return Ok(HashSet::new());
+    }
     let git_env = build_git_env(opts, home_dir);
-    run_git_status(
-        git_bin,
-        work_dir,
-        &git_env,
-        &["check-ignore", "-q", rel_path],
-    )
-    .map(|out| out.success)
-    .unwrap_or(false)
+    let mut child = Command::new(git_bin)
+        .current_dir(work_dir)
+        .args(["check-ignore", "-z", "--stdin"])
+        .env_clear()
+        .envs(&git_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn git check-ignore -z --stdin")?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("missing stdin on git check-ignore"))?;
+
+    let mut input = Vec::new();
+    for rel in rel_paths {
+        input.extend_from_slice(rel.as_bytes());
+        input.push(0);
+    }
+
+    let write_res = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let res = stdin.write_all(&input);
+            drop(stdin);
+            res
+        });
+        let output = child.wait_with_output();
+        let write_err = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("git check-ignore writer thread panicked")));
+        (write_err, output)
+    });
+
+    write_res.0.context("write paths to git check-ignore")?;
+    let out = write_res.1.context("wait for git check-ignore")?;
+    // git check-ignore exits 0 when one or more paths are ignored, 1 when none are ignored,
+    // and 128 on fatal error.
+    let code = out.status.code().unwrap_or(128);
+    if code != 0 && code != 1 {
+        bail!(
+            "git check-ignore failed (exit {code}): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let mut ignored = HashSet::new();
+    for entry in out.stdout.split(|b| *b == 0) {
+        if !entry.is_empty()
+            && let Ok(text) = std::str::from_utf8(entry)
+        {
+            ignored.insert(text.to_owned());
+        }
+    }
+    Ok(ignored)
 }
 
 struct GitOutput {
@@ -979,33 +1035,78 @@ fn prepare_clean_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
+fn restore_gitignored_cue_gen(
+    src_root: &Path,
+    dst_root: &Path,
+    git_bin: &Path,
+    work_dir: &Path,
+    home_dir: &Path,
+    opts: &BootstrapOptions,
+) -> Result<usize> {
+    let mut files = Vec::new();
+    collect_files_no_symlinks(src_root, src_root, &mut files)?;
+    if files.is_empty() {
+        return Ok(0);
+    }
+
+    let repo_rel_paths: Vec<String> = files
+        .iter()
+        .map(|(_, rel)| format!("cue.mod/gen/{}", rel.to_string_lossy().replace('\\', "/")))
+        .collect();
+    let ignored = git_check_ignored_paths(git_bin, work_dir, home_dir, opts, &repo_rel_paths)?;
+    if ignored.is_empty() {
+        return Ok(0);
+    }
+
+    let mut copied = 0_usize;
+    for ((src_path, rel), repo_rel) in files.iter().zip(&repo_rel_paths) {
+        if !ignored.contains(repo_rel) {
+            continue;
+        }
+        let dst_path = dst_root.join(rel);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst_path)
+            && dst_meta.file_type().is_symlink()
+        {
+            bail!("refusing to overwrite symlink {}", dst_path.display());
+        }
+        fs::copy(src_path, &dst_path)
+            .with_context(|| format!("copy {} -> {}", src_path.display(), dst_path.display()))?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+fn collect_files_no_symlinks(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
     if meta.file_type().is_symlink() {
-        bail!("refusing to copy symlink {}", src.display());
+        bail!("refusing to copy symlink {}", dir.display());
     }
     if !meta.is_dir() {
-        bail!("{} is not a directory", src.display());
+        bail!("{} is not a directory", dir.display());
     }
-    fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
-    for entry in fs::read_dir(src).with_context(|| format!("read_dir {}", src.display()))? {
+    for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
         let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
-            bail!("refusing to copy symlink {}", src_path.display());
+            bail!("refusing to copy symlink {}", path.display());
         } else if file_type.is_dir() {
-            copy_dir_no_symlinks(&src_path, &dst_path)?;
+            collect_files_no_symlinks(root, &path, out)?;
         } else if file_type.is_file() {
-            if let Ok(dst_meta) = fs::symlink_metadata(&dst_path)
-                && dst_meta.file_type().is_symlink()
-            {
-                bail!("refusing to overwrite symlink {}", dst_path.display());
-            }
-            fs::copy(&src_path, &dst_path).with_context(|| {
-                format!("copy {} -> {}", src_path.display(), dst_path.display())
-            })?;
+            let rel = path
+                .strip_prefix(root)
+                .with_context(|| {
+                    format!("strip prefix {} from {}", root.display(), path.display())
+                })?
+                .to_path_buf();
+            out.push((path, rel));
         }
     }
     Ok(())
