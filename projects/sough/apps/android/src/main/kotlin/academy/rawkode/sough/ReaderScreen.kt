@@ -224,6 +224,24 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                 (if (i.downloadedPath != null) " · Downloaded" else "") +
                                 (if (i.positionMs > 0uL) " · ${formatClock(i.positionMs.toLong())} in" else "")
                         }.orEmpty()
+                        val playedNow = item?.isPlayed == true
+                        // Right: Up Next (or remove from it). Left: mark played, or read for articles.
+                        val queueSwipe = when {
+                            !row.audio || w.busy -> null
+                            queued -> SwipeAction("Remove from Up Next", Icons.Default.Close) { w.edit { removeFromQueue(row.id) } }
+                            else -> SwipeAction("Up Next", Icons.Default.Add) { w.edit { enqueueItem(row.id, false) } }
+                        }
+                        val doneSwipe = if (item == null || w.busy) null else if (row.audio) {
+                            SwipeAction(if (playedNow) "Unplayed" else "Played", Icons.Default.Check) {
+                                if (row.id == playback.activeId && !playedNow) playback.markPlayed()
+                                else w.edit {
+                                    updatePlaybackProgress(row.id, if (playedNow) item.positionMs else 0uL, item.durationMs, !playedNow)
+                                }
+                            }
+                        } else SwipeAction(if (item.isRead) "Unread" else "Read", Icons.Default.Check) {
+                            w.edit { markItemRead(row.id, !item.isRead) }
+                        }
+                        SwipeRow(queueSwipe, doneSwipe) {
                         ItemRow(row.feed, row.title, meta, unread = item != null && !item.isRead && !item.isPlayed,
                             faded = item != null && (item.isRead || item.isPlayed), note = w.ranks[row.id], onClick = { model.open(row) }) {
                             if (queued || (show && row.audio)) {
@@ -236,6 +254,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                     Icon(Icons.Default.Add, "Add to Up Next")
                                 }
                             }
+                        }
                         }
                         if (filter.shelf == Shelf.Queue) QueueActions(row.id, library.queue, w)
                     }
