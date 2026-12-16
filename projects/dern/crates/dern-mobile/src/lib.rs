@@ -3222,10 +3222,12 @@ mod tests {
             .await
             .unwrap();
         let root_rec = acc_recs.root.clone().unwrap();
+        let root_vk = dern_core::crypto::VerifyingKey::from_bytes(&root_rec.root_key).unwrap();
         let d2 = DeviceKeys::generate();
         let d3 = DeviceKeys::generate();
         let cert2 = cert::vouch_for_device(
             did,
+            &root_vk,
             &eng1.identity().device,
             &d2.public(),
             "tablet",
@@ -3235,6 +3237,7 @@ mod tests {
         .unwrap();
         let cert3 = cert::vouch_for_device(
             did,
+            &root_vk,
             &d2,
             &d3.public(),
             "watch",

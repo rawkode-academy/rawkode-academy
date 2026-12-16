@@ -267,6 +267,51 @@ fn unpack_item_mark(plain: &[u8], sql_version: u64, sql_epoch: u64) -> Result<[u
         .map_err(|_| Error::Decrypt("trust store item mark"))
 }
 
+const AUDIT_HEADS_V2_MAGIC: &[u8; 4] = b"AHV2";
+
+fn pack_audit_heads(tips: &[(u64, [u8; 32])]) -> Vec<u8> {
+    if tips.len() == 1 {
+        return pack_meta_head(tips[0].0, &tips[0].1).to_vec();
+    }
+    let mut buf = Vec::with_capacity(8 + tips.len() * 40);
+    buf.extend_from_slice(AUDIT_HEADS_V2_MAGIC);
+    let count = u32::try_from(tips.len()).expect("audit head count fits u32");
+    buf.extend_from_slice(&count.to_be_bytes());
+    for (seq, digest) in tips {
+        buf.extend_from_slice(&seq.to_be_bytes());
+        buf.extend_from_slice(digest);
+    }
+    buf
+}
+
+fn unpack_audit_heads(plain: &[u8], sql_seq: u64) -> Result<Vec<(u64, [u8; 32])>> {
+    if plain.len() == 40 {
+        let digest = unpack_meta_head(plain, sql_seq)?;
+        return Ok(vec![(sql_seq, digest)]);
+    }
+    if plain.len() < 8 || &plain[..4] != AUDIT_HEADS_V2_MAGIC {
+        return Err(Error::Decrypt("trust store audit heads"));
+    }
+    let count = usize::try_from(u32::from_be_bytes(plain[4..8].try_into().expect("4 bytes")))
+        .map_err(|_| Error::Decrypt("trust store audit heads"))?;
+    if count == 0 || plain.len() != 8 + count.saturating_mul(40) {
+        return Err(Error::Decrypt("trust store audit heads"));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut max_seq = 0u64;
+    let (chunks, _) = plain[8..].as_chunks::<40>();
+    for chunk in chunks {
+        let seq = u64::from_be_bytes(chunk[..8].try_into().expect("8 bytes"));
+        let digest: [u8; 32] = chunk[8..].try_into().expect("32 bytes");
+        max_seq = max_seq.max(seq);
+        out.push((seq, digest));
+    }
+    if max_seq != sql_seq {
+        return Err(Error::Decrypt("trust store audit heads"));
+    }
+    Ok(out)
+}
+
 fn pack_meta_head(seq: u64, digest: &[u8; 32]) -> [u8; 40] {
     let mut buf = [0u8; 40];
     buf[..8].copy_from_slice(&seq.to_be_bytes());
@@ -1543,26 +1588,30 @@ impl TursoTrustStore {
         }
     }
 
-    async fn audit_high_water_inner(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+    async fn audit_high_waters_inner(&self, vault: &VaultRef) -> Result<Vec<(u64, [u8; 32])>> {
         let rows = self
             .rows(
                 "SELECT seq, digest FROM audit_heads WHERE vault = ?1",
                 vec![text(vault.as_str())],
             )
             .await?;
-        rows.first()
-            .map(|r| {
-                let seq = as_int(&r[0])?;
-                let plain = open_column_blob(
-                    &self.col_key,
-                    "audit_heads",
-                    vault.as_str(),
-                    SCHEMA_VERSION,
-                    &as_blob(&r[1])?,
-                )?;
-                Ok((seq, unpack_meta_head(&plain, seq)?))
-            })
-            .transpose()
+        let Some(r) = rows.first() else {
+            return Ok(Vec::new());
+        };
+        let seq = as_int(&r[0])?;
+        let plain = open_column_blob(
+            &self.col_key,
+            "audit_heads",
+            vault.as_str(),
+            SCHEMA_VERSION,
+            &as_blob(&r[1])?,
+        )?;
+        unpack_audit_heads(&plain, seq)
+    }
+
+    async fn audit_high_water_inner(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        let tips = self.audit_high_waters_inner(vault).await?;
+        Ok(tips.into_iter().max_by_key(|(seq, _)| *seq))
     }
 
     async fn set_audit_high_water_inner(
@@ -1583,7 +1632,35 @@ impl TursoTrustStore {
             &self.conn,
             "INSERT INTO audit_heads (vault, seq, digest) VALUES (?1, ?2, ?3)
              ON CONFLICT (vault) DO UPDATE SET seq = excluded.seq, digest = excluded.digest
-             WHERE excluded.seq >= audit_heads.seq",
+             WHERE excluded.seq > audit_heads.seq",
+            vec![text(vault.as_str()), sql_seq, Value::Blob(sealed)],
+        )
+        .await?;
+        harden_db_files(&self.path)
+    }
+
+    async fn set_audit_high_waters_inner(
+        &self,
+        vault: &VaultRef,
+        tips: &[(u64, [u8; 32])],
+    ) -> Result<()> {
+        if tips.is_empty() {
+            return Ok(());
+        }
+        let max_seq = tips.iter().map(|(seq, _)| *seq).max().unwrap_or(0);
+        let sql_seq = int(max_seq)?;
+        let sealed = seal_column_blob(
+            &self.col_key,
+            "audit_heads",
+            vault.as_str(),
+            SCHEMA_VERSION,
+            &pack_audit_heads(tips),
+        );
+        let _busy = self.busy.lock().await;
+        exec_with(
+            &self.conn,
+            "INSERT INTO audit_heads (vault, seq, digest) VALUES (?1, ?2, ?3)
+             ON CONFLICT (vault) DO UPDATE SET seq = excluded.seq, digest = excluded.digest",
             vec![text(vault.as_str()), sql_seq, Value::Blob(sealed)],
         )
         .await?;
@@ -2772,8 +2849,20 @@ impl RollbackStore for TursoTrustStore {
         self.audit_high_water_inner(vault).await
     }
 
+    async fn audit_high_waters(&self, vault: &VaultRef) -> Result<Vec<(u64, [u8; 32])>> {
+        self.audit_high_waters_inner(vault).await
+    }
+
     async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
         self.set_audit_high_water_inner(vault, head).await
+    }
+
+    async fn set_audit_high_waters(
+        &self,
+        vault: &VaultRef,
+        tips: &[(u64, [u8; 32])],
+    ) -> Result<()> {
+        self.set_audit_high_waters_inner(vault, tips).await
     }
 
     async fn replace_audit_high_water(
@@ -3660,7 +3749,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             store.audit_high_water(&vault).await.unwrap(),
-            Some((2, [3; 32]))
+            Some((2, [2; 32]))
+        );
+        store
+            .set_audit_high_waters(&vault, &[(2, [2; 32]), (2, [3; 32])])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.audit_high_waters(&vault).await.unwrap(),
+            vec![(2, [2; 32]), (2, [3; 32])]
         );
         store
             .replace_audit_high_water(&vault, Some((1, [1; 32])))

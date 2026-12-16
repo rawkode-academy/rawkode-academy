@@ -417,21 +417,13 @@ impl AuditTree {
         }
     }
 
-    /// The highest `seq` the longest counted branch from entry `i` reaches.
-    fn reach(&self, i: usize) -> u64 {
-        let node = &self.nodes[i];
-        node.entry
-            .seq
-            .saturating_add(u64::try_from(node.depth).unwrap_or(u64::MAX))
-            .saturating_sub(1)
-    }
-
     /// The entry to append on. Starting before genesis, each step moves to
-    /// the counted entry that reaches the highest `seq`, and the lowest hash
-    /// on a tie, among the children of the current entry and the entries
-    /// that follow a missing one within [`MAX_AUDIT_GAP`] after it. So where
-    /// an entry was deleted, new entries extend the log after the gap
-    /// instead of forking it there, and every reader picks the same head.
+    /// the counted direct child with the deepest verified subtree (and lowest
+    /// hash on a tie). Only when no direct child exists (i.e. an entry was
+    /// deleted) does it bridge across a gap of up to [`MAX_AUDIT_GAP`]
+    /// missing entries to the deepest, earliest-`seq` detached entry, so a
+    /// detached entry with an inflated `seq` can never bypass an unbroken
+    /// chain.
     fn head(&self) -> Option<usize> {
         let mut tip: Option<usize> = None;
         loop {
@@ -442,20 +434,35 @@ impl AuditTree {
                     self.nodes[t].entry.seq.saturating_add(1),
                 ),
             };
-            let across_gap = self.detached.iter().copied().filter(|&i| {
-                let seq = self.nodes[i].entry.seq;
-                seq >= first && seq - first <= MAX_AUDIT_GAP
-            });
-            let next = children
+            let direct = children
                 .iter()
                 .copied()
-                .chain(across_gap)
                 .filter(|&i| self.nodes[i].counts())
                 .max_by(|&a, &b| {
-                    self.reach(a)
-                        .cmp(&self.reach(b))
+                    self.nodes[a]
+                        .depth
+                        .cmp(&self.nodes[b].depth)
                         .then_with(|| self.nodes[b].hash.cmp(&self.nodes[a].hash))
                 });
+            let next = direct.or_else(|| {
+                self.detached
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        if !self.nodes[i].counts() {
+                            return false;
+                        }
+                        let seq = self.nodes[i].entry.seq;
+                        seq >= first && seq - first <= MAX_AUDIT_GAP
+                    })
+                    .max_by(|&a, &b| {
+                        self.nodes[a]
+                            .depth
+                            .cmp(&self.nodes[b].depth)
+                            .then_with(|| self.nodes[b].entry.seq.cmp(&self.nodes[a].entry.seq))
+                            .then_with(|| self.nodes[b].hash.cmp(&self.nodes[a].hash))
+                    })
+            });
             match next {
                 Some(next) => tip = Some(next),
                 None => return tip,
@@ -699,6 +706,97 @@ impl AuditChain {
         })
     }
 
+    /// Rebuilds the log like [`Self::verify_unordered`], checking every pinned
+    /// branch tip in `pinned`. Every pinned entry must still be listed or the
+    /// log is refused with [`Error::Rollback`].
+    pub fn verify_unordered_with_pins(
+        vault: &str,
+        entries: Vec<AuditEntry>,
+        accounts: &BTreeMap<String, VerifiedAccount>,
+        members: &BTreeSet<String>,
+        pinned: &[(u64, EntryHash)],
+    ) -> Result<Self> {
+        if vault.trim().is_empty() {
+            return Err(Error::malformed("audit chain", "vault must not be empty"));
+        }
+        for &(seq, hash) in pinned {
+            if !entries.iter().any(|e| e.entry_hash() == hash) {
+                return Err(Error::Rollback(format!(
+                    "audit log of {vault} no longer holds entry seq {seq} verified before"
+                )));
+            }
+        }
+        let mut warnings = Vec::new();
+        let mut tree = AuditTree::default();
+        for entry in entries {
+            if tree.by_hash.contains_key(&entry.entry_hash()) {
+                continue;
+            }
+            match check_entry(vault, &entry, accounts, Some(members)) {
+                Ok(standing) => tree.insert(entry, standing),
+                Err(e) => warnings.push(format!(
+                    "audit entry seq {} by {} was rejected: {e}",
+                    entry.seq, entry.actor.did
+                )),
+            }
+        }
+        tree.link();
+        for &(_, hash) in pinned {
+            tree.confirm_ancestors(&hash);
+        }
+        tree.measure();
+        warnings.extend(tree.warnings());
+        let head_hash = tree.head().map(|i| tree.nodes[i].hash);
+        let mut kept: Vec<(u64, EntryHash, AuditEntry)> = tree
+            .nodes
+            .into_iter()
+            .filter(AuditNode::counts)
+            .map(|n| (n.entry.seq, n.hash, n.entry))
+            .collect();
+        kept.sort_by_key(|(seq, hash, _)| (*seq, *hash));
+        let head = head_hash.and_then(|h| kept.iter().position(|(_, hash, _)| *hash == h));
+        Ok(Self {
+            vault: vault.to_owned(),
+            entries: kept.into_iter().map(|(_, _, e)| e).collect(),
+            head,
+            warnings,
+        })
+    }
+
+    /// Computes the updated set of pinned branch tips given `existing` tips:
+    /// retains every previously pinned tip that is not a strict ancestor of
+    /// the current [`Self::head`], and includes [`Self::head`], so switching
+    /// branches or equal-`seq` forks never unpins a previously verified branch.
+    #[must_use]
+    pub fn merge_audit_pins(&self, existing: &[(u64, EntryHash)]) -> Vec<(u64, EntryHash)> {
+        let mut by_hash: std::collections::BTreeMap<EntryHash, &AuditEntry> =
+            std::collections::BTreeMap::new();
+        for e in &self.entries {
+            by_hash.insert(e.entry_hash(), e);
+        }
+        let mut head_ancestors: BTreeSet<EntryHash> = BTreeSet::new();
+        let mut cur = self.head();
+        while let Some(entry) = cur {
+            let h = entry.entry_hash();
+            if !head_ancestors.insert(h) {
+                break;
+            }
+            cur = prev_hash_of(entry).and_then(|p| by_hash.get(&p).copied());
+        }
+        let mut out: Vec<(u64, EntryHash)> = existing
+            .iter()
+            .copied()
+            .filter(|(_, h)| !head_ancestors.contains(h))
+            .collect();
+        if let Some(head) = self.head() {
+            let pair = (head.seq, head.entry_hash());
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+        out
+    }
+
     /// Rebuilds the log from entries listed in any order, across every
     /// member's repository, keeping every entry that verifies.
     ///
@@ -730,51 +828,8 @@ impl AuditChain {
         members: &BTreeSet<String>,
         pinned: Option<(u64, EntryHash)>,
     ) -> Result<Self> {
-        if vault.trim().is_empty() {
-            return Err(Error::malformed("audit chain", "vault must not be empty"));
-        }
-        if let Some((seq, hash)) = pinned
-            && !entries.iter().any(|e| e.entry_hash() == hash)
-        {
-            return Err(Error::Rollback(format!(
-                "audit log of {vault} no longer holds entry seq {seq} verified before"
-            )));
-        }
-        let mut warnings = Vec::new();
-        let mut tree = AuditTree::default();
-        for entry in entries {
-            if tree.by_hash.contains_key(&entry.entry_hash()) {
-                continue;
-            }
-            match check_entry(vault, &entry, accounts, Some(members)) {
-                Ok(standing) => tree.insert(entry, standing),
-                Err(e) => warnings.push(format!(
-                    "audit entry seq {} by {} was rejected: {e}",
-                    entry.seq, entry.actor.did
-                )),
-            }
-        }
-        tree.link();
-        if let Some((_, hash)) = pinned {
-            tree.confirm_ancestors(&hash);
-        }
-        tree.measure();
-        warnings.extend(tree.warnings());
-        let head_hash = tree.head().map(|i| tree.nodes[i].hash);
-        let mut kept: Vec<(u64, EntryHash, AuditEntry)> = tree
-            .nodes
-            .into_iter()
-            .filter(AuditNode::counts)
-            .map(|n| (n.entry.seq, n.hash, n.entry))
-            .collect();
-        kept.sort_by_key(|(seq, hash, _)| (*seq, *hash));
-        let head = head_hash.and_then(|h| kept.iter().position(|(_, hash, _)| *hash == h));
-        Ok(Self {
-            vault: vault.to_owned(),
-            entries: kept.into_iter().map(|(_, _, e)| e).collect(),
-            head,
-            warnings,
-        })
+        let pins: Vec<(u64, EntryHash)> = pinned.into_iter().collect();
+        Self::verify_unordered_with_pins(vault, entries, accounts, members, &pins)
     }
 
     /// Exports the verified audit log in newline-delimited JSON (JSONL) format
@@ -1350,5 +1405,77 @@ mod tests {
         let chain =
             AuditChain::verify_unordered(VAULT, all, &accounts, &alice_members, pinned).unwrap();
         assert_eq!(chain.entries(), second.entries());
+    }
+
+    #[test]
+    fn detached_high_seq_entry_cannot_hijack_genesis_head_and_fork_pins_catch_deletion() {
+        let alice = Actor::new("did:plc:alice");
+        let bob = Actor::new("did:plc:bob");
+        let accounts = BTreeMap::from([
+            (alice.did.clone(), alice.verified.clone()),
+            (bob.did.clone(), bob.verified.clone()),
+        ]);
+        let members: BTreeSet<String> = accounts.keys().cloned().collect();
+
+        let mut chain = append_on(&AuditChain::new(VAULT), &alice, 100);
+        chain = append_on(&chain, &alice, 101);
+        chain = append_on(&chain, &alice, 102);
+        chain = append_on(&chain, &alice, 103);
+        let legit_head = chain.head().unwrap().clone();
+
+        // Bob plants a detached entry at seq 3 with an arbitrary prev_hash while the
+        // unbroken genesis chain reaches seq 3; even if detached has a lower hash or
+        // sits at the same seq, the unbroken genesis chain must not be bypassed.
+        let mut detached = legit_head.clone();
+        detached.seq = 3;
+        detached.actor = AuthorRef {
+            did: bob.did.clone(),
+            device: bob.dev.id(),
+        };
+        detached.prev_hash = Some(Bytes::from(vec![0xaa; 32]));
+        detached.sig = bob.dev.signer().sign(detached.transcript().as_bytes());
+
+        let mut listed = chain.entries().to_vec();
+        listed.push(detached);
+        let verified =
+            AuditChain::verify_unordered_with_pins(VAULT, listed, &accounts, &members, &[])
+                .unwrap();
+        assert_eq!(verified.head(), Some(&legit_head));
+
+        // Pinning multiple branch tips prevents equal-seq or longer-fork silent deletion.
+        let branch_a = append_on(&chain, &alice, 200);
+        let tip_a = branch_a.head().unwrap().clone();
+        let branch_b = append_on(&append_on(&chain, &bob, 201), &bob, 202);
+        let tip_b = branch_b.head().unwrap().clone();
+
+        let pins_a = branch_a.merge_audit_pins(&[]);
+        assert_eq!(pins_a, vec![(tip_a.seq, tip_a.entry_hash())]);
+
+        let mut both_entries = branch_b.entries().to_vec();
+        both_entries.push(tip_a.clone());
+        let seen_both = AuditChain::verify_unordered_with_pins(
+            VAULT,
+            both_entries,
+            &accounts,
+            &members,
+            &pins_a,
+        )
+        .unwrap();
+        let pins_both = seen_both.merge_audit_pins(&pins_a);
+        assert_eq!(pins_both.len(), 2);
+        assert!(pins_both.contains(&(tip_a.seq, tip_a.entry_hash())));
+        assert!(pins_both.contains(&(tip_b.seq, tip_b.entry_hash())));
+
+        // Deleting tip_a while keeping branch_b must still fail with Error::Rollback.
+        assert!(matches!(
+            AuditChain::verify_unordered_with_pins(
+                VAULT,
+                branch_b.entries().to_vec(),
+                &accounts,
+                &members,
+                &pins_both,
+            ),
+            Err(Error::Rollback(_))
+        ));
     }
 }

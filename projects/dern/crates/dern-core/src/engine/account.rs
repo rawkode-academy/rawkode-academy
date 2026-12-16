@@ -549,7 +549,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let new_root = cert::sign_root(&self.me.did, new_account, now);
 
         let mut recertified = Vec::new();
-        for dev in verified.devices.values().filter(|d| d.issuer.is_none()) {
+        for dev in verified.devices.values() {
             recertified.push(cert::certify_device(
                 &self.me.did,
                 new_account.root(),
@@ -576,15 +576,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         {
             self.net.withdraw_root_rotation(orphan).await?;
         }
+        // Publish R1-signed revocations BEFORE publishing R1 so peers never
+        // observe the new root without its revocations, and preserve prior
+        // root-scoped revocations under distinct record keys.
+        for rev in &resigned_revocations {
+            self.net.publish_revocation(rev).await?;
+        }
         // Publish the transition record BEFORE the new RootRecord so peers
         // never observe the new root without the signed transition chain.
         self.net.publish_root_rotation(&rotation_rec).await?;
         self.net.publish_root(&new_root).await?;
         for cert in &recertified {
             self.net.publish_device(cert).await?;
-        }
-        for rev in &resigned_revocations {
-            self.net.publish_revocation(rev).await?;
         }
 
         if let Some(old_pin) = pinned {

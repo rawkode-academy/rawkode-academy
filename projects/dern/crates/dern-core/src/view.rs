@@ -410,11 +410,18 @@ fn certified_device<'a>(
 }
 
 fn verify_envelope(
+    vault: &VaultRef,
     repo: &str,
     env: &EnvelopeRecord,
     log: &MembershipLog,
     ctx: &ViewContext<'_>,
 ) -> Result<bool> {
+    if env.vault != vault.as_str() {
+        return Err(Error::Protocol(format!(
+            "envelope belongs to vault {}, expected {vault}",
+            env.vault
+        )));
+    }
     if env.author.did != repo {
         return Err(Error::Protocol(
             "envelope stored outside its author's repo".into(),
@@ -450,6 +457,7 @@ fn push_revocation_alert(
 }
 
 fn open_envelopes(
+    vault: &VaultRef,
     log: &MembershipLog,
     envelopes: &[(String, EnvelopeRecord)],
     ctx: &ViewContext<'_>,
@@ -464,7 +472,7 @@ fn open_envelopes(
     let mut keys = BTreeMap::new();
     let mut verified = Vec::new();
     for (repo, env) in envelopes {
-        let active = match verify_envelope(repo, env, log, ctx) {
+        let active = match verify_envelope(vault, repo, env, log, ctx) {
             Ok(active) => active,
             Err(e) => {
                 warnings.push(format!(
@@ -1010,6 +1018,7 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
     let mut revocation_alerts = Vec::new();
     let mut alert_seen = BTreeSet::new();
     let (keys, envelopes) = open_envelopes(
+        &vault,
         &log,
         &envelopes,
         ctx,
@@ -1886,5 +1895,54 @@ mod tests {
         assert_eq!(view.archived_items()[0].record.item_id, "item-arch");
         assert_eq!(view.index_item().unwrap().record.item_id, INDEX_ITEM_ID);
         assert_eq!(view.invite_items().len(), 1);
+    }
+
+    #[test]
+    fn cross_vault_envelope_replay_is_rejected() {
+        let tv = setup_test_vault();
+        let other_vault =
+            VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/other").unwrap();
+        let bob_dev_id = tv.bob.dev.id();
+        let bob_pub = tv.bob.dev.public();
+        let other_env = vault::wrap_key(
+            &other_vault,
+            2,
+            &VaultKey::generate(),
+            &vault::Recipient {
+                did: &tv.bob.did,
+                device: Some(&bob_dev_id),
+                kem: &bob_pub.kem,
+            },
+            &tv.alice.author(),
+            tv.alice.dev.signer(),
+        )
+        .unwrap();
+        let mut records = tv.base_alice_records;
+        records.push(raw(
+            nsid::ENVELOPE,
+            EnvelopeRecord::rkey_for(2, &tv.bob.did, Some(&bob_dev_id)),
+            to_value(&other_env),
+        ));
+        let snap = VaultSnapshot {
+            vault: tv.vault_ref,
+            repos: vec![RepoSnapshot {
+                did: tv.alice.did.clone(),
+                rev: None,
+                records,
+            }],
+        };
+        let me = tv.alice.identity();
+        let view = build(
+            &snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+        assert!(!view.has_envelope(2, &tv.bob.did, Some(&bob_dev_id.0)));
     }
 }

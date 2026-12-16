@@ -449,10 +449,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         metadata: BTreeMap<String, String>,
     ) -> Result<AuditEntry> {
         self.require_travel_accessible(vault).await?;
-        let pinned = self.trust.audit_high_water(vault).await?;
-        let (mut chain, intact) = match self.load_audit_log(vault, pinned).await {
+        let pinned = self.trust.audit_high_waters(vault).await?;
+        let (mut chain, intact) = match self.load_audit_log(vault, &pinned).await {
             Ok(chain) => (chain, true),
-            Err(Error::Rollback(_)) => (self.load_audit_log(vault, None).await?, false),
+            Err(Error::Rollback(_)) => (self.load_audit_log(vault, &[]).await?, false),
             Err(e) => return Err(e),
         };
         let entry = chain
@@ -467,9 +467,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .clone();
         self.net.put_audit_entry(vault, &entry).await?;
         if intact {
-            self.trust
-                .set_audit_high_water(vault, (entry.seq, entry.entry_hash()))
-                .await?;
+            let updated = chain.merge_audit_pins(&pinned);
+            self.trust.set_audit_high_waters(vault, &updated).await?;
         }
         Ok(entry)
     }
@@ -480,7 +479,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// Until then the deletion keeps being reported.
     pub async fn reset_audit_head(&self, vault: &VaultRef) -> Result<AuditChain> {
         self.require_travel_accessible(vault).await?;
-        let chain = self.load_audit_log(vault, None).await?;
+        let chain = self.load_audit_log(vault, &[]).await?;
         self.trust
             .replace_audit_high_water(vault, chain.head().map(|h| (h.seq, h.entry_hash())))
             .await?;
@@ -500,12 +499,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// and a later read that no longer lists it, because it was deleted,
     /// fails with [`Error::Rollback`] until [`Self::reset_audit_head`].
     pub async fn audit_log(&self, vault: &VaultRef) -> Result<AuditChain> {
-        let pinned = self.trust.audit_high_water(vault).await?;
-        let chain = self.load_audit_log(vault, pinned).await?;
-        if let Some(head) = chain.head() {
-            self.trust
-                .set_audit_high_water(vault, (head.seq, head.entry_hash()))
-                .await?;
+        let pinned = self.trust.audit_high_waters(vault).await?;
+        let chain = self.load_audit_log(vault, &pinned).await?;
+        let updated = chain.merge_audit_pins(&pinned);
+        if !updated.is_empty() {
+            self.trust.set_audit_high_waters(vault, &updated).await?;
         }
         Ok(chain)
     }
@@ -513,7 +511,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     async fn load_audit_log(
         &self,
         vault: &VaultRef,
-        pinned: Option<(u64, [u8; 32])>,
+        pinned: &[(u64, [u8; 32])],
     ) -> Result<AuditChain> {
         self.require_travel_accessible(vault).await?;
         let view = self.open_vault(vault).await?;
@@ -549,8 +547,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut warnings = Vec::new();
         let accounts = self.accounts(&did_list, &mut warnings).await?;
         let members: BTreeSet<String> = view.log.members().into_keys().collect();
-        let mut chain =
-            AuditChain::verify_unordered(vault.as_str(), entries, &accounts, &members, pinned)?;
+        let mut chain = AuditChain::verify_unordered_with_pins(
+            vault.as_str(),
+            entries,
+            &accounts,
+            &members,
+            pinned,
+        )?;
         chain.add_warnings(rejected.into_iter().chain(warnings));
         Ok(chain)
     }
@@ -570,6 +573,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         share: &ShamirShare,
         generation: u64,
     ) -> Result<RecoveryShareRecord> {
+        if self.me.kind != crate::keys::DeviceKind::Full {
+            return Err(Error::NotAuthorized(
+                "only full devices may seal recovery shares".into(),
+            ));
+        }
         let recipient = self.confirmed_account(recipient_did).await?;
         let my_device = self.me.device.id();
         shamir::seal_recovery_share(

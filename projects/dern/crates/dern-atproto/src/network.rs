@@ -903,7 +903,9 @@ impl Publisher for AtprotoNetwork {
     }
 
     async fn publish_revocation(&self, record: &RevocationRecord) -> Result<()> {
-        self.put_public(nsid::REVOCATION, &record.device_id.0, to_value(record))
+        let tag = dern_core::encoding::hex(&sha256(record.sig.as_slice())[..8]);
+        let rkey = format!("{}-{tag}", record.device_id.0);
+        self.put_public(nsid::REVOCATION, &rkey, to_value(record))
             .await
     }
 }

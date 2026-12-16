@@ -1075,6 +1075,7 @@ mod tests {
         let child_keys = DeviceKeys::generate();
         let child_cert = cert::vouch_for_device(
             "did:plc:alice",
+            &account.root().verifying_key(),
             &issuer.device,
             &child_keys.public(),
             "desktop",

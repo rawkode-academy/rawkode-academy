@@ -523,6 +523,7 @@ async fn a_stolen_device_cannot_add_devices_once_revoked() {
     let evil = DeviceKeys::generate();
     let cert = cert::vouch_for_device(
         "did:plc:alice",
+        &kit.root().verifying_key(),
         &stolen,
         &evil.public(),
         "evil",
@@ -559,8 +560,18 @@ async fn forged_vouches_are_ignored() {
         .certify(&kit, &machine.public(), "ci", DeviceKind::Machine)
         .await
         .unwrap();
+    let root_vk = kit.root().verifying_key();
     let vouch = |issuer: &DeviceKeys, dev: &DeviceKeys, name: &str, kind: DeviceKind| {
-        cert::vouch_for_device("did:plc:alice", issuer, &dev.public(), name, kind, 1).unwrap()
+        cert::vouch_for_device(
+            "did:plc:alice",
+            &root_vk,
+            issuer,
+            &dev.public(),
+            name,
+            kind,
+            1,
+        )
+        .unwrap()
     };
     let dev_a = DeviceKeys::generate();
     let by_machine = vouch(&machine, &dev_a, "a", DeviceKind::Full);
@@ -6270,4 +6281,36 @@ async fn travel_mark_made_offline_survives_the_next_index_sync() {
     let report = alice.enable_travel_mode().await.unwrap();
     assert!(report.purged_vaults.contains(&work_v));
     assert_eq!(report.retained_vaults, vec![travel_v]);
+}
+
+#[tokio::test]
+async fn revoked_vouched_device_cannot_resurrect_after_root_rotation_for_unpinned_verifier() {
+    let net = MemoryNetwork::new();
+    let (laptop, r0) = account(&net, "did:plc:alice").await;
+    let (root, certifier) = laptop.vouching_certifier().await.unwrap();
+    let (active_vouched, _) = pair(&laptop, certifier, root, "active-vouched")
+        .await
+        .unwrap();
+    let (root2, certifier2) = laptop.vouching_certifier().await.unwrap();
+    let (revoked_vouched, _) = pair(&laptop, certifier2, root2, "revoked-vouched")
+        .await
+        .unwrap();
+    let revoked_id = revoked_vouched.device.id();
+    laptop.revoke_device(&r0, &revoked_id).await.unwrap();
+
+    let r1 = AccountKeys::generate();
+    laptop.rotate_root_key(&r0, &r1).await.unwrap();
+
+    // Even if a fresh unpinned verifier sees the post-rotation records with all
+    // R1-signed revocations stripped, the revoked vouched device stays rejected
+    // while the active vouched device stays certified under R1.
+    let mut recs = net
+        .client("did:plc:alice", "did:plc:alice.test")
+        .account_records("did:plc:alice")
+        .await
+        .unwrap();
+    recs.revocations.clear();
+    let verified = VerifiedAccount::verify("did:plc:alice", &recs, None, &BTreeSet::new()).unwrap();
+    assert!(!verified.devices.contains_key(&revoked_id));
+    assert!(verified.devices.contains_key(&active_vouched.device.id()));
 }

@@ -156,8 +156,16 @@ impl MembershipLog {
                 ));
                 continue;
             }
+            if entry.author.did != vault.authority() {
+                warnings.push(format!(
+                    "membership entry {}: {} may not change membership",
+                    entry.seq, entry.author.did
+                ));
+                continue;
+            }
+            let digest = entry.digest();
             let group = by_seq.entry(entry.seq).or_default();
-            if !group.iter().any(|e| e.sig == entry.sig) {
+            if !group.iter().any(|e| e.digest() == digest) {
                 group.push(entry);
             }
         }
@@ -736,5 +744,55 @@ mod tests {
             assert_eq!(log.head().seq, 0);
             assert!(w.iter().any(|w| w.contains("not sorted by DID")), "{w:?}");
         }
+    }
+
+    #[test]
+    fn non_authority_copying_signature_before_authority_entry_does_not_drop_log() {
+        let alice = party("did:plc:zzzalice");
+        let bob = party("did:plc:aaabob");
+        let vault =
+            VaultRef::parse("at:space/did:plc:zzzalice/academy.rawkode.dern.vault/v").unwrap();
+        let accounts = BTreeMap::from([
+            (alice.did.clone(), alice.account.clone()),
+            (bob.did.clone(), bob.account.clone()),
+        ]);
+        let key = VaultKey::generate();
+        let a = author(&alice);
+        let e0 = sign_entry(
+            NewEntry {
+                vault: &vault,
+                seq: 0,
+                epoch: 1,
+                key: &key,
+                name: "team",
+                members: BTreeMap::from([
+                    (bob.did.clone(), Role::Writer),
+                    (alice.did.clone(), Role::Owner),
+                ]),
+                expiries: BTreeMap::new(),
+                prev: None,
+                author: &a,
+            },
+            alice.device.signer(),
+        );
+        let mut spoof = e0.clone();
+        spoof.author = author(&bob);
+        // Bob's spoofed entry with Alice's stolen signature arrives BEFORE Alice's real entry.
+        let mut warnings = Vec::new();
+        let log = MembershipLog::verify(
+            &vault,
+            vec![(bob.did.clone(), spoof), (alice.did.clone(), e0.clone())],
+            &accounts,
+            None,
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(log.head().digest(), e0.digest());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("may not change membership")),
+            "{warnings:?}"
+        );
     }
 }

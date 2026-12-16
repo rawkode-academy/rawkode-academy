@@ -891,7 +891,11 @@ fn validate_k8s_data_key(what: &'static str, s: &str) -> Result<()> {
 }
 
 fn validate_yaml_scalar_str(what: &'static str, s: &str) -> Result<()> {
-    if s.is_empty() || s.len() > 512 || s.chars().any(char::is_control) {
+    if s.is_empty()
+        || s.len() > 512
+        || s.chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return Err(Error::malformed(what, "invalid or control characters"));
     }
     Ok(())
@@ -1125,7 +1129,7 @@ pub fn render_secret_provider_response(
 ) -> Result<Zeroizing<String>> {
     for (k, v) in secrets {
         validate_k8s_data_key("secret key", k)?;
-        if env_policy::is_dern_var(k) {
+        if env_policy::is_dern_var(k) || env_policy::is_forbidden(k) {
             return Err(Error::NotAuthorized(format!("forbidden secret key {k:?}")));
         }
         env_policy::validate_value(k, v)?;
@@ -1529,8 +1533,41 @@ mod tests {
         bad_url.provider_url = "http://evil.example/secrets".into();
         assert!(render_k8s_external_secret_yaml(&bad_url).is_err());
 
-        let mut bad_ns = k8s_cfg;
+        let mut bad_ns = k8s_cfg.clone();
         bad_ns.namespace = "prod\ninjected: true".into();
         assert!(render_k8s_external_secret_yaml(&bad_ns).is_err());
+
+        // U+2028 / U+2029 line separators must be rejected in YAML scalar strings.
+        let mut bad_aud = k8s_cfg;
+        bad_aud.oidc_audience = Some("dern\u{2028}injected: true".into());
+        assert!(render_k8s_secret_store_yaml(&bad_aud).is_err());
+
+        // render_secret_provider_response must reject forbidden env keys like LD_PRELOAD.
+        let grant = WorkloadGrant {
+            vault: VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/prod")
+                .unwrap(),
+            issuer: "https://token.actions.githubusercontent.com".into(),
+            subject: "sub".into(),
+            audience: "dern-secrets".into(),
+            policy: "pol".into(),
+            issued_at: 10,
+            expires_at: 20,
+            ttl_secs: 10,
+            claims: OidcClaims {
+                iss: "https://token.actions.githubusercontent.com".into(),
+                sub: "sub".into(),
+                aud: vec!["dern-secrets".into()],
+                exp: 20,
+                nbf: None,
+                iat: Some(10),
+                jti: None,
+                extra: BTreeMap::new(),
+            },
+        };
+        let forbidden = BTreeMap::from([("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned())]);
+        assert!(matches!(
+            render_secret_provider_response(&grant, &forbidden),
+            Err(Error::NotAuthorized(_))
+        ));
     }
 }
