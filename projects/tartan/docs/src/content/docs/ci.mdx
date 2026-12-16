@@ -110,4 +110,72 @@ ci: {
 | `fly` | `socket` (default `"/.fly/api"`) | In-process HTTP/1.1 `POST /v1/tokens/oidc` over the Fly local Unix socket |
 | `file` | `path` | Reads a projected token file on each fetch to pick up rotations (e.g. Kubernetes projected tokens) |
 | `http` | `url`, `method` (`"GET"` or `"POST"`), optional `audience_param`, `audience_field`, `response_field`, `auth_env` | Calls a workload metadata or token HTTP endpoint |
-| `self_issuer` | `issuer`, `subject`, `key_file_env`, optional `ttl_secs` (`1..=300`, default `300`) | Mints short-lived ES256 JWTs directly from a mode-`0600` private JWKS file and exposes public JWKS / OIDC discovery helpers |
+| `self_issuer` | `issuer`, `subject`, `key_file_env`, optional `ttl_secs` (`1..=300`, default `300`) | Mints short-lived ES256 JWTs directly from a mode-`0600` private JWKS file and serves public discovery (`/.well-known/openid-configuration`) and JWKS (`/-/oidc/jwks.json`) on Tartan's gateway |
+
+### Setting up Namespace IAM OIDC federation
+
+Namespace exchanges Tartan's workload OIDC JWT at `POST <iam_endpoint>/namespace.cloud.iam.v1beta.TokenService/IssueTenantTokenWithOIDC` for a short-lived Namespace tenant Bearer token. Tartan caches the exchanged tenant token strictly in memory with proactive refresh (at 80% TTL or 60 seconds before expiry, whichever comes first), retries once on HTTP `401` / `unauthenticated`, and never writes tokens to disk, SQLite, logs, or runner VM environments.
+
+Configure one OIDC trust relationship in your Namespace tenant for audience `federation.namespaceapis.com`, scoped strictly to ephemeral Compute instance lifecycle (`ComputeService` + `CommandService`) and runner image pull (never admin, billing, or GitHub Actions runner management):
+
+- **Fly.io OIDC (`provider.kind: "fly"`)**: trust issuer `https://oidc.fly.io/<org>` matching your Tartan app (`sub` / Fly app claim). Tartan fetches short-lived JWTs in-process from `/.fly/api` (`POST /v1/tokens/oidc`).
+- **Kubernetes / projected file (`provider.kind: "file"`)**: mount a projected service account token with audience `federation.namespaceapis.com` and trust your cluster's OIDC issuer. Tartan re-reads the file on each refresh to pick up rotations.
+- **Custom HTTP metadata endpoint (`provider.kind: "http"`)**: point `url` at your platform's OIDC token endpoint (`https://...`), optionally passing the audience via `audience_param` or `audience_field`, extracting the token via `response_field`, and authenticating via `auth_env`.
+- **Self-hosted ES256 issuer (`provider.kind: "self_issuer"`)**: generate a mode-`0600` ES256 private JWKS (`tt admin oauth keygen > ci-oidc-key.json`), point `key_file_env` at its path, and set `issuer` to `TARTAN_PUBLIC_URL`. Tartan automatically exposes unauthenticated `GET /.well-known/openid-configuration` and `GET /-/oidc/jwks.json` (public coordinates only; the private key never leaves memory). Register `TARTAN_PUBLIC_URL` as a trusted OIDC issuer in Namespace IAM matching your configured `subject`.
+
+## Pilot runner image and digest pinning
+
+The pilot Linux `amd64` runner image is defined in `projects/tartan/container/ci-pilot/Dockerfile`:
+
+- Builds `tartan-attempt-bootstrap` (zero `unsafe`, passes `--report-fd >= 3` via inherited pipe so no writable report file exists on disk).
+- Installs a SHA-256-verified pinned `cuenv` binary (`root:root`, mode `0755`).
+- Creates an unprivileged `runner` user (UID `1000`, GID `1000`) to which `tartan-attempt-bootstrap` drops privileges after preparing the pristine checkout and writing root-owned `0444` `/run/tartan-control/context.json`.
+- Pre-bakes read-only caches strictly separate from `/workspace/src` (never shared writable cache volumes across instances):
+  - Nix store closure for `projects/tartan/flake.nix`.
+  - Offline npm cache for `projects/tartan/docs` at `/opt/tartan-cache/npm` (`npm_config_cache` + `npm_config_offline=true`).
+  - Locked `cue.mod/gen` Terraform provider schemas at `/opt/tartan-cache/cue-gen` (restored into the gitignored path before `cuenv ci` runs with `checkout.require_clean: true`).
+
+Build, push, and pin by immutable digest:
+
+```sh
+docker build --platform linux/amd64 \
+  -f projects/tartan/container/ci-pilot/Dockerfile \
+  --build-arg CUENV_VERSION=0.91.0 \
+  --build-arg CUENV_SHA256_AMD64=<64-hex-sha256> \
+  -t nscr.io/<tenant>/tartan-ci-pilot:0.91.0 \
+  .
+docker push nscr.io/<tenant>/tartan-ci-pilot:0.91.0
+# Copy the printed @sha256:... digest into ci.runner_image in TARTAN_CONFIG.
+```
+
+Every Namespace instance is created with:
+
+- `network_policy.egress.mode: "BLOCK"` with explicit `ALLOW` rules for `egress_allowlist` only.
+- Cloud-enforced hard TTL `deadline` (`now + deadline_secs`, default 15 minutes).
+- Empty container `volumes` and empty container `env` (no Namespace, OIDC, or Tartan credentials ever enter the VM).
+- Labels `tartan.managed=true`, `tartan.forge_id`, `tartan.repo_id`, `tartan.run_id`, and `tartan.attempt_id`.
+
+## Periodic orphan reaper
+
+When `ci.backend` is enabled, Tartan runs a background orphan sweeper every 60 seconds (stopped cleanly on graceful shutdown). On each pass it calls `list_managed()` (filtered by `tartan.managed=true` and `tartan.forge_id`), queries `CiLedger` for each instance's `attempt_id`, and calls `DestroyInstance` on any instance whose:
+
+- Labels are missing or incomplete;
+- `run_id` or `attempt_id` is unknown to `CiLedger`;
+- Attempt has already reached a terminal state; or
+- Backend `deadline` or ledger `deadline_secs` has elapsed.
+
+## Failback drill runbook
+
+Because native CI checks are strictly advisory and isolated from GitHub Actions runners (no shared writable cache volumes, dedicated pilot concurrency cap `max_concurrent: 1`), operators can halt and drain Tartan CI at any time without affecting Git pushes or existing GHA workflows:
+
+1. **Pause admissions and cancel in-flight attempts**:
+   ```sh
+   curl -fsS -X PUT -H "Authorization: Bearer $OWNER_TOKEN" \
+     -H 'Content-Type: application/json' \
+     -d '{"admissions_enabled": false, "drain_cancel_inflight": true}' \
+     https://code.example.com/-/api/ci/admissions
+   ```
+2. **Verify zero active slots**: confirm `GET /-/api/ci/admissions` reports `"admissions_enabled": false` and `"active_slots": 0`.
+3. **Verify zero managed instances remain**: confirm `list_managed()` / `nsc ls` shows zero live instances labeled `tartan.managed=true` for this `tartan.forge_id` (any leaked instance is reaped immediately on cancel/reconcile or on the next 60-second orphan sweep).
+4. **Verify fallback**: confirm Git pushes continue uninterrupted and GitHub Actions workflows run normally.
+5. **Re-enable when ready**: `PUT /-/api/ci/admissions` with `{"admissions_enabled": true, "drain_cancel_inflight": false}`.
