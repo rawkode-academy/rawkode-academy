@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -60,7 +61,7 @@ internal fun formatClock(ms: Long): String {
 @Composable
 internal fun ItemRow(
     feed: String, title: String, meta: String, unread: Boolean, faded: Boolean = false, note: String? = null,
-    onClick: () -> Unit, trailing: (@Composable () -> Unit)? = null,
+    artworkUrl: String? = null, audio: Boolean = false, onClick: () -> Unit, trailing: (@Composable () -> Unit)? = null,
 ) {
     Column {
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
@@ -85,6 +86,8 @@ internal fun ItemRow(
                 Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        Spacer(Modifier.width(12.dp))
+        Artwork(artworkUrl, audio)
         trailing?.let { Spacer(Modifier.width(4.dp)); it() }
     }
     HorizontalDivider(Modifier.padding(start = 36.dp), color = MaterialTheme.colorScheme.outlineVariant)
@@ -133,7 +136,8 @@ internal fun MiniPlayer(
     title: String, subtitle: String, playing: Boolean, enabled: Boolean, progress: Float,
     toggle: () -> Unit, open: () -> Unit,
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RectangleShape, shadowElevation = 8.dp) {
+    Surface(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.medium, shadowElevation = 8.dp) {
         Column {
             LinearProgressIndicator({ progress.coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(3.dp),
                 color = MaterialTheme.colorScheme.primary, trackColor = MaterialTheme.colorScheme.outlineVariant,
@@ -199,3 +203,15 @@ internal fun SwipeRow(
 }
 
 internal class SwipeAction(val label: String, val icon: ImageVector, val run: () -> Unit)
+
+/** Square cover for a row. The type icon sits underneath so a missing or slow image still says article or episode. */
+@Composable
+internal fun Artwork(url: String?, audio: Boolean, size: androidx.compose.ui.unit.Dp = 56.dp) {
+    Box(Modifier.size(size).clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceContainerHigh),
+        contentAlignment = Alignment.Center) {
+        Icon(if (audio) Icons.Default.PlayArrow else Icons.AutoMirrored.Filled.List, null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (!url.isNullOrBlank()) coil3.compose.AsyncImage(url, null, Modifier.fillMaxSize(),
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+    }
+}
