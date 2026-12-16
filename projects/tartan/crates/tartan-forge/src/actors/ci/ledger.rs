@@ -584,6 +584,7 @@ struct ActiveAttemptRow {
     cuenv_pin: String,
     trust_tier: String,
     deadline_secs: u64,
+    failure_reason: Option<String>,
 }
 
 impl CiLedger {
@@ -768,7 +769,8 @@ impl CiLedger {
                         a.lease_expires_at_ms, a.instance_id, a.dispatched_at_ms,
                         r.ref_name, r.head_sha, r.base_sha, r.no_base_reason,
                         r.project_name, r.project_root, r.pipeline_name,
-                        r.runner_image, r.cuenv_pin, r.trust_tier, r.deadline_secs
+                        r.runner_image, r.cuenv_pin, r.trust_tier, r.deadline_secs,
+                        a.failure_reason
                  FROM ci_attempts a
                  JOIN ci_runs r ON r.run_id = a.run_id
                  WHERE a.state = ?
@@ -797,6 +799,7 @@ impl CiLedger {
                 cuenv_pin: text(row, 15)?,
                 trust_tier: text(row, 16)?,
                 deadline_secs: u64::try_from(integer(row, 17)?.max(60))?,
+                failure_reason: optional_text(row, 18)?,
             });
         }
         Ok(out)
@@ -1311,12 +1314,15 @@ impl CiLedger {
                 let _ = backend.cancel(&id).await;
                 let _ = backend.reap(&id).await;
             }
+            let reason = attempt
+                .failure_reason
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "attempt cancelled".to_owned());
             self.commit_attempt_outcome(
                 ctx,
                 &attempt,
-                AttemptOutcome::Cancelled {
-                    reason: "attempt cancelled".to_owned(),
-                },
+                AttemptOutcome::Cancelled { reason },
                 None,
                 None,
                 None,
@@ -2550,6 +2556,12 @@ impl Handler<RerunCiRun> for CiLedger {
             }
         }
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        if services()
+            .ok()
+            .is_some_and(|s| s.ci_runner.name() != "disabled")
+        {
+            let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
+        }
         Ok(CiRunMutationReply::Updated(Box::new(detail)))
     }
 }

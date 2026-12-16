@@ -920,6 +920,11 @@ async fn test_rerun_creates_new_attempt_and_cancels_prior(env: &CiTestEnv) {
     assert_eq!(rerun_detail.attempts[0].attempt_number, 2);
     assert_eq!(rerun_detail.attempts[1].attempt_number, 1);
     assert_eq!(rerun_detail.attempts[1].state, "cancelled");
+    assert_eq!(
+        rerun_detail.attempts[1].failure_reason.as_deref(),
+        Some("superseded by rerun"),
+        "reconcile_cancelling must preserve rerun cancellation reason"
+    );
     assert!(env.fake.cancelled_instances().contains(&first_instance));
     assert!(env.fake.reaped_instances().contains(&first_instance));
 
@@ -935,6 +940,49 @@ async fn test_rerun_creates_new_attempt_and_cancels_prior(env: &CiTestEnv) {
     assert_eq!(done.run.state, "passed");
     assert_eq!(done.attempts[0].attempt_number, 2);
     assert_eq!(done.attempts[0].state, "passed");
+
+    // Rerun a completed run (no active schedule armed) and verify background reconciliation
+    // automatically schedules and dispatches attempt #3 without calling manual `reconcile`!
+    env.fake.push_script(FakeScript::default());
+    let rerun3_resp = env
+        .http
+        .post(format!(
+            "{}/-/api/tree/{}/-/ci/runs/{}/rerun",
+            env.base, env.repo_path, created.run.run_id
+        ))
+        .bearer_auth(&env.writer_token)
+        .send()
+        .await
+        .expect("rerun3");
+    assert_eq!(rerun3_resp.status(), 200);
+    let mut auto_dispatched = false;
+    for _ in 0..40 {
+        let cur: CiRunDetail = env
+            .get_run(&env.reader_token, &created.run.run_id)
+            .await
+            .json()
+            .await
+            .expect("poll rerun3");
+        if cur.attempts[0].attempt_number == 3 && cur.attempts[0].state != "queued" {
+            auto_dispatched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        auto_dispatched,
+        "RerunCiRun must arm background reconciliation so attempt #3 leaves queued"
+    );
+    env.reconcile(&env.repo_id, false).await;
+    let done3: CiRunDetail = env
+        .get_run(&env.reader_token, &created.run.run_id)
+        .await
+        .json()
+        .await
+        .expect("done3");
+    assert_eq!(done3.run.state, "passed");
+    assert_eq!(done3.attempts[0].attempt_number, 3);
+    assert_eq!(done3.attempts[0].state, "passed");
 }
 
 async fn test_cancellation_and_timeout(env: &CiTestEnv) {
@@ -976,6 +1024,22 @@ async fn test_cancellation_and_timeout(env: &CiTestEnv) {
     assert_eq!(cancel_resp.status(), 200);
     let cancelled: CiRunDetail = cancel_resp.json().await.expect("cancelled");
     assert_eq!(cancelled.run.state, "cancelled");
+    assert_eq!(
+        cancelled.attempts[0].failure_reason.as_deref(),
+        Some("user requested stop"),
+        "cancel must preserve caller-provided reason"
+    );
+    assert_eq!(
+        cancelled.attempts[0].summary.as_deref(),
+        Some("user requested stop"),
+    );
+    let checks = env.list_checks(&env.reader_token).await;
+    let cancel_check = checks
+        .iter()
+        .find(|c| c.ref_name == "refs/heads/cancel-branch")
+        .expect("cancel check");
+    assert_eq!(cancel_check.state, "cancelled");
+    assert_eq!(cancel_check.summary.as_deref(), Some("user requested stop"));
     assert!(env.fake.cancelled_instances().contains(&inst_id));
     assert!(env.fake.reaped_instances().contains(&inst_id));
 
@@ -1054,6 +1118,11 @@ async fn test_stop_and_drain_admissions_switch(env: &CiTestEnv) {
         .await
         .expect("after drain");
     assert_eq!(after_drain.run.state, "cancelled");
+    assert_eq!(
+        after_drain.attempts[0].failure_reason.as_deref(),
+        Some("cancelled by forge admissions drain"),
+        "admissions drain must preserve drain cancellation reason"
+    );
 
     // Verify ci.admissions.changed event was appended on CiControl.
     let ctrl_events = ci_control_handle(&env.client)
