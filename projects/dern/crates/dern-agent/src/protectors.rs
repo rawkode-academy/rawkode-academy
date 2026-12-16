@@ -202,8 +202,32 @@ fn sanitize_identifier(s: &str, what: &'static str) -> Result<String> {
 fn core_err(e: AgentError) -> CoreError {
     match e {
         AgentError::Core(c) => c,
+        AgentError::Unauthorized(msg) => CoreError::NotAuthorized(msg),
+        AgentError::NotFound(msg) => CoreError::NotFound(msg),
         other => CoreError::port("protector", other),
     }
+}
+
+fn is_auth_failure_text(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "auth",
+        "unauthorized",
+        "permission denied",
+        "access denied",
+        "denied",
+        "locked",
+        "dismissed",
+        "cancel",
+        "user verification",
+        "pin",
+        "uv ",
+        "fido_err_pin",
+        "fido_err_uv",
+        "cryptographicexception",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// macOS Keychain protector backed by the Security framework, called in
@@ -304,11 +328,28 @@ pub mod macos {
             options
         }
 
+        #[cfg(target_os = "macos")]
+        const USER_CANCELED: i32 = -128;
+        #[cfg(target_os = "macos")]
+        const AUTH_FAILED: i32 = -25293;
+        #[cfg(target_os = "macos")]
+        const INTERACTION_NOT_ALLOWED: i32 = -25308;
+
         fn protector_error(action: &str, error: SecurityError) -> AgentError {
             if error.code() == MISSING_ENTITLEMENT {
                 return AgentError::Unsupported(format!(
                     "macOS Keychain {action}: the data protection keychain needs a keychain \
                      entitlement this build does not have"
+                ));
+            }
+            if matches!(
+                error.code(),
+                USER_CANCELED | AUTH_FAILED | INTERACTION_NOT_ALLOWED
+            ) {
+                return AgentError::Unauthorized(format!(
+                    "macOS Keychain {action} authentication failed ({}): {}",
+                    error.code(),
+                    error.message().unwrap_or_default()
                 ));
             }
             AgentError::Protector(format!(
@@ -855,6 +896,12 @@ pub mod linux {
             if out.status_code == 1 && out.stderr.is_empty() {
                 return Ok(None);
             }
+            if super::is_auth_failure_text(&out.stderr) {
+                return Err(AgentError::Unauthorized(format!(
+                    "secret-tool lookup denied ({}): {}",
+                    out.status_code, out.stderr
+                )));
+            }
             Err(AgentError::Protector(format!(
                 "secret-tool lookup failed ({}): {}",
                 out.status_code, out.stderr
@@ -913,6 +960,12 @@ pub mod linux {
             }
             let piped = self.runner.run("keyctl", &["pipe", &key_id], None)?;
             if piped.status_code != 0 {
+                if super::is_auth_failure_text(&piped.stderr) {
+                    return Err(AgentError::Unauthorized(format!(
+                        "keyctl pipe denied ({}): {}",
+                        piped.status_code, piped.stderr
+                    )));
+                }
                 return Err(AgentError::Protector(format!(
                     "keyctl pipe failed ({}): {}",
                     piped.status_code, piped.stderr
@@ -1143,7 +1196,7 @@ pub mod windows {
                 Some(stdin_json.as_bytes()),
             )?;
             if out.status_code != 0 {
-                return Err(AgentError::Protector(format!(
+                return Err(AgentError::Unauthorized(format!(
                     "Windows DPAPI Unprotect failed ({}): {}",
                     out.status_code, out.stderr
                 )));
@@ -1349,7 +1402,7 @@ pub mod fido2 {
                 .runner
                 .run("fido2-assert", &args, Some(input.as_bytes()))?;
             if out.status_code != 0 {
-                return Err(AgentError::Protector(format!(
+                return Err(AgentError::Unauthorized(format!(
                     "fido2-assert failed ({}): {}",
                     out.status_code, out.stderr
                 )));
@@ -1921,5 +1974,116 @@ impl AgentKeyringStore {
         did: &str,
     ) -> Result<Option<AccountProfile>> {
         self.update(protector, |contents| Ok(contents.remove_profile(did)))
+    }
+}
+
+#[cfg(test)]
+mod auth_error_tests {
+    use super::fido2::{Fido2Driver as _, Fido2TokenCliDriver};
+    use super::linux::{LinuxKeyringBackend, LinuxSecretServiceProtector};
+    use super::windows::WindowsDpapiProtector;
+    use super::{AgentError, CommandOutput, CommandRunner, CoreError, KeyProtector as _, core_err};
+    use std::sync::Arc;
+
+    struct StubRunner(std::result::Result<CommandOutput, &'static str>);
+
+    impl CommandRunner for StubRunner {
+        fn run(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _stdin: Option<&[u8]>,
+        ) -> super::Result<CommandOutput> {
+            match &self.0 {
+                Ok(out) => Ok(CommandOutput {
+                    status_code: out.status_code,
+                    stdout: out.stdout.clone(),
+                    stderr: out.stderr.clone(),
+                }),
+                Err(msg) => Err(AgentError::Protector((*msg).to_owned())),
+            }
+        }
+    }
+
+    #[test]
+    fn core_err_preserves_unauthorized_and_not_found_and_keeps_io_as_port() {
+        assert!(matches!(
+            core_err(AgentError::Unauthorized("bad pin".into())),
+            CoreError::NotAuthorized(_)
+        ));
+        assert!(matches!(
+            core_err(AgentError::NotFound("missing".into())),
+            CoreError::NotFound(_)
+        ));
+        assert!(matches!(
+            core_err(AgentError::Protector("spawn failed".into())),
+            CoreError::Port {
+                port: "protector",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn fido2_dpapi_and_secret_service_distinguish_auth_failures_from_io_errors() {
+        let fido_auth = Fido2TokenCliDriver::with_runner(
+            None,
+            Arc::new(StubRunner(Ok(CommandOutput {
+                status_code: 1,
+                stdout: vec![].into(),
+                stderr: "FIDO_ERR_PIN_INVALID".into(),
+            }))),
+        );
+        assert!(matches!(
+            fido_auth.assert_hmac_secret("example.com", b"cred", &[1u8; 32], None, true),
+            Err(AgentError::Unauthorized(_))
+        ));
+
+        let fido_io =
+            Fido2TokenCliDriver::with_runner(None, Arc::new(StubRunner(Err("binary not found"))));
+        assert!(matches!(
+            fido_io.assert_hmac_secret("example.com", b"cred", &[1u8; 32], None, true),
+            Err(AgentError::Protector(_))
+        ));
+
+        let dpapi_auth = WindowsDpapiProtector::with_runner(
+            "svc",
+            None,
+            Arc::new(StubRunner(Ok(CommandOutput {
+                status_code: 1,
+                stdout: vec![].into(),
+                stderr: "CryptographicException".into(),
+            }))),
+        )
+        .unwrap();
+        let dpapi_sealed = serde_json::json!({
+            "version": 1,
+            "scheme": "windows-dpapi-xchacha20poly1305",
+            "scope": "svc",
+            "wrapped_key_b64": "AAAA",
+            "nonce": super::Bytes::from([0u8; 24]),
+            "ct": super::Bytes::from([0u8; 16]),
+        })
+        .to_string();
+        assert!(matches!(
+            dpapi_auth.open(dpapi_sealed.as_bytes()),
+            Err(CoreError::NotAuthorized(_))
+        ));
+
+        let linux_denied = LinuxSecretServiceProtector::with_runner(
+            "svc",
+            "acct",
+            LinuxKeyringBackend::SecretTool,
+            Arc::new(StubRunner(Ok(CommandOutput {
+                status_code: 1,
+                stdout: vec![].into(),
+                stderr: "Prompt dismissed: access denied".into(),
+            }))),
+        )
+        .unwrap();
+        assert!(matches!(
+            linux_denied.open(b"{}"),
+            Err(CoreError::NotAuthorized(_))
+        ));
     }
 }

@@ -822,17 +822,14 @@ impl AtprotoNetwork {
 #[async_trait]
 impl Directory for AtprotoNetwork {
     async fn resolve_handle(&self, handle: &str) -> Result<String> {
-        let allow_local = self.session.xrpc().allow_insecure_local();
-        let handle = handle.strip_prefix('@').unwrap_or(handle);
-        identity::validate_handle(handle)?;
-        let did =
-            match identity::resolve_handle(self.session.xrpc(), self.session.pds(), handle).await {
-                Ok(did) => did,
-                Err(pds_err) => identity::resolve_handle_well_known(self.session.xrpc(), handle)
-                    .await
-                    .map_err(|_| pds_err)?,
-            };
-        identity::verify_handle_did(self.resolver.as_ref(), handle, &did, allow_local).await
+        identity::resolve_handle_for_directory(
+            self.session.xrpc(),
+            self.resolver.as_ref(),
+            Some(self.session.pds()),
+            handle,
+            "https://cloudflare-dns.com/dns-query",
+        )
+        .await
     }
 
     async fn account_records(&self, did: &str) -> Result<AccountRecords> {

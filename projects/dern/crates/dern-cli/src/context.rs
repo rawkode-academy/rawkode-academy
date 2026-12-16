@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use dern_atproto::oauth::{self, GrantSink, Loopback, OAuthGrant};
 use dern_atproto::{
     AtprotoNetwork, DidResolver as _, PlcResolver, Session, Xrpc, is_loopback_http,
-    resolve_dns_anchor, resolve_identity,
+    resolve_dns_anchor_at, resolve_identity,
 };
 use dern_core::bundle::TrustAnchor;
 use dern_core::engine::{Engine, UnopenedVaults};
@@ -236,9 +236,14 @@ impl Ctx {
     /// Resumes the stored session and builds the network adapter. A rotated
     /// OAuth refresh token is written back to the keyring atomically when used.
     pub async fn network(&self, session: &SessionConfig) -> Result<AtprotoNetwork> {
-        let insecure_local = allow_insecure_local(Some(&session.pds), &session.plc);
-        let xrpc = Xrpc::new().with_insecure_local(insecure_local);
-        let resolver = Arc::new(PlcResolver::new(&session.plc).with_insecure_local(insecure_local));
+        let insecure_xrpc = allow_insecure_xrpc(Some(&session.pds));
+        let insecure_plc = allow_insecure_plc(&session.plc);
+        let xrpc = Xrpc::new().with_insecure_local(insecure_xrpc);
+        let resolver = Arc::new(
+            PlcResolver::new(&session.plc)
+                .with_insecure_plc(insecure_plc)
+                .with_insecure_local(insecure_xrpc),
+        );
         let s = if let Some(o) = &session.oauth {
             Session::oauth(xrpc, to_grant(o), Some(self.grant_sink()?))
                 .context("resuming the OAuth session; run `dern login` to sign in again")?
@@ -299,9 +304,14 @@ impl Ctx {
     /// Signs in afresh: with OAuth in a browser, or with a password on a
     /// test network.
     pub async fn sign_in(&self, login: &LoginArgs) -> Result<AtprotoNetwork> {
-        let insecure_local = allow_insecure_local(login.pds.as_deref(), &login.plc);
-        let xrpc = Xrpc::new().with_insecure_local(insecure_local);
-        let resolver = Arc::new(PlcResolver::new(&login.plc).with_insecure_local(insecure_local));
+        let insecure_xrpc = allow_insecure_xrpc(login.pds.as_deref());
+        let insecure_plc = allow_insecure_plc(&login.plc);
+        let xrpc = Xrpc::new().with_insecure_local(insecure_xrpc);
+        let resolver = Arc::new(
+            PlcResolver::new(&login.plc)
+                .with_insecure_plc(insecure_plc)
+                .with_insecure_local(insecure_xrpc),
+        );
         let did = resolve_identity(
             &xrpc,
             resolver.as_ref(),
@@ -423,10 +433,20 @@ impl Ctx {
     }
 }
 
-/// Whether explicit local loopback `http://` endpoints may be used (devnet mode).
-pub fn allow_insecure_local(pds: Option<&str>, plc: &str) -> bool {
-    let devnet_env = std::env::var_os("DERN_DEVNET").is_some_and(|v| !v.is_empty());
-    devnet_env || pds.is_some_and(is_loopback_http) || is_loopback_http(plc)
+fn devnet_env_enabled() -> bool {
+    std::env::var_os("DERN_DEVNET").is_some_and(|v| !v.is_empty())
+}
+
+/// Whether explicit local loopback `http://` PDS/OAuth endpoints may be used (devnet mode).
+#[must_use]
+pub fn allow_insecure_xrpc(pds: Option<&str>) -> bool {
+    devnet_env_enabled() || pds.is_some_and(is_loopback_http)
+}
+
+/// Whether an explicit local loopback `http://` PLC directory URL may be used.
+#[must_use]
+pub fn allow_insecure_plc(plc: &str) -> bool {
+    devnet_env_enabled() || is_loopback_http(plc)
 }
 
 /// Attaches the CUE evaluator to an engine.
@@ -551,8 +571,8 @@ pub async fn revoke_oauth_session(session: &SessionConfig) -> Result<bool> {
     let Some(stored) = &session.oauth else {
         return Ok(false);
     };
-    let insecure_local = allow_insecure_local(Some(&session.pds), &session.plc);
-    let xrpc = Xrpc::new().with_insecure_local(insecure_local);
+    let insecure_xrpc = allow_insecure_xrpc(Some(&session.pds));
+    let xrpc = Xrpc::new().with_insecure_local(insecure_xrpc);
     oauth::revoke(&xrpc, &to_grant(stored)).await?;
     Ok(true)
 }
@@ -757,11 +777,33 @@ pub async fn check_dns_anchor(
     did: &str,
     handle_hint: Option<&str>,
 ) -> Result<Option<(String, TrustAnchor)>> {
+    let xrpc = Xrpc::new();
+    check_dns_anchor_with(
+        engine,
+        did,
+        handle_hint,
+        &xrpc,
+        "https://cloudflare-dns.com/dns-query",
+    )
+    .await
+}
+
+async fn check_dns_anchor_with<N, T, C>(
+    engine: &Engine<N, T, C>,
+    did: &str,
+    handle_hint: Option<&str>,
+    xrpc: &Xrpc,
+    doh_endpoint: &str,
+) -> Result<Option<(String, TrustAnchor)>>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
     let Some(handle) = dns_anchor_handle(handle_hint) else {
         return Ok(None);
     };
-    let xrpc = Xrpc::new();
-    let Some(dns_anchor) = resolve_dns_anchor(&xrpc, &handle).await? else {
+    let Some(dns_anchor) = resolve_dns_anchor_at(xrpc, doh_endpoint, &handle).await? else {
         return Ok(None);
     };
     if dns_anchor.did != did {
@@ -794,13 +836,43 @@ pub async fn confirm_account_with_dns(
     yes: bool,
     dns_trust: bool,
 ) -> Result<()> {
+    let xrpc = Xrpc::new();
+    confirm_account_with_dns_at(
+        engine,
+        did,
+        handle_hint,
+        yes,
+        dns_trust,
+        &xrpc,
+        "https://cloudflare-dns.com/dns-query",
+    )
+    .await
+}
+
+async fn confirm_account_with_dns_at<N, T, C>(
+    engine: &Engine<N, T, C>,
+    did: &str,
+    handle_hint: Option<&str>,
+    yes: bool,
+    dns_trust: bool,
+    xrpc: &Xrpc,
+    doh_endpoint: &str,
+) -> Result<()>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
+    let dns_verified = if dns_trust {
+        check_dns_anchor_with(engine, did, handle_hint, xrpc, doh_endpoint).await?
+    } else {
+        None
+    };
     if engine.is_confirmed(did).await? {
         engine.verified_account(did).await?;
         return Ok(());
     }
-    if dns_trust
-        && let Some((handle, dns_anchor)) = check_dns_anchor(engine, did, handle_hint).await?
-    {
+    if let Some((handle, dns_anchor)) = dns_verified {
         eprintln!(
             "Verified {} via _dern.{} DNS TXT anchor.",
             sanitize_terminal(did),
@@ -916,8 +988,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        allow_insecure_local, dns_anchor_handle, format_fingerprint, parse_duration, resolve_vault,
-        revoke_oauth_session, sanitize_terminal, sanitize_terminal_keep_newlines,
+        allow_insecure_plc, allow_insecure_xrpc, dns_anchor_handle, format_fingerprint,
+        parse_duration, resolve_vault, revoke_oauth_session, sanitize_terminal,
+        sanitize_terminal_keep_newlines,
     };
 
     /// Only a handle the user typed is checked for a `_dern` TXT anchor.
@@ -993,27 +1066,87 @@ mod tests {
     }
 
     #[test]
-    fn insecure_local_requires_loopback_or_devnet() {
+    fn insecure_local_requires_loopback_or_devnet_and_isolates_plc_from_xrpc() {
         if std::env::var_os("DERN_DEVNET").is_none() {
-            assert!(!allow_insecure_local(None, "https://plc.directory"));
-            assert!(!allow_insecure_local(
-                Some("http://example.com"),
-                "https://plc.directory"
-            ));
-            assert!(!allow_insecure_local(
-                Some("https://pds.example"),
-                "https://plc.directory"
-            ));
+            assert!(!allow_insecure_xrpc(None));
+            assert!(!allow_insecure_xrpc(Some("http://example.com")));
+            assert!(!allow_insecure_xrpc(Some("https://pds.example")));
+            assert!(!allow_insecure_plc("https://plc.directory"));
         }
-        assert!(allow_insecure_local(
-            Some("http://localhost:2583"),
-            "https://plc.directory"
-        ));
-        assert!(allow_insecure_local(
-            Some("http://127.0.0.1:2583"),
-            "https://plc.directory"
-        ));
-        assert!(allow_insecure_local(None, "http://127.0.0.1:2582"));
+        assert!(allow_insecure_xrpc(Some("http://localhost:2583")));
+        assert!(allow_insecure_xrpc(Some("http://127.0.0.1:2583")));
+        assert!(allow_insecure_plc("http://127.0.0.1:2582"));
+        if std::env::var_os("DERN_DEVNET").is_none() {
+            assert!(!allow_insecure_xrpc(Some("https://pds.example")));
+        }
+    }
+
+    #[tokio::test]
+    async fn confirm_account_with_dns_checks_anchor_even_when_already_confirmed() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let net = MemoryNetwork::new();
+        let (alice, _) = Engine::test_account(
+            net.client("did:plc:aliceaaaaaaaaaaaaaaaaaaa", "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let (bob, _) = Engine::test_account(
+            net.client("did:plc:bobbbbbbbbbbbbbbbbbbbbbb", "bob.example"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let bob_anchor = bob.trust_anchor().await.unwrap();
+        // Pre-confirm bob.
+        alice.confirm_account(&bob_anchor).await.unwrap();
+        assert!(alice.is_confirmed(&bob_anchor.did).await.unwrap());
+
+        // Mock DoH returning a conflicting anchor for another DID under bob.example.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let other_did = "did:plc:cccccccccccccccccccccccc";
+        let fp = "01".repeat(32);
+        let body = serde_json::json!({
+            "Status": 0,
+            "Answer": [{
+                "name": "_dern.bob.example.",
+                "type": 16,
+                "data": format!("\"v=dern1; anchor={other_did}#{fp}\"")
+            }]
+        })
+        .to_string();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/dns-json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let doh = format!("http://localhost:{port}/dns-query");
+        let xrpc = dern_atproto::Xrpc::new().with_insecure_local(true);
+        let err = super::confirm_account_with_dns_at(
+            &alice,
+            &bob_anchor.did,
+            Some("bob.example"),
+            false,
+            true,
+            &xrpc,
+            &doh,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("DNS TXT anchor"), "{err}");
     }
 
     /// A vault whose host makes it fail to open must not drop out of a
