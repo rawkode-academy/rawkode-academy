@@ -58,38 +58,29 @@ bun run storybook     # Component development
 ### Platform Service
 ```bash
 cd platform/<service>
-bunx wrangler dev --local              # Local development
+bun x cf dev -m read-model             # Local development (-m picks read-model, write-model or http)
 bunx drizzle-kit generate              # Generate migrations
-bunx wrangler d1 migrations apply DB   # Apply migrations
-bunx wrangler deploy --config ./read-model/wrangler.jsonc
+bun x wrangler d1 migrations apply DB --local --config ./data-model/wrangler.jsonc   # Apply migrations (still Wrangler)
+bun x cf deploy -m read-model          # Deploy (generated cloudflare.config.ts)
 ```
 
 ## Observability
 
-All Cloudflare Workers must configure observability for Grafana. Add to `wrangler.jsonc`:
+All Cloudflare Workers must configure observability for Grafana. Platform services get this from the generated `cloudflare.config.ts`; hand-written configs add:
 
-```jsonc
-"observability": {
-  "traces": {
-    "enabled": true,
-    "destinations": ["grafana-traces"]
-  },
-  "logs": {
-    "enabled": true,
-    "destinations": ["grafana-logs"]
-  }
-}
+```ts
+observability: {
+  traces: { enabled: true, destinations: ["grafana-traces"] },
+  logs: { enabled: true, destinations: ["grafana-logs"] },
+},
 ```
 
 Workers that need analytics should also add the ANALYTICS service binding:
 
-```jsonc
-"services": [
-  {
-    "binding": "ANALYTICS",
-    "service": "rawkode-tools-observability-collector"
-  }
-]
+```ts
+env: {
+  ANALYTICS: { type: "worker", worker: "rawkode-tools-observability-collector" },
+},
 ```
 
 ## Related Documentation
