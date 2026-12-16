@@ -1,15 +1,23 @@
 {
-  "dependencies": {},
-  "devDependencies": {
-    "@biomejs/biome": "^1.9.4",
-    "@cloudflare/workers-types": "^4.20250426.0",
-    "@types/bun": "^1.4.4",
-    "@types/node": "^22.15.2",
-    "cf": "^1.1.0",
-    "vitest": "^4.1.8",
-    "wrangler": "^4.163.0"
-  },
-  "name": "email-service",
-  "private": true,
-  "type": "module"
+	"name": "email-service",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "cf build",
+		"deploy": "cf deploy --no-provision",
+		"dev": "cf dev",
+		"test": "vitest run"
+	},
+	"dependencies": {
+		"cloudevents": "^8.0.2"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^1.9.4",
+		"@cloudflare/workers-types": "^4.20250426.0",
+		"@types/bun": "^1.4.4",
+		"@types/node": "^22.15.2",
+		"cf": "^1.1.0",
+		"vitest": "^4.1.8",
+		"wrangler": "^4.163.0"
+	}
 }

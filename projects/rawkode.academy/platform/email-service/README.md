@@ -1,29 +1,19 @@
 # email-service
 
-A platform service for the Rawkode Academy.
-
-## Components
-
-This service includes: http
+The platform's email RPC worker (`platform-email-service-rpc`). It sends mail through Cloudflare Email Service and checks each member's preferences first. Other workers bind to it by name.
 
 ## Development
 
 ```bash
-# Install dependencies
 bun install
-
-# Run development server (read-model)
-bun x cf dev -m read-model
-
-# Generate database migrations
-bunx drizzle-kit generate
-
-# Apply migrations
-bun x wrangler d1 migrations apply DB --local --config ./data-model/wrangler.jsonc
+bun x cf dev          # run locally
+bun x vitest run      # tests
 ```
 
 ## Deployment
 
+CI deploys from `main` with `bun x cf deploy --no-provision` (see `env.cue`). To check the config and build without uploading:
+
 ```bash
-bun x cf deploy -m read-model
+bun x cf deploy --no-provision --dry-run
 ```
