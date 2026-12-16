@@ -182,6 +182,22 @@ class CustomTabsSignInLauncherTest {
 
         assertEquals(listOf("start", "stop"), keepAliveEvents)
         assertNull(state.pendingSignInUrl.value)
+        assertNull(nextStarted())
+        assertTrue(foreignActivities.calls.isEmpty())
+    }
+
+    @Test
+    fun queuedLaunchIsDroppedWhenSignInEndsBeforeMainLooperRuns() {
+        val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
+        host.attach(activity)
+        val launcher = launcher()
+
+        launcher.open("https://pds.example/oauth/authorize")
+        launcher.signInEnded()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertNull(shadowOf(activity).nextStartedActivity)
+        assertTrue(foreignActivities.calls.isEmpty())
     }
 
     private companion object {

@@ -18,6 +18,7 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.net.toUri
 import java.net.URI
 import java.net.URISyntaxException
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /** Keeps the process from being frozen while the user signs in in the browser. */
@@ -56,12 +57,13 @@ class CustomTabsSignInLauncher(
     private val host: ActivityHost,
     private val handle: ClientHandle,
     val state: SignInState,
-    lock: LockController,
+    private val lock: LockController,
     private val keepAlive: SignInKeepAlive = ServiceSignInKeepAlive(application),
     private val customTabsPackage: (Context) -> String? = ::defaultCustomTabsPackage,
     private val mainThread: Handler = Handler(Looper.getMainLooper()),
 ) : SignInLauncher {
     private val refusal = AtomicReference<DernFailure?>(null)
+    private val launchGeneration = AtomicLong(0)
 
     init {
         lock.registerLockHook(LockStage.SignIn, "sign-in state") { signInEnded() }
@@ -75,16 +77,21 @@ class CustomTabsSignInLauncher(
         }
         keepAlive.start()
         state.publish(url)
-        mainThread.post { launch(uri) }
+        val generation = launchGeneration.incrementAndGet()
+        val lockEpoch = lock.lockEpoch.value
+        mainThread.post { launch(uri, generation, lockEpoch) }
     }
 
     /** Opens the pending sign-in page again, for the pending sign-in card. */
     fun reopen() {
         val uri = state.pendingSignInUrl.value?.let(::signInUri) ?: return
-        mainThread.post { launch(uri) }
+        val generation = launchGeneration.incrementAndGet()
+        val lockEpoch = lock.lockEpoch.value
+        mainThread.post { launch(uri, generation, lockEpoch) }
     }
 
     override fun signInEnded() {
+        launchGeneration.incrementAndGet()
         keepAlive.stop()
         state.clear()
     }
@@ -92,13 +99,20 @@ class CustomTabsSignInLauncher(
     override fun takeRefusal(): DernFailure? = refusal.getAndSet(null)
 
     private fun refuse() {
+        launchGeneration.incrementAndGet()
         refusal.set(DernFailure.Failed(REFUSED_TEXT))
         state.clear()
         // Registered before Rust asked for the page, so this ends its wait now.
         runCatching { handle.client().cancelPendingOauth() }
     }
 
-    private fun launch(uri: Uri) {
+    private fun launch(uri: Uri, generation: Long, lockEpoch: Long) {
+        if (launchGeneration.get() != generation ||
+            state.pendingSignInUrl.value == null ||
+            lock.lockEpoch.value != lockEpoch
+        ) {
+            return
+        }
         val activity = host.current()
         val context: Context = activity ?: application
         val newTask = activity == null

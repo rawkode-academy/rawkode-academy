@@ -124,16 +124,20 @@ pub fn save_target(
     app_package: Option<&str>,
     app_cert_sha256: Option<&str>,
 ) -> SaveTarget {
-    if let Some(domain) = web_domain.map(str::trim).filter(|d| !d.is_empty())
-        && let Some(origin) = parse_save_origin(domain, web_scheme)
-    {
-        return SaveTarget {
-            name: origin.display_host(),
-            url: origin.format_origin(),
+    if let Some(domain) = web_domain.map(str::trim).filter(|d| !d.is_empty()) {
+        return match parse_save_origin(domain, web_scheme) {
+            Some(origin) => SaveTarget {
+                name: origin.display_host(),
+                url: origin.format_origin(),
+            },
+            None => SaveTarget {
+                name: String::new(),
+                url: String::new(),
+            },
         };
     }
-    let package = app_package.map_or_default(str::trim).to_owned();
-    if package.is_empty() {
+    let package = app_package.map_or_default(str::trim);
+    if !is_valid_app_package(package) {
         return SaveTarget {
             name: String::new(),
             url: String::new(),
@@ -144,7 +148,20 @@ pub fn save_target(
         .map_or_else(String::new, |sha| {
             format!("{APP_SCHEME}{package}?sha256={sha}")
         });
-    SaveTarget { name: package, url }
+    SaveTarget {
+        name: package.to_owned(),
+        url,
+    }
+}
+
+fn is_valid_app_package(package: &str) -> bool {
+    !package.is_empty()
+        && !package.starts_with('.')
+        && !package.ends_with('.')
+        && !package.contains("..")
+        && package
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
 }
 
 /// A confirmation the user gave in the client to release a login that does
@@ -765,5 +782,47 @@ mod tests {
             bindings: &bindings,
         };
         assert!(!login_matches(&web("github.com"), &login));
+    }
+
+    #[test]
+    fn save_target_never_falls_back_on_bad_web_domain_and_validates_package() {
+        let cert = "ab".repeat(32);
+        // Invalid web domain must return empty, never fall back to the browser package.
+        let empty = save_target(
+            Some("javascript:alert(1)"),
+            None,
+            Some("com.browser.app"),
+            Some(&cert),
+        );
+        assert_eq!(empty.name, "");
+        assert_eq!(empty.url, "");
+
+        let scheme_mismatch = save_target(
+            Some("https://bank.example"),
+            Some("http"),
+            Some("com.browser.app"),
+            Some(&cert),
+        );
+        assert_eq!(scheme_mismatch.url, "");
+
+        // Malformed package names are rejected instead of corrupting the URI.
+        for bad_pkg in [
+            "",
+            "com.app?sha256=dead",
+            "com.app#frag",
+            "com/app",
+            ".com.app",
+        ] {
+            let out = save_target(None, None, Some(bad_pkg), Some(&cert));
+            assert_eq!(out.name, "", "{bad_pkg}");
+            assert_eq!(out.url, "", "{bad_pkg}");
+        }
+
+        let valid = save_target(None, None, Some("com.example.bank_1"), Some(&cert));
+        assert_eq!(valid.name, "com.example.bank_1");
+        assert_eq!(
+            valid.url,
+            format!("androidapp://com.example.bank_1?sha256={cert}")
+        );
     }
 }
