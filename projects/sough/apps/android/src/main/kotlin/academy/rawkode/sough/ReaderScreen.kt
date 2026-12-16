@@ -173,7 +173,7 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                                         { Text("Unread only") })
                                 }
                                 AssistChip({ w.refreshFeeds(filter.source?.takeUnless { it.folder }?.id) }, { Text("Refresh") },
-                                    enabled = !w.busy, leadingIcon = { Icon(Icons.Default.Refresh, null) })
+                                    enabled = !w.busy)
                                 if (rankable) AssistChip({ w.rank(rows) }, { Text("Rank on device") }, enabled = !w.busy)
                                 if (filter.shelf == Shelf.Articles) {
                                     FilterChip(filter.bookmarks, {

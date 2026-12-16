@@ -62,13 +62,15 @@ internal fun ItemRow(
     feed: String, title: String, meta: String, unread: Boolean, faded: Boolean = false, note: String? = null,
     onClick: () -> Unit, trailing: (@Composable () -> Unit)? = null,
 ) {
+    Column {
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.Top) {
         Box(Modifier.padding(top = 7.dp).size(8.dp).clip(CircleShape)
             .background(if (unread) MaterialTheme.colorScheme.primary else Color.Transparent))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(feed, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
+            Text(feed, style = MaterialTheme.typography.labelMedium,
+                color = if (unread) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(2.dp))
             Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis,
@@ -84,6 +86,8 @@ internal fun ItemRow(
             }
         }
         trailing?.let { Spacer(Modifier.width(4.dp)); it() }
+    }
+    HorizontalDivider(Modifier.padding(start = 36.dp), color = MaterialTheme.colorScheme.outlineVariant)
     }
 }
 
@@ -129,14 +133,15 @@ internal fun MiniPlayer(
     title: String, subtitle: String, playing: Boolean, enabled: Boolean, progress: Float,
     toggle: () -> Unit, open: () -> Unit,
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RectangleShape) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RectangleShape, shadowElevation = 8.dp) {
         Column {
             LinearProgressIndicator({ progress.coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(3.dp),
-                color = MaterialTheme.colorScheme.primary, trackColor = MaterialTheme.colorScheme.outlineVariant)
+                color = MaterialTheme.colorScheme.primary, trackColor = MaterialTheme.colorScheme.outlineVariant,
+                gapSize = 0.dp, drawStopIndicator = {})
             Row(Modifier.fillMaxWidth().clickable(onClick = open).padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (subtitle.isNotEmpty()) Text(subtitle, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 }

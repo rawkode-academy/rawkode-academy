@@ -15,8 +15,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun Strip(content: @Composable RowScope.() -> Unit) {
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+internal fun Strip(inset: androidx.compose.ui.unit.Dp = 16.dp, content: @Composable RowScope.() -> Unit) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = inset),
         horizontalArrangement = Arrangement.spacedBy(6.dp), content = content)
 }
 
@@ -45,7 +45,7 @@ internal fun <T> Choice(label: String, value: T, values: List<T>, showValue: Boo
     var show by remember { mutableStateOf(false) }
     Box {
         AssistChip({ show = true }, { Text(if (showValue) "$label · $value" else label) },
-            trailingIcon = { Icon(Icons.Default.ArrowDropDown, null) })
+            trailingIcon = { Icon(Icons.Default.ArrowDropDown, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) })
         DropdownMenu(show, { show = false }) {
             values.forEach { choice ->
                 DropdownMenuItem({ Text(choice.toString()) }, { show = false; update(choice) })
@@ -131,7 +131,7 @@ internal fun StoryActions(row: Story, queue: List<Story>, w: WorkspaceModel, pla
     val item = row.item
     val save = w.saved.find { it.id == id }
     val index = queue.indexOfFirst { it.id == id }
-    Strip {
+    Strip(0.dp) {
         ActionChip(if (save?.bookmark == true) "Remove bookmark" else "Bookmark", !w.busy, if (save?.bookmark == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder) { w.edit { toggleBookmark(id, save?.bookmark != true) } }
         ActionChip(if (save?.readLater == true) "Remove from later" else "Read later", !w.busy, Icons.Default.DateRange) { w.edit { readLater(id, save?.readLater != true) } }
         Link(item?.link ?: row.saved?.link, w)
@@ -142,7 +142,7 @@ internal fun StoryActions(row: Story, queue: List<Story>, w: WorkspaceModel, pla
                     "played and read marks stay on this device.", !w.busy) { w.catchUp(item.publishedAt) }
         }
     }
-    if (row.audio && item != null) Strip {
+    if (row.audio && item != null) Strip(0.dp) {
         val playing = player.activeId == id && player.playing
         Button({ player.toggle(id) }, enabled = player.connected, shape = MaterialTheme.shapes.small) {
             Icon(if (playing) PauseIcon else Icons.Default.PlayArrow, null, Modifier.size(18.dp))
