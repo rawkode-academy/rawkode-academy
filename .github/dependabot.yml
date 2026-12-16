@@ -38,6 +38,12 @@ updates:
       - "/projects/tartan/docs"
       - "/projects/tartan/mcp"
       - "/projects/tartan/web"
+      # The other projects outside the Bun workspace that lock with npm.
+      - "/projects/collab.rawkode.academy"
+      - "/projects/rawkode.academy/platform/video-processing"
+      - "/projects/rawkode.academy/platform/youtube-control"
+      - "/projects/rawkode.academy/platform/youtube-sync"
+      - "/projects/rawkode.tools/mcp"
     schedule:
       interval: "weekly"
     # Ignore releases younger than three days. Security updates are exempt.
