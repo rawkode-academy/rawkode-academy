@@ -514,7 +514,9 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
         "/people" | "/people/resolve" => RouteClass::Read,
         // Only the caller's own notifications; marking them read changes nothing else.
         "/notifications" | "/notifications/read" => RouteClass::Read,
-        "/placements" | "/subscribers/{name}" | "/subscribers/{name}/events" => RouteClass::Admin,
+        "/placements" | "/subscribers/{name}" | "/subscribers/{name}/events" | "/ci/admissions" => {
+            RouteClass::Admin
+        }
         _ if is_get => RouteClass::Read,
         // A new non-GET route is forge administration until it is classified.
         _ => RouteClass::Admin,
@@ -534,6 +536,10 @@ pub fn tree_class(method: &Method, target: Option<&TreeTarget>, rights: Rights) 
         Some(Resource::Recheck(_)) => RouteClass::Recheck,
         // Moving an issue closes it and opens another: a write, as Issues' own tools check.
         Some(Resource::MoveIssue(_)) if !is_get => RouteClass::Write,
+        // Manual CI dispatch, rerun, and cancel require writer rights on the repository.
+        Some(Resource::CiDispatch | Resource::CiRerun(_) | Resource::CiCancel(_)) if !is_get => {
+            RouteClass::Write
+        }
         Some(Resource::ExtensionCall { call, .. }) if !is_get => {
             let admitted = call == "render"
                 || (call == "tools" && limited)
@@ -797,6 +803,8 @@ mod tests {
         );
         assert_eq!(classify(&post, "/tokens"), RouteClass::Tokens);
         assert_eq!(classify(&post, "/notifications/read"), RouteClass::Read);
+        assert_eq!(classify(&Method::PUT, "/ci/admissions"), RouteClass::Admin);
+        assert_eq!(classify(&get, "/ci/admissions"), RouteClass::Admin);
         assert_eq!(classify(&post, "/something/new"), RouteClass::Admin);
     }
 
@@ -867,6 +875,30 @@ mod tests {
         );
         assert_eq!(class(&post, "/-/api/tree/a/-/unknown"), RouteClass::Admin);
         assert_eq!(class(&get, "/-/api/tree/a/-/unknown"), RouteClass::Read);
+        assert_eq!(
+            class(&post, "/-/api/tree/acme/app/-/ci/dispatch"),
+            RouteClass::Write
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/acme/app/-/ci/runs/run_1/rerun"),
+            RouteClass::Write
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/acme/app/-/ci/runs/run_1/cancel"),
+            RouteClass::Write
+        );
+        assert_eq!(
+            class(&get, "/-/api/tree/acme/app/-/ci/runs"),
+            RouteClass::Read
+        );
+        assert_eq!(
+            class(&get, "/-/api/tree/acme/app/-/ci/runs/run_1"),
+            RouteClass::Read
+        );
+        assert_eq!(
+            class(&get, "/-/api/tree/acme/app/-/ci/checks"),
+            RouteClass::Read
+        );
     }
 
     #[test]

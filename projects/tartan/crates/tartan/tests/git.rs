@@ -330,6 +330,8 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,
         state_dir: dir.join("state"),
+        ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
+        ci_config: None,
     })
     .expect("installed once");
     // The deployment lists no modules until a test syncs some.

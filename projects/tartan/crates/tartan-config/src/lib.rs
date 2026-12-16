@@ -36,6 +36,7 @@
 //! from being silently ignored. An optional top-level `signing` is the repository's signing rule
 //! ([`signing`]); it is checked whether or not `extensions` is present.
 
+mod ci_deployment;
 pub mod deployment;
 pub mod did;
 mod files;

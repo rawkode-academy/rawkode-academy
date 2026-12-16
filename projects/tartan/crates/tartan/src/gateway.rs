@@ -53,6 +53,7 @@ pub fn router(state: GatewayState) -> Router {
         .merge(crate::people_routes::routes())
         .merge(crate::notification_routes::routes())
         .merge(crate::tree_routes::routes())
+        .merge(crate::ci_routes::global_routes())
         .merge(crate::import::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .layer(middleware::from_fn(security_headers));
