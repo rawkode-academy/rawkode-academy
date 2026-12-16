@@ -482,4 +482,123 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       }
     ]);
   });
+
+  it("refuses to fill a confirmed card control if its classified kind mutates before completion", async () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <form id="f">
+          <input id="f1" autocomplete="cc-name" />
+          <input id="f2" autocomplete="cc-number" />
+        </form>
+      </body></html>`,
+      { url: "https://checkout.example.com/pay" }
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const f1 = doc.getElementById("f1") as HTMLInputElement;
+    const f2 = doc.getElementById("f2") as HTMLInputElement;
+    setRect(f1, 20, 40, 200, 30);
+    setRect(f2, 20, 80, 200, 30);
+
+    const cardItem: ItemDetail = {
+      vault: "v",
+      itemId: "cc1",
+      name: "Corp Visa",
+      kind: "#CreditCard",
+      version: 1,
+      fields: {
+        holder: "Alice Example",
+        number: "4111111111111111",
+        cvc: "731"
+      },
+      evaluated: {},
+      notes: null,
+      tags: [],
+      favorite: false,
+      archived: false,
+      needsRotation: false,
+      urls: [],
+      sections: []
+    } as ItemDetail;
+
+    const ui = new ClosedShadowUi(doc, win, { minimumVisibleMs: 0 });
+    const bridge: AutofillBridge = {
+      getFrameMatches: vi.fn(),
+      getItemForFill: vi.fn().mockResolvedValue(cardItem),
+      getTotpForFill: vi.fn(),
+      requestCardOrIdentityFill: vi.fn().mockResolvedValue({ token: "t-reclassify" }),
+      getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
+      stageCredentialSave: vi.fn(),
+      getPendingSave: vi.fn(),
+      commitPendingSave: vi.fn(),
+      dismissPendingSave: vi.fn()
+    };
+    const ctrl = new AutofillController(doc, win, ui, bridge);
+
+    await ctrl.requestCardOrIdentityFill(f1, { vault: "v", itemId: "cc1", kind: "#CreditCard" });
+    // Page script mutates f1 from holder name to security code after confirmation.
+    f1.setAttribute("autocomplete", "cc-csc");
+
+    await ctrl.completeConfirmedFill("t-reclassify");
+    expect(f1.value).toBe("");
+    expect(f2.value).toBe("4111111111111111");
+  });
+
+  it("suppresses in-frame icon, dropdown and save banner inside nested frames without browser visibility reporting", async () => {
+    const parentDom = new JSDOM(`<!doctype html><html><body><iframe id="nested"></iframe></body></html>`, {
+      url: "https://auth.example.com/"
+    });
+    const iframe = parentDom.window.document.getElementById("nested") as HTMLIFrameElement;
+    const win = iframe.contentWindow as unknown as Window;
+    const doc = iframe.contentDocument!;
+    doc.open();
+    doc.write(
+      `<!doctype html><html><body>
+        <form id="f">
+          <input id="user" name="username" type="text" autocomplete="username" />
+          <input id="pw" name="password" type="password" autocomplete="current-password" />
+        </form>
+      </body></html>`
+    );
+    doc.close();
+    expect(win.top).not.toBe(win);
+    // Simulate a non-Chromium browser lacking IntersectionObserverEntry.prototype.isVisible.
+    Object.defineProperty(win, "IntersectionObserverEntry", {
+      configurable: true,
+      value: { prototype: {} }
+    });
+    const userEl = doc.getElementById("user") as HTMLInputElement;
+    const pwEl = doc.getElementById("pw") as HTMLInputElement;
+    userEl.value = "alice";
+    pwEl.value = "secret-pass";
+    setRect(userEl, 20, 40);
+    setRect(pwEl, 20, 90);
+
+    const ui = new ClosedShadowUi(doc, win, { minimumVisibleMs: 0 });
+    const stageCredentialSave = vi.fn();
+    const getPendingSave = vi.fn().mockResolvedValue({ origin: "https://auth.example.com", username: "alice", existingMatch: null, vaults: [] });
+    const getFrameMatches = vi.fn();
+    const bridge: AutofillBridge = {
+      getFrameMatches,
+      getItemForFill: vi.fn(),
+      getTotpForFill: vi.fn(),
+      requestCardOrIdentityFill: vi.fn(),
+      getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
+      stageCredentialSave,
+      getPendingSave,
+      commitPendingSave: vi.fn(),
+      dismissPendingSave: vi.fn()
+    };
+    const ctrl = new AutofillController(doc, win, ui, bridge);
+
+    await ctrl.handleFieldFocus(userEl);
+    await ctrl.openSuggestionsForAnchor(userEl);
+    await ctrl.handleCredentialSubmission(doc.getElementById("f") as HTMLFormElement);
+    await ctrl.checkAndPromptPendingSaveOnLoad();
+
+    expect(doc.querySelector("dern-ui-portal")).toBeNull();
+    expect(getFrameMatches).not.toHaveBeenCalled();
+    expect(stageCredentialSave).not.toHaveBeenCalled();
+    expect(getPendingSave).not.toHaveBeenCalled();
+  });
 });
