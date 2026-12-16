@@ -253,4 +253,59 @@ describe("Computed Visibility & Anti-Exfiltration Filtering", () => {
     }
     expect(isElementFillableAndVisible(doc.getElementById("ok")!, win)).toBe(true);
   });
+
+  it("blocks CSS Color 4 faint, same-background and unparseable text colours fail-closed", () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body style="background-color: rgb(255, 255, 255)">
+        <input id="target" type="text" />
+      </body></html>`,
+      { url: "https://shop.example/checkout" }
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const input = doc.getElementById("target")!;
+    makeVisibleRect(input, { left: 20, top: 20, width: 200, height: 30 });
+
+    const originalGetComputedStyle = win.getComputedStyle.bind(win);
+    let computedColour = "";
+    Object.defineProperty(win, "getComputedStyle", {
+      configurable: true,
+      value: (el: Element) => {
+        const real = originalGetComputedStyle(el);
+        if (el !== input) return real;
+        return new Proxy(real, {
+          get(target, prop, receiver) {
+            if (prop === "color") return computedColour;
+            if (prop === "getPropertyValue") {
+              return (name: string) =>
+                name === "-webkit-text-fill-color" ? "" : target.getPropertyValue(name);
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          }
+        });
+      }
+    });
+
+    for (const invisible of [
+      "oklch(0 0 0 / 0)",
+      "oklch(1 0 0)",
+      "oklab(1 0 0)",
+      "color(srgb 1 1 1 / 0.1)",
+      "color(srgb 1 1 1)",
+      "color(display-p3 1 0 0 / 0.1)",
+      "lab(50 0 0 / 0)",
+      "lch(50 20 120 / 0.2)",
+      "hwb(0 0% 0% / 0)",
+      "not-a-valid-colour(1, 2, 3)"
+    ]) {
+      computedColour = invisible;
+      expect(isElementFillableAndVisible(input, win), invisible).toBe(false);
+    }
+
+    for (const readable of ["oklch(0.2 0 0)", "color(srgb 0.05 0.05 0.05)"]) {
+      computedColour = readable;
+      expect(isElementFillableAndVisible(input, win), readable).toBe(true);
+    }
+  });
 });
