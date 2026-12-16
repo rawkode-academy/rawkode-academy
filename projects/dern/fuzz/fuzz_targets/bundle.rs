@@ -46,6 +46,7 @@ fn fixture() -> &'static Fixture {
         let vouched_dev = DeviceKeys::generate();
         let vouched_cert = cert::vouch_for_device(
             "did:plc:alice",
+            &account.root().verifying_key(),
             &issuer_dev,
             &vouched_dev.public(),
             "phone",

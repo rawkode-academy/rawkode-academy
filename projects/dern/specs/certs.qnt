@@ -31,6 +31,7 @@ module certsSpec {
   type Cert = {
     dev: str,
     issuer: str,
+    boundRoot: str,
     key: int,
     kind: DeviceKind,
     sigOk: bool,
@@ -87,7 +88,7 @@ module certsSpec {
       if (acc.keys().contains(c.dev) or rv.contains(c.dev) or not(c.sigOk)) acc
       else if (c.issuer == root)
         acc.put(c.dev, { dev: c.dev, issuer: c.issuer, key: c.key, kind: c.kind })
-      else if (c.issuer != c.dev and found.keys().contains(c.issuer))
+      else if (c.issuer != c.dev and c.boundRoot == root and found.keys().contains(c.issuer))
         if (found.get(c.issuer).kind == Full)
           acc.put(c.dev, { dev: c.dev, issuer: c.issuer, key: c.key, kind: c.kind })
         else
@@ -122,7 +123,7 @@ module certsSpec {
   val counts = counting(certs, activeRoot, effectiveRevoked)
 
   action init = all {
-    certs' = List({ dev: "laptop", issuer: INITIAL_ROOT, key: 1, kind: Full, sigOk: true }),
+    certs' = List({ dev: "laptop", issuer: INITIAL_ROOT, boundRoot: INITIAL_ROOT, key: 1, kind: Full, sigOk: true }),
     publishedRevoked' = Set(),
     pdsVisibleRevoked' = Set(),
     remembered' = Set(),
@@ -145,6 +146,7 @@ module certsSpec {
       certs' = certs.append({
         dev: dev,
         issuer: issuer,
+        boundRoot: currentHonestRoot,
         key: 1,
         kind: kindOf(dev),
         sigOk: true,
@@ -184,8 +186,9 @@ module certsSpec {
     nondet k = Set(1, 2).oneOf()
     nondet kd = Set(Full, Machine).oneOf()
     nondet atFront = Set(true, false).oneOf()
+    nondet br = HONEST_ROOTS.union(ATTACKER_ROOTS).oneOf()
     val sig = stolen.union(ATTACKER).contains(issuer)
-    val c = { dev: dev, issuer: issuer, key: k, kind: kd, sigOk: sig }
+    val c = { dev: dev, issuer: issuer, boundRoot: br, key: k, kind: kd, sigOk: sig }
     all {
       certs' = if (atFront) certs.foldl(List(c), (acc, x) => acc.append(x)) else certs.append(c),
       publishedRevoked' = publishedRevoked,
@@ -249,7 +252,7 @@ module certsSpec {
     certLen(certs) < MAX_CERTS,
     rootRots' = rootRots.append({ oldRoot: INITIAL_ROOT, newRoot: NEXT_ROOT, sigOk: true }),
     currentHonestRoot' = NEXT_ROOT,
-    certs' = certs.append({ dev: "laptop", issuer: NEXT_ROOT, key: 1, kind: Full, sigOk: true }),
+    certs' = certs.append({ dev: "laptop", issuer: NEXT_ROOT, boundRoot: NEXT_ROOT, key: 1, kind: Full, sigOk: true }),
     publishedRevoked' = publishedRevoked,
     pdsVisibleRevoked' = pdsVisibleRevoked,
     remembered' = remembered,
@@ -325,14 +328,14 @@ module certsSpec {
     val leafIssuer =
       if (hasPhone) resolved.get("phone").issuer
       else activeRoot
-    val leaf = { dev: "phone", issuer: leafIssuer, key: 1, kind: Full, sigOk: true }
+    val leaf = { dev: "phone", issuer: leafIssuer, boundRoot: activeRoot, key: 1, kind: Full, sigOk: true }
     conflict implies not(verifyChain(activeRoot, certs, leaf, effectiveRevoked))
 
   // A SignedCrl carrying `effectiveRevoked` prevents offline `verifyChain`
   // from accepting any revoked device or anything it vouched for.
   val crlStopsRevokedDevices =
     effectiveRevoked.forall(d => {
-      val c = { dev: d, issuer: activeRoot, key: 1, kind: kindOf(d), sigOk: true }
+      val c = { dev: d, issuer: activeRoot, boundRoot: activeRoot, key: 1, kind: kindOf(d), sigOk: true }
       not(verifyChain(activeRoot, certs, c, effectiveRevoked))
     })
 
@@ -364,7 +367,7 @@ module certsSpec {
   // revocations, demonstrating why short TTLs and SignedCrls are required.
   val witnessVerifyChainBlindWithoutCrl =
     effectiveRevoked.forall(d => {
-      val probe = { dev: d, issuer: activeRoot, key: 1, kind: kindOf(d), sigOk: true }
+      val probe = { dev: d, issuer: activeRoot, boundRoot: activeRoot, key: 1, kind: kindOf(d), sigOk: true }
       not(verifyChain(activeRoot, certs, probe, Set()))
     })
 

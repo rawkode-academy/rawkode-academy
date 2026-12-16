@@ -61,13 +61,14 @@ fn fixture() -> &'static Fixture {
             11,
         )
         .unwrap();
+        let r1_vk = account1.root().verifying_key();
         let phone = DeviceKeys::generate();
         let phone_cert =
-            cert::vouch_for_device(DID, &laptop, &phone.public(), "phone", DeviceKind::Full, 3)
+            cert::vouch_for_device(DID, &r1_vk, &laptop, &phone.public(), "phone", DeviceKind::Full, 3)
                 .unwrap();
         let tablet = DeviceKeys::generate();
         let tablet_cert =
-            cert::vouch_for_device(DID, &phone, &tablet.public(), "tablet", DeviceKind::Full, 4)
+            cert::vouch_for_device(DID, &r1_vk, &phone, &tablet.public(), "tablet", DeviceKind::Full, 4)
                 .unwrap();
         let ci = DeviceKeys::generate();
         let ci_cert_r1 = cert::certify_device(
@@ -216,6 +217,7 @@ fuzz_target!(|data: &[u8]| {
             8 => {
                 let fake_machine_child = cert::vouch_for_device(
                     DID,
+                    &f.account1.root().verifying_key(),
                     &f.ci,
                     &DeviceKeys::generate().public(),
                     "bad",

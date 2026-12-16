@@ -49,6 +49,10 @@
             "type": "string",
             "description": "Device id of the full device that vouched for this one. Absent when the root key signed it. The certificate counts only while the issuer counts."
           },
+          "rootKey": {
+            "type": "string",
+            "description": "ML-DSA-65 public root key this vouched certificate is bound to. Absent when the root key signed it. Unpadded base64url."
+          },
           "sig": {
             "type": "string",
             "description": "Signature by the root key, or by the issuer's ML-DSA-65 key when issuer is set. Unpadded base64url."

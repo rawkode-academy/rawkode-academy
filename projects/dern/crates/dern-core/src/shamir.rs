@@ -741,7 +741,15 @@ pub fn open_recovery_share_from_account(
     recipient_kem: &KemKey,
 ) -> Result<ShamirShare> {
     let verifying_key = match &record.issuer_device {
-        Some(device_id) => &issuer_account.device(device_id)?.public.sign,
+        Some(device_id) => {
+            let dev = issuer_account.device(device_id)?;
+            if dev.kind != crate::keys::DeviceKind::Full {
+                return Err(Error::NotAuthorized(format!(
+                    "device {device_id} is not a full device and cannot issue recovery shares"
+                )));
+            }
+            &dev.public.sign
+        }
         None => &issuer_account.root,
     };
     open_recovery_share(
@@ -1196,5 +1204,73 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn machine_device_cannot_issue_recovery_share() {
+        use crate::cert::{self, AccountRecords};
+        use crate::keys::DeviceKind;
+
+        let alice_acct = AccountKeys::generate();
+        let alice_dev = DeviceKeys::generate();
+        let alice_did = "did:plc:alice";
+        let bob_did = "did:plc:bob";
+        let bob_dev = DeviceKeys::generate();
+        let bob_dev_id = bob_dev.id();
+        let shares = split_secret(b"recovery-muk-32-bytes-0123456789", 2, 3).unwrap();
+        let alice_cert = cert::certify_device(
+            alice_did,
+            alice_acct.root(),
+            &alice_dev.public(),
+            "laptop",
+            DeviceKind::Full,
+            10,
+        )
+        .unwrap();
+        let machine_dev = DeviceKeys::generate();
+        let machine_cert = cert::certify_device(
+            alice_did,
+            alice_acct.root(),
+            &machine_dev.public(),
+            "ci",
+            DeviceKind::Machine,
+            1,
+        )
+        .unwrap();
+        let alice_with_machine = VerifiedAccount::verify(
+            alice_did,
+            &AccountRecords {
+                root: Some(cert::sign_root(alice_did, &alice_acct, 1)),
+                devices: vec![alice_cert, machine_cert],
+                revocations: vec![],
+                root_rotations: vec![],
+            },
+            None,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let from_machine = seal_recovery_share(
+            &SealRecoveryShare {
+                issuer_did: alice_did,
+                issuer_device: Some(&machine_dev.id()),
+                signer: machine_dev.signer(),
+                recipient_did: bob_did,
+                recipient_device: Some(&bob_dev_id),
+                recipient_kem: &bob_dev.public().kem,
+                generation: 4,
+                now: 1_700_000_200,
+            },
+            &shares[0],
+        )
+        .unwrap();
+        assert!(matches!(
+            open_recovery_share_from_account(
+                &from_machine,
+                &alice_with_machine,
+                bob_did,
+                bob_dev.kem_key(),
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
     }
 }

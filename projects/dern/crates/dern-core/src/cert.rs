@@ -78,6 +78,7 @@ pub fn certify_device(
         kem_key: device.kem.to_bytes(),
         created_at: now,
         issuer: None,
+        root_key: None,
         sig: Bytes::default(),
     };
     rec.sig = root.sign(rec.transcript(did).as_bytes());
@@ -86,10 +87,12 @@ pub fn certify_device(
 
 /// Certifies a device with an enrolled full device's own key, so adding a
 /// device does not need a recovery credential. The certificate counts only while
-/// the issuer itself is certified and unrevoked, so revoking a device also
-/// revokes every device it vouched for.
+/// the issuer itself is certified and unrevoked, and is bound to `root` so a
+/// pre-rotation vouched certificate cannot survive a root key rotation without
+/// re-certification.
 pub fn vouch_for_device(
     did: &str,
+    root: &VerifyingKey,
     issuer: &DeviceKeys,
     device: &DevicePublic,
     name: &str,
@@ -106,6 +109,7 @@ pub fn vouch_for_device(
         kem_key: device.kem.to_bytes(),
         created_at: now,
         issuer: Some(issuer.id()),
+        root_key: Some(root.to_bytes()),
         sig: Bytes::default(),
     };
     rec.sig = issuer.signer().sign(rec.transcript(did).as_bytes());
@@ -391,14 +395,24 @@ impl VerifiedAccount {
         let mut out = Vec::new();
         let mut at = self.devices.get(device);
         while let Some(issuer) = at.and_then(|d| d.issuer.as_ref()) {
+            let Some(next) = self.devices.get(issuer) else {
+                break;
+            };
             let Some(cert) = records.devices.iter().find(|r| {
                 r.device_id == *issuer
-                    && verify_issued(&self.did, &self.root, &self.devices, r).is_ok()
+                    && r.issuer == next.issuer
+                    && verify_issued(&self.did, &self.root, &self.devices, r).is_ok_and(
+                        |verified| {
+                            verified.public == next.public
+                                && verified.name == next.name
+                                && verified.kind == next.kind
+                        },
+                    )
             }) else {
                 break;
             };
             out.push(cert.clone());
-            at = self.devices.get(issuer);
+            at = Some(next);
             if out.len() > records.devices.len() {
                 break;
             }
@@ -471,6 +485,11 @@ fn verify_issued(
     match &rec.issuer {
         None => verify_device(did, root, rec),
         Some(id) => {
+            if rec.root_key.as_ref().map(Bytes::as_slice) != Some(root.as_slice()) {
+                return Err(Error::Protocol(
+                    "vouched device certificate is not bound to the active root key".into(),
+                ));
+            }
             let issuer = issuers
                 .get(id)
                 .filter(|i| i.kind == DeviceKind::Full && *id != rec.device_id)
@@ -518,6 +537,11 @@ pub fn verify_device(did: &str, root: &VerifyingKey, rec: &DeviceRecord) -> Resu
     if rec.issuer.is_some() {
         return Err(Error::Protocol(
             "device certificate is vouched for, not root-signed".into(),
+        ));
+    }
+    if rec.root_key.is_some() {
+        return Err(Error::Protocol(
+            "root-signed device certificate must not carry rootKey".into(),
         ));
     }
     root.verify(
@@ -752,9 +776,11 @@ mod tests {
             )
             .is_err()
         );
+        let acct = AccountKeys::generate();
         assert!(
             vouch_for_device(
                 "did:plc:x",
+                &acct.root().verifying_key(),
                 &device,
                 &device.public(),
                 &too_long,
@@ -763,5 +789,63 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn pre_rotation_vouched_cert_is_rejected_after_root_rotation_and_chain_matches_admitted_intermediate()
+     {
+        let did = "did:plc:alice";
+        let r0 = AccountKeys::generate();
+        let r1 = AccountKeys::generate();
+        let d = DeviceKeys::generate();
+        let v = DeviceKeys::generate();
+        let _d_r0 =
+            certify_device(did, r0.root(), &d.public(), "laptop", DeviceKind::Full, 1).unwrap();
+        let v_r0 = vouch_for_device(
+            did,
+            &r0.root().verifying_key(),
+            &d,
+            &v.public(),
+            "phone",
+            DeviceKind::Full,
+            2,
+        )
+        .unwrap();
+
+        // Even with zero revocations visible, v_r0 bound to R0 must not verify under R1.
+        let d_r1 =
+            certify_device(did, r1.root(), &d.public(), "laptop", DeviceKind::Full, 10).unwrap();
+        let recs_r1 = AccountRecords {
+            root: Some(sign_root(did, &r1, 10)),
+            root_rotations: vec![sign_root_rotation(did, r0.root(), &r1, 1, 10)],
+            devices: vec![d_r1.clone(), v_r0],
+            revocations: vec![],
+        };
+        let verified_r1 = VerifiedAccount::verify(did, &recs_r1, None, &BTreeSet::new()).unwrap();
+        assert!(verified_r1.devices.contains_key(&d.id()));
+        assert!(!verified_r1.devices.contains_key(&v.id()));
+
+        // Chain emission skips an intermediate cert with conflicting name/issuer.
+        let v_r1 = vouch_for_device(
+            did,
+            &r1.root().verifying_key(),
+            &d,
+            &v.public(),
+            "phone",
+            DeviceKind::Full,
+            11,
+        )
+        .unwrap();
+        let d_r1_renamed =
+            certify_device(did, r1.root(), &d.public(), "renamed", DeviceKind::Full, 12).unwrap();
+        let recs_dup = AccountRecords {
+            root: Some(sign_root(did, &r1, 10)),
+            root_rotations: vec![],
+            devices: vec![d_r1.clone(), d_r1_renamed, v_r1],
+            revocations: vec![],
+        };
+        let verified_dup = VerifiedAccount::verify(did, &recs_dup, None, &BTreeSet::new()).unwrap();
+        let chain = verified_dup.chain(&recs_dup, &v.id());
+        assert_eq!(chain, vec![d_r1]);
     }
 }

@@ -422,11 +422,9 @@ impl Publisher for MemoryClient {
 
     async fn publish_revocation(&self, record: &RevocationRecord) -> Result<()> {
         self.with(|w| {
-            w.public
-                .entry(self.did.clone())
-                .or_default()
-                .revocations
-                .push(record.clone());
+            let revocations = &mut w.public.entry(self.did.clone()).or_default().revocations;
+            revocations.retain(|r| !(r.device_id == record.device_id && r.sig == record.sig));
+            revocations.push(record.clone());
         });
         Ok(())
     }
@@ -907,7 +905,7 @@ struct TrustState {
     pins: BTreeMap<String, VerifyingKey>,
     items: BTreeMap<VaultRef, BTreeMap<String, ItemMark>>,
     metas: BTreeMap<VaultRef, (u64, [u8; 32])>,
-    audits: BTreeMap<VaultRef, (u64, [u8; 32])>,
+    audits: BTreeMap<VaultRef, Vec<(u64, [u8; 32])>>,
     revoked: BTreeMap<String, BTreeSet<crate::keys::DeviceId>>,
     cache: BTreeMap<VaultRef, VaultSnapshot>,
     accounts: BTreeMap<String, AccountRecords>,
@@ -1725,13 +1723,49 @@ impl RollbackStore for MemoryTrust {
     }
 
     async fn audit_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
-        Ok(self.state.lock().expect("lock").audits.get(vault).copied())
+        Ok(self
+            .state
+            .lock()
+            .expect("lock")
+            .audits
+            .get(vault)
+            .and_then(|tips| tips.iter().max_by_key(|(seq, _)| *seq).copied()))
+    }
+
+    async fn audit_high_waters(&self, vault: &VaultRef) -> Result<Vec<(u64, [u8; 32])>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("lock")
+            .audits
+            .get(vault)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
         let mut state = self.state.lock().expect("lock");
-        if state.audits.get(vault).is_none_or(|old| head.0 >= old.0) {
-            state.audits.insert(vault.clone(), head);
+        if state
+            .audits
+            .get(vault)
+            .is_none_or(|tips| tips.iter().all(|old| head.0 > old.0))
+        {
+            state.audits.insert(vault.clone(), vec![head]);
+        }
+        Ok(())
+    }
+
+    async fn set_audit_high_waters(
+        &self,
+        vault: &VaultRef,
+        tips: &[(u64, [u8; 32])],
+    ) -> Result<()> {
+        if !tips.is_empty() {
+            self.state
+                .lock()
+                .expect("lock")
+                .audits
+                .insert(vault.clone(), tips.to_vec());
         }
         Ok(())
     }
@@ -1743,7 +1777,7 @@ impl RollbackStore for MemoryTrust {
     ) -> Result<()> {
         let mut state = self.state.lock().expect("lock");
         match head {
-            Some(head) => state.audits.insert(vault.clone(), head),
+            Some(head) => state.audits.insert(vault.clone(), vec![head]),
             None => state.audits.remove(vault),
         };
         Ok(())

@@ -223,8 +223,10 @@ async fn build_rig_with(
     // Build vouch chain: MacBook Pro (root-signed) -> Device B -> Device C
     let dev_b = DeviceKeys::generate();
     let dev_c = DeviceKeys::generate();
+    let p_root_vk = p_acct.root().verifying_key();
     let cert_b = vouch_for_device(
         &personal_did,
+        &p_root_vk,
         &p_dev,
         &dev_b.public(),
         "Pixel Phone",
@@ -234,6 +236,7 @@ async fn build_rig_with(
     .expect("vouch B");
     let cert_c = vouch_for_device(
         &personal_did,
+        &p_root_vk,
         &dev_b,
         &dev_c.public(),
         "CI Runner",
