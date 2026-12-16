@@ -25,6 +25,6 @@ tasks: {
 	deploy: schema.#Task & {
 		hermetic: false
 		command:  "bun"
-		args: ["x", "wrangler", "deploy"]
+		args: ["x", "cf", "deploy", "--no-provision"]
 	}
 }

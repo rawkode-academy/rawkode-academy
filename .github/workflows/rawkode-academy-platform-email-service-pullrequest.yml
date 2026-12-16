@@ -10,19 +10,15 @@ on:
     - cue.mod/**
     - projects/*.cue
     - projects/rawkode.academy/*.cue
-    - projects/rawkode.academy/codegen/*.cue
-    - projects/rawkode.academy/codegen/platform-service.cue
-    - projects/rawkode.academy/codegen/platform-service.cue/**
     - projects/rawkode.academy/platform/*.cue
     - projects/rawkode.academy/platform/email-service/*.cue
+    - projects/rawkode.academy/platform/email-service/cloudflare.config.ts
+    - projects/rawkode.academy/platform/email-service/cloudflare.config.ts/**
     - projects/rawkode.academy/platform/email-service/env.cue
     - projects/rawkode.academy/platform/email-service/env.cue/**
-    - projects/rawkode.academy/platform/email-service/http/**
     - projects/rawkode.academy/platform/email-service/package.json
     - projects/rawkode.academy/platform/email-service/package.json/**
-    - projects/rawkode.academy/platform/email-service/service.cue
-    - projects/rawkode.academy/platform/email-service/service.cue/**
-    - projects/rawkode.academy/platform/email-service/tests/**
+    - projects/rawkode.academy/platform/email-service/rpc/**
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true

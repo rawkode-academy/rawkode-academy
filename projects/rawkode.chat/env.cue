@@ -29,9 +29,9 @@ ci: pipelines: {
 }
 
 tasks: {
-	// Pulls the published client, rewrites its wrangler config with the
-	// rawkode.chat identity and deploys it, all in one task: cuenv gives each
-	// task its own TMPDIR, so nothing is handed between tasks.
+	// Pulls the published client, builds the site and deploys it with cf, all in
+	// one task: cuenv gives each task its own TMPDIR, so nothing is handed
+	// between tasks.
 	deploy: schema.#Task & {
 		hermetic: false
 		command:  "bun"
