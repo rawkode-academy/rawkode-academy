@@ -28,15 +28,17 @@ How should a project declare its environment, tasks, CI and identity?
 
 ## Considered Options
 
-* cuenv: an `env.cue` per project, evaluated as CUE against `github.com/cuenv/cuenv/schema`
-* Per-language tooling (package.json scripts, Cargo, Makefiles) plus hand-written GitHub Actions
-* A monorepo build system such as Nx, Turborepo, Bazel or moon
+* cuenv: a tool purpose-built for this monorepo (by its maintainer), with an `env.cue` per project
+  evaluated as CUE against `github.com/cuenv/cuenv/schema`
+* An existing tool or combination of tools, such as per-language scripts with hand-written GitHub
+  Actions, or a monorepo build system such as Nx, Turborepo, Bazel or moon
 
 ## Decision Outcome
 
-Chosen option: "cuenv", because it is the only option that covers environment, secrets, tasks and
-generated CI in one typed file, across every language in the repository, and its CUE output can be
-read by other tools without executing anything.
+Chosen option: "cuenv", because it was purpose-built for this monorepo: one typed file per project
+covers environment, secrets, tasks and generated CI across every language here, and its CUE output
+can be read by other tools without executing anything. Building it, rather than adopting a tool,
+lets the monorepo's needs shape the tool directly.
 
 Every project has an `env.cue` that unifies with `schema.#Project`, sets `name` and, where useful,
 `displayName` and `group`, and declares its tasks and CI pipelines. `cuenv sync -A` writes the
@@ -54,6 +56,7 @@ generated files (GitHub workflows, `wrangler.jsonc`, `package.json` and others),
   changes.
 * Bad, because the monorepo depends on cuenv's release cadence; a schema bump touches every
   project and runs every pipeline.
+* Bad, because cuenv is maintained here rather than by a wider community, so its upkeep is ours.
 
 ### Confirmation
 
@@ -64,18 +67,14 @@ without an `env.cue` does not appear in CI or in Tartan's project list.
 
 ### cuenv
 
-* Good, because one typed file per project covers environment, secrets, tasks and CI.
-* Good, because CUE is declarative, so other tools can evaluate it safely.
-* Neutral, because it is young and evolves quickly.
+* Good, because it is purpose-built: one typed file per project covers environment, secrets, tasks
+  and CI, and it changes when the monorepo needs it to.
+* Good, because CUE is declarative, so other tools, including Tartan, can evaluate it safely.
+* Bad, because its upkeep and documentation fall on its maintainer.
 * Bad, because the CUE learning curve is steeper than YAML or JSON.
 
-### Per-language tooling plus hand-written workflows
+### An existing tool or combination of tools
 
-* Good, because each ecosystem uses its familiar tools.
-* Bad, because there is no shared task interface or project metadata, and workflows drift.
-
-### Nx, Turborepo, Bazel or moon
-
-* Good, because they offer task graphs and caching.
-* Bad, because they are JavaScript-centred (Nx, Turborepo) or heavy to adopt across many languages
-  (Bazel), and none manages environments, secrets and generated CI together.
+* Good, because they are documented and familiar to contributors.
+* Bad, because none of them covers environments, secrets, tasks, generated CI and project metadata
+  together across all the languages here.
