@@ -93,6 +93,7 @@ hook in walgit. Group and repository membership are still pending.
 | `extensions/issues` (`issues.tartan.rawkode.academy`) | a repository | numbered issues with typed properties from `tartan.rawkode.academy/types`; emits `x.issues.tartan.rawkode.academy.issue.created` and `.updated` snapshots |
 | `extensions/kanban` (`kanban.tartan.rawkode.academy`) | a repository | boards for the repository or a project, with columns, lanes and groups from Issues' properties; cards follow Issues' snapshots, and moving one calls Issues' `update`; requires Issues |
 | `extensions/openspec` (`openspec.tartan.rawkode.academy`) | a repository | [Browse specs, proposals and archived changes](docs/src/content/docs/openspec.mdx) on the default branch |
+| `extensions/adr` (`adr.tartan.rawkode.academy`) | a repository or project | [Browse architecture decision records](docs/src/content/docs/decisions.mdx) with each record's status, owners and date |
 | `extensions/reviews` (`reviews.tartan.rawkode.academy`) | a repository or project | assign a branch tip to a reviewer, discuss it and record a decision that expires on a push |
 | `extensions/delivery` (`delivery.tartan.rawkode.academy`) | a repository or project with Issues | [plan and claim work](docs/src/content/docs/delivery.mdx), follow linked reviews and report checks, deployments and rollbacks |
 | `extensions/fixture` (`tartan.fixture`) | a repository | test extension for event delivery |

@@ -238,6 +238,18 @@ export interface ComposeNode {
 	more?: string;
 }
 
+export interface DecisionStatusDef { value: string; label: string; tone?: Tone }
+export interface DecisionLogNode {
+	t: "decisionLog";
+	title: string;
+	/** Repository-relative directories; the first that exists holds the records. */
+	paths: string[];
+	statuses: DecisionStatusDef[];
+	requireOwner?: boolean;
+	/** The record shown: its number or file name without `.md`. */
+	selected?: string;
+}
+
 export type UiNode =
 	| StackNode
 	| RowNode
@@ -275,7 +287,8 @@ export type UiNode =
 	| FilterBarNode
 	| NavNode
 	| SplitNode
-	| ComposeNode;
+	| ComposeNode
+	| DecisionLogNode;
 
 export type NodeType = UiNode["t"];
 export type NodeOf<T extends NodeType> = Extract<UiNode, { t: T }>;
@@ -322,6 +335,7 @@ const NODE_TYPE_SET = {
 	nav: 1,
 	split: 1,
 	compose: 1,
+	decisionLog: 1,
 } satisfies Record<NodeType, 1>;
 export const NODE_TYPES = Object.keys(NODE_TYPE_SET) as NodeType[];
 

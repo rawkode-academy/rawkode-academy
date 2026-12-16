@@ -334,6 +334,7 @@ describe("against the sandbox gateway", () => {
 			[ISSUES, "Issues", 6],
 			[KANBAN, "Boards", undefined],
 			["openspec.tartan.rawkode.academy", "OpenSpec", undefined],
+			["adr.tartan.rawkode.academy", "Decisions", undefined],
 			["tartan.fixture", "Fixture", 2],
 			["reviews.tartan.rawkode.academy", "Reviews", 0],
 			["delivery.tartan.rawkode.academy", "Delivery", 1],

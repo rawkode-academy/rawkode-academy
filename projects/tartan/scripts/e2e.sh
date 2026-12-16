@@ -92,7 +92,7 @@ export CUE_REGISTRY="127.0.0.1:$(free_port)+insecure"
 export CUE_CACHE_DIR="$work/cue-cache"
 
 # Extensions: their own checks and tests, then their module directories for the host's tests.
-for extension in issues kanban openspec reviews delivery; do
+for extension in issues kanban openspec adr reviews delivery; do
 	(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
 done
 TARTAN_ISSUES_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/issues" "$root/.dev/packages/issues")"
@@ -101,6 +101,8 @@ TARTAN_KANBAN_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/ka
 export TARTAN_KANBAN_PACKAGE
 TARTAN_OPENSPEC_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/openspec" "$root/.dev/packages/openspec")"
 export TARTAN_OPENSPEC_PACKAGE
+TARTAN_ADR_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/adr" "$root/.dev/packages/adr")"
+export TARTAN_ADR_PACKAGE
 TARTAN_REVIEWS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/reviews" "$root/.dev/packages/reviews")"
 export TARTAN_REVIEWS_PACKAGE
 TARTAN_DELIVERY_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/delivery" "$root/.dev/packages/delivery")"

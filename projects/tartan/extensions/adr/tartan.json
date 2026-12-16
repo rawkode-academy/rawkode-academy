@@ -1,0 +1,18 @@
+{
+	"schema": 1,
+	"id": "adr.tartan.rawkode.academy",
+	"name": "Decisions",
+	"description": "Browse architecture decision records on the default branch, with each record's status, owners and date.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"storage": { "scope": "repo", "migrations": [] },
+	"contributes": {
+		"pages": [
+			{ "id": "log", "route": ":record?", "title": "Decisions", "render": "log" }
+		],
+		"slots": [
+			{ "slot": "repo.tab", "id": "decisions", "page": "log", "icon": "check", "right": "read" }
+		]
+	}
+}

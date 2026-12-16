@@ -67,5 +67,5 @@ before running the sandbox or the tests, and again after changing an extension:
 ```
 
 With `TARTAN_EXTENSION_PACKAGES` naming a directory of already built packages (`issues`,
-`kanban`, `openspec` and `fixture`, as `scripts/build-extension.sh` writes them or as published to the
+`kanban`, `openspec`, `adr`, `reviews`, `delivery` and `fixture`, as `scripts/build-extension.sh` writes them or as published to the
 module registry), the script only transpiles them.

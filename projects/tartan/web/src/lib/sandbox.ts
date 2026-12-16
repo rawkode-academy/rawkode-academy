@@ -762,6 +762,7 @@ export const sampleState = (): SandboxState => {
 			{ extension: issuesId, settings: { properties: settings } },
 			{ extension: kanbanId, settings: { boards } },
 			{ extension: "openspec.tartan.rawkode.academy" },
+			{ extension: "adr.tartan.rawkode.academy" },
 			{ extension: "tartan.fixture" },
 			{ extension: "reviews.tartan.rawkode.academy" },
 			{ extension: deliveryId },

@@ -163,10 +163,62 @@ const secondEarlier = make(
 		"src/lib.rs": LIB_2.replace(', "POST /orgs"', "").replace("len(), 3", "len(), 2"),
 	},
 );
+/** Architecture decision records in both common layouts: MADR front matter and adr-tools. */
+const DECISIONS: Files = {
+	"docs/adr/0001-record-architecture-decisions.md": `---
+status: accepted
+date: 2026-11-02
+decision-makers: [Ada Lovelace]
+---
+# Record architecture decisions
+
+## Context and Problem Statement
+
+We need to know why the API looks the way it does, long after the discussion has ended.
+
+## Decision Outcome
+
+Keep a numbered Markdown record per decision in \`docs/adr\`.
+`,
+	"docs/adr/0002-store-sessions-in-memory.md": `# 2. Store sessions in memory
+
+Date: 2026-11-10
+
+## Status
+
+Superseded by [3. Store sessions in Redis](0003-store-sessions-in-redis.md)
+
+## Context
+
+One instance serves every request.
+
+## Decision
+
+Keep sessions in a map in the process.
+`,
+	"docs/adr/0003-store-sessions-in-redis.md": `---
+status: proposed
+date: 2026-12-01
+tags: [storage]
+---
+# Store sessions in Redis
+
+## Context and Problem Statement
+
+A second instance behind the load balancer cannot see the first one's sessions.
+
+## Considered Options
+
+- Sticky sessions
+- Redis
+`,
+};
+
 const third = make("third", second.commit.sha, 0, "Document the layout", "", null, {
 	...second.files,
 	"README.md": README_2,
 	"docs/guide.md": GUIDE,
+	...DECISIONS,
 });
 
 /**

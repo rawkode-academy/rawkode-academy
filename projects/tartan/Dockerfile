@@ -31,7 +31,7 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	rustup target add wasm32-unknown-unknown \
-	&& for extension in issues kanban openspec reviews delivery fixture; do \
+	&& for extension in issues kanban openspec adr reviews delivery fixture; do \
 		CARGO_TARGET_DIR=/tmp/target scripts/build-extension.sh "extensions/$extension" "/out/$extension" >/dev/null; \
 	done
 

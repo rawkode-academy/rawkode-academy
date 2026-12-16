@@ -862,6 +862,45 @@ pub fn filter_bar_with(filters: &[Filter], refresh: bool, end: Vec<Node>) -> Nod
 	)
 }
 
+/// A status of a [`decision_log`], in lifecycle order, with how the web shows it.
+pub struct DecisionStatus<'a> {
+	pub value: &'a str,
+	pub label: &'a str,
+	pub tone: Tone,
+}
+
+/// A log of decision records: numbered Markdown files in a directory of the
+/// default branch, each with a status, owners and a date in its front matter
+/// or headings. The web reads the first of `paths` that exists.
+pub struct DecisionLog<'a> {
+	pub title: &'a str,
+	/// Repository-relative directories to look in, in order.
+	pub paths: &'a [String],
+	pub statuses: &'a [DecisionStatus<'a>],
+	/// Flag records that name no owner.
+	pub require_owner: bool,
+	/// The record shown: its number or file name without `.md`.
+	pub selected: Option<&'a str>,
+}
+
+pub fn decision_log(log: &DecisionLog<'_>) -> Node {
+	let statuses = log
+		.statuses
+		.iter()
+		.map(|s| json!({ "value": s.value, "label": s.label, "tone": s.tone.as_str() }))
+		.collect();
+	node(
+		"decisionLog",
+		vec![
+			("title", json!(log.title)),
+			("paths", json!(log.paths)),
+			("statuses", Value::Array(statuses)),
+			("requireOwner", json!(log.require_owner)),
+			("selected", json!(log.selected)),
+		],
+	)
+}
+
 /// An object of the fields that are not null.
 fn node_fields(fields: Vec<(&str, Value)>) -> Value {
 	let mut map = Map::new();
@@ -1036,6 +1075,13 @@ mod tests {
 				link("Issue 3", "issues/3"),
 				link("Home", "/acme/web"),
 				link("Docs", "https://example.com/docs"),
+				decision_log(&DecisionLog {
+					title: "Decisions",
+					paths: &["docs/adr".into(), "adr".into()],
+					statuses: &[DecisionStatus { value: "accepted", label: "Accepted", tone: Tone::Success }],
+					require_owner: true,
+					selected: Some("7"),
+				}),
 				person("acct_01jdzx3v6q8k9m2n4p5r7s8t9w"),
 				person("did:plc:ewvi7nxzyoun6zhxrhs64oiz"),
 				kv(vec![("State".into(), json!("open")), ("Who".into(), person("did:web:rawkode.dev"))]),
