@@ -14,8 +14,9 @@ _service: gen.#PlatformService & {
 		d1Databases: [{
 			binding:      "DB"
 			databaseName: "platform-show-seasons"
-			// Provisioned by infrastructure/platform-databases. No id here: wrangler
-			// looks the database up by name when it migrates and deploys.
+			databaseId:   "bc6ea90b-bda4-495a-83ab-c92be2310e43"
+			// Provisioned by infrastructure/platform-databases. The id is pinned
+			// because deploys run with --no-provision and never create resources.
 		}]
 	}
 }

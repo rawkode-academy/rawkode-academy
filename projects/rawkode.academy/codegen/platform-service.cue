@@ -182,9 +182,9 @@ import (
 	let _wranglerMigrate = "bun x wrangler d1 migrations apply DB --remote --config ./data-model/wrangler.jsonc"
 	let _ciDeployCommands = [
 		if _hasMigrations {_wranglerMigrate},
-		if includeReadModel {"\(_cf) deploy -m read-model --force"},
-		if includeWriteModel {"\(_cf) deploy -m write-model --force"},
-		if includeHttp {"\(_cf) deploy -m http --force"},
+		if includeReadModel {"\(_cf) deploy -m read-model --no-provision"},
+		if includeWriteModel {"\(_cf) deploy -m write-model --no-provision"},
+		if includeHttp {"\(_cf) deploy -m http --no-provision"},
 	]
 	let _ciDryRunCommands = [
 		if includeReadModel {"\(_cf) deploy -m read-model --dry-run"},
@@ -285,7 +285,7 @@ import (
 					hermetic: false
 					dir: from: "caller"
 					command: "sh"
-					args: ["-c", "\(_cf) deploy -m read-model --force"]
+					args: ["-c", "\(_cf) deploy -m read-model --no-provision"]
 					inputs: list.Concat([_serviceDefinitionInputs, ["read-model/**", "data-model/**", "package.json"]])
 				}
 			}
@@ -294,7 +294,7 @@ import (
 					hermetic: false
 					dir: from: "caller"
 					command: "sh"
-					args: ["-c", "\(_cf) deploy -m write-model --force"]
+					args: ["-c", "\(_cf) deploy -m write-model --no-provision"]
 					inputs: list.Concat([_serviceDefinitionInputs, ["write-model/**", "data-model/**", "package.json"]])
 				}
 			}
@@ -303,7 +303,7 @@ import (
 					hermetic: false
 					dir: from: "caller"
 					command: "sh"
-					args: ["-c", "\(_cf) deploy -m http --force"]
+					args: ["-c", "\(_cf) deploy -m http --no-provision"]
 					inputs: list.Concat([_serviceDefinitionInputs, ["http/**", "data-model/**", "package.json"]])
 				}
 			}
@@ -759,9 +759,10 @@ import (
 #D1DatabaseBinding: {
 	binding!:       string
 	databaseName!:  string
-	// Omit for databases provisioned as code: wrangler resolves the id from
-	// databaseName when deploying and migrating.
-	databaseId?:    string
+	// Required: databases are provisioned as code (infrastructure/platform-
+	// databases) and deploys run `cf deploy --no-provision`, which fails on a
+	// binding without an id instead of letting cf create a database.
+	databaseId!:    string
 	migrationsDir?: string
 }
 
