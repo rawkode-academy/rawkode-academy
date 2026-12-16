@@ -14,7 +14,7 @@
     "@cloudflare/workers-oauth-provider": "1.4.2",
     "@modelcontextprotocol/server": "2.4.0",
     "agents": "0.36.0",
-    "zod": "4.3.6"
+    "zod": "4.6.7"
   },
   "overrides": {
     "workerd": "1.20261031.1"
