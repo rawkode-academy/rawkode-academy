@@ -77,7 +77,7 @@ class ScreenshotTest {
             SearchField("", "Search") {}
             Strip {
                 FilterChip(true, {}, { Text("Unread only") })
-                AssistChip({}, { Text("Refresh") }, leadingIcon = { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Default.Refresh, null) })
+                AssistChip({}, { Text("Refresh") })
                 Choice("Mark read", "Age", listOf("All", "1 day"), showValue = false) {}
             }
             ItemRow("The New Stack", "Kubernetes 1.36 finally ships in-place pod resize to everyone", "14 Dec 2026", true, note = "Worth reading", onClick = {})
@@ -91,7 +91,7 @@ class ScreenshotTest {
 
     @Composable private fun Reader() = Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState())) {
         ArticleHeader("The New Stack", "Kubernetes 1.36 finally ships in-place pod resize to everyone")
-        Strip {
+        Strip(0.dp) {
             Button({}, shape = MaterialTheme.shapes.small) {
                 androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Default.PlayArrow, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp)); Text("Play")
