@@ -108,13 +108,27 @@ import (
 				}
 			}
 
+			// One config per service: cf reads cloudflare.config.ts from the project
+			// root and `-m <component>` picks the read-model, write-model or http
+			// worker. (cf checks for a wrangler dependency in the config's own
+			// directory, so per-component configs would each need a package.json.)
+			"cloudflare.config.ts": gen.#TypeScriptFile & {
+				mode:    "managed"
+				content: _configTs
+			}
+
+			// D1 migrations still go through Wrangler: `cf d1 migrations apply` takes
+			// a database ID, and these databases are addressed by name. This config
+			// holds only what `wrangler d1 migrations apply` reads.
+			if _hasMigrations {
+				"data-model/wrangler.jsonc": gen.#JSONCFile & {
+					mode:    "managed"
+					content: json.Indent(json.Marshal(_migrationsWrangler), "", "\t")
+				}
+			}
+
 			// Read model
 			if includeReadModel {
-				"read-model/wrangler.jsonc": gen.#JSONCFile & {
-					mode:    "managed"
-					content: json.Indent(json.Marshal(_readModelWrangler), "", "\t")
-				}
-
 				"read-model/main.ts": gen.#TypeScriptFile & {
 					mode:    "managed"
 					content: _readModelMainTs
@@ -138,11 +152,6 @@ import (
 
 			// Write model
 			if includeWriteModel {
-				"write-model/wrangler.jsonc": gen.#JSONCFile & {
-					mode:    "managed"
-					content: json.Indent(json.Marshal(_writeModelWrangler), "", "\t")
-				}
-
 				"write-model/main.ts": gen.#TypeScriptFile & {
 					mode:    "scaffold"
 					content: _writeModelMainTs
@@ -151,11 +160,6 @@ import (
 
 			// HTTP service
 			if includeHttp {
-				"http/wrangler.jsonc": gen.#JSONCFile & {
-					mode:    "managed"
-					content: json.Indent(json.Marshal(_httpWrangler), "", "\t")
-				}
-
 				"http/main.ts": gen.#TypeScriptFile & {
 					mode:    "scaffold"
 					content: _httpMainTs
@@ -170,12 +174,22 @@ import (
 	}
 
 	let _t = tasks
-	let _wranglerWithNode24 = "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c env CLOUDFLARE_API_TOKEN=\"$CLOUDFLARE_API_TOKEN\" CLOUDFLARE_ACCOUNT_ID=\"$CLOUDFLARE_ACCOUNT_ID\" bun x wrangler"
+	// Tools come from the project's Nix flake runtime (bun, Node 24), which
+	// cuenv activates for every task. The cf CLI itself is a workspace
+	// dependency, so `bun x cf` runs the version pinned in bun.lock. `cf deploy`
+	// reads the service's cloudflare.config.ts; `-m` picks the worker.
+	let _cf = "bun x cf"
+	let _wranglerMigrate = "bun x wrangler d1 migrations apply DB --remote --config ./data-model/wrangler.jsonc"
 	let _ciDeployCommands = [
-		if _hasMigrations {_wranglerWithNode24 + " d1 migrations apply DB --remote --config " + _migrationsConfig},
-		if includeReadModel {_wranglerWithNode24 + " deploy --config ./read-model/wrangler.jsonc"},
-		if includeWriteModel {_wranglerWithNode24 + " deploy --config ./write-model/wrangler.jsonc"},
-		if includeHttp {_wranglerWithNode24 + " deploy --config ./http/wrangler.jsonc"},
+		if _hasMigrations {_wranglerMigrate},
+		if includeReadModel {"\(_cf) deploy -m read-model --force"},
+		if includeWriteModel {"\(_cf) deploy -m write-model --force"},
+		if includeHttp {"\(_cf) deploy -m http --force"},
+	]
+	let _ciDryRunCommands = [
+		if includeReadModel {"\(_cf) deploy -m read-model --dry-run"},
+		if includeWriteModel {"\(_cf) deploy -m write-model --dry-run"},
+		if includeHttp {"\(_cf) deploy -m http --dry-run"},
 	]
 	let _serviceDefinitionInputs = ["env.cue", "service.cue", schema.#ModuleFiles & {paths: ["projects/rawkode.academy/codegen/platform-service.cue"]}]
 	let _ciDeployInputSets = [
@@ -202,36 +216,25 @@ import (
 			]
 		}
 
-		// Pull requests run the service's tests without credentials. cuenv only
-		// runs the task for services whose files the pull request touched.
-		if ciTests {
-			pullRequest: {
-				when: pullRequest: true
-				tasks: [_t.ciTest]
-			}
+		// Pull requests run the service's tests and a deploy dry run (build plus
+		// config checks, no upload) without credentials. cuenv only runs the tasks
+		// for services whose files the pull request touched.
+		pullRequest: {
+			when: pullRequest: true
+			tasks: [
+				if ciTests {_t.ciTest},
+				_t.ciDryRun,
+			]
 		}
 	}
 
 	// A service owns migrations when it has a data-model, a "DB" D1 binding, and
 	// at least one deployable worker (read-model or http) to apply them through.
-	// migrations_dir is auto-injected for the DB binding on whichever worker owns
-	// it, so http-only services (no read-model) apply migrations via the http
-	// worker — CI deploys then never need a manual `wrangler d1 migrations apply`.
 	_dbBindings: [for db in _bindings.d1Databases if db.binding == "DB" {db}]
 	_hasMigrations: includeDataModel && len(_dbBindings) > 0 && (includeReadModel || includeHttp)
 
-	// The worker config that owns the DB binding (and thus runs migrations): the
-	// http worker when there is no read-model, otherwise the read-model.
-	_migrationsConfig: string | *"./read-model/wrangler.jsonc"
-	if !includeReadModel && includeHttp {
-		_migrationsConfig: "./http/wrangler.jsonc"
-	}
-	_migrationsConfigInput: strings.TrimPrefix(_migrationsConfig, "./")
-
 	// Auto-generated deploy tasks based on enabled features. Services that own a
 	// D1 schema also get a `migrate` task, ordered before deploy in the pipeline.
-	// Run Wrangler through a Nix-provided Node 24 toolchain because Wrangler 4
-	// rejects the GitHub runner's Node 20 default.
 	// `hermetic: false` so tasks inherit the activated environment and secrets.
 	// `inputs` drive cuenv change-detection: without them the deploy/migrate
 	// tasks are never "affected" and CI skips them. data-model/** is shared by
@@ -243,7 +246,7 @@ import (
 			hermetic: false
 			dir: from: "caller"
 			command: "sh"
-			args: ["-lc", "[ -d tests ] || exit 0\nnix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun test"]
+			args: ["-c", "[ -d tests ] || exit 0\nbun test"]
 			inputs: list.Concat([list.Concat(_ciDeployInputSets), ["tests/**"]])
 		}
 
@@ -251,7 +254,16 @@ import (
 			hermetic: false
 			dir: from: "caller"
 			command: "sh"
-			args: ["-lc", strings.Join(_ciDeployCommands, "\n")]
+			args: ["-c", strings.Join(_ciDeployCommands, "\n")]
+			inputs: list.Concat(_ciDeployInputSets)
+		}
+
+		ciDryRun: schema.#Task & {
+			description: "deploy-dry-run"
+			hermetic:    false
+			dir: from: "caller"
+			command: "sh"
+			args: ["-c", strings.Join(_ciDryRunCommands, "\n")]
 			inputs: list.Concat(_ciDeployInputSets)
 		}
 
@@ -260,8 +272,8 @@ import (
 				hermetic: false
 				dir: from: "caller"
 				command: "sh"
-				args: ["-lc", _wranglerWithNode24 + " d1 migrations apply DB --remote --config " + _migrationsConfig]
-				inputs: list.Concat([_serviceDefinitionInputs, ["data-model/**", _migrationsConfigInput]])
+				args: ["-c", _wranglerMigrate]
+				inputs: list.Concat([_serviceDefinitionInputs, ["data-model/**"]])
 			}
 		}
 
@@ -273,7 +285,7 @@ import (
 					hermetic: false
 					dir: from: "caller"
 					command: "sh"
-					args: ["-lc", _wranglerWithNode24 + " deploy --config ./read-model/wrangler.jsonc"]
+					args: ["-c", "\(_cf) deploy -m read-model --force"]
 					inputs: list.Concat([_serviceDefinitionInputs, ["read-model/**", "data-model/**", "package.json"]])
 				}
 			}
@@ -282,7 +294,7 @@ import (
 					hermetic: false
 					dir: from: "caller"
 					command: "sh"
-					args: ["-lc", _wranglerWithNode24 + " deploy --config ./write-model/wrangler.jsonc"]
+					args: ["-c", "\(_cf) deploy -m write-model --force"]
 					inputs: list.Concat([_serviceDefinitionInputs, ["write-model/**", "data-model/**", "package.json"]])
 				}
 			}
@@ -291,7 +303,7 @@ import (
 					hermetic: false
 					dir: from: "caller"
 					command: "sh"
-					args: ["-lc", _wranglerWithNode24 + " deploy --config ./http/wrangler.jsonc"]
+					args: ["-c", "\(_cf) deploy -m http --force"]
 					inputs: list.Concat([_serviceDefinitionInputs, ["http/**", "data-model/**", "package.json"]])
 				}
 			}
@@ -339,7 +351,8 @@ import (
 			"@types/bun":                "^1.4.4"
 			"@types/node":               "^22.15.2"
 			"vitest":                    "^4.1.8"
-			"wrangler":                  "^4.13.2"
+			"cf":                        "^1.1.0"
+			"wrangler":                  "^4.163.0"
 			for k, v in additionalDevDependencies {
 				"\(k)": v
 			}
@@ -419,174 +432,190 @@ import (
 		bun install
 
 		# Run development server (read-model)
-		bunx wrangler dev --config ./read-model/wrangler.jsonc
+		bun x cf dev -m read-model
 
 		# Generate database migrations
 		bunx drizzle-kit generate
 
 		# Apply migrations
-		bunx wrangler d1 migrations apply DB --config ./read-model/wrangler.jsonc
+		bun x wrangler d1 migrations apply DB --local --config ./data-model/wrangler.jsonc
 		```
 
 		## Deployment
 
 		```bash
-		bunx wrangler deploy --config ./read-model/wrangler.jsonc
+		bun x cf deploy -m read-model
 		```
 		"""
 
 	// ========================================================================
-	// Wrangler configs
+	// cloudflare.config.ts (cf CLI)
 	// ========================================================================
 
-	_baseWrangler: {
-		"$schema":          "./node_modules/wrangler/config-schema.json"
-		compatibility_date: "2025-04-05"
-		compatibility_flags: ["nodejs_compat"]
-		keep_vars:   false
-		minify:      true
-		workers_dev: true
+	// One cloudflare.config.ts per service. Binding values are the plain objects
+	// cf's `bindings.*` helpers return, so the file needs only defineConfig. The
+	// mode (`cf deploy -m read-model`) selects which worker the service builds.
+	_workerModes: {
+		if includeReadModel {"read-model": _readModelWorker}
+		if includeWriteModel {"write-model": _writeModelWorker}
+		if includeHttp {"http": _httpWorker}
+	}
+	_modeCases: [for m, w in _workerModes {
+		"\tcase \"\(m)\":\n\t\treturn \(strings.Replace(json.Indent(json.Marshal({worker: w}), "", "\t"), "\n", "\n\t", -1));"
+	}]
+	_configTs: """
+		// Generated by cuenv codegen (projects/rawkode.academy/codegen/platform-service.cue). Do not edit.
+		// Select the worker with the mode: cf build|deploy -m \(strings.Join([for m, _ in _workerModes {m}], "|")).
+		import { defineConfig } from "cf/config";
+
+		export default defineConfig(({ mode }) => {
+			switch (mode) {
+		\(strings.Join(_modeCases, "\n"))
+			default:
+				throw new Error(`Unknown mode "${mode}"; use \(strings.Join([for m, _ in _workerModes {m}], ", "))`);
+			}
+		});
+
+		"""
+
+	_domains: [for r in _bindings.routes if r.customDomain != _|_ if r.customDomain {r.pattern}]
+	_fetchTriggers: [for r in _bindings.routes if r.customDomain == _|_ || !r.customDomain {
+		type:    "fetch"
+		pattern: r.pattern
+		if r.zoneName != _|_ {
+			zone: r.zoneName
+		}
+	}]
+	_cronTriggers: [for c in _bindings.crons {
+		type:     "scheduled"
+		schedule: c
+	}]
+	_triggers: list.Concat([_cronTriggers, _fetchTriggers])
+
+	_baseWorker: {
+		compatibilityDate:  "2025-04-05"
+		compatibilityFlags: ["nodejs_compat"]
+		workersDev:         true
 		placement: mode: "smart"
 		observability: {
-			enabled:            true
-			head_sampling_rate: 1
+			enabled:         true
+			headSamplingRate: 1
 			traces: {
 				enabled: true
 				destinations: ["grafana-traces"]
 			}
 			logs: {
-				enabled:            true
-				invocation_logs:    true
-				head_sampling_rate: 1
+				enabled:         true
+				invocationLogs:  true
+				headSamplingRate: 1
 				destinations: ["grafana-logs"]
 			}
 		}
 
-		if len(_bindings.d1Databases) > 0 {
-			d1_databases: [for db in _bindings.d1Databases {
-				binding:       db.binding
-				database_name: db.databaseName
-				if db.databaseId != _|_ {
-					database_id: db.databaseId
-				}
-				if db.migrationsDir != _|_ {
-					migrations_dir: db.migrationsDir
-				}
-			}]
+		if len(_domains) > 0 {
+			domains: _domains
 		}
-
-		if len(_bindings.kvNamespaces) > 0 {
-			kv_namespaces: [for kv in _bindings.kvNamespaces {
-				binding: kv.binding
-				id:      kv.id
-			}]
-		}
-
-		if len(_bindings.r2Buckets) > 0 {
-			r2_buckets: [for bucket in _bindings.r2Buckets {
-				binding:     bucket.binding
-				bucket_name: bucket.bucketName
-			}]
-		}
-
-		if len(_bindings.services) > 0 {
-			services: [for svc in _bindings.services {
-				binding: svc.binding
-				service: svc.service
-			}]
+		if len(_triggers) > 0 {
+			triggers: _triggers
 		}
 
 		// Workflows are intentionally NOT bound in the shared base. A Cloudflare
 		// Workflow can only be owned by a single worker, and in our CQRS layout
 		// the write-model owns and invokes them (read models never mutate). The
-		// binding is emitted only on _writeModelWrangler below.
-
-		if len(_bindings.routes) > 0 {
-			routes: [for route in _bindings.routes {
-				pattern: route.pattern
-				if route.customDomain != _|_ {
-					custom_domain: route.customDomain
+		// binding is emitted only on _writeModelWorker below.
+		env: {
+			for db in _bindings.d1Databases {
+				(db.binding): {
+					type: "d1"
+					name: db.databaseName
+					if db.databaseId != _|_ {
+						id: db.databaseId
+					}
 				}
-				if route.zoneName != _|_ {
-					zone_name: route.zoneName
+			}
+			for kv in _bindings.kvNamespaces {
+				(kv.binding): {type: "kv", id: kv.id}
+			}
+			for bucket in _bindings.r2Buckets {
+				(bucket.binding): {type: "r2", name: bucket.bucketName}
+			}
+			for svc in _bindings.services {
+				(svc.binding): {type: "worker", worker: svc.service}
+			}
+			for email in _bindings.sendEmail {
+				(email.name): {
+					type: "send-email"
+					if email.destinationAddress != _|_ {
+						destinationAddress: email.destinationAddress
+					}
+					if email.allowedDestinationAddresses != _|_ {
+						allowedDestinationAddresses: email.allowedDestinationAddresses
+					}
 				}
-			}]
-		}
-
-		if len(_bindings.sendEmail) > 0 {
-			send_email: [for email in _bindings.sendEmail {
-				name: email.name
-				if email.destinationAddress != _|_ {
-					destination_address: email.destinationAddress
+			}
+			for secret in _bindings.secretStoreSecrets {
+				(secret.binding): {
+					type:       "secrets-store-secret"
+					storeId:    secret.storeId
+					secretName: secret.secretName
 				}
-				if email.allowedDestinationAddresses != _|_ {
-					allowed_destination_addresses: email.allowedDestinationAddresses
-				}
-			}]
-		}
-
-		if len(_bindings.secretStoreSecrets) > 0 {
-			secrets_store_secrets: [for secret in _bindings.secretStoreSecrets {
-				binding:     secret.binding
-				store_id:    secret.storeId
-				secret_name: secret.secretName
-			}]
-		}
-
-		if len(_bindings.crons) > 0 {
-			triggers: {
-				crons: _bindings.crons
+			}
+			for k, v in _bindings.vars {
+				(k): {type: "text", value: v}
+			}
+			if _bindings.ai != _|_ {
+				(_bindings.ai.binding): {type: "ai"}
 			}
 		}
 	}
 
-	// D1 databases with auto-injected migrations_dir for read-model/http
-	_d1WithMigrations: [for db in _bindings.d1Databases {
-		binding:       db.binding
-		database_name: db.databaseName
-		if db.databaseId != _|_ {
-			database_id: db.databaseId
-		}
-		// Auto-inject migrations_dir for DB binding
-		if db.binding == "DB" {
-			migrations_dir: db.migrationsDir | *"../data-model/migrations"
-		}
-		if db.binding != "DB" && db.migrationsDir != _|_ {
-			migrations_dir: db.migrationsDir
-		}
-	}]
-
-	_readModelWrangler: _baseWrangler & {
-		name: "\(servicePrefix)-\(serviceName)-read-model"
-		main: "./main.ts"
-		if len(_d1WithMigrations) > 0 {
-			d1_databases: _d1WithMigrations
-		}
+	_readModelWorker: _baseWorker & {
+		name:       "\(servicePrefix)-\(serviceName)-read-model"
+		entrypoint: "./read-model/main.ts"
 	}
 
 	// The write-model is the sole owner of any Workflows. Read models never
 	// mutate, so they neither bind nor export workflow classes.
-	_writeModelWrangler: _baseWrangler & {
-		name: "\(servicePrefix)-\(serviceName)-write-model"
-		main: "./main.ts"
+	_writeModelWorkerName: "\(servicePrefix)-\(serviceName)-write-model"
+	_writeModelWorker: _baseWorker & {
+		name:       _writeModelWorkerName
+		entrypoint: "./write-model/main.ts"
 		if len(_bindings.workflows) > 0 {
-			workflows: [for wf in _bindings.workflows {
-				binding:    wf.binding
-				name:       wf.name
-				class_name: wf.className
-				if wf.scriptName != _|_ {
-					script_name: wf.scriptName
+			env: {
+				for wf in _bindings.workflows {
+					(wf.binding): {
+						type:       "workflow"
+						name:       wf.name
+						worker:     wf.scriptName | *_writeModelWorkerName
+						exportName: wf.className
+					}
 				}
-			}]
+			}
+			exports: {
+				for wf in _bindings.workflows {
+					(wf.className): {type: "workflow", name: wf.name}
+				}
+			}
 		}
 	}
 
-	_httpWrangler: _baseWrangler & {
-		name: "\(servicePrefix)-\(serviceName)-rpc"
-		main: "main.ts"
-		if len(_d1WithMigrations) > 0 {
-			d1_databases: _d1WithMigrations
-		}
+	_httpWorker: _baseWorker & {
+		name:       "\(servicePrefix)-\(serviceName)-rpc"
+		entrypoint: "./http/main.ts"
+	}
+
+	// Migrations-only Wrangler config (see data-model/wrangler.jsonc above).
+	_migrationsWrangler: {
+		name:               "\(servicePrefix)-\(serviceName)-migrations"
+		compatibility_date: "2025-04-05"
+		d1_databases: [for db in _dbBindings {
+			binding:        db.binding
+			database_name:  db.databaseName
+			if db.databaseId != _|_ {
+				database_id: db.databaseId
+			}
+			migrations_dir: "./migrations"
+		}]
 	}
 
 	// ========================================================================
@@ -615,7 +644,7 @@ import (
 	_writeEnvInterface: strings.Join(list.Concat([_envBindings, _workflowEnvBindings]), "\n\t")
 
 	// Workflow class re-exports for write-model/main.ts. The owning worker must
-	// export each Workflow class referenced by its wrangler `class_name`.
+	// export each Workflow class referenced by its Workflow export.
 	_writeWorkflowExports: strings.Join([
 		for wf in _bindings.workflows {"export { \(wf.className) } from \"./\(wf.binding)\";"},
 	], "\n")
