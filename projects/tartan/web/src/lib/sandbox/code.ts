@@ -137,7 +137,8 @@ The API SHALL expose a health endpoint for monitoring.
 - **THEN** the service responds with HTTP 200
 `,
 	"openspec/changes/add-readiness/proposal.md": "# Separate readiness from health\n\nLet the load balancer wait until the API can accept traffic.",
-	"openspec/changes/add-readiness/tasks.md": "# Tasks\n\n- [ ] Add GET /ready\n- [ ] Test dependency failures",
+	"openspec/changes/add-readiness/tasks.md": "# Tasks\n\n- [x] Add GET /ready\n- [ ] Test dependency failures",
+	"openspec/changes/add-readiness/design.md": "# Design\n\n## Decisions\n\n### Readiness is a separate endpoint\nHealth stays cheap; readiness checks dependencies.\n\n## Risks / Trade-offs\n\n- A slow dependency delays traffic.",
 	"openspec/changes/add-readiness/specs/health/spec.md": "## ADDED Requirements\n\n### Requirement: Signal readiness\nThe API SHALL return HTTP 503 until dependencies are available.",
 });
 const second = make(
