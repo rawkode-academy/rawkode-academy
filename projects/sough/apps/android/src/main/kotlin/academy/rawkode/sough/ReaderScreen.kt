@@ -158,12 +158,15 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                             }
                             Strip {
                                 if (show) {
-                                    listOf("All", "New", "Played").forEach { label ->
-                                        val newOnly = label == "New"
-                                        val played = label == "Played"
-                                        FilterChip(filter.unread == newOnly && filter.playedOnly == played, {
-                                            model.refresh(filter.copy(unread = newOnly, playedOnly = played, limit = 50))
-                                        }, { Text(label) })
+                                    val labels = listOf("All", "New", "Played")
+                                    SingleChoiceSegmentedButtonRow {
+                                        labels.forEachIndexed { index, label ->
+                                            val newOnly = label == "New"
+                                            val played = label == "Played"
+                                            SegmentedButton(filter.unread == newOnly && filter.playedOnly == played, {
+                                                model.refresh(filter.copy(unread = newOnly, playedOnly = played, limit = 50))
+                                            }, SegmentedButtonDefaults.itemShape(index, labels.size)) { Text(label) }
+                                        }
                                     }
                                 } else if (filter.shelf == Shelf.Saved) {
                                     FilterChip(filter.laterOnly, { model.refresh(filter.copy(laterOnly = !filter.laterOnly)) },
@@ -243,7 +246,8 @@ internal fun ReaderScreen(state: ReaderState, model: ReaderModel, playback: Play
                         }
                         SwipeRow(queueSwipe, doneSwipe) {
                         ItemRow(row.feed, row.title, meta, unread = item != null && !item.isRead && !item.isPlayed,
-                            faded = item != null && (item.isRead || item.isPlayed), note = w.ranks[row.id], onClick = { model.open(row) }) {
+                            faded = item != null && (item.isRead || item.isPlayed), note = w.ranks[row.id],
+                            artworkUrl = item?.artworkUrl, audio = row.audio, onClick = { model.open(row) }) {
                             if (queued || (show && row.audio)) {
                                 val pause = playback.activeId == row.id && playback.playing && !playback.error
                                 IconButton({ playback.toggle(row.id) }, enabled = playback.connected) {

@@ -81,7 +81,7 @@ class ScreenshotTest {
                 Choice("Mark read", "Age", listOf("All", "1 day"), showValue = false) {}
             }
             ItemRow("The New Stack", "Kubernetes 1.36 finally ships in-place pod resize to everyone", "14 Dec 2026", true, note = "Worth reading", onClick = {})
-            ItemRow("Rawkode Live", "Building a Cloudflare-native error collector with Besley and Figtree", "14 Dec 2026 · 12:04 in", true, onClick = {}) {
+            ItemRow("Rawkode Live", "Building a Cloudflare-native error collector with Besley and Figtree", "14 Dec 2026 · 12:04 in", true, audio = true, onClick = {}) {
                 IconButton({}) { androidx.compose.material3.Icon(PauseIcon, "Pause") }
             }
             ItemRow("Julia Evans", "How containers really work, again", "Read · 12 Dec 2026", false, faded = true, onClick = {})
