@@ -918,7 +918,7 @@ async fn sponsor_pairing_cannot_be_approved_after_lock() {
 
     let sponsor = rig
         .backend
-        .start_pairing_sponsor(None, None)
+        .start_pairing_sponsor(None, None, Some(passphrase_reauth()))
         .await
         .expect("sponsor");
     let joiner = rig
@@ -997,7 +997,7 @@ async fn device_vouch_tree_cascade_revoke_qr_pairing_team() {
     // QR Pairing Sponsor + Joiner over shared MemoryNetwork mailbox
     let sponsor = rig
         .backend
-        .start_pairing_sponsor(None, None)
+        .start_pairing_sponsor(None, None, Some(passphrase_reauth()))
         .await
         .expect("sponsor");
     let qr = sponsor.qr.as_ref().expect("ticket QR code");
@@ -1098,12 +1098,12 @@ async fn device_vouch_tree_cascade_revoke_qr_pairing_team() {
         .expect("check bob");
     assert!(!check.confirmed);
     rig.backend
-        .confirm_account(&check.did, &check.fingerprint)
+        .confirm_account(&check.did, &check.fingerprint, passphrase_reauth())
         .await
         .expect("confirm bob");
     let invite_link = rig
         .backend
-        .share_vault(&shared_vault.vault, &check.did, "writer", Some(3600))
+        .share_vault(&shared_vault.vault, &check.did, "writer", Some(3600), None)
         .await
         .expect("share");
     assert!(invite_link.starts_with("dern://join/"));
@@ -1130,6 +1130,7 @@ async fn device_vouch_tree_cascade_revoke_qr_pairing_team() {
 #[tokio::test]
 async fn authorization_host_handles_nmh_sas_passkey_and_ssh() {
     let rig = build_rig().await;
+    unlock_rig(&rig.backend).await;
     let approvals = rig.backend.approvals();
 
     // Enqueue NMH pairing via ApprovalHandler trait
@@ -3130,7 +3131,7 @@ async fn a_pairing_in_progress_is_cancelled_by_a_lock() {
     unlock_rig(&rig.backend).await;
     let sponsor = rig
         .backend
-        .start_pairing_sponsor(None, None)
+        .start_pairing_sponsor(None, None, Some(passphrase_reauth()))
         .await
         .expect("sponsor");
     assert!(sponsor.ticket.is_some());
@@ -3387,11 +3388,253 @@ async fn revoke_device_needs_a_fresh_hardware_key_assertion_every_time() {
     // Root-certified sponsoring prompts the same way.
     assert!(
         rig.backend
-            .start_pairing_sponsor(None, Some(RootAuthInput::Passkey))
+            .start_pairing_sponsor(None, Some(RootAuthInput::Passkey), None)
             .await
             .is_err()
     );
     assert_eq!(rig.hardware_key.prompts(), 2);
     let tree = rig.backend.get_device_tree().await.expect("tree");
     assert!(!tree.revoked_ids.contains(&rig.device_b_id));
+}
+
+#[tokio::test]
+async fn preview_cue_config_redacts_secrets_and_unrevealables_even_when_sliced() {
+    let rig = build_rig().await;
+    unlock_rig(&rig.backend).await;
+
+    let mut cfg = rig
+        .backend
+        .pull_cue_config(&rig.personal_vault)
+        .await
+        .expect("pull");
+    cfg.files.insert(
+        "leak.cue".into(),
+        r#"package vault
+
+#Login: {
+	username?: string @dern(primary)
+	password:  string & !="" @dern(primary)
+	url?:      string @dern(secondary)
+	leakedSlice?: string @dern(secondary)
+	leakedArr?: [...string] @dern(secondary)
+}
+#Secret: {
+	value: string & !="" @dern(primary)
+	secret: string @dern(secret)
+}
+env: {
+	LEAKED_PK: items["Site Passkey"].privateKey
+	LEAKED_PW: items.GitHub.password
+}
+"#
+        .into(),
+    );
+
+    let preview = rig
+        .backend
+        .preview_cue_config(
+            &rig.personal_vault,
+            cfg.files.clone(),
+            Some(SampleCueItemInput {
+                name: "SliceItem".into(),
+                kind: "#Login".into(),
+                fields: BTreeMap::from([
+                    ("username".into(), "bob".into()),
+                    ("password".into(), "slice-me-super-secret-pw".into()),
+                ]),
+            }),
+        )
+        .await
+        .expect("preview");
+    let serialized = serde_json::to_string(&preview).expect("serialize");
+    assert!(!serialized.contains("slice-me-super-secret-pw"));
+    assert!(!serialized.contains("correct-horse-battery-staple-99!"));
+    assert!(!serialized.contains("BEGIN PRIVATE KEY"));
+
+    // Non-string values under secret field keys are also redacted.
+    let redacted = dern_desktop_core::state::redact_evaluated_value(
+        &serde_json::json!({
+            "password": ["a", "b"],
+            "token": { "raw": "xyz" }
+        }),
+        &std::collections::BTreeSet::new(),
+        "#Login",
+    );
+    assert_eq!(redacted["password"], serde_json::json!("••••••••••••"));
+    assert_eq!(redacted["token"], serde_json::json!("••••••••••••"));
+}
+
+#[tokio::test]
+async fn specs_for_kind_and_item_views_enforce_custom_cue_secret_and_open_fields() {
+    let rig = build_rig().await;
+    unlock_rig(&rig.backend).await;
+
+    let mut cfg = rig
+        .backend
+        .pull_cue_config(&rig.personal_vault)
+        .await
+        .expect("pull");
+    cfg.files.insert(
+        "custom.cue".into(),
+        r"package vault
+
+#VaultApi: {
+	endpoint: string @dern(primary)
+	apiToken: string @dern(secret)
+	...
+}
+"
+        .into(),
+    );
+    rig.backend
+        .push_cue_config(&rig.personal_vault, cfg.files, Some(cfg.remote_version))
+        .await
+        .expect("push");
+
+    rig.backend
+        .put_item(PutItemInput {
+            vault: rig.personal_vault.clone(),
+            name: "CustomSvc".into(),
+            kind: "#VaultApi".into(),
+            fields: BTreeMap::from([
+                ("endpoint".into(), "https://api.example.com".into()),
+                ("apiToken".into(), "tok_secret_value".into()),
+                ("undeclaredOpenKey".into(), "open_secret_value".into()),
+            ]),
+            notes: None,
+            tags: Vec::new(),
+            favorite: false,
+            archived: false,
+            urls: Vec::new(),
+            sections: Vec::new(),
+            keep_attachment_blob_ids: Vec::new(),
+        })
+        .await
+        .expect("put");
+
+    let detail = rig
+        .backend
+        .get_item(&rig.personal_vault, "CustomSvc")
+        .await
+        .expect("get");
+    let tok_field = detail.fields.iter().find(|f| f.key == "apiToken").unwrap();
+    let open_field = detail
+        .fields
+        .iter()
+        .find(|f| f.key == "undeclaredOpenKey")
+        .unwrap();
+    assert!(tok_field.secret);
+    assert!(open_field.secret);
+
+    let copied = rig
+        .backend
+        .copy_item_field(&rig.personal_vault, "CustomSvc", "field", "apiToken")
+        .await
+        .expect("copy");
+    assert!(copied.active);
+}
+
+#[tokio::test]
+async fn pairing_sponsor_confirm_and_owner_share_require_reauth_and_lock_cancels_approvals() {
+    let rig = build_rig().await;
+    unlock_rig(&rig.backend).await;
+
+    assert!(matches!(
+        rig.backend.start_pairing_sponsor(None, None, None).await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+
+    let bob_did = "did:plc:bob7777777777777777777";
+    let bob_acct = AccountKeys::generate();
+    let bob_client = rig.net.client(bob_did, "bob.test");
+    bob_client
+        .publish_root(&sign_root(bob_did, &bob_acct, 100))
+        .await
+        .unwrap();
+    let check = rig.backend.check_account("bob.test").await.expect("check");
+    assert!(
+        rig.backend
+            .confirm_account(
+                &check.did,
+                &check.fingerprint,
+                ReauthInput::Passphrase {
+                    passphrase: "wrong-password".into()
+                },
+            )
+            .await
+            .is_err()
+    );
+    rig.backend
+        .confirm_account(&check.did, &check.fingerprint, passphrase_reauth())
+        .await
+        .expect("confirm");
+
+    let shared = rig
+        .backend
+        .create_vault("OwnersOnly", false)
+        .await
+        .expect("create");
+    assert!(matches!(
+        rig.backend
+            .share_vault(&shared.vault, &check.did, "owner", None, None)
+            .await,
+        Err(DesktopError::Unauthorized(_))
+    ));
+    rig.backend
+        .share_vault(
+            &shared.vault,
+            &check.did,
+            "owner",
+            None,
+            Some(passphrase_reauth()),
+        )
+        .await
+        .expect("owner share");
+
+    let handler: Arc<dyn ApprovalHandler> = rig.backend.approvals();
+    let fut = tokio::spawn(async move {
+        handler
+            .approve(ActionKind::SshSign, "Sign commit", None, None, None, None)
+            .await
+            .unwrap()
+    });
+    let mut id = None;
+    for _ in 0..20 {
+        if let Some(req) = rig
+            .backend
+            .list_approvals()
+            .into_iter()
+            .find(|r| r.status == "pending")
+        {
+            id = Some(req.id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let id = id.expect("pending approval");
+    rig.backend
+        .lock_now(LockReasonDto::Manual)
+        .await
+        .expect("lock");
+    assert!(!fut.await.unwrap());
+    assert!(matches!(
+        rig.backend.resolve_approval(&id, true, None).await,
+        Err(DesktopError::Locked)
+    ));
+}
+
+#[tokio::test]
+async fn onboarding_start_pairing_requires_auth_before_checking_passphrase() {
+    let rig = build_rig().await;
+    let err = rig
+        .backend
+        .onboarding_start_pairing(OnboardingPairInput {
+            sign_in_session_id: "unknown-session".into(),
+            device_name: "Laptop".into(),
+            keyring_passphrase: "desktop-passphrase".into(),
+            ticket: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DesktopError::NotFound(_)));
 }

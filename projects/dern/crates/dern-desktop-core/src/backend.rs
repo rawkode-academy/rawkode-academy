@@ -10,6 +10,7 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -117,8 +118,8 @@ use crate::state::{
     ProtectorKind, PutItemInput, QrMatrixDto, ReauthInput, Result, RevealedFieldDto,
     RevealedGeneratorEntryDto, SavedAttachmentDto, SavedFilesFolderDto, SignInSessionDto, TotpDto,
     UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto, WatchtowerRelatedItemDto,
-    WatchtowerReportDto, WatchtowerSummaryDto, is_secret_field_key, is_unrevealable_field,
-    mask_secret_preview, redact_evaluated_value,
+    WatchtowerReportDto, WatchtowerSummaryDto, is_unrevealable_field, mask_secret_preview,
+    redact_evaluated_value_with_specs,
 };
 
 const DEFAULT_PLC: &str = "https://plc.directory";
@@ -1051,9 +1052,16 @@ fn from_oauth_grant(g: &OAuthGrant) -> OAuthSession {
     }
 }
 
-fn allow_insecure_local(pds: Option<&str>, plc: &str) -> bool {
-    let devnet_env = std::env::var_os("DERN_DEVNET").is_some_and(|v| !v.is_empty());
-    devnet_env || pds.is_some_and(is_loopback_http) || is_loopback_http(plc)
+fn devnet_env_enabled() -> bool {
+    std::env::var_os("DERN_DEVNET").is_some_and(|v| !v.is_empty())
+}
+
+fn allow_insecure_xrpc(pds: Option<&str>) -> bool {
+    devnet_env_enabled() || pds.is_some_and(is_loopback_http)
+}
+
+fn allow_insecure_plc(plc: &str) -> bool {
+    devnet_env_enabled() || is_loopback_http(plc)
 }
 
 async fn build_live_network(
@@ -1061,9 +1069,12 @@ async fn build_live_network(
     store: AgentKeyringStore,
     protector: Arc<AnyAgentProtector>,
 ) -> Result<AtprotoNetwork> {
-    let insecure_local = allow_insecure_local(Some(&session_cfg.pds), &session_cfg.plc);
-    let xrpc = Xrpc::new().with_insecure_local(insecure_local);
-    let resolver = Arc::new(PlcResolver::new(&session_cfg.plc).with_insecure_local(insecure_local));
+    let insecure_xrpc = allow_insecure_xrpc(Some(&session_cfg.pds));
+    let insecure_plc = allow_insecure_plc(&session_cfg.plc);
+    let xrpc = Xrpc::new().with_insecure_local(insecure_xrpc);
+    let resolver = Arc::new(
+        PlcResolver::new(&session_cfg.plc).with_insecure_local(insecure_xrpc || insecure_plc),
+    );
     let session = if let Some(oauth) = &session_cfg.oauth {
         let grant_sink: GrantSink = Arc::new(move |grant: OAuthGrant| {
             let store = store.clone();
@@ -1448,9 +1459,11 @@ impl DesktopFactory for LiveDesktopFactory {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let insecure_local = allow_insecure_local(pds_override.as_deref(), &plc);
-        let xrpc = Xrpc::new().with_insecure_local(insecure_local);
-        let resolver = Arc::new(PlcResolver::new(&plc).with_insecure_local(insecure_local));
+        let insecure_xrpc = allow_insecure_xrpc(pds_override.as_deref());
+        let insecure_plc = allow_insecure_plc(&plc);
+        let xrpc = Xrpc::new().with_insecure_local(insecure_xrpc);
+        let resolver =
+            Arc::new(PlcResolver::new(&plc).with_insecure_local(insecure_xrpc || insecure_plc));
         let did = resolve_identity(&xrpc, resolver.as_ref(), pds_override.as_deref(), &trimmed)
             .await
             .map_err(|e| DesktopError::InvalidInput(format!("resolving {trimmed}: {e}")))?;
@@ -1461,6 +1474,13 @@ impl DesktopFactory for LiveDesktopFactory {
                 .await
                 .map_err(|e| DesktopError::Internal(format!("resolving PDS for {did}: {e}")))?,
         };
+        if !allow_insecure_xrpc(Some(&resolved_pds)) && is_loopback_http(&resolved_pds) {
+            return Err(DesktopError::Unauthorized(
+                "refusing http:// loopback PDS outside devnet mode".into(),
+            ));
+        }
+        dern_atproto::checked_base_url("pds", &resolved_pds, insecure_xrpc)
+            .map_err(|e| DesktopError::Unauthorized(format!("invalid PDS {resolved_pds}: {e}")))?;
         let loopback = Loopback::bind()
             .map_err(|e| DesktopError::Internal(format!("binding OAuth loopback listener: {e}")))?;
         let hint = (!trimmed.starts_with("did:")).then_some(trimmed.as_str());
@@ -1810,18 +1830,68 @@ async fn unless_cancelled<T>(
     }
 }
 
+async fn wait_for_cancellation(cancelled: &mut watch::Receiver<bool>) {
+    let _ = cancelled.wait_for(|c| *c).await;
+}
+
+async fn unless_cancelled_before_commit<T>(
+    drive: impl std::future::Future<Output = T>,
+    mut cancelled: watch::Receiver<bool>,
+    commit_started: &AtomicBool,
+) -> Option<T> {
+    if *cancelled.borrow() {
+        return None;
+    }
+    let observer = cancelled.clone();
+    tokio::pin!(drive);
+    tokio::select! {
+        result = &mut drive => {
+            if *observer.borrow() && !commit_started.load(AtomicOrdering::SeqCst) {
+                None
+            } else {
+                Some(result)
+            }
+        }
+        () = wait_for_cancellation(&mut cancelled) => {
+            if commit_started.load(AtomicOrdering::SeqCst) {
+                Some(drive.await)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 struct DesktopSponsorHooks {
     engine: Arc<dyn EnginePort>,
     state: Arc<std::sync::Mutex<PairingSessionDto>>,
     approval_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
-    /// The desktop session, checked again after approval: a lock while the
-    /// prompt was open must cancel the pairing, not let it finish.
+    /// The desktop session and generation, checked before & after approval and
+    /// before device/vault-key publication so a lock stops enrollment.
     session: Arc<Mutex<Option<UnlockedSession>>>,
+    generation: Arc<Generation>,
+    guard: Guard,
+    cancelled: watch::Receiver<bool>,
+}
+
+impl DesktopSponsorHooks {
+    async fn ensure_active(&self) -> dern_core::Result<()> {
+        if *self.cancelled.borrow()
+            || !self.generation.still_valid(self.guard)
+            || self.session.lock().await.is_none()
+        {
+            return Err(dern_core::Error::port("pairing", DesktopError::Locked));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl SponsorHooks for DesktopSponsorHooks {
     async fn approve(&self, device: &PendingDevice) -> bool {
+        if self.ensure_active().await.is_err() {
+            return false;
+        }
         let (tx, rx) = oneshot::channel();
         {
             *self.approval_tx.lock().expect("lock") = Some(tx);
@@ -1832,10 +1902,11 @@ impl SponsorHooks for DesktopSponsorHooks {
             st.peer_device_kind = Some(device.kind.as_str().to_owned());
             st.peer_device_id = Some(device.public.id.0.clone());
         }
-        rx.await.unwrap_or(false) && self.session.lock().await.is_some()
+        rx.await.unwrap_or(false) && self.ensure_active().await.is_ok()
     }
 
     async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {
+        self.ensure_active().await?;
         self.engine
             .publish_device(cert)
             .await
@@ -1843,6 +1914,7 @@ impl SponsorHooks for DesktopSponsorHooks {
     }
 
     async fn wrap_vault_keys(&self, device: &DevicePublic) -> dern_core::Result<()> {
+        self.ensure_active().await?;
         self.engine
             .wrap_for_new_device(device)
             .await
@@ -1851,15 +1923,103 @@ impl SponsorHooks for DesktopSponsorHooks {
     }
 }
 
+enum JoinerPersistTarget {
+    Unlocked {
+        factory: Arc<dyn DesktopFactory>,
+        session: Arc<Mutex<Option<UnlockedSession>>>,
+        device_name: String,
+        generation: Arc<Generation>,
+        guard: Guard,
+    },
+    Onboarding {
+        auth: Box<AuthenticatedSignIn>,
+        passphrase: Zeroizing<String>,
+        factory: Arc<dyn DesktopFactory>,
+        session_out: Arc<Mutex<Option<UnlockedSession>>>,
+        generation: Arc<Generation>,
+        guard: Guard,
+    },
+}
+
 struct DesktopJoinerHooks {
     state: Arc<std::sync::Mutex<PairingSessionDto>>,
     approval_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
-    enrolled_out: Arc<std::sync::Mutex<Option<(LocalIdentity, RootRecord)>>>,
+    cancelled: watch::Receiver<bool>,
+    commit_started: Arc<AtomicBool>,
+    persist: JoinerPersistTarget,
+}
+
+impl DesktopJoinerHooks {
+    async fn persist_unlocked_live(
+        session: &Mutex<Option<UnlockedSession>>,
+        identity: &LocalIdentity,
+        root: &RootRecord,
+        device_name: &str,
+    ) -> Result<bool> {
+        let (db_path, db_key, store, protector, mut contents) = {
+            let guard = session.lock().await;
+            let Some(s) = guard.as_ref() else {
+                return Err(DesktopError::Locked);
+            };
+            let (Some(db), Some(st), Some(prot)) = (
+                s.live_db_path.clone(),
+                s.keyring_store.clone(),
+                s.protector.clone(),
+            ) else {
+                return Ok(false);
+            };
+            (
+                db,
+                s.contents.0.db_key.clone(),
+                st,
+                prot,
+                s.contents.0.clone(),
+            )
+        };
+        let trust = TursoTrustStore::open(&db_path, &db_key).await?;
+        trust
+            .pin_root(&identity.did, &VerifyingKey::from_bytes(&root.root_key)?)
+            .await?;
+        drop(trust);
+
+        let (state, _) = DeviceState::Fresh
+            .handle(DeviceEvent::BeginPairing)?
+            .0
+            .handle(DeviceEvent::Paired {
+                did: identity.did.clone(),
+                device: identity.device.id(),
+            })?;
+        let profile_label = if device_name.trim().is_empty() {
+            identity.name.clone()
+        } else {
+            device_name.to_owned()
+        };
+        contents.add_profile(AccountProfile::new(
+            profile_label,
+            identity.did.clone(),
+            Some(identity.clone()),
+            state,
+            None,
+        ))?;
+        let contents_save = contents.clone();
+        tokio::task::spawn_blocking(move || store.save(protector.as_ref(), &contents_save))
+            .await
+            .map_err(|e| DesktopError::Internal(format!("keyring save task failed: {e}")))??;
+
+        let mut guard = session.lock().await;
+        if let Some(s) = guard.as_mut() {
+            s.contents = ZeroizingKeyringWrapper(contents);
+        }
+        Ok(true)
+    }
 }
 
 #[async_trait]
 impl JoinerHooks for DesktopJoinerHooks {
     async fn approve(&self, sas: &str) -> bool {
+        if *self.cancelled.borrow() {
+            return false;
+        }
         let (tx, rx) = oneshot::channel();
         {
             *self.approval_tx.lock().expect("lock") = Some(tx);
@@ -1867,7 +2027,8 @@ impl JoinerHooks for DesktopJoinerHooks {
             "AwaitingApproval".clone_into(&mut st.state);
             st.sas_code = Some(sas.to_owned());
         }
-        rx.await.unwrap_or(false)
+        let approved = rx.await.unwrap_or(false);
+        approved && !*self.cancelled.borrow()
     }
 
     async fn store_identity(
@@ -1875,8 +2036,57 @@ impl JoinerHooks for DesktopJoinerHooks {
         identity: &LocalIdentity,
         root: &RootRecord,
     ) -> dern_core::Result<()> {
-        *self.enrolled_out.lock().expect("lock") = Some((identity.clone(), root.clone()));
-        Ok(())
+        if *self.cancelled.borrow() {
+            return Err(dern_core::Error::port("pairing", DesktopError::Locked));
+        }
+        self.commit_started.store(true, AtomicOrdering::SeqCst);
+        match &self.persist {
+            JoinerPersistTarget::Unlocked {
+                factory,
+                session,
+                device_name,
+                generation,
+                guard,
+            } => {
+                if !generation.still_valid(*guard) || session.lock().await.is_none() {
+                    return Err(dern_core::Error::port("pairing", DesktopError::Locked));
+                }
+                let persisted_live =
+                    Self::persist_unlocked_live(session, identity, root, device_name)
+                        .await
+                        .map_err(|e| dern_core::Error::port("pairing", e))?;
+                if !persisted_live {
+                    factory
+                        .join_enroll(identity, root, device_name)
+                        .await
+                        .map_err(|e| dern_core::Error::port("pairing", e))?;
+                }
+                Ok(())
+            }
+            JoinerPersistTarget::Onboarding {
+                auth,
+                passphrase,
+                factory,
+                session_out,
+                generation,
+                guard,
+            } => {
+                if !generation.still_valid(*guard) {
+                    return Err(dern_core::Error::port("pairing", DesktopError::Locked));
+                }
+                let unlocked = factory
+                    .finish_onboarding_pairing(
+                        auth,
+                        (*passphrase).clone(),
+                        identity.clone(),
+                        root.clone(),
+                    )
+                    .await
+                    .map_err(|e| dern_core::Error::port("pairing", e))?;
+                *session_out.lock().await = Some(unlocked);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -2299,6 +2509,8 @@ impl DesktopBackend {
         for handle in self.pairing_sessions.lock().await.values() {
             handle.cancel();
         }
+        self.approvals.cancel_all_pending();
+        self.nmh_pairings.lock().await.clear();
     }
 
     async fn touch_activity(&self) {
@@ -2523,6 +2735,41 @@ impl DesktopBackend {
         Ok(auth)
     }
 
+    async fn check_onboarding_passphrase(&self, keyring_passphrase: &str) -> Result<()> {
+        if keyring_passphrase.chars().count() < 8 {
+            return Err(DesktopError::InvalidInput(
+                "keyring passphrase must be at least 8 characters".into(),
+            ));
+        }
+        let _gate = self.unlock_gate.lock().await;
+        let wait = self.unlock_attempts.wait_remaining(moment(&*self.clock));
+        if wait > 0 {
+            return Err(DesktopError::TooManyAttempts(wait));
+        }
+        let has_existing = self.factory.keyring_info()?.0;
+        let factory = Arc::clone(&self.factory);
+        let pw = Zeroizing::new(keyring_passphrase.to_owned());
+        let res = tokio::task::spawn_blocking(move || factory.verify_onboarding_passphrase(&pw))
+            .await
+            .map_err(|e| {
+                DesktopError::Internal(format!("passphrase verification task failed: {e}"))
+            })?;
+        match res {
+            Ok(()) => {
+                if has_existing {
+                    self.unlock_attempts.reset();
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if has_existing && is_wrong_secret(&error) {
+                    self.unlock_attempts.record_failure(moment(&*self.clock));
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Register a hardware passkey after OAuth and unlock the desktop.
     pub async fn onboarding_init_passkey(
         &self,
@@ -2531,6 +2778,8 @@ impl DesktopBackend {
         let guard = self.generation.start();
         let auth = self
             .authenticated_sign_in(&input.sign_in_session_id)
+            .await?;
+        self.check_onboarding_passphrase(&input.keyring_passphrase)
             .await?;
         let (session, trust_anchor) = self.factory.complete_onboarding_init(&auth, &input).await?;
         let status = self.activate_session(guard, session, None).await?;
@@ -2553,6 +2802,8 @@ impl DesktopBackend {
         let auth = self
             .authenticated_sign_in(&input.sign_in_session_id)
             .await?;
+        self.check_onboarding_passphrase(&input.keyring_passphrase)
+            .await?;
         let (session, failed_vaults) = self
             .factory
             .complete_onboarding_recover(&auth, &input)
@@ -2574,10 +2825,10 @@ impl DesktopBackend {
         input: OnboardingPairInput,
     ) -> Result<PairingSessionDto> {
         cert::validate_device_name(&input.device_name)?;
-        self.factory
-            .verify_onboarding_passphrase(&input.keyring_passphrase)?;
         let auth = self
             .authenticated_sign_in(&input.sign_in_session_id)
+            .await?;
+        self.check_onboarding_passphrase(&input.keyring_passphrase)
             .await?;
         let (ticket, generated_text, qr) =
             decode_or_generate_joiner_ticket(input.ticket.as_deref(), &auth.did)?;
@@ -2900,21 +3151,14 @@ impl DesktopBackend {
         };
 
         let cfg = engine.config(&vref).await.ok().flatten();
-        let specs = specs_for_kind(&cur.plaintext.kind, cfg.as_ref());
+        let type_meta = type_secrecy_meta(&cur.plaintext.kind, cfg.as_ref());
         let mut field_dtos = Vec::new();
         let mut seen_keys = BTreeSet::new();
         let mut secret_vals = BTreeSet::new();
 
-        for spec in &specs {
+        for spec in &type_meta.fields {
             let val = cur.plaintext.fields.get(&spec.key);
-            let is_secret = fields::is_secret_field(
-                cur.plaintext.kind.as_str(),
-                &spec.key,
-                FieldSpecification::Declared {
-                    secret: spec.secret,
-                    derived: false,
-                },
-            );
+            let is_secret = type_meta.is_secret(&cur.plaintext.kind, &spec.key, false);
             if is_secret && let Some(v) = val {
                 secret_vals.insert(v.clone());
             }
@@ -2933,7 +3177,7 @@ impl DesktopBackend {
             if seen_keys.contains(k) {
                 continue;
             }
-            let is_secret = is_secret_field_key(cur.plaintext.kind.as_str(), k);
+            let is_secret = type_meta.is_secret(&cur.plaintext.kind, k, false);
             if is_secret {
                 secret_vals.insert(v.clone());
             }
@@ -2957,15 +3201,14 @@ impl DesktopBackend {
                 // A derived value can interpolate secrets in a form no
                 // substring match finds (URL-encoded, split, hashed), so the
                 // shared rule masks every one; it is revealed on request.
-                let is_secret = fields::is_secret_field(
+                let is_secret = type_meta.is_secret(&cur.plaintext.kind, k, true);
+                let redacted = redact_evaluated_value_with_specs(
+                    v,
+                    &secret_vals,
                     cur.plaintext.kind.as_str(),
-                    k,
-                    FieldSpecification::Declared {
-                        secret: false,
-                        derived: true,
-                    },
+                    &type_meta.cue_secrets,
+                    type_meta.open,
                 );
-                let redacted = redact_evaluated_value(v, &secret_vals, cur.plaintext.kind.as_str());
                 let str_val = Zeroizing::new(match redacted {
                     serde_json::Value::String(s) => s,
                     other => other.to_string(),
@@ -3269,6 +3512,7 @@ impl DesktopBackend {
                 .await;
         }
 
+        let cfg = engine.config(&vref).await.ok().flatten();
         let (val, is_secret) = if scope == "field" {
             let v = cur
                 .plaintext
@@ -3278,7 +3522,7 @@ impl DesktopBackend {
                 .ok_or_else(|| DesktopError::NotFound(format!("field {key}")))?;
             (
                 Zeroizing::new(v),
-                item_field_is_secret(&cur.plaintext.kind, key),
+                item_field_is_secret(&cur.plaintext.kind, key, cfg.as_ref()),
             )
         } else if let Some(section_title) = scope.strip_prefix("section:") {
             if section_title == dern_core::item::PASSKEY_SECTION_TITLE {
@@ -3495,11 +3739,12 @@ impl DesktopBackend {
         let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
+        let cfg = engine.config(&vref).await.ok().flatten();
         let versions = engine.item_history(&vref, name_or_id).await?;
         let mut out = Vec::with_capacity(versions.len());
         let mut prev: Option<&ViewItem> = None;
         for v in &versions {
-            let diffs = compute_version_diffs(prev, v);
+            let diffs = compute_version_diffs(prev, v, cfg.as_ref());
             out.push(ItemVersionDto {
                 version: v.record.version,
                 epoch: v.record.epoch,
@@ -3537,6 +3782,7 @@ impl DesktopBackend {
     pub async fn list_conflicts(&self, vault: &str) -> Result<Vec<ItemConflictDto>> {
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
+        let cfg = engine.config(&vref).await.ok().flatten();
         let conflicts = engine.list_conflicts(&vref).await?;
         Ok(conflicts
             .into_iter()
@@ -3544,11 +3790,11 @@ impl DesktopBackend {
                 vault: vref.as_str().to_owned(),
                 item_id: c.item_id,
                 item_name: c.winner.plaintext.name.clone(),
-                winner: conflict_branch_dto(&c.winner, true),
+                winner: conflict_branch_dto(&c.winner, true, cfg.as_ref()),
                 branches: c
                     .branches
                     .iter()
-                    .map(|b| conflict_branch_dto(b, false))
+                    .map(|b| conflict_branch_dto(b, false, cfg.as_ref()))
                     .collect(),
             })
             .collect())
@@ -3763,38 +4009,50 @@ impl DesktopBackend {
         draft_files: ConfigModule,
         sample_item: Option<SampleCueItemInput>,
     ) -> Result<CueEvalPreviewDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let view = engine.read_vault(&vref).await?;
 
         if let Err(e) = dern_core::schema::validate_module(&draft_files) {
-            return Ok(CueEvalPreviewDto {
-                valid: false,
-                errors: vec![e.to_string()],
-                warnings: Vec::new(),
-                evaluated_items: BTreeMap::new(),
-                env_vars: BTreeMap::new(),
-            });
+            return self
+                .release(
+                    guard,
+                    CueEvalPreviewDto {
+                        valid: false,
+                        errors: vec![e.to_string()],
+                        warnings: Vec::new(),
+                        evaluated_items: BTreeMap::new(),
+                        env_vars: BTreeMap::new(),
+                    },
+                )
+                .await;
         }
 
+        let draft_cfg = VaultConfig {
+            module: draft_files.clone(),
+            version: 0,
+        };
         let mut items_data: BTreeMap<String, ItemData> = BTreeMap::new();
         let mut secret_vals: BTreeSet<String> = BTreeSet::new();
-        let mut item_kinds: BTreeMap<String, String> = BTreeMap::new();
+        let mut item_kinds: BTreeMap<String, ItemType> = BTreeMap::new();
         for (name, item) in view.items() {
             if item.plaintext.kind.is_internal() {
                 continue;
             }
-            for (k, v) in &item.plaintext.fields {
-                if is_secret_field_key(item.plaintext.kind.as_str(), k) && !v.is_empty() {
-                    secret_vals.insert(v.clone());
-                }
-            }
-            item_kinds.insert((*name).to_owned(), item.plaintext.kind.as_str().to_owned());
+            let kind = &item.plaintext.kind;
+            let masked_fields = mask_preview_item_fields(
+                kind,
+                &item.plaintext.fields,
+                Some(&draft_cfg),
+                &mut secret_vals,
+            );
+            item_kinds.insert((*name).to_owned(), kind.clone());
             items_data.insert(
                 (*name).to_owned(),
                 ItemData {
-                    kind: item.plaintext.kind.clone(),
-                    fields: item.plaintext.fields.clone(),
+                    kind: kind.clone(),
+                    fields: masked_fields,
                 },
             );
         }
@@ -3802,69 +4060,31 @@ impl DesktopBackend {
         if let Some(ref sample) = sample_item
             && let Ok(kind) = ItemType::parse(sample.kind.trim())
         {
-            for (k, v) in &sample.fields {
-                if is_secret_field_key(kind.as_str(), k) && !v.is_empty() {
-                    secret_vals.insert(v.clone());
-                }
-            }
-            item_kinds.insert(sample.name.clone(), kind.as_str().to_owned());
+            let masked_fields =
+                mask_preview_item_fields(&kind, &sample.fields, Some(&draft_cfg), &mut secret_vals);
+            item_kinds.insert(sample.name.clone(), kind.clone());
             items_data.insert(
                 sample.name.clone(),
                 ItemData {
                     kind,
-                    fields: sample.fields.clone(),
+                    fields: masked_fields,
                 },
             );
         }
 
         let protected: BTreeSet<String> = items_data.keys().cloned().collect();
-        match Evaluator::evaluate_isolated(
-            self.evaluator.as_ref(),
-            &draft_files,
-            &items_data,
-            &protected,
-        ) {
-            Ok((eval, warnings)) => {
-                let mut evaluated_items = BTreeMap::new();
-                for (name, val) in eval.items {
-                    let kind = item_kinds.get(&name).map_or("", String::as_str);
-                    evaluated_items.insert(name, redact_evaluated_value(&val, &secret_vals, kind));
-                }
-                let mut env_vars = BTreeMap::new();
-                if let Some(env) = eval.env {
-                    let env_check = validate_env(&env);
-                    let mut all_warnings = warnings;
-                    if let Err(e) = env_check {
-                        all_warnings.push(format!("env policy: {e}"));
-                    }
-                    for (k, v) in env {
-                        let masked = redact_string_with_secrets(&v, &secret_vals);
-                        env_vars.insert(k, masked);
-                    }
-                    return Ok(CueEvalPreviewDto {
-                        valid: true,
-                        errors: Vec::new(),
-                        warnings: all_warnings,
-                        evaluated_items,
-                        env_vars,
-                    });
-                }
-                Ok(CueEvalPreviewDto {
-                    valid: true,
-                    errors: Vec::new(),
-                    warnings,
-                    evaluated_items,
-                    env_vars,
-                })
-            }
-            Err(e) => Ok(CueEvalPreviewDto {
-                valid: false,
-                errors: vec![e.to_string()],
-                warnings: Vec::new(),
-                evaluated_items: BTreeMap::new(),
-                env_vars: BTreeMap::new(),
-            }),
-        }
+        let dto = build_cue_preview_dto(
+            Evaluator::evaluate_isolated(
+                self.evaluator.as_ref(),
+                &draft_files,
+                &items_data,
+                &protected,
+            ),
+            &item_kinds,
+            &draft_cfg,
+            &secret_vals,
+        );
+        self.release(guard, dto).await
     }
 
     /// Pushes a modified CUE config module to the vault using optimistic
@@ -3970,7 +4190,9 @@ impl DesktopBackend {
         &self,
         ticket_str: Option<String>,
         use_root_auth: Option<RootAuthInput>,
+        reauth: Option<ReauthInput>,
     ) -> Result<PairingSessionDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let my_did = engine.did().to_owned();
         let (root, certifier) = if let Some(auth) = use_root_auth {
@@ -3978,21 +4200,17 @@ impl DesktopBackend {
             let acct = self.resolve_account_keys(&engine, Some(auth)).await?;
             (root, Certifier::Root(acct))
         } else {
+            let reauth = reauth.ok_or_else(|| {
+                DesktopError::Unauthorized(
+                    "fresh re-authentication is required to sponsor a device".into(),
+                )
+            })?;
+            self.reauthenticate(&engine, &reauth).await?;
             engine.vouching_certifier().await?
         };
 
-        let (ticket, generated_text, qr) = if let Some(raw) = ticket_str
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            (PairingTicket::decode(raw)?, None, None)
-        } else {
-            let t = PairingTicket::generate().with_did_hint(&my_did);
-            let encoded = t.encode();
-            let qr_code = qr_matrix(encoded.as_str())?;
-            (t, Some(encoded.as_str().to_owned()), Some(qr_code))
-        };
+        let (ticket, generated_text, qr) =
+            decode_or_generate_pairing_ticket(ticket_str.as_deref(), &my_did)?;
 
         let session_id = format!("{SPONSOR_SESSION_PREFIX}{}", ticket.secret.session_id());
         let dto = PairingSessionDto {
@@ -4010,10 +4228,6 @@ impl DesktopBackend {
         let state = Arc::new(std::sync::Mutex::new(dto.clone()));
         let approval_tx = Arc::new(std::sync::Mutex::new(None));
         let (pairing_handle, cancelled) = ActivePairingHandle::new(&state, &approval_tx);
-        self.pairing_sessions
-            .lock()
-            .await
-            .insert(session_id.clone(), pairing_handle);
 
         let machine = Sponsor::new(SponsorContext {
             secret: ticket.secret.clone(),
@@ -4026,16 +4240,31 @@ impl DesktopBackend {
             .open_pairing_channel(&ticket.secret, PairingRole::Sponsor)
             .await?;
 
+        {
+            let sess_guard = self.session.lock().await;
+            if sess_guard.is_none() || !self.generation.still_valid(guard) {
+                return Err(DesktopError::Locked);
+            }
+            self.pairing_sessions
+                .lock()
+                .await
+                .insert(session_id.clone(), pairing_handle);
+        }
+
         let st_clone = Arc::clone(&state);
         let tx_clone = Arc::clone(&approval_tx);
         let eng_clone = Arc::clone(&engine);
         let session_clone = Arc::clone(&self.session);
+        let gen_clone = Arc::clone(&self.generation);
         tokio::spawn(async move {
             let hooks = DesktopSponsorHooks {
                 engine: eng_clone,
                 state: Arc::clone(&st_clone),
                 approval_tx: tx_clone,
                 session: session_clone,
+                generation: gen_clone,
+                guard,
+                cancelled: cancelled.clone(),
             };
             let Some(res) =
                 unless_cancelled(drive_sponsor(machine, &mut channel, &hooks), cancelled).await
@@ -4057,7 +4286,7 @@ impl DesktopBackend {
             }
         });
 
-        Ok(dto)
+        self.release(guard, dto).await
     }
 
     /// Starts Joiner-side QR device pairing against an active account or ticket.
@@ -4067,24 +4296,15 @@ impl DesktopBackend {
         kind: &str,
         ticket_str: Option<String>,
     ) -> Result<PairingSessionDto> {
+        let guard = self.generation.start();
         let engine = self.active_engine().await?;
         let my_did = engine.did().to_owned();
         let device_kind = match kind.trim().to_ascii_lowercase().as_str() {
             "machine" => DeviceKind::Machine,
             _ => DeviceKind::Full,
         };
-        let (ticket, generated_text, qr) = if let Some(raw) = ticket_str
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            (PairingTicket::decode(raw)?, None, None)
-        } else {
-            let t = PairingTicket::generate().with_did_hint(&my_did);
-            let encoded = t.encode();
-            let qr_code = qr_matrix(encoded.as_str())?;
-            (t, Some(encoded.as_str().to_owned()), Some(qr_code))
-        };
+        let (ticket, generated_text, qr) =
+            decode_or_generate_pairing_ticket(ticket_str.as_deref(), &my_did)?;
 
         let session_id = format!("joiner:{}", ticket.secret.session_id());
         let dto = PairingSessionDto {
@@ -4102,44 +4322,58 @@ impl DesktopBackend {
         let state = Arc::new(std::sync::Mutex::new(dto.clone()));
         let approval_tx = Arc::new(std::sync::Mutex::new(None));
         let (pairing_handle, cancelled) = ActivePairingHandle::new(&state, &approval_tx);
-        self.pairing_sessions
-            .lock()
-            .await
-            .insert(session_id.clone(), pairing_handle);
 
         let machine = Joiner::new(JoinerContext {
             secret: ticket.secret.clone(),
             expected_did: my_did,
             keys: DeviceKeys::generate(),
-            name: device_name,
+            name: device_name.clone(),
             kind: device_kind,
         });
         let mut channel = engine
             .open_pairing_channel(&ticket.secret, PairingRole::Joiner)
             .await?;
 
+        {
+            let sess_guard = self.session.lock().await;
+            if sess_guard.is_none() || !self.generation.still_valid(guard) {
+                return Err(DesktopError::Locked);
+            }
+            self.pairing_sessions
+                .lock()
+                .await
+                .insert(session_id.clone(), pairing_handle);
+        }
+
         let st_clone = Arc::clone(&state);
         let tx_clone = Arc::clone(&approval_tx);
-        let enrolled_out = Arc::new(std::sync::Mutex::new(None));
-        let enrolled_clone = Arc::clone(&enrolled_out);
         let factory = Arc::clone(&self.factory);
+        let session_clone = Arc::clone(&self.session);
+        let gen_clone = Arc::clone(&self.generation);
         tokio::spawn(async move {
+            let commit_started = Arc::new(AtomicBool::new(false));
             let hooks = DesktopJoinerHooks {
                 state: Arc::clone(&st_clone),
                 approval_tx: tx_clone,
-                enrolled_out: enrolled_clone,
+                cancelled: cancelled.clone(),
+                commit_started: Arc::clone(&commit_started),
+                persist: JoinerPersistTarget::Unlocked {
+                    factory,
+                    session: session_clone,
+                    device_name,
+                    generation: gen_clone,
+                    guard,
+                },
             };
-            let Some(res) =
-                unless_cancelled(drive_joiner(machine, &mut channel, &hooks), cancelled).await
+            let Some(res) = unless_cancelled_before_commit(
+                drive_joiner(machine, &mut channel, &hooks),
+                cancelled,
+                &commit_started,
+            )
+            .await
             else {
                 return;
             };
-            let enrolled = enrolled_out.lock().expect("lock").take();
-            if let Ok(ref id) = res
-                && let Some((local_id, root)) = enrolled
-            {
-                let _ = factory.join_enroll(&local_id, &root, &id.name).await;
-            }
             let mut st = st_clone.lock().expect("lock");
             match res {
                 Ok(id) => {
@@ -4153,7 +4387,7 @@ impl DesktopBackend {
             }
         });
 
-        Ok(dto)
+        self.release(guard, dto).await
     }
 
     /// Queries the current state of an active QR pairing session.
@@ -4250,8 +4484,15 @@ impl DesktopBackend {
     }
 
     /// Confirms and pins a member's root fingerprint after out-of-band check.
-    pub async fn confirm_account(&self, did: &str, fingerprint: &str) -> Result<AccountCheckDto> {
+    pub async fn confirm_account(
+        &self,
+        did: &str,
+        fingerprint: &str,
+        reauth: ReauthInput,
+    ) -> Result<AccountCheckDto> {
         let engine = self.active_engine().await?;
+        self.reauthenticate(&engine, &reauth).await?;
+        drop(reauth);
         let compact: String = fingerprint.chars().filter(|c| !c.is_whitespace()).collect();
         let anchor = TrustAnchor::parse(&format!("{}#{compact}", did.trim()))?;
         let _ = engine.confirm_account(&anchor).await?;
@@ -4270,10 +4511,19 @@ impl DesktopBackend {
         did: &str,
         role: &str,
         ttl_secs: Option<u64>,
+        reauth: Option<ReauthInput>,
     ) -> Result<String> {
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), vault).await?;
         let parsed_role = Role::parse(role)?;
+        if parsed_role == Role::Owner {
+            let r = reauth.ok_or_else(|| {
+                DesktopError::Unauthorized(
+                    "fresh re-authentication is required to grant Owner role".into(),
+                )
+            })?;
+            self.reauthenticate(&engine, &r).await?;
+        }
         let expires_at = ttl_secs.map(|s| engine.now_secs().saturating_add(s));
         engine.share(&vref, did, parsed_role, expires_at).await?;
         engine.create_invite_link(&vref).await
@@ -4806,6 +5056,10 @@ impl DesktopBackend {
         approved: bool,
         confirm_code: Option<&str>,
     ) -> Result<ApprovalRequestDto> {
+        let _ = self.check_auto_lock().await;
+        if approved && self.session.lock().await.is_none() {
+            return Err(DesktopError::Locked);
+        }
         let updated = self.approvals.resolve(id, approved, confirm_code)?;
         if updated.kind == ApprovalKindDto::NmhPairing
             && let Some(sid) = updated.item.as_deref()
@@ -5354,12 +5608,16 @@ fn fuzzy_score(needle: &str, haystack: &str) -> Option<u32> {
     None
 }
 
-fn compute_version_diffs(prev: Option<&ViewItem>, cur: &ViewItem) -> Vec<FieldDiffDto> {
+fn compute_version_diffs(
+    prev: Option<&ViewItem>,
+    cur: &ViewItem,
+    cfg: Option<&VaultConfig>,
+) -> Vec<FieldDiffDto> {
     let mut diffs = Vec::new();
-    let kind = cur.plaintext.kind.as_str();
+    let type_meta = type_secrecy_meta(&cur.plaintext.kind, cfg);
     let Some(prev_item) = prev else {
         for (k, v) in &cur.plaintext.fields {
-            let sec = is_secret_field_key(kind, k);
+            let sec = type_meta.is_secret(&cur.plaintext.kind, k, false);
             diffs.push(FieldDiffDto {
                 key: k.clone(),
                 change: "added".to_owned(),
@@ -5378,7 +5636,7 @@ fn compute_version_diffs(prev: Option<&ViewItem>, cur: &ViewItem) -> Vec<FieldDi
     let mut keys: BTreeSet<&String> = prev_item.plaintext.fields.keys().collect();
     keys.extend(cur.plaintext.fields.keys());
     for k in keys {
-        let sec = is_secret_field_key(kind, k);
+        let sec = type_meta.is_secret(&cur.plaintext.kind, k, false);
         match (
             prev_item.plaintext.fields.get(k),
             cur.plaintext.fields.get(k),
@@ -5454,14 +5712,19 @@ fn compute_version_diffs(prev: Option<&ViewItem>, cur: &ViewItem) -> Vec<FieldDi
     diffs
 }
 
-fn conflict_branch_dto(item: &ViewItem, is_winner: bool) -> ConflictBranchDto {
+fn conflict_branch_dto(
+    item: &ViewItem,
+    is_winner: bool,
+    cfg: Option<&VaultConfig>,
+) -> ConflictBranchDto {
+    let type_meta = type_secrecy_meta(&item.plaintext.kind, cfg);
     let kind = item.plaintext.kind.as_str();
     let fields = item
         .plaintext
         .fields
         .iter()
         .map(|(k, v)| {
-            let sec = is_secret_field_key(kind, k);
+            let sec = type_meta.is_secret(&item.plaintext.kind, k, false);
             build_field_dto(
                 k,
                 Some(v.as_str()),
@@ -5941,59 +6204,59 @@ struct OnboardingJoinerTaskParams {
 
 fn spawn_onboarding_joiner_task(mut p: OnboardingJoinerTaskParams) {
     tokio::spawn(async move {
-        let enrolled_out = Arc::new(std::sync::Mutex::new(None));
+        let commit_started = Arc::new(AtomicBool::new(false));
+        let session_out = Arc::new(Mutex::new(None));
         let hooks = DesktopJoinerHooks {
             state: Arc::clone(&p.state),
             approval_tx: p.approval_tx,
-            enrolled_out: Arc::clone(&enrolled_out),
+            cancelled: p.cancelled.clone(),
+            commit_started: Arc::clone(&commit_started),
+            persist: JoinerPersistTarget::Onboarding {
+                auth: Box::new(p.auth),
+                passphrase: p.passphrase,
+                factory: Arc::clone(&p.factory),
+                session_out: Arc::clone(&session_out),
+                generation: Arc::clone(&p.generation_arc),
+                guard: p.guard,
+            },
         };
-        let Some(res) =
-            unless_cancelled(drive_joiner(p.machine, &mut p.channel, &hooks), p.cancelled).await
+        let Some(res) = unless_cancelled_before_commit(
+            drive_joiner(p.machine, &mut p.channel, &hooks),
+            p.cancelled,
+            &commit_started,
+        )
+        .await
         else {
             return;
         };
-        let enrolled = enrolled_out.lock().expect("lock").take();
         match res {
             Ok(id) => {
-                let Some((local_id, root)) = enrolled else {
+                let Some(unlocked) = session_out.lock().await.take() else {
                     let mut st = p.state.lock().expect("lock");
                     "Failed".clone_into(&mut st.state);
-                    st.error = Some("pairing completed without enrolled identity".into());
+                    st.error = Some("pairing completed without enrolled session".into());
                     return;
                 };
-                match p
-                    .factory
-                    .finish_onboarding_pairing(&p.auth, p.passphrase, local_id, root)
-                    .await
-                {
-                    Ok(unlocked) => {
-                        let activated = activate_unlocked_session(
-                            &p.session_arc,
-                            &p.policy_arc,
-                            &p.generation_arc,
-                            p.guard,
-                            &p.last_lock_arc,
-                            &p.clock_arc,
-                            p.idle_ttl,
-                            unlocked,
-                            None,
-                        )
-                        .await;
-                        p.sign_in_sessions_arc.lock().await.remove(&p.sign_in_id);
-                        let mut st = p.state.lock().expect("lock");
-                        if let Err(e) = activated {
-                            "Failed".clone_into(&mut st.state);
-                            st.error = Some(e.to_string());
-                        } else {
-                            "Done".clone_into(&mut st.state);
-                            st.peer_device_id = Some(id.device.id().0);
-                        }
-                    }
-                    Err(e) => {
-                        let mut st = p.state.lock().expect("lock");
-                        "Failed".clone_into(&mut st.state);
-                        st.error = Some(e.to_string());
-                    }
+                let activated = activate_unlocked_session(
+                    &p.session_arc,
+                    &p.policy_arc,
+                    &p.generation_arc,
+                    p.guard,
+                    &p.last_lock_arc,
+                    &p.clock_arc,
+                    p.idle_ttl,
+                    unlocked,
+                    None,
+                )
+                .await;
+                p.sign_in_sessions_arc.lock().await.remove(&p.sign_in_id);
+                let mut st = p.state.lock().expect("lock");
+                if let Err(e) = activated {
+                    "Failed".clone_into(&mut st.state);
+                    st.error = Some(e.to_string());
+                } else {
+                    "Done".clone_into(&mut st.state);
+                    st.peer_device_id = Some(id.device.id().0);
                 }
             }
             Err(e) => {
@@ -6005,28 +6268,211 @@ fn spawn_onboarding_joiner_task(mut p: OnboardingJoinerTaskParams) {
     });
 }
 
-/// Whether the field `key` of an item of type `kind` is secret, by the
-/// shared rule and what the type declares about the field.
-fn item_field_is_secret(kind: &ItemType, key: &str) -> bool {
-    let specification = specs_for_kind(kind, None)
-        .into_iter()
-        .find(|spec| spec.key == key)
-        .map_or(FieldSpecification::Unknown, |spec| {
-            FieldSpecification::Declared {
-                secret: spec.secret,
-                derived: false,
-            }
-        });
-    fields::is_secret_field(kind.as_str(), key, specification)
+fn preview_secret_placeholder(kind: &str, key: &str) -> (String, bool) {
+    match (kind, key) {
+        ("#SshKey", "privateKey") => (
+            "-----BEGIN OPENSSH PRIVATE KEY----- REDACTED -----END OPENSSH PRIVATE KEY-----"
+                .to_owned(),
+            true,
+        ),
+        ("#SshKey", "publicKey") => (
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIREDACTED".to_owned(),
+            false,
+        ),
+        ("#Database", "scheme") => ("postgres".to_owned(), false),
+        ("#Passkey", "signCount") => ("0".to_owned(), false),
+        ("#CreditCard", "number") => ("4111111111111111".to_owned(), true),
+        ("#CreditCard", "cvc") => ("000".to_owned(), true),
+        ("#CreditCard", "pin") => ("0000".to_owned(), true),
+        ("#Passport", "country") => ("AAA".to_owned(), false),
+        ("#DrivingLicence", "country") => ("AA".to_owned(), false),
+        ("#Passport" | "#DrivingLicence", "dateOfBirth" | "issued" | "expires") => {
+            ("2000-01-01".to_owned(), false)
+        }
+        _ => ("redacted".to_owned(), true),
+    }
 }
 
-fn specs_for_kind(kind: &ItemType, cfg: Option<&VaultConfig>) -> Vec<FieldSpecDto> {
+struct TypeSecrecyMeta {
+    fields: Vec<FieldSpecDto>,
+    open: bool,
+    cue_secrets: BTreeSet<String>,
+    cue_derived: BTreeSet<String>,
+}
+
+impl TypeSecrecyMeta {
+    fn is_secret(&self, kind: &ItemType, key: &str, derived: bool) -> bool {
+        let spec = if let Some(declared) = self.fields.iter().find(|spec| spec.key == key) {
+            FieldSpecification::Declared {
+                secret: declared.secret || self.cue_secrets.contains(key),
+                derived: derived || self.cue_derived.contains(key),
+            }
+        } else if derived && self.cue_derived.contains(key) {
+            FieldSpecification::Declared {
+                secret: self.cue_secrets.contains(key),
+                derived: true,
+            }
+        } else if self.open {
+            FieldSpecification::Open
+        } else {
+            FieldSpecification::Unknown
+        };
+        fields::is_secret_field(kind.as_str(), key, spec)
+    }
+}
+
+fn type_secrecy_meta(kind: &ItemType, cfg: Option<&VaultConfig>) -> TypeSecrecyMeta {
     let name = kind.definition().unwrap_or("");
     let info = type_info_from_name(name);
-    if !info.fields.is_empty() || cfg.is_none() {
-        return info.fields;
+    let mut fields = info.fields;
+    let mut open = info.open;
+    let mut cue_secrets = BTreeSet::new();
+    let mut cue_derived = BTreeSet::new();
+
+    if let Some(cfg) = cfg {
+        let parsed = dern_cue::parse_types(cfg.module.values().map(String::as_str));
+        if let Some(meta) = parsed.into_iter().find(|t| t.name == name) {
+            open |= meta.open;
+            for cf in meta.fields {
+                if cf.secret {
+                    cue_secrets.insert(cf.key.clone());
+                }
+                if cf.derived {
+                    cue_derived.insert(cf.key.clone());
+                }
+                if let Some(existing) = fields.iter_mut().find(|f| f.key == cf.key) {
+                    existing.secret |= cf.secret;
+                    existing.required |= cf.required;
+                    existing.multiline |= cf.multiline;
+                    if existing.hint.is_none() {
+                        existing.hint = cf.hint;
+                    }
+                } else if !cf.derived {
+                    fields.push(FieldSpecDto {
+                        key: cf.key,
+                        required: cf.required,
+                        secret: cf.secret,
+                        multiline: cf.multiline,
+                        hint: cf.hint,
+                    });
+                }
+            }
+        }
     }
-    Vec::new()
+
+    TypeSecrecyMeta {
+        fields,
+        open,
+        cue_secrets,
+        cue_derived,
+    }
+}
+
+fn mask_preview_item_fields(
+    kind: &ItemType,
+    fields: &BTreeMap<String, String>,
+    draft_cfg: Option<&VaultConfig>,
+    secret_vals: &mut BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let meta = type_secrecy_meta(kind, draft_cfg);
+    let mut masked = fields.clone();
+    for (k, v) in &mut masked {
+        if v.is_empty() {
+            continue;
+        }
+        if is_unrevealable_field(kind.as_str(), k) {
+            secret_vals.insert(std::mem::replace(v, UNREVEALABLE_PLACEHOLDER.to_owned()));
+        } else if meta.is_secret(kind, k, false) {
+            let (placeholder, record_original) = preview_secret_placeholder(kind.as_str(), k);
+            let orig = std::mem::replace(v, placeholder);
+            if record_original {
+                secret_vals.insert(orig);
+            }
+        }
+    }
+    masked
+}
+
+fn build_cue_preview_dto(
+    evaluated: dern_core::Result<(dern_core::schema::Evaluated, Vec<String>)>,
+    item_kinds: &BTreeMap<String, ItemType>,
+    draft_cfg: &VaultConfig,
+    secret_vals: &BTreeSet<String>,
+) -> CueEvalPreviewDto {
+    match evaluated {
+        Ok((eval, mut warnings)) => {
+            let mut evaluated_items = BTreeMap::new();
+            for (name, val) in eval.items {
+                if let Some(kind) = item_kinds.get(&name) {
+                    let meta = type_secrecy_meta(kind, Some(draft_cfg));
+                    evaluated_items.insert(
+                        name,
+                        redact_evaluated_value_with_specs(
+                            &val,
+                            secret_vals,
+                            kind.as_str(),
+                            &meta.cue_secrets,
+                            meta.open,
+                        ),
+                    );
+                } else {
+                    evaluated_items.insert(
+                        name,
+                        redact_evaluated_value_with_specs(
+                            &val,
+                            secret_vals,
+                            "",
+                            &BTreeSet::new(),
+                            true,
+                        ),
+                    );
+                }
+            }
+            let mut env_vars = BTreeMap::new();
+            if let Some(env) = eval.env {
+                if let Err(e) = validate_env(&env) {
+                    warnings.push(format!("env policy: {e}"));
+                }
+                for (k, v) in env {
+                    env_vars.insert(k, redact_string_with_secrets(&v, secret_vals));
+                }
+            }
+            CueEvalPreviewDto {
+                valid: true,
+                errors: Vec::new(),
+                warnings,
+                evaluated_items,
+                env_vars,
+            }
+        }
+        Err(e) => CueEvalPreviewDto {
+            valid: false,
+            errors: vec![e.to_string()],
+            warnings: Vec::new(),
+            evaluated_items: BTreeMap::new(),
+            env_vars: BTreeMap::new(),
+        },
+    }
+}
+
+fn decode_or_generate_pairing_ticket(
+    ticket_str: Option<&str>,
+    my_did: &str,
+) -> Result<(PairingTicket, Option<String>, Option<QrMatrixDto>)> {
+    if let Some(raw) = ticket_str.map(str::trim).filter(|s| !s.is_empty()) {
+        Ok((PairingTicket::decode(raw)?, None, None))
+    } else {
+        let t = PairingTicket::generate().with_did_hint(my_did);
+        let encoded = t.encode();
+        let qr_code = qr_matrix(encoded.as_str())?;
+        Ok((t, Some(encoded.as_str().to_owned()), Some(qr_code)))
+    }
+}
+
+/// Whether the field `key` of an item of type `kind` is secret, by the
+/// shared rule and what the type declares about the field in `cfg`.
+fn item_field_is_secret(kind: &ItemType, key: &str, cfg: Option<&VaultConfig>) -> bool {
+    type_secrecy_meta(kind, cfg).is_secret(kind, key, false)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -6869,5 +7315,15 @@ mod tests {
         assert_eq!(second, directory.join("a (1).txt"));
         assert_eq!(std::fs::read(&first).unwrap(), b"one");
         assert_eq!(std::fs::read(&second).unwrap(), b"two");
+    }
+
+    #[test]
+    fn allow_insecure_plc_does_not_enable_insecure_xrpc() {
+        assert!(super::allow_insecure_plc("http://127.0.0.1:2582"));
+        if std::env::var_os("DERN_DEVNET").is_none() {
+            assert!(!super::allow_insecure_xrpc(Some("https://pds.example")));
+            assert!(!super::allow_insecure_xrpc(None));
+        }
+        assert!(super::allow_insecure_xrpc(Some("http://127.0.0.1:2583")));
     }
 }
