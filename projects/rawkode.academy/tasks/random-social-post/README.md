@@ -39,7 +39,7 @@ bun run cf-typegen
 
 ### Environment Variables
 
-Configure the following in your `wrangler.jsonc` or via Cloudflare dashboard:
+Configure the following in your `cloudflare.config.ts` or via Cloudflare dashboard:
 
 **Public Variables:**
 - `BLUESKY_HANDLE`: Your Bluesky handle (e.g., "rawkode.academy")
@@ -55,14 +55,12 @@ Configure the following in your `wrangler.jsonc` or via Cloudflare dashboard:
 
 ### Cron Schedule
 
-The workflow runs daily at 9:00 AM UTC. Modify the cron expression in `wrangler.jsonc`:
+The workflow runs daily at 9:00 AM UTC. Modify the cron expression in `cloudflare.config.ts`:
 
-```jsonc
-"triggers": {
-  "crons": [
-    "0 9 * * *"  // Daily at 9:00 AM UTC
-  ]
-}
+```ts
+triggers: [
+  triggers.scheduled({ schedule: "0 9 * * *" }), // Daily at 9:00 AM UTC
+],
 ```
 
 ## Development

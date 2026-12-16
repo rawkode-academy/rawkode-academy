@@ -32,7 +32,7 @@ This project is part of the RawkodeAcademy monorepo. Please be respectful and co
 
 - [Bun](https://bun.sh/) (preferred) or Node.js
 - A Cloudflare account (free tier works for development)
-- Wrangler CLI (installed automatically with dependencies)
+- Cloudflare CLI (`cf`, installed automatically with dependencies; Wrangler remains as its bundler)
 
 ### Initial Setup
 
@@ -42,14 +42,11 @@ bun install
 
 # Generate TypeScript types
 bun run cf-typegen
-
-# Copy the example environment configuration
-cp wrangler.example.jsonc wrangler.jsonc
 ```
 
 ### Local Development
 
-1. Set up your local environment variables in `wrangler.jsonc`
+1. Set up your local environment variables in `cloudflare.config.ts`
 2. For testing without actual social media accounts, you can mock the API calls
 3. Run the development server:
    ```bash
@@ -105,7 +102,7 @@ For manual testing of the workflow:
 
 ```bash
 # Trigger the workflow manually (requires deployment)
-wrangler tail
+bunx cf observability tail
 ```
 
 ## Submitting Changes
@@ -159,7 +156,7 @@ wrangler tail
    - Handle authentication properly
    - Implement error handling
 
-5. **Update Configuration** (`wrangler.jsonc`):
+5. **Update Configuration** (`cloudflare.config.ts`):
    - Add necessary environment variables
    - Document required secrets
 

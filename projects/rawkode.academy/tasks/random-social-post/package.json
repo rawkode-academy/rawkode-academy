@@ -2,15 +2,18 @@
 	"name": "random-social-post",
 	"version": "0.0.0",
 	"private": true,
+	"type": "module",
 	"scripts": {
-		"deploy": "wrangler deploy",
-		"start": "wrangler dev",
-		"dev": "wrangler dev",
-		"cf-typegen": "wrangler types"
+		"build": "cf build",
+		"deploy": "cf deploy",
+		"start": "cf dev",
+		"dev": "cf dev",
+		"cf-typegen": "cf workers types"
 	},
 	"devDependencies": {
+		"cf": "^1.1.0",
 		"typescript": "^5.8.3",
-		"wrangler": "^4.19.1"
+		"wrangler": "^4.163.0"
 	},
 	"dependencies": {
 		"@atproto/api": "^0.15.14",
