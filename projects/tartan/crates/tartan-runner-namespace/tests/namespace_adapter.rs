@@ -1,0 +1,993 @@
+//! Offline integration tests for `tartan-runner-namespace`:
+//! - All 5 pluggable workload auth providers (`fly` UDS, `file`, `http`, `self_issuer`, `static_token`)
+//! - Token caching, proactive expiry refresh, and HTTP 401 retry-once re-exchange
+//! - Redacted `Debug` output (no leaked OIDC/tenant tokens)
+//! - Namespace Compute Connect/JSON wire contract (shape, RFC3339 deadline, 5 labels, BLOCK egress
+//!   with explicit ALLOW rules, digest-pinned image, empty volumes, empty env)
+//! - Ambiguous create -> `find_by_attempt`, idempotent `reap`, error classification.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use p256::ecdsa::signature::Verifier as _;
+use p256::ecdsa::{Signature, VerifyingKey};
+use serde_json::{Value, json};
+use tartan_attempt_bootstrap::BootstrapEnvelope;
+use tartan_config::deployment::{
+    NamespaceAuthConfig, NamespaceBackendConfig, OidcHttpMethod, OidcTokenProviderConfig,
+};
+use tartan_forge::Clock;
+use tartan_forge::ci::{BackendError, CreateInstanceRequest, InstancePhase, RunnerBackend};
+use tartan_forge::oidc_source::{SelfIssuerOidcSource, WorkloadAuth};
+use tartan_runner_namespace::{
+    LABEL_ATTEMPT_ID, LABEL_FORGE_ID, LABEL_MANAGED, LABEL_REPO_ID, LABEL_RUN_ID, NamespaceAuth,
+    NamespaceBackendOptions, NamespaceRunnerBackend,
+};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::Mutex;
+
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PINNED_IMAGE: &str = "nscr.io/dbjdlqg1sjeoq/tartan-ci-pilot@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[derive(Debug)]
+struct FakeClock(AtomicI64);
+
+impl FakeClock {
+    fn new(ms: i64) -> Self {
+        Self(AtomicI64::new(ms))
+    }
+
+    fn advance_ms(&self, delta: i64) {
+        self.0.fetch_add(delta, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn make_jwt(sub: &str, aud: &str, exp_secs: i64) -> String {
+    let h = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
+    let p = URL_SAFE_NO_PAD.encode(
+        json!({"iss": "https://issuer.test", "sub": sub, "aud": aud, "exp": exp_secs}).to_string(),
+    );
+    format!("{h}.{p}.sig")
+}
+
+fn make_es256_jwks_file(dir: &TempDir) -> (std::path::PathBuf, VerifyingKey) {
+    let secret = p256::SecretKey::from_slice(&[7_u8; 32]).expect("valid scalar");
+    let point = p256::EncodedPoint::from(secret.public_key());
+    let jwks = json!({
+        "keys": [{
+            "kty": "EC",
+            "crv": "P-256",
+            "alg": "ES256",
+            "use": "sig",
+            "kid": "k-ns-1",
+            "x": URL_SAFE_NO_PAD.encode(point.x().expect("x")),
+            "y": URL_SAFE_NO_PAD.encode(point.y().expect("y")),
+            "d": URL_SAFE_NO_PAD.encode(secret.to_bytes()),
+        }]
+    });
+    let path = dir.path().join("self-issuer.jwks.json");
+    std::fs::write(&path, serde_json::to_vec(&jwks).expect("json")).expect("write");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    (path, VerifyingKey::from(&secret.public_key()))
+}
+
+struct MockIamState {
+    exchanges: AtomicUsize,
+    clock: Arc<FakeClock>,
+    ttl_secs: i64,
+    seen_tokens: Mutex<Vec<(String, String)>>,
+    verify_key: Option<VerifyingKey>,
+}
+
+async fn start_mock_iam(
+    clock: Arc<FakeClock>,
+    ttl_secs: i64,
+    verify_key: Option<VerifyingKey>,
+) -> (String, Arc<MockIamState>) {
+    let state = Arc::new(MockIamState {
+        exchanges: AtomicUsize::new(0),
+        clock,
+        ttl_secs,
+        seen_tokens: Mutex::new(Vec::new()),
+        verify_key,
+    });
+    let app = Router::new()
+        .route(
+            "/namespace.cloud.iam.v1beta.TokenService/IssueTenantTokenWithOIDC",
+            post(
+                |State(st): State<Arc<MockIamState>>, Json(body): Json<Value>| async move {
+                    let oidc_token = body["oidc_token"].as_str().unwrap_or_default().to_owned();
+                    let tenant_id = body["tenant_id"].as_str().unwrap_or_default().to_owned();
+                    if let Some(vk) = &st.verify_key {
+                        let mut parts = oidc_token.split('.');
+                        let h = parts.next().unwrap_or_default();
+                        let p = parts.next().unwrap_or_default();
+                        let s = parts.next().unwrap_or_default();
+                        let sig_bytes = URL_SAFE_NO_PAD.decode(s).expect("sig b64");
+                        let sig = Signature::from_slice(&sig_bytes).expect("es256 sig");
+                        vk.verify(format!("{h}.{p}").as_bytes(), &sig)
+                            .expect("ES256 signature must verify");
+                    }
+                    let count = st.exchanges.fetch_add(1, Ordering::SeqCst) + 1;
+                    st.seen_tokens
+                        .lock()
+                        .await
+                        .push((tenant_id.clone(), oidc_token));
+                    let exp_ms = st.clock.now_ms() + st.ttl_secs * 1000;
+                    let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(exp_ms)
+                        .expect("ts")
+                        .to_rfc3339();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "tenant_token": format!("ns_tenant_tok_{count}"),
+                            "expires_at": expires_at,
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), state)
+}
+
+#[tokio::test]
+async fn all_pluggable_oidc_providers_and_static_token_exchange_and_redact_debug() {
+    let tmp = TempDir::new().expect("tempdir");
+    let clock = Arc::new(FakeClock::new(1_760_000_000_000));
+    let (iam_url, iam_state) = start_mock_iam(clock.clone(), 300, None).await;
+
+    // 1. Fly UDS provider
+    let sock_path = tmp.path().join("fly.sock");
+    let uds = UnixListener::bind(&sock_path).expect("bind uds");
+    let fly_jwt = make_jwt("fly-app", "federation.namespaceapis.com", 1_760_000_600);
+    let fly_jwt_srv = fly_jwt.clone();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = uds.accept().await {
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                fly_jwt_srv.len(),
+                fly_jwt_srv
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let fly_auth = WorkloadAuth::from_config(
+        &NamespaceAuthConfig::Oidc {
+            audience: "federation.namespaceapis.com".to_owned(),
+            provider: OidcTokenProviderConfig::Fly {
+                socket: sock_path.display().to_string(),
+            },
+        },
+        &|_| None,
+        clock.clone(),
+    )
+    .expect("fly auth");
+    let ns_fly = NamespaceAuth::new(&iam_url, "tenant_fly", fly_auth, clock.clone()).expect("ns");
+    assert_eq!(ns_fly.bearer_token().await.expect("tok"), "ns_tenant_tok_1");
+    let dbg = format!("{ns_fly:?}");
+    assert!(
+        !dbg.contains("ns_tenant_tok_1"),
+        "token leaked in Debug: {dbg}"
+    );
+    assert!(!dbg.contains(&fly_jwt), "oidc jwt leaked in Debug: {dbg}");
+
+    // 2. File provider
+    let token_file = tmp.path().join("k8s-oidc.jwt");
+    let file_jwt = make_jwt("k8s-sa", "federation.namespaceapis.com", 1_760_000_600);
+    std::fs::write(&token_file, &file_jwt).expect("write");
+    let file_auth = WorkloadAuth::from_config(
+        &NamespaceAuthConfig::Oidc {
+            audience: "federation.namespaceapis.com".to_owned(),
+            provider: OidcTokenProviderConfig::File {
+                path: token_file.display().to_string(),
+            },
+        },
+        &|_| None,
+        clock.clone(),
+    )
+    .expect("file auth");
+    let ns_file =
+        NamespaceAuth::new(&iam_url, "tenant_file", file_auth, clock.clone()).expect("ns");
+    assert_eq!(
+        ns_file.bearer_token().await.expect("tok"),
+        "ns_tenant_tok_2"
+    );
+
+    // 3. HTTP provider (POST with audience_field + response_field + auth_env)
+    let http_jwt = make_jwt("http-wl", "federation.namespaceapis.com", 1_760_000_600);
+    let http_jwt_srv = http_jwt.clone();
+    let http_app = Router::new().route(
+        "/token",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let jwt = http_jwt_srv.clone();
+            async move {
+                assert_eq!(
+                    headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    Some("Bearer meta-secret")
+                );
+                assert_eq!(body["aud"], "federation.namespaceapis.com");
+                Json(json!({ "data": { "id_token": jwt } }))
+            }
+        }),
+    );
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let http_addr = http_listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(http_listener, http_app).await;
+    });
+    let http_auth = WorkloadAuth::from_config(
+        &NamespaceAuthConfig::Oidc {
+            audience: "federation.namespaceapis.com".to_owned(),
+            provider: OidcTokenProviderConfig::Http {
+                url: format!("http://{http_addr}/token"),
+                method: OidcHttpMethod::Post,
+                audience_param: None,
+                audience_field: Some("aud".to_owned()),
+                response_field: Some("data.id_token".to_owned()),
+                auth_env: Some("META_AUTH".to_owned()),
+            },
+        },
+        &|k| (k == "META_AUTH").then(|| "meta-secret".to_owned()),
+        clock.clone(),
+    )
+    .expect("http auth");
+    let ns_http =
+        NamespaceAuth::new(&iam_url, "tenant_http", http_auth, clock.clone()).expect("ns");
+    assert_eq!(
+        ns_http.bearer_token().await.expect("tok"),
+        "ns_tenant_tok_3"
+    );
+
+    // 4. SelfIssuer provider (with real ES256 signature verification at mock IAM!)
+    let (jwks_path, vk) = make_es256_jwks_file(&tmp);
+    let (verified_iam_url, verified_iam) = start_mock_iam(clock.clone(), 300, Some(vk)).await;
+    let self_src = Arc::new(
+        SelfIssuerOidcSource::from_jwks_file(
+            "https://code.rawkode.academy".to_owned(),
+            "tartan:forge:prod".to_owned(),
+            &jwks_path,
+            300,
+            clock.clone(),
+        )
+        .expect("self issuer"),
+    );
+    let ns_self = NamespaceAuth::new(
+        &verified_iam_url,
+        "tenant_self",
+        WorkloadAuth::Oidc {
+            audience: "federation.namespaceapis.com".to_owned(),
+            source: self_src,
+        },
+        clock.clone(),
+    )
+    .expect("ns");
+    assert_eq!(
+        ns_self.bearer_token().await.expect("tok"),
+        "ns_tenant_tok_1"
+    );
+    assert_eq!(verified_iam.exchanges.load(Ordering::SeqCst), 1);
+
+    // 5. Dev-only StaticToken provider (never hits IAM)
+    let static_auth = WorkloadAuth::from_config(
+        &NamespaceAuthConfig::StaticToken {
+            token_env: "DEV_NS_TOKEN".to_owned(),
+        },
+        &|k| (k == "DEV_NS_TOKEN").then(|| "dev-static-secret-token".to_owned()),
+        clock.clone(),
+    )
+    .expect("static auth");
+    let ns_static =
+        NamespaceAuth::new(&iam_url, "tenant_dev", static_auth, clock.clone()).expect("ns");
+    assert_eq!(
+        ns_static.bearer_token().await.expect("tok"),
+        "dev-static-secret-token"
+    );
+    let static_dbg = format!("{ns_static:?}");
+    assert!(!static_dbg.contains("dev-static-secret-token"));
+    assert_eq!(iam_state.exchanges.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn caches_proactively_refreshes_and_retries_once_on_401() {
+    let tmp = TempDir::new().expect("tempdir");
+    let clock = Arc::new(FakeClock::new(1_760_000_000_000));
+    let (iam_url, iam_state) = start_mock_iam(clock.clone(), 300, None).await;
+
+    let token_file = tmp.path().join("oidc.jwt");
+    std::fs::write(
+        &token_file,
+        make_jwt("wl", "federation.namespaceapis.com", 1_760_000_600),
+    )
+    .expect("write");
+
+    let workload_auth = WorkloadAuth::from_config(
+        &NamespaceAuthConfig::Oidc {
+            audience: "federation.namespaceapis.com".to_owned(),
+            provider: OidcTokenProviderConfig::File {
+                path: token_file.display().to_string(),
+            },
+        },
+        &|_| None,
+        clock.clone(),
+    )
+    .expect("auth");
+    let auth = Arc::new(
+        NamespaceAuth::new(&iam_url, "dbjdlqg1sjeoq", workload_auth, clock.clone()).expect("ns"),
+    );
+
+    // First call exchanges once and caches.
+    assert_eq!(auth.bearer_token().await.expect("t1"), "ns_tenant_tok_1");
+    assert_eq!(
+        auth.bearer_token().await.expect("t1 cached"),
+        "ns_tenant_tok_1"
+    );
+    assert_eq!(iam_state.exchanges.load(Ordering::SeqCst), 1);
+
+    // Advance 200s (< 240s = 80% of 300s / 60s skew) -> still cached!
+    clock.advance_ms(200_000);
+    assert_eq!(
+        auth.bearer_token().await.expect("still cached"),
+        "ns_tenant_tok_1"
+    );
+    assert_eq!(iam_state.exchanges.load(Ordering::SeqCst), 1);
+
+    // Advance another 45s (245s >= 240s proactive refresh window) -> proactively re-exchanges!
+    clock.advance_ms(45_000);
+    assert_eq!(
+        auth.bearer_token().await.expect("refreshed"),
+        "ns_tenant_tok_2"
+    );
+    assert_eq!(iam_state.exchanges.load(Ordering::SeqCst), 2);
+
+    // Wire up mock ComputeService that rejects `ns_tenant_tok_2` once with HTTP 401 and accepts
+    // `ns_tenant_tok_3`.
+    let rejected_once = Arc::new(AtomicBool::new(false));
+    let rejected_srv = rejected_once.clone();
+    let compute_app = Router::new().route(
+        "/namespace.cloud.compute.v1beta.ComputeService/ListInstances",
+        post(move |headers: HeaderMap| {
+            let rejected = rejected_srv.clone();
+            async move {
+                let auth_hdr = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth_hdr == "Bearer ns_tenant_tok_2" && !rejected.swap(true, Ordering::SeqCst) {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"code": "unauthenticated", "message": "token revoked"})),
+                    );
+                }
+                assert_eq!(auth_hdr, "Bearer ns_tenant_tok_3");
+                (StatusCode::OK, Json(json!({ "instances": [] })))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let compute_url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, compute_app).await;
+    });
+
+    let cfg = NamespaceBackendConfig {
+        region_endpoint: compute_url,
+        iam_endpoint: iam_url,
+        tenant_id: "dbjdlqg1sjeoq".to_owned(),
+        egress_allowlist: vec!["code.rawkode.academy:443".to_owned()],
+        auth: NamespaceAuthConfig::StaticToken {
+            token_env: "UNUSED".to_owned(),
+        },
+    };
+    let backend = NamespaceRunnerBackend::new(
+        "forge-test",
+        &cfg,
+        auth,
+        clock,
+        NamespaceBackendOptions::default(),
+    )
+    .expect("backend");
+
+    let list = backend.list_managed().await.expect("401 retry succeeds");
+    assert!(list.is_empty());
+    assert!(rejected_once.load(Ordering::SeqCst));
+    assert_eq!(iam_state.exchanges.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn create_observe_find_reap_wire_contract_and_error_classification() {
+    let clock = Arc::new(FakeClock::new(1_760_000_000_000));
+    let seen_create = Arc::new(Mutex::new(Option::<Value>::None));
+    let destroyed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let quota_next = Arc::new(AtomicBool::new(false));
+
+    let seen_create_srv = seen_create.clone();
+    let destroyed_srv = destroyed.clone();
+    let quota_srv = quota_next.clone();
+
+    let report_json = serde_json::to_vec(&json!({
+        "schema_version": "1",
+        "project_name": "tartan",
+        "pipeline": "default",
+        "selection": "executed",
+        "status": "success",
+        "context": {
+            "sha": SHA_A,
+            "base_sha": SHA_B,
+            "metadata": {"run_id": "run_1", "attempt_id": "att_1"}
+        },
+        "tasks": [{"name": "docs", "status": "success", "duration_ms": 95}]
+    }))
+    .expect("json");
+    let envelope = BootstrapEnvelope {
+        exit_code: 0,
+        signal: None,
+        report_bytes_b64: Some(STANDARD.encode(&report_json)),
+        report_error: None,
+        report_oversized: false,
+        head_sha_verified: true,
+        base_sha_resolved: true,
+        elapsed_ms: 150,
+        log_tail: Some("ok".to_owned()),
+    };
+    let envelope_stdout = serde_json::to_string(&envelope).expect("env json");
+
+    let app = Router::new()
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_create_srv.clone();
+                let quota = quota_srv.clone();
+                async move {
+                    if quota.swap(false, Ordering::SeqCst) {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(
+                                json!({"code": "resource_exhausted", "message": "vcpu quota full"}),
+                            ),
+                        );
+                    }
+                    *seen.lock().await = Some(body.clone());
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "metadata": {
+                                "instance_id": "ns-vm-01",
+                                "status": "RUNNING",
+                                "created_at": "2025-10-09T08:53:20Z",
+                                "deadline": body["deadline"],
+                                "labels": body["labels"],
+                            }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance",
+            post(|Json(body): Json<Value>| async move {
+                let id = body["instance_id"].as_str().unwrap_or_default();
+                if id == "missing-vm" {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"code": "not_found", "message": "gone"})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "metadata": {
+                            "instance_id": id,
+                            "status": "RUNNING",
+                            "labels": {
+                                LABEL_MANAGED: "true",
+                                LABEL_FORGE_ID: "forge-test",
+                                LABEL_REPO_ID: "repo_1",
+                                LABEL_RUN_ID: "run_1",
+                                LABEL_ATTEMPT_ID: "att_1"
+                            }
+                        }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/WaitInstanceSync",
+            post(|| async { (StatusCode::OK, Json(json!({}))) }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync",
+            post(move || {
+                let stdout = envelope_stdout.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "exit_code": 0,
+                            "stdout": stdout,
+                            "stderr": ""
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/ListInstances",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["label_filter"][LABEL_MANAGED], "true");
+                assert_eq!(body["label_filter"][LABEL_FORGE_ID], "forge-test");
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "instances": [{
+                            "instance_id": "ns-vm-01",
+                            "status": "RUNNING",
+                            "created_at": "2025-10-09T08:53:20Z",
+                            "deadline": "2025-10-09T09:08:20Z",
+                            "labels": {
+                                LABEL_MANAGED: "true",
+                                LABEL_FORGE_ID: "forge-test",
+                                LABEL_REPO_ID: "repo_1",
+                                LABEL_RUN_ID: "run_1",
+                                LABEL_ATTEMPT_ID: "att_1"
+                            }
+                        }]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/DestroyInstance",
+            post(move |Json(body): Json<Value>| {
+                let destroyed = destroyed_srv.clone();
+                async move {
+                    let id = body["instance_id"].as_str().unwrap_or_default().to_owned();
+                    let mut list = destroyed.lock().await;
+                    if list.contains(&id) {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"code": "not_found", "message": "already destroyed"})),
+                        );
+                    }
+                    list.push(id);
+                    (StatusCode::OK, Json(json!({})))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let compute_url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = NamespaceBackendConfig {
+        region_endpoint: compute_url.clone(),
+        iam_endpoint: compute_url,
+        tenant_id: "dbjdlqg1sjeoq".to_owned(),
+        egress_allowlist: vec![
+            "code.rawkode.academy:443".to_owned(),
+            "github.com:443".to_owned(),
+        ],
+        auth: NamespaceAuthConfig::StaticToken {
+            token_env: "UNUSED".to_owned(),
+        },
+    };
+    let auth = Arc::new(
+        NamespaceAuth::new(
+            &cfg.iam_endpoint,
+            &cfg.tenant_id,
+            WorkloadAuth::StaticToken {
+                token: "super-secret-ns-token".to_owned(),
+            },
+            clock.clone(),
+        )
+        .expect("auth"),
+    );
+    let backend = NamespaceRunnerBackend::new(
+        "forge-test",
+        &cfg,
+        auth,
+        clock,
+        NamespaceBackendOptions::default(),
+    )
+    .expect("backend");
+
+    // Non-digest-pinned image is refused locally before any network call.
+    let mut bad_req = sample_request();
+    bad_req.runner_image = "nscr.io/dbjdlqg1sjeoq/tartan-ci-pilot:latest".to_owned();
+    assert!(matches!(
+        backend.create(&bad_req).await,
+        Err(BackendError::Permanent(_))
+    ));
+
+    // Quota failure maps to BackendError::QuotaExceeded.
+    quota_next.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        backend.create(&sample_request()).await,
+        Err(BackendError::QuotaExceeded(_))
+    ));
+
+    // Valid create verifies exact wire payload (no shared volumes, no secret env, BLOCK egress).
+    let handle = backend.create(&sample_request()).await.expect("create");
+    assert_eq!(handle.instance_id, "ns-vm-01");
+    assert_eq!(handle.attempt_id, "att_1");
+    assert!(handle.deadline_at_ms.is_some());
+
+    let payload = seen_create.lock().await.clone().expect("recorded create");
+    assert_eq!(payload["shape"]["os"], "linux");
+    assert_eq!(payload["shape"]["machine_arch"], "amd64");
+    assert_eq!(payload["shape"]["virtual_cpu"], 4);
+    assert_eq!(payload["shape"]["memory_megabytes"], 8192);
+    assert_eq!(payload["labels"][LABEL_MANAGED], "true");
+    assert_eq!(payload["labels"][LABEL_FORGE_ID], "forge-test");
+    assert_eq!(payload["labels"][LABEL_REPO_ID], "repo_1");
+    assert_eq!(payload["labels"][LABEL_RUN_ID], "run_1");
+    assert_eq!(payload["labels"][LABEL_ATTEMPT_ID], "att_1");
+    assert_eq!(payload["network_policy"]["egress"]["mode"], "BLOCK");
+    assert_eq!(
+        payload["network_policy"]["egress"]["rules"],
+        json!([
+            {"action": "ALLOW", "target": "code.rawkode.academy:443"},
+            {"action": "ALLOW", "target": "github.com:443"}
+        ])
+    );
+    let container = &payload["containers"][0];
+    assert_eq!(container["image_ref"], PINNED_IMAGE);
+    assert_eq!(container["volumes"], json!([]));
+    assert_eq!(container["env"], json!(BTreeMap::<String, String>::new()));
+    let payload_text = payload.to_string();
+    assert!(!payload_text.contains("super-secret-ns-token"));
+
+    // find_by_attempt locates the instance.
+    let found = backend
+        .find_by_attempt("att_1")
+        .await
+        .expect("find")
+        .expect("some");
+    assert_eq!(found.instance_id, "ns-vm-01");
+
+    // observe kicks off RunCommandSync and returns Exited with decoded report bytes.
+    let obs1 = backend.observe("ns-vm-01").await.expect("obs1");
+    assert_eq!(obs1.phase, InstancePhase::Running);
+
+    let mut final_obs = None;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let obs = backend.observe("ns-vm-01").await.expect("obs");
+        if matches!(obs.phase, InstancePhase::Exited { .. }) {
+            final_obs = Some(obs);
+            break;
+        }
+    }
+    let Some(obs) = final_obs else {
+        panic!("expected Exited observation from RunCommandSync");
+    };
+    match obs.phase {
+        InstancePhase::Exited {
+            exit_code,
+            report_bytes,
+            timed_out,
+            cancelled,
+            infra_error,
+        } => {
+            assert_eq!(exit_code, 0);
+            assert!(!timed_out);
+            assert!(!cancelled);
+            assert!(infra_error.is_none());
+            assert_eq!(report_bytes, Some(report_json));
+        }
+        other => panic!("unexpected phase: {other:?}"),
+    }
+
+    // Missing instance returns NotFound on observe.
+    assert!(matches!(
+        backend.observe("missing-vm").await,
+        Err(BackendError::NotFound(_))
+    ));
+
+    // Reap is idempotent (second reap gets HTTP 404 not_found and still returns Ok(())).
+    backend.reap("ns-vm-01").await.expect("first reap");
+    backend
+        .reap("ns-vm-01")
+        .await
+        .expect("idempotent second reap");
+    assert_eq!(*destroyed.lock().await, vec!["ns-vm-01".to_owned()]);
+}
+
+fn sample_request() -> CreateInstanceRequest {
+    CreateInstanceRequest {
+        repo_id: "repo_1".to_owned(),
+        run_id: "run_1".to_owned(),
+        attempt_id: "att_1".to_owned(),
+        attempt_number: 1,
+        project_name: "tartan".to_owned(),
+        project_root: "projects/tartan".to_owned(),
+        pipeline_name: "default".to_owned(),
+        clone_url: "https://code.rawkode.academy/rawkode-academy/rawkode-academy.git".to_owned(),
+        ref_name: "refs/heads/main".to_owned(),
+        event: "push".to_owned(),
+        head_sha: SHA_A.to_owned(),
+        base_sha: Some(SHA_B.to_owned()),
+        no_base_reason: None,
+        runner_image: PINNED_IMAGE.to_owned(),
+        cuenv_pin: "0.91.0".to_owned(),
+        trust_tier: "standard".to_owned(),
+        deadline_secs: 900,
+        lease_token: "lease_1".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn vertical_slice_namespace_backend_executes_real_bootstrap_and_validates_report() {
+    use std::path::Path;
+    use std::process::Command;
+    use tartan_attempt_bootstrap::{BootstrapLaunchSpec, BootstrapOptions, run_attempt};
+    use tartan_forge::ci::{ExpectedReportContext, validate_exit_zero_report};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bare = tmp.path().join("origin.git");
+    let work = tmp.path().join("seed");
+    std::fs::create_dir_all(&bare).expect("bare");
+    std::fs::create_dir_all(&work).expect("work");
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@t.local")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@t.local")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    run_git(&bare, &["init", "--bare", "-q"]);
+    run_git(&work, &["init", "-q", "-b", "main"]);
+    std::fs::write(work.join("a.txt"), "v1\n").expect("a");
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-q", "-m", "base"]);
+    let base_sha = run_git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("b.txt"), "v2\n").expect("b");
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-q", "-m", "head"]);
+    let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(
+        &work,
+        &["remote", "add", "origin", bare.to_str().expect("u")],
+    );
+    run_git(&work, &["push", "-q", "origin", "main"]);
+
+    let stub_cuenv = tmp.path().join("stub-cuenv.sh");
+    let stub_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+RFD=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --report-fd) RFD="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat <<'JSON' >&"$RFD"
+{{"schema_version":"1","project_name":"tartan","pipeline":"default","selection":"executed","status":"success","context":{{"sha":"{head_sha}","base_sha":"{base_sha}","metadata":{{"run_id":"run_vs","attempt_id":"att_vs"}}}},"tasks":[{{"name":"docs","status":"success","duration_ms":33}}]}}
+JSON
+"#
+    );
+    std::fs::write(&stub_cuenv, stub_script).expect("write stub");
+    std::fs::set_permissions(&stub_cuenv, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let exec_root = tmp.path().join("vm-fs");
+    let stub_for_srv = stub_cuenv.clone();
+    let app = Router::new()
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance",
+            post(|Json(body): Json<Value>| async move {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "metadata": {
+                            "instance_id": "ns-vs-1",
+                            "status": "RUNNING",
+                            "deadline": body["deadline"],
+                            "labels": body["labels"],
+                        }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "metadata": {
+                            "instance_id": "ns-vs-1",
+                            "status": "RUNNING",
+                            "labels": {
+                                LABEL_MANAGED: "true",
+                                LABEL_FORGE_ID: "forge-vs",
+                                LABEL_REPO_ID: "repo_vs",
+                                LABEL_RUN_ID: "run_vs",
+                                LABEL_ATTEMPT_ID: "att_vs"
+                            }
+                        }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/WaitInstanceSync",
+            post(|| async { (StatusCode::OK, Json(json!({}))) }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync",
+            post(move |Json(body): Json<Value>| {
+                let exec_root = exec_root.clone();
+                let stub = stub_for_srv.clone();
+                async move {
+                    let cmd: Vec<String> =
+                        serde_json::from_value(body["command"].clone()).expect("cmd");
+                    let spec: BootstrapLaunchSpec = cmd
+                        .windows(2)
+                        .find(|w| w[0] == "--spec-b64")
+                        .and_then(|w| STANDARD.decode(&w[1]).ok())
+                        .and_then(|raw| serde_json::from_slice(&raw).ok())
+                        .expect("spec");
+                    let opts = BootstrapOptions {
+                        work_dir: exec_root.join("work"),
+                        control_dir: exec_root.join("control"),
+                        runtime_dir: exec_root.join("runtime"),
+                        cuenv_bin: stub,
+                        git_bin: "git".into(),
+                        prebaked_cue_gen: None,
+                        npm_cache_dir: None,
+                        runner_uid: None,
+                        runner_gid: None,
+                        drop_privs: false,
+                        runner_path: None,
+                    };
+                    let envelope = run_attempt(&spec, &opts);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "exit_code": envelope.exit_code,
+                            "stdout": serde_json::to_string(&envelope).expect("json"),
+                            "stderr": ""
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/DestroyInstance",
+            post(|| async { (StatusCode::OK, Json(json!({}))) }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let clock = Arc::new(FakeClock::new(1_760_000_000_000));
+    let cfg = NamespaceBackendConfig {
+        region_endpoint: url.clone(),
+        iam_endpoint: url,
+        tenant_id: "dbjdlqg1sjeoq".to_owned(),
+        egress_allowlist: vec!["code.rawkode.academy:443".to_owned()],
+        auth: NamespaceAuthConfig::StaticToken {
+            token_env: "UNUSED".to_owned(),
+        },
+    };
+    let auth = Arc::new(
+        NamespaceAuth::new(
+            &cfg.iam_endpoint,
+            &cfg.tenant_id,
+            WorkloadAuth::StaticToken {
+                token: "dev-tok".to_owned(),
+            },
+            clock.clone(),
+        )
+        .expect("auth"),
+    );
+    let backend = NamespaceRunnerBackend::new(
+        "forge-vs",
+        &cfg,
+        auth,
+        clock,
+        NamespaceBackendOptions::default(),
+    )
+    .expect("backend");
+
+    let req = CreateInstanceRequest {
+        repo_id: "repo_vs".to_owned(),
+        run_id: "run_vs".to_owned(),
+        attempt_id: "att_vs".to_owned(),
+        attempt_number: 1,
+        project_name: "tartan".to_owned(),
+        project_root: ".".to_owned(),
+        pipeline_name: "default".to_owned(),
+        clone_url: bare.display().to_string(),
+        ref_name: "refs/heads/main".to_owned(),
+        event: "push".to_owned(),
+        head_sha: head_sha.clone(),
+        base_sha: Some(base_sha.clone()),
+        no_base_reason: None,
+        runner_image: PINNED_IMAGE.to_owned(),
+        cuenv_pin: "0.91.0".to_owned(),
+        trust_tier: "standard".to_owned(),
+        deadline_secs: 900,
+        lease_token: "lease_vs".to_owned(),
+    };
+
+    let handle = backend.create(&req).await.expect("create");
+    let _ = backend
+        .observe(&handle.instance_id)
+        .await
+        .expect("start cmd");
+
+    let mut exited = None;
+    for _ in 0..80 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let obs = backend.observe(&handle.instance_id).await.expect("obs");
+        if matches!(obs.phase, InstancePhase::Exited { .. }) {
+            exited = Some(obs.phase);
+            break;
+        }
+    }
+    let Some(InstancePhase::Exited {
+        exit_code,
+        report_bytes,
+        ..
+    }) = exited
+    else {
+        panic!("expected Exited from real bootstrap vertical slice");
+    };
+    assert_eq!(exit_code, 0);
+    let outcome = validate_exit_zero_report(
+        report_bytes.as_deref(),
+        ExpectedReportContext {
+            run_id: "run_vs",
+            attempt_id: "att_vs",
+            head_sha: &head_sha,
+            base_sha: Some(&base_sha),
+            no_base_reason: None,
+            project_name: "tartan",
+            pipeline_name: "default",
+        },
+    );
+    assert_eq!(outcome.state_str(), "passed");
+    backend.reap(&handle.instance_id).await.expect("reap");
+}

@@ -29,6 +29,15 @@ pub struct CreateInstanceRequest {
     pub project_root: String,
     /// Pipeline name to execute.
     pub pipeline_name: String,
+    /// Public read-only Git clone URL for the repository.
+    #[serde(default)]
+    pub clone_url: String,
+    /// Git ref name (e.g. `"refs/heads/main"`).
+    #[serde(default)]
+    pub ref_name: String,
+    /// Trigger event name (e.g. `"push"` or `"manual"`).
+    #[serde(default)]
+    pub event: String,
     /// Full lowercase head commit SHA.
     pub head_sha: String,
     /// Full lowercase base commit SHA, mutually exclusive with `no_base_reason`.
@@ -60,6 +69,9 @@ pub struct InstanceHandle {
     pub repo_id: String,
     /// Timestamp when the instance was created (milliseconds since Unix epoch).
     pub created_at_ms: i64,
+    /// Optional backend-enforced instance deadline (milliseconds since Unix epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<i64>,
 }
 
 /// Observed lifecycle phase of a runner instance.
@@ -452,6 +464,13 @@ impl RunnerBackend for FakeRunnerBackend {
             run_id: req.run_id.clone(),
             repo_id: req.repo_id.clone(),
             created_at_ms: now_ms(),
+            deadline_at_ms: Some(
+                now_ms().saturating_add(
+                    i64::try_from(req.deadline_secs)
+                        .unwrap_or(900)
+                        .saturating_mul(1000),
+                ),
+            ),
         };
         state
             .by_attempt

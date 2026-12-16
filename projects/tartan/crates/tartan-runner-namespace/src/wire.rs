@@ -1,0 +1,278 @@
+//! Connect/JSON wire types for Namespace Compute (`ComputeService` and `CommandService`).
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tartan_attempt_bootstrap::BootstrapEnvelope;
+
+/// Label marking every compute instance created and owned by Tartan.
+pub const LABEL_MANAGED: &str = "tartan.managed";
+/// Label identifying the Tartan forge id that owns the instance.
+pub const LABEL_FORGE_ID: &str = "tartan.forge_id";
+/// Label identifying the immutable repository actor id.
+pub const LABEL_REPO_ID: &str = "tartan.repo_id";
+/// Label identifying the CI run id.
+pub const LABEL_RUN_ID: &str = "tartan.run_id";
+/// Label identifying the CI attempt id (used for idempotent `find_by_attempt` recovery).
+pub const LABEL_ATTEMPT_ID: &str = "tartan.attempt_id";
+
+/// Connect/JSON RPC path for `ComputeService/CreateInstance`.
+pub const RPC_CREATE_INSTANCE: &str =
+    "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance";
+/// Connect/JSON RPC path for `ComputeService/WaitInstanceSync`.
+pub const RPC_WAIT_INSTANCE_SYNC: &str =
+    "/namespace.cloud.compute.v1beta.ComputeService/WaitInstanceSync";
+/// Connect/JSON RPC path for `ComputeService/DescribeInstance`.
+pub const RPC_DESCRIBE_INSTANCE: &str =
+    "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance";
+/// Connect/JSON RPC path for `ComputeService/ListInstances`.
+pub const RPC_LIST_INSTANCES: &str = "/namespace.cloud.compute.v1beta.ComputeService/ListInstances";
+/// Connect/JSON RPC path for `ComputeService/DestroyInstance`.
+pub const RPC_DESTROY_INSTANCE: &str =
+    "/namespace.cloud.compute.v1beta.ComputeService/DestroyInstance";
+/// Connect/JSON RPC path for `CommandService/RunCommandSync`.
+pub const RPC_RUN_COMMAND_SYNC: &str =
+    "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync";
+
+/// Compute instance hardware shape requested from Namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceShape {
+    /// Guest operating system (default `"linux"`).
+    pub os: String,
+    /// CPU architecture (default `"amd64"`).
+    pub machine_arch: String,
+    /// Virtual CPU count (default `4`).
+    pub virtual_cpu: u32,
+    /// Memory in MiB (default `8192`).
+    pub memory_megabytes: u32,
+}
+
+impl Default for InstanceShape {
+    fn default() -> Self {
+        Self {
+            os: "linux".to_owned(),
+            machine_arch: "amd64".to_owned(),
+            virtual_cpu: 4,
+            memory_megabytes: 8192,
+        }
+    }
+}
+
+/// Request payload for `ComputeService/CreateInstance`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateInstancePayload {
+    /// Requested VM shape.
+    pub shape: InstanceShape,
+    /// Cloud-enforced hard TTL deadline (RFC3339).
+    pub deadline: String,
+    /// Key-value labels attached to the instance.
+    pub labels: BTreeMap<String, String>,
+    /// Outbound egress policy (`BLOCK` by default with explicit `ALLOW` rules).
+    pub network_policy: NetworkPolicyPayload,
+    /// Ephemeral container workloads (digest-pinned, no shared writable cache volumes, no secret env).
+    pub containers: Vec<ContainerSpecPayload>,
+}
+
+/// Network policy applied to an ephemeral runner instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkPolicyPayload {
+    /// Egress policy.
+    pub egress: EgressPolicyPayload,
+}
+
+/// Outbound egress policy (`mode: "BLOCK"` with explicit `ALLOW` domain rules).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressPolicyPayload {
+    /// Default egress mode (`"BLOCK"`).
+    pub mode: String,
+    /// Explicit allowlist rules.
+    pub rules: Vec<EgressRulePayload>,
+}
+
+/// Single egress allow rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressRulePayload {
+    /// Rule action (`"ALLOW"`).
+    pub action: String,
+    /// Allowed domain or `host:port` target.
+    pub target: String,
+}
+
+/// Ephemeral container definition inside `CreateInstancePayload`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerSpecPayload {
+    /// Container name inside the VM.
+    pub name: String,
+    /// Digest-pinned image reference (`@sha256:...`).
+    pub image_ref: String,
+    /// Container command override, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Non-secret container arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Explicitly empty volume list (no writable shared cache volumes).
+    pub volumes: Vec<String>,
+    /// Explicitly empty environment map (no Namespace/OIDC/Tartan tokens or secrets).
+    pub env: BTreeMap<String, String>,
+}
+
+/// Metadata describing one Namespace compute instance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceMetadata {
+    /// Namespace instance identifier.
+    #[serde(alias = "instanceId", default)]
+    pub instance_id: String,
+    /// Creation timestamp (RFC3339).
+    #[serde(alias = "createdAt", default)]
+    pub created_at: Option<String>,
+    /// Cloud-enforced deadline (RFC3339).
+    #[serde(default)]
+    pub deadline: Option<String>,
+    /// Instance lifecycle status (`CREATING`, `RUNNING`, `READY`, `DESTROYED`, `EXPIRED`, `FAILED`, ...).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Attached labels.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Optional structured bootstrap envelope returned directly by the container runtime.
+    #[serde(alias = "bootstrapEnvelope", default)]
+    pub bootstrap_envelope: Option<BootstrapEnvelope>,
+    /// Optional raw stdout captured from the runner container on exit.
+    #[serde(default)]
+    pub stdout: Option<String>,
+    /// Optional exit code reported directly on instance metadata.
+    #[serde(alias = "exitCode", default)]
+    pub exit_code: Option<i32>,
+    /// Optional termination reason / error detail.
+    #[serde(alias = "terminationReason", default)]
+    pub termination_reason: Option<String>,
+}
+
+/// Response payload for `ComputeService/CreateInstance` and `DescribeInstance`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceResponse {
+    /// Nested metadata object (`{ "metadata": { ... } }`).
+    #[serde(default)]
+    pub metadata: Option<InstanceMetadata>,
+    /// Flat `instance_id` fallback if the endpoint returns top-level fields.
+    #[serde(alias = "instanceId", default)]
+    pub instance_id: Option<String>,
+    /// Flat `status` fallback.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Flat `created_at` fallback.
+    #[serde(alias = "createdAt", default)]
+    pub created_at: Option<String>,
+    /// Flat `deadline` fallback.
+    #[serde(default)]
+    pub deadline: Option<String>,
+    /// Flat `labels` fallback.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Flat `bootstrap_envelope` fallback.
+    #[serde(alias = "bootstrapEnvelope", default)]
+    pub bootstrap_envelope: Option<BootstrapEnvelope>,
+    /// Flat `stdout` fallback.
+    #[serde(default)]
+    pub stdout: Option<String>,
+    /// Flat `exit_code` fallback.
+    #[serde(alias = "exitCode", default)]
+    pub exit_code: Option<i32>,
+    /// Flat `termination_reason` fallback.
+    #[serde(alias = "terminationReason", default)]
+    pub termination_reason: Option<String>,
+}
+
+impl InstanceResponse {
+    /// Normalizes either nested `metadata` or top-level fields into [`InstanceMetadata`].
+    pub fn into_metadata(self) -> InstanceMetadata {
+        if let Some(meta) = self.metadata {
+            return meta;
+        }
+        InstanceMetadata {
+            instance_id: self.instance_id.unwrap_or_default(),
+            created_at: self.created_at,
+            deadline: self.deadline,
+            status: self.status,
+            labels: self.labels,
+            bootstrap_envelope: self.bootstrap_envelope,
+            stdout: self.stdout,
+            exit_code: self.exit_code,
+            termination_reason: self.termination_reason,
+        }
+    }
+}
+
+/// Request payload for `ComputeService/ListInstances`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListInstancesPayload {
+    /// Label equality filters (`tartan.managed`, `tartan.forge_id`, optional `tartan.attempt_id`).
+    pub label_filter: BTreeMap<String, String>,
+}
+
+/// Response payload for `ComputeService/ListInstances`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListInstancesResponse {
+    /// Matching instances.
+    #[serde(default)]
+    pub instances: Vec<InstanceMetadata>,
+}
+
+/// Request payload for `ComputeService/DescribeInstance`, `WaitInstanceSync`, and `DestroyInstance`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceIdPayload {
+    /// Target Namespace instance identifier.
+    pub instance_id: String,
+}
+
+/// Request payload for `CommandService/RunCommandSync`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCommandSyncPayload {
+    /// Target Namespace instance identifier.
+    pub instance_id: String,
+    /// Target container name inside the instance.
+    pub target_container_name: String,
+    /// Command executable + arguments.
+    pub command: Vec<String>,
+}
+
+/// Response payload for `CommandService/RunCommandSync`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCommandSyncResponse {
+    /// Command exit code.
+    #[serde(alias = "exitCode", default)]
+    pub exit_code: i32,
+    /// Captured command stdout (contains single-line JSON [`BootstrapEnvelope`]).
+    #[serde(default)]
+    pub stdout: String,
+    /// Captured command stderr.
+    #[serde(default)]
+    pub stderr: String,
+}
+
+/// Connect/JSON error response body.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ConnectErrorBody {
+    /// Connect error code (e.g. `"not_found"`, `"unauthenticated"`, `"resource_exhausted"`).
+    #[serde(default)]
+    pub code: Option<String>,
+    /// Human-readable error message.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Formats a Unix millisecond timestamp as an RFC3339 UTC string.
+pub fn format_rfc3339_ms(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339()
+}
+
+/// Parses an RFC3339 timestamp string into Unix milliseconds.
+pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}

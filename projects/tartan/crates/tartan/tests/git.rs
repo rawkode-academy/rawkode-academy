@@ -348,6 +348,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tree: Arc::default(),
         web_dir: None,
         imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
+        ci_self_issuer: None,
     };
     common::serve(listener, imports::github(router(state), &base));
     let minted = common::admin_token(&client, &identity.owner, common::all_scopes()).await;

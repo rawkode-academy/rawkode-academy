@@ -21,7 +21,10 @@ mod account_routes;
 mod activity_routes;
 mod api_error;
 pub mod auth;
+pub mod ci_oidc;
 mod ci_routes;
+pub mod ci_runtime;
+pub mod ci_sweeper;
 pub mod cli_auth;
 pub mod client_ip;
 mod code_routes;
@@ -48,6 +51,7 @@ mod web;
 
 pub use crate::access::{Access, AccessConfig, Principal, Rights};
 pub use crate::api_error::ApiError;
+pub use crate::ci_oidc::CiSelfIssuerPublic;
 pub use crate::gateway::{GatewayState, router};
 pub use crate::registry::RegistryStore;
 pub use crate::sync::{Problem, SyncReport, SyncTargets, sync_modules};

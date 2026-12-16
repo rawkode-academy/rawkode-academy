@@ -573,6 +573,7 @@ struct ActiveAttemptRow {
     instance_id: Option<String>,
     dispatched_at_ms: Option<i64>,
     // Run fields needed for backend requests, report validation, and fencing:
+    trigger_kind: String,
     ref_name: String,
     head_sha: String,
     base_sha: Option<String>,
@@ -767,7 +768,7 @@ impl CiLedger {
             .query(
                 "SELECT a.attempt_id, a.run_id, a.attempt_number, a.lease_token,
                         a.lease_expires_at_ms, a.instance_id, a.dispatched_at_ms,
-                        r.ref_name, r.head_sha, r.base_sha, r.no_base_reason,
+                        r.trigger_kind, r.ref_name, r.head_sha, r.base_sha, r.no_base_reason,
                         r.project_name, r.project_root, r.pipeline_name,
                         r.runner_image, r.cuenv_pin, r.trust_tier, r.deadline_secs,
                         a.failure_reason
@@ -788,18 +789,19 @@ impl CiLedger {
                 lease_expires_at_ms: integer(row, 4)?,
                 instance_id: optional_text(row, 5)?,
                 dispatched_at_ms: optional_integer(row, 6)?,
-                ref_name: text(row, 7)?,
-                head_sha: text(row, 8)?,
-                base_sha: optional_text(row, 9)?,
-                no_base_reason: optional_text(row, 10)?,
-                project_name: text(row, 11)?,
-                project_root: text(row, 12)?,
-                pipeline_name: text(row, 13)?,
-                runner_image: text(row, 14)?,
-                cuenv_pin: text(row, 15)?,
-                trust_tier: text(row, 16)?,
-                deadline_secs: u64::try_from(integer(row, 17)?.max(60))?,
-                failure_reason: optional_text(row, 18)?,
+                trigger_kind: text(row, 7)?,
+                ref_name: text(row, 8)?,
+                head_sha: text(row, 9)?,
+                base_sha: optional_text(row, 10)?,
+                no_base_reason: optional_text(row, 11)?,
+                project_name: text(row, 12)?,
+                project_root: text(row, 13)?,
+                pipeline_name: text(row, 14)?,
+                runner_image: text(row, 15)?,
+                cuenv_pin: text(row, 16)?,
+                trust_tier: text(row, 17)?,
+                deadline_secs: u64::try_from(integer(row, 18)?.max(60))?,
+                failure_reason: optional_text(row, 19)?,
             });
         }
         Ok(out)
@@ -1236,7 +1238,7 @@ impl CiLedger {
                         .await?;
                         self.release_slot(ctx, &attempt.lease_token).await;
                     } else {
-                        let req = self.build_create_request(&attempt);
+                        let req = self.build_create_request(ctx, &attempt).await;
                         match backend.create(&req).await {
                             Ok(handle) => {
                                 self.mark_attempt_running(ctx, &attempt, &handle.instance_id)
@@ -1520,7 +1522,7 @@ impl CiLedger {
             }
             dispatched += 1;
 
-            let req = self.build_create_request(&attempt);
+            let req = self.build_create_request(ctx, &attempt).await;
             match backend.create(&req).await {
                 Ok(handle) => {
                     self.mark_attempt_running(ctx, &attempt, &handle.instance_id)
@@ -1571,7 +1573,29 @@ impl CiLedger {
         Ok(dispatched)
     }
 
-    fn build_create_request(&self, attempt: &ActiveAttemptRow) -> CreateInstanceRequest {
+    async fn resolve_clone_url(&self, ctx: &Ctx<Self>) -> String {
+        let Ok(svc) = services() else {
+            return format!("/{}.git", self.repo_id);
+        };
+        if let Ok(client) = ctx.client()
+            && let Ok(handle) = repo_handle(&client, &self.repo_id, None)
+            && let Ok(status) = handle.send(RepoStatusQuery {}).await
+        {
+            return svc.clone_url(&status.path);
+        }
+        format!(
+            "{}/{}.git",
+            svc.public_url.trim_end_matches('/'),
+            self.repo_id
+        )
+    }
+
+    async fn build_create_request(
+        &self,
+        ctx: &Ctx<Self>,
+        attempt: &ActiveAttemptRow,
+    ) -> CreateInstanceRequest {
+        let clone_url = self.resolve_clone_url(ctx).await;
         CreateInstanceRequest {
             repo_id: self.repo_id.clone(),
             run_id: attempt.run_id.clone(),
@@ -1580,6 +1604,9 @@ impl CiLedger {
             project_name: attempt.project_name.clone(),
             project_root: attempt.project_root.clone(),
             pipeline_name: attempt.pipeline_name.clone(),
+            clone_url,
+            ref_name: attempt.ref_name.clone(),
+            event: attempt.trigger_kind.clone(),
             head_sha: attempt.head_sha.clone(),
             base_sha: attempt.base_sha.clone(),
             no_base_reason: attempt.no_base_reason.clone(),
