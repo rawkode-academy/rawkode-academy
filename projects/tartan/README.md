@@ -106,12 +106,11 @@ drop.
 
 ### Working with agents
 
-[Connect a client](docs/src/content/docs/agents.mdx) using `tt mcp <repository> --forge <url>`.
-The server exposes repository context, cuenv project discovery, commit impact and resumable event
-pages alongside tools from the installed extensions. Use `--project <name>` to work in a single
-project. It starts with anonymous reads. Use `tt token grant` to add one action to a repository
-read token, such as claiming a Tartan issue. The action is pinned to the installed extension and
-project. Enable that same action in the client with `--allow-write`. Other tools stay read-only.
+[Connect a client](docs/src/content/docs/agents.mdx) to the forge's hosted MCP server at `/mcp`
+([`mcp/`](mcp/README.md)), which signs in with OAuth. It exposes repository context, cuenv project
+discovery, commit impact, resumable event pages and the installed extensions' tools, alongside
+short-lived Git credentials and draft pull requests. Clients that support MCP Events can subscribe
+to repository and extension events.
 
 ## Layout
 

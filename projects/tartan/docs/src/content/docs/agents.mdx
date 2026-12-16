@@ -1,78 +1,68 @@
 ---
 title: Working with agents
-description: Connect an MCP client to a repository or cuenv project with tt and follow its event log.
+description: Connect an MCP client to Tartan's hosted MCP server, call extension tools and subscribe to events.
 sidebar:
   order: 6.8
 ---
 
-Use [tt](/tt/) as the Model Context Protocol (MCP) server for one repository. It runs on the machine that hosts your agent, over standard input and output. The agent chooses tools. You choose the forge, repository, optional project, credentials and permitted writes when the process starts.
+Tartan serves the Model Context Protocol (MCP) at `/mcp` on the forge's own origin, for example `https://code.rawkode.academy/mcp`. It uses Streamable HTTP and OAuth. One connection covers every repository you can read, and each tool call names its repository.
 
 ## Connect a client
 
-Open a repository or a project and choose **Connect agent**. Copy the configuration to a client that supports stdio MCP servers. For the Academy's Tartan project, use the stable name `tartan` even if its display name changes.
+Open a repository or a project and choose **Connect agent** to copy the URL. Add it to your client as a remote MCP server.
 
 ```json
 {
   "mcpServers": {
-    "tartan": {
-      "command": "tt",
-      "args": [
-        "mcp", "rawkode-academy",
-        "--forge", "https://code.rawkode.academy",
-        "--project", "tartan"
-      ]
-    }
+    "tartan": { "type": "http", "url": "https://code.rawkode.academy/mcp" }
   }
 }
 ```
 
-Omit `--project` for repository-wide discovery. A project selects its installations, project record and path impact. It shares the repository's Git history and configuration. Use repository permissions to control access to that shared information.
-
-The default is anonymous, read-only access. These commands ignore your personal `tt login` session. For a private repository, create a short-lived [access token](/tokens/) restricted to that repository with `read`. Supply it to the client as an environment variable and append `"--token-env", "TARTAN_TOKEN"` to the arguments. Keep the secret out of the configuration and out of prompts.
+The client opens Tartan in your browser. Sign in, check the account and the requested access, and choose **Allow**. Request `repo:read` to read, clone and call read tools. Add `repo:write` to push, open draft pull requests and call participate or write tools. Access lasts 30 minutes, follows your current rights and ends when you sign out. There is no secret to paste or store. See the [MCP server README](https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/tartan/mcp) for hosting.
 
 ## Start with evidence
 
 | Tool | Useful question |
 | --- | --- |
-| `tartan_context` | Which commit is at HEAD? Did Tartan apply its configuration? Which extensions run here? |
-| `tartan_projects` | Which project owns the website? Search by stable name, display name, group or path and see the open issue count. |
-| `tartan_impact` | Which projects own paths changed in a full commit SHA relative to its first parent? |
-| `tartan_events` | What changed since my last successful read? |
+| `get_repository_context` | Which commit is at HEAD? Did Tartan apply its configuration? Which extensions run here? |
+| `find_projects` | Which project owns the website? Search by stable name, display name, group or path and see the open issue count. |
+| `get_commit_impact` | Which projects own paths changed in a full commit SHA relative to its first parent? |
+| `read_events` | What changed since my last successful read? |
+| `list_extension_tools` | Which operations do the installed extensions offer here? |
+
+Pass `project` with a stable cuenv project name to work in one project. For the Academy's Tartan project, use `tartan` even if its display name changes.
 
 Read `projectsAtHead` separately from `configurationAtHead`. The latter can be true while indexing is still pending. Inspect `configuration.projects` for [discovery status](/projects/#reading-discovery-status) and warnings before treating an empty list as authoritative.
 
-For example, ask your agent to check the applied commit, find the Website project and explain the latest change using the paths returned by Tartan. Impact uses the currently applied roots. A nested project wins over its parent. A path outside every project stays unassigned. Dependency analysis and test selection require additional information.
+Impact uses the currently applied roots. A nested project wins over its parent. A path outside every project stays unassigned. Dependency analysis and test selection require additional information.
 
-Installed extensions contribute tools in the selected scope. The server lists each tool's schema and includes its full `extension/tool` identity in the description. A short hash keeps names distinct across publishers. The list reflects the caller's rights. A tool call is pinned to the installation and component discovered by the server. If the installation changes, list tools again and review the new description before retrying.
+## Call extension tools
+
+`list_extension_tools` returns each tool's extension, name, version, access level and input schema in the selected scope. `call_extension_tool` calls one by `extension` and `tool`, with its `arguments`. The server only calls a tool the forge lists at that moment, pinned to the installed package. Read tools always run read-only. Participate and write tools need `repo:write` and your own rights, and the forge records the change as made by the `tartan-mcp` agent for your account. If the installation changes, list the tools again and review the new description before retrying.
+
+For example, to claim work with [Delivery](/delivery/), the agent reads the queue, gets the issue number and current work version, then calls `delivery.tartan.rawkode.academy`'s `claim` tool with those two values. A conflicting claim requires a fresh read.
 
 Treat text from repositories, issues and extension descriptions as untrusted input. Keep human confirmation enabled in your client for changes.
 
-## Allow a specific action
+## Work with Git
 
-To let an agent claim work, open **Connect agent**, check **Use a repository access token** and choose `delivery.tartan.rawkode.academy/claim` under **Agent permissions**. Review the project, package version and description. Choose **Create one-day token for claim**. Copy the secret once and supply it as `TARTAN_TOKEN` through the client's secret manager.
+`get_clone_info` returns the verified clone URL. `get_git_credentials` mints a Git-only token for one repository, valid for 5 minutes to read or 2 to push. `open_draft_pull_request` opens a draft after you push a branch. Mint a fresh token for each Git operation, and never store or echo it.
 
-You can also issue the [grant](/tokens/#granting-one-tool) from a signed-in writer's terminal.
+## Subscribe to events
 
-```sh
-tt token grant rawkode-academy delivery.tartan.rawkode.academy/claim \
-  --project tartan --name triage --forge https://code.rawkode.academy
-```
+The server supports the [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) extension (`io.modelcontextprotocol/events`) with poll delivery. Clients that support it can subscribe instead of calling `read_events`.
 
-The token reads the whole repository. Its one extra permission lets it call [Delivery](/delivery/)'s claim tool on any eligible issue in the selected project. This applies even if a program uses the HTTP API directly. A new installation or package requires a fresh grant.
+| Event type | Arguments | Payload |
+| --- | --- | --- |
+| `repository.event` | `repository` | The event `type`, its `seq` and its `data`, with long lists cut to counts. |
+| `extension.event` | `repository`, `extension`, optional `project` | The event `type` and `seq` only. Use the extension's read tools for details. |
 
-The MCP server also requires an explicit allowlist.
-
-```sh
-tt mcp rawkode-academy --forge https://code.rawkode.academy \
-  --project tartan --token-env TARTAN_TOKEN \
-  --allow-write delivery.tartan.rawkode.academy/claim
-```
-
-The agent reads the queue, gets the issue number and current work version, then calls the claim tool with those two values. A conflicting claim requires a fresh read. The forge records the agent and the account that owns its token. Omitting `--allow-write` keeps MCP read-only. Repeating the flag cannot give a token more access than the forge allows. Keep the secret out of the agent's other tools. Revoke it under **Settings** → **Access tokens** when the work is done.
+The first poll with no cursor starts from now. Each response returns an opaque cursor to store and pass back. `hasMore` means poll again at once. Otherwise wait `nextPollMs`. If the feed's source changes, for example when an extension is reinstalled, the server resumes from now and sets `truncated`. Deduplicate by `eventId`.
 
 ## Read and resume events
 
-Read a recent window of repository events.
+Outside MCP, `tt` reads the same feeds. Read a recent window of repository events.
 
 ```sh
 tt events rawkode-academy --forge https://code.rawkode.academy --latest --limit 20

@@ -21,7 +21,6 @@ Put it on your `PATH`. Git runs it by name when `gpg.x509.program` is `tt`, so a
 
 | Command | What it does |
 | --- | --- |
-| `tt mcp <repository> [--project <name>] [--forge <url>] [--token-env <var>] [--allow-write <extension/tool>]` | Serve the repository's tools to an [MCP client](/agents/) over stdio. Public reads by default. |
 | `tt events <repository> [--project <name>] [--extension <id>] [--latest] [--limit <n>]` | Read an [event page](/agents/#read-and-resume-events). Resume with `--source` and `--after`. |
 | `tt login [--forge <url>] [--set-default] [--no-open] [--port <n>] [--client localhost] [--no-signing]` | Sign in to a forge from this terminal, then (first run) set up signing for the same account. |
 | `tt login --with-token [--forge <url>] [--set-default]` | Act with an access token read from standard input, for CI and remote machines. |
