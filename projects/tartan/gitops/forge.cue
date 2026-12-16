@@ -24,6 +24,7 @@ modules: [
 	"tartan.rawkode.academy/kanban@v0.4.3",
 	"tartan.rawkode.academy/openspec@v0.1.0",
 	"tartan.rawkode.academy/openspec@v0.2.0",
+	"tartan.rawkode.academy/adr@v0.1.0",
 	"tartan.rawkode.academy/reviews@v0.1.0",
 	"tartan.rawkode.academy/delivery@v0.1.0",
 	"github.com/cuenv/cuenv@v0.86.0",

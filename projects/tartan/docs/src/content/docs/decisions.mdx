@@ -1,0 +1,79 @@
+---
+title: Decisions
+description: Browse architecture decision records, with each record's status, owners and date.
+sidebar:
+  order: 11.5
+---
+
+Open the **Decisions** tab on a repository or project to see its architecture decision records (ADRs). Each record is a numbered Markdown file on the default branch. The tab lists every record with its status, owners and date, so a decision can be found, and its owner asked, long after the discussion that produced it.
+
+- **Filter** the log by status, by text (title, number such as `ADR-7`, owner or tag), or to the records that name **No owner**.
+- **Open** a record at `/-/decisions/<number>`. The page shows the record's metadata, its relations to other records in both directions (a record that supersedes number 3 also shows on number 3 as **Superseded by**), and the file at the commit shown in the header.
+- **Share** the record's URL. Numbers stay stable when other records are added.
+
+## Writing records
+
+The reader looks in the first of `docs/adr`, `docs/decisions`, `doc/adr`, `docs/architecture/decisions`, `adr` and `decisions` that exists. It skips `README.md`, `index.md` and template files. It understands the common formats, so existing records need no changes.
+
+MADR front matter:
+
+```markdown
+---
+status: accepted
+date: 2026-12-16
+decision-makers: [Ada Lovelace, Grace Hopper]
+tags: [storage]
+---
+# Store sessions in Redis
+```
+
+adr-tools headings, where the status section can link the records it supersedes or that supersede it:
+
+```markdown
+# 2. Store sessions in memory
+
+Date: 2026-11-10
+
+## Status
+
+Superseded by [3. Store sessions in Redis](0003-store-sessions-in-redis.md)
+```
+
+MADR 2 bullets (`* Status: accepted`, `* Deciders: Ada, Grace`, `* Date: 2026-12-16`) work too. The owners come from `decision-makers`, `deciders`, `owner`, `owners` or `authors`. A record with none is flagged, because a decision nobody owns is one nobody can revisit.
+
+## Install
+
+The forge and web client must support the `decisionLog` UI node. The local development script publishes the module. For other deployments, [build and publish the extension](/extensions/#building-and-publishing) from `extensions/adr` and include `tartan.rawkode.academy/adr@v0.1.0` in the deployment's modules.
+
+Add this entry to the repository's [configuration](/configuration/) or a [project configuration](/projects/#configuring-a-project). A project installation reads paths under the project's directory.
+
+```cue
+package tartan
+
+import "tartan.rawkode.academy/adr"
+
+extensions: "adr.tartan.rawkode.academy": adr.#Extension & {
+	settings: {}
+}
+```
+
+| Setting | Default | Does |
+| --- | --- | --- |
+| `path` | the first of the directories above | the directory holding the records, relative to the installation |
+| `statuses` | proposed, accepted, rejected, deprecated, superseded | the statuses in lifecycle order, each `{value, label?, tone?}`; tones are `neutral`, `info`, `success`, `warning`, `danger` and `muted`. Records with other statuses are listed under **Other**. |
+| `requireOwner` | `true` | flag records that name no owner |
+
+```cue
+extensions: "adr.tartan.rawkode.academy": adr.#Extension & {
+	settings: {
+		path: "architecture/decisions"
+		statuses: [
+			{value: "draft", tone: "neutral"},
+			{value: "accepted", tone: "success"},
+			{value: "superseded", tone: "muted"},
+		]
+	}
+}
+```
+
+Anyone with repository read access can use the tab. The reader uses the same Git API and Markdown sanitization as the code browser. It makes no edits, keeps no data and runs no background indexing: records are read from one default-branch commit when the tab opens.

@@ -134,10 +134,10 @@ const tabPath = (tab: Tab) => pagePath(basePath(registry.get(props.org, tab.scop
 const active = (tab: Tab) => unscope(tab.scope).project === project.value && currentExtension.value === tab.extension;
 const onOverview = computed(() => (focused.value && project.value ? route.name === "project" : props.overview));
 
-/** On a narrow screen the tabs scroll: keep the current one in view. */
+/** On a narrow screen the tabs scroll: keep the current one in view, also once extension tabs load. */
 const tabNav = ref<HTMLElement>();
 watch(
-	() => route.fullPath,
+	() => [route.fullPath, tabs.value.length],
 	() => void nextTick(() => tabNav.value?.querySelector("[aria-current=page]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" })),
 	{ flush: "post" },
 );
@@ -215,12 +215,20 @@ const styles = {
 	cloneHint: css({ fontSize: "sm", color: "fg.subtle", "& code": { fontFamily: "mono", color: "fg.muted" } }),
 	tabRow: css({
 		display: "flex",
-		alignItems: "center",
+		// With the tabs in two rows, Commands sits on the last.
+		alignItems: { base: "center", lg: "flex-end" },
 		gap: "2",
 		minW: 0,
 		boxShadow: "inset 0 -1px 0 token(colors.border.default)",
 	}),
-	tabs: css({ flex: 1, minW: 0, boxShadow: "none !important" }),
+	// On a wide screen every tab stays visible, in more rows when needed; below that they scroll.
+	tabs: css({
+		flex: 1,
+		minW: 0,
+		boxShadow: "none !important",
+		flexWrap: { lg: "wrap" },
+		overflowX: { lg: "visible" },
+	}),
 	tabIcon: css({ color: "fg.subtle", "[aria-current=page] > &": { color: "fg.default" } }),
 	count: css({
 		minW: "5",
@@ -235,7 +243,7 @@ const styles = {
 		fontWeight: "medium",
 		fontVariantNumeric: "tabular-nums",
 	}),
-	commands: css({ flexShrink: 0 }),
+	commands: css({ flexShrink: 0, pb: { lg: "1" } }),
 };
 </script>
 

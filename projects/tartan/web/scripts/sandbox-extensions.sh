@@ -26,7 +26,7 @@ npm install --silent --no-save --prefix "$work/jco" @bytecodealliance/jco-transp
 
 rm -rf "$out"
 mkdir -p "$out"
-for extension in issues kanban openspec reviews delivery fixture; do
+for extension in issues kanban openspec adr reviews delivery fixture; do
 	if [[ -n "${TARTAN_EXTENSION_PACKAGES:-}" ]]; then
 		package="$TARTAN_EXTENSION_PACKAGES/$extension"
 		[[ -f "$package/component.wasm" ]] || { echo "$package/component.wasm is missing" >&2; exit 1; }

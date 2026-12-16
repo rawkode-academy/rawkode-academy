@@ -75,6 +75,7 @@ describe("aliases", () => {
 			"issues.tartan.rawkode.academy": "issues",
 			"kanban.tartan.rawkode.academy": "boards",
 			"openspec.tartan.rawkode.academy": "openspec",
+			"adr.tartan.rawkode.academy": "decisions",
 			"tartan.fixture": "fixture",
 			"reviews.tartan.rawkode.academy": "reviews",
 			"delivery.tartan.rawkode.academy": "delivery",

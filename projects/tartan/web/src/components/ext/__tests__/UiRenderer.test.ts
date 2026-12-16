@@ -66,6 +66,7 @@ const samples: Record<NodeType, [UiNode, string]> = {
 	nav: [{ t: "nav", label: "Boards", items: [{ text: "Triage", href: "triage", icon: "project", current: true }, { text: "Gateway", href: "gateway", note: "crates/gateway" }] }, "Gateway"],
 	split: [{ t: "split", main: [text("the content")], aside: [text("the aside")] }, "the aside"],
 	compose: [{ t: "compose", title: { name: "_title", placeholder: "Issue title" }, body: { name: "_body" }, submit: { text: "Create issue", action } }, "Create issue"],
+	decisionLog: [{ t: "decisionLog", title: "Decisions", paths: ["docs/adr"], statuses: [{ value: "accepted", label: "Accepted", tone: "success" }] }, "Decisions"],
 };
 
 describe("each node type renders", () => {
@@ -73,7 +74,7 @@ describe("each node type renders", () => {
 		const [node, shows] = samples[t];
 		const w = renderDoc(node, fakeContext({ tool: (async () => ({ issues: [{ title: "Row" }] })) as never }));
 		await flushPromises();
-		if (t === "diff" || t === "markdownLibrary") await vi.dynamicImportSettled();
+		if (t === "diff" || t === "markdownLibrary" || t === "decisionLog") await vi.dynamicImportSettled();
 		expect(w.html().length).toBeGreaterThan(0);
 		if (shows) expect(w.text()).toContain(shows);
 	});

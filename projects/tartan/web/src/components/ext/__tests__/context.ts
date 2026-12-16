@@ -47,8 +47,16 @@ export const fakeContext = (overrides: Partial<UiContext> = {}): UiContext & {
 	return context as never;
 };
 
+// The code routes are named, as nodes that link to files use them.
 export const router = () =>
-	createRouter({ history: createMemoryHistory(), routes: [{ path: "/:p(.*)*", component: { template: "<div />" } }] });
+	createRouter({
+		history: createMemoryHistory(),
+		routes: [
+			{ path: "/:org*/:repo/-/blob/:rest*", name: "code-blob", component: { template: "<div />" } },
+			{ path: "/:org*/:repo/-/tree/:rest*", name: "code-tree", component: { template: "<div />" } },
+			{ path: "/:p(.*)*", component: { template: "<div />" } },
+		],
+	});
 
 /** Mounts a document (or a node, as a document's root) with `ctx`. */
 export const renderDoc = (doc: UiDocument | UiNode, ctx: UiContext = fakeContext()) =>

@@ -276,6 +276,7 @@ mod tests {
                 "openspec",
                 include_str!("../../../extensions/openspec/tartan.json"),
             ),
+            ("adr", include_str!("../../../extensions/adr/tartan.json")),
             (
                 "fixture",
                 include_str!("../../../extensions/fixture/tartan.json"),

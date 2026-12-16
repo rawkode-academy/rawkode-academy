@@ -1639,6 +1639,36 @@
 			},
 			"description": "A page's content beside a narrower aside (details, properties); the aside moves under the content on narrow screens. On an entity's page the host adds the entity's panels to the aside."
 		},
+		"decisionLog": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["t", "title", "paths", "statuses"],
+			"description": "Decision records: numbered Markdown files in the first of paths that exists on the default branch, with status, owners and date read from front matter or headings.",
+			"properties": {
+				"t": { "const": "decisionLog" },
+				"title": { "type": "string" },
+				"paths": {
+					"type": "array",
+					"minItems": 1,
+					"items": { "type": "string", "minLength": 1 }
+				},
+				"statuses": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["value", "label"],
+						"properties": {
+							"value": { "type": "string", "minLength": 1 },
+							"label": { "type": "string" },
+							"tone": { "$ref": "#/$defs/tone" }
+						}
+					}
+				},
+				"requireOwner": { "type": "boolean" },
+				"selected": { "type": "string" }
+			}
+		},
 		"compose": {
 			"type": "object",
 			"required": [
@@ -1838,6 +1868,9 @@
 				},
 				{
 					"$ref": "#/$defs/compose"
+				},
+				{
+					"$ref": "#/$defs/decisionLog"
 				}
 			],
 			"description": "A tartan-ui@2 node, by its t."
