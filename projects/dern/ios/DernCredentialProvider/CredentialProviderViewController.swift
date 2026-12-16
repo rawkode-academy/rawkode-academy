@@ -1,7 +1,9 @@
 import AuthenticationServices
 import DernKit
+import Observation
 import Security
 import SwiftUI
+import UIKit
 
 enum ExtensionFlowMode {
     case loading
@@ -39,10 +41,61 @@ enum ExtensionFlowMode {
 }
 
 @MainActor
+@Observable
+final class ExtensionSessionState {
+    var unlocked = false
+    var notSetUp = false
+    var unlockMethod: UnlockMethod?
+    var passphrase = ""
+    var busy = false
+    var errorMessage: String?
+    var privacyCovered = false
+
+    var matchingLogins: [LoginEntry] = []
+    var allLogins: [LoginEntry] = []
+    var matchingPasskeys: [PasskeySummary] = []
+    var matchingTotps: [TotpEntry] = []
+    var writableVaults: [VaultSummary] = []
+    var selectedVaultRef = ""
+    var newPasskeyItemName = ""
+    var showAllLogins = false
+    var searchQuery = ""
+
+    @ObservationIgnored private(set) var lockGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var lastActivityDate = Date()
+
+    func recordActivity() {
+        lastActivityDate = Date()
+    }
+
+    func wipeAll(cover: Bool = false) {
+        lockGeneration &+= 1
+        unlocked = false
+        passphrase = ""
+        busy = false
+        if cover {
+            privacyCovered = true
+        }
+        matchingLogins = []
+        allLogins = []
+        matchingPasskeys = []
+        matchingTotps = []
+        writableVaults = []
+        selectedVaultRef = ""
+        newPasskeyItemName = ""
+        showAllLogins = false
+        searchQuery = ""
+    }
+}
+
+@MainActor
 final class CredentialProviderCoordinator {
     let client: DernClient
     let enclave: SecureEnclaveVault
     let sessionStore: AppGroupSessionStore
+    let sessionState = ExtensionSessionState()
+    private static let defaultIdleSeconds: TimeInterval = 300
+    private static let idleCheckIntervalNanoseconds: UInt64 = 15 * 1_000_000_000
 
     init() {
         AppGroupConfig.hardenEnvironment()
@@ -53,6 +106,30 @@ final class CredentialProviderCoordinator {
         self.client = DernClient(home: homeDir.path)
         self.enclave = SecureEnclaveVault(containerDir: rootDir)
         self.sessionStore = AppGroupSessionStore(containerDir: rootDir)
+    }
+
+    var effectiveIdleTimeout: TimeInterval {
+        let configured = sessionStore.load().autoLockTimeoutSeconds
+        return configured > 0 ? max(30, configured) : Self.defaultIdleSeconds
+    }
+
+    func lockAndWipe(cover: Bool = false) {
+        sessionState.wipeAll(cover: cover)
+        let clientRef = client
+        Task {
+            await clientRef.lock()
+        }
+    }
+
+    func runIdleMonitor() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: Self.idleCheckIntervalNanoseconds)
+            guard sessionState.unlocked else { continue }
+            let idle = Date().timeIntervalSince(sessionState.lastActivityDate)
+            if sessionStore.isAutoLockExpired() || idle >= effectiveIdleTimeout {
+                lockAndWipe(cover: true)
+            }
+        }
     }
 
     func unlockWithSecureEnclave() async throws {
@@ -77,18 +154,57 @@ final class CredentialProviderCoordinator {
 final class CredentialProviderViewController: ASCredentialProviderViewController {
     private var coordinator: CredentialProviderCoordinator?
     private var hostingController: UIHostingController<ExtensionRootView>?
+    private var lockObservers: [NSObjectProtocol] = []
+
+    deinit {
+        for observer in lockObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         coordinator = CredentialProviderCoordinator()
+        installSecurityObservers()
+    }
+
+    private func installSecurityObservers() {
+        guard lockObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let handleImmediateLock: @Sendable (Notification) -> Void = { [weak self] note in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.coordinator?.lockAndWipe(cover: true)
+                if note.name == UIApplication.protectedDataWillBecomeUnavailableNotification
+                    || note.name == NSNotification.Name.NSExtensionHostDidEnterBackground {
+                    self.cancelWithError(.userCanceled)
+                }
+            }
+        }
+        for name in [
+            UIApplication.protectedDataWillBecomeUnavailableNotification,
+            NSNotification.Name.NSExtensionHostWillResignActive,
+            NSNotification.Name.NSExtensionHostDidEnterBackground,
+        ] {
+            lockObservers.append(
+                center.addObserver(forName: name, object: nil, queue: .main, using: handleImmediateLock)
+            )
+        }
+        let becameActive = center.addObserver(
+            forName: NSNotification.Name.NSExtensionHostDidBecomeActive,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.coordinator?.sessionState.privacyCovered = false
+            }
+        }
+        lockObservers.append(becameActive)
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        let coord = coordinator
-        Task {
-            await coord?.client.lock()
-        }
+        coordinator?.lockAndWipe(cover: true)
     }
 
     // MARK: - ASCredentialProviderViewController Entry Points
