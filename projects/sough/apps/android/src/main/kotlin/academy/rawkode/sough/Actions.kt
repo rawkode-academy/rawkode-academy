@@ -137,6 +137,9 @@ internal fun StoryActions(row: Story, queue: List<Story>, w: WorkspaceModel, pla
         Link(item?.link ?: row.saved?.link, w)
         if (item != null) {
             ActionChip(if (item.isRead) "Mark unread" else "Mark read", !w.busy, Icons.Default.Check) { w.edit { markItemRead(id, !item.isRead) } }
+            if (item.publishedAt > (w.cutoff ?: 0)) Confirm("Caught up to here",
+                "Treat this and everything published before it as caught up? Only this boundary syncs across devices; " +
+                    "played and read marks stay on this device.", !w.busy) { w.catchUp(item.publishedAt) }
         }
     }
     if (row.audio && item != null) Strip {
