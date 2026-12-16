@@ -108,16 +108,41 @@ fn db_err(e: impl std::fmt::Display) -> Error {
     Error::port("turso", e)
 }
 
+fn reject_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::port(
+            "trust store",
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink at trust store path",
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::port("trust store", e)),
+    }
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        reject_symlink(dir)?;
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder
             .create(dir)
             .map_err(|e| Error::port("trust store", e))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        let flags = (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW)
+            .bits()
+            .cast_signed();
+        let dir_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(dir)
+            .map_err(|e| Error::port("trust store", e))?;
+        dir_file
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
             .map_err(|e| Error::port("trust store", e))?;
     }
     #[cfg(not(unix))]
@@ -130,12 +155,19 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 fn harden_db_files(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let mut file = path.as_os_str().to_owned();
             file.push(suffix);
-            match std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)) {
-                Ok(()) => {}
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nofollow)
+                .open(&file)
+            {
+                Ok(opened) => opened
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| Error::port("trust store", e))?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::port("trust store", e)),
             }
@@ -978,6 +1010,11 @@ impl TursoTrustStore {
             && !parent.as_os_str().is_empty()
         {
             ensure_private_dir(parent)?;
+        }
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            reject_symlink(Path::new(&file))?;
         }
         // `turso::EncryptionOpts` takes an owned `String`; `Zeroizing` ensures
         // our local hex key buffer is wiped on drop.
@@ -5672,5 +5709,34 @@ mod tests {
         assert!(check_rot(&store, &vault).await.is_none());
         assert_eq!(check_gen(&store).await, Vec::new());
         assert!(!check_travel(&store).await.enabled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_refuses_symlinks_for_db_sidecars_and_state_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside");
+        std::fs::write(&target, b"victim").unwrap();
+        let key = SymmetricKey::generate();
+
+        let sym_db = dir.path().join("sym.db");
+        symlink(&target, &sym_db).unwrap();
+        assert!(TursoTrustStore::open(&sym_db, &key).await.is_err());
+
+        let sym_wal_db = dir.path().join("sym_wal.db");
+        symlink(&target, format!("{}-wal", sym_wal_db.display())).unwrap();
+        assert!(TursoTrustStore::open(&sym_wal_db, &key).await.is_err());
+
+        let real_dir = dir.path().join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let sym_dir = dir.path().join("sym-dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        assert!(
+            TursoTrustStore::open(&sym_dir.join("trust.db"), &key)
+                .await
+                .is_err()
+        );
     }
 }

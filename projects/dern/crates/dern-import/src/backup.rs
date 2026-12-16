@@ -9,7 +9,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use dern_core::crypto::random;
 use dern_core::export_auth::{ExportAuthorization, ExportFormat, verify_export_authorization};
-use dern_core::item::ItemPlaintext;
+use dern_core::item::{ItemPlaintext, PASSKEY_ITEM_TYPE, PASSKEY_SECTION_TITLE};
 use dern_core::passkey::PasskeyCredential;
 use dern_core::records::Argon2Params;
 use dern_core::schema::ConfigModule;
@@ -717,7 +717,11 @@ fn export_plaintext_csv_inner(
                 .get("password")
                 .or_else(|| pt.fields.get("value"))
                 .or_else(|| pt.fields.get("key"))
-                .or_else(|| pt.fields.get("privateKey"))
+                .or_else(|| {
+                    (pt.kind.as_str() != PASSKEY_ITEM_TYPE)
+                        .then(|| pt.fields.get("privateKey"))
+                        .flatten()
+                })
                 .map_or("", String::as_str);
             let url = pt
                 .fields
@@ -788,19 +792,32 @@ fn export_plaintext_json_inner(batch: &ImportBatch, created_at: u64) -> Result<P
                 items: v
                     .items
                     .iter()
-                    .map(|item| BackupItem {
-                        plaintext: item.plaintext.clone(),
-                        passkeys: item.passkeys.clone(),
-                        attachments: item
-                            .attachments
+                    .map(|item| {
+                        let mut plaintext = item.plaintext.clone();
+                        strip_passkey_private_keys(&mut plaintext);
+                        let history = item
+                            .history
                             .iter()
-                            .map(|att| BackupAttachment {
-                                filename: att.filename.clone(),
-                                mime_type: att.mime_type.clone(),
-                                data_b64: URL_SAFE_NO_PAD.encode(att.bytes.as_slice()),
+                            .map(|h| {
+                                let mut cloned = h.clone();
+                                strip_passkey_private_keys(&mut cloned);
+                                cloned
                             })
-                            .collect(),
-                        history: item.history.clone(),
+                            .collect();
+                        BackupItem {
+                            plaintext,
+                            passkeys: Vec::new(),
+                            attachments: item
+                                .attachments
+                                .iter()
+                                .map(|att| BackupAttachment {
+                                    filename: att.filename.clone(),
+                                    mime_type: att.mime_type.clone(),
+                                    data_b64: URL_SAFE_NO_PAD.encode(att.bytes.as_slice()),
+                                })
+                                .collect(),
+                            history,
+                        }
                     })
                     .collect(),
             })
@@ -815,6 +832,17 @@ fn export_plaintext_json_inner(batch: &ImportBatch, created_at: u64) -> Result<P
         contents: json,
         security_warning: PLAINTEXT_EXPORT_WARNING.to_owned(),
     })
+}
+
+fn strip_passkey_private_keys(pt: &mut ItemPlaintext) {
+    if pt.kind.as_str() == PASSKEY_ITEM_TYPE {
+        pt.fields.remove("privateKey");
+    }
+    for section in &mut pt.sections {
+        if section.title == PASSKEY_SECTION_TITLE {
+            section.fields.retain(|f| f.label != "privateKey");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1034,5 +1062,85 @@ mod tests {
             ),
             Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
         ));
+    }
+
+    #[test]
+    fn plaintext_exports_omit_passkey_private_keys_while_encrypted_backup_keeps_them() {
+        use dern_core::encoding::Bytes;
+        use dern_core::item::{CustomField, CustomFieldKind, CustomSection, ItemType};
+        use dern_core::passkey::{PasskeyAlgorithm, PasskeyCredential};
+
+        let mut batch = ImportBatch::new(ImportSource::BitwardenJson);
+        let mut pk_pt = ItemPlaintext::new("GitHub Passkey", ItemType::parse("#Passkey").unwrap());
+        pk_pt
+            .fields
+            .insert("privateKey".into(), "MIGH-PASSKEY-PRIVATE".into());
+        pk_pt.fields.insert("rpId".into(), "github.com".into());
+        let mut pk_item = ImportedItem::new("Personal", pk_pt);
+        pk_item.passkeys.push(PasskeyCredential {
+            rp_id: "github.com".into(),
+            rp_name: Some("GitHub".into()),
+            credential_id: Bytes::from(b"cred-1".as_slice()),
+            user_handle: Bytes::from(b"uid-1".as_slice()),
+            user_name: "alice".into(),
+            user_display_name: None,
+            algorithm: PasskeyAlgorithm::Es256,
+            private_key: Bytes::from(b"MIGH-CRED-PRIVATE".as_slice()),
+            public_key_cose: Bytes::from(b"pub".as_slice()),
+            sign_count: 0,
+            backup_eligible: true,
+            backed_up: true,
+            created_at: 1,
+            updated_at: 1,
+        });
+        batch.push_item(pk_item);
+
+        let mut login_pt = ItemPlaintext::new("Portal", ItemType::parse("#Login").unwrap());
+        login_pt.fields.insert("username".into(), "alice".into());
+        login_pt.sections.push(CustomSection {
+            title: PASSKEY_SECTION_TITLE.into(),
+            fields: vec![CustomField {
+                label: "privateKey".into(),
+                value: "MIGH-SECTION-PRIVATE".into(),
+                kind: CustomFieldKind::Concealed,
+            }],
+        });
+        batch.push_item(ImportedItem::new("Personal", login_pt));
+
+        let mut ssh_pt = ItemPlaintext::new("Deploy Key", ItemType::parse("#SshKey").unwrap());
+        ssh_pt
+            .fields
+            .insert("privateKey".into(), "OPENSSH-SSH-PRIVATE".into());
+        batch.push_item(ImportedItem::new("Personal", ssh_pt));
+
+        let cred_b64 = URL_SAFE_NO_PAD.encode(b"MIGH-CRED-PRIVATE");
+
+        let csv_auth = ExportAuthorization::new(ExportFormat::PlaintextCsv, true, 1, 1).unwrap();
+        let csv_out =
+            export_plaintext_csv_authorized(&batch, &csv_auth, 1, PlaintextCsvMode::Exact).unwrap();
+        assert!(!csv_out.contents.contains("MIGH-PASSKEY-PRIVATE"));
+        assert!(!csv_out.contents.contains("MIGH-CRED-PRIVATE"));
+        assert!(!csv_out.contents.contains(&cred_b64));
+        assert!(!csv_out.contents.contains("MIGH-SECTION-PRIVATE"));
+        assert!(csv_out.contents.contains("OPENSSH-SSH-PRIVATE"));
+
+        let json_auth = ExportAuthorization::new(ExportFormat::PlaintextJson, true, 1, 1).unwrap();
+        let json_out = export_plaintext_json_authorized(&batch, &json_auth, 1).unwrap();
+        assert!(!json_out.contents.contains("MIGH-PASSKEY-PRIVATE"));
+        assert!(!json_out.contents.contains("MIGH-CRED-PRIVATE"));
+        assert!(!json_out.contents.contains(&cred_b64));
+        assert!(!json_out.contents.contains("MIGH-SECTION-PRIVATE"));
+        assert!(json_out.contents.contains("OPENSSH-SSH-PRIVATE"));
+
+        let sealed = export_backup(&batch, "backup-pw", &BackupOptions::default()).unwrap();
+        let (_header, restored) = import_backup(&sealed, "backup-pw").unwrap();
+        assert_eq!(restored.vaults[0].items[0].passkeys.len(), 1);
+        assert_eq!(
+            restored.vaults[0].items[0]
+                .plaintext
+                .fields
+                .get("privateKey"),
+            Some(&"MIGH-PASSKEY-PRIVATE".to_owned())
+        );
     }
 }

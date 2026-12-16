@@ -13,6 +13,7 @@ async-trait.workspace = true
 dern-core.workspace = true
 fd-lock.workspace = true
 futures-util.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
