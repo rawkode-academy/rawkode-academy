@@ -205,6 +205,9 @@
     },
     "projects/rawkode.academy/games/secrets-of-kubernetes/share-cards": {
       "name": "ski-share-cards",
+      "dependencies": {
+        "@paralleldrive/cuid2": "^2.2.2",
+      },
       "devDependencies": {
         "@biomejs/biome": "^1.9.4",
         "@cloudflare/workers-types": "^4.20250426.0",
