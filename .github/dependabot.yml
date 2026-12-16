@@ -46,6 +46,11 @@ updates:
       - "/projects/rawkode.tools/mcp"
     schedule:
       interval: "weekly"
+    ignore:
+      # @cloudflare/nimbus-docs (Tartan docs) accepts satori ^0.63.2 only, and npm ci
+      # refuses a newer satori. Only Tartan docs uses satori here.
+      - dependency-name: "satori"
+        versions: [">=0.64.0"]
     # Ignore releases younger than three days. Security updates are exempt.
     cooldown:
       default-days: 3
