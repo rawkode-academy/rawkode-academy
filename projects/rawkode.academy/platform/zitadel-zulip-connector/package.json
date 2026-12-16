@@ -4,15 +4,18 @@
 	"type": "module",
 	"private": true,
 	"scripts": {
-		"dev": "wrangler dev",
+		"dev": "cf dev",
 		"test": "bun test",
 		"test:watch": "bun test --watch",
-		"test:coverage": "bun test --coverage"
+		"test:coverage": "bun test --coverage",
+		"build": "cf build",
+		"deploy": "cf deploy --no-provision"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "4.20250525.0",
 		"@types/bun": "^1.4.4",
-		"wrangler": "4.59.1"
+		"cf": "^1.1.0",
+		"wrangler": "^4.163.0"
 	},
 	"peerDependencies": {
 		"typescript": "^5.8.3"

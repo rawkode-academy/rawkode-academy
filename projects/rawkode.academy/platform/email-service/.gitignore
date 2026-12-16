@@ -1,7 +1,0 @@
-# BEGIN cuenv codegen
-README.md
-biome.json
-cloudflare.config.ts
-package.json
-tsconfig.json
-# END cuenv codegen
