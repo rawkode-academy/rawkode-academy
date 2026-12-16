@@ -39,6 +39,7 @@ import type {
   ReauthInput,
   RevealedField,
   RevealedGeneratorEntry,
+  RootAuthInput,
   SampleCueItemInput,
   SavedAttachment,
   SavedFilesFolder,
@@ -1768,7 +1769,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       return (vaultsByDid[activeDid] ?? []).map((v) => v.vault);
     },
 
-    async startPairingSponsor(ticket?: string) {
+    async startPairingSponsor(ticket?: string, _rootAuth?: RootAuthInput, _reauth?: ReauthInput) {
       requireUnlocked();
       const sessionId = randomPreviewId('pair-sp');
       const session: PairingSession = {
@@ -1867,12 +1868,12 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       };
     },
 
-    async confirmAccount(did: string, fingerprint: string) {
+    async confirmAccount(did: string, fingerprint: string, _reauth: ReauthInput) {
       requireUnlocked();
       return { did, fingerprint, confirmed: true };
     },
 
-    async shareVault(vault: string, did: string, role: string, ttlSecs?: number) {
+    async shareVault(vault: string, did: string, role: string, ttlSecs?: number, _reauth?: ReauthInput) {
       requireUnlocked();
       const list = membersByVault[vault] ?? [];
       const expiresAt = ttlSecs ? Math.floor(Date.now() / 1000) + ttlSecs : null;
