@@ -10,6 +10,15 @@ on:
     - '*.cue'
     - .github/workflows/sough-playrelease.yml
     - cue.mod/**
+    - cue.mod/*.cue
+    - cue.mod/gen/*.cue
+    - cue.mod/gen/registry.terraform.io/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_iam_member/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_service/*.cue
     - projects/*.cue
     - projects/sough/*.cue
     - projects/sough/Cargo.lock
@@ -26,6 +35,8 @@ on:
     - projects/sough/flake.lock/**
     - projects/sough/flake.nix
     - projects/sough/flake.nix/**
+    - projects/sough/infrastructure.cue
+    - projects/sough/infrastructure.cue/**
     - projects/sough/rustfmt.toml
     - projects/sough/rustfmt.toml/**
     - projects/sough/scripts/android-engine.sh
@@ -234,6 +245,7 @@ jobs:
         GITHUB_ACTOR: ${{ github.actor }}
         GITHUB_REF_TYPE: ${{ github.ref_type }}
         GITHUB_REF_NAME: ${{ github.ref_name }}
+        SOUGH_NOTEBOOK_PROJECT: ''
         INFISICAL_MACHINE_IDENTITY_ID: ${{ endsWith(github.workflow, '-infrastructure-apply') && vars.INFISICAL_READ_WRITE_IDENTITY_ID || endsWith(github.workflow, '-infrastructure-plan') && vars.INFISICAL_READ_ONLY_IDENTITY_ID || vars.INFISICAL_MACHINE_IDENTITY_ID }}
         OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
         INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}

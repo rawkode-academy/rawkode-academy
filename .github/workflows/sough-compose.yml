@@ -8,6 +8,15 @@ on:
     - '*.cue'
     - .github/workflows/sough-compose.yml
     - cue.mod/**
+    - cue.mod/*.cue
+    - cue.mod/gen/*.cue
+    - cue.mod/gen/registry.terraform.io/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_iam_member/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_service/*.cue
     - projects/*.cue
     - projects/sough/*.cue
     - projects/sough/Cargo.lock

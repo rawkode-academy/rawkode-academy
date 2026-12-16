@@ -35,6 +35,7 @@ let _rust = [
 let _androidInputs = list.Concat([
 	_rust,
 	[
+		"infrastructure.cue",
 		"apps/android/**",
 		"scripts/android-engine.sh",
 	],
@@ -300,6 +301,7 @@ tasks: {
 		inputs: _playInputs
 		labels: ["infisical"]
 		env: {
+			SOUGH_NOTEBOOK_PROJECT:           _notebookBuildProject
 			ANDROID_UPLOAD_KEYSTORE_BASE64:   _soughSecret & {secretName: "ANDROID_UPLOAD_KEYSTORE_BASE64"}
 			ANDROID_UPLOAD_KEYSTORE_PASSWORD: _soughSecret & {secretName: "ANDROID_UPLOAD_KEYSTORE_PASSWORD"}
 			ANDROID_UPLOAD_KEY_ALIAS:         _soughSecret & {secretName: "ANDROID_UPLOAD_KEY_ALIAS"}

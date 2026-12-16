@@ -109,21 +109,57 @@ By default only the local preview is available. The
 [Gemini Notebook API preview](https://developers.google.com/notebook/docs)
 supports personal Google accounts only. For a controlled test build:
 
-1. Enable `notebook.googleapis.com` in a Google Cloud project. The caller
-   needs `serviceusage.services.use` on the quota project sent in
-   `x-goog-user-project`. Use authorised testers only.
-2. Configure Google Auth Platform branding, External audience, test users
+#### Provision the quota project
+
+From the repository root, run `cuenv sync -A` to install the pinned Google
+provider. In `projects/sough/infrastructure.cue`, check that the proposed
+`_notebookProject` ID is available before the first apply. Changing it later
+requires replacement. The project has deletion protection. For an existing
+project, import it into cuenv state before applying.
+
+Supply Google Application Default Credentials with permission to create the
+project, enable services and manage its IAM policy. The operator also needs
+access to the repository's Infisical-backed R2 state credentials.
+If your organisation requires a parent folder or billing account, set
+`folder_id` or `billing_account` on the project configuration before planning.
+
+The tester list starts empty. Keep the complete list in the operator's
+gitignored `projects/sough/local.cue`, using stable labels, for example
+
+```cue
+package cuenv
+
+_notebookTesters: {
+    reviewer: "tester@example.org"
+}
+```
+
+Run `cuenv infra plan -p projects/sough` and review the project,
+`notebook.googleapis.com` enablement and individual
+`roles/serviceusage.serviceUsageConsumer` grants. Omitting a previously
+managed tester removes their grant on apply. Run
+`cuenv infra apply -p projects/sough` only after reviewing the plan.
+Use the same operator configuration each time. CI does not apply this stack.
+
+#### Register OAuth and enable builds
+
+1. Configure Google Auth Platform branding, External audience, test users
    and Data Access with `https://www.googleapis.com/auth/notebook` (read
    and write). Complete applicable OAuth verification before distribution.
-3. Register an [Android OAuth client](https://developer.android.com/identity/authorization)
+2. Register an [Android OAuth client](https://developer.android.com/identity/authorization)
    for `academy.rawkode.sough` with the installed build's signing certificate
    SHA-1. Register debug and Play App Signing certificates separately.
    Google Play services resolves the client from this identity. No client
    secret, API key or refresh token belongs in Sough.
-4. From this directory run
+3. For a controlled test, from this directory run
    `gradle -p apps/android -Psough.notebookProject=my-project-id assembleDebug`
-   (the Play build reads `SOUGH_NOTEBOOK_PROJECT`). Leave it unset
-   for public builds until OAuth and quota access are verified.
+   using the provisioned project ID. Verify consent and quota access before
+   enabling distribution. When ready, change `_notebookBuild` from `"preview"`
+   to `"configured"` in `infrastructure.cue` and regenerate workflows with
+   `cuenv sync ci -p projects/sough` from the repository root. The Play build
+   then receives the project ID from the same CUE setting
+   (`SOUGH_NOTEBOOK_PROJECT`). Leave it unset for public builds until OAuth
+   and quota access are verified.
 
 ## Audio briefings on Android
 
