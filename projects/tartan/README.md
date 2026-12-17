@@ -150,6 +150,7 @@ Needs Rust 1.98, `git`, `rustfs` and `rclone` on `PATH`, and a walgit binary bui
 
 ```sh
 WALGIT_BIN=/path/to/walgit scripts/e2e.sh   # fmt, clippy and every test, git included
+scripts/e2e.sh tests                        # one part only: checks, tests or suites (as CI runs them)
 WALGIT_BIN=/path/to/walgit scripts/dev.sh   # RustFS, the Rivet engine, walgit, tartan-devnet and the gateway
 ```
 

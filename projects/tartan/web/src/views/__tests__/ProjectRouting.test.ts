@@ -76,6 +76,21 @@ describe("pages", () => {
 		wrapper.unmount();
 	});
 
+	test("a project's configured image appears on its card and in its header", async () => {
+		const image = "https://example.com/api.svg";
+		as(sampleOwner(), withProjects([{ ...project("api", "services/api"), image }, project("site", "site")]));
+		const index = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => index.wrapper.find("[data-testid=project-api]").exists());
+		expect(index.wrapper.find(`[data-testid=project-api] img[src="${image}"]`).exists()).toBe(true);
+		expect(index.wrapper.find("[data-testid=project-site] img").exists()).toBe(false);
+		index.wrapper.unmount();
+
+		const page = await mountAt("/acme/platform/web/-/p/api", App);
+		await settleUntil(() => page.wrapper.find(`[data-testid=repo-identity] img[src="${image}"]`).exists());
+		expect(page.wrapper.find(`[data-testid=repo-identity] img[src="${image}"]`).exists()).toBe(true);
+		page.wrapper.unmount();
+	});
+
 	test("project indexing automatically replaces an empty overview when discovery completes", async () => {
 		const state = withProjects([]);
 		const repo = state.orgs.get("acme")!.groups.get("platform")!.repos.get("web")!;

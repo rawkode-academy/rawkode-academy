@@ -43,8 +43,8 @@ pub use crate::actors::forge::{
 };
 pub use crate::actors::group::{
     CloseGroup, CreateChild, CreateChildReply, DeleteChild, DeleteChildReply, ForgetLocation,
-    GitLocation, Group, GroupImageQuery, GroupStatus, GroupStatusQuery, ListChildren, NodeInfo,
-    NodeKind, ResolveChild, ResolveLocation, SetGroupImage,
+    GitLocation, Group, GroupStatus, GroupStatusQuery, ListChildren, NodeInfo, NodeKind,
+    ResolveChild, ResolveLocation,
 };
 pub use crate::actors::identity::Identity;
 pub use crate::actors::inbox::{Inbox, ListNotifications, MarkRead, Notification, UnreadCount};

@@ -9,7 +9,7 @@ export interface TreeChild {
 	kind: "group" | "repo";
 	slug: string;
 	path: string;
-	/** A configured group or repository image URL. */
+	/** A repository's image URL, from its applied tartan.cue. */
 	image?: string;
 	/** A repository's clone URL. */
 	clone_url?: string;
@@ -43,8 +43,6 @@ export type TreeNode =
 			parent_id: string;
 			pool: string | null;
 			hosted_in?: string | null;
-			/** The image URL an owner set for the group. */
-			image?: string;
 			open_issues?: number;
 			children?: TreeChild[];
 	  };
@@ -138,6 +136,8 @@ export interface ProjectInfo {
 	open_issues?: number;
 	displayName?: string;
 	group?: string;
+	/** The image URL its tartan.cue sets. */
+	image?: string;
 	/** Its cuenv name, which addresses it. */
 	name: string;
 	/** Its directory, relative to the repository root; empty for the root. */

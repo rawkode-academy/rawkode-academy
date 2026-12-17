@@ -36,10 +36,32 @@ let _env = {
 
 let _rust = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**", "lexicons/**", "cue/**", "scripts/**", "flake.nix", "flake.lock"]
 
+// Pull request jobs run code anyone with write access can change, so the pipelines
+// beside pullRequest get the same read-only token.
+let _readOnly = {
+	provider: github: permissions: {
+		contents: "read"
+		packages: "none"
+		actions:  "none"
+		issues:   "none"
+	}
+}
+
+let _onPullRequestAndMain = {
+	when: {
+		pullRequest:   true
+		branch:        ["main"]
+		defaultBranch: true
+		manual:        true
+	}
+}
+
+// The checks are quick; the workspace's tests and the end-to-end suites take the longest, so
+// each gets a job (workflow) of its own and the three run side by side.
 ci: pipelines: {
 	pullRequest: {
 		when: pullRequest: true
-		tasks: [_t.rust, _t.extensions, _t.web, _t.docs, _t.e2e]
+		tasks: [_t.rust, _t.extensions, _t.web, _t.docs]
 	}
 	default: {
 		when: {
@@ -47,19 +69,36 @@ ci: pipelines: {
 			defaultBranch: true
 			manual:        true
 		}
-		tasks: [_t.rust, _t.extensions, _t.web, _t.docs, _t.e2e]
+		tasks: [_t.rust, _t.extensions, _t.web, _t.docs]
+	}
+	integration: _readOnly & _onPullRequestAndMain & {
+		tasks: [_t.integration]
+	}
+	e2e: _readOnly & _onPullRequestAndMain & {
+		tasks: [_t.e2e]
 	}
 }
 
 tasks: [string]: hermetic: false
 
 tasks: {
+	// The workspace's own tests run in `integration`, built with dev-identity; here only the unit
+	// tests run, without it, as the release build is.
 	rust: schema.#Task & {
-		description: "Formatting, lints and tests for the workspace"
+		description: "Formatting, lints (with and without dev-identity) and unit tests for the workspace"
 		env:         _env
 		command:     "bash"
-		args:        ["-euo", "pipefail", "-c", "cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && { " + _engine + "cargo test --locked || { " + _engineLogs + "; exit 1; }; }"]
-		inputs:      _rust
+		args: ["-euo", "pipefail", "-c", """
+			cargo fmt --check
+			cargo clippy --all-targets --locked -- -D warnings
+			cargo clippy --all-targets --locked --features tartan/dev-identity,tt/dev-identity -- -D warnings
+			if git grep -n dev-admin-token -- ':!openspec/' ':!scripts/e2e.sh' ':!env.cue'; then
+			  echo "dev-admin-token is still referenced" >&2
+			  exit 1
+			fi
+			\(_engine)cargo test --locked --lib --bins || { \(_engineLogs); exit 1; }
+			"""]
+		inputs: _rust
 	}
 
 	extensions: schema.#Task & {
@@ -97,8 +136,16 @@ tasks: {
 		inputs:      ["docs/**"]
 	}
 
+	integration: schema.#Task & {
+		description: "The workspace's tests, built with dev-identity (scripts/e2e.sh tests)"
+		env:         _env
+		command:     "bash"
+		args:        ["-euo", "pipefail", "-c", "scripts/e2e.sh tests || { \(_engineLogs); exit 1; }"]
+		inputs:      list.Concat([_rust, ["extensions/**", "sdk/**", "wit/**"]])
+	}
+
 	e2e: schema.#Task & {
-		description: "The end-to-end suite (scripts/e2e.sh), with walgit at dev/walgit-rev"
+		description: "The end-to-end suites (scripts/e2e.sh suites), with walgit at dev/walgit-rev"
 		env:         _env
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
@@ -114,7 +161,7 @@ tasks: {
 			  cat dev/walgit-rev > "$bin.rev"
 			  rm -rf "$src"
 			fi
-			WALGIT_BIN="$bin" scripts/e2e.sh || { \(_engineLogs); exit 1; }
+			WALGIT_BIN="$bin" scripts/e2e.sh suites || { \(_engineLogs); exit 1; }
 			"""]
 		inputs: list.Concat([_rust, ["extensions/**", "sdk/**", "wit/**", "dev/**", "web/**"]])
 	}

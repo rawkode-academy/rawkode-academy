@@ -280,7 +280,7 @@ impl Actor for Repo {
         installations::migrate(ctx.sql()).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), PROJECTS_SCHEMA).await?;
-        for column in ["display_name", "group_name"] {
+        for column in ["display_name", "group_name", "image"] {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
         }
         for column in ["checked_sha", "report"] {
