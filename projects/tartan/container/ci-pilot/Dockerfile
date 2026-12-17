@@ -7,9 +7,7 @@
 #
 #   docker build --platform linux/amd64 \
 #     -f projects/tartan/container/ci-pilot/Dockerfile \
-#     --build-arg CUENV_VERSION=0.91.0 \
-#     --build-arg CUENV_SHA256_AMD64=<64-hex-sha256> \
-#     -t nscr.io/<tenant>/tartan-ci-pilot:0.91.0 \
+#     -t nscr.io/<tenant>/tartan-ci-pilot:0.91.1 \
 #     .
 #
 # Push and pin the immutable digest (`@sha256:...`) into `ci.runner_image` in `TARTAN_CONFIG`.
@@ -20,9 +18,9 @@ ARG DEBIAN_RELEASE=trixie
 ARG RUST_VERSION=1.100.1
 ARG NODE_VERSION=22
 ARG NIX_VERSION=2.28.3
-ARG CUENV_VERSION=0.91.0
-# Required: SHA-256 hex digest of cuenv-x86_64-unknown-linux-gnu.tar.gz (or raw binary archive).
-ARG CUENV_SHA256_AMD64=""
+ARG CUENV_VERSION=0.91.1
+# SHA-256 of the release asset cuenv-linux-x64 (matches GitHub's asset digest). Change both together.
+ARG CUENV_SHA256_AMD64=da1aaf3307f3e33e5692cab92ac4f35e0cfc7620f77a6f453df73d12dba688f4
 ARG CUENV_DOWNLOAD_URL=""
 
 # ---- Stage 1: Build tartan-attempt-bootstrap (zero unsafe) -------------------------------------
@@ -49,7 +47,7 @@ WORKDIR /tmp/cuenv
 RUN set -eu; \
 	test -n "$CUENV_VERSION" || { echo "CUENV_VERSION build-arg is required" >&2; exit 1; }; \
 	test -n "$CUENV_SHA256_AMD64" || { echo "CUENV_SHA256_AMD64 build-arg is required (refusing unverified binary)" >&2; exit 1; }; \
-	url="${CUENV_DOWNLOAD_URL:-https://github.com/cuenv/cuenv/releases/download/${CUENV_VERSION}/cuenv-x86_64-unknown-linux-gnu.tar.gz}"; \
+	url="${CUENV_DOWNLOAD_URL:-https://github.com/cuenv/cuenv/releases/download/${CUENV_VERSION}/cuenv-linux-x64}"; \
 	curl -fsSL -o cuenv.archive "$url"; \
 	printf '%s  cuenv.archive\n' "$CUENV_SHA256_AMD64" | sha256sum -c -; \
 	if tar -tzf cuenv.archive >/dev/null 2>&1; then \

@@ -140,11 +140,9 @@ Build, push, and pin by immutable digest:
 ```sh
 docker build --platform linux/amd64 \
   -f projects/tartan/container/ci-pilot/Dockerfile \
-  --build-arg CUENV_VERSION=0.91.0 \
-  --build-arg CUENV_SHA256_AMD64=<64-hex-sha256> \
-  -t nscr.io/<tenant>/tartan-ci-pilot:0.91.0 \
+  -t nscr.io/<tenant>/tartan-ci-pilot:0.91.1 \
   .
-docker push nscr.io/<tenant>/tartan-ci-pilot:0.91.0
+docker push nscr.io/<tenant>/tartan-ci-pilot:0.91.1
 # Copy the printed @sha256:... digest into ci.runner_image in TARTAN_CONFIG.
 ```
 
