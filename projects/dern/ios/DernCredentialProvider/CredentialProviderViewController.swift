@@ -183,13 +183,26 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
         for name in [
             UIApplication.protectedDataWillBecomeUnavailableNotification,
-            NSNotification.Name.NSExtensionHostWillResignActive,
             NSNotification.Name.NSExtensionHostDidEnterBackground,
         ] {
             lockObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main, using: handleImmediateLock)
             )
         }
+        // Resigning active also happens while the system shows the Face ID or
+        // Touch ID sheet for our own unlock, so it only covers the contents.
+        // Locking here would bump the lock generation and drop that unlock.
+        // Backgrounding, device lock, disappearing and the idle timer lock.
+        let resignedActive = center.addObserver(
+            forName: NSNotification.Name.NSExtensionHostWillResignActive,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.coordinator?.sessionState.privacyCovered = true
+            }
+        }
+        lockObservers.append(resignedActive)
         let becameActive = center.addObserver(
             forName: NSNotification.Name.NSExtensionHostDidBecomeActive,
             object: nil,
