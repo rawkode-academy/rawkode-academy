@@ -38,3 +38,7 @@ Each push appends to the repository's event log (see [Events](/events/)):
 - `registry.tag.updated`, when a tag is created or moved, with `image`, `name`, `tag`, `digest`, the `previous` digest and the `pusher`.
 
 Set the `org.opencontainers.image.revision` annotation to the commit an image was built from, so subscribers can link the image to it.
+
+## Tested with Docker
+
+CI pushes every Tartan image it builds to a forge's registry with `docker push`, removes it, pulls it back with `docker pull` and checks the digest (`crates/tartan/tests/oci_registry.rs` with `TARTAN_E2E_IMAGE`). Run the same locally with a Docker daemon: `TARTAN_DOCKER_E2E=1` pushes a small image built from scratch, and `TARTAN_E2E_IMAGE=<image>` pushes one you have.

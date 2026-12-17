@@ -2,7 +2,8 @@
 #
 # The image is built for linux/amd64 and linux/arm64 on native runners and, on main, published
 # as ghcr.io/rawkode-academy/tartan with the tags latest and the commit SHA. Pull requests build
-# it without publishing. On main, the first-party CUE modules (tartan.rawkode.academy/types,
+# it without publishing. Both push the amd64 build to a Tartan forge's own OCI registry and
+# pull it back (registry-e2e); on main the image is published only once that passes. On main, the first-party CUE modules (tartan.rawkode.academy/types,
 # Issues, Kanban, OpenSpec, Reviews and Delivery, with their WebAssembly components) are published to
 # ghcr.io/rawkode-academy/tartan/modules, each version once. Each image published from main is
 # then deployed to Fly.io (projects/tartan/deploy/fly): first the Rivet engine cluster, when it changed
@@ -103,6 +104,33 @@ jobs:
             type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}
             type=gha,scope=tartan-${{ matrix.arch }}
           cache-to: ${{ env.PUBLISH == 'true' && format('type=registry,ref={0}:buildcache-{1},mode=max,image-manifest=true,oci-mediatypes=true', env.IMAGE, matrix.arch) || format('type=gha,mode=max,scope=tartan-{0}', matrix.arch) }}
+      # The amd64 image also has to go through a Tartan forge's own registry (the registry-e2e
+      # job). This second build reuses the first one's layers from the builder and loads the
+      # result into the runner's Docker.
+      - name: Load the image for the registry end-to-end test
+        if: matrix.arch == 'amd64'
+        uses: docker/build-push-action@v6
+        with:
+          context: projects/tartan
+          platforms: linux/amd64
+          build-args: |
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}/tree/main/projects/tartan
+          load: true
+          tags: tartan:ci
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}
+            type=gha,scope=tartan-${{ matrix.arch }}
+      - name: Save the image for the registry end-to-end test
+        if: matrix.arch == 'amd64'
+        run: docker save tartan:ci | gzip -1 > "$RUNNER_TEMP/tartan-image.tar.gz"
+      - if: matrix.arch == 'amd64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: tartan-image-amd64
+          path: ${{ runner.temp }}/tartan-image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
       - name: Keep the digest
         if: env.PUBLISH == 'true'
         env:
@@ -118,10 +146,54 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The image just built is pushed to a Tartan forge's registry with `docker push`, removed and
+  # pulled back with `docker pull`, and must come back with the digest it was pushed with
+  # (crates/tartan/tests/oci_registry.rs, TARTAN_E2E_IMAGE). The forge is the test harness's,
+  # on the real Rivet engine. Nothing is published unless it passes.
+  registry-e2e:
+    name: registry e2e
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: projects/tartan
+    env:
+      # Debug info would fill the runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        working-directory: /
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@v3
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/tartan
+      - uses: actions/download-artifact@v8
+        with:
+          name: tartan-image-amd64
+          path: ${{ runner.temp }}
+      - name: Load the image
+        run: gunzip -c "$RUNNER_TEMP/tartan-image.tar.gz" | docker load
+      - name: Push and pull the image through a forge
+        env:
+          TARTAN_E2E_IMAGE: tartan:ci
+        run: |
+          nix develop --command bash -euo pipefail -c '
+            export RIVET_ENGINE_BINARY_PATH="$(scripts/rivet-engine.sh)"
+            cargo test -p tartan --test oci_registry
+          '
+
   publish:
     name: publish image
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [build, registry-e2e]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

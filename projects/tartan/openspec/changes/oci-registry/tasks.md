@@ -19,4 +19,5 @@
 - [x] 3.2 Update `access.rs` and `extensions.rs` for the 401 on `/v2/`
 - [x] 3.3 Docs: new Images page, registry section in Deploying, event types in Events
 - [x] 3.4 Push a real image with `docker` against a local forge (`TARTAN_DOCKER_E2E=1` adds docker login, push and pull to the integration test)
-- [ ] 3.5 Run scripts/e2e.sh
+- [x] 3.5 CI's tartan-container workflow pushes the Tartan image it builds to a forge and pulls it back (`TARTAN_E2E_IMAGE`, job registry-e2e); publishing waits for it
+- [ ] 3.6 Run scripts/e2e.sh

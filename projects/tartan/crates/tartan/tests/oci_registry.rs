@@ -392,8 +392,9 @@ async fn repositories_hold_the_images_pushed_under_their_path() {
         "{pushed}"
     );
 
-    if std::env::var_os("TARTAN_DOCKER_E2E").is_some() {
-        docker_pushes_and_pulls(&forge).await;
+    let image = std::env::var("TARTAN_E2E_IMAGE").ok();
+    if image.is_some() || std::env::var_os("TARTAN_DOCKER_E2E").is_some() {
+        docker_pushes_and_pulls(&forge, image.as_deref()).await;
     }
 
     forge.stop().await;
@@ -424,43 +425,82 @@ async fn docker(args: &[&str], stdin: Option<&str>) -> String {
     text
 }
 
-/// With `TARTAN_DOCKER_E2E` set and a Docker daemon running: `docker login`, a push of an image
-/// built from scratch, and a pull after removing it locally. Docker reaches a registry on
-/// 127.0.0.1 over plain HTTP.
-async fn docker_pushes_and_pulls(forge: &Forge) {
+/// With a Docker daemon running and `TARTAN_E2E_IMAGE` naming a local image (CI sets it to the
+/// Tartan image it just built), or `TARTAN_DOCKER_E2E` set (an image built here from scratch):
+/// `docker login`, a push of the image under `acme/api`, and a pull after removing it locally,
+/// which must give back the digest that was pushed. Docker reaches a registry on 127.0.0.1
+/// over plain HTTP.
+async fn docker_pushes_and_pulls(forge: &Forge, source: Option<&str>) {
     let host = forge.base.trim_start_matches("http://");
-    let dir = tempfile::tempdir().expect("dir");
-    std::fs::write(dir.path().join("hello.txt"), "hello from tartan\n").expect("write");
-    std::fs::write(
-        dir.path().join("Dockerfile"),
-        "FROM scratch\nCOPY hello.txt /hello.txt\nLABEL org.opencontainers.image.revision=abc\n",
-    )
-    .expect("write");
-    let image = format!("{host}/acme/api/docker:v1");
-    let context = dir.path().to_str().expect("utf-8");
-    docker(&["build", "-q", "-t", &image, context], None).await;
+    let (source, sub_name) = match source {
+        Some(source) => (source.to_owned(), "tartan"),
+        None => {
+            let dir = tempfile::tempdir().expect("dir");
+            std::fs::write(dir.path().join("hello.txt"), "hello from tartan\n").expect("write");
+            std::fs::write(
+                dir.path().join("Dockerfile"),
+                "FROM scratch\nCOPY hello.txt /hello.txt\nLABEL org.opencontainers.image.revision=abc\n",
+            )
+            .expect("write");
+            let built = "tartan-registry-e2e:scratch".to_owned();
+            let context = dir.path().to_str().expect("utf-8");
+            docker(&["build", "-q", "-t", &built, context], None).await;
+            (built, "docker")
+        }
+    };
+    let image = format!("{host}/acme/api/{sub_name}:ci");
+    docker(&["tag", &source, &image], None).await;
     docker(
         &["login", host, "-u", "tartan", "--password-stdin"],
         Some(&forge.token),
     )
     .await;
-    docker(&["push", &image], None).await;
+    let pushed = docker(&["push", &image], None).await;
+    let digest = pushed
+        .split_whitespace()
+        .find(|word| word.starts_with("sha256:"))
+        .unwrap_or_else(|| panic!("docker push names a digest: {pushed}"))
+        .to_owned();
+    let head = send(request(
+        forge,
+        Method::HEAD,
+        &format!("/v2/acme/api/{sub_name}/manifests/ci"),
+        true,
+    ))
+    .await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(header(&head, "docker-content-digest"), digest);
+
     docker(&["image", "rm", &image], None).await;
-    let pulled = docker(&["pull", &image], None).await;
+    docker(&["pull", &image], None).await;
+    let repo_digests = docker(
+        &[
+            "image",
+            "inspect",
+            "--format",
+            "{{json .RepoDigests}}",
+            &image,
+        ],
+        None,
+    )
+    .await;
     assert!(
-        pulled.contains("Downloaded newer image") || pulled.contains(&image),
-        "{pulled}"
+        repo_digests.contains(&format!("{host}/acme/api/{sub_name}@{digest}")),
+        "the pulled image is the pushed one: {repo_digests}"
     );
     docker(&["logout", host], None).await;
     let tags: Value = send(request(
         forge,
         Method::GET,
-        "/v2/acme/api/docker/tags/list",
+        &format!("/v2/acme/api/{sub_name}/tags/list"),
         false,
     ))
     .await
     .json()
     .await
     .expect("json");
-    assert_eq!(tags, json!({"name": "acme/api/docker", "tags": ["v1"]}));
+    assert_eq!(
+        tags,
+        json!({"name": format!("acme/api/{sub_name}"), "tags": ["ci"]})
+    );
 }
