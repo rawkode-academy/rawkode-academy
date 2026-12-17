@@ -583,8 +583,7 @@ async fn rights_by_read_mode() {
     assert_eq!(status, 204);
     assert_eq!(get(&private, As::Bearer(&cli), "/-/api/me").await, 401);
 
-    // Response headers on the API and the registry; the registry and webhooks need no
-    // credential.
+    // Response headers on the API and the registry; webhooks need no credential.
     let (_, _, headers) = call(
         &private,
         As::Nobody,
@@ -598,8 +597,10 @@ async fn rights_by_read_mode() {
         headers["content-security-policy"],
         "sandbox; default-src 'none'"
     );
+    // `/v2/` asks for a credential so registry clients log in; resources need none.
     let (status, _, headers) = call(&private, As::Nobody, reqwest::Method::GET, "/v2/", None).await;
-    assert_eq!(status, 200);
+    assert_eq!(status, 401);
+    assert_eq!(headers["www-authenticate"], "Basic realm=\"Tartan\"");
     assert_eq!(headers["x-content-type-options"], "nosniff");
     assert_eq!(
         headers["content-security-policy"],

@@ -9,6 +9,7 @@ pub(crate) mod inbox;
 pub(crate) mod installations;
 #[cfg(feature = "legacy-org-seed")]
 pub(crate) mod legacy;
+pub(crate) mod oci;
 pub(crate) mod projects;
 pub(crate) mod repo;
 pub(crate) mod revisions;

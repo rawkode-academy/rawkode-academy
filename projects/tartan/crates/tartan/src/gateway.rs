@@ -31,7 +31,7 @@ pub struct GatewayState {
     pub access: Arc<Access>,
     /// The key the Git host signs webhook bodies with.
     pub webhook_secret: Arc<[u8]>,
-    /// The forge's CUE registry, served read only at `/v2/`.
+    /// The forge's OCI registry at `/v2/`: CUE modules and repositories' images.
     pub registry: RegistryStore,
     /// The tree's nodes found so far.
     pub tree: Arc<crate::tree::Tree>,
@@ -60,8 +60,9 @@ pub fn router(state: GatewayState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .layer(middleware::from_fn(security_headers));
     let registry = crate::registry::routes().layer(middleware::from_fn(security_headers));
-    // Webhooks and the CUE registry stay outside `authenticate`: walgit signs its webhooks, and
-    // the registry is public and read only, so `CUE_REGISTRY` evaluation needs no credential.
+    // Webhooks and the OCI registry stay outside `authenticate`: walgit signs its webhooks, and
+    // the registry checks each resource itself, so `CUE_REGISTRY` evaluation and pulls of public
+    // images need no credential while pushes take a Tartan token (`crate::registry_images`).
     Router::new()
         .nest("/-/api", api)
         .merge(crate::auth::routes())

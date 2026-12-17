@@ -87,7 +87,7 @@ fn not_found() -> Response {
 }
 
 /// The secret a Git client presents: a Basic password, or a bearer.
-fn presented_secret(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn presented_secret(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     if let Some(bearer) = value.strip_prefix("Bearer ") {
         return Some(bearer.trim().to_owned());
@@ -118,6 +118,72 @@ fn challenge(message: &str) -> Response {
     response
 }
 
+/// Why a request's Tartan credential was not accepted.
+pub(crate) enum Refusal {
+    /// No usable credential: the client should be asked for one.
+    Challenge(&'static str),
+    /// A valid credential without the rights the request needs.
+    Forbidden(&'static str),
+    /// The check itself failed.
+    Failed(Box<Response>),
+}
+
+/// Who a request for the repository at `path` is from, when it presents a Tartan credential
+/// (an access token, a CLI session or an MCP Git token): their account, once their rights admit
+/// the request (`write` to push, else read). `Ok(None)` when it presents no Tartan credential.
+pub(crate) async fn tartan_person(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    path: &NodePath,
+    repo_id: &str,
+    write: bool,
+) -> Result<Option<String>, Refusal> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return Err(Refusal::Challenge("ambiguous credentials"));
+    }
+    let Some(secret) = presented_secret(headers) else {
+        return Ok(None);
+    };
+    if secret.starts_with("tartan_oauth_") {
+        return crate::mcp_oauth::git(state, &secret, path, repo_id, write)
+            .await
+            .map(Some)
+            .map_err(|error| Refusal::Failed(Box::new(error.into_response())));
+    }
+    if !secret.starts_with(TOKEN_PREFIX) && !secret.starts_with(CLI_SESSION_PREFIX) {
+        return Ok(None);
+    }
+    let principal = match state.access.bearer_principal(&state.client, &secret).await {
+        Ok(Some(principal)) => principal,
+        Ok(None) => return Err(Refusal::Challenge("this Tartan credential is not valid")),
+        Err(error) => return Err(Refusal::Failed(Box::new(error.into_response()))),
+    };
+    if let PrincipalKind::Token {
+        repos: Some(repos), ..
+    } = &principal.kind
+    {
+        let segments: Vec<&str> = path.segments().iter().map(|s| s.as_str()).collect();
+        if !repos_cover(repos, &segments) {
+            return Err(Refusal::Forbidden(
+                "this token is limited to other repositories",
+            ));
+        }
+    }
+    let allowed = if write {
+        principal.rights.write
+    } else {
+        principal.rights.read
+    };
+    if !allowed {
+        return Err(Refusal::Forbidden(if write {
+            "you may not push to this repository"
+        } else {
+            "you may not read this repository"
+        }));
+    }
+    Ok(Some(principal.account))
+}
+
 /// Who a Git request is from, when it is a Tartan person: their account, once their rights on
 /// `path` admit the request. `Ok(None)` for any other credential, which is forwarded unchanged.
 async fn person(
@@ -127,53 +193,17 @@ async fn person(
     repo_id: &str,
     push: bool,
 ) -> Result<Option<String>, Box<Response>> {
-    if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
-        return Err(Box::new(challenge("ambiguous Git credentials")));
-    }
-    let Some(secret) = presented_secret(headers) else {
-        return Ok(None);
-    };
-    if secret.starts_with("tartan_oauth_") {
-        return crate::mcp_oauth::git(state, &secret, path, repo_id, push)
-            .await
-            .map(Some)
-            .map_err(|error| Box::new(error.into_response()));
-    }
-    if !secret.starts_with(TOKEN_PREFIX) && !secret.starts_with(CLI_SESSION_PREFIX) {
-        return Ok(None);
-    }
-    let principal = match state.access.bearer_principal(&state.client, &secret).await {
-        Ok(Some(principal)) => principal,
-        Ok(None) => return Err(Box::new(challenge("this Tartan credential is not valid"))),
-        Err(error) => return Err(Box::new(error.into_response())),
-    };
-    if let PrincipalKind::Token {
-        repos: Some(repos), ..
-    } = &principal.kind
-    {
-        let segments: Vec<&str> = path.segments().iter().map(|s| s.as_str()).collect();
-        if !repos_cover(repos, &segments) {
-            let refused = (
-                StatusCode::FORBIDDEN,
-                "this token is limited to other repositories\n",
-            );
-            return Err(Box::new(refused.into_response()));
-        }
-    }
-    let allowed = if push {
-        principal.rights.write
-    } else {
-        principal.rights.read
-    };
-    if !allowed {
-        let message = if push {
-            "you may not push to this repository\n"
-        } else {
-            "you may not read this repository\n"
-        };
-        return Err(Box::new((StatusCode::FORBIDDEN, message).into_response()));
-    }
-    Ok(Some(principal.account))
+    tartan_person(state, headers, path, repo_id, push)
+        .await
+        .map_err(|refusal| {
+            Box::new(match refusal {
+                Refusal::Challenge(message) => challenge(message),
+                Refusal::Forbidden(message) => {
+                    (StatusCode::FORBIDDEN, format!("{message}\n")).into_response()
+                }
+                Refusal::Failed(response) => *response,
+            })
+        })
 }
 
 /// Git smart HTTP for a repository path, else 404.
