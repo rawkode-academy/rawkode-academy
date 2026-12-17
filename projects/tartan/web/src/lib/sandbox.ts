@@ -94,6 +94,8 @@ export const sampleParticipant = (): SignedInMe => ({
 
 export interface SandboxRepo {
 	slug: string;
+	/** Optional configured image URL for the repository. */
+	image?: string;
 	/** What the repository's configuration installs, in order, with each installation's settings. */
 	installs: InstallSpec[];
 	/** Tool calls that set the installations' data up, made when they first start. */
@@ -114,6 +116,8 @@ export interface SandboxRepo {
 /** A group of the sandbox's tree: its subgroups and repositories, by slug. */
 export interface SandboxGroup {
 	id: string;
+	/** Optional configured image URL for the group. */
+	image?: string;
 	groups: Map<string, SandboxGroup>;
 	repos: Map<string, SandboxRepo>;
 }
@@ -121,6 +125,7 @@ export interface SandboxGroup {
 /** A repository with nothing in it yet. */
 const emptyRepo = (slug: string): SandboxRepo => ({
 	slug,
+	image: undefined,
 	installs: [],
 	seed: [],
 	events: [],
@@ -159,6 +164,14 @@ class Refusal extends Error {
 }
 
 const invalid = (message: string) => new Refusal(400, message, "invalid");
+
+/** Whether `url` is an absolute http(s) URL with a host and no credentials, as the forge checks. */
+const validImageUrl = (url: string): boolean => {
+	const at = url.indexOf("://");
+	if (at < 0 || !["http", "https"].includes(url.slice(0, at))) return false;
+	const authority = url.slice(at + 3).split(/[/?#]/)[0] ?? "";
+	return authority.length > 0 && !authority.includes("@") && !/\s/.test(authority);
+};
 const notFound = (message: string) => new Refusal(404, message, "not_found");
 
 const SLUG = /^(?=.{1,64}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
@@ -337,7 +350,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			? { account: "anonymous", rights: ["read"] as Right[] }
 			: needs(reading ? "read" : extSeg === "extensions" ? "write" : "admin");
 		// Walks the path: every segment but the last names a group.
-		const root: SandboxGroup = { id: "root", groups: state.orgs, repos: state.repos };
+		const root: SandboxGroup = { id: "root", image: undefined, groups: state.orgs, repos: state.repos };
 		let group = root;
 		const walked: string[] = [];
 		for (const slug of node.slice(0, -1)) {
@@ -374,6 +387,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 					kind: "group",
 					slug,
 					path: [...base, slug].join("/"),
+					image: of.groups.get(slug)!.image,
 					open_issues: await groupOpen(of.groups.get(slug)!, [...base, slug]),
 				})),
 			)),
@@ -383,6 +397,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 					slug,
 					path: [...base, slug].join("/"),
 					clone_url: cloneUrl([...base, slug].join("/")),
+					image: of.repos.get(slug)?.image,
 					open_issues: await repoOpen(of, base, slug),
 				})),
 			)),
@@ -402,7 +417,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			const path = [...base, slug].join("/");
 			if (parent.groups.has(slug) || parent.repos.has(slug)) throw new Refusal(409, `${path} already exists`);
 			if (body.kind === "group") {
-				const made: SandboxGroup = { id: newId("grp"), groups: new Map(), repos: new Map() };
+				const made: SandboxGroup = { id: newId("grp"), image: undefined, groups: new Map(), repos: new Map() };
 				parent.groups.set(slug, made);
 				return json(201, { kind: "group", id: made.id, slug, path, parent_id: parent.id, pool: null });
 			}
@@ -428,6 +443,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 				return json(200, { children: await childrenOf(root, []), open_issues: await groupOpen(root, []) });
 			}
 			if (method === "DELETE") throw new Refusal(400, "the top level cannot be deleted");
+			if (method === "PATCH") throw new Refusal(400, "the top level has no image");
 			return create(root, []);
 		}
 		const subgroup = group.groups.get(last);
@@ -443,6 +459,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 					parent_id: group.id,
 					pool: null,
 					hosted_in: null,
+					image: subgroup.image,
 					open_issues: await groupOpen(subgroup, base),
 					children: await childrenOf(subgroup, base),
 				});
@@ -454,11 +471,21 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 				group.groups.delete(last);
 				return json(204, undefined);
 			}
+			if (method === "PATCH") {
+				const image = body.image;
+				if (image === undefined) throw invalid("body: missing field `image`");
+				if (image !== null && (typeof image !== "string" || !validImageUrl(image))) {
+					throw invalid("image must be an absolute http(s) URL or null");
+				}
+				subgroup.image = image ?? undefined;
+				return json(200, { kind: "group", id: subgroup.id, slug: last, path: pathOf(last), parent_id: group.id, pool: null, image: subgroup.image });
+			}
 			return create(subgroup, base);
 		}
 		const repoEntry = group.repos.get(last);
 		if (!repoEntry) throw new Refusal(404, `${pathOf(last)} not found`);
 		if (method === "POST" && separator < 0) throw new Refusal(400, `${pathOf(last)} is a repository`);
+		if (method === "PATCH" && separator < 0) throw invalid("a repository's image is set by `image` in its tartan.cue");
 		if (method === "DELETE" && separator < 0) {
 			group.repos.delete(last);
 			return json(204, undefined);
@@ -517,7 +544,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			return json(200, result);
 		}
 		if (extSeg === undefined) {
-			return json(200, { ...repoNode(orgEntry, repo), hosted_in: null, open_issues: await repoOpen(orgEntry, walked, repo) });
+			return json(200, { ...repoNode(orgEntry, repo), image: repoEntry.image, hosted_in: null, open_issues: await repoOpen(orgEntry, walked, repo) });
 		}
 		const caller = { account: me.account, rights: me.rights };
 		if (extSeg === "projects" && method === "GET") {
@@ -786,8 +813,9 @@ export const sampleState = (): SandboxState => {
 				"acme",
 				{
 					id: "org-acme",
+					image: undefined,
 					repos,
-					groups: new Map([["platform", { id: "grp-platform", groups: new Map(), repos: new Map([["web", emptyRepo("web")]]) }]]),
+					groups: new Map([["platform", { id: "grp-platform", image: undefined, groups: new Map(), repos: new Map([["web", emptyRepo("web")]]) }]]),
 				},
 			],
 		]),

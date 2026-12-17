@@ -266,7 +266,7 @@ const styles = {
 		<header :class="styles.head">
 			<div :class="styles.titleRow">
 				<div :class="styles.identity" data-testid="repo-identity">
-					<Avatar :class="styles.avatar" :name="joinPath(props.org, props.repo)" shape="square" size="lg" />
+					<Avatar :class="styles.avatar" :name="joinPath(props.org, props.repo)" :src="info.data.value?.image" shape="square" size="lg" />
 					<h1 :class="styles.title">
 						<template v-for="group in ancestry(props.org)" :key="group.path">
 							<RouterLink :to="nodeLocation(group.path)" :class="styles.orgPart">{{ group.slug }}</RouterLink>

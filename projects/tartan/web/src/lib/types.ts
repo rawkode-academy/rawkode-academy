@@ -9,6 +9,8 @@ export interface TreeChild {
 	kind: "group" | "repo";
 	slug: string;
 	path: string;
+	/** A configured group or repository image URL. */
+	image?: string;
 	/** A repository's clone URL. */
 	clone_url?: string;
 	/** Open issues in the node and below it. */
@@ -25,6 +27,8 @@ export interface TreeRepo {
 	pool: string | null;
 	clone_url: string;
 	git_location: string;
+	/** Optional configured repository image URL. */
+	image?: string;
 	hosted_in?: string | null;
 }
 
@@ -39,6 +43,8 @@ export type TreeNode =
 			parent_id: string;
 			pool: string | null;
 			hosted_in?: string | null;
+			/** The image URL an owner set for the group. */
+			image?: string;
 			open_issues?: number;
 			children?: TreeChild[];
 	  };
@@ -77,6 +83,8 @@ export interface RepoInfo {
 /** A repository and where its actor runs (`GET /-/api/tree/{org}/{repo}`). */
 export interface RepoView extends RepoInfo {
 	hosted_in: string | null;
+	/** The image URL the repository's applied configuration sets. */
+	image?: string;
 }
 
 /** An extension installed on a repository by its committed CUE configuration. */

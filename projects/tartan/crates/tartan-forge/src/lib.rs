@@ -43,8 +43,8 @@ pub use crate::actors::forge::{
 };
 pub use crate::actors::group::{
     CloseGroup, CreateChild, CreateChildReply, DeleteChild, DeleteChildReply, ForgetLocation,
-    GitLocation, Group, GroupStatus, GroupStatusQuery, ListChildren, NodeInfo, NodeKind,
-    ResolveChild, ResolveLocation,
+    GitLocation, Group, GroupImageQuery, GroupStatus, GroupStatusQuery, ListChildren, NodeInfo,
+    NodeKind, ResolveChild, ResolveLocation, SetGroupImage,
 };
 pub use crate::actors::identity::Identity;
 pub use crate::actors::inbox::{Inbox, ListNotifications, MarkRead, Notification, UnreadCount};
@@ -55,7 +55,8 @@ pub use crate::actors::installations::{
 pub use crate::actors::legacy::LegacySeed;
 pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 pub use crate::actors::repo::{
-    DeleteRepo, Draft, OpenDraft, ReadDraft, RecordRefEvents, Repo, RepoStatus, RepoStatusQuery,
+    DeleteRepo, Draft, OpenDraft, ReadDraft, RecordRefEvents, Repo, RepoImageQuery, RepoStatus,
+    RepoStatusQuery,
 };
 pub use crate::actors::revisions::{ChangeRevisions, Revision, is_change_id};
 pub use crate::actors::signing::{

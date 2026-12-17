@@ -480,6 +480,7 @@ impl Repo {
                 available,
                 None,
                 false,
+                None,
             )
             .await?;
             if !installed {
@@ -511,6 +512,7 @@ impl Repo {
                 available,
                 None,
                 false,
+                None,
             )
             .await?;
         }

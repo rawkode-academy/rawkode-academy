@@ -35,12 +35,14 @@ pub struct Group {
 // `grp` records the group itself: the root has no parent and an empty path. `children` holds
 // groups and repositories together, so a slug names at most one of them. `git_locations` is
 // filled only in the root group: it maps a Git host `owner/name` to the repository stored there.
-// `closed` has a row once the group is being deleted: it accepts no new children.
+// `closed` has a row once the group is being deleted: it accepts no new children. `grp.image`
+// is the image URL an owner set for the group.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS grp (
         id TEXT PRIMARY KEY,
         parent_id TEXT,
-        path TEXT NOT NULL
+        path TEXT NOT NULL,
+        image TEXT
     );
     CREATE TABLE IF NOT EXISTS children (
         slug TEXT PRIMARY KEY,
@@ -138,6 +140,9 @@ pub struct GroupStatus {
     /// The open issues in the group and below it.
     #[serde(default)]
     pub open_issues: u64,
+    /// The image URL an owner set for the group.
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 /// Records the group's identity. Sent by its parent, or by the forge actor for the root;
@@ -353,6 +358,29 @@ impl Action for AdoptChild {
     const NAME: &'static str = "adoptChild";
 }
 
+/// Sets the group's image URL, or clears it with `None`. The gateway checks the URL.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetGroupImage {
+    /// An absolute `http` or `https` URL.
+    pub image: Option<String>,
+}
+
+impl Action for SetGroupImage {
+    type Output = ();
+
+    const NAME: &'static str = "setImage";
+}
+
+/// The group's image URL, if an owner set one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GroupImageQuery {}
+
+impl Action for GroupImageQuery {
+    type Output = Option<String>;
+
+    const NAME: &'static str = "image";
+}
+
 crate::actors::action_set!(
     GroupActions = [
         InitGroup,
@@ -360,6 +388,8 @@ crate::actors::action_set!(
         ResolveChild,
         ListChildren,
         GroupStatusQuery,
+        SetGroupImage,
+        GroupImageQuery,
         RecordLocation,
         ResolveLocation,
         Adopt,
@@ -386,6 +416,7 @@ impl Actor for Group {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        crate::actors::add_column(ctx.sql(), "grp", "image", "TEXT").await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(group_source(&id));
@@ -449,6 +480,15 @@ impl Group {
 
     fn source(&self) -> String {
         group_source(&self.id)
+    }
+
+    /// The image URL an owner set for the group.
+    async fn image(&self, ctx: &Ctx<Self>) -> Result<Option<String>> {
+        let result = ctx.sql().query("SELECT image FROM grp", None).await?;
+        result
+            .rows
+            .first()
+            .map_or(Ok(None), |row| optional_text(row, 0))
     }
 
     /// The group's parent and path, or an error before [`InitGroup`] or [`Adopt`].
@@ -807,7 +847,32 @@ impl Handler<GroupStatusQuery> for Group {
             path,
             pool: ctx.inner().client_pool_name().map(str::to_owned),
             open_issues: rollup::total(ctx.sql()).await?.count,
+            image: self.image(&ctx).await?,
         })
+    }
+}
+
+impl Handler<SetGroupImage> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SetGroupImage) -> Result<()> {
+        // Before its identity is recorded the group has no row to hold the image.
+        self.identity(&ctx).await?;
+        ctx.sql()
+            .execute(
+                "UPDATE grp SET image = ?",
+                Some(vec![param_optional_text(action.image)]),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+impl Handler<GroupImageQuery> for Group {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: GroupImageQuery,
+    ) -> Result<Option<String>> {
+        self.image(&ctx).await
     }
 }
 
