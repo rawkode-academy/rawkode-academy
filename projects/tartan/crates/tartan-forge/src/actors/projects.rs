@@ -684,6 +684,7 @@ mod tests {
                 Text("API".into()),
                 Text("Services".into()),
                 rivetkit::ColumnValue::Integer(if extension == "issues" { 5 } else { 0 }),
+                Null,
             ]
         };
         let mut empty = row("site", "");
