@@ -52,7 +52,7 @@ if runs checks; then
 	done
 
 	# The admin token is gone: nothing outside the change's own design history mentions it.
-	if git grep -n dev-admin-token -- ':!openspec/' ':!scripts/e2e.sh'; then
+	if git grep -n dev-admin-token -- ':!openspec/' ':!scripts/e2e.sh' ':!env.cue'; then
 		echo "dev-admin-token is still referenced" >&2
 		exit 1
 	fi

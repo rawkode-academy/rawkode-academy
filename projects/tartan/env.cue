@@ -92,7 +92,7 @@ tasks: {
 			cargo fmt --check
 			cargo clippy --all-targets --locked -- -D warnings
 			cargo clippy --all-targets --locked --features tartan/dev-identity,tt/dev-identity -- -D warnings
-			if git grep -n dev-admin-token -- ':!openspec/' ':!scripts/e2e.sh'; then
+			if git grep -n dev-admin-token -- ':!openspec/' ':!scripts/e2e.sh' ':!env.cue'; then
 			  echo "dev-admin-token is still referenced" >&2
 			  exit 1
 			fi
