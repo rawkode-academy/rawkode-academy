@@ -330,6 +330,7 @@ async fn sign_in_sign_push_and_protect_main() {
         tree: Arc::default(),
         web_dir: None,
         imports: Default::default(),
+        mirrors: Default::default(),
     };
     common::serve(listener, router(state));
 

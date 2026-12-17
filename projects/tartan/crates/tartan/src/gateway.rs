@@ -39,6 +39,8 @@ pub struct GatewayState {
     pub web_dir: Option<Arc<std::path::Path>>,
     /// Imports from other forges, as they run.
     pub imports: Arc<crate::import::Imports>,
+    /// Push mirrors, as they run.
+    pub mirrors: Arc<crate::mirror::Mirrors>,
 }
 
 /// The gateway's routes.
@@ -243,9 +245,14 @@ async fn git_host_events(
             tracing::warn!(%location, "ref events for a repository the forge does not know; skipped");
             continue;
         };
-        repo_handle(&state.client, &found.repo_id, found.pool)?
+        let updates: Vec<(String, String)> = events
+            .iter()
+            .map(|event| (event.ref_name.clone(), event.old.clone()))
+            .collect();
+        repo_handle(&state.client, &found.repo_id, found.pool.clone())?
             .send(RecordRefEvents { events })
             .await?;
+        crate::mirror::Mirrors::pushed(&state, found, updates);
     }
     Ok(StatusCode::NO_CONTENT)
 }

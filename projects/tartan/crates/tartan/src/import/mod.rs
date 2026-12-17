@@ -22,7 +22,7 @@
 //! stored or logged.
 
 mod config;
-mod git;
+pub(crate) mod git;
 mod github;
 
 use std::collections::{HashMap, HashSet};

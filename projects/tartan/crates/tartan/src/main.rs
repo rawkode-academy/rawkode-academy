@@ -23,6 +23,8 @@
 //! | `TARTAN_S3_ENDPOINT`, `TARTAN_S3_BUCKET` | the object store for the registry and extension packages |
 //! | `TARTAN_S3_ACCESS_KEY`, `TARTAN_S3_SECRET_KEY` | its credentials |
 //! | `TARTAN_S3_REGION` | optional, default `us-east-1` |
+//! | `TARTAN_MIRROR_<ID>_TOKEN` | the token of the deployment's push mirror credential `<id>` (`mirrors` in `TARTAN_CONFIG`) |
+//! | `TARTAN_MIRROR_INTERVAL_SECS` | optional: how often every repository's mirrors are caught up, default 600 |
 //! | `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE`, `RIVET_POOL` | the Rivet engine and the pool this process serves |
 
 use std::net::SocketAddr;
@@ -210,7 +212,13 @@ async fn main() -> Result<()> {
         tree: Arc::default(),
         web_dir: settings.web_dir.as_deref().map(Arc::from),
         imports: Arc::default(),
+        mirrors: Arc::new(tartan::mirror::Mirrors::new(
+            deployment.mirrors.clone(),
+            settings.state_dir.join("mirrors"),
+            |name| std::env::var(name).ok(),
+        )),
     };
+    tartan::mirror::Mirrors::start(state.clone());
     // Jetstream turns identity, account and signature-record events into re-checks (design
     // D10); an empty TARTAN_JETSTREAM_URL disables it, leaving the 6-hourly sweep.
     match &settings.jetstream_url {

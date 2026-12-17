@@ -8,6 +8,8 @@
 mod common;
 #[path = "git/imports.rs"]
 mod imports;
+#[path = "git/mirrors.rs"]
+mod mirrors;
 
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
@@ -346,6 +348,19 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tree: Arc::default(),
         web_dir: None,
         imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
+        // The mirror test pushes to repositories of this forge with the owner's token.
+        mirrors: Arc::new(tartan::mirror::Mirrors::new(
+            [(
+                mirrors::CREDENTIAL.to_owned(),
+                tartan_config::deployment::MirrorCredential {
+                    allow: vec![format!("{base}/acme/")],
+                    username: "x-access-token".to_owned(),
+                },
+            )]
+            .into(),
+            dir.join("mirrors-state"),
+            |name| (name == "TARTAN_MIRROR_TEST_TOKEN").then(|| token().to_owned()),
+        )),
     };
     common::serve(listener, imports::github(router(state), &base));
     let minted = common::admin_token(&client, &identity.owner, common::all_scopes()).await;
@@ -1182,5 +1197,6 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     );
 
     imports::refresh(&http, &base, dir).await;
+    mirrors::mirrors(&http, &base, dir).await;
     actors.shutdown().await;
 }

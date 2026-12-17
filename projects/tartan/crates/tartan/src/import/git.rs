@@ -19,13 +19,13 @@ pub(crate) struct Clone {
     alternate: Option<std::ffi::OsString>,
 }
 
-fn git_bin() -> String {
+pub(crate) fn git_bin() -> String {
     std::env::var("TARTAN_GIT_BIN").unwrap_or_else(|_| "git".to_owned())
 }
 
 /// A `git` command that never prompts, reads no global or system configuration, and sends
 /// `headers` with every HTTP request.
-fn command(bin: &str, headers: &[String]) -> Command {
+pub(crate) fn command(bin: &str, headers: &[String]) -> Command {
     let mut command = Command::new(bin);
     command
         .args([
@@ -56,7 +56,7 @@ fn command(bin: &str, headers: &[String]) -> Command {
 }
 
 /// Runs `command`, failing with its standard error (which never holds the headers).
-async fn run(mut command: Command, what: &str) -> Result<String> {
+pub(crate) async fn run(mut command: Command, what: &str) -> Result<String> {
     let output = command
         .output()
         .await
@@ -212,7 +212,7 @@ impl Clone {
 }
 
 /// What Git said went wrong, without its hints or the URL it talked to.
-fn reason(stderr: &[u8]) -> String {
+pub(crate) fn reason(stderr: &[u8]) -> String {
     String::from_utf8_lossy(stderr)
         .lines()
         .map(str::trim)

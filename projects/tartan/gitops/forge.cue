@@ -42,3 +42,8 @@ auth: oidc: "rawkode-academy": {
 owners: ["rawkode-academy:sub:HmYDQjc3JVFo7visJIL5FneGFzNAJjDT"]
 readers:      "signed_in"
 participants: "signed_in"
+
+// Repositories may mirror themselves to rawkode-academy's GitHub repositories (`mirrors` in their
+// tartan.cue). The token is TARTAN_MIRROR_GITHUB_TOKEN, from Infisical (/projects/tartan): a
+// fine-grained token with Contents read and write on those repositories.
+mirrors: github: allow: ["https://github.com/rawkode-academy/"]

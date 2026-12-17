@@ -272,6 +272,7 @@ async fn forge_end_to_end() {
         tree: Arc::default(),
         web_dir: None,
         imports: Default::default(),
+        mirrors: Default::default(),
     };
     common::serve(listener, router(state));
     let minted = common::admin_token(actors.client(), &identity.owner, common::all_scopes()).await;

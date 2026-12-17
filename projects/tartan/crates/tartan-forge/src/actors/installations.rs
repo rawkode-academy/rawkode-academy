@@ -192,6 +192,7 @@ pub(crate) async fn reconcile<A>(
     signing: Option<&tartan_config::signing::SigningRule>,
     private: bool,
     image: Option<&str>,
+    mirrors: &BTreeMap<String, tartan_config::mirrors::Mirror>,
 ) -> Result<bool>
 where
     A: Actor + Handler<Flush>,
@@ -340,6 +341,7 @@ where
     let sha = sha.to_owned();
     let rule = signing.map(|rule| rule.to_json());
     let image = image.map(str::to_owned);
+    let mirrors = serde_json::to_string(mirrors)?;
     // A project's configuration has no signing rule and is not the repository's applied one.
     let repository = target.project.is_none();
     let project = target.project.as_ref().map(|p| p.name.clone());
@@ -356,6 +358,11 @@ where
                     tx.execute(
                         "INSERT OR REPLACE INTO repo_image (id, url) VALUES (1, ?)",
                         Some(vec![param_optional_text(image)]),
+                    )
+                    .await?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO repo_mirrors (id, mirrors) VALUES (1, ?)",
+                        Some(vec![param_text(mirrors.as_str())]),
                     )
                     .await?;
                     match &rule {

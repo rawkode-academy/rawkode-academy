@@ -5,7 +5,8 @@
 #
 # Deployed by .github/workflows/tartan-container.yml after the engine and each image published
 # from main, with secrets from Infisical: TARTAN_S3_ACCESS_KEY, TARTAN_S3_SECRET_KEY,
-# TARTAN_OAUTH_KEYS_B64 and RIVET_TOKEN.
+# TARTAN_OAUTH_KEYS_B64 and RIVET_TOKEN, and TARTAN_MIRROR_GITHUB_TOKEN for push mirrors when
+# Infisical has it.
 
 app = "rawkode-academy-tartan"
 primary_region = "lhr"
