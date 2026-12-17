@@ -39,6 +39,7 @@ mod people_routes;
 mod project_routes;
 mod pull_routes;
 pub mod registry;
+mod registry_images;
 pub mod settings;
 mod signature_routes;
 pub mod sync;

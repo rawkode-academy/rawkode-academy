@@ -19,6 +19,9 @@ use crate::actors::installations::{
     self, INSTALLATIONS_SCHEMA, InstallTarget, InstallationInfo, InstallationQuery,
     ListInstallations, Wanted,
 };
+use crate::actors::oci::{
+    ListOciTags, OCI_SCHEMA, OciBlobQuery, PutOciManifest, RecordOciBlob, ResolveOciManifest,
+};
 use crate::actors::projects::{self, ListProjects, PROJECTS_SCHEMA, ProjectInfo, ProjectQuery};
 use crate::actors::revisions::{ChangeRevisions, REVISIONS_SCHEMA};
 use crate::actors::signing::{
@@ -243,6 +246,11 @@ crate::actors::action_set!(
         ReadDraft,
         RepoStatusQuery,
         RepoImageQuery,
+        RecordOciBlob,
+        OciBlobQuery,
+        ResolveOciManifest,
+        ListOciTags,
+        PutOciManifest,
         InstallationQuery,
         ListInstallations,
         ListProjects,
@@ -291,6 +299,7 @@ impl Actor for Repo {
         apply_schema(ctx.sql(), SIGNING_SCHEMA).await?;
         apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
+        apply_schema(ctx.sql(), OCI_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("repo:{id}"));
         outbox.set_repo(id.clone());

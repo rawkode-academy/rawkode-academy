@@ -299,8 +299,9 @@ async fn modules_are_synced_and_their_packages_registered(
 async fn the_registry_serves_cue_and_refuses_writes(forge: &Forge) {
     let name = module_path(FIXTURE);
     let http = &forge.http;
+    // `/v2/` asks for a credential, but a module needs none.
     let base = response(http.get(format!("{}/v2/", forge.base))).await;
-    assert_eq!(base.status(), 200);
+    assert_eq!(base.status(), 401);
     let head = response(http.head(format!("{}/v2/{name}/manifests/v0.1.0", forge.base))).await;
     assert_eq!(head.status(), 200);
     let digest = header(&head, "docker-content-digest");
