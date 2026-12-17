@@ -3,7 +3,6 @@ import SwiftUI
 
 struct WatchtowerView: View {
     @Bindable var model: DernAppModel
-    @State private var checkBreaches = false
     @State private var includeArchived = false
     @State private var showDismissed = false
     @State private var selectedSeverity = "all"
@@ -11,10 +10,16 @@ struct WatchtowerView: View {
     var body: some View {
         List {
             Section {
-                Toggle("Check HaveIBeenPwned (k-Anonymity)", isOn: $checkBreaches)
+                Toggle(
+                    "Check HaveIBeenPwned (k-Anonymity)",
+                    isOn: Binding(
+                        get: { model.watchtowerBreachCheckEnabled },
+                        set: { enabled in Task { await model.setWatchtowerBreachCheckEnabled(enabled) } }
+                    )
+                )
                 Toggle("Include Archived Items", isOn: $includeArchived)
                 Button {
-                    Task { await model.runWatchtower(checkBreaches: checkBreaches, includeArchived: includeArchived) }
+                    Task { await model.runWatchtower(includeArchived: includeArchived) }
                 } label: {
                     HStack {
                         Label("Run Security Audit", systemImage: "shield.lefthalf.filled")
@@ -106,7 +111,6 @@ struct WatchtowerView: View {
                                             await model.toggleWatchtowerDismissal(
                                                 dismissalId: finding.dismissalId,
                                                 dismiss: !showDismissed,
-                                                checkBreaches: checkBreaches,
                                                 includeArchived: includeArchived
                                             )
                                         }
@@ -123,8 +127,9 @@ struct WatchtowerView: View {
         }
         .navigationTitle("Watchtower")
         .task {
+            await model.refreshWatchtowerPolicy()
             if model.watchtowerReport == nil {
-                await model.runWatchtower(checkBreaches: false, includeArchived: false)
+                await model.runWatchtower(includeArchived: false)
             }
         }
     }

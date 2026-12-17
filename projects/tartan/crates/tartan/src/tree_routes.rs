@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tartan_forge::{
     DeleteChild, DeleteChildReply, GroupStatusQuery, ListChildren, NodeInfo, NodeKind, NodePath,
-    RepoStatusQuery, Slug, group_handle, repo_handle,
+    RepoImageQuery, RepoStatusQuery, Slug, group_handle, repo_handle,
 };
 
 use crate::ApiError;
@@ -654,12 +654,15 @@ pub(crate) fn node_view(node: &NodeInfo) -> Value {
     view
 }
 
-fn child_view(node: &NodeInfo, guest: bool) -> Value {
+fn child_view(node: &NodeInfo, image: Option<&str>, guest: bool) -> Value {
     let mut view = json!({
         "kind": node.kind,
         "slug": node.slug(),
         "path": node.path,
     });
+    if let Some(image) = image {
+        view["image"] = json!(image);
+    }
     // Group rollups can include private descendants.
     if !guest || node.kind == NodeKind::Repo {
         view["open_issues"] = json!(node.open_issues);
@@ -706,6 +709,58 @@ async fn children(
     Ok(visible.into_iter().flatten().collect())
 }
 
+/// Each of `children`'s image URL: a repository's from its applied `tartan.cue`; groups have
+/// none. A repository that cannot answer is listed without one rather than failing the listing.
+async fn images(state: &GatewayState, children: &[NodeInfo]) -> Vec<Option<String>> {
+    // Owned, so the stream's futures borrow nothing but `state`.
+    let nodes: Vec<(NodeKind, String, String, Option<String>)> = children
+        .iter()
+        .map(|child| {
+            (
+                child.kind,
+                child.path.to_string(),
+                child.id.clone(),
+                child.pool.clone(),
+            )
+        })
+        .collect();
+    stream::iter(nodes)
+        .map(|(kind, path, id, pool)| async move {
+            match kind {
+                NodeKind::Group => None,
+                NodeKind::Repo => {
+                    let image = match repo_handle(&state.client, &id, pool) {
+                        Ok(repo) => repo.send(RepoImageQuery {}).await,
+                        Err(error) => Err(error),
+                    };
+                    image
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%path, %error, "a repository's image is unavailable");
+                            None
+                        })
+                        .map(|image| crate::code_routes::image_url(&path, &image))
+                }
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await
+}
+
+/// The views of `children`, with their images.
+async fn child_views(
+    state: &GatewayState,
+    children: &[NodeInfo],
+    guest: bool,
+) -> Result<Vec<Value>, ApiError> {
+    let images = images(state, children).await;
+    Ok(children
+        .iter()
+        .zip(&images)
+        .map(|(node, image)| child_view(node, image.as_deref(), guest))
+        .collect())
+}
+
 /// `GET /-/api/tree`: the top level; with `?flat=1`, every node's path and kind.
 async fn list_top_level(
     state: &GatewayState,
@@ -715,7 +770,7 @@ async fn list_top_level(
     let root = state.tree.root_id(&state.client).await?;
     let top = children(state, &root, None, guest).await?;
     if !flat {
-        let listed: Vec<Value> = top.iter().map(|node| child_view(node, guest)).collect();
+        let listed = child_views(state, &top, guest).await?;
         let mut view = json!({ "children": listed });
         if !guest {
             let status = group_handle(&state.client, &root, None)?
@@ -765,8 +820,11 @@ async fn read_node(
             if !guest {
                 view["open_issues"] = json!(status.open_issues);
             }
-            view["children"] =
-                Value::Array(visible.iter().map(|node| child_view(node, guest)).collect());
+            view["children"] = Value::Array(
+                timing
+                    .stage("images", child_views(state, &visible, guest))
+                    .await?,
+            );
         }
         NodeKind::Repo => {
             let repository = repo_handle(&state.client, &node.id, node.pool.clone())?;
@@ -778,6 +836,9 @@ async fn read_node(
             }
             view["hosted_in"] = json!(status.pool);
             view["open_issues"] = json!(status.open_issues);
+            if let Some(image) = &status.image {
+                view["image"] = json!(crate::code_routes::image_url(&path.to_string(), image));
+            }
         }
     }
     Ok(Json(view).into_response())

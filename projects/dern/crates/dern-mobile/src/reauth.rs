@@ -333,6 +333,18 @@ impl DernClient {
 }
 
 impl DernClient {
+    /// Refuses a legacy non-reauthenticated call once the client owns a
+    /// session or holds an enrolled presence key, so native callers must
+    /// go through the matching `*_with_reauth` entry point.
+    pub(crate) async fn refuse_without_reauth(&self, action: &str) -> Result<()> {
+        if self.session.is_some() || self.presence_key_enrolled().await? {
+            return Err(DernError::new(format!(
+                "{action} requires re-authentication"
+            )));
+        }
+        Ok(())
+    }
+
     /// The challenges and tickets of this session.
     pub(crate) fn reauth_tickets(&self) -> std::sync::MutexGuard<'_, reauth::Tickets> {
         // Holds no secret, and every operation leaves it consistent.

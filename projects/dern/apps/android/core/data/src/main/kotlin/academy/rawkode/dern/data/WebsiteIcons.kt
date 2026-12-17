@@ -42,22 +42,41 @@ class WebsiteIcons<T : Any>(
 
     init {
         lock.registerLockHook(LockStage.Caches, "website icons") {
-            enabledState.value = null
-            clear()
+            synchronized(cache) {
+                enabledState.value = null
+                cache.clear()
+            }
         }
     }
 
     /** Reads the opt-in from Rust. */
-    suspend fun refreshEnabled(): Boolean = repository.websiteIconsEnabled().also { enabledState.value = it }
+    suspend fun refreshEnabled(): Boolean {
+        val epoch = lock.lockEpoch.value
+        val enabled = repository.websiteIconsEnabled()
+        synchronized(cache) {
+            if (lock.lockEpoch.value == epoch) {
+                enabledState.value = enabled
+            }
+        }
+        return enabled
+    }
 
     /** Turns icons on or off in Rust; off drops every decoded icon. */
     suspend fun setEnabled(enabled: Boolean) {
         if (!enabled) {
-            enabledState.value = false
-            clear()
+            synchronized(cache) {
+                enabledState.value = false
+                cache.clear()
+            }
         }
+        val epoch = lock.lockEpoch.value
         repository.setWebsiteIconsEnabled(enabled)
-        enabledState.value = enabled
+        synchronized(cache) {
+            if (lock.lockEpoch.value == epoch) {
+                enabledState.value = enabled
+                if (!enabled) cache.clear()
+            }
+        }
     }
 
     /**
@@ -66,7 +85,7 @@ class WebsiteIcons<T : Any>(
      * no usable icon.
      */
     suspend fun icon(vault: String, item: String): T? {
-        val on = enabledState.value ?: refreshEnabled()
+        val on = synchronized(cache) { enabledState.value } ?: refreshEnabled()
         if (!on) return null
         val key = "$vault\u0000$item"
         synchronized(cache) { cache[key] }?.let { return it.icon }
@@ -82,10 +101,13 @@ class WebsiteIcons<T : Any>(
             bytes?.fill(0)
         }
         // Not kept across a lock, nor once icons were turned off meanwhile.
-        if (lock.lockEpoch.value != epoch) throw DernFailure.Locked()
-        if (enabledState.value != true) return null
-        synchronized(cache) { cache[key] = Entry(icon) }
-        return icon
+        val cached = synchronized(cache) {
+            if (lock.lockEpoch.value != epoch) throw DernFailure.Locked()
+            if (enabledState.value != true) return@synchronized false
+            cache[key] = Entry(icon)
+            true
+        }
+        return if (cached) icon else null
     }
 
     /** Drops every decoded icon. */

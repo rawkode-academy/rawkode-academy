@@ -1,7 +1,7 @@
 //! The keyring file: everything secret this device holds, sealed at rest.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -338,14 +338,64 @@ fn lock_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn reject_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::port(
+            "keyring",
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink at keyring path",
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::port("keyring", e)),
+    }
+}
+
+#[cfg(unix)]
+fn open_private_dir(dir: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let flags = (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW)
+        .bits()
+        .cast_signed();
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(dir)
+        .map_err(|e| Error::port("keyring", e))
+}
+
+fn read_no_follow(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::port("keyring", e)),
+    };
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(|e| Error::port("keyring", e))?;
+    Ok(Some(raw))
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        reject_symlink(dir)?;
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder.create(dir).map_err(|e| Error::port("keyring", e))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        let dir_file = open_private_dir(dir)?;
+        dir_file
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
             .map_err(|e| Error::port("keyring", e))?;
     }
     #[cfg(not(unix))]
@@ -363,12 +413,13 @@ fn open_lock_file(path: &Path) -> Result<fd_lock::RwLock<std::fs::File>> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
     }
     let file = opts.open(&lock).map_err(|e| Error::port("keyring", e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600))
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|e| Error::port("keyring", e))?;
     }
     Ok(fd_lock::RwLock::new(file))
@@ -377,13 +428,24 @@ fn open_lock_file(path: &Path) -> Result<fd_lock::RwLock<std::fs::File>> {
 /// The scheme a keyring file is sealed with, or `None` if there is no file,
 /// so a client can ask for the right secret.
 pub fn sealed_scheme(path: &Path) -> Result<Option<String>> {
-    if !path.exists() {
-        return Ok(None);
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(Error::port(
+                "keyring",
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to follow symlink at keyring path",
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::port("keyring", e)),
     }
     let lock = open_lock_file(path)?;
     let _guard = lock.read().map_err(|e| Error::port("keyring", e))?;
-    match std::fs::read(path) {
-        Ok(raw) => {
+    match read_no_follow(path)? {
+        Some(raw) => {
             let file: FileWire =
                 serde_json::from_slice(&raw).map_err(|e| Error::malformed("keyring", e))?;
             if !matches!(
@@ -397,8 +459,7 @@ pub fn sealed_scheme(path: &Path) -> Result<Option<String>> {
             }
             Ok(Some(file.scheme))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::port("keyring", e)),
+        None => Ok(None),
     }
 }
 
@@ -1193,12 +1254,8 @@ impl<P: KeyProtector> Keyring<P> {
     }
 
     fn load_unlocked(&self) -> Result<KeyringContents> {
-        let raw = match std::fs::read(&self.path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(KeyringContents::fresh());
-            }
-            Err(e) => return Err(Error::port("keyring", e)),
+        let Some(raw) = read_no_follow(&self.path)? else {
+            return Ok(KeyringContents::fresh());
         };
         open_keyring_bytes(&raw, &self.protector)
     }
@@ -1461,6 +1518,7 @@ fn save_unlocked<P: KeyProtector>(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    reject_symlink(path)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".keyring.").suffix(".tmp");
     #[cfg(unix)]
@@ -1481,7 +1539,7 @@ fn save_unlocked<P: KeyProtector>(
         .map_err(|e| Error::port("keyring", e.error))?;
     #[cfg(unix)]
     {
-        let dir_file = std::fs::File::open(dir).map_err(|e| Error::port("keyring", e))?;
+        let dir_file = open_private_dir(dir)?;
         dir_file.sync_all().map_err(|e| Error::port("keyring", e))?;
     }
     Ok(())
@@ -2151,5 +2209,43 @@ mod tests {
         ring.rekey(&rekeyed, |_| Ok(())).unwrap();
         let reopened = Keyring::new(&path, rekeyed).load().unwrap();
         assert_eq!(reopened.presence_public_key, Some(key));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinks_for_keyring_lock_and_state_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside-target");
+        std::fs::write(&target, b"victim").unwrap();
+
+        let sym_keyring = dir.path().join("symlinked-keyring.json");
+        symlink(&target, &sym_keyring).unwrap();
+        assert!(sealed_scheme(&sym_keyring).is_err());
+        let ring = Keyring::new(
+            &sym_keyring,
+            AnyProtector::DeviceKey(DeviceKeyProtector::new([9; 32])),
+        );
+        assert!(ring.load().is_err());
+        assert!(ring.save(&KeyringContents::fresh()).is_err());
+
+        let sym_lock_base = dir.path().join("with-symlinked-lock.json");
+        symlink(&target, lock_path(&sym_lock_base)).unwrap();
+        let ring_lock = Keyring::new(
+            &sym_lock_base,
+            AnyProtector::DeviceKey(DeviceKeyProtector::new([9; 32])),
+        );
+        assert!(ring_lock.load().is_err());
+
+        let real_dir = dir.path().join("real-state");
+        std::fs::create_dir(&real_dir).unwrap();
+        let sym_dir = dir.path().join("sym-state");
+        symlink(&real_dir, &sym_dir).unwrap();
+        let ring_dir = Keyring::new(
+            sym_dir.join("keyring.json"),
+            AnyProtector::DeviceKey(DeviceKeyProtector::new([9; 32])),
+        );
+        assert!(ring_dir.save(&KeyringContents::fresh()).is_err());
     }
 }

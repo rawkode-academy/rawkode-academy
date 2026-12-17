@@ -189,7 +189,7 @@ const styles = {
 		</div>
 		<ul :class="styles.rows" role="list" data-testid="group-children">
 			<li v-for="child in children" :key="child.path" :class="styles.row">
-				<Avatar :name="child.slug" shape="square" size="md" />
+				<Avatar :name="child.slug" :src="child.image" shape="square" size="md" />
 				<div :class="styles.main">
 					<RouterLink :to="nodeLocation(child.path)" :class="styles.link">{{ child.slug }}</RouterLink>
 					<span :class="styles.kind">{{ child.kind === "group" ? "Group" : "Repository" }}</span>

@@ -12,18 +12,15 @@ on:
     - cue.mod/**
     - projects/*.cue
     - projects/rawkode.academy/*.cue
-    - projects/rawkode.academy/codegen/*.cue
-    - projects/rawkode.academy/codegen/platform-service.cue
-    - projects/rawkode.academy/codegen/platform-service.cue/**
     - projects/rawkode.academy/platform/*.cue
     - projects/rawkode.academy/platform/email-service/*.cue
+    - projects/rawkode.academy/platform/email-service/cloudflare.config.ts
+    - projects/rawkode.academy/platform/email-service/cloudflare.config.ts/**
     - projects/rawkode.academy/platform/email-service/env.cue
     - projects/rawkode.academy/platform/email-service/env.cue/**
-    - projects/rawkode.academy/platform/email-service/http/**
     - projects/rawkode.academy/platform/email-service/package.json
     - projects/rawkode.academy/platform/email-service/package.json/**
-    - projects/rawkode.academy/platform/email-service/service.cue
-    - projects/rawkode.academy/platform/email-service/service.cue/**
+    - projects/rawkode.academy/platform/email-service/rpc/**
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
@@ -76,7 +73,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.91.0"
+        cuenv_version="0.91.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

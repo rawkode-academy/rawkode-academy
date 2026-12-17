@@ -774,7 +774,7 @@ class DernRepository(
             attachToLogin = attachToLogin,
             userVerified = true,
         )
-        return call(CallKind.change(PostOperation.ClearLoginIndex)) { it.createPasskey(params) }
+        return call(CallKind.secretChange(PostOperation.ClearLoginIndex)) { it.createPasskey(params) }
     }
 
     /** Deletes a passkey, authorised by [reauthentication], a [ReauthScope.DELETE_PASSKEY] ticket. */

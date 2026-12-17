@@ -108,16 +108,41 @@ fn db_err(e: impl std::fmt::Display) -> Error {
     Error::port("turso", e)
 }
 
+fn reject_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::port(
+            "trust store",
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink at trust store path",
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::port("trust store", e)),
+    }
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        reject_symlink(dir)?;
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder
             .create(dir)
             .map_err(|e| Error::port("trust store", e))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        let flags = (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW)
+            .bits()
+            .cast_signed();
+        let dir_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(dir)
+            .map_err(|e| Error::port("trust store", e))?;
+        dir_file
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
             .map_err(|e| Error::port("trust store", e))?;
     }
     #[cfg(not(unix))]
@@ -130,12 +155,19 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 fn harden_db_files(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let mut file = path.as_os_str().to_owned();
             file.push(suffix);
-            match std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)) {
-                Ok(()) => {}
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nofollow)
+                .open(&file)
+            {
+                Ok(opened) => opened
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| Error::port("trust store", e))?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::port("trust store", e)),
             }
@@ -233,6 +265,51 @@ fn unpack_item_mark(plain: &[u8], sql_version: u64, sql_epoch: u64) -> Result<[u
     plain[16..]
         .try_into()
         .map_err(|_| Error::Decrypt("trust store item mark"))
+}
+
+const AUDIT_HEADS_V2_MAGIC: &[u8; 4] = b"AHV2";
+
+fn pack_audit_heads(tips: &[(u64, [u8; 32])]) -> Vec<u8> {
+    if tips.len() == 1 {
+        return pack_meta_head(tips[0].0, &tips[0].1).to_vec();
+    }
+    let mut buf = Vec::with_capacity(8 + tips.len() * 40);
+    buf.extend_from_slice(AUDIT_HEADS_V2_MAGIC);
+    let count = u32::try_from(tips.len()).expect("audit head count fits u32");
+    buf.extend_from_slice(&count.to_be_bytes());
+    for (seq, digest) in tips {
+        buf.extend_from_slice(&seq.to_be_bytes());
+        buf.extend_from_slice(digest);
+    }
+    buf
+}
+
+fn unpack_audit_heads(plain: &[u8], sql_seq: u64) -> Result<Vec<(u64, [u8; 32])>> {
+    if plain.len() == 40 {
+        let digest = unpack_meta_head(plain, sql_seq)?;
+        return Ok(vec![(sql_seq, digest)]);
+    }
+    if plain.len() < 8 || &plain[..4] != AUDIT_HEADS_V2_MAGIC {
+        return Err(Error::Decrypt("trust store audit heads"));
+    }
+    let count = usize::try_from(u32::from_be_bytes(plain[4..8].try_into().expect("4 bytes")))
+        .map_err(|_| Error::Decrypt("trust store audit heads"))?;
+    if count == 0 || plain.len() != 8 + count.saturating_mul(40) {
+        return Err(Error::Decrypt("trust store audit heads"));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut max_seq = 0u64;
+    let (chunks, _) = plain[8..].as_chunks::<40>();
+    for chunk in chunks {
+        let seq = u64::from_be_bytes(chunk[..8].try_into().expect("8 bytes"));
+        let digest: [u8; 32] = chunk[8..].try_into().expect("32 bytes");
+        max_seq = max_seq.max(seq);
+        out.push((seq, digest));
+    }
+    if max_seq != sql_seq {
+        return Err(Error::Decrypt("trust store audit heads"));
+    }
+    Ok(out)
 }
 
 fn pack_meta_head(seq: u64, digest: &[u8; 32]) -> [u8; 40] {
@@ -979,6 +1056,11 @@ impl TursoTrustStore {
         {
             ensure_private_dir(parent)?;
         }
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            reject_symlink(Path::new(&file))?;
+        }
         // `turso::EncryptionOpts` takes an owned `String`; `Zeroizing` ensures
         // our local hex key buffer is wiped on drop.
         let hexkey = Zeroizing::new(hex(key.expose()));
@@ -1506,26 +1588,30 @@ impl TursoTrustStore {
         }
     }
 
-    async fn audit_high_water_inner(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+    async fn audit_high_waters_inner(&self, vault: &VaultRef) -> Result<Vec<(u64, [u8; 32])>> {
         let rows = self
             .rows(
                 "SELECT seq, digest FROM audit_heads WHERE vault = ?1",
                 vec![text(vault.as_str())],
             )
             .await?;
-        rows.first()
-            .map(|r| {
-                let seq = as_int(&r[0])?;
-                let plain = open_column_blob(
-                    &self.col_key,
-                    "audit_heads",
-                    vault.as_str(),
-                    SCHEMA_VERSION,
-                    &as_blob(&r[1])?,
-                )?;
-                Ok((seq, unpack_meta_head(&plain, seq)?))
-            })
-            .transpose()
+        let Some(r) = rows.first() else {
+            return Ok(Vec::new());
+        };
+        let seq = as_int(&r[0])?;
+        let plain = open_column_blob(
+            &self.col_key,
+            "audit_heads",
+            vault.as_str(),
+            SCHEMA_VERSION,
+            &as_blob(&r[1])?,
+        )?;
+        unpack_audit_heads(&plain, seq)
+    }
+
+    async fn audit_high_water_inner(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        let tips = self.audit_high_waters_inner(vault).await?;
+        Ok(tips.into_iter().max_by_key(|(seq, _)| *seq))
     }
 
     async fn set_audit_high_water_inner(
@@ -1546,7 +1632,35 @@ impl TursoTrustStore {
             &self.conn,
             "INSERT INTO audit_heads (vault, seq, digest) VALUES (?1, ?2, ?3)
              ON CONFLICT (vault) DO UPDATE SET seq = excluded.seq, digest = excluded.digest
-             WHERE excluded.seq >= audit_heads.seq",
+             WHERE excluded.seq > audit_heads.seq",
+            vec![text(vault.as_str()), sql_seq, Value::Blob(sealed)],
+        )
+        .await?;
+        harden_db_files(&self.path)
+    }
+
+    async fn set_audit_high_waters_inner(
+        &self,
+        vault: &VaultRef,
+        tips: &[(u64, [u8; 32])],
+    ) -> Result<()> {
+        if tips.is_empty() {
+            return Ok(());
+        }
+        let max_seq = tips.iter().map(|(seq, _)| *seq).max().unwrap_or(0);
+        let sql_seq = int(max_seq)?;
+        let sealed = seal_column_blob(
+            &self.col_key,
+            "audit_heads",
+            vault.as_str(),
+            SCHEMA_VERSION,
+            &pack_audit_heads(tips),
+        );
+        let _busy = self.busy.lock().await;
+        exec_with(
+            &self.conn,
+            "INSERT INTO audit_heads (vault, seq, digest) VALUES (?1, ?2, ?3)
+             ON CONFLICT (vault) DO UPDATE SET seq = excluded.seq, digest = excluded.digest",
             vec![text(vault.as_str()), sql_seq, Value::Blob(sealed)],
         )
         .await?;
@@ -2735,8 +2849,20 @@ impl RollbackStore for TursoTrustStore {
         self.audit_high_water_inner(vault).await
     }
 
+    async fn audit_high_waters(&self, vault: &VaultRef) -> Result<Vec<(u64, [u8; 32])>> {
+        self.audit_high_waters_inner(vault).await
+    }
+
     async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
         self.set_audit_high_water_inner(vault, head).await
+    }
+
+    async fn set_audit_high_waters(
+        &self,
+        vault: &VaultRef,
+        tips: &[(u64, [u8; 32])],
+    ) -> Result<()> {
+        self.set_audit_high_waters_inner(vault, tips).await
     }
 
     async fn replace_audit_high_water(
@@ -3623,7 +3749,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             store.audit_high_water(&vault).await.unwrap(),
-            Some((2, [3; 32]))
+            Some((2, [2; 32]))
+        );
+        store
+            .set_audit_high_waters(&vault, &[(2, [2; 32]), (2, [3; 32])])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.audit_high_waters(&vault).await.unwrap(),
+            vec![(2, [2; 32]), (2, [3; 32])]
         );
         store
             .replace_audit_high_water(&vault, Some((1, [1; 32])))
@@ -5672,5 +5806,34 @@ mod tests {
         assert!(check_rot(&store, &vault).await.is_none());
         assert_eq!(check_gen(&store).await, Vec::new());
         assert!(!check_travel(&store).await.enabled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_refuses_symlinks_for_db_sidecars_and_state_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside");
+        std::fs::write(&target, b"victim").unwrap();
+        let key = SymmetricKey::generate();
+
+        let sym_db = dir.path().join("sym.db");
+        symlink(&target, &sym_db).unwrap();
+        assert!(TursoTrustStore::open(&sym_db, &key).await.is_err());
+
+        let sym_wal_db = dir.path().join("sym_wal.db");
+        symlink(&target, format!("{}-wal", sym_wal_db.display())).unwrap();
+        assert!(TursoTrustStore::open(&sym_wal_db, &key).await.is_err());
+
+        let real_dir = dir.path().join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let sym_dir = dir.path().join("sym-dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        assert!(
+            TursoTrustStore::open(&sym_dir.join("trust.db"), &key)
+                .await
+                .is_err()
+        );
     }
 }

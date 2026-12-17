@@ -6,6 +6,7 @@ import type {
   PendingSavePreview,
   TotpResult
 } from "../shared/protocol.js";
+import { browserReportsVisibility } from "./presentation.js";
 import { ClosedShadowUi } from "./shadowUi.js";
 import { isElementFillableAndVisible, type FillableElement } from "./visibility.js";
 
@@ -145,7 +146,7 @@ interface CardOrIdentityFillPlan {
   anchor: FillableElement | null;
   vault: string;
   itemId: string;
-  controls: Set<Element>;
+  controls: Map<Element, ClassifiedFieldKind>;
 }
 
 function getFieldHints(el: FillableElement): string {
@@ -573,9 +574,10 @@ export class AutofillController {
     }
     if (!password) return;
 
+    if (!this.canShowInFramePrompt()) return;
     await this.bridge.stageCredentialSave(pageUrl, username, password, usernameFromUser);
     const preview = await this.bridge.getPendingSave(pageUrl);
-    if (preview) {
+    if (preview && this.canShowInFramePrompt()) {
       this.ui.showSaveBanner({
         preview,
         onSave: (choice) => {
@@ -598,6 +600,10 @@ export class AutofillController {
   async handleFieldFocus(el: FillableElement): Promise<void> {
     const pageUrl = this.win.location?.href ?? "";
     if (!parseStrictPageOrigin(pageUrl)) return;
+    if (!this.canShowInFramePrompt()) {
+      this.ui.hideFieldIcon();
+      return;
+    }
     if (!isElementFillableAndVisible(el, this.win)) {
       this.ui.hideFieldIcon();
       return;
@@ -618,6 +624,7 @@ export class AutofillController {
     const pageUrl = this.win.location?.href ?? "";
     const parsed = parseStrictPageOrigin(pageUrl);
     if (!parsed) return;
+    if (!this.canShowInFramePrompt()) return;
     if (!isElementFillableAndVisible(anchor, this.win)) return;
 
     const kind = classifyField(anchor);
@@ -717,6 +724,10 @@ export class AutofillController {
       usernameFromUser = tracked?.usernameFromUser ?? true;
     }
 
+    if (!this.canShowInFramePrompt()) {
+      return { filledCount, bannerShown: false };
+    }
+
     await this.bridge.stageCredentialSave(pageUrl, username, password, usernameFromUser);
     const preview = await this.bridge.getPendingSave(pageUrl).catch(() => null);
     if (!preview) {
@@ -776,12 +787,12 @@ export class AutofillController {
       anchor && anchor.isConnected
         ? this.getScopeElements(anchor)
         : (Array.from(this.doc.querySelectorAll("input, select, textarea")) as FillableElement[]);
-    const controls = new Set<Element>();
+    const controls = new Map<Element, ClassifiedFieldKind>();
     const labels: string[] = [];
     for (const ctrl of scope) {
       const kind = classifyField(ctrl);
       if (!kind || !kinds.has(kind) || !isElementFillableAndVisible(ctrl, this.win)) continue;
-      controls.add(ctrl);
+      controls.set(ctrl, kind);
       const label = FIELD_LABELS[kind];
       if (label && !labels.includes(label)) labels.push(label);
     }
@@ -820,7 +831,7 @@ export class AutofillController {
     anchor: FillableElement | null,
     item: ItemDetail,
     preloadedTotp?: TotpResult | null,
-    options?: { controls?: ReadonlySet<Element> }
+    options?: { controls?: ReadonlyMap<Element, ClassifiedFieldKind> }
   ): Promise<{ filledFields: string[]; totpCopied: boolean }> {
     const pageUrl = this.win.location?.href ?? "";
     if (!parseStrictPageOrigin(pageUrl)) {
@@ -860,7 +871,8 @@ export class AutofillController {
     for (const ctrl of scope) {
       const k = classifyField(ctrl);
       if (!k) continue;
-      if (isCardOrIdentity && !options?.controls?.has(ctrl)) continue;
+      const approvedKind = isCardOrIdentity ? options?.controls?.get(ctrl) : undefined;
+      if (isCardOrIdentity && (!approvedKind || k !== approvedKind)) continue;
       // CRITICAL: Re-check computed visibility immediately before writing any value!
       if (!isElementFillableAndVisible(ctrl, this.win)) {
         continue;
@@ -958,8 +970,9 @@ export class AutofillController {
   async checkAndPromptPendingSaveOnLoad(): Promise<void> {
     const pageUrl = this.win.location?.href ?? "";
     if (!parseStrictPageOrigin(pageUrl)) return;
+    if (!this.canShowInFramePrompt()) return;
     const preview = await this.bridge.getPendingSave(pageUrl).catch(() => null);
-    if (!preview) return;
+    if (!preview || !this.canShowInFramePrompt()) return;
     this.ui.showSaveBanner({
       preview,
       onSave: (choice) => {
@@ -980,5 +993,9 @@ export class AutofillController {
 
   getActiveAnchor(): FillableElement | null {
     return this.activeAnchor;
+  }
+
+  private canShowInFramePrompt(): boolean {
+    return this.win.top === this.win || browserReportsVisibility(this.win);
   }
 }

@@ -3,6 +3,7 @@ package academy.rawkode.dern.transfer
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportPreviewInfo
 import academy.rawkode.dern.core.ImportSourceFormat
+import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.security.SecretInput
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -127,6 +128,20 @@ class ImportViewModel(private val dependencies: TransferDependencies) : ViewMode
             return
         }
         val bytes = text.toUtf8()
+        if (bytes.size > DocumentIo.MAXIMUM_DOCUMENT_BYTES) {
+            bytes.fill(0)
+            dropData()
+            mutableState.update {
+                it.copy(
+                    selection = null,
+                    preview = null,
+                    result = null,
+                    suggestDeletingSource = false,
+                    errorMessage = "That pasted data is larger than ${DocumentIo.MAXIMUM_DOCUMENT_BYTES / (1024 * 1024)} MB.",
+                )
+            }
+            return
+        }
         select(bytes, ImportSelection(PASTED_DATA_NAME, bytes.size, fromFile = false), detectPastedFormat(bytes))
     }
 

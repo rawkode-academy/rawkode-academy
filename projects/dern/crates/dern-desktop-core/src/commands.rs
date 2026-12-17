@@ -445,8 +445,13 @@ pub async fn dispatch_start_pairing_sponsor(
     backend: &DesktopBackend,
     ticket: Option<String>,
     root_auth: Option<RootAuthInput>,
+    reauth: Option<ReauthInput>,
 ) -> std::result::Result<PairingSessionDto, String> {
-    map_err(backend.start_pairing_sponsor(ticket, root_auth).await)
+    map_err(
+        backend
+            .start_pairing_sponsor(ticket, root_auth, reauth)
+            .await,
+    )
 }
 
 /// Starts Joiner-side QR device pairing.
@@ -501,8 +506,9 @@ pub async fn dispatch_confirm_account(
     backend: &DesktopBackend,
     did: String,
     fingerprint: String,
+    reauth: ReauthInput,
 ) -> std::result::Result<AccountCheckDto, String> {
-    map_err(backend.confirm_account(&did, &fingerprint).await)
+    map_err(backend.confirm_account(&did, &fingerprint, reauth).await)
 }
 
 /// Shares a vault with a member role and optional TTL grant.
@@ -512,8 +518,13 @@ pub async fn dispatch_share_vault(
     did: String,
     role: String,
     ttl_secs: Option<u64>,
+    reauth: Option<ReauthInput>,
 ) -> std::result::Result<String, String> {
-    map_err(backend.share_vault(&vault, &did, &role, ttl_secs).await)
+    map_err(
+        backend
+            .share_vault(&vault, &did, &role, ttl_secs, reauth)
+            .await,
+    )
 }
 
 /// Removes a member from a vault and rotates its key.

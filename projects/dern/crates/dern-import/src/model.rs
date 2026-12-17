@@ -204,6 +204,40 @@ impl ImportLimits {
             ..Self::default()
         }
     }
+
+    pub(crate) fn check_metadata_len(
+        &self,
+        bytes: usize,
+        what: &'static str,
+    ) -> crate::error::Result<()> {
+        if bytes > self.max_metadata_bytes {
+            return Err(crate::error::ImportError::security(
+                what,
+                format!(
+                    "size {bytes} exceeds limit of {} bytes",
+                    self.max_metadata_bytes
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_entry_count(
+        &self,
+        count: usize,
+        what: &'static str,
+    ) -> crate::error::Result<()> {
+        if count > self.max_archive_entries {
+            return Err(crate::error::ImportError::security(
+                what,
+                format!(
+                    "entry count {count} exceeds limit of {}",
+                    self.max_archive_entries
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Classification of a non-fatal warning recorded during import parsing or preview.
@@ -549,7 +583,7 @@ impl Drop for ImportedVault {
 impl ZeroizeOnDrop for ImportedVault {}
 
 /// Complete parsed import batch produced by any importer or backup reader.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ImportBatch {
     /// Format that produced this batch.
     pub source: ImportSource,
@@ -557,7 +591,18 @@ pub struct ImportBatch {
     pub vaults: Vec<ImportedVault>,
     /// Non-fatal warnings encountered while parsing.
     pub warnings: Vec<ImportWarning>,
+    vault_index: std::collections::HashMap<String, usize>,
 }
+
+impl PartialEq for ImportBatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.vaults == other.vaults
+            && self.warnings == other.warnings
+    }
+}
+
+impl Eq for ImportBatch {}
 
 impl ImportBatch {
     /// Creates an empty batch for `source`.
@@ -567,6 +612,7 @@ impl ImportBatch {
             source,
             vaults: Vec::new(),
             warnings: Vec::new(),
+            vault_index: std::collections::HashMap::new(),
         }
     }
 
@@ -634,11 +680,24 @@ impl ImportBatch {
         } else {
             item.vault_name.clone()
         };
-        if let Some(existing) = self.vaults.iter_mut().find(|v| v.name == vault_name) {
+        if let Some(&idx) = self.vault_index.get(&vault_name)
+            && let Some(existing) = self.vaults.get_mut(idx)
+            && existing.name == vault_name
+        {
+            existing.items.push(item);
+        } else if let Some((idx, existing)) = self
+            .vaults
+            .iter_mut()
+            .enumerate()
+            .find(|(_, v)| v.name == vault_name)
+        {
+            self.vault_index.insert(vault_name, idx);
             existing.items.push(item);
         } else {
-            let mut v = ImportedVault::new(vault_name);
+            let idx = self.vaults.len();
+            let mut v = ImportedVault::new(vault_name.clone());
             v.items.push(item);
+            self.vault_index.insert(vault_name, idx);
             self.vaults.push(v);
         }
     }
@@ -650,6 +709,7 @@ impl Zeroize for ImportBatch {
             vault.zeroize();
         }
         self.warnings.clear();
+        self.vault_index.clear();
     }
 }
 

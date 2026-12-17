@@ -593,6 +593,12 @@ fn parse_import_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or("Personal");
     let limits = ImportLimits::mobile();
+    if data.len() > limits.max_metadata_bytes {
+        return Err(DernError::new(format!(
+            "import file exceeds maximum size of {} bytes",
+            limits.max_metadata_bytes
+        )));
+    }
     let utf8 = || -> Result<&str> {
         std::str::from_utf8(data)
             .map_err(|_| DernError::new("import file must be valid UTF-8 text"))

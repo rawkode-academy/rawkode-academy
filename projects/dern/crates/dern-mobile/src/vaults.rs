@@ -106,6 +106,7 @@ impl DernClient {
     /// [`Self::check_account`] showed it) with theirs. Fails, and pins
     /// nothing, if the account publishes a different key now.
     pub async fn confirm_account(&self, did: String, fingerprint: String) -> Result<()> {
+        self.refuse_without_reauth("confirming an account").await?;
         let engine = self.engine().await?;
         engine.confirm_account(&anchor(&did, &fingerprint)?).await?;
         Ok(())
@@ -186,10 +187,15 @@ impl DernClient {
         role: String,
         expires_in: Option<u64>,
     ) -> Result<ShareInvite> {
+        let parsed = Role::parse(&role)?;
+        if parsed == Role::Owner {
+            self.refuse_without_reauth("granting the owner role")
+                .await?;
+        }
         let engine = self.engine().await?;
         let vault = VaultRef::parse(&vault)?;
         engine
-            .share(&vault, &did, Role::parse(&role)?, expiry(expires_in)?)
+            .share(&vault, &did, parsed, expiry(expires_in)?)
             .await?;
         invite(&engine, &vault).await
     }
@@ -204,13 +210,18 @@ impl DernClient {
         role: String,
         expires_in: Option<u64>,
     ) -> Result<ShareInvite> {
+        let parsed = Role::parse(&role)?;
+        if parsed == Role::Owner {
+            self.refuse_without_reauth("granting the owner role")
+                .await?;
+        }
         let engine = self.engine().await?;
         let shared = engine
             .share_item(
                 &VaultRef::parse(&vault)?,
                 &name,
                 &did,
-                Role::parse(&role)?,
+                parsed,
                 expiry(expires_in)?,
             )
             .await?;

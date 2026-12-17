@@ -145,4 +145,22 @@ class WebsiteIconsTest {
         assertEquals(2, icons.cachedCount)
         assertEquals(4, fakes.recorder.clientNames().count { it == "websiteIcon" })
     }
+
+    @Test
+    fun turningIconsOffMidFetchDoesNotCacheTheIcon() {
+        lateinit var icons: WebsiteIcons<String>
+        val fakes = fakes(
+            enabled = true,
+            extra = mapOf(
+                "websiteIcon" to { _ ->
+                    runBlocking { icons.setEnabled(false) }
+                    ByteArray(3) { 2 }
+                },
+            ),
+        )
+        icons = icons(fakes)
+
+        assertNull(runBlocking { icons.icon("vault", "item") })
+        assertEquals(0, icons.cachedCount)
+    }
 }

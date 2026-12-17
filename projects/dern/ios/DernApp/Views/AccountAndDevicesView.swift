@@ -14,6 +14,8 @@ struct AccountAndDevicesView: View {
     @State private var showingSwitchProtection = false
     @State private var replacingPasskeys = false
     @State private var revokingDevice: DeviceSummary?
+    @State private var pendingPolicyChange: (timeout: TimeInterval, lockOnBackground: Bool)?
+    @State private var policyReauthPassphrase = ""
 
     var body: some View {
         List {
@@ -118,7 +120,7 @@ struct AccountAndDevicesView: View {
                     "Auto-Lock Timeout",
                     selection: Binding(
                         get: { model.sessionPolicy.autoLockTimeoutSeconds },
-                        set: { model.updateAutoLockPolicy(timeoutSeconds: $0, lockOnBackground: model.sessionPolicy.lockOnBackground) }
+                        set: { applyAutoLockChange(timeoutSeconds: $0, lockOnBackground: model.sessionPolicy.lockOnBackground) }
                     )
                 ) {
                     ForEach(autoLockOptions, id: \.1) { opt in
@@ -129,7 +131,7 @@ struct AccountAndDevicesView: View {
                     "Lock When Backgrounded",
                     isOn: Binding(
                         get: { model.sessionPolicy.lockOnBackground },
-                        set: { model.updateAutoLockPolicy(timeoutSeconds: model.sessionPolicy.autoLockTimeoutSeconds, lockOnBackground: $0) }
+                        set: { applyAutoLockChange(timeoutSeconds: model.sessionPolicy.autoLockTimeoutSeconds, lockOnBackground: $0) }
                     )
                 )
                 Button("Lock Dern Now", role: .destructive) {
@@ -217,6 +219,31 @@ struct AccountAndDevicesView: View {
         .sheet(isPresented: $showingSwitchProtection) {
             ChangeProtectionSheet(model: model)
         }
+        .alert("Confirm Auto-Lock Change", isPresented: Binding(
+            get: { pendingPolicyChange != nil },
+            set: { if !$0 { pendingPolicyChange = nil; policyReauthPassphrase = "" } }
+        )) {
+            SecureField("Current Local Passphrase", text: $policyReauthPassphrase)
+            Button("Cancel", role: .cancel) {
+                pendingPolicyChange = nil
+                policyReauthPassphrase = ""
+            }
+            Button("Confirm") {
+                guard let change = pendingPolicyChange else { return }
+                let pw = policyReauthPassphrase
+                pendingPolicyChange = nil
+                policyReauthPassphrase = ""
+                Task {
+                    await model.updateAutoLockPolicy(
+                        timeoutSeconds: change.timeout,
+                        lockOnBackground: change.lockOnBackground,
+                        currentPassphrase: pw
+                    )
+                }
+            }
+        } message: {
+            Text("Enter your current local passphrase before loosening Auto-Lock.")
+        }
         .confirmationDialog("Verify a current passkey, then replace ALL recovery credentials and rotate your vault keys.", isPresented: $replacingPasskeys, titleVisibility: .visible) {
             Button("Register two independent passkeys") { Task { await model.replaceRecoveryCredentials(count: 2) } }
             Button("Register one passkey", role: .destructive) { Task { await model.replaceRecoveryCredentials(count: 1) } }
@@ -243,6 +270,18 @@ struct AccountAndDevicesView: View {
             set: { if $0 == nil { revokingDevice = nil; model.revokePreview = nil } }
         )) { item in
             RevokeDeviceSheet(model: model, device: item.device)
+        }
+    }
+
+    private func applyAutoLockChange(timeoutSeconds: TimeInterval, lockOnBackground: Bool) {
+        if model.isLooseningAutoLockPolicy(timeoutSeconds: timeoutSeconds, lockOnBackground: lockOnBackground),
+           model.unlockMethod == .passphrase {
+            policyReauthPassphrase = ""
+            pendingPolicyChange = (timeoutSeconds, lockOnBackground)
+            return
+        }
+        Task {
+            await model.updateAutoLockPolicy(timeoutSeconds: timeoutSeconds, lockOnBackground: lockOnBackground)
         }
     }
 }
@@ -499,7 +538,7 @@ private struct ChangeProtectionSheet: View {
             }
             .onAppear {
                 useEnclave = model.unlockMethod == .deviceKey && model.deviceAuthAvailable
-                requireCurrentBiometry = model.sessionPolicy.requireCurrentBiometry
+                requireCurrentBiometry = model.sessionPolicy.requireCurrentBiometry && model.strongBiometryAvailable
             }
         }
     }

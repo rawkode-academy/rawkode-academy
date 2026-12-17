@@ -94,6 +94,8 @@ export const sampleParticipant = (): SignedInMe => ({
 
 export interface SandboxRepo {
 	slug: string;
+	/** Optional configured image URL for the repository. */
+	image?: string;
 	/** What the repository's configuration installs, in order, with each installation's settings. */
 	installs: InstallSpec[];
 	/** Tool calls that set the installations' data up, made when they first start. */
@@ -121,6 +123,7 @@ export interface SandboxGroup {
 /** A repository with nothing in it yet. */
 const emptyRepo = (slug: string): SandboxRepo => ({
 	slug,
+	image: undefined,
 	installs: [],
 	seed: [],
 	events: [],
@@ -159,6 +162,7 @@ class Refusal extends Error {
 }
 
 const invalid = (message: string) => new Refusal(400, message, "invalid");
+
 const notFound = (message: string) => new Refusal(404, message, "not_found");
 
 const SLUG = /^(?=.{1,64}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
@@ -383,6 +387,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 					slug,
 					path: [...base, slug].join("/"),
 					clone_url: cloneUrl([...base, slug].join("/")),
+					image: of.repos.get(slug)?.image,
 					open_issues: await repoOpen(of, base, slug),
 				})),
 			)),
@@ -517,7 +522,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			return json(200, result);
 		}
 		if (extSeg === undefined) {
-			return json(200, { ...repoNode(orgEntry, repo), hosted_in: null, open_issues: await repoOpen(orgEntry, walked, repo) });
+			return json(200, { ...repoNode(orgEntry, repo), image: repoEntry.image, hosted_in: null, open_issues: await repoOpen(orgEntry, walked, repo) });
 		}
 		const caller = { account: me.account, rights: me.rights };
 		if (extSeg === "projects" && method === "GET") {

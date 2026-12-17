@@ -29,18 +29,23 @@ pub(crate) struct PhoneSponsor<'a> {
     /// The lock generation when the session started. The engine was taken
     /// before any later lock, so every step checks the app is still unlocked.
     pub(crate) generation: u64,
-    pub(crate) engine: &'a MobileEngine,
+    pub(crate) engine: &'a Arc<MobileEngine>,
     pub(crate) listener: Arc<dyn SponsorListener>,
 }
 
 impl PhoneSponsor<'_> {
-    /// Whether the app has stayed unlocked since the session started.
-    fn still_unlocked(&self) -> bool {
+    /// Whether the app has stayed unlocked under the same engine since the
+    /// session started, enforcing any expired session deadline.
+    async fn still_unlocked(&self) -> bool {
+        let guard = self.client.unlocked_guard().await;
         self.client.unlocked_since(self.generation)
+            && guard
+                .as_ref()
+                .is_some_and(|u| Arc::ptr_eq(&u.engine, self.engine))
     }
 
-    fn require_unlocked(&self) -> dern_core::Result<()> {
-        if self.still_unlocked() {
+    async fn require_unlocked(&self) -> dern_core::Result<()> {
+        if self.still_unlocked().await {
             Ok(())
         } else {
             Err(dern_core::Error::NotAuthorized(
@@ -53,7 +58,7 @@ impl PhoneSponsor<'_> {
 #[async_trait]
 impl SponsorHooks for PhoneSponsor<'_> {
     async fn approve(&self, device: &PendingDevice) -> bool {
-        if !self.still_unlocked() {
+        if !self.still_unlocked().await {
             return false;
         }
         let listener = Arc::clone(&self.listener);
@@ -70,12 +75,12 @@ impl SponsorHooks for PhoneSponsor<'_> {
     }
 
     async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {
-        self.require_unlocked()?;
+        self.require_unlocked().await?;
         self.engine.network().publish_device(cert).await
     }
 
     async fn wrap_vault_keys(&self, device: &DevicePublic) -> dern_core::Result<()> {
-        self.require_unlocked()?;
+        self.require_unlocked().await?;
         self.engine.wrap_for_new_device(device).await.map(|_| ())
     }
 }
@@ -92,6 +97,7 @@ impl DernClient {
         ticket: Option<String>,
         listener: Arc<dyn SponsorListener>,
     ) -> Result<DeviceSummary> {
+        self.refuse_without_reauth("adding a device").await?;
         self.sponsor_device(ticket, listener).await
     }
 

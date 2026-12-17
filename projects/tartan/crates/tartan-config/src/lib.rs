@@ -102,6 +102,9 @@ pub struct Config {
     /// Only forge readers may browse this repository.
     #[serde(default)]
     pub private: bool,
+    /// Optional branding image URL from `tartan.cue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// Each extension the configuration installs, by id.
     #[serde(default)]
     pub extensions: BTreeMap<String, ExtensionEntry>,
@@ -298,6 +301,25 @@ static SEMVER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
+/// The file types a configured image may be, by extension.
+pub const IMAGE_EXTENSIONS: [&str; 7] = ["svg", "png", "jpg", "jpeg", "gif", "webp", "avif"];
+
+/// Whether `path` names an image file in the repository, relative to the configuration's
+/// directory: `/`-separated segments with no `.`, `..` or empty one, ending in one of
+/// [`IMAGE_EXTENSIONS`].
+pub fn valid_image_path(path: &str) -> bool {
+    let image = path
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| IMAGE_EXTENSIONS.contains(&extension));
+    image
+        && path.len() <= 512
+        && !path.contains(['\\', ':', '?', '#'])
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
+}
+
 /// Checks an exported configuration's shape and reads it.
 pub fn check(value: Value) -> Result<Config, ConfigError> {
     let invalid = |message: String| Err(ConfigError::Invalid(message));
@@ -334,6 +356,18 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
             return invalid("projects.projects: projects do not nest".into());
         }
         config.projects = Some(projects);
+    }
+    if let Some(image) = root.remove("image") {
+        match image {
+            Value::String(path) if valid_image_path(&path) => config.image = Some(path),
+            _ => {
+                return invalid(format!(
+                    "image must be the path of an image file in the repository, relative to this \
+                     directory, such as \"assets/logo.svg\" ({})",
+                    IMAGE_EXTENSIONS.join(", ")
+                ));
+            }
+        }
     }
     if let Some(signing) = root.remove("signing") {
         config.signing = Some(signing::check(signing)?);
@@ -467,6 +501,31 @@ mod tests {
         assert!(newer("v0.19.0", LANGUAGE_VERSION));
         assert!(!newer("v0.18.0", LANGUAGE_VERSION));
         assert!(!newer("v0.18.0-rc.1", LANGUAGE_VERSION));
+    }
+
+    #[tokio::test]
+    async fn reads_an_image_path_and_rejects_anything_else() {
+        let config = evaluate(one(r#"package tartan
+image: "assets/tartan.svg"
+"#))
+        .await
+        .expect("valid image path");
+        assert_eq!(config.image.as_deref(), Some("assets/tartan.svg"));
+
+        for image in [
+            r#""https://example.com/tartan.svg""#,
+            r#""/tartan.svg""#,
+            r#""../tartan.svg""#,
+            r#""assets//tartan.svg""#,
+            r#""tartan.txt""#,
+            "42",
+        ] {
+            let error = evaluate(one(&format!("package tartan\nimage: {image}\n")))
+                .await
+                .expect_err("invalid image path")
+                .to_string();
+            assert!(error.contains("image"), "{error}");
+        }
     }
 
     #[tokio::test]

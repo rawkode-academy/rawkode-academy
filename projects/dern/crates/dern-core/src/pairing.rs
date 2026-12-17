@@ -564,17 +564,21 @@ impl Sponsor {
                 )?,
                 vec![],
             ),
-            Certifier::Device { keys, chain } => (
-                cert::vouch_for_device(
-                    &ctx.did,
-                    keys,
-                    &pending.public,
-                    "Device",
-                    pending.kind,
-                    ctx.now,
-                )?,
-                chain.clone(),
-            ),
+            Certifier::Device { keys, chain } => {
+                let root_vk = VerifyingKey::from_bytes(&ctx.root.root_key)?;
+                (
+                    cert::vouch_for_device(
+                        &ctx.did,
+                        &root_vk,
+                        keys,
+                        &pending.public,
+                        "Device",
+                        pending.kind,
+                        ctx.now,
+                    )?,
+                    chain.clone(),
+                )
+            }
         };
         let welcome = welcome_transcript(code, &ctx.did, &ctx.root, &cert, &chain);
         let msg = ctx.secret.seal_message(
@@ -1096,6 +1100,7 @@ mod tests {
         let stranger = DeviceKeys::generate();
         let stranger_cert = cert::vouch_for_device(
             "did:plc:alice",
+            &VerifyingKey::from_bytes(&root.root_key).unwrap(),
             &stranger,
             &stranger.public(),
             "self",

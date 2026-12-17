@@ -94,14 +94,16 @@ struct VaultMembersView: View {
         .sheet(isPresented: $showingShareSheet) {
             ShareTargetSheet(
                 title: "Share \(vault.name)",
-                roles: ["reader", "writer", "owner"]
-            ) { account, role, expiresIn in
+                roles: ["reader", "writer", "owner"],
+                unlockMethod: model.unlockMethod
+            ) { account, role, expiresIn, passphrase in
                 Task {
                     await model.startShareVault(
                         vault: vault,
                         accountHandleOrDid: account,
                         role: role,
-                        expiresIn: expiresIn
+                        expiresIn: expiresIn,
+                        reauthPassphrase: passphrase
                     )
                 }
             }
@@ -126,18 +128,31 @@ struct VaultMembersView: View {
 struct ShareTargetSheet: View {
     let title: String
     let roles: [String]
-    let onShare: (_ account: String, _ role: String, _ expiresIn: UInt64?) -> Void
+    let unlockMethod: UnlockMethod?
+    let onShare: (_ account: String, _ role: String, _ expiresIn: UInt64?, _ reauthPassphrase: String?) -> Void
     @Environment(\.dismiss) private var dismiss
 
     @State private var account = ""
     @State private var selectedRole: String
     @State private var selectedExpiryIndex = 0
+    @State private var reauthPassphrase = ""
 
-    init(title: String, roles: [String], onShare: @escaping (String, String, UInt64?) -> Void) {
+    init(
+        title: String,
+        roles: [String],
+        unlockMethod: UnlockMethod? = nil,
+        onShare: @escaping (String, String, UInt64?, String?) -> Void
+    ) {
         self.title = title
         self.roles = roles
+        self.unlockMethod = unlockMethod
         self.onShare = onShare
         _selectedRole = State(initialValue: roles.first ?? "reader")
+    }
+
+    private var needsPassphraseReauth: Bool {
+        selectedRole.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "owner"
+            && unlockMethod == .passphrase
     }
 
     var body: some View {
@@ -159,6 +174,11 @@ struct ShareTargetSheet: View {
                         Text(opt.0).tag(idx)
                     }
                 }
+                if needsPassphraseReauth {
+                    Section("Confirm Granting Owner Role") {
+                        SecureField("Current Local Passphrase", text: $reauthPassphrase)
+                    }
+                }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
@@ -170,10 +190,15 @@ struct ShareTargetSheet: View {
                     Button("Next") {
                         let acct = account.trimmingCharacters(in: .whitespacesAndNewlines)
                         let expires = shareExpiryOptions[selectedExpiryIndex].1
+                        let pw = reauthPassphrase.isEmpty ? nil : reauthPassphrase
+                        reauthPassphrase = ""
                         dismiss()
-                        onShare(acct, selectedRole, expires)
+                        onShare(acct, selectedRole, expires, pw)
                     }
-                    .disabled(account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(
+                        account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || (needsPassphraseReauth && reauthPassphrase.isEmpty)
+                    )
                 }
             }
         }
@@ -183,6 +208,7 @@ struct ShareTargetSheet: View {
 struct SharingPromptSheet: View {
     @Bindable var model: DernAppModel
     let prompt: SharingPromptState
+    @State private var reauthPassphrase = ""
 
     var body: some View {
         NavigationStack {
@@ -201,17 +227,25 @@ struct SharingPromptSheet: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
                         .textSelection(.enabled)
+                    if !joining && model.unlockMethod == .passphrase {
+                        SecureField("Current Local Passphrase", text: $reauthPassphrase)
+                            .textFieldStyle(.roundedBorder)
+                    }
                     Spacer()
                     HStack {
                         Button("They Don't Match", role: .cancel) {
+                            reauthPassphrase = ""
                             model.sharingPrompt = nil
                         }
                         .buttonStyle(.bordered)
                         Spacer()
                         Button("They Match") {
-                            Task { await model.confirmSharingFingerprintMatch(prompt) }
+                            let pw = reauthPassphrase.isEmpty ? nil : reauthPassphrase
+                            reauthPassphrase = ""
+                            Task { await model.confirmSharingFingerprintMatch(prompt, reauthPassphrase: pw) }
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(!joining && model.unlockMethod == .passphrase && reauthPassphrase.isEmpty)
                     }
 
                 case .showInvite(let invite, let did):

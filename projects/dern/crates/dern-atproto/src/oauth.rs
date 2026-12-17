@@ -423,10 +423,11 @@ pub fn validate_protected_resource_meta(
     let raw_issuer = meta["authorization_servers"][0]
         .as_str()
         .ok_or_else(|| Error::malformed("oauth-protected-resource", "no authorization server"))?;
+    let allow_insecure_issuer = allow_insecure_local && expected.starts_with("http://");
     let issuer_url = checked_base_url(
         "authorization server issuer",
         raw_issuer,
-        allow_insecure_local,
+        allow_insecure_issuer,
     )?;
     if issuer_url.path() != "/" {
         return Err(Error::Protocol(format!(
@@ -488,11 +489,12 @@ pub fn validate_as_metadata(
             "authorization server does not require pushed authorization requests".into(),
         ));
     }
+    let allow_insecure_endpoints = allow_insecure_local && issuer.starts_with("http://");
     let endpoint = |k: &'static str| {
         meta[k]
             .as_str()
             .ok_or_else(|| Error::malformed("oauth metadata", format!("missing {k}")))
-            .and_then(|s| checked_endpoint(k, s, allow_insecure_local))
+            .and_then(|s| checked_endpoint(k, s, allow_insecure_endpoints))
     };
     let par = endpoint("pushed_authorization_request_endpoint")?;
     let auth = endpoint("authorization_endpoint")?;
@@ -506,7 +508,7 @@ pub fn validate_as_metadata(
             Some(checked_endpoint(
                 "revocation_endpoint",
                 s,
-                allow_insecure_local,
+                allow_insecure_endpoints,
             )?)
         }
     };
@@ -907,17 +909,19 @@ impl OAuthAuth {
         allow_insecure_local: bool,
     ) -> Result<Self> {
         validate_did(&grant.did, allow_insecure_local)?;
-        let _ = checked_base_url("pds", &grant.pds, allow_insecure_local)?;
-        let _ = checked_base_url("issuer", &grant.issuer, allow_insecure_local)?;
+        let pds_url = checked_base_url("pds", &grant.pds, allow_insecure_local)?;
+        let allow_insecure_issuer = allow_insecure_local && pds_url.scheme() == "http";
+        let issuer_url = checked_base_url("issuer", &grant.issuer, allow_insecure_issuer)?;
+        let allow_insecure_endpoints = allow_insecure_local && issuer_url.scheme() == "http";
         let token_endpoint = checked_endpoint(
             "token endpoint",
             &grant.token_endpoint,
-            allow_insecure_local,
+            allow_insecure_endpoints,
         )?;
         let revocation_endpoint = grant
             .revocation_endpoint
             .as_deref()
-            .map(|u| checked_endpoint("revocation endpoint", u, allow_insecure_local))
+            .map(|u| checked_endpoint("revocation endpoint", u, allow_insecure_endpoints))
             .transpose()?;
         let expected_scope = scope_from_client_id(&grant.client_id).unwrap_or_else(scope);
         let initial_access = AccessState {
@@ -2107,5 +2111,26 @@ mod tests {
         s.read_to_end(&mut resp).await.unwrap();
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
         assert_eq!(t3.await.unwrap().unwrap(), "code=tcp&state=s3");
+    }
+
+    #[test]
+    fn https_pds_and_issuer_cannot_downgrade_to_loopback_http_endpoints_even_when_local() {
+        let protected = serde_json::json!({
+            "resource": "https://pds.example",
+            "authorization_servers": ["http://127.0.0.1:2583"]
+        });
+        assert!(validate_protected_resource_meta(&protected, "https://pds.example", true).is_err());
+
+        let as_meta = serde_json::json!({
+            "issuer": "https://auth.example",
+            "dpop_signing_alg_values_supported": ["ES256"],
+            "authorization_response_iss_parameter_supported": true,
+            "code_challenge_methods_supported": ["S256"],
+            "require_pushed_authorization_requests": true,
+            "pushed_authorization_request_endpoint": "http://127.0.0.1:2583/par",
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": "https://auth.example/token"
+        });
+        assert!(validate_as_metadata(&as_meta, "https://auth.example", true).is_err());
     }
 }

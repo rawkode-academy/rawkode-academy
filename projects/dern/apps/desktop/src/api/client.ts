@@ -113,15 +113,25 @@ export interface DesktopApi {
 
   getDeviceTree(): Promise<DeviceTree>;
   revokeDevice(deviceId: string, auth?: RootAuthInput): Promise<string[]>;
-  startPairingSponsor(ticket?: string, rootAuth?: RootAuthInput): Promise<PairingSession>;
+  startPairingSponsor(
+    ticket?: string,
+    rootAuth?: RootAuthInput,
+    reauth?: ReauthInput,
+  ): Promise<PairingSession>;
   startPairingJoiner(deviceName: string, kind: string, ticket?: string): Promise<PairingSession>;
   pairingStatus(sessionId: string): Promise<PairingSession>;
   respondPairing(sessionId: string, approved: boolean): Promise<PairingSession>;
 
   listMembers(vault: string): Promise<MemberInfo[]>;
   checkAccount(handleOrDid: string): Promise<AccountCheck>;
-  confirmAccount(did: string, fingerprint: string): Promise<AccountCheck>;
-  shareVault(vault: string, did: string, role: string, ttlSecs?: number): Promise<string>;
+  confirmAccount(did: string, fingerprint: string, reauth: ReauthInput): Promise<AccountCheck>;
+  shareVault(
+    vault: string,
+    did: string,
+    role: string,
+    ttlSecs?: number,
+    reauth?: ReauthInput,
+  ): Promise<string>;
   unshareVault(vault: string, did: string): Promise<number>;
   sweepVault(vault: string): Promise<string[]>;
   rotateVault(vault: string): Promise<number>;
@@ -312,8 +322,8 @@ export function createTauriApi(): DesktopApi {
 
     getDeviceTree: () => tauriInvoke('get_device_tree'),
     revokeDevice: (deviceId, auth) => tauriInvoke('revoke_device', { deviceId, auth }),
-    startPairingSponsor: (ticket, rootAuth) =>
-      tauriInvoke('start_pairing_sponsor', { ticket, rootAuth }),
+    startPairingSponsor: (ticket, rootAuth, reauth) =>
+      tauriInvoke('start_pairing_sponsor', { ticket, rootAuth, reauth }),
     startPairingJoiner: (deviceName, kind, ticket) =>
       tauriInvoke('start_pairing_joiner', { deviceName, kind, ticket }),
     pairingStatus: (sessionId) => tauriInvoke('pairing_status', { sessionId }),
@@ -322,9 +332,10 @@ export function createTauriApi(): DesktopApi {
 
     listMembers: (vault) => tauriInvoke('list_members', { vault }),
     checkAccount: (handleOrDid) => tauriInvoke('check_account', { handleOrDid }),
-    confirmAccount: (did, fingerprint) => tauriInvoke('confirm_account', { did, fingerprint }),
-    shareVault: (vault, did, role, ttlSecs) =>
-      tauriInvoke('share_vault', { vault, did, role, ttlSecs }),
+    confirmAccount: (did, fingerprint, reauth) =>
+      tauriInvoke('confirm_account', { did, fingerprint, reauth }),
+    shareVault: (vault, did, role, ttlSecs, reauth) =>
+      tauriInvoke('share_vault', { vault, did, role, ttlSecs, reauth }),
     unshareVault: (vault, did) => tauriInvoke('unshare_vault', { vault, did }),
     sweepVault: (vault) => tauriInvoke('sweep_vault', { vault }),
     rotateVault: (vault) => tauriInvoke('rotate_vault', { vault }),

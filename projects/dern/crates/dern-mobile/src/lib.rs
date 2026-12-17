@@ -765,34 +765,9 @@ impl DernClient {
             .map_err(|_| DernError::new("protection lock poisoned"))?
             .clone()
             .ok_or_else(locked)?;
-        let path = self.keyring_path();
-        let protector = current_protection.protector()?;
-        let new_oauth = from_grant(&grant);
-        let did_for_ring = did.clone();
-        let contents = tokio::task::spawn_blocking(move || {
-            Keyring::new(&path, protector).update(|contents| {
-                contents.sync_active_profile();
-                if let Some(profile) = contents.profiles.get_mut(&did_for_ring) {
-                    let session = profile.session.as_mut().ok_or_else(|| {
-                        dern_core::Error::Protocol("keyring has no PDS session".into())
-                    })?;
-                    session.oauth = Some(new_oauth);
-                    if contents.active_did.as_deref() == Some(did_for_ring.as_str()) {
-                        contents.sync_active_profile();
-                    }
-                    return Ok(contents.clone());
-                }
-                let session = contents.session.as_mut().ok_or_else(|| {
-                    dern_core::Error::Protocol("keyring has no PDS session".into())
-                })?;
-                session.oauth = Some(new_oauth);
-                contents.sync_active_profile();
-                Ok(contents.clone())
-            })
-        })
-        .await
-        .map_err(|e| DernError::new(format!("keyring update task failed: {e}")))??;
-
+        let contents = self
+            .store_reauthorized_oauth(current_protection, &did, grant.clone())
+            .await?;
         let session = Session::oauth(Xrpc::new(), grant, Some(self.grant_sink()))
             .map_err(|e| DernError::new(format!("resuming the OAuth session: {e}")))?;
         let net = AtprotoNetwork::new(session, resolver);
@@ -800,12 +775,8 @@ impl DernClient {
         let engine = Arc::new(
             Engine::new(net, store, SystemClock, identity).with_evaluator(Arc::new(CueEvaluator)),
         );
-        let mut guard = self.unlocked_guard().await;
-        if guard.is_none() || self.lock_generation() != generation {
-            return Err(locked());
-        }
-        *guard = Some(Unlocked { engine, contents });
-        Ok(())
+        self.finish_reauthorize(generation, &did, engine, contents)
+            .await
     }
 
     /// Seals the keyring with `protection` from now on, for example to move
@@ -1402,6 +1373,67 @@ async fn revoke_with_account(
 }
 
 impl DernClient {
+    /// [`Self::reauthorize`]'s final commit: checks lock and active account consistency.
+    async fn finish_reauthorize(
+        &self,
+        generation: u64,
+        did: &str,
+        engine: Arc<MobileEngine>,
+        contents: KeyringContents,
+    ) -> Result<()> {
+        let mut guard = self.unlocked_guard().await;
+        if guard.is_none() || self.lock_generation() != generation {
+            return Err(locked());
+        }
+        let current_did = guard
+            .as_ref()
+            .map_or_default(|u| u.engine.identity().did.as_str());
+        let ring_did_matches = contents.active_did.as_deref() == Some(did)
+            || (contents.active_did.is_none()
+                && contents.identity.as_ref().is_some_and(|id| id.did == did));
+        if current_did != did || !ring_did_matches {
+            return Err(account_changed());
+        }
+        *guard = Some(Unlocked { engine, contents });
+        Ok(())
+    }
+
+    async fn store_reauthorized_oauth(
+        &self,
+        current_protection: Zeroizing<Protection>,
+        did: &str,
+        grant: OAuthGrant,
+    ) -> Result<KeyringContents> {
+        let path = self.keyring_path();
+        let protector = current_protection.protector()?;
+        let new_oauth = from_grant(&grant);
+        let did_for_ring = did.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, protector).update(|contents| {
+                contents.sync_active_profile();
+                if let Some(profile) = contents.profiles.get_mut(&did_for_ring) {
+                    let session = profile.session.as_mut().ok_or_else(|| {
+                        dern_core::Error::Protocol("keyring has no PDS session".into())
+                    })?;
+                    session.oauth = Some(new_oauth);
+                    if contents.active_did.as_deref() == Some(did_for_ring.as_str()) {
+                        contents.sync_active_profile();
+                    }
+                    return Ok(contents.clone());
+                }
+                let session = contents.session.as_mut().ok_or_else(|| {
+                    dern_core::Error::Protocol("keyring has no PDS session".into())
+                })?;
+                session.oauth = Some(new_oauth);
+                contents.sync_active_profile();
+                Ok(contents.clone())
+            })
+        })
+        .await
+        .map_err(|e| DernError::new(format!("keyring update task failed: {e}")))?
+        .map_err(DernError::from)
+    }
+
     /// [`DernClient::item`] without the generation guard.
     async fn item_detail(&self, vault: &str, name: &str) -> Result<ItemDetail> {
         let engine = self.engine().await?;
@@ -1412,46 +1444,23 @@ impl DernClient {
     /// the account the item came from holds the same engine.
     async fn item_detail_in(engine: &MobileEngine, vault: &str, name: &str) -> Result<ItemDetail> {
         let vref = VaultRef::parse(vault)?;
-        if let Ok(item) = engine.local_item(&vref, name).await {
-            let view = engine.local_items(&item.vault).await.ok();
-            let found = view
-                .as_ref()
-                .and_then(|v| items::find_item_including_archived_trashed(v, &item.plaintext.name));
-            let item_id = found.map_or_else(String::new, |vi| vi.record.item_id.clone());
-            Ok(ItemDetail {
-                item_id,
-                name: item.plaintext.name.clone(),
-                kind: item.plaintext.kind.as_str().to_owned(),
-                vault: item.vault.to_string(),
-                version: item.version,
-                fields: fields_of(
-                    item.plaintext.kind.as_str(),
-                    &item.plaintext.fields,
-                    &item.value,
-                ),
-                notes: item.plaintext.notes.clone(),
-                needs_rotation: item.plaintext.needs_rotation,
-                tags: item.plaintext.tags.clone(),
-                favorite: item.plaintext.favorite,
-                archived: item.plaintext.archived,
-                trashed: item.plaintext.is_trashed(),
-                urls: items::url_entries_of(&item.plaintext.urls),
-                sections: items::section_entries_of(&item.plaintext.sections),
-                attachments: items::attachment_summaries_of(&item.plaintext.attachments),
-                created_at: item.plaintext.created_at,
-                updated_at: item.plaintext.updated_at,
-                deleted_at: item.plaintext.deleted_at,
-            })
-        } else {
-            let view = engine.local_items(&vref).await?;
-            let vi = items::find_item_including_archived_trashed(&view, name)
-                .ok_or_else(|| DernError::new(format!("item {name:?} not found")))?;
-            Ok(detail_of_view_item(
-                &view.vault,
-                vi,
-                &serde_json::Value::Null,
-            ))
+        let view = engine.local_items(&vref).await?;
+        if let Ok(vi) = view.item(name) {
+            if vi.plaintext.kind.as_str() == dern_core::item::ItemType::LINK {
+                let resolved = engine.local_item(&vref, name).await?;
+                let target_view = engine.local_items(&resolved.vault).await?;
+                let target_vi = target_view.item(&resolved.plaintext.name)?;
+                return item_detail_from_sanitized(&resolved.vault, &target_view, target_vi);
+            }
+            return item_detail_from_sanitized(&view.vault, &view, vi);
         }
+        let vi = items::find_item_including_archived_trashed(&view, name)
+            .ok_or_else(|| DernError::new(format!("item {name:?} not found")))?;
+        Ok(detail_of_view_item(
+            &view.vault,
+            vi,
+            &serde_json::Value::Null,
+        ))
     }
 
     fn keyring_path(&self) -> PathBuf {
@@ -1704,6 +1713,10 @@ impl DernClient {
         generation: u64,
         ask: impl FnOnce() -> bool + Send + 'static,
     ) -> bool {
+        // Enforce any expired session deadline first; during initial set-up
+        // the client is not unlocked yet, so only a lock since `generation`
+        // (not `guard.is_none()`) refuses approval here.
+        drop(self.unlocked_guard().await);
         let lock_ran = self.lock_signal.notified();
         tokio::pin!(lock_ran);
         // Registered before the generation check, so a lock between the
@@ -1713,10 +1726,15 @@ impl DernClient {
             return false;
         }
         let approval = tokio::task::spawn_blocking(ask);
-        tokio::select! {
+        let approved = tokio::select! {
             () = &mut lock_ran => false,
             approved = approval => approved.unwrap_or(false) && self.unlocked_since(generation),
+        };
+        if !approved {
+            return false;
         }
+        drop(self.unlocked_guard().await);
+        self.unlocked_since(generation)
     }
 
     /// [`DernClient::unlock`] from `origin`.
@@ -2189,16 +2207,106 @@ impl DernClient {
     }
 }
 
+const UNREVEALABLE_PLACEHOLDER: &str = "unrevealable";
+
+fn item_detail_from_sanitized(
+    vault: &VaultRef,
+    view: &VaultView,
+    vi: &ViewItem,
+) -> Result<ItemDetail> {
+    let pt = &vi.plaintext;
+    let (evaluated, unrevealable) = evaluate_view_sanitized(view, &pt.name)?;
+    let fields = fields_of_checked(pt.kind.as_str(), &pt.fields, &evaluated, &unrevealable)?;
+    Ok(ItemDetail {
+        item_id: vi.record.item_id.clone(),
+        name: pt.name.clone(),
+        kind: pt.kind.as_str().to_owned(),
+        vault: vault.to_string(),
+        version: vi.record.version,
+        fields,
+        notes: pt.notes.clone(),
+        needs_rotation: pt.needs_rotation,
+        tags: pt.tags.clone(),
+        favorite: pt.favorite,
+        archived: pt.archived,
+        trashed: pt.is_trashed(),
+        urls: items::url_entries_of(&pt.urls),
+        sections: items::section_entries_of(&pt.sections),
+        attachments: items::attachment_summaries_of(&pt.attachments),
+        created_at: pt.created_at,
+        updated_at: pt.updated_at,
+        deleted_at: pt.deleted_at,
+    })
+}
+
+fn evaluate_view_sanitized(
+    view: &VaultView,
+    target_name: &str,
+) -> Result<(serde_json::Value, Vec<Zeroizing<String>>)> {
+    use dern_core::schema::ItemData;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let Some(cfg) = MobileEngine::config_of(view) else {
+        return Ok((serde_json::Value::Null, Vec::new()));
+    };
+    dern_core::schema::validate_module(&cfg.module)?;
+    let mut unrevealable = Vec::new();
+    let mut items: BTreeMap<String, ItemData> = BTreeMap::new();
+    for (name, view_item) in view.items() {
+        if view_item.plaintext.kind.is_internal() {
+            continue;
+        }
+        let kind = view_item.plaintext.kind.as_str();
+        let mut fields = view_item.plaintext.fields.clone();
+        for (field, value) in &mut fields {
+            if dern_session::fields::is_unrevealable(kind, field) && !value.is_empty() {
+                unrevealable.push(Zeroizing::new(std::mem::replace(
+                    value,
+                    UNREVEALABLE_PLACEHOLDER.to_owned(),
+                )));
+            }
+        }
+        items.insert(
+            (*name).to_owned(),
+            ItemData {
+                kind: view_item.plaintext.kind.clone(),
+                fields,
+            },
+        );
+    }
+    let mut protected: BTreeSet<String> = view
+        .items()
+        .into_iter()
+        .filter(|(_, item)| !item.plaintext.kind.is_internal() && view.is_owner_authored(item))
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    protected.insert(target_name.to_owned());
+    let (evaluated, _) = dern_core::schema::Evaluator::evaluate_isolated(
+        &CueEvaluator,
+        &cfg.module,
+        &items,
+        &protected,
+    )?;
+    let value = evaluated
+        .items
+        .get(target_name)
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    Ok((value, unrevealable))
+}
+
 /// The stored fields, then the fields the item's type derived, as
-/// evaluated. A passkey's private key is left out of both.
-fn fields_of(
+/// evaluated. An unrevealable field (such as a passkey's private key) is
+/// omitted from both and rejected if a derived value ever contains one.
+fn fields_of_checked(
     kind: &str,
     stored: &std::collections::BTreeMap<String, String>,
     value: &serde_json::Value,
-) -> Vec<ItemField> {
+    unrevealable: &[Zeroizing<String>],
+) -> Result<Vec<ItemField>> {
     let mut out: Vec<ItemField> = stored
         .iter()
-        .filter(|(key, _)| !items::is_passkey_private_key(kind, key))
+        .filter(|(key, _)| !dern_session::fields::is_unrevealable(kind, key))
         .map(|(key, value)| ItemField {
             key: key.clone(),
             value: value.clone(),
@@ -2207,21 +2315,37 @@ fn fields_of(
         .collect();
     if let serde_json::Value::Object(evaluated) = value {
         for (key, v) in evaluated {
-            if stored.contains_key(key) || items::is_passkey_private_key(kind, key) {
+            if stored.contains_key(key) || dern_session::fields::is_unrevealable(kind, key) {
                 continue;
             }
-            let value = match v {
+            let rendered = match v {
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
+            if unrevealable
+                .iter()
+                .any(|secret| rendered.contains(secret.as_str()))
+            {
+                return Err(DernError::new(
+                    "derived field attempted to disclose an unrevealable private key",
+                ));
+            }
             out.push(ItemField {
                 key: key.clone(),
-                value,
+                value: rendered,
                 derived: true,
             });
         }
     }
-    out
+    Ok(out)
+}
+
+fn fields_of(
+    kind: &str,
+    stored: &std::collections::BTreeMap<String, String>,
+    value: &serde_json::Value,
+) -> Vec<ItemField> {
+    fields_of_checked(kind, stored, value, &[]).unwrap_or_default()
 }
 
 pub(crate) fn summary_of_view_item(i: &ViewItem) -> ItemSummary {
@@ -3098,10 +3222,12 @@ mod tests {
             .await
             .unwrap();
         let root_rec = acc_recs.root.clone().unwrap();
+        let root_vk = dern_core::crypto::VerifyingKey::from_bytes(&root_rec.root_key).unwrap();
         let d2 = DeviceKeys::generate();
         let d3 = DeviceKeys::generate();
         let cert2 = cert::vouch_for_device(
             did,
+            &root_vk,
             &eng1.identity().device,
             &d2.public(),
             "tablet",
@@ -3111,6 +3237,7 @@ mod tests {
         .unwrap();
         let cert3 = cert::vouch_for_device(
             did,
+            &root_vk,
             &d2,
             &d3.public(),
             "watch",
@@ -4720,6 +4847,36 @@ mod tests {
         assert!(mismatch.is_err());
         assert!(client.pending_purge.lock().await.is_none());
         assert_eq!(state.lock().await.revoked_sessions, 4);
+
+        // Fallback to Null when evaluated without leaked secret, and fail
+        // closed if a derived value contains an unrevealable private key.
+        assert!(
+            fields_of_checked(
+                "#Passkey",
+                &std::collections::BTreeMap::from([
+                    ("rpId".into(), "example.com".into()),
+                    ("privateKey".into(), "real-pkcs8-key".into()),
+                ]),
+                &serde_json::json!({ "leaked": "prefix-real-pkcs8-key" }),
+                &[Zeroizing::new("real-pkcs8-key".into())],
+            )
+            .is_err()
+        );
+        let safe = fields_of_checked(
+            "#Passkey",
+            &std::collections::BTreeMap::from([
+                ("rpId".into(), "example.com".into()),
+                ("privateKey".into(), "real-pkcs8-key".into()),
+            ]),
+            &serde_json::json!({ "derivedHint": "prefix-unrevealable" }),
+            &[Zeroizing::new("real-pkcs8-key".into())],
+        )
+        .unwrap();
+        assert!(safe.iter().all(|f| f.key != "privateKey"));
+        assert!(
+            safe.iter()
+                .any(|f| f.key == "derivedHint" && f.value == "prefix-unrevealable")
+        );
 
         // 4. Expired TTL revokes stale session and falls back cleanly to a fresh OAuth sign-in.
         let opens4 = Arc::new(std::sync::atomic::AtomicUsize::new(0));

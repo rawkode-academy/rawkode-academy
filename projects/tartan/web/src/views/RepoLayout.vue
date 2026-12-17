@@ -100,9 +100,10 @@ provide(repoContextKey, { org, repo, info, projects, project, scope, extensions,
 
 /** The project switcher's choices: the repository's own installations, then each project. */
 const REPOSITORY = "";
+const hasGroups = computed(() => projectList.value.some((p) => Boolean(p.group)));
 const switcherOptions = computed<Option[]>(() => [
 	{ value: REPOSITORY, label: "Repository", icon: "repo", description: "Its own installations" },
-	...[...projectList.value].sort(compareProjects).map(projectOption),
+	...[...projectList.value].sort(compareProjects).map((p) => projectOption(p, hasGroups.value)),
 ]);
 const switched = computed({
 	get: () => project.value ?? REPOSITORY,
@@ -265,7 +266,7 @@ const styles = {
 		<header :class="styles.head">
 			<div :class="styles.titleRow">
 				<div :class="styles.identity" data-testid="repo-identity">
-					<Avatar :class="styles.avatar" :name="joinPath(props.org, props.repo)" shape="square" size="lg" />
+					<Avatar :class="styles.avatar" :name="joinPath(props.org, props.repo)" :src="(focused && currentProject?.image) || info.data.value?.image" shape="square" size="lg" />
 					<h1 :class="styles.title">
 						<template v-for="group in ancestry(props.org)" :key="group.path">
 							<RouterLink :to="nodeLocation(group.path)" :class="styles.orgPart">{{ group.slug }}</RouterLink>
