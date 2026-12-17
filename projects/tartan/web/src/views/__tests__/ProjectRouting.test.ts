@@ -151,7 +151,7 @@ describe("pages", () => {
 		const { wrapper } = await mountAt("/acme/platform/web", App);
 		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
 		const index = wrapper.get("[data-testid=project-index]");
-		expect(index.findAll("h2").map((h) => h.text())).toEqual(["Ungrouped", "Academy", "Docs"]);
+		expect(index.findAll("h2").map((h) => h.text())).toEqual(["Academy", "Docs", "Ungrouped"]);
 		const filter = index.get("input");
 		await filter.setValue("ACADEMY");
 		expect(index.findAll("a")).toHaveLength(1);
@@ -161,6 +161,100 @@ describe("pages", () => {
 		expect(index.findAll("a")).toHaveLength(2);
 		await filter.setValue("portal");
 		expect(index.get("h2").text()).toBe("Docs");
+		wrapper.unmount();
+	});
+
+	test("group navigator focuses a group, syncs ?group= in the URL, and returns to all groups", async () => {
+		as(sampleOwner(), withProjects([
+			{ ...project("site", "apps/web"), group: "Academy", displayName: "Website" },
+			{ ...project("portal", "apps/docs"), group: "Docs", displayName: "Portal" },
+			project("tools", "scripts"),
+		]));
+		const { wrapper, router } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-groups]").exists());
+		const nav = wrapper.get("[data-testid=project-groups]");
+		const academyBtn = nav.findAll("button").find((b) => b.text().includes("Academy"))!;
+		await academyBtn.trigger("click");
+		await settleUntil(() => router.currentRoute.value.query.group === "Academy");
+		const index = wrapper.get("[data-testid=project-index]");
+		expect(index.findAll("h2").map((h) => h.text())).toEqual(["Academy"]);
+		expect(index.find("[data-testid=project-site]").exists()).toBe(true);
+		expect(index.find("[data-testid=project-portal]").exists()).toBe(false);
+		const allBtn = index.findAll("button").find((b) => b.text().includes("All groups"))!;
+		await allBtn.trigger("click");
+		await settleUntil(() => router.currentRoute.value.query.group === undefined);
+		expect(index.findAll("h2").map((h) => h.text())).toEqual(["Academy", "Docs", "Ungrouped"]);
+		wrapper.unmount();
+	});
+
+	test("groups can collapse and expand, and filtering auto-expands matches", async () => {
+		as(sampleOwner(), withProjects([
+			{ ...project("site", "apps/web"), group: "Academy", displayName: "Website" },
+			{ ...project("portal", "apps/docs"), group: "Docs", displayName: "Portal" },
+		]));
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
+		const index = wrapper.get("[data-testid=project-index]");
+		const academyToggle = index.get("button[aria-expanded]");
+		expect(academyToggle.attributes("aria-expanded")).toBe("true");
+		await academyToggle.trigger("click");
+		expect(academyToggle.attributes("aria-expanded")).toBe("false");
+		expect(index.find("[data-testid=project-site]").exists()).toBe(false);
+		const filter = index.get("input");
+		await filter.setValue("website");
+		expect(index.find("[data-testid=project-site]").exists()).toBe(true);
+		await filter.setValue("");
+		expect(index.find("[data-testid=project-site]").exists()).toBe(false);
+		wrapper.unmount();
+	});
+
+	test("sorting by issues orders projects within each group by open_issues descending", async () => {
+		as(sampleOwner(), withProjects([
+			{ ...project("alpha", "apps/alpha"), group: "Platform", displayName: "Alpha", open_issues: 1 },
+			{ ...project("beta", "apps/beta"), group: "Platform", displayName: "Beta", open_issues: 7 },
+			{ ...project("gamma", "apps/gamma"), group: "Platform", displayName: "Gamma", open_issues: 3 },
+		]));
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
+		const index = wrapper.get("[data-testid=project-index]");
+		const cards = () => index.findAll("li[data-testid^='project-']").map((li) => li.attributes("data-testid"));
+		expect(cards()).toEqual(["project-alpha", "project-beta", "project-gamma"]);
+		const issuesRadio = index.findAll("[role=radio]").find((b) => b.text().trim() === "Issues")!;
+		await issuesRadio.trigger("click");
+		expect(issuesRadio.attributes("aria-checked")).toBe("true");
+		expect(cards()).toEqual(["project-beta", "project-gamma", "project-alpha"]);
+		wrapper.unmount();
+	});
+
+	test("shared group root prefix moves to the group header while cards keep full path in title", async () => {
+		as(sampleOwner(), withProjects([
+			{ ...project("videos", "projects/rawkode.academy/platform/videos"), group: "Platform", displayName: "Videos" },
+			{ ...project("episodes", "projects/rawkode.academy/platform/episodes"), group: "Platform", displayName: "Episodes" },
+		]));
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
+		const index = wrapper.get("[data-testid=project-index]");
+		expect(index.get("code").text()).toBe("projects/rawkode.academy/platform/");
+		const videosCard = index.get("[data-testid=project-videos]");
+		const rootSpan = videosCard.get("[title='projects/rawkode.academy/platform/videos']");
+		expect(rootSpan.text()).toBe("videos");
+		wrapper.unmount();
+	});
+
+	test("project switcher renders grouped headings when projects have groups", async () => {
+		as(sampleOwner(), withProjects([
+			{ ...project("site", "apps/web"), group: "Academy", displayName: "Website" },
+			{ ...project("portal", "apps/docs"), group: "Docs", displayName: "Portal" },
+			project("tools", "scripts"),
+		]));
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-switcher]").exists());
+		await wrapper.get("[data-testid=project-switcher] button").trigger("click");
+		await settleUntil(() => document.querySelectorAll("[role=group]").length > 0);
+		const labels = [...document.querySelectorAll("[role=group] > div:first-child")]
+			.map((el) => el.textContent?.trim())
+			.filter(Boolean);
+		expect(labels).toEqual(expect.arrayContaining(["Academy", "Docs", "Ungrouped"]));
 		wrapper.unmount();
 	});
 

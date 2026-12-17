@@ -30,15 +30,19 @@ const repositoryIssues = useResource(
 	[org, repo, () => project.value !== null, () => settings.sandbox],
 );
 const REPOSITORY = "\u0000repository";
-const options = computed<Option[]>(() => [
-	...(repositoryIssues.data.value && project.value !== null
-		? [{ value: REPOSITORY, label: "Repository", icon: "repo" as const, description: "Its own Issues" }]
-		: []),
-	...(projects.data.value ?? [])
-		.filter((p) => p.name !== project.value && p.installations.some((i) => i.extension_id === ISSUES))
-		.sort(compareProjects)
-		.map(projectOption),
-]);
+const options = computed<Option[]>(() => {
+	const list = projects.data.value ?? [];
+	const grouped = list.some((p) => Boolean(p.group));
+	return [
+		...(repositoryIssues.data.value && project.value !== null
+			? [{ value: REPOSITORY, label: "Repository", icon: "repo" as const, description: "Its own Issues" }]
+			: []),
+		...list
+			.filter((p) => p.name !== project.value && p.installations.some((i) => i.extension_id === ISSUES))
+			.sort(compareProjects)
+			.map((p) => projectOption(p, grouped)),
+	];
+});
 
 const moving = ref(false);
 const chosen = computed({
