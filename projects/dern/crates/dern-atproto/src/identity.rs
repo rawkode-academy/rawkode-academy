@@ -76,9 +76,11 @@ impl PlcResolver {
     #[must_use]
     pub fn with_insecure_local(mut self, allow: bool) -> Self {
         self.allow_insecure_local = allow;
-        self.allow_insecure_plc = allow;
+        // Never narrows an earlier `with_insecure_plc(true)`, so the order of
+        // the two builder calls does not matter.
+        self.allow_insecure_plc |= allow;
         self.http = build_http_client(allow);
-        self.plc_http = build_http_client(allow);
+        self.plc_http = build_http_client(self.allow_insecure_plc);
         self
     }
 
@@ -499,7 +501,14 @@ pub(crate) async fn resolve_handle_strict(
     handle: &str,
 ) -> Result<String> {
     validate_handle(handle)?;
-    let dns_did = resolve_handle_dns_at(doh_xrpc, doh_endpoint, handle).await?;
+    // Conflicting TXT records are a protocol error and stop resolution; a DoH
+    // service that is down or blocked only means the DNS proof is unavailable,
+    // so `.well-known` can still prove the handle.
+    let dns_did = match resolve_handle_dns_at(doh_xrpc, doh_endpoint, handle).await {
+        Ok(did) => did,
+        Err(e @ Error::Protocol(_)) => return Err(e),
+        Err(_) => None,
+    };
     let http_did = resolve_handle_well_known(pds_xrpc, handle).await.ok();
     let domain_did = match (dns_did, http_did) {
         (Some(dns), Some(http)) if dns != http => {
@@ -1148,6 +1157,15 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn insecure_plc_survives_a_later_strict_insecure_local() {
+        let resolver = PlcResolver::new("http://127.0.0.1:2582")
+            .with_insecure_plc(true)
+            .with_insecure_local(false);
+        assert!(resolver.doc_url("did:plc:abcdefghijklmnopqrstuvwx").is_ok());
+        assert!(resolver.doc_url("did:web:localhost%3A8080").is_err());
     }
 
     #[tokio::test]

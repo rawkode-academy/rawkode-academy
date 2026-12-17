@@ -1073,7 +1073,9 @@ async fn build_live_network(
     let insecure_plc = allow_insecure_plc(&session_cfg.plc);
     let xrpc = Xrpc::new().with_insecure_local(insecure_xrpc);
     let resolver = Arc::new(
-        PlcResolver::new(&session_cfg.plc).with_insecure_local(insecure_xrpc || insecure_plc),
+        PlcResolver::new(&session_cfg.plc)
+            .with_insecure_plc(insecure_plc)
+            .with_insecure_local(insecure_xrpc),
     );
     let session = if let Some(oauth) = &session_cfg.oauth {
         let grant_sink: GrantSink = Arc::new(move |grant: OAuthGrant| {
@@ -1462,8 +1464,11 @@ impl DesktopFactory for LiveDesktopFactory {
         let insecure_xrpc = allow_insecure_xrpc(pds_override.as_deref());
         let insecure_plc = allow_insecure_plc(&plc);
         let xrpc = Xrpc::new().with_insecure_local(insecure_xrpc);
-        let resolver =
-            Arc::new(PlcResolver::new(&plc).with_insecure_local(insecure_xrpc || insecure_plc));
+        let resolver = Arc::new(
+            PlcResolver::new(&plc)
+                .with_insecure_plc(insecure_plc)
+                .with_insecure_local(insecure_xrpc),
+        );
         let did = resolve_identity(&xrpc, resolver.as_ref(), pds_override.as_deref(), &trimmed)
             .await
             .map_err(|e| DesktopError::InvalidInput(format!("resolving {trimmed}: {e}")))?;
