@@ -8,7 +8,7 @@ mod common;
 use common::Forge;
 use serde_json::{Value, json};
 
-const REPO_IMAGE: &str = "https://example.com/web.svg";
+const REPO_IMAGE: &str = "assets/web.svg";
 
 /// The listed child of `listing` at `path`.
 fn child<'a>(listing: &'a Value, path: &str) -> &'a Value {
@@ -24,8 +24,8 @@ async fn patch(forge: &Forge, path: &str, body: Value) -> (u16, Value) {
     forge.send(reqwest::Method::PATCH, path, Some(body)).await
 }
 
-/// Pushes `config` to `acme/web` and waits until the forge applies it.
-async fn apply(forge: &Forge, config: &str) {
+/// Pushes `config` to `acme/web`, waits until the forge applies it, and answers its commit.
+async fn apply(forge: &Forge, config: &str) -> String {
     let commit = forge.push_config("acme/web", Some(config)).await;
     forge
         .until(
@@ -34,6 +34,7 @@ async fn apply(forge: &Forge, config: &str) {
             |status| status["applied"]["commit"] == commit,
         )
         .await;
+    commit
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -52,11 +53,13 @@ async fn repositories_show_their_configured_images() {
     assert!(child(&group, "acme/web").get("image").is_none(), "{group}");
 
     // A repository's image is its applied configuration's.
-    apply(&forge, &format!("package tartan\nimage: {REPO_IMAGE:?}\n")).await;
+    // It is read raw through the repository's code API, at the configuration's commit.
+    let commit = apply(&forge, &format!("package tartan\nimage: {REPO_IMAGE:?}\n")).await;
+    let url = format!("/-/api/tree/acme/web/-/code/blob/{commit}/{REPO_IMAGE}?raw");
     let (status, repo) = forge.get("/-/api/tree/acme/web").await;
-    assert_eq!((status, repo["image"].clone()), (200, json!(REPO_IMAGE)));
+    assert_eq!((status, repo["image"].clone()), (200, json!(url)));
     let (_, group) = forge.get("/-/api/tree/acme").await;
-    assert_eq!(child(&group, "acme/web")["image"], REPO_IMAGE, "{group}");
+    assert_eq!(child(&group, "acme/web")["image"], json!(url), "{group}");
 
     // It cannot be set through the API: the configuration is the source of truth.
     let (status, body) = patch(&forge, "/-/api/tree/acme/web", json!({"image": REPO_IMAGE})).await;

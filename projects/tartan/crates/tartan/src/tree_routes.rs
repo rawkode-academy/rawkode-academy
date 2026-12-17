@@ -690,10 +690,12 @@ async fn images(state: &GatewayState, children: &[NodeInfo]) -> Vec<Option<Strin
                         Ok(repo) => repo.send(RepoImageQuery {}).await,
                         Err(error) => Err(error),
                     };
-                    image.unwrap_or_else(|error| {
-                        tracing::warn!(%path, %error, "a repository's image is unavailable");
-                        None
-                    })
+                    image
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%path, %error, "a repository's image is unavailable");
+                            None
+                        })
+                        .map(|image| crate::code_routes::image_url(&path, &image))
                 }
             }
         })
@@ -792,7 +794,7 @@ async fn read_node(
             view["hosted_in"] = json!(status.pool);
             view["open_issues"] = json!(status.open_issues);
             if let Some(image) = &status.image {
-                view["image"] = json!(image);
+                view["image"] = json!(crate::code_routes::image_url(&path.to_string(), image));
             }
         }
     }

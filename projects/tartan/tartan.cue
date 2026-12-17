@@ -1,7 +1,7 @@
 package tartan
 
-// Tartan's mark, as the forge serves it.
-image: "https://code.rawkode.academy/favicon.svg"
+// Tartan's mark, committed beside this file.
+image: "assets/tartan.svg"
 
 // Browse the specifications under projects/tartan/openspec.
 extensions: "openspec.tartan.rawkode.academy": {

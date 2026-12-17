@@ -55,7 +55,7 @@ pub use crate::actors::installations::{
 pub use crate::actors::legacy::LegacySeed;
 pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 pub use crate::actors::repo::{
-    DeleteRepo, Draft, OpenDraft, ReadDraft, RecordRefEvents, Repo, RepoImageQuery,
+    DeleteRepo, Draft, OpenDraft, ReadDraft, RecordRefEvents, Repo, RepoImage, RepoImageQuery,
     RepoMirrorsQuery, RepoStatus, RepoStatusQuery,
 };
 pub use crate::actors::revisions::{ChangeRevisions, Revision, is_change_id};
