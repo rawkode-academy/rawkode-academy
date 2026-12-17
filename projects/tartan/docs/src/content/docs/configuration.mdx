@@ -134,15 +134,17 @@ The setting takes effect when the forge accepts the configuration. Private repos
 
 ## Repository image
 
-A repository shows its initial on a woven tile until its configuration sets `image`, an absolute `http` or `https` URL without credentials:
+A repository shows its initial on a woven tile until its configuration sets `image`: the path of an image file committed in the repository, relative to the `tartan.cue` that names it.
 
 ```cue
 package tartan
 
-image: "https://example.com/logo.svg"
+image: "assets/logo.svg"
 ```
 
-The image appears in the repository's header, its group's listing, the top level and the sidebar once the forge accepts the configuration. Removing `image` brings back the tile. A relative path, another scheme or a value that is not a string refuses the configuration. A cuenv project's `tartan.cue` sets the project's image the same way. Groups have no image.
+The forge reads the file at the commit whose configuration it accepted, through the repository's code API, so it is as private as the repository. The image appears in the repository's header, its group's listing, the top level and the sidebar. Removing `image` brings back the tile. A cuenv project's own `tartan.cue` names the project's image the same way, relative to the project's directory; it appears on the project's card and in its header. Groups have no image.
+
+The file must end in `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp` or `.avif`, and the path may not start with `/`, hold a `.` or `..` segment, or be a URL; anything else refuses the configuration.
 
 ## Events
 
