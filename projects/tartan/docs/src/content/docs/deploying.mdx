@@ -136,7 +136,7 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 
 ## The forge's registry
 
-The gateway serves the read half of the OCI Distribution API at `/v2/`: manifests, blobs and tag lists, `GET` and `HEAD`. It is what `CUE_REGISTRY` points at, both for the forge and for people:
+The gateway serves the OCI Distribution API at `/v2/`. It holds two kinds of repository: CUE modules, whose name's first element has a dot (`tartan.rawkode.academy/issues`), and the images people push under a repository's path (see [Images](/images/)). For modules it serves the read half, manifests, blobs and tag lists, `GET` and `HEAD`. It is what `CUE_REGISTRY` points at, both for the forge and for people:
 
 ```sh
 export CUE_REGISTRY=forge.example.com
@@ -144,7 +144,7 @@ cue mod tidy
 cue export
 ```
 
-Every write answers 405: only the forge fills its registry. Modules hold schemas and extension packages, never repository data, so the registry needs no token.
+Every write to a module answers 405: only the forge fills them. Modules hold schemas and extension packages, never repository data, so reading them needs no token. `GET /v2/` itself answers 401 with a Basic challenge when no credential is sent, so that container clients log in; `cue` does not ask for it.
 
 The registry serves only the module versions `modules` lists: a version it holds but the deployment no longer lists answers 404, as an unknown one does. A blob, or a manifest asked for by digest, is served under a module's name only when a listed version of that module is or references it.
 

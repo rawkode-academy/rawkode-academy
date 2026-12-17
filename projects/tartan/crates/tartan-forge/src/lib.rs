@@ -53,6 +53,10 @@ pub use crate::actors::installations::{
 };
 #[cfg(feature = "legacy-org-seed")]
 pub use crate::actors::legacy::LegacySeed;
+pub use crate::actors::oci::{
+    ListOciTags, OCI_TAGS_MAX, OciBlobQuery, PutOciManifest, PutOciManifestReply, RecordOciBlob,
+    ResolveOciManifest,
+};
 pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 pub use crate::actors::repo::{
     DeleteRepo, Draft, OpenDraft, ReadDraft, RecordRefEvents, Repo, RepoImageQuery, RepoStatus,

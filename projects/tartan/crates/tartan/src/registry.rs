@@ -1,12 +1,21 @@
-//! The forge's CUE registry: the read half of the OCI Distribution API at `/v2/`, served from
-//! the object store, so `CUE_REGISTRY=<forge>` resolves the modules the forge makes available
-//! for the `cue` command and for the forge's own evaluations alike.
+//! The forge's OCI registry at `/v2/`, served from the object store. It holds two kinds of
+//! repository, told apart by their name's first element:
 //!
-//! CUE needs only `GET /v2/`, `GET`/`HEAD /v2/<name>/manifests/<reference>`,
-//! `GET`/`HEAD /v2/<name>/blobs/<digest>` and `GET /v2/<name>/tags/list`. The only writer is the
-//! forge's module sync ([`crate::sync`]), so every other method answers 405 and there are no
-//! upload sessions or garbage collection. Modules are public to anyone who can reach the
-//! gateway: they hold schemas and extension packages, never repository data.
+//! - **CUE modules** (`tartan.rawkode.academy/issues`: the first element has a dot, which a
+//!   tree slug never has). `CUE_REGISTRY=<forge>` resolves the modules the forge makes available
+//!   for the `cue` command and for the forge's own evaluations alike. CUE needs only
+//!   `GET`/`HEAD /v2/<name>/manifests/<reference>`, `GET`/`HEAD /v2/<name>/blobs/<digest>` and
+//!   `GET /v2/<name>/tags/list`. The only writer is the forge's module sync ([`crate::sync`]),
+//!   so every other method answers 405. Modules are public to anyone who can reach the gateway:
+//!   they hold schemas and extension packages, never repository data.
+//! - **Images** under a repository's path (`acme/api`, `acme/api/worker`), which people with
+//!   push rights on the repository push to and its readers pull from
+//!   ([`crate::registry_images`]).
+//!
+//! `GET /v2/` with no credential answers 401 with a Basic challenge, so Docker and other
+//! clients send the credential they were given at login (a Tartan access token as the
+//! password); with a valid one it answers 200. Resources are checked one by one, so anonymous
+//! pulls of modules and public images need no credential.
 //!
 //! The registry serves only the module versions the deployment lists ([`RegistryStore::list`]):
 //! a version dropped from the list stays in the store but is unknown here, so `cue` and the
@@ -15,9 +24,11 @@
 //!
 //! Layout under the store's `registry/` prefix:
 //!
-//! - `blobs/sha256/<hex>`: every blob, manifests included, by digest;
-//! - `manifests/<name>/<tag>`: each tagged manifest's bytes, so a tag listing is a directory
-//!   listing.
+//! - `blobs/sha256/<hex>`: every blob, manifests included, by digest, shared by modules and
+//!   images;
+//! - `manifests/<name>/<tag>`: each tagged module manifest's bytes, so a tag listing is a
+//!   directory listing (an image's tags are kept by its repository's actor);
+//! - `uploads/<id>`: a large blob upload in progress.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -39,15 +50,17 @@ use crate::GatewayState;
 
 /// The media type of a manifest that does not name its own.
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-/// The manifest media types the registry answers with.
-const MANIFEST_TYPES: [&str; 4] = [
+/// The manifest media types the registry answers with and accepts.
+pub(crate) const MANIFEST_TYPES: [&str; 4] = [
     OCI_MANIFEST,
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.v2+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
 ];
 /// The header that carries a manifest's or a blob's digest.
-const DIGEST_HEADER: &str = "docker-content-digest";
+pub(crate) const DIGEST_HEADER: &str = "docker-content-digest";
+/// How the registry asks for a credential: Basic, with a Tartan access token as the password.
+const CHALLENGE: &str = "Basic realm=\"Tartan\"";
 
 /// The registry's contents in the object store. Cloning is cheap.
 #[derive(Clone)]
@@ -58,6 +71,8 @@ pub struct RegistryStore {
     /// Each held manifest's digest and the digests of the blobs it references, by repository
     /// name and tag. A tag is never retagged, so an entry never changes.
     index: Arc<Mutex<ManifestIndexes>>,
+    /// Image blob uploads in progress, by session id.
+    pub(crate) uploads: crate::registry_images::Uploads,
 }
 
 /// [`ManifestIndex`]es by repository name and tag.
@@ -76,7 +91,7 @@ static NAME: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$").expect("valid regex"));
-static DIGEST: LazyLock<Regex> =
+pub(crate) static DIGEST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^sha256:[a-f0-9]{64}$").expect("valid regex"));
 
 /// Whether `name` is a valid OCI repository name.
@@ -101,6 +116,7 @@ impl RegistryStore {
             store,
             listed: Arc::default(),
             index: Arc::default(),
+            uploads: crate::registry_images::Uploads::default(),
         }
     }
 
@@ -120,6 +136,14 @@ impl RegistryStore {
                 .insert(version.to_owned());
         }
         *self.listed.write().unwrap_or_else(|e| e.into_inner()) = listed;
+    }
+
+    /// Whether `name` is a listed module.
+    pub(crate) fn is_listed(&self, name: &str) -> bool {
+        self.listed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(name)
     }
 
     /// The listed tags of repository `name`.
@@ -177,7 +201,7 @@ impl RegistryStore {
         Ok(false)
     }
 
-    fn blob_path(digest: &str) -> Option<Path> {
+    pub(crate) fn blob_path(digest: &str) -> Option<Path> {
         let hex = digest.strip_prefix("sha256:")?;
         DIGEST
             .is_match(digest)
@@ -285,19 +309,45 @@ pub(crate) fn routes() -> axum::Router<GatewayState> {
 }
 
 /// An OCI error response.
-struct RegistryError {
+#[derive(Debug)]
+pub(crate) struct RegistryError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    /// Whether the response asks for a credential.
+    challenge: bool,
 }
 
 impl RegistryError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
             message: message.into(),
+            challenge: false,
         }
+    }
+
+    /// 401, asking the client for a credential.
+    pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
+        Self {
+            challenge: true,
+            ..Self::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", message)
+        }
+    }
+
+    /// 403: the credential does not allow the request.
+    pub(crate) fn denied(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "DENIED", message)
+    }
+
+    /// 404 for a repository name the registry does not know.
+    pub(crate) fn name_unknown(name: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "NAME_UNKNOWN",
+            format!("repository {name} is not known"),
+        )
     }
 
     fn unsupported() -> Self {
@@ -305,6 +355,17 @@ impl RegistryError {
             StatusCode::METHOD_NOT_ALLOWED,
             "UNSUPPORTED",
             "this registry is read only",
+        )
+    }
+}
+
+impl From<crate::ApiError> for RegistryError {
+    fn from(error: crate::ApiError) -> Self {
+        tracing::error!(error = %error, "registry lookup failed");
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "temporarily unavailable",
         )
     }
 }
@@ -329,6 +390,12 @@ impl IntoResponse for RegistryError {
                 .headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         }
+        if self.challenge {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(CHALLENGE),
+            );
+        }
         response
     }
 }
@@ -341,8 +408,13 @@ fn read_only(method: &Method) -> Result<(), RegistryError> {
     }
 }
 
-async fn base(method: Method) -> Result<Response, RegistryError> {
+async fn base(
+    State(state): State<GatewayState>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response, RegistryError> {
     read_only(&method)?;
+    crate::registry_images::check_login(&state, &headers).await?;
     let mut response = axum::Json(json!({})).into_response();
     response.headers_mut().insert(
         "docker-distribution-api-version",
@@ -352,18 +424,38 @@ async fn base(method: Method) -> Result<Response, RegistryError> {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct TagPage {
-    n: Option<usize>,
-    last: Option<String>,
+pub(crate) struct TagPage {
+    pub(crate) n: Option<usize>,
+    pub(crate) last: Option<String>,
 }
 
 async fn resource(
     State(state): State<GatewayState>,
     method: Method,
     UrlPath(path): UrlPath<String>,
-    Query(page): Query<TagPage>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+    body: Body,
 ) -> Result<Response, RegistryError> {
+    let name = route(&path).map(|route| route.name());
+    if let Some(name) = name
+        && !is_module_name(name)
+        && !state.registry.is_listed(name)
+    {
+        check_name(name)?;
+        let request = crate::registry_images::Request {
+            method,
+            query,
+            headers,
+            body,
+        };
+        return crate::registry_images::serve(&state, route(&path).expect("routed"), request).await;
+    }
     read_only(&method)?;
+    let page = TagPage {
+        n: query.get("n").and_then(|n| n.parse().ok()),
+        last: query.get("last").cloned(),
+    };
     let registry = &state.registry;
     let head = method == Method::HEAD;
     match route(&path) {
@@ -379,6 +471,7 @@ async fn resource(
             check_name(name)?;
             blob(registry, name, digest, head).await
         }
+        Some(Route::Upload(..)) => Err(RegistryError::unsupported()),
         None => Err(RegistryError::new(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -389,20 +482,50 @@ async fn resource(
 
 /// A registry resource: what follows `/v2/`.
 #[derive(Debug, PartialEq, Eq)]
-enum Route<'a> {
+pub(crate) enum Route<'a> {
     /// `<name>/tags/list`.
     Tags(&'a str),
     /// `<name>/manifests/<reference>`.
     Manifest(&'a str, &'a str),
     /// `<name>/blobs/<digest>`.
     Blob(&'a str, &'a str),
+    /// `<name>/blobs/uploads/`, with the session id after it when there is one.
+    Upload(&'a str, Option<&'a str>),
+}
+
+impl<'a> Route<'a> {
+    /// The repository name the resource is in.
+    pub(crate) fn name(&self) -> &'a str {
+        match self {
+            Route::Tags(name)
+            | Route::Manifest(name, _)
+            | Route::Blob(name, _)
+            | Route::Upload(name, _) => name,
+        }
+    }
+}
+
+/// Whether `name` is a CUE module's: its first element has a dot, which a tree slug never has.
+pub(crate) fn is_module_name(name: &str) -> bool {
+    name.split('/')
+        .next()
+        .is_some_and(|first| first.contains('.'))
 }
 
 /// Reads a resource path from its end, so a repository name may have `manifests`, `blobs` or
 /// `tags` elements of its own: the last element is the reference, the one before it the kind.
-fn route(path: &str) -> Option<Route<'_>> {
+pub(crate) fn route(path: &str) -> Option<Route<'_>> {
     if let Some(name) = path.strip_suffix("/tags/list") {
         return Some(Route::Tags(name));
+    }
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    if let Some(name) = trimmed.strip_suffix("/blobs/uploads") {
+        return Some(Route::Upload(name, None));
+    }
+    if let Some((rest, id)) = trimmed.rsplit_once('/')
+        && let Some(name) = rest.strip_suffix("/blobs/uploads")
+    {
+        return Some(Route::Upload(name, Some(id)));
     }
     let (rest, reference) = path.rsplit_once('/')?;
     let (name, kind) = rest.rsplit_once('/')?;
@@ -413,7 +536,7 @@ fn route(path: &str) -> Option<Route<'_>> {
     }
 }
 
-fn check_name(name: &str) -> Result<(), RegistryError> {
+pub(crate) fn check_name(name: &str) -> Result<(), RegistryError> {
     if valid_name(name) {
         Ok(())
     } else {
@@ -438,12 +561,17 @@ async fn tags(
         .filter(|tag| listed.contains(tag))
         .collect();
     if all.is_empty() {
-        return Err(RegistryError::new(
-            StatusCode::NOT_FOUND,
-            "NAME_UNKNOWN",
-            format!("repository {name} is not known"),
-        ));
+        return Err(RegistryError::name_unknown(name));
     }
+    tag_list(name, all, page)
+}
+
+/// A page of `name`'s tags `all`, sorted, with a `Link` to the next page.
+pub(crate) fn tag_list(
+    name: &str,
+    all: Vec<String>,
+    page: TagPage,
+) -> Result<Response, RegistryError> {
     let after: Vec<String> = match &page.last {
         Some(last) => all.into_iter().filter(|tag| tag > last).collect(),
         None => all,
@@ -501,6 +629,15 @@ async fn manifest(
             format!("{reference:?} is neither a tag nor a digest"),
         ));
     };
+    manifest_response(bytes, &digest, head)
+}
+
+/// A manifest's bytes as a response, with its media type, digest and length.
+pub(crate) fn manifest_response(
+    bytes: Bytes,
+    digest: &str,
+    head: bool,
+) -> Result<Response, RegistryError> {
     // A manifest names its own media type, and the response says the same when it is an OCI or
     // Docker manifest type. The registry is served from the forge's browser origin, so any
     // other type (an upstream answering `text/html`, say) is served as an OCI manifest.
@@ -511,7 +648,7 @@ async fn manifest(
         .unwrap_or_else(|| OCI_MANIFEST.to_owned());
     let mut headers = HeaderMap::new();
     insert(&mut headers, header::CONTENT_TYPE.as_str(), &media_type);
-    insert(&mut headers, DIGEST_HEADER, &digest);
+    insert(&mut headers, DIGEST_HEADER, digest);
     insert(
         &mut headers,
         header::CONTENT_LENGTH.as_str(),
@@ -548,6 +685,22 @@ async fn blob(
     if !registry.serves(name, digest, false).await? {
         return Err(unknown());
     }
+    blob_response(registry, digest, head).await
+}
+
+/// Blob `digest` as a response, streamed from the object store.
+pub(crate) async fn blob_response(
+    registry: &RegistryStore,
+    digest: &str,
+    head: bool,
+) -> Result<Response, RegistryError> {
+    let unknown = || {
+        RegistryError::new(
+            StatusCode::NOT_FOUND,
+            "BLOB_UNKNOWN",
+            format!("blob {digest} is not known"),
+        )
+    };
     let size = registry.blob_size(digest).await?.ok_or_else(unknown)?;
     let mut headers = HeaderMap::new();
     insert(
@@ -573,7 +726,7 @@ async fn blob(
     Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
 }
 
-fn insert(headers: &mut HeaderMap, name: &str, value: &str) {
+pub(crate) fn insert(headers: &mut HeaderMap, name: &str, value: &str) {
     if let (Ok(name), Ok(value)) = (
         header::HeaderName::from_bytes(name.as_bytes()),
         HeaderValue::from_str(value),
@@ -653,8 +806,28 @@ mod tests {
             route("a/tags/manifests/list"),
             Some(Route::Manifest("a/tags", "list"))
         );
+        assert_eq!(
+            route("acme/api/blobs/uploads/"),
+            Some(Route::Upload("acme/api", None))
+        );
+        assert_eq!(
+            route("acme/api/blobs/uploads"),
+            Some(Route::Upload("acme/api", None))
+        );
+        assert_eq!(
+            route("acme/api/worker/blobs/uploads/0f3a"),
+            Some(Route::Upload("acme/api/worker", Some("0f3a")))
+        );
         assert_eq!(route("a/manifests"), None);
         assert_eq!(route("a/other/v1"), None);
+    }
+
+    #[test]
+    fn module_names_have_a_dot_in_their_first_element() {
+        assert!(is_module_name("tartan.rawkode.academy/issues"));
+        assert!(is_module_name("github.com/cuenv/cuenv"));
+        assert!(!is_module_name("acme/api"));
+        assert!(!is_module_name("acme/api.v2"));
     }
 
     #[tokio::test]

@@ -75,6 +75,8 @@ An extension installation receives the events matching its manifest's `subscribe
 | `repo.ready` | repo | the repository exists on the Git host |
 | `push.accepted` | repo | walgit committed a push |
 | `ref.updated` | repo | a ref changed in a push |
+| `registry.manifest.pushed` | repo | a new manifest was pushed to one of the repository's images (see [Images](/images/#events)) |
+| `registry.tag.updated` | repo | an image's tag was created or moved |
 | `ref.signatures.checked` | repo | a ref update's signatures were judged: every judged object with its status, whether the ref's signing rule covers it and whether it complies |
 | `ref.signature.violation` | repo | a ref update broke the signing rule covering it, with the problem (such as `<oid> is unsigned`) |
 | `placement.set` | forge | a placement changed |
