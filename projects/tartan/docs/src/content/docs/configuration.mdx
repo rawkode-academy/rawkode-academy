@@ -132,6 +132,20 @@ private: true
 
 The setting takes effect when the forge accepts the configuration. Private repositories disappear from public listings and direct API reads return 404. Git clients need a Tartan credential to fetch them. Removing `private` or setting it to `false` makes the repository public again. A refused configuration leaves the previous visibility in force. See [Deploying](/deploying/#owners-readers-and-participants) for the forge-wide access lists.
 
+## Repository image
+
+A repository shows its initial on a woven tile until its configuration sets `image`: the path of an image file committed in the repository, relative to the `tartan.cue` that names it.
+
+```cue
+package tartan
+
+image: "assets/logo.svg"
+```
+
+The forge reads the file at the commit whose configuration it accepted, through the repository's code API, so it is as private as the repository. The image appears in the repository's header, its group's listing, the top level and the sidebar. Removing `image` brings back the tile. A cuenv project's own `tartan.cue` names the project's image the same way, relative to the project's directory; it appears on the project's card and in its header. Groups have no image.
+
+The file must end in `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp` or `.avif`, and the path may not start with `/`, hold a `.` or `..` segment, or be a URL; anything else refuses the configuration.
+
 ## Events
 
 | Event | Source | When |

@@ -1917,6 +1917,8 @@ fn insert_nonempty(map: &mut BTreeMap<String, String>, key: &str, val: &str) {
 
 /// Imports a 1Password CSV export (`Title,Url,Username,Password,OTPAuth,...`).
 pub fn import_1password_csv(csv_data: &str) -> Result<ImportBatch> {
+    let limits = ImportLimits::default();
+    limits.check_metadata_len(csv_data.len(), "1Password CSV")?;
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(csv_data.as_bytes());
@@ -1930,6 +1932,7 @@ pub fn import_1password_csv(csv_data: &str) -> Result<ImportBatch> {
     let mut batch = ImportBatch::new(ImportSource::OnePasswordCsv);
     let mut seen_ids = BTreeSet::new();
     for (idx, record) in reader.records().enumerate() {
+        limits.check_entry_count(idx + 1, "1Password CSV rows")?;
         let row = record.map_err(|e| ImportError::malformed("1Password CSV row", e))?;
         let mut item = parse_1password_csv_row(idx, &headers, &row)?;
         let base_id = format!(

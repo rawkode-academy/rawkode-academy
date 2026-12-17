@@ -62,31 +62,198 @@ interface Colour {
   alpha: number;
 }
 
-/** Parses a computed `rgb()` / `rgba()` / `hsl()` / `hsla()` / `transparent` colour. */
+function parseAlpha(token: string | undefined): number | null {
+  if (token === undefined) return 1;
+  const trimmed = token.trim();
+  if (trimmed === "none") return 0;
+  const raw = trimmed.endsWith("%") ? Number.parseFloat(trimmed) / 100 : Number.parseFloat(trimmed);
+  if (Number.isNaN(raw)) return null;
+  return Math.min(1, Math.max(0, raw));
+}
+
+function parseComponent(token: string | undefined, unitScale: number, percentScale: number): number | null {
+  if (token === undefined) return null;
+  const trimmed = token.trim();
+  if (trimmed === "none") return 0;
+  const raw = trimmed.endsWith("%")
+    ? (Number.parseFloat(trimmed) * percentScale) / 100
+    : Number.parseFloat(trimmed) * unitScale;
+  return Number.isNaN(raw) ? null : raw;
+}
+
+function parseAngleDegrees(token: string | undefined): number | null {
+  if (token === undefined) return null;
+  const trimmed = token.trim();
+  if (trimmed === "none") return 0;
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i.exec(trimmed);
+  if (!match?.[1]) return null;
+  const n = Number.parseFloat(match[1]);
+  if (Number.isNaN(n)) return null;
+  switch ((match[2] ?? "deg").toLowerCase()) {
+    case "rad":
+      return (n * 180) / Math.PI;
+    case "grad":
+      return n * 0.9;
+    case "turn":
+      return n * 360;
+    default:
+      return n;
+  }
+}
+
+function linearToSrgb255(linear: number): number {
+  const clamped = Math.min(1, Math.max(0, linear));
+  const encoded =
+    clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+  return encoded * 255;
+}
+
+function oklabToSrgb(l: number, a: number, b: number, alpha: number): Colour {
+  const l_ = l + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = l - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = l - 0.0894841775 * a - 1.2914855480 * b;
+  const l3 = l_ * l_ * l_;
+  const m3 = m_ * m_ * m_;
+  const s3 = s_ * s_ * s_;
+  const rLin = +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+  const gLin = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+  const bLin = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+  return {
+    red: linearToSrgb255(rLin),
+    green: linearToSrgb255(gLin),
+    blue: linearToSrgb255(bLin),
+    alpha
+  };
+}
+
+/** Parses CSS hex, `transparent`, and CSS Color 3/4 functional colours. */
 function parseColour(colour: string | undefined): Colour | null {
   if (!colour) return null;
   const value = colour.trim().toLowerCase();
   if (value === "transparent") return { red: 0, green: 0, blue: 0, alpha: 0 };
-  const functional = /^(rgba?|hsla?)\((.*)\)$/.exec(value);
+  if (value === "black") return { red: 0, green: 0, blue: 0, alpha: 1 };
+  if (value === "white") return { red: 255, green: 255, blue: 255, alpha: 1 };
+
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/.exec(value);
+  if (hex?.[1]) {
+    const h = hex[1];
+    if (h.length === 3 || h.length === 4) {
+      const r = Number.parseInt(h[0]! + h[0]!, 16);
+      const g = Number.parseInt(h[1]! + h[1]!, 16);
+      const b = Number.parseInt(h[2]! + h[2]!, 16);
+      const alpha = h.length === 4 ? Number.parseInt(h[3]! + h[3]!, 16) / 255 : 1;
+      return { red: r, green: g, blue: b, alpha };
+    }
+    const r = Number.parseInt(h.slice(0, 2), 16);
+    const g = Number.parseInt(h.slice(2, 4), 16);
+    const b = Number.parseInt(h.slice(4, 6), 16);
+    const alpha = h.length === 8 ? Number.parseInt(h.slice(6, 8), 16) / 255 : 1;
+    return { red: r, green: g, blue: b, alpha };
+  }
+
+  const functional = /^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\((.*)\)$/.exec(value);
   if (!functional?.[2]) return null;
-  const parts = functional[2].split(/\s*[,/]\s*|\s+/).filter(Boolean);
-  if (parts.length < 3) return null;
-  const alphaText = parts[3];
-  const alpha =
-    alphaText === undefined
-      ? 1
-      : alphaText.endsWith("%")
-        ? Number.parseFloat(alphaText) / 100
-        : Number.parseFloat(alphaText);
-  if (Number.isNaN(alpha)) return null;
-  if (functional[1]!.startsWith("hsl")) {
-    // Only the alpha of an hsl() colour is used.
+  const fn = functional[1]!;
+  const inner = functional[2].trim();
+  const slashSplit = inner.split(/\s*\/\s*/);
+  if (slashSplit.length > 2) return null;
+  const channelPart = slashSplit[0]?.trim() ?? "";
+  let tokens = channelPart.split(/\s*,\s*|\s+/).filter(Boolean);
+  let alphaToken = slashSplit.length === 2 ? slashSplit[1] : undefined;
+  if (slashSplit.length === 1 && (fn === "rgb" || fn === "rgba" || fn === "hsl" || fn === "hsla") && tokens.length === 4) {
+    alphaToken = tokens[3];
+    tokens = tokens.slice(0, 3);
+  }
+  const alpha = parseAlpha(alphaToken);
+  if (alpha === null) return null;
+
+  if (fn === "rgb" || fn === "rgba") {
+    if (tokens.length !== 3) return null;
+    const red = parseComponent(tokens[0], 1, 255);
+    const green = parseComponent(tokens[1], 1, 255);
+    const blue = parseComponent(tokens[2], 1, 255);
+    if (red === null || green === null || blue === null) return null;
+    return { red, green, blue, alpha };
+  }
+
+  if (fn === "hsl" || fn === "hsla" || fn === "hwb") {
+    if (tokens.length !== 3) return null;
+    if (parseAngleDegrees(tokens[0]) === null) return null;
+    if (parseComponent(tokens[1], 1, 100) === null || parseComponent(tokens[2], 1, 100) === null) {
+      return null;
+    }
     return { red: Number.NaN, green: Number.NaN, blue: Number.NaN, alpha };
   }
-  const [red, green, blue] = parts.slice(0, 3).map((part) =>
-    part.endsWith("%") ? (Number.parseFloat(part) * 255) / 100 : Number.parseFloat(part)
-  ) as [number, number, number];
-  return { red, green, blue, alpha };
+
+  if (fn === "oklab") {
+    if (tokens.length !== 3) return null;
+    const l = parseComponent(tokens[0], 1, 1);
+    const a = parseComponent(tokens[1], 1, 0.4);
+    const b = parseComponent(tokens[2], 1, 0.4);
+    if (l === null || a === null || b === null) return null;
+    return oklabToSrgb(l, a, b, alpha);
+  }
+
+  if (fn === "oklch") {
+    if (tokens.length !== 3) return null;
+    const l = parseComponent(tokens[0], 1, 1);
+    const c = parseComponent(tokens[1], 1, 0.4);
+    const hDeg = parseAngleDegrees(tokens[2]);
+    if (l === null || c === null || hDeg === null) return null;
+    const hRad = (hDeg * Math.PI) / 180;
+    return oklabToSrgb(l, c * Math.cos(hRad), c * Math.sin(hRad), alpha);
+  }
+
+  if (fn === "lab" || fn === "lch") {
+    if (tokens.length !== 3) return null;
+    if (
+      parseComponent(tokens[0], 1, 100) === null ||
+      parseComponent(tokens[1], 1, 125) === null ||
+      (fn === "lch" ? parseAngleDegrees(tokens[2]) : parseComponent(tokens[2], 1, 125)) === null
+    ) {
+      return null;
+    }
+    return { red: Number.NaN, green: Number.NaN, blue: Number.NaN, alpha };
+  }
+
+  if (fn === "color") {
+    if (tokens.length !== 4) return null;
+    const space = tokens[0]!;
+    const c1 = parseComponent(tokens[1], 1, 1);
+    const c2 = parseComponent(tokens[2], 1, 1);
+    const c3 = parseComponent(tokens[3], 1, 1);
+    if (c1 === null || c2 === null || c3 === null) return null;
+    if (space === "srgb") {
+      return {
+        red: Math.min(255, Math.max(0, c1 * 255)),
+        green: Math.min(255, Math.max(0, c2 * 255)),
+        blue: Math.min(255, Math.max(0, c3 * 255)),
+        alpha
+      };
+    }
+    if (space === "srgb-linear") {
+      return {
+        red: linearToSrgb255(c1),
+        green: linearToSrgb255(c2),
+        blue: linearToSrgb255(c3),
+        alpha
+      };
+    }
+    if (
+      space === "display-p3" ||
+      space === "a98-rgb" ||
+      space === "prophoto-rgb" ||
+      space === "rec2020" ||
+      space === "xyz" ||
+      space === "xyz-d50" ||
+      space === "xyz-d65"
+    ) {
+      return { red: Number.NaN, green: Number.NaN, blue: Number.NaN, alpha };
+    }
+    return null;
+  }
+
+  return null;
 }
 
 /** The first opaque background colour behind `el`, if any. */
@@ -114,11 +281,18 @@ function pixels(value: string | undefined): number | null {
  * its background, not too small, and not pushed out of the box by text-indent.
  */
 function showsReadableText(el: Element, style: CSSStyleDeclaration, view: Window, width: number): boolean {
-  const text = parseColour(style.getPropertyValue("-webkit-text-fill-color") || style.color);
-  if (text) {
-    if (text.alpha < MINIMUM_TEXT_ALPHA) return false;
+  const rawColour = (style.getPropertyValue("-webkit-text-fill-color") || style.color || "").trim();
+  const normalizedColour = rawColour.toLowerCase();
+  if (
+    normalizedColour &&
+    normalizedColour !== "initial" &&
+    normalizedColour !== "canvastext" &&
+    normalizedColour !== "fieldtext"
+  ) {
+    const text = parseColour(normalizedColour);
+    if (!text || text.alpha < MINIMUM_TEXT_ALPHA) return false;
     const background = backgroundBehind(el, view);
-    if (background && !Number.isNaN(text.red)) {
+    if (background && !Number.isNaN(text.red) && !Number.isNaN(background.red)) {
       const distance = Math.max(
         Math.abs(text.red - background.red),
         Math.abs(text.green - background.green),

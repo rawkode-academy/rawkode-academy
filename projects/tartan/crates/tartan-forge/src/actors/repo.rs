@@ -80,6 +80,10 @@ const SCHEMA: &str = "
         id INTEGER PRIMARY KEY CHECK (id = 1),
         private INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS repo_image (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        url TEXT
+    );
     CREATE TABLE IF NOT EXISTS config_head (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         sha TEXT NOT NULL,
@@ -105,6 +109,18 @@ pub struct RepoStatus {
     /// The open issues of the repository's installations.
     #[serde(default)]
     pub open_issues: u64,
+    /// The image file the applied configuration names.
+    #[serde(default)]
+    pub image: Option<RepoImage>,
+}
+
+/// An image file in the repository: its path from the repository's root, at a commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoImage {
+    /// The file's path from the repository's root.
+    pub path: String,
+    /// The commit to read it at: the configuration's.
+    pub sha: String,
 }
 
 /// Where a repository is: in the tree, and on the Git host.
@@ -208,6 +224,16 @@ impl Action for RepoStatusQuery {
     const NAME: &'static str = "status";
 }
 
+/// The image file the latest applied repository configuration names, if any.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RepoImageQuery {}
+
+impl Action for RepoImageQuery {
+    type Output = Option<RepoImage>;
+
+    const NAME: &'static str = "image";
+}
+
 crate::actors::action_set!(
     RepoActions = [
         Init,
@@ -216,6 +242,7 @@ crate::actors::action_set!(
         OpenDraft,
         ReadDraft,
         RepoStatusQuery,
+        RepoImageQuery,
         InstallationQuery,
         ListInstallations,
         ListProjects,
@@ -254,9 +281,10 @@ impl Actor for Repo {
         installations::migrate(ctx.sql()).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), PROJECTS_SCHEMA).await?;
-        for column in ["display_name", "group_name"] {
+        for column in ["display_name", "group_name", "image"] {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
         }
+        crate::actors::add_column(ctx.sql(), "repo_image", "sha", "TEXT").await?;
         for column in ["checked_sha", "report"] {
             crate::actors::add_column(ctx.sql(), "project_discovery", column, "TEXT").await?;
         }
@@ -700,6 +728,21 @@ impl Handler<Destroy> for Repo {
 }
 
 impl Repo {
+    /// The image file of the applied configuration, if it names one.
+    async fn image(&self, ctx: &Ctx<Self>) -> Result<Option<RepoImage>> {
+        let stored = ctx
+            .sql()
+            .query("SELECT url, sha FROM repo_image WHERE id = 1", None)
+            .await?;
+        let Some(row) = stored.rows.first() else {
+            return Ok(None);
+        };
+        let path = crate::sql::optional_text(row, 0)?;
+        let sha = crate::sql::optional_text(row, 1)?;
+        // Before images were paths, `url` held an absolute URL and no commit.
+        Ok(path.zip(sha).map(|(path, sha)| RepoImage { path, sha }))
+    }
+
     async fn is_private(&self, ctx: &Ctx<Self>, node: &RepoNode) -> Result<bool> {
         let visibility = ctx
             .sql()
@@ -739,6 +782,16 @@ impl Repo {
     }
 }
 
+impl Handler<RepoImageQuery> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: RepoImageQuery,
+    ) -> Result<Option<RepoImage>> {
+        self.image(&ctx).await
+    }
+}
+
 impl Handler<RepoStatusQuery> for Repo {
     async fn handle(
         self: Arc<Self>,
@@ -754,6 +807,7 @@ impl Handler<RepoStatusQuery> for Repo {
             path: node.path,
             pool: ctx.inner().client_pool_name().map(str::to_owned),
             open_issues: rollup::total(ctx.sql()).await?.count,
+            image: self.image(&ctx).await?,
         })
     }
 }
@@ -935,6 +989,7 @@ impl Repo {
                 &available,
                 config.signing.as_ref(),
                 config.private,
+                config.image.as_deref(),
             )
             .await?;
             if applied && !signers.is_empty() {

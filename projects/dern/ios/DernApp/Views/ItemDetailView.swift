@@ -327,15 +327,17 @@ struct ItemDetailView: View {
         .sheet(isPresented: $showingShare) {
             ShareTargetSheet(
                 title: "Share \(detail.name)",
-                roles: ["reader", "writer"]
-            ) { account, role, expiresIn in
+                roles: ["reader", "writer"],
+                unlockMethod: model.unlockMethod
+            ) { account, role, expiresIn, passphrase in
                 Task {
                     await model.startShareItem(
                         vault: vault,
                         itemName: detail.name,
                         accountHandleOrDid: account,
                         role: role,
-                        expiresIn: expiresIn
+                        expiresIn: expiresIn,
+                        reauthPassphrase: passphrase
                     )
                 }
             }

@@ -46,6 +46,10 @@ A repository's resources follow its path after `/-/`, which no path contains bec
 | `GET …/-/activity[?before=<seq>&n=<count>]` | its event log, newest first, `{ events, more }` (see [Events](/events/#activity)) |
 | `GET …/-/code/<rest>` | its files, history and diffs, read from the Git host: `refs`, `tree/…`, `blob/…`, `commits`, `commit/<rev>`, and from the forge `revisions/<change id>` and `search/<sha>?q=` |
 
+## Images
+
+A node and every listing of it carry its `image` when it has one; without it, the web shows its initial on a woven tile. Images are configuration, files committed in the repository and named in CUE, never set through the web or the API: a repository's is `image` in its applied [configuration](/configuration/#repository-image), and a cuenv project's (in `-/projects`) is `image` in the project's own `tartan.cue`. `image` is where to read the file: `/-/api/tree/<repo path>/-/code/blob/<commit>/<path>?raw`, served with its image type. Groups have no image.
+
 ## Deleting
 
 `DELETE /-/api/tree/<path>`, `tt repo delete <path>` or the **Delete** button on a repository (and on an empty group) removes the node. It cannot be undone:

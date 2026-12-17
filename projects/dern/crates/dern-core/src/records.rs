@@ -199,6 +199,11 @@ pub struct DeviceRecord {
     /// own key. Absent when the root key signed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<DeviceId>,
+    /// Root verifying key this vouched certificate is bound to, so a
+    /// pre-rotation vouched certificate cannot verify under a rotated root.
+    /// Absent on root-signed certificates and legacy vouched certificates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_key: Option<Bytes>,
     /// Signature by the root key, or by the issuer's device key.
     pub sig: Bytes,
 }
@@ -209,10 +214,10 @@ impl DeviceRecord {
     /// before devices could vouch.
     #[must_use]
     pub fn transcript(&self, did: &str) -> Transcript {
-        let mut t = Transcript::new(if self.issuer.is_some() {
-            "dern/v1/device-vouched"
-        } else {
-            "dern/v1/device"
+        let mut t = Transcript::new(match (&self.issuer, &self.root_key) {
+            (Some(_), Some(_)) => "dern/v2/device-vouched",
+            (Some(_), None) => "dern/v1/device-vouched",
+            (None, _) => "dern/v1/device",
         });
         t.append_str("did", did)
             .append_str("deviceId", &self.device_id.0)
@@ -223,6 +228,9 @@ impl DeviceRecord {
             .append_u64("createdAt", self.created_at);
         if let Some(issuer) = &self.issuer {
             t.append_str("issuer", &issuer.0);
+        }
+        if let Some(root_key) = &self.root_key {
+            t.append("rootKey", root_key.as_slice());
         }
         t
     }

@@ -7,6 +7,7 @@ import { nodeLocation } from "../lib/paths.ts";
 import { treeNav } from "../lib/tree-nav.ts";
 import type { TreeChild } from "../lib/types.ts";
 import Icon from "./ui/Icon.vue";
+import Avatar from "./ds/Avatar.vue";
 
 defineOptions({ name: "TreeNavItem" });
 const props = defineProps<{ node: TreeChild; active: string; depth: number }>();
@@ -76,7 +77,8 @@ const styles = {
 				:title="props.node.path"
 				:data-testid="`tree-link-${props.node.path}`"
 			>
-				<Icon :name="group ? 'org' : 'repo'" :size="14" :class="styles.icon" />
+				<Avatar v-if="props.node.image" :name="props.node.slug" :src="props.node.image" shape="square" size="xs" />
+				<Icon v-else :name="group ? 'org' : 'repo'" :size="14" :class="styles.icon" />
 				<span :class="styles.name">{{ props.node.slug }}</span>
 			</RouterLink>
 		</div>

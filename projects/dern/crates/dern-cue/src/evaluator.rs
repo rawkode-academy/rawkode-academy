@@ -135,9 +135,27 @@ pub fn redact_secrets(message: &str, items: &BTreeMap<String, ItemData>) -> Stri
             if val.is_empty() {
                 continue;
             }
-            // Always scrub quoted literal forms, even for short (<4 char) values.
+            // Always scrub quoted literal forms and CUE/JSON inner escapes, even for short values.
             needles.push(format!("\"{val}\""));
-            needles.push((*cue_string(val)).clone());
+            let cue_quoted = cue_string(val);
+            needles.push((*cue_quoted).clone());
+            if let Some(inner) = cue_quoted
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                && inner.len() >= 4
+            {
+                needles.push(inner.to_owned());
+            }
+            if let Ok(json_quoted) = serde_json::to_string(val) {
+                if let Some(inner) = json_quoted
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    && inner.len() >= 4
+                {
+                    needles.push(inner.to_owned());
+                }
+                needles.push(json_quoted);
+            }
             // For values >= 4 chars, scrub raw occurrences and multiline lines.
             if val.len() >= 4 {
                 needles.push(val.clone());
@@ -149,6 +167,13 @@ pub fn redact_secrets(message: &str, items: &BTreeMap<String, ItemData>) -> Stri
                     let l = line.trim();
                     if l.len() >= 4 {
                         needles.push(l.to_owned());
+                        let cue_l = cue_string(l);
+                        if let Some(inner) =
+                            cue_l.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                            && inner.len() >= 4
+                        {
+                            needles.push(inner.to_owned());
+                        }
                     }
                 }
             }
@@ -1051,5 +1076,22 @@ mod tests {
         assert_eq!(evaluated.items["svc"]["apiToken"], "tok_live_123");
         let serialized = serde_json::to_string(&evaluated.items).unwrap();
         assert!(!serialized.contains("@dern"));
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_escaped_and_multiline_secrets() {
+        let pt = item(
+            "#Login",
+            &[
+                ("password", "line1\nsecret-two\n\"quoted\"\\x"),
+                ("token", "note-\"secret\"\\trail"),
+            ],
+        );
+        let items = BTreeMap::from([("github".to_owned(), pt)]);
+        let raw = r#"error evaluating items.github.password: "line1\nsecret-two\n\"quoted\"\\x" and "note-\"secret\"\\trail""#;
+        let redacted = redact_secrets(raw, &items);
+        assert!(!redacted.contains("secret-two"));
+        assert!(!redacted.contains("quoted"));
+        assert!(!redacted.contains("trail"));
     }
 }

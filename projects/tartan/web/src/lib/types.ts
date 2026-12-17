@@ -9,6 +9,8 @@ export interface TreeChild {
 	kind: "group" | "repo";
 	slug: string;
 	path: string;
+	/** A repository's image URL, from its applied tartan.cue. */
+	image?: string;
 	/** A repository's clone URL. */
 	clone_url?: string;
 	/** Open issues in the node and below it. */
@@ -25,6 +27,8 @@ export interface TreeRepo {
 	pool: string | null;
 	clone_url: string;
 	git_location: string;
+	/** Optional configured repository image URL. */
+	image?: string;
 	hosted_in?: string | null;
 }
 
@@ -77,6 +81,8 @@ export interface RepoInfo {
 /** A repository and where its actor runs (`GET /-/api/tree/{org}/{repo}`). */
 export interface RepoView extends RepoInfo {
 	hosted_in: string | null;
+	/** The image URL the repository's applied configuration sets. */
+	image?: string;
 }
 
 /** An extension installed on a repository by its committed CUE configuration. */
@@ -130,6 +136,8 @@ export interface ProjectInfo {
 	open_issues?: number;
 	displayName?: string;
 	group?: string;
+	/** The image URL its tartan.cue sets. */
+	image?: string;
 	/** Its cuenv name, which addresses it. */
 	name: string;
 	/** Its directory, relative to the repository root; empty for the root. */

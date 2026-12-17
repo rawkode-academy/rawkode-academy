@@ -4,6 +4,8 @@ import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportSourceFormat
 import academy.rawkode.dern.data.BoundedBytes
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.DocumentIo
+import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -195,5 +197,19 @@ class ImportViewModelTest {
 
         assertNull(viewModel.state.value.selection)
         assertTrue(file.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun oversizedPastedTextIsRefusedAndWiped() {
+        val raw = CharArray(DocumentIo.MAXIMUM_DOCUMENT_BYTES + 1) { 'a' }
+        val pasted = SecretInput.adopt(raw)
+
+        viewModel.usePastedText(pasted)
+
+        assertTrue(pasted.isWiped)
+        assertTrue(raw.all { it == '\u0000' })
+        assertFalse(viewModel.holdsData)
+        assertNull(viewModel.state.value.selection)
+        assertNotNull(viewModel.state.value.errorMessage)
     }
 }

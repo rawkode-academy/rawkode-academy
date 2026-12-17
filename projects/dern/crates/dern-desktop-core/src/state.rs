@@ -1137,6 +1137,28 @@ impl ApprovalCoordinator {
             .count()
     }
 
+    /// Denies every still-pending authorization request and wakes any waiters
+    /// with `false` (called on lock / teardown).
+    pub fn cancel_all_pending(&self) {
+        let mut guard = self.inner.lock().expect("lock");
+        let mut pending_ids = Vec::new();
+        for req in &mut guard.requests {
+            if req.status == "pending" {
+                "denied".clone_into(&mut req.status);
+                pending_ids.push(req.id.clone());
+            }
+        }
+        for id in pending_ids {
+            if let Some(tx) = guard.waiters.remove(&id) {
+                let _ = tx.send(false);
+            }
+        }
+        let waiters = std::mem::take(&mut guard.waiters);
+        for (_, tx) in waiters {
+            let _ = tx.send(false);
+        }
+    }
+
     /// Resolves a pending request by ID, waking any waiting caller.
     pub fn resolve(
         &self,
@@ -1255,6 +1277,20 @@ pub fn redact_evaluated_value(
     secret_values: &BTreeSet<String>,
     kind: &str,
 ) -> serde_json::Value {
+    redact_evaluated_value_with_specs(value, secret_values, kind, &BTreeSet::new(), true)
+}
+
+/// Redacts secret fields and secret substrings inside evaluated CUE JSON
+/// values using declared secret field names and `open` type semantics from
+/// [`VaultConfig`].
+#[must_use]
+pub fn redact_evaluated_value_with_specs(
+    value: &serde_json::Value,
+    secret_values: &BTreeSet<String>,
+    kind: &str,
+    declared_secrets: &BTreeSet<String>,
+    open_type: bool,
+) -> serde_json::Value {
     match value {
         serde_json::Value::String(s) => {
             let mut out = s.clone();
@@ -1269,23 +1305,53 @@ pub fn redact_evaluated_value(
         }
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.iter()
-                .map(|elem| redact_evaluated_value(elem, secret_values, kind))
+                .map(|elem| {
+                    redact_evaluated_value_with_specs(
+                        elem,
+                        secret_values,
+                        kind,
+                        declared_secrets,
+                        open_type,
+                    )
+                })
                 .collect(),
         ),
         serde_json::Value::Object(map) => {
             let mut next = serde_json::Map::new();
             for (k, v) in map {
-                if is_secret_field_key(kind, k)
-                    && let serde_json::Value::String(s) = v
-                    && !s.is_empty()
-                {
+                let spec = if declared_secrets.contains(k.as_str()) {
+                    FieldSpecification::Declared {
+                        secret: true,
+                        derived: false,
+                    }
+                } else if open_type {
+                    FieldSpecification::Open
+                } else {
+                    FieldSpecification::Unknown
+                };
+                let is_sec = fields::is_secret_field(kind, k, spec) || is_secret_field_key(kind, k);
+                let has_content = match v {
+                    serde_json::Value::Null => false,
+                    serde_json::Value::String(s) => !s.is_empty(),
+                    _ => true,
+                };
+                if is_sec && has_content {
                     next.insert(
                         k.clone(),
                         serde_json::Value::String("••••••••••••".to_owned()),
                     );
                     continue;
                 }
-                next.insert(k.clone(), redact_evaluated_value(v, secret_values, kind));
+                next.insert(
+                    k.clone(),
+                    redact_evaluated_value_with_specs(
+                        v,
+                        secret_values,
+                        kind,
+                        declared_secrets,
+                        open_type,
+                    ),
+                );
             }
             serde_json::Value::Object(next)
         }

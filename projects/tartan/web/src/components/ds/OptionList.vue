@@ -46,7 +46,7 @@ const create = () => {
 };
 const local = {
 	search: css({ display: "flex", alignItems: "center", gap: "2", px: "3", h: "10", borderBottomWidth: "1px", borderColor: "border.default", color: "fg.subtle" }),
-	list: css({ p: "1", maxH: "18rem", overflowY: "auto", outline: "none" }),
+	list: css({ p: "1", maxH: "min(22rem, 60vh)", overflowY: "auto", outline: "none" }),
 };
 </script>
 

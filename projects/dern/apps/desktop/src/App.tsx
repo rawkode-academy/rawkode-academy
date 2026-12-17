@@ -222,6 +222,8 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
     setSelectedItem(null);
     setAllItems([]);
     setSpotlightItems([]);
+    setApprovals([]);
+    setMode((prev) => (prev === 'authHost' ? 'vaults' : prev));
     setClipboard((prev) => ({ active: false, remainingSecs: 0, generation: prev.generation }));
     setIdleRemaining(null);
   }, []);
@@ -927,14 +929,14 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
             initialVault={selectedVault ?? vaults[0]?.vault ?? ''}
             onGetDeviceTree={() => api.getDeviceTree()}
             onRevokeDevice={(id, auth) => api.revokeDevice(id, auth)}
-            onStartPairingSponsor={(t, auth) => api.startPairingSponsor(t, auth)}
+            onStartPairingSponsor={(t, auth, reauth) => api.startPairingSponsor(t, auth, reauth)}
             onStartPairingJoiner={(name, kind, t) => api.startPairingJoiner(name, kind, t)}
             onPairingStatus={(sid) => api.pairingStatus(sid)}
             onRespondPairing={(sid, ok) => api.respondPairing(sid, ok)}
             onListMembers={(v) => api.listMembers(v)}
             onCheckAccount={(h) => api.checkAccount(h)}
-            onConfirmAccount={(d, fp) => api.confirmAccount(d, fp)}
-            onShareVault={(v, d, r, ttl) => api.shareVault(v, d, r, ttl)}
+            onConfirmAccount={(d, fp, reauth) => api.confirmAccount(d, fp, reauth)}
+            onShareVault={(v, d, r, ttl, reauth) => api.shareVault(v, d, r, ttl, reauth)}
             onUnshareVault={(v, d) => api.unshareVault(v, d)}
             onSweepVault={(v) => api.sweepVault(v)}
             onRotateVault={(v) => api.rotateVault(v)}

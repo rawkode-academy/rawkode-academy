@@ -5,9 +5,9 @@
 // ghcr.io/waddle-social/waddle/chat-lib. This pulls it into vendor/waddle-chat/
 // (imported by astro.config.mjs until the package is on npm), builds the Astro
 // site with Waddle's integration and deploys dist/ as a Cloudflare Worker with
-// static assets. Nothing of Waddle is cloned or built here.
+// static assets (cloudflare.config.ts). Nothing of Waddle is cloned or built here.
 //
-// Usage: bun deploy.ts [--build-only | wrangler deploy flags, e.g. --dry-run]
+// Usage: bun deploy.ts [--build-only | cf deploy flags, e.g. --dry-run]
 //
 // WADDLE_CHAT_LIB selects the build: an OCI reference (default
 // ghcr.io/waddle-social/waddle/chat-lib:main) or a local chat-lib.tar.gz.
@@ -42,7 +42,10 @@ try {
 	}
 
 	if (!buildOnly) {
-		const deploy = Bun.spawn(["bun", "x", "wrangler", "deploy", ...args], {
+		// An assets-only deploy of dist/ (cf has no Astro adapter output to read here); the
+		// worker name, domain and observability come from cloudflare.config.ts.
+		// --no-provision: deploys never create resources; this site has none to create.
+		const deploy = Bun.spawn(["bun", "x", "cf", "deploy", "dist", "--no-provision", ...args], {
 			cwd: project,
 			stdio: ["inherit", "inherit", "inherit"],
 		});

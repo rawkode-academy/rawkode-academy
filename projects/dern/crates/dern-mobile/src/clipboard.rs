@@ -250,10 +250,10 @@ impl DernClient {
             .find(|candidate| candidate.key == field)
             .ok_or_else(|| DernError::new(format!("the item has no field {field:?}")))?;
         let value = Zeroizing::new(value);
-        let declared_secret = self
-            .declared_secret(&detail.vault, &detail.kind, &key)
+        let spec = self
+            .declared_specification(&detail.vault, &detail.kind, &key, derived)
             .await;
-        let kind = field_copy_kind(&detail.kind, &key, derived, declared_secret);
+        let kind = field_copy_kind_spec(&detail.kind, &key, spec);
         self.copy(kind, value, Some(generation)).await
     }
 
@@ -504,17 +504,48 @@ impl DernClient {
     /// trip. `None` when the vault's types are read but do not declare this
     /// type or field. When the types cannot be read, `Some(true)`: a failed
     /// lookup never lets the key allowlist make a declared secret public.
-    async fn declared_secret(&self, vault: &str, kind: &str, key: &str) -> Option<bool> {
+    async fn declared_specification(
+        &self,
+        vault: &str,
+        kind: &str,
+        key: &str,
+        derived: bool,
+    ) -> FieldSpecification {
         let Some(view) = self.cached_view(vault).await else {
-            return Some(true);
+            return FieldSpecification::Declared {
+                secret: true,
+                derived,
+            };
         };
-        types_of(&view)
-            .into_iter()
-            .find(|info| info.kind == kind)?
+        let Some(info) = types_of(&view).into_iter().find(|info| info.kind == kind) else {
+            return if derived {
+                FieldSpecification::Declared {
+                    secret: false,
+                    derived: true,
+                }
+            } else {
+                FieldSpecification::Unknown
+            };
+        };
+        if info.open {
+            return FieldSpecification::Open;
+        }
+        let declared_secret = info
             .fields
             .into_iter()
             .find(|spec| spec.key == key)
-            .map(|spec| spec.secret)
+            .map(|spec| spec.secret);
+        match (derived, declared_secret) {
+            (true, secret) => FieldSpecification::Declared {
+                secret: secret.unwrap_or(false),
+                derived: true,
+            },
+            (false, Some(secret)) => FieldSpecification::Declared {
+                secret,
+                derived: false,
+            },
+            (false, None) => FieldSpecification::Unknown,
+        }
     }
 
     /// Whether the field `key` of an item of type `kind` in `vault` is
@@ -526,8 +557,8 @@ impl DernClient {
         key: &str,
         derived: bool,
     ) -> bool {
-        let declared_secret = self.declared_secret(vault, kind, key).await;
-        field_copy_kind(kind, key, derived, declared_secret) == ClipboardKind::SecretField
+        let spec = self.declared_specification(vault, kind, key, derived).await;
+        field_copy_kind_spec(kind, key, spec) == ClipboardKind::SecretField
     }
 
     /// The copy of `vault` this device holds, or `None` when it holds none
@@ -546,6 +577,18 @@ fn sink_failed(error: &ClipboardSinkError) -> DernError {
 /// What kind of copy the field `key` of an item of type `kind` is.
 /// `declared_secret` is whether the type marks it secret, when the type
 /// declares it.
+fn field_copy_kind_spec(kind: &str, key: &str, specification: FieldSpecification) -> ClipboardKind {
+    if is_secret_field(kind, key, specification) {
+        ClipboardKind::SecretField
+    } else {
+        ClipboardKind::PublicField
+    }
+}
+
+/// What kind of copy the field `key` of an item of type `kind` is.
+/// `declared_secret` is whether the type marks it secret, when the type
+/// declares it.
+#[cfg_attr(not(test), allow(dead_code))] // Test helper preserving the legacy matrix signature.
 fn field_copy_kind(
     kind: &str,
     key: &str,
@@ -563,11 +606,7 @@ fn field_copy_kind(
         },
         (false, None) => FieldSpecification::Unknown,
     };
-    if is_secret_field(kind, key, specification) {
-        ClipboardKind::SecretField
-    } else {
-        ClipboardKind::PublicField
-    }
+    field_copy_kind_spec(kind, key, specification)
 }
 
 /// Seconds until `record` is due at `now`, 0 once it is.
@@ -1582,21 +1621,41 @@ mod tests {
         // A vault this device holds: the core #Login type declares
         // `username` public.
         assert_eq!(
-            client.declared_secret(&vault, "#Login", "username").await,
-            Some(false)
+            client
+                .declared_specification(&vault, "#Login", "username", false)
+                .await,
+            FieldSpecification::Declared {
+                secret: false,
+                derived: false,
+            }
+        );
+        // Open types classify even allowlisted keys like `username` as secret.
+        assert_eq!(
+            field_copy_kind_spec("#CustomEnv", "username", FieldSpecification::Open),
+            ClipboardKind::SecretField
         );
         // A vault it holds no copy of, or no unlocked engine: secret.
         let (space, _) = vault.rsplit_once('/').unwrap();
         let unknown = format!("{space}/elsewhere");
         assert_ne!(unknown, vault);
         assert_eq!(
-            client.declared_secret(&unknown, "#Login", "username").await,
-            Some(true)
+            client
+                .declared_specification(&unknown, "#Login", "username", false)
+                .await,
+            FieldSpecification::Declared {
+                secret: true,
+                derived: false,
+            }
         );
         client.lock().await;
         assert_eq!(
-            client.declared_secret(&vault, "#Login", "username").await,
-            Some(true)
+            client
+                .declared_specification(&vault, "#Login", "username", false)
+                .await,
+            FieldSpecification::Declared {
+                secret: true,
+                derived: false,
+            }
         );
     }
 }

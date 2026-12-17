@@ -376,8 +376,9 @@ pub mod tauri_commands {
         state: State<'_, AppState>,
         ticket: Option<String>,
         root_auth: Option<RootAuthInput>,
+        reauth: Option<ReauthInput>,
     ) -> std::result::Result<PairingSessionView, String> {
-        dispatch_start_pairing_sponsor(&state.backend, ticket, root_auth)
+        dispatch_start_pairing_sponsor(&state.backend, ticket, root_auth, reauth)
             .await
             .map(PairingSessionView::from)
     }
@@ -436,8 +437,9 @@ pub mod tauri_commands {
         state: State<'_, AppState>,
         did: String,
         fingerprint: String,
+        reauth: ReauthInput,
     ) -> std::result::Result<AccountCheckDto, String> {
-        dispatch_confirm_account(&state.backend, did, fingerprint).await
+        dispatch_confirm_account(&state.backend, did, fingerprint, reauth).await
     }
 
     #[tauri::command]
@@ -447,8 +449,9 @@ pub mod tauri_commands {
         did: String,
         role: String,
         ttl_secs: Option<u64>,
+        reauth: Option<ReauthInput>,
     ) -> std::result::Result<String, String> {
-        dispatch_share_vault(&state.backend, vault, did, role, ttl_secs).await
+        dispatch_share_vault(&state.backend, vault, did, role, ttl_secs, reauth).await
     }
 
     #[tauri::command]

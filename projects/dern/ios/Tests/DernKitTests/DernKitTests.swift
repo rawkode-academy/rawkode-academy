@@ -229,4 +229,23 @@ final class DernKitTests: XCTestCase {
         XCTAssertTrue(msg.contains("19 space record(s)"))
         XCTAssertTrue(msg.contains("did:plc:alice000000000000000001"))
     }
+
+    func testStagedDeviceKeyRecordsBiometryCurrentSetSetting() {
+        let strict = StagedDeviceKey(
+            keyData: Data(repeating: 1, count: 32),
+            biometryCurrentSetOnly: true,
+            onCommit: {},
+            onRollback: {}
+        )
+        XCTAssertTrue(strict.biometryCurrentSetOnly)
+        strict.rollback()
+
+        let permissive = StagedDeviceKey(
+            keyData: Data(repeating: 2, count: 32),
+            onCommit: {},
+            onRollback: {}
+        )
+        XCTAssertFalse(permissive.biometryCurrentSetOnly)
+        permissive.rollback()
+    }
 }

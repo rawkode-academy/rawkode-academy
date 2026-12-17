@@ -86,11 +86,36 @@ fn encode_segment(segment: &str) -> String {
     out
 }
 
-fn encode_path(rest: &str) -> String {
+pub(crate) fn encode_path(rest: &str) -> String {
     rest.split('/')
         .map(encode_segment)
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Where the web reads a configured image: the file's raw bytes at `image.sha`, through this
+/// API, so it is served with the repository's own read check.
+pub(crate) fn image_url(repo: &str, image: &tartan_forge::RepoImage) -> String {
+    format!(
+        "/-/api/tree/{repo}/-/code/blob/{}/{}?raw",
+        encode_segment(&image.sha),
+        encode_path(&image.path)
+    )
+}
+
+/// The image type a raw file is served as, by its extension, so a configured image renders in
+/// an `<img>`; any other file keeps the Git host's type.
+fn image_type(rest: &str) -> Option<&'static str> {
+    let extension = rest.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        _ => return None,
+    })
 }
 
 /// The repository's location on the Git host, as `(owner, name)`.
@@ -162,7 +187,20 @@ pub(crate) async fn browse_node(
     if reply.status == 200 && matches!(first, "commits" | "commit") {
         return with_jj(&owner, &name, first, reply).await;
     }
-    Ok(respond(reply, None))
+    let raw = query
+        .as_deref()
+        .is_some_and(|q| q.split('&').any(|p| p == "raw"));
+    let image = (reply.status == 200 && first == "blob" && raw)
+        .then(|| image_type(rest))
+        .flatten();
+    let mut response = respond(reply, None);
+    if let Some(image) = image {
+        // The API's `Content-Security-Policy: sandbox` keeps an SVG opened on its own inert.
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(image));
+    }
+    Ok(response)
 }
 
 /// Caps a commits page's `n` at [`PAGE_MAX`]; other queries pass unchanged.
@@ -274,6 +312,21 @@ fn respond(reply: BrowseReply, body: Option<Vec<u8>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_images_are_read_raw_through_the_api() {
+        let image = tartan_forge::RepoImage {
+            path: "projects/tartan/assets/tartan logo.svg".into(),
+            sha: "0123abcd".into(),
+        };
+        assert_eq!(
+            image_url("rawkode-academy", &image),
+            "/-/api/tree/rawkode-academy/-/code/blob/0123abcd/projects/tartan/assets/tartan%20logo.svg?raw"
+        );
+        assert_eq!(image_type("blob/main/a/logo.SVG"), Some("image/svg+xml"));
+        assert_eq!(image_type("blob/main/a/logo.png"), Some("image/png"));
+        assert_eq!(image_type("blob/main/README.md"), None);
+    }
 
     #[test]
     fn only_read_endpoints_are_allowed() {

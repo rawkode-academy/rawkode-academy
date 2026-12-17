@@ -110,6 +110,7 @@ public final class DernAppModel {
     public var outboxFlush: OutboxFlushSummary?
 
     public var watchtowerReport: WatchtowerReportInfo?
+    public var watchtowerBreachCheckEnabled = false
     public var generatorHistory: [GeneratorHistoryInfo] = []
 
     public var importPreview: ImportPreviewInfo?
@@ -122,6 +123,7 @@ public final class DernAppModel {
     public var pdsPurgeLoading = false
     public var pdsResetBanner: String?
 
+    @ObservationIgnored public private(set) var lockGeneration: UInt64 = 0
     private var setupTask: Task<Void, Never>?
     private var setupListener: IOSSetupListener?
     private var addDeviceTask: Task<Void, Never>?
@@ -242,6 +244,8 @@ public final class DernAppModel {
     }
 
     public func lockNow() {
+        lockGeneration &+= 1
+        openItemGeneration &+= 1
         setupTask?.cancel()
         addDeviceTask?.cancel()
         reauthTask?.cancel()
@@ -293,6 +297,7 @@ public final class DernAppModel {
         vaultConflicts = []
         outboxFlush = nil
         watchtowerReport = nil
+        watchtowerBreachCheckEnabled = false
         generatorHistory = []
         importPreview = nil
         importApplyResult = nil
@@ -306,7 +311,48 @@ public final class DernAppModel {
         addDeviceState = AddDeviceProgressState()
     }
 
-    public func updateAutoLockPolicy(timeoutSeconds: TimeInterval, lockOnBackground: Bool) {
+    public func isLooseningAutoLockPolicy(timeoutSeconds: TimeInterval, lockOnBackground: Bool) -> Bool {
+        let current = sessionPolicy
+        if (current.autoLockTimeoutSeconds == 0 && timeoutSeconds > 0)
+            || (current.autoLockTimeoutSeconds > 0 && timeoutSeconds > current.autoLockTimeoutSeconds) {
+            return true
+        }
+        return current.lockOnBackground && !lockOnBackground
+    }
+
+    public func updateAutoLockPolicy(
+        timeoutSeconds: TimeInterval,
+        lockOnBackground: Bool,
+        currentPassphrase: String? = nil
+    ) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
+        if isLooseningAutoLockPolicy(timeoutSeconds: timeoutSeconds, lockOnBackground: lockOnBackground) {
+            await performBusyAction {
+                let method = unlockMethod ?? (try? client.unlockMethod())
+                if method == .passphrase {
+                    guard let currentPassphrase, !currentPassphrase.isEmpty else {
+                        throw SecureEnclaveError.userVerificationFailed(
+                            "Enter your local unlock passphrase to loosen Auto-Lock."
+                        )
+                    }
+                    _ = try await self.verifyPassphraseReauth(scope: .loosenPolicy, passphrase: currentPassphrase)
+                } else {
+                    try await self.withReauthorizedProtection(
+                        passphrase: currentPassphrase,
+                        reason: "Confirm your identity before loosening Auto-Lock"
+                    ) { _ in }
+                }
+                guard lockGen == self.lockGeneration, self.screen == .unlocked else { return }
+                if let updated = try? self.sessionStore.update({ state in
+                    state.autoLockTimeoutSeconds = timeoutSeconds
+                    state.lockOnBackground = lockOnBackground
+                }) {
+                    self.sessionPolicy = updated
+                }
+            }
+            return
+        }
         if let updated = try? sessionStore.update({ state in
             state.autoLockTimeoutSeconds = timeoutSeconds
             state.lockOnBackground = lockOnBackground
@@ -384,7 +430,7 @@ public final class DernAppModel {
                 try staged?.commit()
                 oauthController.dismissActiveSession()
                 if let updated = try? sessionStore.update({
-                    $0.requireCurrentBiometry = requireCurrentBiometry
+                    $0.requireCurrentBiometry = staged?.biometryCurrentSetOnly ?? false
                     $0.lastActiveAccountDid = acct.did
                 }) {
                     sessionPolicy = updated
@@ -455,6 +501,7 @@ public final class DernAppModel {
     // MARK: - Unlock & Protection Switching
 
     public func unlockWithSecureEnclave() async {
+        let lockGen = lockGeneration
         await performBusyAction {
             var rawKey = try await enclave.unwrapDeviceKey(reason: "Unlock Dern")
             defer {
@@ -462,7 +509,13 @@ public final class DernAppModel {
                     rawKey.resetBytes(in: 0..<rawKey.count)
                 }
             }
-            account = try await client.unlock(protection: .deviceKey(key: rawKey))
+            guard lockGen == lockGeneration else { return }
+            let acct = try await client.unlock(protection: .deviceKey(key: rawKey))
+            guard lockGen == lockGeneration else {
+                Task { await client.lock() }
+                return
+            }
+            account = acct
             lastActivityDate = Date()
             sessionStore.clearBackgrounded()
             screen = .unlocked
@@ -471,8 +524,14 @@ public final class DernAppModel {
     }
 
     public func unlockWithPassphrase(_ passphrase: String) async {
+        let lockGen = lockGeneration
         await performBusyAction {
-            account = try await client.unlock(protection: .passphrase(passphrase: passphrase))
+            let acct = try await client.unlock(protection: .passphrase(passphrase: passphrase))
+            guard lockGen == lockGeneration else {
+                Task { await client.lock() }
+                return
+            }
+            account = acct
             lastActivityDate = Date()
             sessionStore.clearBackgrounded()
             screen = .unlocked
@@ -485,6 +544,7 @@ public final class DernAppModel {
     /// open the keyring first, so an unattended unlocked phone is not enough.
     public func switchToSecureEnclave(requireCurrentBiometry: Bool, currentPassphrase: String?) async {
         await performBusyAction {
+            var appliedBiometryCurrentSet = false
             try await withReauthorizedProtection(
                 passphrase: currentPassphrase,
                 reason: "Confirm your identity before changing how Dern unlocks"
@@ -496,13 +556,14 @@ public final class DernAppModel {
                 do {
                     try await client.changeProtection(current: current, protection: .deviceKey(key: staged.keyData))
                     try staged.commit()
+                    appliedBiometryCurrentSet = staged.biometryCurrentSetOnly
                 } catch {
                     staged.rollback()
                     throw error
                 }
             }
             unlockMethod = .deviceKey
-            if let updated = try? sessionStore.update({ $0.requireCurrentBiometry = requireCurrentBiometry }) {
+            if let updated = try? sessionStore.update({ $0.requireCurrentBiometry = appliedBiometryCurrentSet }) {
                 sessionPolicy = updated
             }
             noticeMessage = "Switched unlock method to Secure Enclave biometrics."
@@ -528,26 +589,44 @@ public final class DernAppModel {
     // MARK: - Unlocked Workspace Loading & Sync
 
     public func loadUnlockedWorkspace(syncNetwork: Bool) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         recordUserActivity()
-        account = try? await client.account()
-        accounts = (try? await client.listAccounts()) ?? []
-        trustAnchor = try? await client.trustAnchor()
-        unlockMethod = try? client.unlockMethod()
+        let acct = try? await client.account()
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        let accts = (try? await client.listAccounts()) ?? []
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        let anchor = try? await client.trustAnchor()
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        let method = try? client.unlockMethod()
+        let breachCheck = (try? await client.watchtowerBreachCheckEnabled()) ?? false
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        account = acct
+        accounts = accts
+        trustAnchor = anchor
+        unlockMethod = method
+        watchtowerBreachCheckEnabled = breachCheck
 
-        if let cached = try? await client.cachedVaults(), !cached.isEmpty {
-            vaults = cached
-            if selectedVault == nil || !cached.contains(where: { $0.reference == selectedVault?.reference }) {
-                selectedVault = cached.first
+        if let cached = try? await client.cachedVaults() {
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            if !cached.isEmpty {
+                vaults = cached
+                if selectedVault == nil || !cached.contains(where: { $0.reference == selectedVault?.reference }) {
+                    selectedVault = cached.first
+                }
             }
         }
         await refreshOutboxAndConflicts()
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
         await refreshAutofillAndPasskeyCaches()
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
 
         guard syncNetwork else { return }
         syncing = true
         defer { syncing = false }
         do {
             let fresh = try await client.vaults()
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
             sessionExpired = false
             vaults = fresh
             if let active = selectedVault,
@@ -558,11 +637,15 @@ public final class DernAppModel {
             }
             if let activeVault = selectedVault {
                 await loadVaultContents(activeVault)
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
             }
             await refreshAccountMetadata()
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
             await refreshOutboxAndConflicts()
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
             await refreshAutofillAndPasskeyCaches()
         } catch {
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
             if DernBridge.isSessionExpired(error) {
                 sessionExpired = true
             } else {
@@ -572,16 +655,31 @@ public final class DernAppModel {
     }
 
     public func refreshAccountMetadata() async {
-        accounts = (try? await client.listAccounts()) ?? accounts
-        devices = (try? await client.devices()) ?? devices
-        trustAnchor = (try? await client.trustAnchor()) ?? trustAnchor
-        generatorHistory = (try? await client.generatorHistory(limit: 25)) ?? generatorHistory
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
+        let fetchedAccounts = (try? await client.listAccounts()) ?? accounts
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        let fetchedDevices = (try? await client.devices()) ?? devices
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        let fetchedAnchor = (try? await client.trustAnchor()) ?? trustAnchor
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        let fetchedHistory = (try? await client.generatorHistory(limit: 25)) ?? generatorHistory
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        accounts = fetchedAccounts
+        devices = fetchedDevices
+        trustAnchor = fetchedAnchor
+        generatorHistory = fetchedHistory
     }
 
     public func refreshAutofillAndPasskeyCaches() async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         let logins = (try? await client.logins()) ?? []
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
         let passkeys = (try? await client.listPasskeys(vault: nil, rpId: nil)) ?? []
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
         let totps = (try? await client.totpEntries()) ?? []
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
         allLogins = logins
         allPasskeys = passkeys
         let stats = await CredentialIdentitySync.syncStore(
@@ -589,6 +687,7 @@ public final class DernAppModel {
             passkeys: passkeys,
             totpEntries: totps
         )
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
         if let updated = try? sessionStore.update({
             $0.lastCredentialSyncUnix = Date().timeIntervalSince1970
             $0.syncedPasswordCount = stats.passwordCount
@@ -621,13 +720,25 @@ public final class DernAppModel {
     }
 
     public func loadVaultContents(_ vault: VaultSummary) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         do {
-            items = try await client.items(vault: vault.reference)
-            archivedItems = (try? await client.archivedItems(vault: vault.reference)) ?? []
-            trashedItems = (try? await client.trashedItems(vault: vault.reference)) ?? []
-            itemTypes = (try? await client.itemTypes(vault: vault.reference)) ?? []
+            let fetchedItems = try await client.items(vault: vault.reference)
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            let fetchedArchived = (try? await client.archivedItems(vault: vault.reference)) ?? []
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            let fetchedTrashed = (try? await client.trashedItems(vault: vault.reference)) ?? []
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            let fetchedTypes = (try? await client.itemTypes(vault: vault.reference)) ?? []
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            items = fetchedItems
+            archivedItems = fetchedArchived
+            trashedItems = fetchedTrashed
+            itemTypes = fetchedTypes
         } catch {
-            errorMessage = DernBridge.message(of: error)
+            if lockGen == lockGeneration, screen == .unlocked {
+                errorMessage = DernBridge.message(of: error)
+            }
         }
     }
 
@@ -655,13 +766,17 @@ public final class DernAppModel {
     }
 
     public func searchAll(query: String) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         recordUserActivity()
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
             searchHits = nil
             return
         }
-        searchHits = try? await client.searchItems(query: q)
+        let hits = try? await client.searchItems(query: q)
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        searchHits = hits
     }
 
     // MARK: - Item CRUD, History & Attachments
@@ -671,6 +786,8 @@ public final class DernAppModel {
     @ObservationIgnored private var openItemGeneration = 0
 
     public func openItem(vaultRef: String, name: String) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         openItemGeneration += 1
         let generation = openItemGeneration
         // Loaders match the selection by name alone; clear it so a previous
@@ -682,7 +799,7 @@ public final class DernAppModel {
                 selectedVault = v
             }
             let detail = try await client.item(vault: vaultRef, name: name)
-            guard generation == openItemGeneration else { return }
+            guard lockGen == lockGeneration, screen == .unlocked, generation == openItemGeneration else { return }
             selectedItem = detail
         }
     }
@@ -820,16 +937,21 @@ public final class DernAppModel {
     }
 
     public func loadItemHistory(vaultRef: String, name: String) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         await performBusyAction {
             let versions = try await client.itemHistory(vault: vaultRef, nameOrId: name)
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
             itemHistory = versions
             if versions.count >= 2 {
-                itemDiff = try await client.itemVersionDiff(
+                let diff = try await client.itemVersionDiff(
                     vault: vaultRef,
                     nameOrId: name,
                     fromVersion: versions[1].version,
                     toVersion: versions[0].version
                 )
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
+                itemDiff = diff
             } else {
                 itemDiff = []
             }
@@ -837,13 +959,17 @@ public final class DernAppModel {
     }
 
     public func loadVersionDiff(vaultRef: String, name: String, from: UInt64, to: UInt64) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         await performBusyAction {
-            itemDiff = try await client.itemVersionDiff(
+            let diff = try await client.itemVersionDiff(
                 vault: vaultRef,
                 nameOrId: name,
                 fromVersion: from,
                 toVersion: to
             )
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            itemDiff = diff
         }
     }
 
@@ -903,8 +1029,12 @@ public final class DernAppModel {
     }
 
     public func loadMembers(vault: VaultSummary) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         await performBusyAction {
-            members = try await client.members(vault: vault.reference)
+            let loaded = try await client.members(vault: vault.reference)
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            members = loaded
         }
     }
 
@@ -933,12 +1063,30 @@ public final class DernAppModel {
         }
     }
 
-    public func startShareVault(vault: VaultSummary, accountHandleOrDid: String, role: String, expiresIn: UInt64?) async {
+    public func startShareVault(
+        vault: VaultSummary,
+        accountHandleOrDid: String,
+        role: String,
+        expiresIn: UInt64?,
+        reauthPassphrase: String? = nil
+    ) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         await performBusyAction {
             let check = try await client.checkAccount(account: accountHandleOrDid.trimmingCharacters(in: .whitespacesAndNewlines))
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
             if check.confirmed {
-                let invite = try await client.shareVault(vault: vault.reference, did: check.did, role: role, expiresIn: expiresIn)
-                members = try await client.members(vault: vault.reference)
+                let invite = try await shareVaultAuthorized(
+                    vaultRef: vault.reference,
+                    did: check.did,
+                    role: role,
+                    expiresIn: expiresIn,
+                    passphrase: reauthPassphrase
+                )
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
+                let loadedMembers = try await client.members(vault: vault.reference)
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
+                members = loadedMembers
                 sharingPrompt = .showInvite(invite: invite, did: check.did)
             } else {
                 sharingPrompt = .compareAccount(
@@ -954,12 +1102,32 @@ public final class DernAppModel {
         }
     }
 
-    public func startShareItem(vault: VaultSummary, itemName: String, accountHandleOrDid: String, role: String, expiresIn: UInt64?) async {
+    public func startShareItem(
+        vault: VaultSummary,
+        itemName: String,
+        accountHandleOrDid: String,
+        role: String,
+        expiresIn: UInt64?,
+        reauthPassphrase: String? = nil
+    ) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         await performBusyAction {
             let check = try await client.checkAccount(account: accountHandleOrDid.trimmingCharacters(in: .whitespacesAndNewlines))
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
             if check.confirmed {
-                let invite = try await client.shareItem(vault: vault.reference, name: itemName, did: check.did, role: role, expiresIn: expiresIn)
-                vaults = try await client.vaults()
+                let invite = try await shareItemAuthorized(
+                    vaultRef: vault.reference,
+                    name: itemName,
+                    did: check.did,
+                    role: role,
+                    expiresIn: expiresIn,
+                    passphrase: reauthPassphrase
+                )
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
+                let loadedVaults = try await client.vaults()
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
+                vaults = loadedVaults
                 sharingPrompt = .showInvite(invite: invite, did: check.did)
             } else {
                 sharingPrompt = .compareAccount(
@@ -975,30 +1143,53 @@ public final class DernAppModel {
         }
     }
 
-    public func confirmSharingFingerprintMatch(_ prompt: SharingPromptState) async {
+    public func confirmSharingFingerprintMatch(_ prompt: SharingPromptState, reauthPassphrase: String? = nil) async {
         guard case let .compareAccount(check, joining, reference, vaultRef, role, itemName, expiresIn) = prompt else {
             return
         }
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         sharingPrompt = nil
         await performBusyAction {
             if joining, let reference {
                 let joined = try await client.joinVault(reference: reference, fingerprint: check.fingerprint)
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
                 vaults = try await client.vaults()
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
                 selectedVault = joined
                 await loadVaultContents(joined)
                 await refreshAutofillAndPasskeyCaches()
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
                 noticeMessage = "Joined \"\(joined.name)\""
                 return
             }
-            try await client.confirmAccount(did: check.did, fingerprint: check.fingerprint)
+            try await confirmAccountAuthorized(did: check.did, fingerprint: check.fingerprint, passphrase: reauthPassphrase)
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
             if let vaultRef, let role {
                 if let itemName {
-                    let invite = try await client.shareItem(vault: vaultRef, name: itemName, did: check.did, role: role, expiresIn: expiresIn)
+                    let invite = try await shareItemAuthorized(
+                        vaultRef: vaultRef,
+                        name: itemName,
+                        did: check.did,
+                        role: role,
+                        expiresIn: expiresIn,
+                        passphrase: reauthPassphrase
+                    )
+                    guard lockGen == lockGeneration, screen == .unlocked else { return }
                     vaults = try await client.vaults()
+                    guard lockGen == lockGeneration, screen == .unlocked else { return }
                     sharingPrompt = .showInvite(invite: invite, did: check.did)
                 } else {
-                    let invite = try await client.shareVault(vault: vaultRef, did: check.did, role: role, expiresIn: expiresIn)
+                    let invite = try await shareVaultAuthorized(
+                        vaultRef: vaultRef,
+                        did: check.did,
+                        role: role,
+                        expiresIn: expiresIn,
+                        passphrase: reauthPassphrase
+                    )
+                    guard lockGen == lockGeneration, screen == .unlocked else { return }
                     members = try await client.members(vault: vaultRef)
+                    guard lockGen == lockGeneration, screen == .unlocked else { return }
                     sharingPrompt = .showInvite(invite: invite, did: check.did)
                 }
             }
@@ -1117,9 +1308,13 @@ public final class DernAppModel {
     }
 
     public func previewRevokeDevice(deviceId: String) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         revokePreview = nil
         await performBusyAction {
-            revokePreview = try await client.previewRevokeDevice(deviceId: deviceId)
+            let preview = try await client.previewRevokeDevice(deviceId: deviceId)
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            revokePreview = preview
         }
     }
 
@@ -1203,13 +1398,20 @@ public final class DernAppModel {
     // MARK: - Outbox & Conflicts
 
     public func refreshOutboxAndConflicts() async {
-        pendingWrites = (try? await client.pendingWrites(vault: nil)) ?? []
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
+        let writes = (try? await client.pendingWrites(vault: nil)) ?? []
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
         var all: [VaultConflictEntry] = []
-        for v in vaults {
+        let snapshotVaults = vaults
+        for v in snapshotVaults {
             if let entries = try? await client.vaultConflicts(vault: v.reference) {
+                guard lockGen == lockGeneration, screen == .unlocked else { return }
                 all.append(contentsOf: entries)
             }
         }
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        pendingWrites = writes
         vaultConflicts = all
     }
 
@@ -1247,45 +1449,75 @@ public final class DernAppModel {
 
     // MARK: - Watchtower & Unified Generator
 
-    public func runWatchtower(checkBreaches: Bool, includeArchived: Bool) async {
+    public func refreshWatchtowerPolicy() async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
+        if let enabled = try? await client.watchtowerBreachCheckEnabled() {
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            watchtowerBreachCheckEnabled = enabled
+        }
+    }
+
+    public func setWatchtowerBreachCheckEnabled(_ enabled: Bool) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         await performBusyAction {
-            watchtowerReport = try await client.runWatchtower(
-                checkBreaches: checkBreaches,
-                includeArchived: includeArchived
-            )
+            try await client.setWatchtowerBreachCheckEnabled(enabled: enabled)
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            watchtowerBreachCheckEnabled = enabled
+        }
+    }
+
+    public func runWatchtower(includeArchived: Bool) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
+        await performBusyAction {
+            let report = try await client.runWatchtowerAudit(includeArchived: includeArchived)
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            watchtowerReport = report
         }
     }
 
     public func toggleWatchtowerDismissal(
         dismissalId: String,
         dismiss: Bool,
-        checkBreaches: Bool,
         includeArchived: Bool
     ) async {
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
         await performBusyAction {
             try await client.dismissWatchtowerAlert(dismissalId: dismissalId, dismiss: dismiss)
-            watchtowerReport = try await client.runWatchtower(
-                checkBreaches: checkBreaches,
-                includeArchived: includeArchived
-            )
+            let report = try await client.runWatchtowerAudit(includeArchived: includeArchived)
+            guard lockGen == lockGeneration, screen == .unlocked else { return }
+            watchtowerReport = report
         }
     }
 
     public func generateSecret(params: GeneratorParams, domain: String?, recordInHistory: Bool) async -> GeneratedSecretInfo? {
+        let lockGen = lockGeneration
         do {
             let res = try await client.generateSecret(params: params, domain: domain, recordInHistory: recordInHistory)
+            guard lockGen == lockGeneration, screen == .unlocked else { return nil }
             if recordInHistory {
-                generatorHistory = (try? await client.generatorHistory(limit: 25)) ?? generatorHistory
+                let hist = (try? await client.generatorHistory(limit: 25)) ?? generatorHistory
+                guard lockGen == lockGeneration, screen == .unlocked else { return nil }
+                generatorHistory = hist
             }
             return res
         } catch {
-            handleError(error)
+            if lockGen == lockGeneration {
+                handleError(error)
+            }
             return nil
         }
     }
 
     public func loadGeneratorHistory() async {
-        generatorHistory = (try? await client.generatorHistory(limit: 25)) ?? []
+        let lockGen = lockGeneration
+        guard screen == .unlocked else { return }
+        let hist = (try? await client.generatorHistory(limit: 25)) ?? []
+        guard lockGen == lockGeneration, screen == .unlocked else { return }
+        generatorHistory = hist
     }
 
     public func clearGeneratorHistory() async {
@@ -1391,6 +1623,104 @@ public final class DernAppModel {
             await loadUnlockedWorkspace(syncNetwork: true)
             noticeMessage = "Restored \(res.writtenItems) item(s) from backup"
         }
+    }
+
+    private func verifyPassphraseReauth(scope: ReauthScope, passphrase: String) async throws -> ReauthTicket {
+        let challenge = try await client.beginReauth(scope: scope, acknowledgedRisk: false)
+        return try await client.completeReauth(
+            nonce: challenge.nonce,
+            proof: .passphrase(passphrase: passphrase)
+        )
+    }
+
+    private func confirmAccountAuthorized(did: String, fingerprint: String, passphrase: String?) async throws {
+        let method = unlockMethod ?? (try? client.unlockMethod())
+        if method == .passphrase {
+            guard let passphrase, !passphrase.isEmpty else {
+                throw SecureEnclaveError.userVerificationFailed(
+                    "Enter your local unlock passphrase to confirm this account."
+                )
+            }
+            let ticket = try await verifyPassphraseReauth(scope: .confirmAccount, passphrase: passphrase)
+            try await client.confirmAccountWithReauth(did: did, fingerprint: fingerprint, reauth: ticket)
+            return
+        }
+        try await withReauthorizedProtection(
+            passphrase: passphrase,
+            reason: "Confirm your identity before trusting this account"
+        ) { _ in
+            try await client.confirmAccount(did: did, fingerprint: fingerprint)
+        }
+    }
+
+    private func shareVaultAuthorized(
+        vaultRef: String,
+        did: String,
+        role: String,
+        expiresIn: UInt64?,
+        passphrase: String?
+    ) async throws -> ShareInvite {
+        if role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "owner" {
+            let method = unlockMethod ?? (try? client.unlockMethod())
+            if method == .passphrase {
+                guard let passphrase, !passphrase.isEmpty else {
+                    throw SecureEnclaveError.userVerificationFailed(
+                        "Enter your local unlock passphrase to grant owner permissions."
+                    )
+                }
+                let ticket = try await verifyPassphraseReauth(scope: .grantOwner, passphrase: passphrase)
+                return try await client.shareVaultWithReauth(
+                    vault: vaultRef,
+                    did: did,
+                    role: role,
+                    expiresIn: expiresIn,
+                    reauth: ticket
+                )
+            }
+            return try await withReauthorizedProtection(
+                passphrase: passphrase,
+                reason: "Confirm your identity before granting owner permissions"
+            ) { _ in
+                try await client.shareVault(vault: vaultRef, did: did, role: role, expiresIn: expiresIn)
+            }
+        }
+        return try await client.shareVault(vault: vaultRef, did: did, role: role, expiresIn: expiresIn)
+    }
+
+    private func shareItemAuthorized(
+        vaultRef: String,
+        name: String,
+        did: String,
+        role: String,
+        expiresIn: UInt64?,
+        passphrase: String?
+    ) async throws -> ShareInvite {
+        if role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "owner" {
+            let method = unlockMethod ?? (try? client.unlockMethod())
+            if method == .passphrase {
+                guard let passphrase, !passphrase.isEmpty else {
+                    throw SecureEnclaveError.userVerificationFailed(
+                        "Enter your local unlock passphrase to grant owner permissions."
+                    )
+                }
+                let ticket = try await verifyPassphraseReauth(scope: .grantOwner, passphrase: passphrase)
+                return try await client.shareItemWithReauth(
+                    vault: vaultRef,
+                    name: name,
+                    did: did,
+                    role: role,
+                    expiresIn: expiresIn,
+                    reauth: ticket
+                )
+            }
+            return try await withReauthorizedProtection(
+                passphrase: passphrase,
+                reason: "Confirm your identity before granting owner permissions"
+            ) { _ in
+                try await client.shareItem(vault: vaultRef, name: name, did: did, role: role, expiresIn: expiresIn)
+            }
+        }
+        return try await client.shareItem(vault: vaultRef, name: name, did: did, role: role, expiresIn: expiresIn)
     }
 
     /// Re-verifies local keyring credentials (`SecureEnclaveVault` unwrap for

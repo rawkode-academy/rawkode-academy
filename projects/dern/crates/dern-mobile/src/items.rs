@@ -611,10 +611,18 @@ impl DernClient {
             let engine = self.engine().await?;
             let vault_ref = VaultRef::parse(&vault)?;
             let versions = engine.item_history(&vault_ref, &name_or_id).await?;
-            // What the vault's types declare, so a field its type marks
-            // secret or derived is masked even when its key looks
-            // descriptive. A copy this device cannot open masks every field.
-            let cached = engine.open_cached(&vault_ref).await.ok().flatten();
+            // Resolve any trusted link so field secrecy declarations come
+            // from the target vault where the versions live, never the link's
+            // own vault; unknown/trashed lookups fail closed.
+            let target_vault = match engine.trusted_link_target(&vault_ref, &name_or_id).await {
+                Ok(Some((target, _))) => Some(target),
+                Ok(None) => Some(vault_ref),
+                Err(_) => None,
+            };
+            let cached = match target_vault {
+                Some(ref target) => engine.open_cached(target).await.ok().flatten(),
+                None => None,
+            };
             let declarations = FieldDeclarations::of(cached.as_ref());
             let old_v = versions
                 .iter()
@@ -905,11 +913,12 @@ fn is_secret_field_key(key: &str) -> bool {
 /// What a vault's types declare about their fields, which decides whether a
 /// stored field is secret in a version diff.
 enum FieldDeclarations {
-    /// The vault's types, and the `(kind, key)` of every derived field their
-    /// CUE sources define.
+    /// The vault's types, the `(kind, key)` of every derived field their
+    /// CUE sources define, and every open item kind (`#Name`).
     Read {
         types: Vec<ItemTypeInfo>,
         derived: BTreeSet<(String, String)>,
+        open_kinds: BTreeSet<String>,
     },
     /// The vault's types cannot be read: every field is secret, so a failed
     /// lookup never lets the key allowlist make a declared secret public.
@@ -935,28 +944,48 @@ impl FieldDeclarations {
         }
     }
 
-    /// `types`, with the derived fields the CUE files `sources` define.
+    /// `types`, with the derived fields and open kinds the CUE files
+    /// `sources` define.
     fn read<'a>(types: Vec<ItemTypeInfo>, sources: impl IntoIterator<Item = &'a str>) -> Self {
-        let derived = dern_cue::parse_types(sources)
-            .into_iter()
-            .flat_map(|meta| {
-                let kind = format!("#{}", meta.name);
-                meta.fields
-                    .into_iter()
-                    .filter(|field| field.derived)
-                    .map(move |field| (kind.clone(), field.key))
-            })
+        let mut derived = BTreeSet::new();
+        let mut open_kinds: BTreeSet<String> = types
+            .iter()
+            .filter(|info| info.open)
+            .map(|info| info.kind.clone())
             .collect();
-        Self::Read { types, derived }
+        for meta in dern_cue::parse_types(sources) {
+            let kind = format!("#{}", meta.name);
+            if meta.open {
+                open_kinds.insert(kind.clone());
+            }
+            for field in meta.fields {
+                if field.derived {
+                    derived.insert((kind.clone(), field.key));
+                }
+            }
+        }
+        Self::Read {
+            types,
+            derived,
+            open_kinds,
+        }
     }
 
     /// Whether the stored field `key` of an item of type `kind` is secret,
     /// by [`dern_session::fields::is_secret_field`] with what is declared.
     fn is_secret(&self, kind: &str, key: &str) -> bool {
         use dern_session::fields::{FieldSpecification, is_secret_field};
-        let Self::Read { types, derived } = self else {
+        let Self::Read {
+            types,
+            derived,
+            open_kinds,
+        } = self
+        else {
             return true;
         };
+        if open_kinds.contains(kind) {
+            return is_secret_field(kind, key, FieldSpecification::Open);
+        }
         let declared_secret = types
             .iter()
             .find(|info| info.kind == kind)
@@ -1614,11 +1643,17 @@ fn secret_fields_in<'a>(
 ) -> Vec<String> {
     use dern_session::fields::{FieldSpecification, is_secret_field};
     let mut secret = BTreeSet::new();
-    if let Some(info) = types.iter().find(|t| t.kind == kind) {
+    let info = types.iter().find(|t| t.kind == kind);
+    let info_open = info.is_some_and(|t| t.open);
+    if let Some(info) = info {
         for field in &info.fields {
-            let specification = FieldSpecification::Declared {
-                secret: field.secret,
-                derived: false,
+            let specification = if info.open {
+                FieldSpecification::Open
+            } else {
+                FieldSpecification::Declared {
+                    secret: field.secret,
+                    derived: false,
+                }
             };
             if is_secret_field(kind, &field.key, specification) {
                 secret.insert(field.key.clone());
@@ -1630,10 +1665,15 @@ fn secret_fields_in<'a>(
         if meta.name != name {
             continue;
         }
+        let open = info_open || meta.open;
         for field in meta.fields {
-            let specification = FieldSpecification::Declared {
-                secret: field.secret,
-                derived: field.derived,
+            let specification = if open {
+                FieldSpecification::Open
+            } else {
+                FieldSpecification::Declared {
+                    secret: field.secret,
+                    derived: field.derived,
+                }
             };
             if is_secret_field(kind, &field.key, specification) {
                 secret.insert(field.key);
@@ -2163,5 +2203,26 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn open_types_treat_all_fields_including_allowlisted_keys_as_secret() {
+        let source = r"
+            #VaultEnv: {
+                username: string
+                host?: string
+                [string]: string
+            }
+        ";
+        let types = types_in(std::iter::once(source));
+        let info = types.iter().find(|t| t.kind == "#VaultEnv").unwrap();
+        assert!(info.open);
+        let secret = secret_fields_in("#VaultEnv", &types, std::iter::once(source));
+        assert!(secret.contains(&"username".to_owned()));
+        assert!(secret.contains(&"host".to_owned()));
+
+        let decl = FieldDeclarations::read(types, std::iter::once(source));
+        assert!(decl.is_secret("#VaultEnv", "username"));
+        assert!(decl.is_secret("#VaultEnv", "host"));
     }
 }

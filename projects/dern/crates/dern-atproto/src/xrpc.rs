@@ -471,6 +471,7 @@ impl Session {
         };
         let did = field("did")?;
         validate_did(&did, allow_local)?;
+        let entry_allows_insecure = allow_local && entry.starts_with("http://");
         // Behind an entryway such as bsky.social the account lives on another
         // host, named in its DID document; spaces are served only there.
         let pds = match res.get("didDoc") {
@@ -482,7 +483,7 @@ impl Session {
                         "createSession didDoc id {doc_id} does not match {did}"
                     )));
                 }
-                pds_from_did_doc(&did, doc, allow_local)?.unwrap_or(entry)
+                pds_from_did_doc(&did, doc, entry_allows_insecure)?.unwrap_or(entry)
             }
             _ => entry,
         };
@@ -1163,5 +1164,20 @@ mod tests {
                 .is_err()
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn https_pds_diddoc_cannot_redirect_to_loopback_http_even_in_local_mode() {
+        let doc = serde_json::json!({
+            "id": "did:plc:abcdefghijklmnopqrstuvwx",
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": "http://127.0.0.1:2583"
+            }]
+        });
+        // Allowed for http:// local entrypoint, forbidden when gated for https:// entrypoint.
+        assert!(pds_from_did_doc("did:plc:abcdefghijklmnopqrstuvwx", &doc, true).is_ok());
+        assert!(pds_from_did_doc("did:plc:abcdefghijklmnopqrstuvwx", &doc, false).is_err());
     }
 }

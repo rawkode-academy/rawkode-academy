@@ -280,66 +280,10 @@ impl DernClient {
         check_breaches: bool,
         include_archived: bool,
     ) -> Result<WatchtowerReportInfo> {
-        let (engine, oauth_sessions) = {
-            let guard = self.unlocked_guard().await;
-            let unlocked = guard.as_ref().ok_or_else(crate::locked)?;
-            let sessions = unlocked
-                .contents
-                .profiles()
-                .values()
-                .map(|p| {
-                    let oauth = p.session.as_ref().and_then(|s| s.oauth.as_ref());
-                    OAuthSessionStatus {
-                        did: p.did.clone(),
-                        handle: p
-                            .session
-                            .as_ref()
-                            .map(|s| s.identifier.clone())
-                            .filter(|h| !h.is_empty()),
-                        expires_at: oauth.and_then(|o| o.expires_at),
-                        has_refresh_token: oauth.is_some_and(|o| !o.refresh_token.is_empty()),
-                        refresh_expires_at: None,
-                        needs_reauthorization: false,
-                    }
-                })
-                .collect::<Vec<_>>();
-            (std::sync::Arc::clone(&unlocked.engine), sessions)
-        };
-
-        let my_did = engine.identity().did.clone();
-        let mut vaults = engine.trust().known_vaults().await?;
-        if vaults.is_empty() {
-            vaults = engine.list_vaults().await.unwrap_or_default();
-        }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
-        let mut vault_inputs = Vec::new();
-        for view in views.into_iter().flatten() {
-            if let Ok(input) = VaultAuditInput::from_view(&view, &my_did, engine.trust()).await {
-                vault_inputs.push(input);
-            }
-        }
-
-        let dismissals = engine
-            .sync_account_index()
+        self.refuse_without_reauth("running Watchtower with a client breach flag")
+            .await?;
+        self.run_watchtower_inner(check_breaches, include_archived)
             .await
-            .map_or_else(|_| BTreeSet::new(), |idx| idx.watchtower_dismissals);
-
-        let wt = WatchtowerEngine::new(WatchtowerConfig {
-            check_breaches,
-            include_archived,
-            ..WatchtowerConfig::default()
-        })
-        .map_err(|e| DernError::new(e.to_string()))?;
-
-        let report = wt
-            .audit(&WatchtowerInput {
-                vaults: vault_inputs,
-                oauth_sessions,
-                dismissals,
-                now: SystemClock.now(),
-            })
-            .await;
-        Ok(map_report(report))
     }
 
     /// Whether Watchtower's online breach check is on for this device: the
@@ -401,7 +345,8 @@ impl DernClient {
         include_archived: bool,
     ) -> Result<WatchtowerReportInfo> {
         let check_breaches = self.watchtower_breach_check_enabled().await?;
-        self.run_watchtower(check_breaches, include_archived).await
+        self.run_watchtower_inner(check_breaches, include_archived)
+            .await
     }
 
     /// Dismisses or restores a Watchtower finding in `AccountIndex` synced
@@ -523,6 +468,74 @@ impl DernClient {
 }
 
 impl DernClient {
+    /// Runs Watchtower for both legacy callers and [`Self::run_watchtower_audit`].
+    async fn run_watchtower_inner(
+        &self,
+        check_breaches: bool,
+        include_archived: bool,
+    ) -> Result<WatchtowerReportInfo> {
+        let (engine, oauth_sessions) = {
+            let guard = self.unlocked_guard().await;
+            let unlocked = guard.as_ref().ok_or_else(crate::locked)?;
+            let sessions = unlocked
+                .contents
+                .profiles()
+                .values()
+                .map(|p| {
+                    let oauth = p.session.as_ref().and_then(|s| s.oauth.as_ref());
+                    OAuthSessionStatus {
+                        did: p.did.clone(),
+                        handle: p
+                            .session
+                            .as_ref()
+                            .map(|s| s.identifier.clone())
+                            .filter(|h| !h.is_empty()),
+                        expires_at: oauth.and_then(|o| o.expires_at),
+                        has_refresh_token: oauth.is_some_and(|o| !o.refresh_token.is_empty()),
+                        refresh_expires_at: None,
+                        needs_reauthorization: false,
+                    }
+                })
+                .collect::<Vec<_>>();
+            (std::sync::Arc::clone(&unlocked.engine), sessions)
+        };
+
+        let my_did = engine.identity().did.clone();
+        let mut vaults = engine.trust().known_vaults().await?;
+        if vaults.is_empty() {
+            vaults = engine.list_vaults().await.unwrap_or_default();
+        }
+        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let mut vault_inputs = Vec::new();
+        for view in views.into_iter().flatten() {
+            if let Ok(input) = VaultAuditInput::from_view(&view, &my_did, engine.trust()).await {
+                vault_inputs.push(input);
+            }
+        }
+
+        let dismissals = engine
+            .sync_account_index()
+            .await
+            .map_or_else(|_| BTreeSet::new(), |idx| idx.watchtower_dismissals);
+
+        let wt = WatchtowerEngine::new(WatchtowerConfig {
+            check_breaches,
+            include_archived,
+            ..WatchtowerConfig::default()
+        })
+        .map_err(|e| DernError::new(e.to_string()))?;
+
+        let report = wt
+            .audit(&WatchtowerInput {
+                vaults: vault_inputs,
+                oauth_sessions,
+                dismissals,
+                now: SystemClock.now(),
+            })
+            .await;
+        Ok(map_report(report))
+    }
+
     /// Runs `req`, recording the value in generator history when asked.
     async fn generate(
         &self,

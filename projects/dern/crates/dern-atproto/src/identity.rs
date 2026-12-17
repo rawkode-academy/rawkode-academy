@@ -44,7 +44,9 @@ struct CachedDidDoc {
 pub struct PlcResolver {
     plc: String,
     allow_insecure_local: bool,
+    allow_insecure_plc: bool,
     http: std::result::Result<reqwest::Client, String>,
+    plc_http: std::result::Result<reqwest::Client, String>,
     cache: Mutex<HashMap<String, CachedDidDoc>>,
     cache_ttl: Duration,
 }
@@ -53,13 +55,17 @@ impl PlcResolver {
     /// Uses the given PLC directory, e.g. `https://plc.directory`.
     ///
     /// Production defaults require HTTPS and reject private/loopback/metadata
-    /// endpoints. Use [`PlcResolver::with_insecure_local`] for local devnets.
+    /// endpoints. Use [`PlcResolver::with_insecure_local`] for local devnets or
+    /// [`PlcResolver::with_insecure_plc`] when only the configured PLC
+    /// directory runs on loopback HTTP.
     #[must_use]
     pub fn new(plc: &str) -> Self {
         Self {
             plc: plc.trim_end_matches('/').to_owned(),
             allow_insecure_local: false,
+            allow_insecure_plc: false,
             http: build_http_client(false),
+            plc_http: build_http_client(false),
             cache: Mutex::new(HashMap::new()),
             cache_ttl: DID_DOCUMENT_CACHE_TTL,
         }
@@ -70,7 +76,21 @@ impl PlcResolver {
     #[must_use]
     pub fn with_insecure_local(mut self, allow: bool) -> Self {
         self.allow_insecure_local = allow;
+        // Never narrows an earlier `with_insecure_plc(true)`, so the order of
+        // the two builder calls does not matter.
+        self.allow_insecure_plc |= allow;
         self.http = build_http_client(allow);
+        self.plc_http = build_http_client(self.allow_insecure_plc);
+        self
+    }
+
+    /// Enables or disables `http://` loopback access strictly for querying the
+    /// configured `did:plc` directory URL (`self.plc`), without loosening
+    /// HTTPS requirements for `did:web` or PDS endpoints inside DID documents.
+    #[must_use]
+    pub fn with_insecure_plc(mut self, allow: bool) -> Self {
+        self.allow_insecure_plc = allow;
+        self.plc_http = build_http_client(self.allow_insecure_local || allow);
         self
     }
 
@@ -80,12 +100,19 @@ impl PlcResolver {
             .map_err(|e| Error::port("did", format!("http client: {e}")))
     }
 
+    fn plc_client(&self) -> Result<&reqwest::Client> {
+        self.plc_http
+            .as_ref()
+            .map_err(|e| Error::port("did", format!("http client: {e}")))
+    }
+
     fn doc_url(&self, did: &str) -> Result<Url> {
         validate_did(did, self.allow_insecure_local)?;
         if did.starts_with("did:plc:") {
-            let base = checked_base_url("plc directory", &self.plc, self.allow_insecure_local)?;
+            let allow_plc = self.allow_insecure_plc || self.allow_insecure_local;
+            let base = checked_base_url("plc directory", &self.plc, allow_plc)?;
             let raw = format!("{}/{did}", base.as_str().trim_end_matches('/'));
-            checked_endpoint("did document", &raw, self.allow_insecure_local)
+            checked_endpoint("did document", &raw, allow_plc)
         } else if let Some(host_part) = did.strip_prefix("did:web:") {
             let decoded = host_part.replace("%3A", ":").replace("%3a", ":");
             let scheme = if self.allow_insecure_local
@@ -121,8 +148,12 @@ impl PlcResolver {
             return Ok(hit);
         }
         let url = self.doc_url(did)?;
-        let res = self
-            .client()?
+        let http = if did.starts_with("did:plc:") {
+            self.plc_client()?
+        } else {
+            self.client()?
+        };
+        let res = http
             .get(url)
             .headers(HeaderMap::new())
             .send()
@@ -411,10 +442,11 @@ pub(crate) async fn verify_handle_did(
 
 /// Resolves a handle or DID to a verified DID.
 ///
-/// Handles are resolved through `pds` when given, then
-/// `https://<handle>/.well-known/atproto-did`, then the public Bluesky
-/// resolver, and verified bidirectionally against the resolved DID document's
-/// `alsoKnownAs`.
+/// Outside local devnet mode (`!xrpc.allow_insecure_local()`), handles are
+/// resolved authoritatively from the handle domain itself via `_atproto.<handle>`
+/// DNS TXT (`did=...`) and `https://<handle>/.well-known/atproto-did`, any PDS
+/// `resolveHandle` result must agree with the domain proof, and the resolved DID
+/// document must list `at://<handle>` in `alsoKnownAs`.
 pub async fn resolve_identity(
     xrpc: &Xrpc,
     resolver: &dyn DidResolver,
@@ -427,19 +459,122 @@ pub async fn resolve_identity(
         resolver.pds_endpoint(identifier).await?;
         return Ok(identifier.to_owned());
     }
+    resolve_handle_for_directory(xrpc, resolver, pds, identifier, DEFAULT_DOH_ENDPOINT).await
+}
+
+/// Resolves a handle cleanly via `pds` (local devnet only) or authoritative
+/// domain-first proofs (`_atproto.<handle>` DNS TXT and `/.well-known/atproto-did`)
+/// and verifies bidirectionality against `resolver`.
+pub(crate) async fn resolve_handle_for_directory(
+    xrpc: &Xrpc,
+    resolver: &dyn DidResolver,
+    pds: Option<&str>,
+    identifier: &str,
+    doh_endpoint: &str,
+) -> Result<String> {
+    let allow_local = xrpc.allow_insecure_local();
     let handle = identifier.strip_prefix('@').unwrap_or(identifier);
     validate_handle(handle)?;
+    if !allow_local {
+        return resolve_handle_strict(xrpc, xrpc, doh_endpoint, resolver, pds, handle).await;
+    }
     if let Some(pds) = pds {
         let pds = pds.trim_end_matches('/');
         if let Ok(did) = resolve_handle(xrpc, pds, handle).await {
-            return verify_handle_did(resolver, handle, &did, allow_local).await;
+            return verify_handle_did(resolver, handle, &did, true).await;
         }
     }
     if let Ok(did) = resolve_handle_well_known(xrpc, handle).await {
-        return verify_handle_did(resolver, handle, &did, allow_local).await;
+        return verify_handle_did(resolver, handle, &did, true).await;
     }
     let did = resolve_handle(xrpc, "https://public.api.bsky.app", handle).await?;
-    verify_handle_did(resolver, handle, &did, allow_local).await
+    verify_handle_did(resolver, handle, &did, true).await
+}
+
+/// Strict domain-authoritative handle resolution (`!allow_insecure_local` policy).
+pub(crate) async fn resolve_handle_strict(
+    pds_xrpc: &Xrpc,
+    doh_xrpc: &Xrpc,
+    doh_endpoint: &str,
+    resolver: &dyn DidResolver,
+    pds: Option<&str>,
+    handle: &str,
+) -> Result<String> {
+    validate_handle(handle)?;
+    // Conflicting TXT records are a protocol error and stop resolution; a DoH
+    // service that is down or blocked only means the DNS proof is unavailable,
+    // so `.well-known` can still prove the handle.
+    let dns_did = match resolve_handle_dns_at(doh_xrpc, doh_endpoint, handle).await {
+        Ok(did) => did,
+        Err(e @ Error::Protocol(_)) => return Err(e),
+        Err(_) => None,
+    };
+    let http_did = resolve_handle_well_known(pds_xrpc, handle).await.ok();
+    let domain_did = match (dns_did, http_did) {
+        (Some(dns), Some(http)) if dns != http => {
+            return Err(Error::Protocol(format!(
+                "conflicting domain proofs for {handle}: _atproto TXT resolved {dns}, \
+                 well-known resolved {http}"
+            )));
+        }
+        (Some(dns), _) => dns,
+        (None, Some(http)) => http,
+        (None, None) => {
+            return Err(Error::NotFound(format!(
+                "no authoritative _atproto DNS TXT or .well-known/atproto-did record for {handle}"
+            )));
+        }
+    };
+    validate_did(&domain_did, false)?;
+    if let Some(pds_url) = pds {
+        let pds_url = pds_url.trim_end_matches('/');
+        if let Ok(pds_did) = resolve_handle(pds_xrpc, pds_url, handle).await
+            && pds_did != domain_did
+        {
+            return Err(Error::NotAuthorized(format!(
+                "PDS resolveHandle returned {pds_did} for {handle}, contradicting domain proof {domain_did}"
+            )));
+        }
+    }
+    verify_handle_did(resolver, handle, &domain_did, false).await
+}
+
+/// Resolves an account handle from `_atproto.<handle>` TXT records using
+/// DNS-over-HTTPS (`https://cloudflare-dns.com/dns-query`).
+pub async fn resolve_handle_dns(xrpc: &Xrpc, handle: &str) -> Result<Option<String>> {
+    resolve_handle_dns_at(xrpc, DEFAULT_DOH_ENDPOINT, handle).await
+}
+
+/// Resolves an account handle from `_atproto.<handle>` TXT records against an
+/// explicit DNS-over-HTTPS JSON endpoint.
+pub async fn resolve_handle_dns_at(
+    xrpc: &Xrpc,
+    doh_endpoint: &str,
+    handle: &str,
+) -> Result<Option<String>> {
+    let handle = handle.strip_prefix('@').unwrap_or(handle);
+    validate_handle(handle)?;
+    let qname = format!("_atproto.{}", handle.to_ascii_lowercase());
+    let answers = fetch_doh_txt_answers(xrpc, doh_endpoint, &qname).await?;
+    let mut found: Option<String> = None;
+    for data in answers {
+        let txt = unquote_dns_txt(&data)?;
+        let Some(did) = txt.trim().strip_prefix("did=") else {
+            continue;
+        };
+        let did = did.trim();
+        validate_did(did, false)?;
+        if let Some(prev) = &found {
+            if prev != did {
+                return Err(Error::Protocol(format!(
+                    "conflicting _atproto TXT records for {handle}"
+                )));
+            }
+        } else {
+            found = Some(did.to_owned());
+        }
+    }
+    Ok(found)
 }
 
 fn unquote_dns_txt(raw: &str) -> Result<String> {
@@ -564,27 +699,22 @@ pub async fn resolve_dns_anchor(xrpc: &Xrpc, handle: &str) -> Result<Option<Trus
     resolve_dns_anchor_at(xrpc, DEFAULT_DOH_ENDPOINT, handle).await
 }
 
-/// Resolves an optional out-of-band root anchor from `_dern.<handle>` TXT
-/// records against an explicit DNS-over-HTTPS JSON endpoint.
-pub async fn resolve_dns_anchor_at(
+async fn fetch_doh_txt_answers(
     xrpc: &Xrpc,
     doh_endpoint: &str,
-    handle: &str,
-) -> Result<Option<TrustAnchor>> {
+    qname: &str,
+) -> Result<Vec<String>> {
     let allow_local = xrpc.allow_insecure_local();
-    let handle = handle.strip_prefix('@').unwrap_or(handle);
-    validate_handle(handle)?;
     let url = checked_endpoint("dns-over-https", doh_endpoint, allow_local)?;
-    let qname = format!("_dern.{}", handle.to_ascii_lowercase());
     let req = xrpc
         .client()?
         .get(url)
-        .query(&[("name", qname.as_str()), ("type", "TXT")])
+        .query(&[("name", qname), ("type", "TXT")])
         .header(reqwest::header::ACCEPT, "application/dns-json")
         .build()
         .map_err(|e| Error::port("dns", e))?;
     let res = xrpc
-        .send_with_retry("dns-anchor", req, MAX_ATPROTO_DID_BYTES, true)
+        .send_with_retry("dns-txt", req, MAX_ATPROTO_DID_BYTES, true)
         .await?;
     if !res.status.is_success() {
         return Err(Error::port("dns", format!("DoH HTTP {}", res.status)));
@@ -592,16 +722,16 @@ pub async fn resolve_dns_anchor_at(
     let body: serde_json::Value =
         serde_json::from_str(&res.text).map_err(|e| Error::malformed("dns json", e))?;
     match body["Status"].as_u64() {
-        Some(3) => return Ok(None),
+        Some(3) => return Ok(Vec::new()),
         Some(0) | None => {}
         Some(code) => {
             return Err(Error::port("dns", format!("DoH status {code}")));
         }
     }
     let Some(answers) = body["Answer"].as_array() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let mut found: Option<TrustAnchor> = None;
+    let mut out = Vec::new();
     for ans in answers {
         if ans["type"].as_u64() != Some(16) {
             continue;
@@ -609,13 +739,31 @@ pub async fn resolve_dns_anchor_at(
         let Some(name) = ans["name"].as_str() else {
             continue;
         };
-        if !name.trim_end_matches('.').eq_ignore_ascii_case(&qname) {
+        if !name.trim_end_matches('.').eq_ignore_ascii_case(qname) {
             continue;
         }
         let Some(data) = ans["data"].as_str() else {
             continue;
         };
-        let anchor = parse_dns_anchor_txt(data)?;
+        out.push(data.to_owned());
+    }
+    Ok(out)
+}
+
+/// Resolves an optional out-of-band root anchor from `_dern.<handle>` TXT
+/// records against an explicit DNS-over-HTTPS JSON endpoint.
+pub async fn resolve_dns_anchor_at(
+    xrpc: &Xrpc,
+    doh_endpoint: &str,
+    handle: &str,
+) -> Result<Option<TrustAnchor>> {
+    let handle = handle.strip_prefix('@').unwrap_or(handle);
+    validate_handle(handle)?;
+    let qname = format!("_dern.{}", handle.to_ascii_lowercase());
+    let answers = fetch_doh_txt_answers(xrpc, doh_endpoint, &qname).await?;
+    let mut found: Option<TrustAnchor> = None;
+    for data in answers {
+        let anchor = parse_dns_anchor_txt(&data)?;
         if let Some(prev) = &found {
             if *prev != anchor {
                 return Err(Error::Protocol(format!(
@@ -1009,5 +1157,166 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn insecure_plc_survives_a_later_strict_insecure_local() {
+        let resolver = PlcResolver::new("http://127.0.0.1:2582")
+            .with_insecure_plc(true)
+            .with_insecure_local(false);
+        assert!(resolver.doc_url("did:plc:abcdefghijklmnopqrstuvwx").is_ok());
+        assert!(resolver.doc_url("did:web:localhost%3A8080").is_err());
+    }
+
+    #[tokio::test]
+    async fn insecure_plc_does_not_allow_http_pds_or_did_web_localhost() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let doc = serde_json::json!({
+            "id": did,
+            "alsoKnownAs": ["at://alice.example"],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": "http://127.0.0.1:2583"
+            }]
+        })
+        .to_string();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    doc.len(),
+                    doc
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let resolver =
+            PlcResolver::new(&format!("http://127.0.0.1:{port}")).with_insecure_plc(true);
+        assert!(resolver.pds_endpoint(did).await.is_err());
+        assert!(
+            resolver
+                .pds_endpoint("did:web:localhost%3A8080")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_handle_resolution_rejects_lying_pds_against_atproto_dns_txt() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn serve(body: String, content_type: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let b = body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = s.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://localhost:{port}")
+        }
+
+        let victim_did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let attacker_did = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // Both DID documents claim `at://alice.example`, so without domain-first resolution
+        // a lying PDS could spoof the victim handle to `attacker_did`.
+        let resolver = MockResolver {
+            pds: "https://pds.example".into(),
+            handles: vec!["alice.example".into()],
+        };
+        let local_xrpc = Xrpc::new().with_insecure_local(true);
+        let lying_pds = serve(
+            serde_json::json!({ "did": attacker_did }).to_string(),
+            "application/json",
+        )
+        .await;
+        let doh_url = format!(
+            "{}/dns-query",
+            serve(
+                serde_json::json!({
+                    "Status": 0,
+                    "Answer": [{
+                        "name": "_atproto.alice.example.",
+                        "type": 16,
+                        "data": format!("\"did={victim_did}\"")
+                    }]
+                })
+                .to_string(),
+                "application/dns-json",
+            )
+            .await
+        );
+
+        let err = resolve_handle_strict(
+            &local_xrpc,
+            &local_xrpc,
+            &doh_url,
+            &resolver,
+            Some(&lying_pds),
+            "alice.example",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::NotAuthorized(_)), "{err:?}");
+
+        // Without any authoritative domain proof, a lying PDS cannot resolve the handle in strict mode.
+        let nx_doh = format!(
+            "{}/dns-query",
+            serve(
+                serde_json::json!({ "Status": 3 }).to_string(),
+                "application/dns-json"
+            )
+            .await
+        );
+        let err_missing = resolve_handle_strict(
+            &local_xrpc,
+            &local_xrpc,
+            &nx_doh,
+            &resolver,
+            Some(&lying_pds),
+            "alice.example",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_missing, Error::NotFound(_)), "{err_missing:?}");
+
+        // When PDS agrees with DNS proof (or returns no override), it resolves to victim_did.
+        let honest_pds = serve(
+            serde_json::json!({ "did": victim_did }).to_string(),
+            "application/json",
+        )
+        .await;
+        let matched_did = resolve_handle_strict(
+            &local_xrpc,
+            &local_xrpc,
+            &doh_url,
+            &resolver,
+            Some(&honest_pds),
+            "alice.example",
+        )
+        .await
+        .unwrap();
+        assert_eq!(matched_did, victim_did);
     }
 }

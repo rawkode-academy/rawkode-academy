@@ -612,10 +612,11 @@ proptest! {
         let parent: Vec<Option<usize>> = std::iter::once(None)
             .chain(parents.iter().enumerate().map(|(i, p)| Some(p.index(i + 1))))
             .collect();
+        let root_vk = acct.root().verifying_key();
         let mut devices: Vec<_> = (0..n)
             .map(|i| match parent[i] {
                 None => cert::certify_device(did, acct.root(), &keys[i].public(), "d", kind(i), 1).unwrap(),
-                Some(p) => cert::vouch_for_device(did, &keys[p], &keys[i].public(), "d", kind(i), 1).unwrap(),
+                Some(p) => cert::vouch_for_device(did, &root_vk, &keys[p], &keys[i].public(), "d", kind(i), 1).unwrap(),
             })
             .collect();
         devices.rotate_left(shuffle.index(n));

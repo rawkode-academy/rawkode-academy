@@ -612,10 +612,24 @@ pub trait RollbackStore: Send + Sync {
     async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()>;
     /// Head of the audit log last verified for a vault: `seq` and entry hash.
     async fn audit_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>>;
-    /// Records a verified audit log head. A lower `seq` than the one stored
-    /// is ignored; an equal one replaces it, since a fork at the head may
-    /// resolve the other way once both branches are seen.
+    /// All verified audit-log branch tips for a vault: `(seq, entry hash)`.
+    async fn audit_high_waters(&self, vault: &VaultRef) -> Result<Vec<(u64, [u8; 32])>> {
+        Ok(self.audit_high_water(vault).await?.into_iter().collect())
+    }
+    /// Records a verified audit log head. A lower or equal `seq` than the one
+    /// stored is ignored so forks cannot overwrite an existing branch tip.
     async fn set_audit_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()>;
+    /// Stores the merged set of verified audit-log branch tips for a vault.
+    async fn set_audit_high_waters(
+        &self,
+        vault: &VaultRef,
+        tips: &[(u64, [u8; 32])],
+    ) -> Result<()> {
+        if let Some(max) = tips.iter().max_by_key(|(seq, _)| *seq).copied() {
+            self.set_audit_high_water(vault, max).await?;
+        }
+        Ok(())
+    }
     /// Replaces the stored audit head, even with a lower `seq`, or forgets
     /// it with `None`. Only for an operator accepting a reported deletion.
     async fn replace_audit_high_water(

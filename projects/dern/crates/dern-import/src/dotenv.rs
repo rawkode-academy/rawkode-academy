@@ -87,20 +87,22 @@ pub fn import_dotenv(
 }
 
 fn parse_dotenv_entries(input: &str) -> Result<Vec<(String, Zeroizing<String>)>> {
+    let limits = crate::model::ImportLimits::default();
+    limits.check_metadata_len(input.len(), ".env")?;
     let mut out = Vec::new();
-    let chars: Vec<char> = input.chars().collect();
+    let bytes = input.as_bytes();
     let mut i = 0usize;
-    let len = chars.len();
+    let len = bytes.len();
 
     while i < len {
-        while i < len && matches!(chars[i], ' ' | '\t' | '\r' | '\n') {
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
             i += 1;
         }
         if i >= len {
             break;
         }
-        if chars[i] == '#' {
-            while i < len && chars[i] != '\n' {
+        if bytes[i] == b'#' {
+            while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
@@ -108,25 +110,23 @@ fn parse_dotenv_entries(input: &str) -> Result<Vec<(String, Zeroizing<String>)>>
 
         let line_start = i;
         let mut eq_pos = None;
-        while i < len && chars[i] != '\n' {
-            if chars[i] == '=' && eq_pos.is_none() {
+        while i < len && bytes[i] != b'\n' {
+            if bytes[i] == b'=' && eq_pos.is_none() {
                 eq_pos = Some(i);
             }
             i += 1;
         }
         let Some(eq) = eq_pos else {
-            let line: String = chars[line_start..i].iter().collect();
             return Err(ImportError::malformed(
                 ".env line",
-                format!("missing '=' in {:?}", line.trim()),
+                format!("missing '=' in {:?}", input[line_start..i].trim()),
             ));
         };
 
-        let raw_key: String = chars[line_start..eq].iter().collect();
+        let raw_key = input[line_start..eq].trim();
         let key = raw_key
-            .trim()
             .strip_prefix("export ")
-            .unwrap_or(raw_key.trim())
+            .unwrap_or(raw_key)
             .trim()
             .to_owned();
         if key.is_empty() {
@@ -134,25 +134,25 @@ fn parse_dotenv_entries(input: &str) -> Result<Vec<(String, Zeroizing<String>)>>
         }
 
         let mut v_idx = eq + 1;
-        while v_idx < len && matches!(chars[v_idx], ' ' | '\t') {
+        while v_idx < len && matches!(bytes[v_idx], b' ' | b'\t') {
             v_idx += 1;
         }
 
-        let value = if v_idx < len && (chars[v_idx] == '"' || chars[v_idx] == '\'') {
-            let quote = chars[v_idx];
+        let value = if v_idx < len && matches!(bytes[v_idx], b'"' | b'\'') {
+            let quote = bytes[v_idx] as char;
             v_idx += 1;
             let mut val = Zeroizing::new(String::new());
-            let mut closed = false;
-            while v_idx < len {
-                let c = chars[v_idx];
-                v_idx += 1;
+            let mut iter = input[v_idx..].char_indices();
+            let mut closed_at = None;
+            while let Some((offset, c)) = iter.next() {
                 if c == quote {
-                    closed = true;
+                    closed_at = Some(v_idx + offset + c.len_utf8());
                     break;
                 }
-                if quote == '"' && c == '\\' && v_idx < len {
-                    let esc = chars[v_idx];
-                    v_idx += 1;
+                if quote == '"'
+                    && c == '\\'
+                    && let Some((_, esc)) = iter.next()
+                {
                     match esc {
                         'n' => val.push('\n'),
                         'r' => val.push('\r'),
@@ -164,25 +164,25 @@ fn parse_dotenv_entries(input: &str) -> Result<Vec<(String, Zeroizing<String>)>>
                             val.push(other);
                         }
                     }
-                } else {
-                    val.push(c);
+                    continue;
                 }
+                val.push(c);
             }
-            if !closed {
+            let Some(mut end_idx) = closed_at else {
                 return Err(ImportError::malformed(
                     ".env value",
                     format!("unterminated quoted string for key {key:?}"),
                 ));
+            };
+            while end_idx < len && bytes[end_idx] != b'\n' {
+                end_idx += 1;
             }
-            while v_idx < len && chars[v_idx] != '\n' {
-                v_idx += 1;
-            }
-            i = v_idx;
+            i = end_idx;
             val
         } else {
-            let raw_val: String = chars[v_idx..i].iter().collect();
-            Zeroizing::new(strip_unquoted_comment(&raw_val).to_owned())
+            Zeroizing::new(strip_unquoted_comment(&input[v_idx..i]).to_owned())
         };
+        limits.check_entry_count(out.len() + 1, ".env entries")?;
         out.push((key, value));
     }
     Ok(out)
@@ -256,6 +256,8 @@ pub fn import_json_secrets(
     vault_name: &str,
     item_name: &str,
 ) -> Result<ImportBatch> {
+    let limits = crate::model::ImportLimits::default();
+    limits.check_metadata_len(json_str.len(), "JSON secrets")?;
     let vault = sanitize_vault_name(vault_name);
     let target_name = sanitize_item_name(item_name, "secrets");
     let value: serde_json::Value =
@@ -266,6 +268,7 @@ pub fn import_json_secrets(
             "expected a top-level JSON object of key/value pairs",
         ));
     };
+    limits.check_entry_count(obj.len(), "JSON secrets entries")?;
 
     let mut batch = ImportBatch::new(ImportSource::JsonSecrets);
     let mut env_fields = BTreeMap::new();
@@ -308,4 +311,27 @@ pub fn import_json_secrets(
     }
     batch.push_item(ImportedItem::new(vault, pt));
     Ok(batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn dotenv_parses_utf8_quotes_and_rejects_excessive_entries() {
+        let env_text = "GREETING=\"héllo \\nworld\"\nAPI_TOKEN='café'\n";
+        let entries = parse_dotenv_entries(env_text).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "GREETING");
+        assert_eq!(entries[0].1.as_str(), "héllo \nworld");
+        assert_eq!(entries[1].0, "API_TOKEN");
+        assert_eq!(entries[1].1.as_str(), "café");
+
+        let mut too_many = String::new();
+        for i in 0..=crate::model::ImportLimits::default().max_archive_entries {
+            writeln!(too_many, "K_{i}=v").unwrap();
+        }
+        assert!(parse_dotenv_entries(&too_many).is_err());
+    }
 }

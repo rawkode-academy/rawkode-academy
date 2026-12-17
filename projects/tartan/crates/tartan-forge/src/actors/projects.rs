@@ -163,6 +163,10 @@ pub struct ProjectInfo {
     /// Optional group inherited from the cuenv package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The image file the project's `tartan.cue` names, as a path from the repository's root,
+    /// read at `sha`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// The commit it was found at.
     pub sha: String,
     /// Open issues reported by enabled installations of this project.
@@ -220,7 +224,7 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 /// disabling the last installation never removes a project from the switcher.
 const PROJECTS: &str =
     "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name,
-        COALESCE(c.count, 0)
+        COALESCE(c.count, 0), p.image
     FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
     LEFT JOIN _tartan_open_issues AS c ON c.child = i.installation_id
     WHERE p.present = 1";
@@ -239,6 +243,7 @@ fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>>
                     sha: text(row, 2)?,
                     display_name: optional_text(row, 7)?,
                     group: optional_text(row, 8)?,
+                    image: optional_text(row, 10)?,
                     open_issues: 0,
                     installations: Vec::new(),
                 });
@@ -459,6 +464,20 @@ impl Repo {
                     continue;
                 }
             };
+            ctx.sql()
+                .execute(
+                    "UPDATE projects SET image = ? WHERE name = ?",
+                    Some(vec![
+                        param_optional_text(config.image.as_deref().map(|image| {
+                            match project.root.as_str() {
+                                "" => image.to_owned(),
+                                root => format!("{root}/{image}"),
+                            }
+                        })),
+                        param_text(project.name.as_str()),
+                    ]),
+                )
+                .await?;
             let wanted = config
                 .extensions
                 .into_iter()
@@ -480,6 +499,7 @@ impl Repo {
                 available,
                 None,
                 false,
+                None,
             )
             .await?;
             if !installed {
@@ -511,6 +531,7 @@ impl Repo {
                 available,
                 None,
                 false,
+                None,
             )
             .await?;
         }
@@ -669,6 +690,7 @@ mod tests {
                 Text("API".into()),
                 Text("Services".into()),
                 rivetkit::ColumnValue::Integer(if extension == "issues" { 5 } else { 0 }),
+                Text(format!("apps/{name}/logo.svg")),
             ]
         };
         let mut empty = row("site", "");
@@ -679,6 +701,8 @@ mod tests {
         assert_eq!(projects[0].display_name.as_deref(), Some("API"));
         assert_eq!(projects[0].group.as_deref(), Some("Services"));
         assert!(projects[1].group.is_none());
+        assert_eq!(projects[0].image.as_deref(), Some("apps/api/logo.svg"));
+        assert!(projects[1].image.is_none());
         assert_eq!(projects[0].open_issues, 5);
         assert_eq!(projects[1].open_issues, 0);
         assert_eq!(projects[0].installations.len(), 2);

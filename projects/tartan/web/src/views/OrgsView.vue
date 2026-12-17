@@ -141,7 +141,7 @@ const styles = {
 			<ul :class="styles.grid" role="list">
 				<li v-for="org in orgs.children" :key="org.path">
 					<RouterLink :to="nodeLocation(org.path)" :class="styles.tile">
-						<Avatar :name="org.slug" shape="square" size="lg" />
+						<Avatar :name="org.slug" :src="org.image" shape="square" size="lg" />
 						<span :class="styles.text">
 							<span :class="styles.name">{{ org.slug }}</span>
 							<span :class="styles.sub">

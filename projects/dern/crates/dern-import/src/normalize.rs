@@ -349,7 +349,11 @@ pub fn parse_iso_timestamp(raw: &str) -> Option<u64> {
     let y: i64 = dp.next()?.parse().ok()?;
     let m: i64 = dp.next()?.parse().ok()?;
     let d: i64 = dp.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if dp.next().is_some()
+        || !(0..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+    {
         return None;
     }
     let time_clean = time_str
@@ -362,16 +366,34 @@ pub fn parse_iso_timestamp(raw: &str) -> Option<u64> {
     let hh: i64 = tp.next()?.parse().ok()?;
     let mm: i64 = tp.next()?.parse().ok()?;
     let ss: i64 = tp.next().unwrap_or("0").parse().ok()?;
+    if tp.next().is_some()
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=60).contains(&ss)
+    {
+        return None;
+    }
 
-    // Howard Hinnant's days_from_civil.
-    let y_adj = y - i64::from(m <= 2);
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
+    // Howard Hinnant's days_from_civil (checked arithmetic against malformed years).
+    let y_adj = y.checked_sub(i64::from(m <= 2))?;
+    let era = if y_adj >= 0 {
+        y_adj
+    } else {
+        y_adj.checked_sub(399)?
+    } / 400;
+    let yoe = y_adj.checked_sub(era.checked_mul(400)?)?;
     let m_adj = if m > 2 { m - 3 } else { m + 9 };
     let doy = (153 * m_adj + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let total = days * 86_400 + hh * 3_600 + mm * 60 + ss;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
+    let total = days
+        .checked_mul(86_400)?
+        .checked_add(hh * 3_600)?
+        .checked_add(mm * 60)?
+        .checked_add(ss)?;
     u64::try_from(total).ok()
 }
 
@@ -418,4 +440,25 @@ pub fn parse_bool_flag(raw: &str) -> bool {
         raw.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "y"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_iso_timestamp_rejects_overflow_and_out_of_range_fields() {
+        assert_eq!(
+            parse_iso_timestamp("2024-03-15T12:30:45Z"),
+            Some(1_710_505_845)
+        );
+        assert_eq!(
+            parse_iso_timestamp("999999999999999999-01-01T00:00:00Z"),
+            None
+        );
+        assert_eq!(parse_iso_timestamp("2024-01-01T25:00:00Z"), None);
+        assert_eq!(parse_iso_timestamp("2024-01-01T00:60:00Z"), None);
+        assert_eq!(parse_iso_timestamp("2024-01-01-02T00:00:00Z"), None);
+        assert_eq!(parse_iso_timestamp("2024-01-01T00:00:00:00Z"), None);
+    }
 }
