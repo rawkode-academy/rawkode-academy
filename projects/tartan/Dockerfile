@@ -28,7 +28,11 @@ ARG WASM_TOOLS_VERSION=1.263.0
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	cargo install --locked --root /usr/local wasm-tools --version "$WASM_TOOLS_VERSION"
 WORKDIR /src
-COPY . .
+# Only what the extension crates read, so a change to the forge alone reuses this layer.
+COPY extensions/ extensions/
+COPY sdk/ sdk/
+COPY wit/ wit/
+COPY scripts/build-extension.sh scripts/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	rustup target add wasm32-unknown-unknown \
 	&& for extension in issues kanban openspec adr reviews delivery fixture; do \
@@ -48,12 +52,28 @@ RUN --mount=type=cache,target=/root/.npm \
 	&& test -f dist/index.html
 
 # ---- tartan and tt -----------------------------------------------------------------------------
-FROM rust AS tartan
+# The dependencies are compiled in a layer of their own (cargo-chef), keyed on the manifests and
+# Cargo.lock only, so the build cache keeps them and a change to the forge recompiles only its
+# own crates. A cache mount would not survive the CI runner.
+FROM rust AS chef
+ARG CARGO_CHEF_VERSION=0.1.78
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+	cargo install --locked --root /usr/local cargo-chef --version "$CARGO_CHEF_VERSION"
 WORKDIR /src
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS tartan
+ENV CARGO_PROFILE_RELEASE_DEBUG=0 \
+	CARGO_PROFILE_RELEASE_STRIP=debuginfo
+COPY --from=planner /src/recipe.json recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+	cargo chef cook --release --locked -p tartan -p tt --recipe-path recipe.json
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-	--mount=type=cache,target=/src/target \
-	CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo cargo build --release --locked -p tartan -p tt \
+	cargo build --release --locked -p tartan -p tt \
 	&& install -D -m 0755 target/release/tartan /out/tartan \
 	&& install -D -m 0755 target/release/tt /out/tt
 

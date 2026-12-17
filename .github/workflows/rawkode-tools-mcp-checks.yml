@@ -26,8 +26,8 @@ jobs:
       - name: Synchronize repository environment
         working-directory: .
         run: |
-          curl -fsSL https://github.com/cuenv/cuenv/releases/download/0.91.0/cuenv-linux-x64 -o /tmp/cuenv
-          echo 'a2062dfca8321b5d4f7dac0dfbf5b2971edfa016f46abf0b6476a05bad66aa1c  /tmp/cuenv' | sha256sum --check --status
+          curl -fsSL https://github.com/cuenv/cuenv/releases/download/0.91.1/cuenv-linux-x64 -o /tmp/cuenv
+          echo 'da1aaf3307f3e33e5692cab92ac4f35e0cfc7620f77a6f453df73d12dba688f4  /tmp/cuenv' | sha256sum --check --status
           chmod +x /tmp/cuenv
           /tmp/cuenv sync -A
         env:

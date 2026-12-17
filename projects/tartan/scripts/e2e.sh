@@ -3,16 +3,76 @@
 # Everything is built with the `dev-identity` feature, so identity runs against tartan-devnet
 # on localhost and nothing reaches the public network.
 #
-# Needs REGISTRY_BIN, a CNCF distribution `registry` binary: the source registry test modules
-# and the first-party modules are published to (`cue mod publish`) and the forge under test
-# syncs them from. CUE_BIN names the cue command (default: cue on PATH). WALGIT_BIN names a
-# walgit binary for the git tests, which also need rustfs, rclone and git on PATH; building
-# the extensions needs jq and wasm-tools (or WASM_TOOLS).
+#   scripts/e2e.sh [part...]
+#
+# With no part it runs them all, in order. CI runs them as separate jobs, side by side:
+#
+#   checks   the documentation site, formatting and lints (with and without dev-identity) and
+#            the extensions' own checks and tests
+#   tests    the workspace's tests, built with dev-identity
+#   suites   the suites that need the extension packages, the module registries, walgit and
+#            RustFS (each run with --include-ignored)
+#
+# `suites` needs REGISTRY_BIN, a CNCF distribution `registry` binary: the source registry test
+# modules and the first-party modules are published to (`cue mod publish`) and the forge under
+# test syncs them from. CUE_BIN names the cue command (default: cue on PATH). WALGIT_BIN names a
+# walgit binary for the git tests, which also need rustfs, rclone and git on PATH; building the
+# extensions needs jq and wasm-tools (or WASM_TOOLS).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+parts=("$@")
+[[ ${#parts[@]} -gt 0 ]] || parts=(checks tests suites)
+for part in "${parts[@]}"; do
+	case "$part" in
+		checks | tests | suites) ;;
+		*) echo "unknown part: $part (expected checks, tests or suites)" >&2; exit 2 ;;
+	esac
+done
+runs() { [[ " ${parts[*]} " == *" $1 "* ]]; }
+
+cd "$root"
+features=(--features tartan/dev-identity,tt/dev-identity)
+
+if runs checks; then
+	# The documentation site builds and its pages lint clean.
+	[[ -d docs/node_modules ]] || npm --prefix docs ci --silent
+	npm --prefix docs run --silent build >/dev/null
+	npm --prefix docs run --silent lint:docs
+
+	# The identity switches compile only with `dev-identity` (design D12); the release build must
+	# stay clean without them too.
+	cargo fmt --check
+	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets "${features[@]}" -- -D warnings
+
+	# The extensions' own checks and tests.
+	for extension in issues kanban openspec adr reviews delivery; do
+		(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
+	done
+
+	# The admin token is gone: nothing outside the change's own design history mentions it.
+	if git grep -n dev-admin-token -- ':!openspec/' ':!scripts/e2e.sh' ':!env.cue'; then
+		echo "dev-admin-token is still referenced" >&2
+		exit 1
+	fi
+fi
+
+runs tests || runs suites || exit 0
+
 RIVET_ENGINE_BINARY_PATH="$("$root/scripts/rivet-engine.sh")"
 export RIVET_ENGINE_BINARY_PATH
+# The tests run the real `tt`, built with the same feature (tests that drive it read TT_BIN).
+cargo build --quiet -p tt --features dev-identity
+TT_BIN="${CARGO_TARGET_DIR:-$root/target}/debug/tt"
+export TT_BIN
+
+if runs tests; then
+	cargo test "${features[@]}"
+fi
+
+runs suites || exit 0
+
 : "${REGISTRY_BIN:?set REGISTRY_BIN to a CNCF distribution registry binary}"
 : "${WALGIT_BIN:?set WALGIT_BIN to a walgit binary for the git tests}"
 for tool in jq rustfs rclone git; do
@@ -21,31 +81,6 @@ done
 CUE_BIN="${CUE_BIN:-cue}"
 export CUE_BIN
 command -v "$CUE_BIN" >/dev/null || { echo "CUE_BIN ($CUE_BIN) is not a cue command" >&2; exit 1; }
-
-cd "$root"
-
-# The documentation site builds and its pages lint clean.
-[[ -d docs/node_modules ]] || npm --prefix docs ci --silent
-npm --prefix docs run --silent build >/dev/null
-npm --prefix docs run --silent lint:docs
-
-# The identity switches compile only with `dev-identity` (design D12); the release build must
-# stay clean without them too.
-features=(--features tartan/dev-identity,tt/dev-identity)
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo clippy --all-targets "${features[@]}" -- -D warnings
-# The tests run the real `tt`, built with the same feature (tests that drive it read TT_BIN).
-cargo build --quiet -p tt --features dev-identity
-TT_BIN="${CARGO_TARGET_DIR:-$root/target}/debug/tt"
-export TT_BIN
-cargo test "${features[@]}"
-
-# The admin token is gone: nothing outside the change's own design history mentions it.
-if git grep -n dev-admin-token -- ':!openspec/' ':!scripts/e2e.sh'; then
-	echo "dev-admin-token is still referenced" >&2
-	exit 1
-fi
 
 # The registries: a fresh source registry, and the address the forge under test serves its own
 # registry on. The CUE evaluator in each test process reads CUE_REGISTRY when it starts, so the
@@ -91,10 +126,7 @@ export TARTAN_MODULE_SOURCE="127.0.0.1:$source_port"
 export CUE_REGISTRY="127.0.0.1:$(free_port)+insecure"
 export CUE_CACHE_DIR="$work/cue-cache"
 
-# Extensions: their own checks and tests, then their module directories for the host's tests.
-for extension in issues kanban openspec adr reviews delivery; do
-	(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
-done
+# The extensions' module directories, for the host's tests.
 TARTAN_ISSUES_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/issues" "$root/.dev/packages/issues")"
 export TARTAN_ISSUES_PACKAGE
 TARTAN_KANBAN_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/kanban" "$root/.dev/packages/kanban")"

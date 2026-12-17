@@ -5,7 +5,7 @@
 # it without publishing. On main, the first-party CUE modules (tartan.rawkode.academy/types,
 # Issues, Kanban, OpenSpec, Reviews and Delivery, with their WebAssembly components) are published to
 # ghcr.io/rawkode-academy/tartan/modules, each version once. Each image published from main is
-# then deployed to Fly.io (projects/tartan/deploy/fly): first the Rivet engine cluster
+# then deployed to Fly.io (projects/tartan/deploy/fly): first the Rivet engine cluster, when it changed
 # (engine.toml, three instances keeping actor data in R2), then the forge as code.rawkode.academy
 # (fly.toml), with secrets read from Infisical as the github-actions identity, which only a push to
 # main in the production environment can log in as.
@@ -24,7 +24,12 @@ on:
       - .github/workflows/tartan-container.yml
       - projects/tartan/**
       - cuenv.lock
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Roll the Rivet engine out even when its fingerprint is unchanged"
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -63,7 +68,7 @@ jobs:
             aarch64) arch=arm64 ;;
             *) exit 1 ;;
           esac
-          curl -fsSL --retry 3 "https://github.com/cuenv/cuenv/releases/download/0.91.0/cuenv-linux-$arch" -o "$RUNNER_TEMP/cuenv"
+          curl -fsSL --retry 3 "https://github.com/cuenv/cuenv/releases/download/0.91.1/cuenv-linux-$arch" -o "$RUNNER_TEMP/cuenv"
           chmod +x "$RUNNER_TEMP/cuenv"
           module="$RUNNER_TEMP/provider-types"
           mkdir -p "$module/cue.mod"
@@ -91,8 +96,13 @@ jobs:
           build-args: |
             SOURCE_URL=${{ github.server_url }}/${{ github.repository }}/tree/main/projects/tartan
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
-          cache-from: type=gha,scope=tartan-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=tartan-${{ matrix.arch }}
+          # Main keeps every layer (the compiled dependencies above all) in the registry, where the
+          # repository's shared 10 GB Actions cache can't evict it; pull requests read it
+          # anonymously, the package being public, and keep their own layers in the Actions cache.
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}
+            type=gha,scope=tartan-${{ matrix.arch }}
+          cache-to: ${{ env.PUBLISH == 'true' && format('type=registry,ref={0}:buildcache-{1},mode=max,image-manifest=true,oci-mediatypes=true', env.IMAGE, matrix.arch) || format('type=gha,mode=max,scope=tartan-{0}', matrix.arch) }}
       - name: Keep the digest
         if: env.PUBLISH == 'true'
         env:
@@ -280,12 +290,42 @@ jobs:
           printf 'TARTAN_S3_ACCESS_KEY=%s\nTARTAN_S3_SECRET_KEY=%s\nRIVET__AUTH__ADMIN_TOKEN=%s\n' \
             "$TARTAN_S3_ACCESS_KEY" "$TARTAN_S3_SECRET_KEY" "$RIVET_TOKEN" \
             | flyctl secrets import --stage --app "$FLY_ENGINE_APP"
+      # The engine runs only the Rivet engine binary and the scripts that start it, so most pushes
+      # leave it as it is. Its fingerprint covers those, the Fly configuration and its secrets; the
+      # rolling deploy below runs only when the fingerprint differs from the running instances'
+      # (or they aren't all on one), or a manual run asks for it.
+      - name: Fingerprint the engine
+        id: engine
+        env:
+          FORCE: ${{ inputs.engine == true }}
+        run: |
+          set -euo pipefail
+          cd projects/tartan
+          fingerprint="$({
+            cat deploy/fly/engine.toml deploy/fly/Dockerfile deploy/fly/entrypoint.sh container/tartan-container
+            grep -E '^(FROM|ARG (DEBIAN_RELEASE|RIVET_ENGINE))' Dockerfile
+            printf '%s\n' "$TARTAN_S3_ACCESS_KEY" "$TARTAN_S3_SECRET_KEY" "$RIVET_TOKEN"
+          } | sha256sum | cut -c1-16)"
+          running="$(flyctl machines list --app "$FLY_ENGINE_APP" --json \
+            | jq -r '[.[] | .config.env.TARTAN_ENGINE_FINGERPRINT // "none"] | unique | if length == 1 then .[0] else "mixed" end')"
+          echo "engine fingerprint $fingerprint, running $running"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" = true ] || [ "$running" != "$fingerprint" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::The Rivet engine is unchanged ($fingerprint); only the forge is deployed"
+          fi
       # A rolling deploy, one instance at a time, so two of the three always hold every write.
       - name: Deploy the engine
+        if: steps.engine.outputs.deploy == 'true'
         working-directory: projects/tartan/deploy/fly
+        env:
+          FINGERPRINT: ${{ steps.engine.outputs.fingerprint }}
         run: |
           flyctl deploy --config engine.toml --app "$FLY_ENGINE_APP" \
-            --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --ha=false --wait-timeout 10m
+            --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --env "TARTAN_ENGINE_FINGERPRINT=$FINGERPRINT" \
+            --ha=false --wait-timeout 10m
       # Three instances, each on its own host with its own volume. A no-op once they exist.
       - name: Keep three engine instances
         working-directory: projects/tartan/deploy/fly
