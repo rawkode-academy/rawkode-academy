@@ -690,6 +690,7 @@ mod tests {
                 Text("API".into()),
                 Text("Services".into()),
                 rivetkit::ColumnValue::Integer(if extension == "issues" { 5 } else { 0 }),
+                Text(format!("apps/{name}/logo.svg")),
             ]
         };
         let mut empty = row("site", "");
@@ -700,6 +701,8 @@ mod tests {
         assert_eq!(projects[0].display_name.as_deref(), Some("API"));
         assert_eq!(projects[0].group.as_deref(), Some("Services"));
         assert!(projects[1].group.is_none());
+        assert_eq!(projects[0].image.as_deref(), Some("apps/api/logo.svg"));
+        assert!(projects[1].image.is_none());
         assert_eq!(projects[0].open_issues, 5);
         assert_eq!(projects[1].open_issues, 0);
         assert_eq!(projects[0].installations.len(), 2);
