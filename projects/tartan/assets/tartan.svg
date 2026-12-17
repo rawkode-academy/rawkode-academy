@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Tartan">
+	<title>Tartan</title>
+	<defs>
+		<clipPath id="tile"><rect width="64" height="64" rx="14"/></clipPath>
+	</defs>
+	<g clip-path="url(#tile)">
+		<rect width="64" height="64" fill="#1F6B4F"/>
+		<g fill="#B4362C">
+			<rect x="10" width="12" height="64" opacity=".85"/>
+			<rect x="42" width="12" height="64" opacity=".85"/>
+			<rect y="10" width="64" height="12" opacity=".7"/>
+			<rect y="42" width="64" height="12" opacity=".7"/>
+		</g>
+		<g fill="#14382B" opacity=".55">
+			<rect x="15" width="2" height="64"/>
+			<rect x="47" width="2" height="64"/>
+			<rect y="15" width="64" height="2"/>
+			<rect y="47" width="64" height="2"/>
+		</g>
+		<g fill="#D9A441">
+			<rect x="30" width="4" height="64" opacity=".95"/>
+			<rect y="30" width="64" height="4" opacity=".85"/>
+		</g>
+	</g>
+</svg>

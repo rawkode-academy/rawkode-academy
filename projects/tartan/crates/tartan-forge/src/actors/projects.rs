@@ -163,7 +163,8 @@ pub struct ProjectInfo {
     /// Optional group inherited from the cuenv package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// The image URL the project's `tartan.cue` sets.
+    /// The image file the project's `tartan.cue` names, as a path from the repository's root,
+    /// read at `sha`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// The commit it was found at.
@@ -467,7 +468,12 @@ impl Repo {
                 .execute(
                     "UPDATE projects SET image = ? WHERE name = ?",
                     Some(vec![
-                        param_optional_text(config.image.clone()),
+                        param_optional_text(config.image.as_deref().map(|image| {
+                            match project.root.as_str() {
+                                "" => image.to_owned(),
+                                root => format!("{root}/{image}"),
+                            }
+                        })),
                         param_text(project.name.as_str()),
                     ]),
                 )
@@ -684,7 +690,7 @@ mod tests {
                 Text("API".into()),
                 Text("Services".into()),
                 rivetkit::ColumnValue::Integer(if extension == "issues" { 5 } else { 0 }),
-                Null,
+                Text(format!("apps/{name}/logo.svg")),
             ]
         };
         let mut empty = row("site", "");
@@ -695,6 +701,8 @@ mod tests {
         assert_eq!(projects[0].display_name.as_deref(), Some("API"));
         assert_eq!(projects[0].group.as_deref(), Some("Services"));
         assert!(projects[1].group.is_none());
+        assert_eq!(projects[0].image.as_deref(), Some("apps/api/logo.svg"));
+        assert!(projects[1].image.is_none());
         assert_eq!(projects[0].open_issues, 5);
         assert_eq!(projects[1].open_issues, 0);
         assert_eq!(projects[0].installations.len(), 2);

@@ -112,9 +112,18 @@ pub struct RepoStatus {
     /// The open issues of the repository's installations.
     #[serde(default)]
     pub open_issues: u64,
-    /// The image URL the applied configuration sets.
+    /// The image file the applied configuration names.
     #[serde(default)]
-    pub image: Option<String>,
+    pub image: Option<RepoImage>,
+}
+
+/// An image file in the repository: its path from the repository's root, at a commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoImage {
+    /// The file's path from the repository's root.
+    pub path: String,
+    /// The commit to read it at: the configuration's.
+    pub sha: String,
 }
 
 /// Where a repository is: in the tree, and on the Git host.
@@ -218,12 +227,12 @@ impl Action for RepoStatusQuery {
     const NAME: &'static str = "status";
 }
 
-/// The optional image URL from the latest applied repository configuration.
+/// The image file the latest applied repository configuration names, if any.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RepoImageQuery {}
 
 impl Action for RepoImageQuery {
-    type Output = Option<String>;
+    type Output = Option<RepoImage>;
 
     const NAME: &'static str = "image";
 }
@@ -283,6 +292,7 @@ impl Actor for Repo {
         for column in ["display_name", "group_name", "image"] {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
         }
+        crate::actors::add_column(ctx.sql(), "repo_image", "sha", "TEXT").await?;
         for column in ["checked_sha", "report"] {
             crate::actors::add_column(ctx.sql(), "project_discovery", column, "TEXT").await?;
         }
@@ -708,16 +718,19 @@ impl Handler<Destroy> for Repo {
 }
 
 impl Repo {
-    /// The image URL of the applied configuration, if it sets one.
-    async fn image(&self, ctx: &Ctx<Self>) -> Result<Option<String>> {
+    /// The image file of the applied configuration, if it names one.
+    async fn image(&self, ctx: &Ctx<Self>) -> Result<Option<RepoImage>> {
         let stored = ctx
             .sql()
-            .query("SELECT url FROM repo_image WHERE id = 1", None)
+            .query("SELECT url, sha FROM repo_image WHERE id = 1", None)
             .await?;
-        stored
-            .rows
-            .first()
-            .map_or(Ok(None), |row| crate::sql::optional_text(row, 0))
+        let Some(row) = stored.rows.first() else {
+            return Ok(None);
+        };
+        let path = crate::sql::optional_text(row, 0)?;
+        let sha = crate::sql::optional_text(row, 1)?;
+        // Before images were paths, `url` held an absolute URL and no commit.
+        Ok(path.zip(sha).map(|(path, sha)| RepoImage { path, sha }))
     }
 
     async fn is_private(&self, ctx: &Ctx<Self>, node: &RepoNode) -> Result<bool> {
@@ -764,7 +777,7 @@ impl Handler<RepoImageQuery> for Repo {
         self: Arc<Self>,
         ctx: Ctx<Self>,
         _action: RepoImageQuery,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<RepoImage>> {
         self.image(&ctx).await
     }
 }

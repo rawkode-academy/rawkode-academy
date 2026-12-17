@@ -37,7 +37,7 @@ const API: &str = r#"package tartan
 
 import "tartan.rawkode.academy/kanban"
 
-image: "https://example.com/api.svg"
+image: "assets/api.svg"
 
 extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
 	#issues: extensions."issues.tartan.rawkode.academy"
@@ -133,15 +133,21 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         .collect();
     assert_eq!(roots, vec![("api", "services/api"), ("site", "site")]);
 
-    // A project's own configuration sets its image; a project without one has none.
+    // A project's own configuration names its image, from the project's directory; a project
+    // without one has none.
     let projects = forge
         .until(
             "the api project's image",
             async || forge.get(&format!("{REPO}/projects")).await.1,
             |list| {
                 list.as_array().is_some_and(|list| {
-                    list.iter()
-                        .any(|p| p["name"] == "api" && p["image"] == "https://example.com/api.svg")
+                    list.iter().any(|p| {
+                        p["name"] == "api"
+                            && p["image"].as_str().is_some_and(|url| {
+                                url.starts_with("/-/api/tree/acme/mono/-/code/blob/")
+                                    && url.ends_with("/services/api/assets/api.svg?raw")
+                            })
+                    })
                 })
             },
         )
