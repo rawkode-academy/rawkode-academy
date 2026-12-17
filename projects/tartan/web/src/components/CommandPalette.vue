@@ -17,8 +17,10 @@ import { basePath, commands, pagePath, tabs } from "../lib/contributions.ts";
 import { iconFor } from "../lib/icons.ts";
 import { toggleSidebar } from "../lib/layout.ts";
 import { PALETTES } from "../lib/palettes.ts";
-import { joinPath, nodeLocation, orgParam, repoLocation, repoParams, splitPath } from "../lib/paths.ts";
+import { joinPath, nodeLocation, orgParam, projectLocation, repoLocation, repoParams, splitPath } from "../lib/paths.ts";
+import { projectTitle } from "../lib/projects.ts";
 import { settings } from "../lib/settings.ts";
+import type { ProjectInfo } from "../lib/types.ts";
 import { runAction } from "../lib/ui-actions.ts";
 import Kbd from "./ds/Kbd.vue";
 import Spinner from "./ds/Spinner.vue";
@@ -69,14 +71,36 @@ const loadFiles = async (org: string, repo: string) => {
 	}
 };
 
+/** The monorepo projects of each repository the palette has listed, by repository path. */
+const projects = ref(new Map<string, ProjectInfo[] | "loading" | "none">());
+const loadProjects = async (org: string, repo: string) => {
+	const key = joinPath(org, repo);
+	if (projects.value.has(key)) return;
+	projects.value.set(key, "loading");
+	try {
+		projects.value.set(key, await client.listProjects(org, repo));
+	} catch {
+		projects.value.set(key, "none");
+	}
+};
+
 watch(
-	() => palette.open,
-	(open) => {
+	() => settings.sandbox,
+	() => {
+		files.value.clear();
+		projects.value.clear();
+	},
+);
+
+watch(
+	[() => palette.open, here],
+	([open, at]) => {
 		if (!open) return;
 		void loadNodes();
-		if (here.value) {
-			void registry.ensure(here.value.org, here.value.repo);
-			void loadFiles(here.value.org, here.value.repo);
+		if (at) {
+			void registry.ensure(at.org, at.repo);
+			void loadFiles(at.org, at.repo);
+			void loadProjects(at.org, at.repo);
 		}
 	},
 );
@@ -110,15 +134,30 @@ const searchItems = computed((): PaletteItem[] => {
 				run: go(pagePath(basePath(all, at.org, at.repo, tab.extension), tab)),
 			});
 		}
-		items.push({
-			id: "repo:search",
-			section,
-			// Offered for whatever is typed: it is how to search inside files.
-			title: term ? `Search the code for “${term}”` : "Search the code",
-			icon: "search",
-			keywords: term || "grep find text",
-			run: go({ name: "code-search", params, query: term ? { q: term } : {} }),
-		});
+		if (!term) {
+			items.push({
+				id: "repo:search",
+				section,
+				title: "Search the code",
+				icon: "search",
+				keywords: "grep find text",
+				run: go({ name: "code-search", params }),
+			});
+		}
+		const repoProjects = repoPath.value ? projects.value.get(repoPath.value) : undefined;
+		if (Array.isArray(repoProjects) && repoProjects.length >= 2) {
+			items.push(
+				...repoProjects.map((p): PaletteItem => ({
+					id: `project:${p.name}`,
+					section: `Projects in ${at.repo}`,
+					title: projectTitle(p),
+					detail: p.group ? `${p.group} · ${p.root || "/"}` : (p.root || "/"),
+					icon: "folder",
+					keywords: [p.name, p.group ?? "", p.root].filter(Boolean).join(" "),
+					run: go(projectLocation(at.org, at.repo, p.name)),
+				})),
+			);
+		}
 	}
 	items.push(
 		...nodes.value.map((node): PaletteItem => ({
@@ -148,6 +187,17 @@ const searchItems = computed((): PaletteItem[] => {
 		{ id: "page:settings", section: "Pages", title: "Settings", icon: "settings", keywords: "preferences tokens sessions account", run: go({ name: "settings" }) },
 		{ id: "page:design", section: "Pages", title: "Design system", icon: "puzzle", keywords: "components sett", run: go({ name: "design" }) },
 	);
+	if (at && term) {
+		items.push({
+			id: "repo:search",
+			section: `Search in ${at.repo}`,
+			// Offered for whatever is typed as a fallback after matching projects, nodes and files.
+			title: `Search the code for “${term}”`,
+			icon: "search",
+			keywords: term,
+			run: go({ name: "code-search", params: repoParams(at.org, at.repo), query: { q: term } }),
+		});
+	}
 	return items;
 });
 

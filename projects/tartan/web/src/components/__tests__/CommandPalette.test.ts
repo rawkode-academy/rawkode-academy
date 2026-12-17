@@ -2,7 +2,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { nextTick } from "vue";
 import { closePalette, palette } from "../../lib/command-palette.ts";
 import { settings } from "../../lib/settings.ts";
-import { sampleOwner } from "../../lib/sandbox.ts";
+import { sampleOwner, sampleState } from "../../lib/sandbox.ts";
 import { as, mountAt, settle } from "../../test-utils.ts";
 import App from "../App.vue";
 
@@ -80,4 +80,33 @@ test("inside a repository it offers its pages and finds its files", async () => 
 	document.querySelectorAll<HTMLElement>("[data-testid=command-palette] [role=option]")[at]!.click();
 	await vi.waitFor(() => expect(router.currentRoute.value.name).toBe("code-blob"));
 	expect(router.currentRoute.value.fullPath).toMatch(/\/acme\/api\/-\/blob\/[^/]+\/src\/main\.rs$/);
+});
+
+test("inside a monorepo it finds projects by display name or group and navigates there", async () => {
+	const state = sampleState();
+	state.orgs.get("acme")!.groups.get("platform")!.repos.get("web")!.projects = [
+		{
+			name: "videos",
+			displayName: "Video Catalog",
+			group: "Rawkode Academy Platform",
+			root: "projects/rawkode.academy/platform/videos",
+			sha: "a".repeat(40),
+			installations: [],
+		},
+		{
+			name: "site",
+			displayName: "Website",
+			group: "Rawkode Academy",
+			root: "projects/rawkode.academy/website",
+			sha: "a".repeat(40),
+			installations: [],
+		},
+	];
+	as(sampleOwner(), state);
+	const { router } = track(await mountAt("/acme/platform/web", App));
+	await press({ key: "k", ctrlKey: true });
+	await type("Video Catalog");
+	await vi.waitFor(() => expect(rows()[0]).toContain("Video Catalog"));
+	input()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+	await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe("/acme/platform/web/-/p/videos"));
 });

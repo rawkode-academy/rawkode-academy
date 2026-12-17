@@ -100,9 +100,10 @@ provide(repoContextKey, { org, repo, info, projects, project, scope, extensions,
 
 /** The project switcher's choices: the repository's own installations, then each project. */
 const REPOSITORY = "";
+const hasGroups = computed(() => projectList.value.some((p) => Boolean(p.group)));
 const switcherOptions = computed<Option[]>(() => [
 	{ value: REPOSITORY, label: "Repository", icon: "repo", description: "Its own installations" },
-	...[...projectList.value].sort(compareProjects).map(projectOption),
+	...[...projectList.value].sort(compareProjects).map((p) => projectOption(p, hasGroups.value)),
 ]);
 const switched = computed({
 	get: () => project.value ?? REPOSITORY,
