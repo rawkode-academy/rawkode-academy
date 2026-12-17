@@ -21,6 +21,7 @@ mod account_routes;
 mod activity_routes;
 mod api_error;
 pub mod auth;
+mod ci_routes;
 pub mod cli_auth;
 pub mod client_ip;
 mod code_routes;

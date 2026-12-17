@@ -83,4 +83,9 @@ An extension installation receives the events matching its manifest's `subscribe
 | `extension.subscribed` | forge | an installation's subscriptions changed |
 | `config.applied`, `config.refused` | repo | a configuration was applied or refused (see [Configuration](/configuration/)) |
 | `extension.installed`, `.upgraded`, `.configured`, `.uninstalled` | repo | configuration changed an installation |
+| `ci.run.created` | ci_ledger | a push or manual CI run was recorded for a repository |
+| `ci.attempt.dispatched` | ci_ledger | a CI attempt committed persist-before-create dispatch with its lease |
+| `ci.attempt.completed` | ci_ledger | a CI attempt reached a terminal state (`passed`, `passed_no_work`, `report_invalid`, `failed`, `timed_out`, `cancelled`, `infra_error`) |
+| `ci.check.updated` | ci_ledger | an advisory CI check changed state under stale-success fencing |
+| `ci.admissions.changed` | ci_control | an owner changed the forge-wide CI stop/drain switch or concurrency cap |
 | `x.<extension>.<type>` | extension | an extension emitted an event |

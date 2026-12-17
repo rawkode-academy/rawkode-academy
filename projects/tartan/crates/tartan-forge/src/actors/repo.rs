@@ -622,6 +622,25 @@ impl Handler<RecordRefEvents> for Repo {
             .await?;
         if appended > 0 {
             self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            if services()
+                .ok()
+                .is_some_and(|s| s.ci_config.is_some() || s.ci_runner.name() != "disabled")
+            {
+                let repo_id = self.id.clone();
+                let wake_ctx = ctx.clone();
+                ctx.wait_until(async move {
+                    if let Ok(client) = wake_ctx.client()
+                        && let Ok(handle) = crate::ci_ledger_handle(&client, &repo_id, None)
+                        && let Err(error) = handle.send(crate::WakeFromRepo {}).await
+                    {
+                        tracing::warn!(
+                            repo = %repo_id,
+                            %error,
+                            "could not wake ci_ledger after push; cursor reconciliation will recover"
+                        );
+                    }
+                });
+            }
         }
         if config_moved {
             self.reconcile_later(&ctx);

@@ -1,0 +1,284 @@
+//! Native CI HTTP routes:
+//!
+//! - `POST /-/api/tree/<repo>/-/ci/dispatch` (writer: manual run dispatch)
+//! - `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/rerun` (writer: create new attempt on same head)
+//! - `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/cancel` (writer: cancel active attempt)
+//! - `GET  /-/api/tree/<repo>/-/ci/runs` (reader: list runs)
+//! - `GET  /-/api/tree/<repo>/-/ci/runs/<run_id>` (reader: get run + attempts)
+//! - `GET  /-/api/tree/<repo>/-/ci/checks` (reader: list advisory checks)
+//! - `PUT  /-/api/ci/admissions` (owner-only: global stop/drain switch)
+//! - `GET  /-/api/ci/admissions` (owner-only: inspect global admissions state)
+
+use axum::body::Bytes;
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use tartan_forge::{
+    CancelCiRun, CiAdmissionsStatus, CiCheckView, CiRunDetail, CiRunMutationReply, CiRunSummary,
+    DispatchCiReply, GetCiAdmissions, GetCiRun, ListCiChecks, ListCiRuns, ManualDispatchCi,
+    NodeInfo, RerunCiRun, SetCiAdmissions, ci_control_handle, ci_ledger_handle,
+};
+
+use crate::ApiError;
+use crate::access::{Principal, RequestPrincipal};
+use crate::gateway::GatewayState;
+
+/// Global (non-tree) CI routes, nested under `/-/api`.
+pub(crate) fn global_routes() -> Router<GatewayState> {
+    Router::new().route("/ci/admissions", get(get_admissions).put(set_admissions))
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchBody {
+    project: String,
+    #[serde(default)]
+    project_root: Option<String>,
+    pipeline: String,
+    ref_name: String,
+    head_sha: String,
+    #[serde(default)]
+    base_sha: Option<String>,
+    #[serde(default)]
+    no_base_reason: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    deadline_secs: Option<u64>,
+    #[serde(default)]
+    policy_revision: Option<String>,
+    #[serde(default)]
+    trust_tier: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CancelBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdmissionsBody {
+    admissions_enabled: bool,
+    #[serde(default)]
+    drain_cancel_inflight: bool,
+    #[serde(default)]
+    max_concurrent: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+struct CiListFilter {
+    ref_name: Option<String>,
+    project_name: Option<String>,
+    pipeline_name: Option<String>,
+    head_sha: Option<String>,
+    limit: Option<u32>,
+}
+
+fn parse_filter(raw_query: Option<&str>) -> CiListFilter {
+    let mut filter = CiListFilter::default();
+    let Some(query) = raw_query else {
+        return filter;
+    };
+    for (key, value) in reqwest::Url::parse(&format!("http://localhost/?{query}"))
+        .ok()
+        .into_iter()
+        .flat_map(|url| url.query_pairs().into_owned().collect::<Vec<_>>())
+    {
+        if value.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "ref" | "ref_name" => filter.ref_name = Some(value),
+            "project" | "project_name" => filter.project_name = Some(value),
+            "pipeline" | "pipeline_name" => filter.pipeline_name = Some(value),
+            "head_sha" | "sha" => filter.head_sha = Some(value),
+            "limit" | "n" => {
+                if let Ok(n) = value.parse::<u32>() {
+                    filter.limit = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    filter
+}
+
+/// `POST /-/api/tree/<repo>/-/ci/dispatch`
+pub(crate) async fn dispatch(
+    state: &GatewayState,
+    principal: &Principal,
+    repo: &NodeInfo,
+    body: &Bytes,
+) -> Result<Response, ApiError> {
+    let parsed: DispatchBody = serde_json::from_slice(body)
+        .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?;
+    let reply = ci_ledger_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(ManualDispatchCi {
+            project: parsed.project,
+            project_root: parsed.project_root,
+            pipeline: parsed.pipeline,
+            ref_name: parsed.ref_name,
+            head_sha: parsed.head_sha,
+            base_sha: parsed.base_sha,
+            no_base_reason: parsed.no_base_reason,
+            idempotency_key: parsed.idempotency_key,
+            deadline_secs: parsed.deadline_secs,
+            policy_revision: parsed.policy_revision,
+            trust_tier: parsed.trust_tier,
+            requested_by: principal.account.clone(),
+            schedule_reconcile: true,
+        })
+        .await?;
+    match reply {
+        DispatchCiReply::Created(detail) => Ok((StatusCode::CREATED, Json(detail)).into_response()),
+        DispatchCiReply::Existing(detail) => Ok((StatusCode::OK, Json(detail)).into_response()),
+        DispatchCiReply::Invalid(message) => Err(ApiError::BadRequest(message)),
+        DispatchCiReply::Forbidden(message) => Err(ApiError::Forbidden(message)),
+    }
+}
+
+/// `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/rerun`
+pub(crate) async fn rerun(
+    state: &GatewayState,
+    principal: &Principal,
+    repo: &NodeInfo,
+    run_id: &str,
+) -> Result<Json<CiRunDetail>, ApiError> {
+    let reply = ci_ledger_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(RerunCiRun {
+            run_id: run_id.to_owned(),
+            requested_by: principal.account.clone(),
+        })
+        .await?;
+    match reply {
+        CiRunMutationReply::Updated(detail) => Ok(Json(*detail)),
+        CiRunMutationReply::NotFound => Err(ApiError::NotFound(format!("ci run {run_id}"))),
+    }
+}
+
+/// `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/cancel`
+pub(crate) async fn cancel(
+    state: &GatewayState,
+    principal: &Principal,
+    repo: &NodeInfo,
+    run_id: &str,
+    body: &Bytes,
+) -> Result<Json<CiRunDetail>, ApiError> {
+    let parsed: CancelBody = if body.is_empty() {
+        CancelBody::default()
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?
+    };
+    let reply = ci_ledger_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(CancelCiRun {
+            run_id: run_id.to_owned(),
+            requested_by: principal.account.clone(),
+            reason: parsed.reason,
+        })
+        .await?;
+    match reply {
+        CiRunMutationReply::Updated(detail) => Ok(Json(*detail)),
+        CiRunMutationReply::NotFound => Err(ApiError::NotFound(format!("ci run {run_id}"))),
+    }
+}
+
+/// `GET /-/api/tree/<repo>/-/ci/runs`
+pub(crate) async fn list_runs(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    raw_query: Option<&str>,
+) -> Result<Json<Vec<CiRunSummary>>, ApiError> {
+    let filter = parse_filter(raw_query);
+    let runs = ci_ledger_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(ListCiRuns {
+            ref_name: filter.ref_name,
+            project_name: filter.project_name,
+            pipeline_name: filter.pipeline_name,
+            head_sha: filter.head_sha,
+            limit: filter.limit,
+        })
+        .await?;
+    Ok(Json(runs))
+}
+
+/// `GET /-/api/tree/<repo>/-/ci/runs/<run_id>`
+pub(crate) async fn get_run(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    run_id: &str,
+) -> Result<Json<CiRunDetail>, ApiError> {
+    let run = ci_ledger_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(GetCiRun {
+            run_id: run_id.to_owned(),
+        })
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("ci run {run_id}")))?;
+    Ok(Json(run))
+}
+
+/// `GET /-/api/tree/<repo>/-/ci/checks`
+pub(crate) async fn list_checks(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    raw_query: Option<&str>,
+) -> Result<Json<Vec<CiCheckView>>, ApiError> {
+    let filter = parse_filter(raw_query);
+    let checks = ci_ledger_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(ListCiChecks {
+            ref_name: filter.ref_name,
+            project_name: filter.project_name,
+            pipeline_name: filter.pipeline_name,
+        })
+        .await?;
+    Ok(Json(checks))
+}
+
+/// `GET /-/api/ci/admissions` (owner-only).
+async fn get_admissions(
+    State(state): State<GatewayState>,
+    Extension(caller): Extension<RequestPrincipal>,
+) -> Result<Json<CiAdmissionsStatus>, ApiError> {
+    let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+    if !principal.owner || !principal.rights.admin {
+        return Err(ApiError::Forbidden(
+            "only forge owners may inspect CI admissions".to_owned(),
+        ));
+    }
+    let status = ci_control_handle(&state.client)?
+        .send(GetCiAdmissions {})
+        .await?;
+    Ok(Json(status))
+}
+
+/// `PUT /-/api/ci/admissions` (owner-only global stop/drain switch).
+async fn set_admissions(
+    State(state): State<GatewayState>,
+    Extension(caller): Extension<RequestPrincipal>,
+    Json(body): Json<AdmissionsBody>,
+) -> Result<Response, ApiError> {
+    let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+    if !principal.owner || !principal.rights.admin {
+        return Err(ApiError::Forbidden(
+            "only forge owners may change CI admissions".to_owned(),
+        ));
+    }
+    if let Some(0) = body.max_concurrent {
+        return Err(ApiError::BadRequest(
+            "max_concurrent must be >= 1".to_owned(),
+        ));
+    }
+    let status = ci_control_handle(&state.client)?
+        .send(SetCiAdmissions {
+            admissions_enabled: body.admissions_enabled,
+            drain_cancel_inflight: body.drain_cancel_inflight,
+            max_concurrent: body.max_concurrent,
+            actor: principal.account.clone(),
+        })
+        .await?;
+    Ok((StatusCode::OK, Json(json!(status))).into_response())
+}

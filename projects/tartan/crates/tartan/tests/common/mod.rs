@@ -1205,6 +1205,8 @@ impl Forge {
             identity_limits,
             objects: store.clone(),
             state_dir: std::env::temp_dir().join(format!("tartan-test-{name}-{nanos}")),
+            ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
+            ci_config: None,
         })
         .expect("installed once");
         let mut actor_registry = Registry::new();

@@ -6,9 +6,10 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
 use tartan_atproto::resolver::VerifyingResolver;
-use tartan_config::deployment::{IdentityRef, Readers};
+use tartan_config::deployment::{CiDeploymentConfig, IdentityRef, Readers};
 
 use crate::Extensions;
+use crate::ci::RunnerBackend;
 use crate::clock::Clock;
 use crate::git_objects::{Conflicts, JjCommit, SearchResult};
 
@@ -255,6 +256,10 @@ pub struct Services {
     pub objects: Arc<dyn object_store::ObjectStore>,
     /// `TARTAN_STATE_DIR`: local state that can be rebuilt, such as the Git object cache.
     pub state_dir: PathBuf,
+    /// Native CI runner backend (`DisabledRunnerBackend` when CI execution is disabled).
+    pub ci_runner: Arc<dyn RunnerBackend>,
+    /// Optional native CI deployment configuration from `TARTAN_CONFIG` (`ci:` block).
+    pub ci_config: Option<CiDeploymentConfig>,
 }
 
 /// Caps the identity actor enforces (design D4, *Route classes*). The `tartan` binary always

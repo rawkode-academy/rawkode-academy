@@ -1,0 +1,624 @@
+//! The forge-wide [`CiControl`] actor (keyed by `forge_id`): global stop/drain switch,
+//! global `max_concurrent` limit, and expirable concurrency lease slots.
+
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use rivetkit::prelude::*;
+use rivetkit::{Handler, action};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::actors::ci::ledger::CancelCiRun;
+use crate::actors::{Destroy, apply_schema, key_id};
+use crate::clients::ci_ledger_handle;
+use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
+use crate::outbox::{Flush, Outbox, SubscriberSource};
+use crate::services::services;
+use crate::sql::{
+    integer, now_ms, optional_text, param_integer, param_optional_text, param_text, text,
+};
+
+/// Forge-wide CI control actor (keyed by `forge_id`).
+#[derive(Debug)]
+pub struct CiControl {
+    forge_id: String,
+    outbox: Arc<Outbox>,
+}
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS ci_control_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        admissions_enabled INTEGER NOT NULL DEFAULT 1,
+        drain_cancel_inflight INTEGER NOT NULL DEFAULT 0,
+        max_concurrent INTEGER NOT NULL DEFAULT 1 CHECK (max_concurrent >= 1),
+        updated_at_ms INTEGER NOT NULL,
+        updated_by TEXT
+    );
+    CREATE TABLE IF NOT EXISTS ci_lease_slots (
+        lease_token TEXT PRIMARY KEY,
+        repo_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL UNIQUE,
+        acquired_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ci_lease_slots_by_expiry ON ci_lease_slots (expires_at_ms);
+";
+
+/// Current forge-wide CI admissions and concurrency state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiAdmissionsStatus {
+    /// Whether new CI attempts may be dispatched.
+    pub admissions_enabled: bool,
+    /// Whether disabling admissions also cancels currently in-flight attempts.
+    pub drain_cancel_inflight: bool,
+    /// Maximum concurrent CI attempts allowed forge-wide.
+    pub max_concurrent: u32,
+    /// Number of currently active (non-expired) concurrency lease slots.
+    pub active_slots: u32,
+    /// Timestamp of the last admissions update (milliseconds since Unix epoch).
+    pub updated_at_ms: i64,
+    /// Actor that last modified admissions, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
+/// One active concurrency lease held by a CI attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiLeaseSlot {
+    /// Fencing lease token.
+    pub lease_token: String,
+    /// Immutable repository actor id.
+    pub repo_id: String,
+    /// Run id.
+    pub run_id: String,
+    /// Attempt id.
+    pub attempt_id: String,
+    /// Acquisition time in milliseconds since Unix epoch.
+    pub acquired_at_ms: i64,
+    /// Expiration time in milliseconds since Unix epoch.
+    pub expires_at_ms: i64,
+}
+
+/// Result of attempting to acquire a concurrency lease slot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SlotAcquireResult {
+    /// Lease slot granted (or idempotently renewed for the same attempt and token).
+    Acquired {
+        /// Expiration timestamp in milliseconds since Unix epoch.
+        expires_at_ms: i64,
+    },
+    /// Admissions are currently paused/stopped.
+    AdmissionsDisabled,
+    /// Forge-wide concurrency limit is currently saturated.
+    CapacityFull {
+        /// Number of currently active slots.
+        active: u32,
+        /// Configured forge-wide limit.
+        max_concurrent: u32,
+    },
+}
+
+/// Queries the current forge-wide CI admissions and concurrency state.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GetCiAdmissions {}
+
+impl Action for GetCiAdmissions {
+    type Output = CiAdmissionsStatus;
+
+    const NAME: &'static str = "getCiAdmissions";
+}
+
+/// Updates the global CI admissions / drain switch and optional `max_concurrent` cap.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetCiAdmissions {
+    /// Whether new CI attempts may be admitted.
+    pub admissions_enabled: bool,
+    /// When `admissions_enabled` is false, whether to actively cancel all in-flight attempts.
+    #[serde(default)]
+    pub drain_cancel_inflight: bool,
+    /// Optional updated forge-wide concurrency cap (`>= 1`).
+    #[serde(default)]
+    pub max_concurrent: Option<u32>,
+    /// Account / principal making the change.
+    pub actor: String,
+}
+
+impl Action for SetCiAdmissions {
+    type Output = CiAdmissionsStatus;
+
+    const NAME: &'static str = "setCiAdmissions";
+}
+
+/// Acquires an expirable forge-wide concurrency slot for a CI attempt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcquireCiSlot {
+    /// Immutable repository actor id.
+    pub repo_id: String,
+    /// Run id.
+    pub run_id: String,
+    /// Attempt id.
+    pub attempt_id: String,
+    /// Fencing lease token.
+    pub lease_token: String,
+    /// Lease duration in milliseconds (`>= 1000`).
+    pub lease_ttl_ms: i64,
+}
+
+impl Action for AcquireCiSlot {
+    type Output = SlotAcquireResult;
+
+    const NAME: &'static str = "acquireCiSlot";
+}
+
+/// Renews an existing non-expired lease slot. Returns `true` if the lease is still valid.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenewCiSlot {
+    /// Fencing lease token.
+    pub lease_token: String,
+    /// Additional TTL from now in milliseconds.
+    pub lease_ttl_ms: i64,
+}
+
+impl Action for RenewCiSlot {
+    type Output = bool;
+
+    const NAME: &'static str = "renewCiSlot";
+}
+
+/// Releases a held lease slot (idempotent).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseCiSlot {
+    /// Fencing lease token.
+    pub lease_token: String,
+}
+
+impl Action for ReleaseCiSlot {
+    type Output = ();
+
+    const NAME: &'static str = "releaseCiSlot";
+}
+
+/// Lists all currently active (non-expired) lease slots.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ListCiSlots {}
+
+impl Action for ListCiSlots {
+    type Output = Vec<CiLeaseSlot>;
+
+    const NAME: &'static str = "listCiSlots";
+}
+
+type CiControlActions = (
+    GetCiAdmissions,
+    SetCiAdmissions,
+    AcquireCiSlot,
+    RenewCiSlot,
+    ReleaseCiSlot,
+    ListCiSlots,
+    ReadEvents,
+    ReadRecentEvents,
+    Flush,
+    Destroy,
+);
+
+#[async_trait]
+impl Actor for CiControl {
+    type Input = ();
+    type Actions = CiControlActions;
+    type Events = ();
+    type ConnParams = ();
+    type Action = action::Raw;
+
+    async fn create(ctx: &Ctx<Self>) -> Result<Self> {
+        apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
+        apply_schema(ctx.sql(), SCHEMA).await?;
+        let forge_id = key_id(ctx.key())?;
+        let outbox = Outbox::new(format!("ci_control:{forge_id}"));
+        Ok(Self { forge_id, outbox })
+    }
+
+    async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        Ok(())
+    }
+}
+
+impl CiControl {
+    fn source(&self) -> String {
+        format!("ci_control:{}", self.forge_id)
+    }
+
+    fn configured_max_concurrent() -> u32 {
+        services()
+            .ok()
+            .and_then(|s| s.ci_config.as_ref())
+            .map_or(1, |c| c.max_concurrent.max(1))
+    }
+
+    async fn ensure_row(tx: &rivetkit::SqliteTransaction) -> Result<()> {
+        let default_max = i64::from(Self::configured_max_concurrent());
+        tx.execute(
+            "INSERT OR IGNORE INTO ci_control_state
+             (id, admissions_enabled, drain_cancel_inflight, max_concurrent, updated_at_ms, updated_by)
+             VALUES (1, 1, 0, ?, ?, NULL)",
+            Some(vec![param_integer(default_max), param_integer(now_ms())]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn prune_expired(tx: &rivetkit::SqliteTransaction, now: i64) -> Result<()> {
+        tx.execute(
+            "DELETE FROM ci_lease_slots WHERE expires_at_ms <= ?",
+            Some(vec![param_integer(now)]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn read_status(tx: &rivetkit::SqliteTransaction) -> Result<CiAdmissionsStatus> {
+        Self::ensure_row(tx).await?;
+        let now = now_ms();
+        Self::prune_expired(tx, now).await?;
+        let state = tx
+            .execute(
+                "SELECT admissions_enabled, drain_cancel_inflight, max_concurrent, updated_at_ms, updated_by
+                 FROM ci_control_state WHERE id = 1",
+                None,
+            )
+            .await?;
+        let row = state
+            .rows
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("missing ci_control_state row"))?;
+        let active_row = tx
+            .execute("SELECT COUNT(*) FROM ci_lease_slots", None)
+            .await?;
+        let active_count = active_row
+            .rows
+            .first()
+            .map(|r| integer(r, 0))
+            .transpose()?
+            .unwrap_or(0);
+        Ok(CiAdmissionsStatus {
+            admissions_enabled: integer(row, 0)? != 0,
+            drain_cancel_inflight: integer(row, 1)? != 0,
+            max_concurrent: u32::try_from(integer(row, 2)?.max(1))?,
+            active_slots: u32::try_from(active_count.max(0))?,
+            updated_at_ms: integer(row, 3)?,
+            updated_by: optional_text(row, 4)?,
+        })
+    }
+}
+
+impl Handler<GetCiAdmissions> for CiControl {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: GetCiAdmissions,
+    ) -> Result<CiAdmissionsStatus> {
+        ctx.sql()
+            .transaction(
+                |tx| async move { Self::read_status(&tx).await },
+                SqliteTransactionOptions {
+                    name: Some("get_ci_admissions"),
+                    timeout: None,
+                },
+            )
+            .await
+    }
+}
+
+impl Handler<SetCiAdmissions> for CiControl {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: SetCiAdmissions,
+    ) -> Result<CiAdmissionsStatus> {
+        if let Some(max) = action.max_concurrent
+            && max == 0
+        {
+            bail!("max_concurrent must be >= 1");
+        }
+        let source = self.source();
+        let actor = action.actor.clone();
+        let drain = !action.admissions_enabled && action.drain_cancel_inflight;
+
+        let (status, to_cancel) = ctx
+            .sql()
+            .transaction(
+                move |tx| async move {
+                    Self::ensure_row(&tx).await?;
+                    let now = now_ms();
+                    Self::prune_expired(&tx, now).await?;
+                    let current = Self::read_status(&tx).await?;
+                    let max_concurrent = action.max_concurrent.unwrap_or(current.max_concurrent);
+
+                    tx.execute(
+                        "UPDATE ci_control_state
+                         SET admissions_enabled = ?, drain_cancel_inflight = ?, max_concurrent = ?,
+                             updated_at_ms = ?, updated_by = ?
+                         WHERE id = 1",
+                        Some(vec![
+                            param_integer(i64::from(action.admissions_enabled)),
+                            param_integer(i64::from(drain)),
+                            param_integer(i64::from(max_concurrent)),
+                            param_integer(now),
+                            param_optional_text(Some(actor.clone())),
+                        ]),
+                    )
+                    .await?;
+
+                    append(
+                        &tx,
+                        &source,
+                        "ci.admissions.changed",
+                        json!({
+                            "admissions_enabled": action.admissions_enabled,
+                            "drain_cancel_inflight": drain,
+                            "max_concurrent": max_concurrent,
+                            "actor": actor,
+                        }),
+                    )
+                    .await?;
+
+                    let mut to_cancel = Vec::new();
+                    if drain {
+                        let rows = tx
+                            .execute("SELECT DISTINCT repo_id, run_id FROM ci_lease_slots", None)
+                            .await?;
+                        for row in &rows.rows {
+                            to_cancel.push((text(row, 0)?, text(row, 1)?));
+                        }
+                    }
+
+                    let updated = Self::read_status(&tx).await?;
+                    Ok((updated, to_cancel))
+                },
+                SqliteTransactionOptions {
+                    name: Some("set_ci_admissions"),
+                    timeout: None,
+                },
+            )
+            .await?;
+
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+
+        if drain
+            && !to_cancel.is_empty()
+            && let Ok(client) = ctx.client()
+        {
+            for (repo_id, run_id) in to_cancel {
+                match ci_ledger_handle(&client, &repo_id, None) {
+                    Ok(handle) => {
+                        if let Err(error) = handle
+                            .send(CancelCiRun {
+                                run_id: run_id.clone(),
+                                requested_by: action.actor.clone(),
+                                reason: Some("cancelled by forge admissions drain".to_owned()),
+                            })
+                            .await
+                        {
+                            tracing::warn!(
+                                %repo_id,
+                                %run_id,
+                                %error,
+                                "failed to signal inflight CI run cancellation during drain"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %repo_id,
+                            %run_id,
+                            %error,
+                            "could not open ci_ledger handle during drain"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Re-read status in case drain cancellations already released slots.
+        ctx.sql()
+            .transaction(
+                |tx| async move { Self::read_status(&tx).await },
+                SqliteTransactionOptions {
+                    name: Some("get_ci_admissions_after_drain"),
+                    timeout: None,
+                },
+            )
+            .await
+            .or(Ok(status))
+    }
+}
+
+impl Handler<AcquireCiSlot> for CiControl {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: AcquireCiSlot,
+    ) -> Result<SlotAcquireResult> {
+        let ttl = action.lease_ttl_ms.max(1_000);
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    Self::ensure_row(&tx).await?;
+                    let now = now_ms();
+                    Self::prune_expired(&tx, now).await?;
+                    let status = Self::read_status(&tx).await?;
+                    if !status.admissions_enabled {
+                        return Ok(SlotAcquireResult::AdmissionsDisabled);
+                    }
+                    let expires_at_ms = now.saturating_add(ttl);
+
+                    // Idempotent renewal if this attempt already holds the same lease_token.
+                    let existing = tx
+                        .execute(
+                            "SELECT lease_token FROM ci_lease_slots WHERE attempt_id = ?",
+                            Some(vec![param_text(action.attempt_id.as_str())]),
+                        )
+                        .await?;
+                    if let Some(row) = existing.rows.first() {
+                        let existing_token = text(row, 0)?;
+                        if existing_token == action.lease_token {
+                            tx.execute(
+                                "UPDATE ci_lease_slots SET expires_at_ms = ? WHERE lease_token = ?",
+                                Some(vec![
+                                    param_integer(expires_at_ms),
+                                    param_text(existing_token),
+                                ]),
+                            )
+                            .await?;
+                            return Ok(SlotAcquireResult::Acquired { expires_at_ms });
+                        }
+                        return Ok(SlotAcquireResult::CapacityFull {
+                            active: status.active_slots,
+                            max_concurrent: status.max_concurrent,
+                        });
+                    }
+
+                    if status.active_slots >= status.max_concurrent {
+                        return Ok(SlotAcquireResult::CapacityFull {
+                            active: status.active_slots,
+                            max_concurrent: status.max_concurrent,
+                        });
+                    }
+
+                    tx.execute(
+                        "INSERT INTO ci_lease_slots
+                         (lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms)
+                         VALUES (?, ?, ?, ?, ?, ?)",
+                        Some(vec![
+                            param_text(action.lease_token),
+                            param_text(action.repo_id),
+                            param_text(action.run_id),
+                            param_text(action.attempt_id),
+                            param_integer(now),
+                            param_integer(expires_at_ms),
+                        ]),
+                    )
+                    .await?;
+                    Ok(SlotAcquireResult::Acquired { expires_at_ms })
+                },
+                SqliteTransactionOptions {
+                    name: Some("acquire_ci_slot"),
+                    timeout: None,
+                },
+            )
+            .await
+    }
+}
+
+impl Handler<RenewCiSlot> for CiControl {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RenewCiSlot) -> Result<bool> {
+        let ttl = action.lease_ttl_ms.max(1_000);
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    let now = now_ms();
+                    Self::prune_expired(&tx, now).await?;
+                    let expires = now.saturating_add(ttl);
+                    let updated = tx
+                        .execute(
+                            "UPDATE ci_lease_slots SET expires_at_ms = ? WHERE lease_token = ?",
+                            Some(vec![param_integer(expires), param_text(action.lease_token)]),
+                        )
+                        .await?;
+                    Ok(updated.changes == 1)
+                },
+                SqliteTransactionOptions {
+                    name: Some("renew_ci_slot"),
+                    timeout: None,
+                },
+            )
+            .await
+    }
+}
+
+impl Handler<ReleaseCiSlot> for CiControl {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReleaseCiSlot) -> Result<()> {
+        ctx.sql()
+            .execute(
+                "DELETE FROM ci_lease_slots WHERE lease_token = ?",
+                Some(vec![param_text(action.lease_token)]),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+impl Handler<ListCiSlots> for CiControl {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: ListCiSlots,
+    ) -> Result<Vec<CiLeaseSlot>> {
+        ctx.sql()
+            .transaction(
+                |tx| async move {
+                    Self::prune_expired(&tx, now_ms()).await?;
+                    let rows = tx
+                        .execute(
+                            "SELECT lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms
+                             FROM ci_lease_slots ORDER BY acquired_at_ms ASC",
+                            None,
+                        )
+                        .await?;
+                    let mut out = Vec::with_capacity(rows.rows.len());
+                    for row in &rows.rows {
+                        out.push(CiLeaseSlot {
+                            lease_token: text(row, 0)?,
+                            repo_id: text(row, 1)?,
+                            run_id: text(row, 2)?,
+                            attempt_id: text(row, 3)?,
+                            acquired_at_ms: integer(row, 4)?,
+                            expires_at_ms: integer(row, 5)?,
+                        });
+                    }
+                    Ok(out)
+                },
+                SqliteTransactionOptions {
+                    name: Some("list_ci_slots"),
+                    timeout: None,
+                },
+            )
+            .await
+    }
+}
+
+impl Handler<ReadEvents> for CiControl {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ReadEvents,
+    ) -> Result<Vec<crate::Envelope>> {
+        read(ctx.sql(), &self.source(), action.after, action.limit).await
+    }
+}
+
+impl Handler<ReadRecentEvents> for CiControl {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ReadRecentEvents,
+    ) -> Result<Vec<crate::Envelope>> {
+        read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
+    }
+}
+
+impl Handler<Flush> for CiControl {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
+        self.outbox.flush(&ctx, SubscriberSource::Forge).await
+    }
+}
+
+impl Handler<Destroy> for CiControl {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
+        ctx.destroy()
+    }
+}

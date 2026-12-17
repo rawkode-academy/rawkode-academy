@@ -14,6 +14,7 @@
 //! [`GitHost`], walgit in production.
 
 mod actors;
+pub mod ci;
 mod clients;
 mod clock;
 mod envelope;
@@ -21,6 +22,7 @@ mod event_log;
 mod event_pattern;
 mod extensions;
 mod git_objects;
+pub mod oidc_source;
 mod outbox;
 pub mod proof_cache;
 mod rollup;
@@ -31,6 +33,13 @@ mod ui_check;
 mod walgit;
 
 pub use crate::actors::Destroy;
+pub use crate::actors::ci::{
+    AcquireCiSlot, CancelCiRun, CiAdmissionsStatus, CiAttemptView, CiCheckView, CiControl,
+    CiLeaseSlot, CiLedger, CiRunDetail, CiRunMutationReply, CiRunSummary, DispatchCiReply,
+    GetCiAdmissions, GetCiRun, IngestRefUpdate, ListCiChecks, ListCiRuns, ListCiSlots,
+    ManualDispatchCi, ReconcileCi, ReconcileSummary, ReleaseCiSlot, RenewCiSlot, RerunCiRun,
+    SetCiAdmissions, SlotAcquireResult, WakeFromRepo,
+};
 pub use crate::actors::extension::{
     Act, Badges, CallReply, CallTool, Caller, CallerKind, DeliverEvents, Disable, Extension,
     InstallationSpec, Render, ViewContext, ViewEntity,
@@ -65,8 +74,8 @@ pub use crate::actors::signing::{
 };
 pub use crate::actors::subscriber::{Received, ReceivedEvent, Subscriber};
 pub use crate::clients::{
-    extension_handle, forge_handle, group_handle, identity_handle, inbox_handle, repo_handle,
-    subscriber_handle,
+    ci_control_handle, ci_ledger_handle, extension_handle, forge_handle, group_handle,
+    identity_handle, inbox_handle, repo_handle, subscriber_handle,
 };
 pub use crate::clock::{Clock, SystemClock, real_time_ms};
 pub use crate::envelope::Envelope;
@@ -100,4 +109,6 @@ pub fn register_actors(registry: &mut Registry) {
     registry.register_actor::<Subscriber>(actors::SUBSCRIBER);
     registry.register_actor::<Inbox>(actors::INBOX);
     registry.register_actor::<Extension>(actors::EXTENSION);
+    registry.register_actor::<CiControl>(actors::CI_CONTROL);
+    registry.register_actor::<CiLedger>(actors::CI_LEDGER);
 }

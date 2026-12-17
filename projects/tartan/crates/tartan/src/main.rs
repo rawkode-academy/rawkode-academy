@@ -153,6 +153,8 @@ async fn main() -> Result<()> {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,
         state_dir: settings.state_dir.clone(),
+        ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
+        ci_config: deployment.ci.clone(),
     })?;
 
     let serve_config = ServeConfig::from_env()?;
