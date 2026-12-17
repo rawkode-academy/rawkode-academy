@@ -31,6 +31,11 @@ module certsSpec {
   type Cert = {
     dev: str,
     issuer: str,
+    // Root the certificate was issued under. Legacy certificates without a
+    // `rootKey` field are bound by time instead (signed at or after the
+    // current root record's `created_at`), which for an honest issuer is the
+    // same as being issued under the current root, so they are modelled the
+    // same way.
     boundRoot: str,
     key: int,
     kind: DeviceKind,

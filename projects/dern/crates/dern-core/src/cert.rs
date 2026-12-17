@@ -181,6 +181,10 @@ pub struct VerifiedAccount {
     pub revoked_devices: BTreeMap<DeviceId, VerifiedDevice>,
     /// Highest verified rotation sequence number ending at `root` (`0` if unrotated).
     pub rotation_seq: u64,
+    /// `created_at` of the root record for `root`: when that key became the
+    /// account's root. Legacy vouched certificates without `rootKey` count
+    /// only if they were signed at or after it.
+    pub root_created_at: u64,
     /// Whether `root` transitioned from a differing `pinned` key through a
     /// verified [`RootRotationRecord`] chain.
     pub rotated_from_pinned: bool,
@@ -367,9 +371,12 @@ impl VerifiedAccount {
 
         // Every device reachable from the root, ignoring revocations, so
         // records that revoked devices wrote before can still be recognised.
-        let certified = reachable(did, &root, &records.devices, |_| true);
+        let root_created_at = root_rec.created_at;
+        let certified = reachable(did, &root, root_created_at, &records.devices, |_| true);
         // Devices with a chain of unrevoked devices up to the root.
-        let devices = reachable(did, &root, &records.devices, |id| !revoked.contains(id));
+        let devices = reachable(did, &root, root_created_at, &records.devices, |id| {
+            !revoked.contains(id)
+        });
         let revoked_devices: BTreeMap<DeviceId, VerifiedDevice> = certified
             .into_iter()
             .filter(|(id, _)| !devices.contains_key(id))
@@ -383,6 +390,7 @@ impl VerifiedAccount {
             revoked,
             revoked_devices,
             rotation_seq,
+            root_created_at,
             rotated_from_pinned,
         })
     }
@@ -401,13 +409,18 @@ impl VerifiedAccount {
             let Some(cert) = records.devices.iter().find(|r| {
                 r.device_id == *issuer
                     && r.issuer == next.issuer
-                    && verify_issued(&self.did, &self.root, &self.devices, r).is_ok_and(
-                        |verified| {
-                            verified.public == next.public
-                                && verified.name == next.name
-                                && verified.kind == next.kind
-                        },
+                    && verify_issued(
+                        &self.did,
+                        &self.root,
+                        self.root_created_at,
+                        &self.devices,
+                        r,
                     )
+                    .is_ok_and(|verified| {
+                        verified.public == next.public
+                            && verified.name == next.name
+                            && verified.kind == next.kind
+                    })
             }) else {
                 break;
             };
@@ -449,6 +462,7 @@ impl VerifiedAccount {
 fn reachable(
     did: &str,
     root: &VerifyingKey,
+    root_created_at: u64,
     certs: &[DeviceRecord],
     allowed: impl Fn(&DeviceId) -> bool,
 ) -> BTreeMap<DeviceId, VerifiedDevice> {
@@ -463,7 +477,7 @@ fn reachable(
             if rec.issuer.as_ref().is_some_and(|i| !found.contains_key(i)) {
                 return true;
             }
-            if let Ok(device) = verify_issued(did, root, &found, rec) {
+            if let Ok(device) = verify_issued(did, root, root_created_at, &found, rec) {
                 found.insert(device.public.id.clone(), device);
             }
             false
@@ -476,16 +490,27 @@ fn reachable(
 
 /// Verifies a certificate against the root key, or against an issuer in
 /// `issuers`, which must be a full device and not the device itself.
+///
+/// A vouched certificate must be bound to `root` through `rootKey`. One
+/// written before that binding existed (no `rootKey`) still counts if it was
+/// signed at or after `root_created_at`, the time `root` became the root, so
+/// devices vouched for under the current root survive the upgrade while a
+/// certificate from before a rotation never verifies under the new root.
 fn verify_issued(
     did: &str,
     root: &VerifyingKey,
+    root_created_at: u64,
     issuers: &BTreeMap<DeviceId, VerifiedDevice>,
     rec: &DeviceRecord,
 ) -> Result<VerifiedDevice> {
     match &rec.issuer {
         None => verify_device(did, root, rec),
         Some(id) => {
-            if rec.root_key.as_ref().map(Bytes::as_slice) != Some(root.as_slice()) {
+            let bound = match rec.root_key.as_ref() {
+                Some(key) => key.as_slice() == root.as_slice(),
+                None => rec.created_at >= root_created_at,
+            };
+            if !bound {
                 return Err(Error::Protocol(
                     "vouched device certificate is not bound to the active root key".into(),
                 ));
@@ -788,6 +813,58 @@ mod tests {
                 1,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_vouched_cert_counts_only_if_signed_under_the_current_root() {
+        let did = "did:plc:alice";
+        let r0 = AccountKeys::generate();
+        let r1 = AccountKeys::generate();
+        let d = DeviceKeys::generate();
+        let v = DeviceKeys::generate();
+        // A certificate from before `rootKey` existed: v1 transcript, no binding.
+        let legacy = |root: &AccountKeys, at: u64| {
+            let mut rec = vouch_for_device(
+                did,
+                &root.root().verifying_key(),
+                &d,
+                &v.public(),
+                "phone",
+                DeviceKind::Full,
+                at,
+            )
+            .unwrap();
+            rec.root_key = None;
+            rec.sig = d.signer().sign(rec.transcript(did).as_bytes());
+            rec
+        };
+        let verify = |root: &AccountKeys, root_at: u64, vouched: DeviceRecord| {
+            let d_cert = certify_device(
+                did,
+                root.root(),
+                &d.public(),
+                "laptop",
+                DeviceKind::Full,
+                root_at,
+            )
+            .unwrap();
+            let recs = AccountRecords {
+                root: Some(sign_root(did, root, root_at)),
+                root_rotations: vec![],
+                devices: vec![d_cert, vouched],
+                revocations: vec![],
+            };
+            VerifiedAccount::verify(did, &recs, None, &BTreeSet::new()).unwrap()
+        };
+
+        // Vouched while R0 was the root: still counts after the upgrade.
+        assert!(verify(&r0, 1, legacy(&r0, 5)).devices.contains_key(&v.id()));
+        // Vouched before R1 became the root, even with rotations hidden: never counts.
+        assert!(
+            !verify(&r1, 10, legacy(&r0, 5))
+                .devices
+                .contains_key(&v.id())
         );
     }
 

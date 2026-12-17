@@ -145,6 +145,14 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
 - **Cascading revocation & PDS withholding resistance.** Revoking a device
   transitively revokes every device it vouched for, and observed revocations
   are remembered permanently in `TursoTrustStore`.
+- **Root-bound vouching.** A device-vouched certificate names the root key it
+  was issued under (`rootKey`) and counts only under that root, so a device
+  vouched for before a root rotation cannot come back afterwards, even if a
+  PDS hides the revocations. Rotating the root re-certifies every active
+  device, vouched ones included, directly under the new root, so after a
+  rotation revoking the former voucher no longer revokes them. Certificates
+  from before `rootKey` existed still count while they were signed under the
+  current root.
 - **Authority-only membership log & crash-resumable rotation.** Only the
   vault authority's devices sign `MembershipLog` entries. `Rotation` persists
   plans encrypted in `TursoTrustStore` before each step and performs a
