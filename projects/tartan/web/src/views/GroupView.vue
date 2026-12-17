@@ -7,6 +7,7 @@ import Avatar from "../components/ds/Avatar.vue";
 import Badge from "../components/ds/Badge.vue";
 import Button from "../components/ds/Button.vue";
 import CreateSlugForm from "../components/CreateSlugForm.vue";
+import GroupImageForm from "../components/GroupImageForm.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -26,7 +27,15 @@ const router = useRouter();
 const children = computed(() => props.node.children ?? []);
 const creating = ref<"group" | "repo" | null>(null);
 const deleting = ref(false);
-const toggle = (kind: "group" | "repo") => (creating.value = creating.value === kind ? null : kind);
+const editingImage = ref(false);
+const toggle = (kind: "group" | "repo") => {
+	editingImage.value = false;
+	creating.value = creating.value === kind ? null : kind;
+};
+const toggleImage = () => {
+	creating.value = null;
+	editingImage.value = !editingImage.value;
+};
 
 const create = async (slug: string) => {
 	const kind = creating.value ?? "repo";
@@ -35,6 +44,15 @@ const create = async (slug: string) => {
 	treeNav.invalidate(props.path);
 	emit("changed");
 	await router.push(nodeLocation(made.path));
+};
+
+const saveImage = async (image: string | null) => {
+	await client.setGroupImage(props.path, image);
+	notify(image ? `Set the image of ${props.path}` : `Removed the image of ${props.path}`, "success");
+	editingImage.value = false;
+	// The group is listed in its parent's listing too.
+	treeNav.invalidate(props.path.split("/").slice(0, -1).join("/"));
+	emit("changed");
 };
 
 const repos = computed(() => children.value.filter((c) => c.kind === "repo").length);
@@ -142,7 +160,7 @@ const styles = {
 <template>
 	<PageHeader :title="props.node.slug" :description="`Groups and repositories in ${props.path}.`">
 		<template #leading>
-			<Avatar :name="props.node.slug" shape="square" size="xl" />
+			<Avatar :name="props.node.slug" :src="props.node.image" shape="square" size="xl" data-testid="group-identity" />
 		</template>
 		<template #eyebrow>
 			<div :class="styles.eyebrow">
@@ -151,6 +169,7 @@ const styles = {
 			</div>
 		</template>
 		<template v-if="hasRight('admin')" #actions>
+			<Button icon="pencil" :aria-expanded="editingImage" data-testid="group-image-edit" @click="toggleImage">Image</Button>
 			<Button icon="org" :aria-expanded="creating === 'group'" @click="toggle('group')">New group</Button>
 			<Button icon="download" :to="{ name: 'import', query: { into: props.path } }">Import from GitHub</Button>
 			<Button variant="solid" icon="plus" :aria-expanded="creating === 'repo'" @click="toggle('repo')">New repository</Button>
@@ -161,6 +180,10 @@ const styles = {
 			</DeleteNodeDialog>
 		</template>
 	</PageHeader>
+
+	<div v-if="editingImage && hasRight('admin')" :class="styles.create">
+		<GroupImageForm :current="props.node.image" :save="saveImage" @cancel="editingImage = false" />
+	</div>
 
 	<div v-if="creating && hasRight('admin')" :class="styles.create">
 		<CreateSlugForm
@@ -189,7 +212,7 @@ const styles = {
 		</div>
 		<ul :class="styles.rows" role="list" data-testid="group-children">
 			<li v-for="child in children" :key="child.path" :class="styles.row">
-				<Avatar :name="child.slug" shape="square" size="md" />
+				<Avatar :name="child.slug" :src="child.image" shape="square" size="md" />
 				<div :class="styles.main">
 					<RouterLink :to="nodeLocation(child.path)" :class="styles.link">{{ child.slug }}</RouterLink>
 					<span :class="styles.kind">{{ child.kind === "group" ? "Group" : "Repository" }}</span>

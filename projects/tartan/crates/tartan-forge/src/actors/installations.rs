@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::actors::extension::{Disable, Init as InitExtension, InstallationSpec};
 use crate::event_log::append;
 use crate::outbox::{Flush, Outbox, SubscriberSource};
-use crate::sql::{integer, param_integer, param_text, text};
+use crate::sql::{integer, param_integer, param_optional_text, param_text, text};
 use crate::{
     EventPattern, PackageInfo, PackageQuery, SubscribeInstallation, extension_handle, forge_handle,
 };
@@ -191,6 +191,7 @@ pub(crate) async fn reconcile<A>(
     available: &BTreeSet<String>,
     signing: Option<&tartan_config::signing::SigningRule>,
     private: bool,
+    image: Option<&str>,
 ) -> Result<bool>
 where
     A: Actor + Handler<Flush>,
@@ -338,6 +339,7 @@ where
     let source = source.to_owned();
     let sha = sha.to_owned();
     let rule = signing.map(|rule| rule.to_json());
+    let image = image.map(str::to_owned);
     // A project's configuration has no signing rule and is not the repository's applied one.
     let repository = target.project.is_none();
     let project = target.project.as_ref().map(|p| p.name.clone());
@@ -349,6 +351,11 @@ where
                     tx.execute(
                         "INSERT OR REPLACE INTO repo_visibility (id, private) VALUES (1, ?)",
                         Some(vec![param_integer(i64::from(private))]),
+                    )
+                    .await?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO repo_image (id, url) VALUES (1, ?)",
+                        Some(vec![param_optional_text(image)]),
                     )
                     .await?;
                     match &rule {

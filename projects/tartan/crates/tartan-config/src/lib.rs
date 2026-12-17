@@ -101,6 +101,9 @@ pub struct Config {
     /// Only forge readers may browse this repository.
     #[serde(default)]
     pub private: bool,
+    /// Optional branding image URL from `tartan.cue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// Each extension the configuration installs, by id.
     #[serde(default)]
     pub extensions: BTreeMap<String, ExtensionEntry>,
@@ -297,6 +300,18 @@ static SEMVER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
+/// Whether `url` is an absolute HTTP(S) URL suitable for a configured branding image.
+pub fn valid_image_url(url: &str) -> bool {
+    let Some((scheme, authority)) = url.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty() && !authority.contains('@') && !authority.chars().any(char::is_whitespace)
+}
+
 /// Checks an exported configuration's shape and reads it.
 pub fn check(value: Value) -> Result<Config, ConfigError> {
     let invalid = |message: String| Err(ConfigError::Invalid(message));
@@ -333,6 +348,13 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
             return invalid("projects.projects: projects do not nest".into());
         }
         config.projects = Some(projects);
+    }
+    if let Some(image) = root.remove("image") {
+        match image {
+            Value::String(url) if valid_image_url(&url) => config.image = Some(url),
+            Value::String(_) => return invalid("image must be an absolute http(s) URL".into()),
+            _ => return invalid("image must be a string URL".into()),
+        }
     }
     if let Some(signing) = root.remove("signing") {
         config.signing = Some(signing::check(signing)?);
@@ -466,6 +488,27 @@ mod tests {
         assert!(newer("v0.19.0", LANGUAGE_VERSION));
         assert!(!newer("v0.18.0", LANGUAGE_VERSION));
         assert!(!newer("v0.18.0-rc.1", LANGUAGE_VERSION));
+    }
+
+    #[tokio::test]
+    async fn reads_optional_brand_image_and_rejects_invalid_urls() {
+        let config = evaluate(one(r#"package tartan
+image: "https://example.com/tartan.svg"
+"#))
+        .await
+        .expect("valid image URL");
+        assert_eq!(
+            config.image.as_deref(),
+            Some("https://example.com/tartan.svg")
+        );
+
+        for image in [r#""/relative.svg""#, r#""javascript:alert(1)""#, "42"] {
+            let error = evaluate(one(&format!("package tartan\nimage: {image}\n")))
+                .await
+                .expect_err("invalid image URL")
+                .to_string();
+            assert!(error.contains("image"), "{error}");
+        }
     }
 
     #[tokio::test]

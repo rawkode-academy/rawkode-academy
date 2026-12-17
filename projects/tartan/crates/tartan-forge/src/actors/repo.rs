@@ -80,6 +80,10 @@ const SCHEMA: &str = "
         id INTEGER PRIMARY KEY CHECK (id = 1),
         private INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS repo_image (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        url TEXT
+    );
     CREATE TABLE IF NOT EXISTS config_head (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         sha TEXT NOT NULL,
@@ -105,6 +109,9 @@ pub struct RepoStatus {
     /// The open issues of the repository's installations.
     #[serde(default)]
     pub open_issues: u64,
+    /// The image URL the applied configuration sets.
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 /// Where a repository is: in the tree, and on the Git host.
@@ -208,6 +215,16 @@ impl Action for RepoStatusQuery {
     const NAME: &'static str = "status";
 }
 
+/// The optional image URL from the latest applied repository configuration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RepoImageQuery {}
+
+impl Action for RepoImageQuery {
+    type Output = Option<String>;
+
+    const NAME: &'static str = "image";
+}
+
 crate::actors::action_set!(
     RepoActions = [
         Init,
@@ -216,6 +233,7 @@ crate::actors::action_set!(
         OpenDraft,
         ReadDraft,
         RepoStatusQuery,
+        RepoImageQuery,
         InstallationQuery,
         ListInstallations,
         ListProjects,
@@ -681,6 +699,18 @@ impl Handler<Destroy> for Repo {
 }
 
 impl Repo {
+    /// The image URL of the applied configuration, if it sets one.
+    async fn image(&self, ctx: &Ctx<Self>) -> Result<Option<String>> {
+        let stored = ctx
+            .sql()
+            .query("SELECT url FROM repo_image WHERE id = 1", None)
+            .await?;
+        stored
+            .rows
+            .first()
+            .map_or(Ok(None), |row| crate::sql::optional_text(row, 0))
+    }
+
     async fn is_private(&self, ctx: &Ctx<Self>, node: &RepoNode) -> Result<bool> {
         let visibility = ctx
             .sql()
@@ -720,6 +750,16 @@ impl Repo {
     }
 }
 
+impl Handler<RepoImageQuery> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: RepoImageQuery,
+    ) -> Result<Option<String>> {
+        self.image(&ctx).await
+    }
+}
+
 impl Handler<RepoStatusQuery> for Repo {
     async fn handle(
         self: Arc<Self>,
@@ -735,6 +775,7 @@ impl Handler<RepoStatusQuery> for Repo {
             path: node.path,
             pool: ctx.inner().client_pool_name().map(str::to_owned),
             open_issues: rollup::total(ctx.sql()).await?.count,
+            image: self.image(&ctx).await?,
         })
     }
 }
@@ -916,6 +957,7 @@ impl Repo {
                 &available,
                 config.signing.as_ref(),
                 config.private,
+                config.image.as_deref(),
             )
             .await?;
             if applied && !signers.is_empty() {

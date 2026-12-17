@@ -132,6 +132,18 @@ private: true
 
 The setting takes effect when the forge accepts the configuration. Private repositories disappear from public listings and direct API reads return 404. Git clients need a Tartan credential to fetch them. Removing `private` or setting it to `false` makes the repository public again. A refused configuration leaves the previous visibility in force. See [Deploying](/deploying/#owners-readers-and-participants) for the forge-wide access lists.
 
+## Repository image
+
+A repository shows its initial on a woven tile until its configuration sets `image`, an absolute `http` or `https` URL without credentials:
+
+```cue
+package tartan
+
+image: "https://example.com/logo.svg"
+```
+
+The image appears in the repository's header, its group's listing, the top level and the sidebar once the forge accepts the configuration. Removing `image` brings back the tile. A relative path, another scheme or a value that is not a string refuses the configuration. A group's image is set through the [tree API](/tree/#images) instead.
+
 ## Events
 
 | Event | Source | When |

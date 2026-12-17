@@ -18,6 +18,7 @@ A slug is 1 to 64 lowercase letters, digits and `-`, and does not start or end w
 | `GET /-/api/tree/<path>` | the group, with its `children`, or the repository, with its `clone_url`; each with its `open_issues` |
 | `POST /-/api/tree` | creates a top-level group or repository from `{"kind": "group" \| "repo", "slug": …}` |
 | `POST /-/api/tree/<group path>` | creates a group or repository in that group |
+| `PATCH /-/api/tree/<group path>` | sets the group's image from `{"image": "<URL>"}`, or clears it with `{"image": null}` ([Images](#images)) |
 | `DELETE /-/api/tree/<path>` | deletes the repository, or the empty group, there (204) |
 
 ```sh
@@ -45,6 +46,17 @@ A repository's resources follow its path after `/-/`, which no path contains bec
 | `GET …/-/config/status` | the applied configuration and what a pending one waits on |
 | `GET …/-/activity[?before=<seq>&n=<count>]` | its event log, newest first, `{ events, more }` (see [Events](/events/#activity)) |
 | `GET …/-/code/<rest>` | its files, history and diffs, read from the Git host: `refs`, `tree/…`, `blob/…`, `commits`, `commit/<rev>`, and from the forge `revisions/<change id>` and `search/<sha>?q=` |
+
+## Images
+
+A node and every listing of it carry its `image` when it has one; without it, the web shows its initial on a woven tile. A repository's image is `image` in its applied [configuration](/configuration/#repository-image). A group's is set by an owner with `admin`, with the **Image** button on the group or the API:
+
+```sh
+curl -X PATCH -H "Authorization: Bearer $TOKEN" localhost:8080/-/api/tree/acme \
+  -d '{"image": "https://example.com/acme.svg"}'
+```
+
+The answer is the group with its `image`. An image must be an absolute `http` or `https` URL without credentials, else 400; `null` removes it. A repository's path (its image comes from its configuration) and the top level answer 400.
 
 ## Deleting
 
