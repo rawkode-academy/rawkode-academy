@@ -102,7 +102,7 @@ export interface ClientOptions {
 	onUnauthorized?: () => void;
 }
 
-type Method = "GET" | "POST" | "PATCH" | "DELETE";
+type Method = "GET" | "POST" | "DELETE";
 
 const isProblem = (value: unknown): value is ProblemBody =>
 	typeof value === "object" && value !== null &&
@@ -418,12 +418,6 @@ export const createClient = (options: ClientOptions) => {
 		/** Creates a group or repository in the group at `parent` (empty: the top level). */
 		createChild: (parent: string, kind: "group" | "repo", slug: string) =>
 			request<TreeNode>("POST", treePath(parent), { kind, slug }, undefined, "admin"),
-		/**
-		 * Sets the image of the group at `path` to an absolute http(s) URL, or clears it with
-		 * `null` (owners only). A repository's image is set by `image` in its tartan.cue.
-		 */
-		setGroupImage: (path: string, image: string | null) =>
-			request<TreeNode>("PATCH", treePath(path), { image }, undefined, "admin"),
 		/**
 		 * Deletes the repository at `path`, with its Git history and its extensions' data, or the
 		 * empty group there (owners only). It cannot be undone.

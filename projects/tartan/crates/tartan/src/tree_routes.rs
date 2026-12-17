@@ -19,9 +19,8 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tartan_forge::{
-    DeleteChild, DeleteChildReply, GroupImageQuery, GroupStatusQuery, ListChildren, NodeInfo,
-    NodeKind, NodePath, RepoImageQuery, RepoStatusQuery, SetGroupImage, Slug, group_handle,
-    repo_handle,
+    DeleteChild, DeleteChildReply, GroupStatusQuery, ListChildren, NodeInfo, NodeKind, NodePath,
+    RepoImageQuery, RepoStatusQuery, Slug, group_handle, repo_handle,
 };
 
 use crate::ApiError;
@@ -431,7 +430,6 @@ async fn handle(
             }
             Method::GET | Method::HEAD => read_node(state, &path, guest, timing).await,
             Method::POST => create(state, &path, &body).await,
-            Method::PATCH => set_image(state, &path, &body).await,
             Method::DELETE => delete(state, &path).await,
             _ => Err(method_not_allowed()),
         };
@@ -662,35 +660,39 @@ async fn children(
     Ok(visible.into_iter().flatten().collect())
 }
 
-/// Each of `children`'s image URL, from its own actor: a group's as an owner set it, a
-/// repository's as its applied configuration sets it.
-async fn images(
-    state: &GatewayState,
-    children: &[NodeInfo],
-) -> Result<Vec<Option<String>>, ApiError> {
+/// Each of `children`'s image URL: a repository's from its applied `tartan.cue`; groups have
+/// none. A repository that cannot answer is listed without one rather than failing the listing.
+async fn images(state: &GatewayState, children: &[NodeInfo]) -> Vec<Option<String>> {
     // Owned, so the stream's futures borrow nothing but `state`.
-    let nodes: Vec<(NodeKind, String, Option<String>)> = children
+    let nodes: Vec<(NodeKind, String, String, Option<String>)> = children
         .iter()
-        .map(|child| (child.kind, child.id.clone(), child.pool.clone()))
+        .map(|child| {
+            (
+                child.kind,
+                child.path.to_string(),
+                child.id.clone(),
+                child.pool.clone(),
+            )
+        })
         .collect();
     stream::iter(nodes)
-        .map(|(kind, id, pool)| async move {
-            let image = match kind {
-                NodeKind::Group => {
-                    group_handle(&state.client, &id, pool)?
-                        .send(GroupImageQuery {})
-                        .await?
-                }
+        .map(|(kind, path, id, pool)| async move {
+            match kind {
+                NodeKind::Group => None,
                 NodeKind::Repo => {
-                    repo_handle(&state.client, &id, pool)?
-                        .send(RepoImageQuery {})
-                        .await?
+                    let image = match repo_handle(&state.client, &id, pool) {
+                        Ok(repo) => repo.send(RepoImageQuery {}).await,
+                        Err(error) => Err(error),
+                    };
+                    image.unwrap_or_else(|error| {
+                        tracing::warn!(%path, %error, "a repository's image is unavailable");
+                        None
+                    })
                 }
-            };
-            Ok::<_, ApiError>(image)
+            }
         })
         .buffered(8)
-        .try_collect()
+        .collect()
         .await
 }
 
@@ -700,7 +702,7 @@ async fn child_views(
     children: &[NodeInfo],
     guest: bool,
 ) -> Result<Vec<Value>, ApiError> {
-    let images = images(state, children).await?;
+    let images = images(state, children).await;
     Ok(children
         .iter()
         .zip(&images)
@@ -758,9 +760,6 @@ async fn read_node(
                 .stage("group_status", group.send(GroupStatusQuery {}))
                 .await?;
             view["hosted_in"] = json!(status.pool);
-            if let Some(image) = &status.image {
-                view["image"] = json!(image);
-            }
             let visible = timing
                 .stage(
                     "children",
@@ -790,45 +789,6 @@ async fn read_node(
                 view["image"] = json!(image);
             }
         }
-    }
-    Ok(Json(view).into_response())
-}
-
-/// `PATCH /-/api/tree/<group path>` with `{"image": <URL or null>}`: sets or clears a group's
-/// image. A repository's image comes from its `tartan.cue`, so it cannot be set here.
-async fn set_image(
-    state: &GatewayState,
-    path: &NodePath,
-    body: &Bytes,
-) -> Result<Response, ApiError> {
-    let bad = |message: &str| ApiError::BadRequest(message.to_owned());
-    let body: Value =
-        serde_json::from_slice(body).map_err(|error| bad(&format!("body: {error}")))?;
-    let image = match body.get("image") {
-        Some(Value::Null) => None,
-        Some(Value::String(url)) if tartan_config::valid_image_url(url) => Some(url.clone()),
-        Some(_) => return Err(bad("image must be an absolute http(s) URL or null")),
-        None => return Err(bad("body: missing field `image`")),
-    };
-    if path.segments().is_empty() {
-        return Err(bad("the top level has no image"));
-    }
-    let node = state
-        .tree
-        .resolve(&state.client, path)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("{path}")))?;
-    if node.kind == NodeKind::Repo {
-        return Err(bad(
-            "a repository's image is set by `image` in its tartan.cue",
-        ));
-    }
-    let group = group_handle(&state.client, &node.id, node.pool.clone())?;
-    group.send(SetGroupImage { image }).await?;
-    let status = group.send(GroupStatusQuery {}).await?;
-    let mut view = node_view(&node);
-    if let Some(image) = &status.image {
-        view["image"] = json!(image);
     }
     Ok(Json(view).into_response())
 }

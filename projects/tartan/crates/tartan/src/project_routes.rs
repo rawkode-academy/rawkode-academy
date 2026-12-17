@@ -135,6 +135,7 @@ mod tests {
             sha: "current".into(),
             display_name: Some(name.to_uppercase()),
             group: Some("Academy".into()),
+            image: None,
             open_issues: 0,
             installations: vec![],
         }
