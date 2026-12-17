@@ -9,6 +9,7 @@ import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { segmented } from "styled-system/recipes";
 import { Badge, Button, Kbd } from "../ds/index.ts";
+import Avatar from "../ds/Avatar.vue";
 import EmptyState from "../ui/EmptyState.vue";
 import Icon from "../ui/Icon.vue";
 import { palette } from "../../lib/command-palette.ts";
@@ -378,6 +379,7 @@ const styles = {
 	}),
 	cardTop: css({ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "2", minW: 0 }),
 	cardLink: css({
+		flex: "1",
 		fontWeight: "semibold",
 		fontSize: "md",
 		color: "fg.default",
@@ -588,6 +590,7 @@ const styles = {
 								:data-testid="`project-${project.name}`"
 							>
 								<div :class="styles.cardTop">
+									<Avatar v-if="project.image" :name="projectTitle(project)" :src="project.image" shape="square" size="xs" />
 									<RouterLink
 										:to="projectLocation(props.org, props.repo, project.name)"
 										:class="styles.cardLink"

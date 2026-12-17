@@ -1,5 +1,5 @@
-//! Group and repository images: a repository's comes from its applied `tartan.cue`, a group's
-//! is set by an owner through the tree API, and both are shown wherever the node is listed.
+//! Repository images: a repository's comes from its applied `tartan.cue` and is shown wherever
+//! the repository is listed. Images are configuration, never set through the API.
 //!
 //! Needs a Rivet engine binary: set `RIVET_ENGINE_BINARY_PATH` (see `scripts/e2e.sh`).
 
@@ -8,7 +8,6 @@ mod common;
 use common::Forge;
 use serde_json::{Value, json};
 
-const GROUP_IMAGE: &str = "https://example.com/acme.svg";
 const REPO_IMAGE: &str = "https://example.com/web.svg";
 
 /// The listed child of `listing` at `path`.
@@ -38,7 +37,7 @@ async fn apply(forge: &Forge, config: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn groups_and_repositories_show_their_configured_images() {
+async fn repositories_show_their_configured_images() {
     let forge = Forge::start("images").await;
     for (path, body) in [
         ("/-/api/tree", json!({"kind": "group", "slug": "acme"})),
@@ -60,13 +59,10 @@ async fn groups_and_repositories_show_their_configured_images() {
     assert_eq!(child(&group, "acme/web")["image"], REPO_IMAGE, "{group}");
 
     // It cannot be set through the API: the configuration is the source of truth.
-    let (status, body) = patch(
-        &forge,
-        "/-/api/tree/acme/web",
-        json!({"image": GROUP_IMAGE}),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
+    let (status, body) = patch(&forge, "/-/api/tree/acme/web", json!({"image": REPO_IMAGE})).await;
+    assert_eq!(status, 405, "{body}");
+    let (status, body) = patch(&forge, "/-/api/tree/acme", json!({"image": REPO_IMAGE})).await;
+    assert_eq!(status, 405, "{body}");
 
     // Removing it from the configuration removes it everywhere.
     apply(&forge, "package tartan\n").await;
@@ -74,34 +70,6 @@ async fn groups_and_repositories_show_their_configured_images() {
     assert!(repo.get("image").is_none(), "{repo}");
     let (_, group) = forge.get("/-/api/tree/acme").await;
     assert!(child(&group, "acme/web").get("image").is_none(), "{group}");
-
-    // A group's image is set by an owner, and only to an absolute http(s) URL.
-    for bad in [
-        json!({"image": "/acme.svg"}),
-        json!({"image": "javascript:alert(1)"}),
-        json!({"image": 42}),
-    ] {
-        let (status, body) = patch(&forge, "/-/api/tree/acme", bad.clone()).await;
-        assert_eq!(status, 400, "{bad}: {body}");
-    }
-    let (status, group) = patch(&forge, "/-/api/tree/acme", json!({"image": GROUP_IMAGE})).await;
-    assert_eq!(
-        (status, group["image"].clone()),
-        (200, json!(GROUP_IMAGE)),
-        "{group}"
-    );
-    let (_, group) = forge.get("/-/api/tree/acme").await;
-    assert_eq!(group["image"], GROUP_IMAGE, "{group}");
-    let (_, top) = forge.get("/-/api/tree").await;
-    assert_eq!(child(&top, "acme")["image"], GROUP_IMAGE, "{top}");
-
-    // `null` clears it.
-    let (status, body) = patch(&forge, "/-/api/tree/acme", json!({"image": null})).await;
-    assert_eq!(status, 200, "{body}");
-    let (_, group) = forge.get("/-/api/tree/acme").await;
-    assert!(group.get("image").is_none(), "{group}");
-    let (_, top) = forge.get("/-/api/tree").await;
-    assert!(child(&top, "acme").get("image").is_none(), "{top}");
 
     forge.stop().await;
 }

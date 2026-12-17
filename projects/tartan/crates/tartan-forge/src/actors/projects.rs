@@ -163,6 +163,9 @@ pub struct ProjectInfo {
     /// Optional group inherited from the cuenv package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The image URL the project's `tartan.cue` sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// The commit it was found at.
     pub sha: String,
     /// Open issues reported by enabled installations of this project.
@@ -220,7 +223,7 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 /// disabling the last installation never removes a project from the switcher.
 const PROJECTS: &str =
     "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name,
-        COALESCE(c.count, 0)
+        COALESCE(c.count, 0), p.image
     FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
     LEFT JOIN _tartan_open_issues AS c ON c.child = i.installation_id
     WHERE p.present = 1";
@@ -239,6 +242,7 @@ fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>>
                     sha: text(row, 2)?,
                     display_name: optional_text(row, 7)?,
                     group: optional_text(row, 8)?,
+                    image: optional_text(row, 10)?,
                     open_issues: 0,
                     installations: Vec::new(),
                 });
@@ -459,6 +463,15 @@ impl Repo {
                     continue;
                 }
             };
+            ctx.sql()
+                .execute(
+                    "UPDATE projects SET image = ? WHERE name = ?",
+                    Some(vec![
+                        param_optional_text(config.image.clone()),
+                        param_text(project.name.as_str()),
+                    ]),
+                )
+                .await?;
             let wanted = config
                 .extensions
                 .into_iter()

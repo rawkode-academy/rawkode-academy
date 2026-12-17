@@ -32,10 +32,12 @@ projects: extensions: "issues.tartan.rawkode.academy": issues.#Extension & {sett
 }}
 "#;
 
-/// The `api` project's own configuration: Kanban too, over its own Issues.
+/// The `api` project's own configuration: an image, and Kanban too, over its own Issues.
 const API: &str = r#"package tartan
 
 import "tartan.rawkode.academy/kanban"
+
+image: "https://example.com/api.svg"
 
 extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
 	#issues: extensions."issues.tartan.rawkode.academy"
@@ -130,6 +132,25 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         })
         .collect();
     assert_eq!(roots, vec![("api", "services/api"), ("site", "site")]);
+
+    // A project's own configuration sets its image; a project without one has none.
+    let projects = forge
+        .until(
+            "the api project's image",
+            async || forge.get(&format!("{REPO}/projects")).await.1,
+            |list| {
+                list.as_array().is_some_and(|list| {
+                    list.iter()
+                        .any(|p| p["name"] == "api" && p["image"] == "https://example.com/api.svg")
+                })
+            },
+        )
+        .await;
+    let site = projects
+        .as_array()
+        .and_then(|list| list.iter().find(|p| p["name"] == "site"))
+        .expect("site");
+    assert!(site.get("image").is_none(), "{site}");
 
     let completed = async |commit: &str| {
         forge
