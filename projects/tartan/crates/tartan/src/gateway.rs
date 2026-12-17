@@ -39,6 +39,8 @@ pub struct GatewayState {
     pub web_dir: Option<Arc<std::path::Path>>,
     /// Imports from other forges, as they run.
     pub imports: Arc<crate::import::Imports>,
+    /// Optional public-only OIDC discovery and JWKS metadata for CI `self_issuer`.
+    pub ci_self_issuer: Option<Arc<crate::ci_oidc::CiSelfIssuerPublic>>,
 }
 
 /// The gateway's routes.
@@ -65,6 +67,7 @@ pub fn router(state: GatewayState) -> Router {
         .nest("/-/api", api)
         .merge(crate::auth::routes())
         .merge(crate::oidc::routes())
+        .merge(crate::ci_oidc::routes().layer(middleware::from_fn(security_headers)))
         .merge(crate::cli_auth::routes())
         .merge(crate::mcp_oauth::routes())
         .route("/-/hooks/git-host", post(git_host_events))

@@ -280,6 +280,7 @@ async fn m1_ci_ledger_end_to_end() {
         tree: Arc::default(),
         web_dir: None,
         imports: Default::default(),
+        ci_self_issuer: None,
     };
     common::serve(listener, router(state));
 
