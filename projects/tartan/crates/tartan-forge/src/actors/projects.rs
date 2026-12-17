@@ -163,7 +163,8 @@ pub struct ProjectInfo {
     /// Optional group inherited from the cuenv package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// The image URL the project's `tartan.cue` sets.
+    /// The image file the project's `tartan.cue` names, as a path from the repository's root,
+    /// read at `sha`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// The commit it was found at.
@@ -467,7 +468,12 @@ impl Repo {
                 .execute(
                     "UPDATE projects SET image = ? WHERE name = ?",
                     Some(vec![
-                        param_optional_text(config.image.clone()),
+                        param_optional_text(config.image.as_deref().map(|image| {
+                            match project.root.as_str() {
+                                "" => image.to_owned(),
+                                root => format!("{root}/{image}"),
+                            }
+                        })),
                         param_text(project.name.as_str()),
                     ]),
                 )

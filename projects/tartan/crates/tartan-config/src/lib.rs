@@ -300,16 +300,23 @@ static SEMVER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
-/// Whether `url` is an absolute HTTP(S) URL suitable for a configured branding image.
-pub fn valid_image_url(url: &str) -> bool {
-    let Some((scheme, authority)) = url.split_once("://") else {
-        return false;
-    };
-    if !matches!(scheme, "http" | "https") {
-        return false;
-    }
-    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty() && !authority.contains('@') && !authority.chars().any(char::is_whitespace)
+/// The file types a configured image may be, by extension.
+pub const IMAGE_EXTENSIONS: [&str; 7] = ["svg", "png", "jpg", "jpeg", "gif", "webp", "avif"];
+
+/// Whether `path` names an image file in the repository, relative to the configuration's
+/// directory: `/`-separated segments with no `.`, `..` or empty one, ending in one of
+/// [`IMAGE_EXTENSIONS`].
+pub fn valid_image_path(path: &str) -> bool {
+    let image = path
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| IMAGE_EXTENSIONS.contains(&extension));
+    image
+        && path.len() <= 512
+        && !path.contains(['\\', ':', '?', '#'])
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
 /// Checks an exported configuration's shape and reads it.
@@ -351,9 +358,14 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
     }
     if let Some(image) = root.remove("image") {
         match image {
-            Value::String(url) if valid_image_url(&url) => config.image = Some(url),
-            Value::String(_) => return invalid("image must be an absolute http(s) URL".into()),
-            _ => return invalid("image must be a string URL".into()),
+            Value::String(path) if valid_image_path(&path) => config.image = Some(path),
+            _ => {
+                return invalid(format!(
+                    "image must be the path of an image file in the repository, relative to this \
+                     directory, such as \"assets/logo.svg\" ({})",
+                    IMAGE_EXTENSIONS.join(", ")
+                ));
+            }
         }
     }
     if let Some(signing) = root.remove("signing") {
@@ -491,21 +503,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_optional_brand_image_and_rejects_invalid_urls() {
+    async fn reads_an_image_path_and_rejects_anything_else() {
         let config = evaluate(one(r#"package tartan
-image: "https://example.com/tartan.svg"
+image: "assets/tartan.svg"
 "#))
         .await
-        .expect("valid image URL");
-        assert_eq!(
-            config.image.as_deref(),
-            Some("https://example.com/tartan.svg")
-        );
+        .expect("valid image path");
+        assert_eq!(config.image.as_deref(), Some("assets/tartan.svg"));
 
-        for image in [r#""/relative.svg""#, r#""javascript:alert(1)""#, "42"] {
+        for image in [
+            r#""https://example.com/tartan.svg""#,
+            r#""/tartan.svg""#,
+            r#""../tartan.svg""#,
+            r#""assets//tartan.svg""#,
+            r#""tartan.txt""#,
+            "42",
+        ] {
             let error = evaluate(one(&format!("package tartan\nimage: {image}\n")))
                 .await
-                .expect_err("invalid image URL")
+                .expect_err("invalid image path")
                 .to_string();
             assert!(error.contains("image"), "{error}");
         }

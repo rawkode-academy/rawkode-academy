@@ -3,7 +3,7 @@
 //! `-/projects/<name>/extensions`, which `extension_routes` serves with the project's scope.
 
 use axum::Json;
-use tartan_forge::{ListProjects, NodeInfo, ProjectInfo, ProjectQuery, repo_handle};
+use tartan_forge::{ListProjects, NodeInfo, ProjectInfo, ProjectQuery, RepoImage, repo_handle};
 
 use crate::ApiError;
 use crate::gateway::GatewayState;
@@ -13,11 +13,32 @@ pub(crate) async fn list(
     state: &GatewayState,
     repo: &NodeInfo,
 ) -> Result<Json<Vec<ProjectInfo>>, ApiError> {
+    let projects = repo_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(ListProjects {})
+        .await?;
     Ok(Json(
-        repo_handle(&state.client, &repo.id, repo.pool.clone())?
-            .send(ListProjects {})
-            .await?,
+        projects
+            .into_iter()
+            .map(|project| with_image_url(repo, project))
+            .collect(),
     ))
+}
+
+/// `project` with its image file's path replaced by where the web reads it.
+fn with_image_url(repo: &NodeInfo, mut project: ProjectInfo) -> ProjectInfo {
+    // Before images were paths, a project's could be a URL; it waits for the next refresh.
+    project.image = project
+        .image
+        .take()
+        .filter(|path| !path.contains("://"))
+        .map(|path| {
+            let image = RepoImage {
+                path,
+                sha: project.sha.clone(),
+            };
+            crate::code_routes::image_url(&repo.path.to_string(), &image)
+        });
+    project
 }
 
 /// `GET …/-/projects/<name>`: one project, or 404.
@@ -26,7 +47,10 @@ pub(crate) async fn get(
     repo: &NodeInfo,
     name: &str,
 ) -> Result<Json<ProjectInfo>, ApiError> {
-    Ok(Json(project(state, repo, name).await?))
+    Ok(Json(with_image_url(
+        repo,
+        project(state, repo, name).await?,
+    )))
 }
 
 /// The project `name` of `repo`; 404 when the repository has no such project.

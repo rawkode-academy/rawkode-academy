@@ -354,8 +354,8 @@ where
                     )
                     .await?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO repo_image (id, url) VALUES (1, ?)",
-                        Some(vec![param_optional_text(image)]),
+                        "INSERT OR REPLACE INTO repo_image (id, url, sha) VALUES (1, ?, ?)",
+                        Some(vec![param_optional_text(image), param_text(sha.as_str())]),
                     )
                     .await?;
                     match &rule {
