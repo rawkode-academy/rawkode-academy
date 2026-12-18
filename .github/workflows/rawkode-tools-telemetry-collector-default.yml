@@ -7,17 +7,16 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-tools-telemetry-collector-default.yml
     - bun.lock
     - bun.lock/**
     - cue.mod/**
+    - env.cue
     - packages/worker-telemetry/**
     - packages/worker-telemetry/src/**
-    - projects/*.cue
-    - projects/rawkode.tools/*.cue
+    - projects/env.cue
+    - projects/rawkode.tools/env.cue
     - projects/rawkode.tools/star-catcher/src/**
-    - projects/rawkode.tools/telemetry-collector/*.cue
     - projects/rawkode.tools/telemetry-collector/env.cue
     - projects/rawkode.tools/telemetry-collector/env.cue/**
     - projects/rawkode.tools/telemetry-collector/flake.lock
@@ -84,7 +83,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

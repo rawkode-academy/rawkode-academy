@@ -7,22 +7,16 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/infrastructure-platform-databases-infrastructure-apply.yml
     - cue.mod/**
-    - cue.mod/*.cue
-    - cue.mod/gen/*.cue
-    - cue.mod/gen/registry.terraform.io/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_d1_database/*.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/provider.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_d1_database/resource.cue
     - cuenv.lock
     - env.cue
-    - infrastructure/*.cue
     - infrastructure/env.cue
     - infrastructure/platform-databases/**
-    - infrastructure/platform-databases/*.cue
+    - infrastructure/platform-databases/env.cue
+    - infrastructure/platform-databases/infrastructure.cue
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}
@@ -77,7 +71,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

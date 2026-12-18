@@ -7,12 +7,12 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-chat-default.yml
     - cue.mod/**
-    - projects/*.cue
+    - env.cue
+    - projects/env.cue
     - projects/rawkode.chat/**
-    - projects/rawkode.chat/*.cue
+    - projects/rawkode.chat/env.cue
   workflow_dispatch: {}
   schedule:
   - cron: 17 5 * * *
@@ -67,7 +67,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

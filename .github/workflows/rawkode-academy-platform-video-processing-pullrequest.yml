@@ -5,16 +5,16 @@ name: rawkode-academy-platform-video-processing-pullRequest
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-academy-platform-video-processing-pullrequest.yml
     - cue.mod/**
-    - projects/*.cue
-    - projects/rawkode.academy/*.cue
-    - projects/rawkode.academy/platform/*.cue
-    - projects/rawkode.academy/platform/video-processing/*.cue
+    - env.cue
+    - projects/env.cue
+    - projects/rawkode.academy/env.cue
+    - projects/rawkode.academy/platform/env.cue
     - projects/rawkode.academy/platform/video-processing/Dockerfile
     - projects/rawkode.academy/platform/video-processing/Dockerfile/**
     - projects/rawkode.academy/platform/video-processing/container/**
+    - projects/rawkode.academy/platform/video-processing/env.cue
     - projects/rawkode.academy/platform/video-processing/flake.lock
     - projects/rawkode.academy/platform/video-processing/flake.lock/**
     - projects/rawkode.academy/platform/video-processing/flake.nix
@@ -81,7 +81,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

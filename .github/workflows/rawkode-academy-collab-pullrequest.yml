@@ -5,12 +5,10 @@ name: rawkode-academy-collab-pullRequest
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-academy-collab-pullrequest.yml
     - cue.mod/**
+    - env.cue
     - packages/design-system/**
-    - projects/*.cue
-    - projects/collab.rawkode.academy/*.cue
     - projects/collab.rawkode.academy/astro.config.mjs
     - projects/collab.rawkode.academy/astro.config.mjs/**
     - projects/collab.rawkode.academy/env.cue
@@ -32,6 +30,7 @@ on:
     - projects/collab.rawkode.academy/tsconfig.json/**
     - projects/collab.rawkode.academy/wrangler.jsonc
     - projects/collab.rawkode.academy/wrangler.jsonc/**
+    - projects/env.cue
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
@@ -84,7 +83,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

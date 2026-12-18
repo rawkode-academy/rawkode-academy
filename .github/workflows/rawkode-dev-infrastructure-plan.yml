@@ -5,26 +5,20 @@ name: rawkode-dev-infrastructure-plan
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-dev-infrastructure-plan.yml
     - cue.mod/**
-    - cue.mod/*.cue
-    - cue.mod/gen/*.cue
-    - cue.mod/gen/registry.terraform.io/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_secrets_store_secret/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/random/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/random/resources/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/random/resources/random_id/*.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/provider.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_secrets_store_secret/resource.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/random/provider.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/random/resources/random_id/resource.cue
     - cuenv.lock
     - env.cue
-    - projects/*.cue
     - projects/env.cue
     - projects/rawkode.dev/**
-    - projects/rawkode.dev/*.cue
+    - projects/rawkode.dev/env.cue
+    - projects/rawkode.dev/ids.cue
+    - projects/rawkode.dev/infrastructure.cue
+    - projects/rawkode.dev/wrangler.cue
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
@@ -77,7 +71,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

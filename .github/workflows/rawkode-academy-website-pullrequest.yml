@@ -5,18 +5,18 @@ name: rawkode-academy-website-pullRequest
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-academy-website-pullrequest.yml
     - bun.lock
     - bun.lock/**
     - content/articles/**
     - content/series/**
     - cue.mod/**
+    - env.cue
     - packages/design-system/**
     - packages/live-viewer/**
     - packages/rich-text/**
-    - projects/*.cue
-    - projects/rawkode.academy/*.cue
+    - projects/env.cue
+    - projects/rawkode.academy/env.cue
     - projects/rawkode.academy/games/secrets-of-kubernetes/achievements/**
     - projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard/**
     - projects/rawkode.academy/games/secrets-of-kubernetes/player-learned-phrases/**
@@ -25,7 +25,6 @@ on:
     - projects/rawkode.academy/platform/email-preferences/**
     - projects/rawkode.academy/platform/notifications/**
     - projects/rawkode.academy/website/**
-    - projects/rawkode.academy/website/*.cue
     - projects/rawkode.academy/website/astro.config.mts
     - projects/rawkode.academy/website/astro.config.mts/**
     - projects/rawkode.academy/website/env.cue
@@ -91,7 +90,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

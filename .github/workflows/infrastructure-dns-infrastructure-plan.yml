@@ -5,30 +5,59 @@ name: infrastructure-dns-infrastructure-plan
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/infrastructure-dns-infrastructure-plan.yml
     - cue.mod/**
-    - cue.mod/*.cue
-    - cue.mod/gen/*.cue
-    - cue.mod/gen/registry.terraform.io/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_bot_management/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_dns_record/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_ruleset/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_universal_ssl_setting/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_workers_custom_domain/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_workers_script/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_zone_dnssec/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_zone_setting/*.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/provider.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_bot_management/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_dns_record/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_ruleset/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_universal_ssl_setting/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_workers_custom_domain/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_workers_script/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_zone_dnssec/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_zone_setting/resource.cue
     - cuenv.lock
     - env.cue
-    - infrastructure/*.cue
     - infrastructure/dns/**
-    - infrastructure/dns/*.cue
-    - infrastructure/dns/domains/*.cue
-    - infrastructure/dns/zone/*.cue
+    - infrastructure/dns/dern.cue
+    - infrastructure/dns/domains/alphabits.fm.cue
+    - infrastructure/dns/domains/alphabits.show.cue
+    - infrastructure/dns/domains/alphabits.tv.cue
+    - infrastructure/dns/domains/chappaai.dev.cue
+    - infrastructure/dns/domains/cloudnativecompass.fm.cue
+    - infrastructure/dns/domains/klustered.live.cue
+    - infrastructure/dns/domains/rawko.de.cue
+    - infrastructure/dns/domains/rawkode.academy.cue
+    - infrastructure/dns/domains/rawkode.blog.cue
+    - infrastructure/dns/domains/rawkode.chat.cue
+    - infrastructure/dns/domains/rawkode.cloud.cue
+    - infrastructure/dns/domains/rawkode.com.cue
+    - infrastructure/dns/domains/rawkode.community.cue
+    - infrastructure/dns/domains/rawkode.dev.cue
+    - infrastructure/dns/domains/rawkode.email.cue
+    - infrastructure/dns/domains/rawkode.link.cue
+    - infrastructure/dns/domains/rawkode.live.cue
+    - infrastructure/dns/domains/rawkode.news.cue
+    - infrastructure/dns/domains/rawkode.social.cue
+    - infrastructure/dns/domains/rawkode.studio.cue
+    - infrastructure/dns/domains/rawkode.win.cue
+    - infrastructure/dns/domains/rawkode.xyz.cue
+    - infrastructure/dns/domains/rmrf.email.cue
+    - infrastructure/dns/domains/zones.cue
+    - infrastructure/dns/env.cue
+    - infrastructure/dns/infrastructure.cue
+    - infrastructure/dns/zone/bot_fight_mode.cue
+    - infrastructure/dns/zone/cloudflare_email_routing.cue
+    - infrastructure/dns/zone/cloudflare_registrar.cue
+    - infrastructure/dns/zone/dnsimple_registrar.cue
+    - infrastructure/dns/zone/fastmail.cue
+    - infrastructure/dns/zone/gmail.cue
+    - infrastructure/dns/zone/no_email.cue
+    - infrastructure/dns/zone/records.cue
+    - infrastructure/dns/zone/settings.cue
+    - infrastructure/dns/zone/transistor.cue
+    - infrastructure/dns/zone/www_to_apex_redirect.cue
+    - infrastructure/dns/zone/zone.cue
     - infrastructure/env.cue
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
@@ -82,7 +111,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

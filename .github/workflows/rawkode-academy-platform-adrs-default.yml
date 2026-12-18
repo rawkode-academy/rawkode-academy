@@ -7,17 +7,14 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-academy-platform-adrs-default.yml
     - cue.mod/**
+    - env.cue
     - packages/rich-text/**
-    - projects/*.cue
-    - projects/rawkode.academy/*.cue
-    - projects/rawkode.academy/codegen/*.cue
+    - projects/env.cue
     - projects/rawkode.academy/codegen/platform-service.cue
     - projects/rawkode.academy/codegen/platform-service.cue/**
-    - projects/rawkode.academy/platform/*.cue
-    - projects/rawkode.academy/platform/adrs/*.cue
+    - projects/rawkode.academy/env.cue
     - projects/rawkode.academy/platform/adrs/data-model/**
     - projects/rawkode.academy/platform/adrs/env.cue
     - projects/rawkode.academy/platform/adrs/env.cue/**
@@ -26,6 +23,7 @@ on:
     - projects/rawkode.academy/platform/adrs/read-model/**
     - projects/rawkode.academy/platform/adrs/service.cue
     - projects/rawkode.academy/platform/adrs/service.cue/**
+    - projects/rawkode.academy/platform/env.cue
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
@@ -78,7 +76,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi
