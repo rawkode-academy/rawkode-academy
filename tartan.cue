@@ -69,3 +69,8 @@ extensions: "adr.tartan.rawkode.academy": {
 	version: "0.1.0"
 	settings: path: "docs/decisions"
 }
+
+// Every branch and tag pushed to Tartan is pushed on to GitHub with a deploy key Tartan makes
+// (shown under Mirrors on the repository's overview). Not forced: while pull requests still
+// merge on GitHub, a branch GitHub has moved past is reported as diverged, never overwritten.
+mirrors: github: url: "git@github.com:rawkode-academy/rawkode-academy.git"
