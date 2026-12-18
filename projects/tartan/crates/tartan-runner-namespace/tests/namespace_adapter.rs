@@ -22,7 +22,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use serde_json::{Value, json};
-use tartan_attempt_bootstrap::BootstrapEnvelope;
+use tartan_attempt_bootstrap::{BootstrapEnvelope, REGISTRY_GRANT_ENV_VAR};
 use tartan_config::deployment::{
     NamespaceAuthConfig, NamespaceBackendConfig, OidcHttpMethod, OidcTokenProviderConfig,
 };
@@ -30,8 +30,8 @@ use tartan_forge::Clock;
 use tartan_forge::ci::{BackendError, CreateInstanceRequest, InstancePhase, RunnerBackend};
 use tartan_forge::oidc_source::{SelfIssuerOidcSource, WorkloadAuth};
 use tartan_runner_namespace::{
-    LABEL_ATTEMPT_ID, LABEL_FORGE_ID, LABEL_MANAGED, LABEL_REPO_ID, LABEL_RUN_ID, NamespaceAuth,
-    NamespaceBackendOptions, NamespaceRunnerBackend,
+    LABEL_ATTEMPT_ID, LABEL_FORGE_ID, LABEL_MANAGED, LABEL_POOL, LABEL_REPO_ID, LABEL_RUN_ID,
+    NamespaceAuth, NamespaceBackendOptions, NamespaceRunnerBackend,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -465,8 +465,11 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         base_sha_resolved: true,
         elapsed_ms: 150,
         log_tail: Some("ok".to_owned()),
+        timed_out: false,
     };
     let envelope_stdout = serde_json::to_string(&envelope).expect("env json");
+    let seen_run_cmd = Arc::new(Mutex::new(Option::<Value>::None));
+    let seen_run_cmd_srv = seen_run_cmd.clone();
 
     let app = Router::new()
         .route(
@@ -520,7 +523,8 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
                                 {"name": LABEL_FORGE_ID, "value": "forge-test"},
                                 {"name": LABEL_REPO_ID, "value": "repo_1"},
                                 {"name": LABEL_RUN_ID, "value": "run_1"},
-                                {"name": LABEL_ATTEMPT_ID, "value": "att_1"}
+                                {"name": LABEL_ATTEMPT_ID, "value": "att_1"},
+                                {"name": LABEL_POOL, "value": "eu-west"}
                             ]
                         }
                     })),
@@ -533,9 +537,11 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         )
         .route(
             "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync",
-            post(move || {
+            post(move |Json(body): Json<Value>| {
                 let stdout = envelope_stdout.clone();
+                let seen_cmd = seen_run_cmd_srv.clone();
                 async move {
+                    *seen_cmd.lock().await = Some(body);
                     (
                         StatusCode::OK,
                         Json(json!({
@@ -571,7 +577,8 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
                                 {"name": LABEL_FORGE_ID, "value": "forge-test"},
                                 {"name": LABEL_REPO_ID, "value": "repo_1"},
                                 {"name": LABEL_RUN_ID, "value": "run_1"},
-                                {"name": LABEL_ATTEMPT_ID, "value": "att_1"}
+                                {"name": LABEL_ATTEMPT_ID, "value": "att_1"},
+                                {"name": LABEL_POOL, "value": "eu-west"}
                             ]
                         }]
                     })),
@@ -651,9 +658,11 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     ));
 
     // Valid create verifies exact wire payload (no shared volumes, no secret env, BLOCK egress).
-    let handle = backend.create(&sample_request()).await.expect("create");
+    let req = sample_request();
+    let handle = backend.create(&req).await.expect("create");
     assert_eq!(handle.instance_id, "ns-vm-01");
     assert_eq!(handle.attempt_id, "att_1");
+    assert_eq!(handle.pool.as_deref(), Some("eu-west"));
     assert!(handle.deadline_at_ms.is_some());
 
     let payload = seen_create.lock().await.clone().expect("recorded create");
@@ -669,6 +678,7 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     assert_eq!(label(&payload["labels"], LABEL_REPO_ID), Some("repo_1"));
     assert_eq!(label(&payload["labels"], LABEL_RUN_ID), Some("run_1"));
     assert_eq!(label(&payload["labels"], LABEL_ATTEMPT_ID), Some("att_1"));
+    assert_eq!(label(&payload["labels"], LABEL_POOL), Some("eu-west"));
     assert_eq!(payload["documented_purpose"], "Tartan CI attempt");
     assert_eq!(payload["network_policy"]["egress"]["mode"], "BLOCK");
     assert_eq!(
@@ -697,22 +707,23 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     let payload_text = payload.to_string();
     assert!(!payload_text.contains("super-secret-ns-token"));
 
-    // find_by_attempt locates the instance.
+    // find_by_attempt locates the instance and preserves pool label.
     let found = backend
         .find_by_attempt("att_1")
         .await
         .expect("find")
         .expect("some");
     assert_eq!(found.instance_id, "ns-vm-01");
+    assert_eq!(found.pool.as_deref(), Some("eu-west"));
 
     // observe kicks off RunCommandSync and returns Exited with decoded report bytes.
-    let obs1 = backend.observe("ns-vm-01").await.expect("obs1");
+    let obs1 = backend.observe("ns-vm-01", Some(&req)).await.expect("obs1");
     assert_eq!(obs1.phase, InstancePhase::Running);
 
     let mut final_obs = None;
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let obs = backend.observe("ns-vm-01").await.expect("obs");
+        let obs = backend.observe("ns-vm-01", Some(&req)).await.expect("obs");
         if matches!(obs.phase, InstancePhase::Exited { .. }) {
             final_obs = Some(obs);
             break;
@@ -728,19 +739,63 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
             timed_out,
             cancelled,
             infra_error,
+            diagnostics,
         } => {
             assert_eq!(exit_code, 0);
             assert!(!timed_out);
             assert!(!cancelled);
             assert!(infra_error.is_none());
-            assert_eq!(report_bytes, Some(report_json));
+            assert_eq!(report_bytes, Some(report_json.clone()));
+            assert_eq!(diagnostics.log_tail.as_deref(), Some("ok"));
+            assert_eq!(diagnostics.elapsed_ms, Some(150));
+            assert!(!diagnostics.report_oversized);
         }
         other => panic!("unexpected phase: {other:?}"),
     }
 
+    // Verify RegistryLogin.grant was NOT passed in --spec-b64 CLI args, and WAS passed via
+    // command.environment[TARTAN_BOOTSTRAP_REGISTRY_GRANT].
+    let cmd_payload = seen_run_cmd
+        .lock()
+        .await
+        .clone()
+        .expect("recorded RunCommandSync");
+    let cmd_args: Vec<String> =
+        serde_json::from_value(cmd_payload["command"]["command"].clone()).expect("cmd args");
+    let spec_b64 = cmd_args
+        .windows(2)
+        .find(|w| w[0] == "--spec-b64")
+        .map(|w| w[1].clone())
+        .expect("--spec-b64");
+    let spec_raw = String::from_utf8(STANDARD.decode(&spec_b64).expect("b64")).expect("utf8");
+    assert!(
+        !spec_raw.contains("tartan_ci_"),
+        "registry grant must NEVER appear in --spec-b64 CLI args: {spec_raw}"
+    );
+    let env_grant = cmd_payload["command"]["environment"][REGISTRY_GRANT_ENV_VAR]
+        .as_str()
+        .expect("grant in command.environment");
+    assert!(env_grant.starts_with("tartan_ci_att_1_"));
+
+    // Calling observe() a second time BEFORE ack_result()/reap() MUST still return the same
+    // completed Exited phase (never pop/lose the result before SQLite + S3 persist!).
+    let obs_repeat = backend
+        .observe("ns-vm-01", Some(&req))
+        .await
+        .expect("repeat obs");
+    assert!(matches!(
+        obs_repeat.phase,
+        InstancePhase::Exited {
+            exit_code: 0,
+            report_bytes: Some(_),
+            ..
+        }
+    ));
+    backend.ack_result("ns-vm-01").await;
+
     // Missing instance returns NotFound on observe.
     assert!(matches!(
-        backend.observe("missing-vm").await,
+        backend.observe("missing-vm", None).await,
         Err(BackendError::NotFound(_))
     ));
 
@@ -773,6 +828,7 @@ fn sample_request() -> CreateInstanceRequest {
         trust_tier: "standard".to_owned(),
         deadline_secs: 900,
         lease_token: "lease_1".to_owned(),
+        pool: Some("eu-west".to_owned()),
     }
 }
 
@@ -947,6 +1003,8 @@ JSON
                         runner_gid: None,
                         drop_privs: false,
                         runner_path: None,
+                        allow_local_clone_url: true,
+                        ..BootstrapOptions::default()
                     };
                     let envelope = run_attempt(&spec, &opts);
                     (
@@ -1021,18 +1079,22 @@ JSON
         trust_tier: "standard".to_owned(),
         deadline_secs: 900,
         lease_token: "lease_vs".to_owned(),
+        pool: None,
     };
 
     let handle = backend.create(&req).await.expect("create");
     let _ = backend
-        .observe(&handle.instance_id)
+        .observe(&handle.instance_id, Some(&req))
         .await
         .expect("start cmd");
 
     let mut exited = None;
     for _ in 0..200 {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let obs = backend.observe(&handle.instance_id).await.expect("obs");
+        let obs = backend
+            .observe(&handle.instance_id, Some(&req))
+            .await
+            .expect("obs");
         if matches!(obs.phase, InstancePhase::Exited { .. }) {
             exited = Some(obs.phase);
             break;
@@ -1157,4 +1219,281 @@ async fn multibyte_utf8_error_truncation_never_panics() {
     .expect("backend");
     let rpc_err = backend.list_managed().await.expect_err("expected error");
     assert!(matches!(rpc_err, BackendError::Permanent(_)));
+}
+
+#[tokio::test]
+async fn list_managed_paginates_reattach_works_and_bounds_and_validation_hold() {
+    let clock = Arc::new(FakeClock::new(1_760_000_000_000));
+
+    // 1. Reject non-loopback http:// and invalid egress :port entries upfront.
+    let bad_auth = NamespaceAuth::new(
+        "http://iam.namespaceapis.com",
+        "t1",
+        WorkloadAuth::StaticToken {
+            token: "tok".to_owned(),
+        },
+        clock.clone(),
+    );
+    assert!(matches!(bad_auth, Err(BackendError::Permanent(_))));
+
+    let ok_auth = Arc::new(
+        NamespaceAuth::new(
+            "https://iam.namespaceapis.com",
+            "t1",
+            WorkloadAuth::StaticToken {
+                token: "tok".to_owned(),
+            },
+            clock.clone(),
+        )
+        .expect("https auth"),
+    );
+    for bad_egress in [
+        "example.com:",
+        "example.com:0",
+        "example.com:99999",
+        "example.com:abc",
+        "https://example.com",
+        "example.com/path",
+    ] {
+        let cfg = NamespaceBackendConfig {
+            region_endpoint: "https://eu.compute.namespaceapis.com".to_owned(),
+            iam_endpoint: "https://iam.namespaceapis.com".to_owned(),
+            tenant_id: "t1".to_owned(),
+            egress_allowlist: vec![bad_egress.to_owned()],
+            auth: NamespaceAuthConfig::StaticToken {
+                token_env: "UNUSED".to_owned(),
+            },
+        };
+        assert!(
+            matches!(
+                NamespaceRunnerBackend::new(
+                    "forge-bad-egress",
+                    &cfg,
+                    ok_auth.clone(),
+                    clock.clone(),
+                    NamespaceBackendOptions::default(),
+                ),
+                Err(BackendError::Permanent(_))
+            ),
+            "expected egress entry {bad_egress:?} to be rejected"
+        );
+    }
+
+    // 2. Paginated ListInstances + crash-recovery re-attach on a fresh backend + oversized stream cap.
+    let oversized_env = BootstrapEnvelope {
+        exit_code: 0,
+        signal: None,
+        report_bytes_b64: None,
+        report_error: Some("report exceeded limit".to_owned()),
+        report_oversized: true,
+        head_sha_verified: true,
+        base_sha_resolved: true,
+        elapsed_ms: 42,
+        log_tail: Some("big".to_owned()),
+        timed_out: false,
+    };
+    let oversized_stdout = serde_json::to_string(&oversized_env).expect("json");
+
+    let app = Router::new()
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/ListInstances",
+            post(|Json(body): Json<Value>| async move {
+                match body.get("pagination_cursor").and_then(Value::as_str) {
+                    None => (
+                        StatusCode::OK,
+                        Json(json!({
+                            "instances": [{
+                                "instance_id": "vm-page-1",
+                                "status": "RUNNING",
+                                "labels": [
+                                    {"name": LABEL_MANAGED, "value": "true"},
+                                    {"name": LABEL_FORGE_ID, "value": "forge-page"},
+                                    {"name": LABEL_REPO_ID, "value": "r1"},
+                                    {"name": LABEL_RUN_ID, "value": "run1"},
+                                    {"name": LABEL_ATTEMPT_ID, "value": "att1"},
+                                    {"name": LABEL_POOL, "value": "pool-a"}
+                                ]
+                            }],
+                            "pagination_cursor": "cursor-page-2"
+                        })),
+                    ),
+                    Some("cursor-page-2") => (
+                        StatusCode::OK,
+                        Json(json!({
+                            "instances": [{
+                                "instance_id": "vm-page-2",
+                                "status": "RUNNING",
+                                "labels": [
+                                    {"name": LABEL_MANAGED, "value": "true"},
+                                    {"name": LABEL_FORGE_ID, "value": "forge-page"},
+                                    {"name": LABEL_REPO_ID, "value": "r2"},
+                                    {"name": LABEL_RUN_ID, "value": "run2"},
+                                    {"name": LABEL_ATTEMPT_ID, "value": "att2"},
+                                    {"name": LABEL_POOL, "value": "pool-b"}
+                                ]
+                            }]
+                        })),
+                    ),
+                    _ => (StatusCode::OK, Json(json!({ "instances": [] }))),
+                }
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "metadata": {
+                            "instance_id": "vm-reattach",
+                            "status": "RUNNING",
+                            "labels": [
+                                {"name": LABEL_MANAGED, "value": "true"},
+                                {"name": LABEL_FORGE_ID, "value": "forge-page"},
+                                {"name": LABEL_REPO_ID, "value": "repo_1"},
+                                {"name": LABEL_RUN_ID, "value": "run_1"},
+                                {"name": LABEL_ATTEMPT_ID, "value": "att_1"}
+                            ]
+                        }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/WaitInstanceSync",
+            post(|| async { (StatusCode::OK, Json(json!({}))) }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync",
+            post(move || {
+                let stdout = oversized_stdout.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "exit_code": 0,
+                            "stdout": STANDARD.encode(stdout),
+                            "stderr": ""
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/namespace.cloud.iam.v1beta.TokenService/IssueTenantTokenWithOIDC",
+            post(|| async { (StatusCode::OK, "x".repeat(128 * 1024)) }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Oversized IAM response is rejected by bounded streaming reader.
+    let tmp = TempDir::new().expect("tmp");
+    let token_file = tmp.path().join("oidc.jwt");
+    std::fs::write(
+        &token_file,
+        make_jwt("wl", "federation.namespaceapis.com", 1_760_000_600),
+    )
+    .expect("write");
+    let oidc_auth = WorkloadAuth::from_config(
+        &NamespaceAuthConfig::Oidc {
+            audience: "federation.namespaceapis.com".to_owned(),
+            provider: OidcTokenProviderConfig::File {
+                path: token_file.display().to_string(),
+            },
+        },
+        &|_| None,
+        clock.clone(),
+    )
+    .expect("oidc");
+    let ns_auth_oversized = NamespaceAuth::new(&url, "t1", oidc_auth, clock.clone()).expect("auth");
+    let oversized_err = ns_auth_oversized
+        .bearer_token()
+        .await
+        .expect_err("oversized IAM must fail");
+    assert!(matches!(oversized_err, BackendError::Permanent(_)));
+
+    let cfg = NamespaceBackendConfig {
+        region_endpoint: url.clone(),
+        iam_endpoint: url,
+        tenant_id: "t1".to_owned(),
+        egress_allowlist: vec!["code.rawkode.academy:443".to_owned()],
+        auth: NamespaceAuthConfig::StaticToken {
+            token_env: "UNUSED".to_owned(),
+        },
+    };
+    let static_auth = Arc::new(
+        NamespaceAuth::new(
+            &cfg.iam_endpoint,
+            &cfg.tenant_id,
+            WorkloadAuth::StaticToken {
+                token: "tok".to_owned(),
+            },
+            clock.clone(),
+        )
+        .expect("auth"),
+    );
+    let fresh_backend = NamespaceRunnerBackend::new(
+        "forge-page",
+        &cfg,
+        static_auth,
+        clock,
+        NamespaceBackendOptions {
+            // Also verify tiny grace does not spin at Duration::ZERO.
+            command_connect_grace: std::time::Duration::from_millis(5),
+            ..NamespaceBackendOptions::default()
+        },
+    )
+    .expect("backend");
+
+    // Multi-page list_managed returns instances from both pages with pool labels intact.
+    let managed = fresh_backend.list_managed().await.expect("list");
+    assert_eq!(managed.len(), 2);
+    assert_eq!(managed[0].instance_id, "vm-page-1");
+    assert_eq!(managed[0].pool.as_deref(), Some("pool-a"));
+    assert_eq!(managed[1].instance_id, "vm-page-2");
+    assert_eq!(managed[1].pool.as_deref(), Some("pool-b"));
+
+    // Crash-recovery re-attach: `fresh_backend` never saw `create()`, yet `observe` with
+    // `Some(&req)` re-attaches `RunCommandSync` and surfaces `ExitDiagnostics::report_oversized`
+    // without allocating a dummy 1 MiB Vec.
+    let req = sample_request();
+    let obs = fresh_backend
+        .observe("vm-reattach", Some(&req))
+        .await
+        .expect("reattach");
+    assert_eq!(obs.phase, InstancePhase::Running);
+
+    let mut final_obs = None;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let obs = fresh_backend
+            .observe("vm-reattach", Some(&req))
+            .await
+            .expect("poll");
+        if matches!(obs.phase, InstancePhase::Exited { .. }) {
+            final_obs = Some(obs);
+            break;
+        }
+    }
+    match final_obs.expect("reattached exited").phase {
+        InstancePhase::Exited {
+            exit_code,
+            report_bytes,
+            diagnostics,
+            ..
+        } => {
+            assert_eq!(exit_code, 0);
+            assert!(
+                report_bytes.is_none(),
+                "oversized report must NOT allocate a 1 MiB dummy Vec"
+            );
+            assert!(diagnostics.report_oversized);
+            assert_eq!(diagnostics.log_tail.as_deref(), Some("big"));
+        }
+        other => panic!("unexpected phase: {other:?}"),
+    }
 }

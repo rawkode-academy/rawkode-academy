@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::actors::ci::ledger::CancelCiRun;
-use crate::actors::{Destroy, apply_schema, key_id};
+use crate::actors::{Destroy, add_column, apply_schema, key_id};
 use crate::clients::ci_ledger_handle;
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
 use crate::outbox::{Flush, Outbox, SubscriberSource};
@@ -36,13 +36,18 @@ const SCHEMA: &str = "
         updated_at_ms INTEGER NOT NULL,
         updated_by TEXT
     );
+    CREATE TABLE IF NOT EXISTS ci_control_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_configured_max INTEGER NOT NULL CHECK (last_configured_max >= 1)
+    );
     CREATE TABLE IF NOT EXISTS ci_lease_slots (
         lease_token TEXT PRIMARY KEY,
         repo_id TEXT NOT NULL,
         run_id TEXT NOT NULL,
         attempt_id TEXT NOT NULL UNIQUE,
         acquired_at_ms INTEGER NOT NULL,
-        expires_at_ms INTEGER NOT NULL
+        expires_at_ms INTEGER NOT NULL,
+        pool TEXT
     );
     CREATE INDEX IF NOT EXISTS ci_lease_slots_by_expiry ON ci_lease_slots (expires_at_ms);
 ";
@@ -80,6 +85,9 @@ pub struct CiLeaseSlot {
     pub acquired_at_ms: i64,
     /// Expiration time in milliseconds since Unix epoch.
     pub expires_at_ms: i64,
+    /// Optional Rivet placement pool owning the repository's `CiLedger` actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 /// Result of attempting to acquire a concurrency lease slot.
@@ -146,6 +154,9 @@ pub struct AcquireCiSlot {
     pub lease_token: String,
     /// Lease duration in milliseconds (`>= 1000`).
     pub lease_ttl_ms: i64,
+    /// Optional Rivet placement pool owning the repository's `CiLedger` actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 impl Action for AcquireCiSlot {
@@ -216,6 +227,7 @@ impl Actor for CiControl {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        add_column(ctx.sql(), "ci_lease_slots", "pool", "TEXT").await?;
         let forge_id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("ci_control:{forge_id}"));
         Ok(Self { forge_id, outbox })
@@ -240,14 +252,65 @@ impl CiControl {
     }
 
     async fn ensure_row(tx: &rivetkit::SqliteTransaction) -> Result<()> {
-        let default_max = i64::from(Self::configured_max_concurrent());
+        let configured_max = i64::from(Self::configured_max_concurrent());
+        let now = now_ms();
         tx.execute(
             "INSERT OR IGNORE INTO ci_control_state
              (id, admissions_enabled, drain_cancel_inflight, max_concurrent, updated_at_ms, updated_by)
              VALUES (1, 1, 0, ?, ?, NULL)",
-            Some(vec![param_integer(default_max), param_integer(now_ms())]),
+            Some(vec![param_integer(configured_max), param_integer(now)]),
         )
         .await?;
+
+        let prev_cfg = tx
+            .execute(
+                "SELECT last_configured_max FROM ci_control_config WHERE id = 1",
+                None,
+            )
+            .await?
+            .rows
+            .first()
+            .map(|r| integer(r, 0))
+            .transpose()?;
+
+        match prev_cfg {
+            None => {
+                // First time tracking config baseline: update max_concurrent if no operator has
+                // overridden it yet, and record the baseline so future config changes apply.
+                tx.execute(
+                    "UPDATE ci_control_state
+                     SET max_concurrent = ?, updated_at_ms = ?
+                     WHERE id = 1 AND updated_by IS NULL AND max_concurrent != ?",
+                    Some(vec![
+                        param_integer(configured_max),
+                        param_integer(now),
+                        param_integer(configured_max),
+                    ]),
+                )
+                .await?;
+                tx.execute(
+                    "INSERT INTO ci_control_config (id, last_configured_max) VALUES (1, ?)",
+                    Some(vec![param_integer(configured_max)]),
+                )
+                .await?;
+            }
+            Some(last) if last != configured_max => {
+                // Deployment config changed `ci.max_concurrent`: apply the new configured limit.
+                tx.execute(
+                    "UPDATE ci_control_state
+                     SET max_concurrent = ?, updated_at_ms = ?
+                     WHERE id = 1",
+                    Some(vec![param_integer(configured_max), param_integer(now)]),
+                )
+                .await?;
+                tx.execute(
+                    "UPDATE ci_control_config SET last_configured_max = ? WHERE id = 1",
+                    Some(vec![param_integer(configured_max)]),
+                )
+                .await?;
+            }
+            Some(_) => {}
+        }
         Ok(())
     }
 
@@ -369,10 +432,13 @@ impl Handler<SetCiAdmissions> for CiControl {
                     let mut to_cancel = Vec::new();
                     if drain {
                         let rows = tx
-                            .execute("SELECT DISTINCT repo_id, run_id FROM ci_lease_slots", None)
+                            .execute(
+                                "SELECT DISTINCT repo_id, run_id, pool FROM ci_lease_slots",
+                                None,
+                            )
                             .await?;
                         for row in &rows.rows {
-                            to_cancel.push((text(row, 0)?, text(row, 1)?));
+                            to_cancel.push((text(row, 0)?, text(row, 1)?, optional_text(row, 2)?));
                         }
                     }
 
@@ -392,8 +458,8 @@ impl Handler<SetCiAdmissions> for CiControl {
             && !to_cancel.is_empty()
             && let Ok(client) = ctx.client()
         {
-            for (repo_id, run_id) in to_cancel {
-                match ci_ledger_handle(&client, &repo_id, None) {
+            for (repo_id, run_id, pool) in to_cancel {
+                match ci_ledger_handle(&client, &repo_id, pool) {
                     Ok(handle) => {
                         if let Err(error) = handle
                             .send(CancelCiRun {
@@ -491,8 +557,8 @@ impl Handler<AcquireCiSlot> for CiControl {
 
                     tx.execute(
                         "INSERT INTO ci_lease_slots
-                         (lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms)
-                         VALUES (?, ?, ?, ?, ?, ?)",
+                         (lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms, pool)
+                         VALUES (?, ?, ?, ?, ?, ?, ?)",
                         Some(vec![
                             param_text(action.lease_token),
                             param_text(action.repo_id),
@@ -500,6 +566,7 @@ impl Handler<AcquireCiSlot> for CiControl {
                             param_text(action.attempt_id),
                             param_integer(now),
                             param_integer(expires_at_ms),
+                            param_optional_text(action.pool),
                         ]),
                     )
                     .await?;
@@ -564,7 +631,7 @@ impl Handler<ListCiSlots> for CiControl {
                     Self::prune_expired(&tx, now_ms()).await?;
                     let rows = tx
                         .execute(
-                            "SELECT lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms
+                            "SELECT lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms, pool
                              FROM ci_lease_slots ORDER BY acquired_at_ms ASC",
                             None,
                         )
@@ -578,6 +645,7 @@ impl Handler<ListCiSlots> for CiControl {
                             attempt_id: text(row, 3)?,
                             acquired_at_ms: integer(row, 4)?,
                             expires_at_ms: integer(row, 5)?,
+                            pool: optional_text(row, 6)?,
                         });
                     }
                     Ok(out)

@@ -333,6 +333,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_stop_and_drain_admissions_switch(&env).await;
     test_stale_success_fencing_out_of_order_completion(&env).await;
     test_image_lane_quarantine_and_promotion(&env).await;
+    test_security_and_failover_hardening(&env).await;
 
     // Final invariant: zero leaked/unreaped runner instances across all scenarios!
     assert!(
@@ -1500,5 +1501,397 @@ async fn test_image_lane_quarantine_and_promotion(env: &CiTestEnv) {
             && e.data["tag"] == SHA_E
             && e.data["promoted_from"] == format!("{repo}/ci/{attempt}/tartan")),
         "the promotion is an event"
+    );
+}
+
+async fn test_security_and_failover_hardening(env: &CiTestEnv) {
+    let ledger = ci_ledger_handle(&env.client, &env.repo_id, None).expect("ledger");
+    // Use fresh SHAs not bound in `scripts_by_head_sha` by earlier tests.
+    let sha_sec = "1111111111111111111111111111111111111111";
+    let sha_dis = "2222222222222222222222222222222222222222";
+    let sha_reap = "3333333333333333333333333333333333333333";
+    let sha_lost = "4444444444444444444444444444444444444444";
+    let sha_fence_new = "5555555555555555555555555555555555555555";
+    let sha_fence_old = "6666666666666666666666666666666666666666";
+
+    // 1. GetCiRun HTTP JSON must NEVER expose `lease_token`, and internal lease tokens must be
+    //    256-bit CSPRNG hex (`lease_<64 hex>`), not ULIDs.
+    env.fake.push_script(FakeScript::default());
+    let resp = env
+        .dispatch_manual(
+            &env.writer_token,
+            json!({
+                "project": "web",
+                "pipeline": "ci",
+                "ref_name": "refs/heads/sec-lease-check",
+                "head_sha": sha_sec,
+                "no_base_reason": "manual",
+            }),
+        )
+        .await;
+    assert_eq!(resp.status(), 201);
+    let raw_created: Value = resp.json().await.expect("raw created");
+    assert!(
+        raw_created["attempts"][0].get("lease_token").is_none(),
+        "dispatch response must not leak lease_token"
+    );
+    let run_id = raw_created["run"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned();
+    let att_id = raw_created["attempts"][0]["attempt_id"]
+        .as_str()
+        .expect("att_id")
+        .to_owned();
+    let raw_get: Value = env
+        .get_run(&env.reader_token, &run_id)
+        .await
+        .json()
+        .await
+        .expect("raw get");
+    assert!(
+        raw_get["attempts"][0].get("lease_token").is_none(),
+        "GetCiRun must NEVER expose lease_token"
+    );
+    env.reconcile(&env.repo_id, false).await;
+    let create_req = env
+        .fake
+        .create_calls()
+        .into_iter()
+        .find(|r| r.attempt_id == att_id)
+        .expect("create call");
+    let hex_part = create_req
+        .lease_token
+        .strip_prefix("lease_")
+        .expect("lease_ prefix");
+    assert_eq!(hex_part.len(), 64, "lease_token must be 256-bit hex");
+    assert!(
+        hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    env.reconcile(&env.repo_id, false).await;
+
+    // 2. BackendError::Disabled must fail attempt cleanly and release the slot (never wedge in dispatching).
+    env.fake.push_script(FakeScript::Disabled);
+    let resp = env
+        .dispatch_manual(
+            &env.writer_token,
+            json!({
+                "project": "web",
+                "pipeline": "ci",
+                "ref_name": "refs/heads/disabled-backend",
+                "head_sha": sha_dis,
+                "no_base_reason": "manual",
+            }),
+        )
+        .await;
+    assert_eq!(resp.status(), 201);
+    let dis_detail: CiRunDetail = resp.json().await.expect("detail");
+    env.reconcile(&env.repo_id, false).await;
+    let dis_done: CiRunDetail = env
+        .get_run(&env.reader_token, &dis_detail.run.run_id)
+        .await
+        .json()
+        .await
+        .expect("done");
+    assert_eq!(dis_done.run.state, "infra_error");
+    let ctrl_status = ci_control_handle(&env.client)
+        .expect("ctrl")
+        .send(tartan_forge::GetCiAdmissions {})
+        .await
+        .expect("status");
+    assert_eq!(ctrl_status.active_slots, 0);
+
+    // 3. Failed `backend.reap()` MUST NOT silently release the concurrency slot; it must queue a
+    //    pending reap and release the slot only once reaping succeeds on a subsequent reconcile.
+    //    Use `schedule_reconcile: false` so background scheduled ticks do not race our assertions.
+    env.fake.push_script(FakeScript::default());
+    let DispatchCiReply::Created(reap_detail) = ledger
+        .send(ManualDispatchCi {
+            project: "web".into(),
+            project_root: None,
+            pipeline: "ci".into(),
+            ref_name: "refs/heads/reap-retry".into(),
+            head_sha: sha_reap.into(),
+            base_sha: None,
+            no_base_reason: Some("manual".into()),
+            idempotency_key: None,
+            deadline_secs: None,
+            policy_revision: None,
+            trust_tier: None,
+            requested_by: "alice".into(),
+            schedule_reconcile: false,
+        })
+        .await
+        .expect("dispatch reap-retry")
+    else {
+        panic!("expected Created for reap-retry");
+    };
+    env.reconcile(&env.repo_id, false).await; // queued -> running
+    env.fake.fail_next_reaps(1);
+    env.reconcile(&env.repo_id, false).await; // running -> passed, reap fails!
+
+    let reap_done: CiRunDetail = env
+        .get_run(&env.reader_token, &reap_detail.run.run_id)
+        .await
+        .json()
+        .await
+        .expect("done");
+    assert_eq!(reap_done.run.state, "passed");
+    assert_eq!(
+        env.fake.active_instances().len(),
+        1,
+        "instance must still be active when reap fails"
+    );
+    let ctrl_held = ci_control_handle(&env.client)
+        .expect("ctrl")
+        .send(tartan_forge::GetCiAdmissions {})
+        .await
+        .expect("status");
+    assert_eq!(
+        ctrl_held.active_slots, 1,
+        "slot must stay held while reap is pending"
+    );
+
+    // Next reconcile retries the pending reap, succeeds, and releases the slot!
+    env.reconcile(&env.repo_id, false).await;
+    assert!(env.fake.active_instances().is_empty());
+    let ctrl_released = ci_control_handle(&env.client)
+        .expect("ctrl")
+        .send(tartan_forge::GetCiAdmissions {})
+        .await
+        .expect("status");
+    assert_eq!(ctrl_released.active_slots, 0);
+
+    // 4. Lost concurrency lease during renewal (`RenewCiSlot -> false`) must cancel/abort the
+    //    running attempt and reap its instance rather than violating `max_concurrent`.
+    env.fake.push_script(FakeScript::Hanging);
+    let DispatchCiReply::Created(lost_detail) = ledger
+        .send(ManualDispatchCi {
+            project: "web".into(),
+            project_root: None,
+            pipeline: "ci".into(),
+            ref_name: "refs/heads/lease-lost".into(),
+            head_sha: sha_lost.into(),
+            base_sha: None,
+            no_base_reason: Some("manual".into()),
+            idempotency_key: None,
+            deadline_secs: None,
+            policy_revision: None,
+            trust_tier: None,
+            requested_by: "alice".into(),
+            schedule_reconcile: false,
+        })
+        .await
+        .expect("dispatch lease-lost")
+    else {
+        panic!("expected Created for lease-lost");
+    };
+    env.reconcile(&env.repo_id, false).await; // queued -> running
+    // Advance clock past LEASE_TTL_MS (120s) without advancing past deadline_secs (300s), so
+    // CiControl prunes the expired lease and RenewCiSlot returns `Ok(false)`.
+    env.clock.advance(Duration::from_secs(130));
+    env.reconcile(&env.repo_id, false).await;
+
+    let lost_done: CiRunDetail = env
+        .get_run(&env.reader_token, &lost_detail.run.run_id)
+        .await
+        .json()
+        .await
+        .expect("done");
+    assert_eq!(lost_done.run.state, "infra_error");
+    assert!(
+        lost_done.attempts[0]
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("lease lost")),
+        "expected lease loss failure_reason, got {:?}",
+        lost_done.attempts[0].failure_reason
+    );
+    assert!(env.fake.active_instances().is_empty());
+
+    // 5. ManualDispatchCi monotonic `ci_checks` fencing: a push establishes head_seq=500 on
+    //    sha_fence_new; a subsequent manual dispatch for older sha_fence_old must NOT overwrite or
+    //    regress ci_checks!
+    env.fake
+        .script_for_head(sha_fence_new, FakeScript::default());
+    env.fake
+        .script_for_head(sha_fence_old, FakeScript::default());
+    let push_run = ledger
+        .send(IngestRefUpdate {
+            host_seq: 500,
+            ref_name: "refs/heads/manual-fence".into(),
+            old_sha: ZERO_SHA.into(),
+            new_sha: sha_fence_new.into(),
+            project_name: "web".into(),
+            project_root: ".".into(),
+            pipeline_name: "ci".into(),
+        })
+        .await
+        .expect("push")
+        .expect("detail");
+    env.reconcile(&env.repo_id, false).await;
+    env.reconcile(&env.repo_id, false).await;
+
+    let stale_manual_resp = env
+        .dispatch_manual(
+            &env.writer_token,
+            json!({
+                "project": "web",
+                "pipeline": "ci",
+                "ref_name": "refs/heads/manual-fence",
+                "head_sha": sha_fence_old,
+                "no_base_reason": "manual old sha",
+            }),
+        )
+        .await;
+    assert_eq!(stale_manual_resp.status(), 201);
+    let stale_manual: CiRunDetail = stale_manual_resp.json().await.expect("stale manual");
+    env.reconcile(&env.repo_id, false).await;
+    env.reconcile(&env.repo_id, false).await;
+
+    let stale_done: CiRunDetail = env
+        .get_run(&env.reader_token, &stale_manual.run.run_id)
+        .await
+        .json()
+        .await
+        .expect("stale done");
+    assert_eq!(stale_done.run.state, "passed");
+
+    let checks = env.list_checks(&env.reader_token).await;
+    let fenced = checks
+        .iter()
+        .find(|c| c.ref_name == "refs/heads/manual-fence")
+        .expect("manual-fence check");
+    assert_eq!(
+        fenced.head_sha, sha_fence_new,
+        "manual dispatch for older SHA must never regress ci_checks"
+    );
+    assert_eq!(fenced.head_seq, 500);
+    assert_eq!(fenced.active_run_id, push_run.run.run_id);
+
+    // 6. HTTP `limit` query param is clamped cleanly (limit=0 -> 1, limit=99999 -> <= 200).
+    let zero_limit_resp = env
+        .http
+        .get(format!(
+            "{}/-/api/tree/{}/-/ci/runs?limit=0",
+            env.base, env.repo_path
+        ))
+        .bearer_auth(&env.reader_token)
+        .send()
+        .await
+        .expect("limit 0");
+    assert_eq!(zero_limit_resp.status(), 200);
+    let zero_runs: Vec<CiRunSummary> = zero_limit_resp.json().await.expect("runs");
+    assert_eq!(zero_runs.len(), 1);
+
+    let huge_limit_resp = env
+        .http
+        .get(format!(
+            "{}/-/api/tree/{}/-/ci/runs?limit=99999",
+            env.base, env.repo_path
+        ))
+        .bearer_auth(&env.reader_token)
+        .send()
+        .await
+        .expect("limit huge");
+    assert_eq!(huge_limit_resp.status(), 200);
+    let huge_runs: Vec<CiRunSummary> = huge_limit_resp.json().await.expect("runs");
+    assert!(huge_runs.len() <= 200);
+
+    // 7. Promotion outbox retry: if reading a pushed manifest fails transiently when the attempt
+    //    passes, the attempt's promotion is queued in `ci_pending_promotions` and retried on the
+    //    next reconcile rather than stranding the passed build's image.
+    let sha_promo = "ffffffffffffffffffffffffffffffffffffffff";
+    env.fake.script_for_head(sha_promo, FakeScript::Hanging);
+    let promo_run = ledger
+        .send(IngestRefUpdate {
+            host_seq: 600,
+            ref_name: "refs/heads/promo-retry".into(),
+            old_sha: ZERO_SHA.into(),
+            new_sha: sha_promo.into(),
+            project_name: "web".into(),
+            project_root: ".".into(),
+            pipeline_name: "ci".into(),
+        })
+        .await
+        .expect("promo run")
+        .expect("detail");
+    let promo_att = promo_run.attempts[0].attempt_id.clone();
+    env.reconcile(&env.repo_id, false).await;
+    let promo_req = env
+        .fake
+        .create_calls()
+        .into_iter()
+        .find(|r| r.attempt_id == promo_att)
+        .expect("dispatched promo attempt");
+    let promo_grant = basic(&tartan_forge::ci::registry::registry_grant(
+        &promo_att,
+        &promo_req.lease_token,
+    ));
+    let quarantined = format!("{}/ci/{promo_att}/api", env.repo_path);
+    let (status, digest) = push_image(env, &promo_grant, &quarantined, sha_promo, sha_promo).await;
+    assert_eq!(status, 201);
+
+    // Simulate transient object store failure during initial promotion by removing the manifest
+    // blob before the attempt passes.
+    let hex_digest = digest.strip_prefix("sha256:").expect("sha256 digest");
+    let blob_path = object_store::path::Path::from(format!("registry/blobs/sha256/{hex_digest}"));
+    let saved_manifest = env
+        .objects
+        .get(&blob_path)
+        .await
+        .expect("get manifest blob")
+        .bytes()
+        .await
+        .expect("manifest bytes");
+    env.objects
+        .delete(&blob_path)
+        .await
+        .expect("temporarily remove manifest blob");
+
+    assert!(env.fake.complete_attempt(
+        &promo_att,
+        FakeScript::Pass {
+            tasks: vec![FakeTaskResult::passed("image")],
+        },
+    ));
+    env.reconcile(&env.repo_id, false).await;
+
+    // Initial promotion failed transiently -> target tag is not yet present.
+    let not_yet = env
+        .http
+        .head(format!(
+            "{}/v2/{}/api/manifests/{sha_promo}",
+            env.base, env.repo_path
+        ))
+        .bearer_auth(&env.reader_token)
+        .send()
+        .await
+        .expect("head before retry");
+    assert_eq!(not_yet.status().as_u16(), 404);
+
+    // Restore object store blob and reconcile -> outbox retries promotion and succeeds!
+    env.objects
+        .put(&blob_path, saved_manifest.into())
+        .await
+        .expect("restore manifest blob");
+    env.reconcile(&env.repo_id, false).await;
+
+    let promoted = env
+        .http
+        .head(format!(
+            "{}/v2/{}/api/manifests/{sha_promo}",
+            env.base, env.repo_path
+        ))
+        .bearer_auth(&env.reader_token)
+        .send()
+        .await
+        .expect("head after retry");
+    assert_eq!(
+        promoted.status().as_u16(),
+        200,
+        "pending promotion outbox must retry and promote the image once transient error clears"
     );
 }

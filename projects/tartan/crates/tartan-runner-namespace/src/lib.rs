@@ -17,5 +17,6 @@ pub mod wire;
 pub use auth::NamespaceAuth;
 pub use backend::{NamespaceBackendOptions, NamespaceRunnerBackend};
 pub use wire::{
-    InstanceShape, LABEL_ATTEMPT_ID, LABEL_FORGE_ID, LABEL_MANAGED, LABEL_REPO_ID, LABEL_RUN_ID,
+    InstanceShape, LABEL_ATTEMPT_ID, LABEL_FORGE_ID, LABEL_MANAGED, LABEL_POOL, LABEL_REPO_ID,
+    LABEL_RUN_ID,
 };

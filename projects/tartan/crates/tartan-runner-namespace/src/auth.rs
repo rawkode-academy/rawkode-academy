@@ -26,6 +26,97 @@ const DEFAULT_TENANT_TOKEN_TTL_MS: i64 = 300_000;
 const REFRESH_SKEW_MS: i64 = 60_000;
 /// Default HTTP timeout for IAM token exchange.
 const IAM_TIMEOUT: Duration = Duration::from_secs(15);
+/// TCP connect timeout for Namespace HTTP clients.
+pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// HTTP/2 keepalive interval for long-lived Namespace RPC connections.
+pub(crate) const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// HTTP/2 keepalive timeout.
+pub(crate) const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Validates that `endpoint` uses `https://` (or `http://` strictly for loopback hosts in local
+/// dev/tests). Returns `true` when `https_only(true)` should be enforced on the HTTP client.
+pub(crate) fn validate_endpoint_https(endpoint: &str, label: &str) -> Result<bool, BackendError> {
+    let trimmed = endpoint.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(BackendError::Permanent(format!(
+            "{label} endpoint {trimmed:?} must include an https:// scheme"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(BackendError::Permanent(format!(
+            "{label} endpoint {trimmed:?} has an invalid authority"
+        )));
+    }
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split_once(']').map(|(h, _)| h).ok_or_else(|| {
+            BackendError::Permanent(format!(
+                "{label} endpoint {trimmed:?} has invalid IPv6 host"
+            ))
+        })?
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    };
+    if host.is_empty() {
+        return Err(BackendError::Permanent(format!(
+            "{label} endpoint {trimmed:?} has an empty host"
+        )));
+    }
+    match scheme {
+        "https" => Ok(true),
+        "http" => {
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host == "::1"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if is_loopback {
+                Ok(false)
+            } else {
+                Err(BackendError::Permanent(format!(
+                    "{label} endpoint {trimmed:?} must use https:// (plain http:// is only allowed for loopback)"
+                )))
+            }
+        }
+        other => Err(BackendError::Permanent(format!(
+            "{label} endpoint scheme {other:?} is not supported; use https://"
+        ))),
+    }
+}
+
+/// Streams a `reqwest::Response` body in chunks while enforcing a hard `max_bytes` limit BEFORE
+/// buffering the response in RAM.
+pub(crate) async fn read_response_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, BackendError> {
+    if let Some(len) = response.content_length()
+        && len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+    {
+        return Err(BackendError::Permanent(format!(
+            "{label} response exceeded {max_bytes} bytes"
+        )));
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| BackendError::Transient(format!("{label} body read error: {err}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BackendError::Permanent(format!(
+                "{label} response exceeded {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
 
 #[derive(Clone)]
 struct CachedTenantToken {
@@ -76,8 +167,16 @@ impl NamespaceAuth {
         workload_auth: WorkloadAuth,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, BackendError> {
+        let iam_endpoint = iam_endpoint.into();
+        let https_only = validate_endpoint_https(&iam_endpoint, "Namespace IAM")?;
         let client = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(IAM_TIMEOUT)
+            .http2_keep_alive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
+            .tcp_keepalive(Some(HTTP2_KEEPALIVE_INTERVAL))
+            .https_only(https_only)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| BackendError::Permanent(format!("build IAM HTTP client: {err}")))?;
@@ -172,15 +271,8 @@ impl NamespaceAuth {
             })?;
 
         let status = response.status();
-        let bytes = response.bytes().await.map_err(|err| {
-            BackendError::Transient(format!("read Namespace IAM response: {err}"))
-        })?;
-
-        if bytes.len() > MAX_IAM_RESPONSE_BYTES {
-            return Err(BackendError::Permanent(format!(
-                "Namespace IAM response exceeded {MAX_IAM_RESPONSE_BYTES} bytes"
-            )));
-        }
+        let bytes =
+            read_response_bounded(response, MAX_IAM_RESPONSE_BYTES, "Namespace IAM").await?;
 
         if !status.is_success() {
             let detail = summarize_iam_error(&bytes);

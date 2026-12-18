@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
@@ -24,10 +25,25 @@ use serde::{Deserialize, Serialize};
 pub const CONTEXT_FILE_VERSION: &str = "1";
 /// Provider name emitted into `context.json`.
 pub const CONTEXT_PROVIDER_NAME: &str = "tartan";
+/// Environment variable used to pass [`RegistryLogin::grant`] outside CLI argv (`--spec-b64`).
+pub const REGISTRY_GRANT_ENV_VAR: &str = "TARTAN_BOOTSTRAP_REGISTRY_GRANT";
 /// Hard upper bound on report bytes drained from `--report-fd` (1 MiB).
 pub const MAX_REPORT_BYTES: usize = 1024 * 1024;
 /// Maximum combined stdout/stderr tail retained in [`BootstrapEnvelope::log_tail`].
 pub const MAX_LOG_TAIL_BYTES: usize = 32 * 1024;
+/// Hard upper bound on total bytes drained from a single `cuenv ci` stdout or stderr pipe before
+/// closing the read end to prevent infinite-output CPU DoS (8 MiB).
+const MAX_LOG_DRAIN_BYTES: usize = 8 * 1024 * 1024;
+/// Hard upper bound on bytes captured from a single `git` stdout or stderr pipe (256 KiB).
+const MAX_GIT_OUTPUT_BYTES: usize = 256 * 1024;
+/// Default timeout for individual `git` commands (5 minutes).
+pub const DEFAULT_GIT_TIMEOUT_SECS: u64 = 300;
+/// Default timeout for `cuenv ci` execution when no `deadline_secs` is specified (15 minutes).
+pub const DEFAULT_EXECUTION_TIMEOUT_SECS: u64 = 900;
+/// Polling interval while waiting for a child process with a deadline.
+const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Grace window for pipe reader threads to finish after the child process exits.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// Default sanitized `PATH` passed to `cuenv ci` when none is explicitly configured.
 pub const DEFAULT_RUNNER_PATH: &str =
     "/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin";
@@ -76,7 +92,9 @@ pub struct RegistryLogin {
     pub host: String,
     /// The quarantine image prefix, `<host>/<repository path>/ci/<attempt_id>`.
     pub image_prefix: String,
-    /// The attempt's registry grant.
+    /// The attempt's registry grant (may be omitted in `--spec-b64` and supplied via
+    /// [`REGISTRY_GRANT_ENV_VAR`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub grant: String,
 }
 
@@ -153,12 +171,21 @@ pub struct BootstrapLaunchSpec {
     /// The registry login for an attempt that pushes images, if the forge gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryLogin>,
+    /// Optional hard execution timeout in seconds enforced on `cuenv ci`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_secs: Option<u64>,
 }
 
 impl BootstrapLaunchSpec {
     /// Validates every field of the launch specification before executing any commands.
     pub fn validate(&self) -> Result<()> {
-        validate_clone_url(&self.clone_url)?;
+        self.validate_with_options(false)
+    }
+
+    /// Validates the launch specification, optionally allowing bare local repository paths
+    /// (for explicit offline test mode only).
+    pub fn validate_with_options(&self, allow_local_clone_url: bool) -> Result<()> {
+        validate_clone_url(&self.clone_url, allow_local_clone_url)?;
         validate_commit_sha("head_sha", &self.head_sha)?;
         match (&self.base_sha, &self.no_base_reason) {
             (Some(base), None) => validate_commit_sha("base_sha", base)?,
@@ -183,6 +210,11 @@ impl BootstrapLaunchSpec {
             bail!("ref_name must not be the placeholder value 'current'");
         }
         validate_non_empty("event", &self.event)?;
+        if let Some(secs) = self.deadline_secs
+            && secs == 0
+        {
+            bail!("deadline_secs must be >= 1");
+        }
         if let Some(registry) = &self.registry {
             registry.validate()?;
         }
@@ -302,6 +334,9 @@ pub struct BootstrapEnvelope {
     /// Bounded tail of `cuenv ci` stdout/stderr for operator diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_tail: Option<String>,
+    /// True when `cuenv ci` was terminated by the bootstrapper for exceeding its execution timeout.
+    #[serde(default)]
+    pub timed_out: bool,
 }
 
 /// Runtime filesystem and process execution options for [`run_attempt`].
@@ -329,6 +364,13 @@ pub struct BootstrapOptions {
     pub drop_privs: bool,
     /// Optional explicit `PATH` for the sanitized child environment.
     pub runner_path: Option<String>,
+    /// Hard timeout applied to each `git` subprocess.
+    pub git_timeout: Duration,
+    /// Hard timeout applied to `cuenv ci` when [`BootstrapLaunchSpec::deadline_secs`] is absent.
+    pub execution_timeout: Duration,
+    /// Explicit local-test escape hatch permitting bare local filesystem repository paths as
+    /// `clone_url` (never `file://`/`ssh://`/non-loopback `http://`). Must remain `false` in production.
+    pub allow_local_clone_url: bool,
 }
 
 impl Default for BootstrapOptions {
@@ -345,6 +387,9 @@ impl Default for BootstrapOptions {
             runner_gid: Some(1000),
             drop_privs: true,
             runner_path: None,
+            git_timeout: Duration::from_secs(DEFAULT_GIT_TIMEOUT_SECS),
+            execution_timeout: Duration::from_secs(DEFAULT_EXECUTION_TIMEOUT_SECS),
+            allow_local_clone_url: false,
         }
     }
 }
@@ -373,6 +418,7 @@ pub fn run_attempt(spec: &BootstrapLaunchSpec, opts: &BootstrapOptions) -> Boots
             base_sha_resolved,
             elapsed_ms: elapsed_u64(started),
             log_tail: Some(format!("bootstrap error: {error:#}")),
+            timed_out: false,
         },
     }
 }
@@ -384,7 +430,11 @@ fn run_attempt_inner(
     base_sha_resolved: &mut bool,
     started: Instant,
 ) -> Result<BootstrapEnvelope> {
-    spec.validate().context("validate attempt launch spec")?;
+    spec.validate_with_options(opts.allow_local_clone_url)
+        .context("validate attempt launch spec")?;
+
+    // Resolve and validate privilege-drop invariants BEFORE touching untrusted repository content.
+    let drop_target = resolve_drop_privs(opts).context("validate privilege drop configuration")?;
 
     prepare_clean_dir(&opts.work_dir).context("prepare pristine work_dir")?;
     prepare_clean_dir(&opts.control_dir).context("prepare control_dir")?;
@@ -416,44 +466,8 @@ fn run_attempt_inner(
         }
     }
 
-    // 1. Pristine Git checkout of exact head_sha (and optional base_sha) with zero stored credentials.
-    let checkout_info =
-        pristine_git_checkout(&opts.git_bin, &opts.work_dir, &home_dir, spec, opts)?;
-    *head_sha_verified = checkout_info.head_sha_verified;
-    *base_sha_resolved = checkout_info.base_sha_resolved;
-
-    // 2. Restore optional pre-baked cue.mod/gen (gitignored Terraform provider schemas) only when
-    //    the repository has a `cue.mod/` directory, copying strictly those files that `git
-    //    check-ignore -z --stdin` confirms are ignored (handles both blanket `cue.mod/gen/` and
-    //    monorepo per-provider `.gitignore` rules such as
-    //    `/cue.mod/gen/registry.terraform.io/hashicorp/random/`).
-    if let Some(gen_src) = &opts.prebaked_cue_gen
-        && gen_src.exists()
-        && opts.work_dir.join("cue.mod").is_dir()
-    {
-        let gen_dst = opts.work_dir.join("cue.mod").join("gen");
-        let restored = restore_gitignored_cue_gen(
-            gen_src,
-            &gen_dst,
-            &opts.git_bin,
-            &opts.work_dir,
-            &home_dir,
-            opts,
-        )
-        .with_context(|| {
-            format!(
-                "restore pre-baked cue.mod/gen from {} to {}",
-                gen_src.display(),
-                gen_dst.display()
-            )
-        })?;
-        if restored > 0 {
-            verify_git_clean(&opts.git_bin, &opts.work_dir, &home_dir, opts)
-                .context("verify git status stays clean after restoring cue.mod/gen")?;
-        }
-    }
-
-    // 3. Write read-only (0444) generic M2 context.json inside control_dir.
+    // 1. Write read-only (0444) generic M2 context.json inside root-owned control_dir (0555)
+    //    BEFORE dropping privileges so the unprivileged runner can read but never tamper with it.
     let context_path = opts.control_dir.join("context.json");
     let context_doc = spec.to_context_file_document();
     let context_bytes =
@@ -465,17 +479,74 @@ fn run_attempt_inner(
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&context_path, fs::Permissions::from_mode(0o444))
             .with_context(|| format!("chmod 0444 {}", context_path.display()))?;
+        if drop_target.is_some() {
+            fs::set_permissions(&opts.control_dir, fs::Permissions::from_mode(0o555))
+                .with_context(|| format!("chmod 0555 {}", opts.control_dir.display()))?;
+        }
     }
 
-    // 4. Drop privileges to unprivileged runner UID/GID when running as root.
-    let drop_target = resolve_drop_privs(opts);
-    #[cfg(unix)]
-    if let Some((uid, gid)) = drop_target {
-        chown_recursive(&opts.work_dir, uid, gid).context("chown work_dir to runner")?;
-        chown_recursive(&opts.runtime_dir, uid, gid).context("chown runtime_dir to runner")?;
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&opts.control_dir, fs::Permissions::from_mode(0o555))
-            .with_context(|| format!("chmod 0555 {}", opts.control_dir.display()))?;
+    // 2. Hand work_dir and runtime_dir to the unprivileged runner and permanently drop privileges
+    //    BEFORE running `git` or touching any untrusted repository paths (`cue.mod/gen`).
+    let child_drop_target = drop_privileges_before_untrusted_work(opts, drop_target)?;
+
+    // 3. Pristine Git checkout of exact head_sha (and optional base_sha) with zero stored credentials.
+    let checkout_info = pristine_git_checkout(
+        &opts.git_bin,
+        &opts.work_dir,
+        &home_dir,
+        spec,
+        opts,
+        child_drop_target,
+    )?;
+    *head_sha_verified = checkout_info.head_sha_verified;
+    *base_sha_resolved = checkout_info.base_sha_resolved;
+
+    // 4. Restore optional pre-baked cue.mod/gen (gitignored Terraform provider schemas) only when
+    //    the repository has a real (non-symlink) `cue.mod/` directory, copying strictly those files
+    //    that `git check-ignore -z --stdin` confirms are ignored and rejecting symlinks on every
+    //    component via O_NOFOLLOW.
+    if let Some(gen_src) = &opts.prebaked_cue_gen
+        && gen_src.exists()
+    {
+        let cue_mod_path = opts.work_dir.join("cue.mod");
+        match fs::symlink_metadata(&cue_mod_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!(
+                    "refusing to follow symlink {} while restoring pre-baked cue.mod/gen",
+                    cue_mod_path.display()
+                );
+            }
+            Ok(meta) if meta.is_dir() => {
+                let gen_dst = cue_mod_path.join("gen");
+                let restored = restore_gitignored_cue_gen(
+                    gen_src,
+                    &gen_dst,
+                    &opts.git_bin,
+                    &opts.work_dir,
+                    &home_dir,
+                    opts,
+                    child_drop_target,
+                )
+                .with_context(|| {
+                    format!(
+                        "restore pre-baked cue.mod/gen from {} to {}",
+                        gen_src.display(),
+                        gen_dst.display()
+                    )
+                })?;
+                if restored > 0 {
+                    verify_git_clean(
+                        &opts.git_bin,
+                        &opts.work_dir,
+                        &home_dir,
+                        opts,
+                        child_drop_target,
+                    )
+                    .context("verify git status stays clean after restoring cue.mod/gen")?;
+                }
+            }
+            _ => {}
+        }
     }
 
     // 5. Build sanitized allowlist environment for `cuenv ci`.
@@ -497,7 +568,7 @@ fn run_attempt_inner(
         opts,
         &context_path,
         &child_env,
-        drop_target,
+        child_drop_target,
         *head_sha_verified,
         *base_sha_resolved,
         started,
@@ -517,64 +588,76 @@ fn pristine_git_checkout(
     home_dir: &Path,
     spec: &BootstrapLaunchSpec,
     opts: &BootstrapOptions,
+    child_drop_target: Option<(u32, u32)>,
 ) -> Result<CheckoutResult> {
     let git_env = build_git_env(opts, home_dir);
+    let timeout = opts.git_timeout;
 
-    run_git_checked(git_bin, work_dir, &git_env, &["init", "-q"])?;
+    run_git_checked(
+        git_bin,
+        work_dir,
+        &git_env,
+        &["init", "-q"],
+        timeout,
+        child_drop_target,
+    )?;
+
+    let mut fetch_prefix: Vec<&str> = vec![
+        "-c",
+        "credential.helper=",
+        "-c",
+        "core.askPass=",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.ssh.allow=never",
+    ];
+    if !opts.allow_local_clone_url {
+        fetch_prefix.push("-c");
+        fetch_prefix.push("protocol.file.allow=never");
+    }
 
     // Fetch exact head_sha without adding a remote or persisting credentials.
+    let mut shallow_args = fetch_prefix.clone();
+    shallow_args.extend([
+        "fetch",
+        "--no-tags",
+        "--depth",
+        "1",
+        "--",
+        &spec.clone_url,
+        &spec.head_sha,
+    ]);
     let shallow_head = run_git_status(
         git_bin,
         work_dir,
         &git_env,
-        &[
-            "-c",
-            "credential.helper=",
-            "-c",
-            "core.askPass=",
-            "fetch",
-            "--no-tags",
-            "--depth",
-            "1",
-            "--",
-            &spec.clone_url,
-            &spec.head_sha,
-        ],
+        &shallow_args,
+        timeout,
+        child_drop_target,
     )?;
     if !shallow_head.success {
         // Fallback when server does not advertise shallow direct-SHA want: fetch full SHA or ref.
+        let mut full_args = fetch_prefix.clone();
+        full_args.extend(["fetch", "--no-tags", "--", &spec.clone_url, &spec.head_sha]);
         let full_head = run_git_status(
             git_bin,
             work_dir,
             &git_env,
-            &[
-                "-c",
-                "credential.helper=",
-                "-c",
-                "core.askPass=",
-                "fetch",
-                "--no-tags",
-                "--",
-                &spec.clone_url,
-                &spec.head_sha,
-            ],
+            &full_args,
+            timeout,
+            child_drop_target,
         )?;
         if !full_head.success {
+            let mut ref_args = fetch_prefix.clone();
+            ref_args.extend(["fetch", "--no-tags", "--", &spec.clone_url, &spec.ref_name]);
             let ref_fetch = run_git_status(
                 git_bin,
                 work_dir,
                 &git_env,
-                &[
-                    "-c",
-                    "credential.helper=",
-                    "-c",
-                    "core.askPass=",
-                    "fetch",
-                    "--no-tags",
-                    "--",
-                    &spec.clone_url,
-                    &spec.ref_name,
-                ],
+                &ref_args,
+                timeout,
+                child_drop_target,
             )?;
             if !ref_fetch.success {
                 bail!(
@@ -594,6 +677,8 @@ fn pristine_git_checkout(
         work_dir,
         &git_env,
         &["cat-file", "-e", &head_commit_ref],
+        timeout,
+        child_drop_target,
     )
     .with_context(|| format!("head_sha {} was not found after fetch", spec.head_sha))?;
 
@@ -602,9 +687,18 @@ fn pristine_git_checkout(
         work_dir,
         &git_env,
         &["checkout", "--detach", "--force", &spec.head_sha],
+        timeout,
+        child_drop_target,
     )?;
 
-    let actual_head = run_git_stdout(git_bin, work_dir, &git_env, &["rev-parse", "HEAD"])?;
+    let actual_head = run_git_stdout(
+        git_bin,
+        work_dir,
+        &git_env,
+        &["rev-parse", "HEAD"],
+        timeout,
+        child_drop_target,
+    )?;
     if actual_head.trim() != spec.head_sha {
         bail!(
             "HEAD SHA mismatch after checkout: expected {}, got {}",
@@ -613,7 +707,7 @@ fn pristine_git_checkout(
         );
     }
 
-    verify_git_clean(git_bin, work_dir, home_dir, opts)?;
+    verify_git_clean(git_bin, work_dir, home_dir, opts, child_drop_target)?;
 
     // Fetch optional base_sha so affected-task diffing can resolve it locally.
     let mut base_sha_resolved = false;
@@ -624,19 +718,15 @@ fn pristine_git_checkout(
             work_dir,
             &git_env,
             &["cat-file", "-e", &base_commit_ref],
+            timeout,
+            child_drop_target,
         )?
         .success;
         if already_present {
             base_sha_resolved = true;
         } else {
-            let mut fetch_args = vec![
-                "-c",
-                "credential.helper=",
-                "-c",
-                "core.askPass=",
-                "fetch",
-                "--no-tags",
-            ];
+            let mut fetch_args = fetch_prefix.clone();
+            fetch_args.extend(["fetch", "--no-tags"]);
             if spec.base_mode == BaseCompareMode::Revision {
                 fetch_args.push("--depth");
                 fetch_args.push("1");
@@ -645,23 +735,24 @@ fn pristine_git_checkout(
             fetch_args.push(&spec.clone_url);
             fetch_args.push(base_sha);
 
-            let fetched = run_git_status(git_bin, work_dir, &git_env, &fetch_args)?;
+            let fetched = run_git_status(
+                git_bin,
+                work_dir,
+                &git_env,
+                &fetch_args,
+                timeout,
+                child_drop_target,
+            )?;
             if !fetched.success && spec.base_mode == BaseCompareMode::Revision {
+                let mut full_base_args = fetch_prefix;
+                full_base_args.extend(["fetch", "--no-tags", "--", &spec.clone_url, base_sha]);
                 let _ = run_git_status(
                     git_bin,
                     work_dir,
                     &git_env,
-                    &[
-                        "-c",
-                        "credential.helper=",
-                        "-c",
-                        "core.askPass=",
-                        "fetch",
-                        "--no-tags",
-                        "--",
-                        &spec.clone_url,
-                        base_sha,
-                    ],
+                    &full_base_args,
+                    timeout,
+                    child_drop_target,
                 )?;
             }
             base_sha_resolved = run_git_status(
@@ -669,6 +760,8 @@ fn pristine_git_checkout(
                 work_dir,
                 &git_env,
                 &["cat-file", "-e", &base_commit_ref],
+                timeout,
+                child_drop_target,
             )?
             .success;
         }
@@ -685,9 +778,17 @@ fn verify_git_clean(
     work_dir: &Path,
     home_dir: &Path,
     opts: &BootstrapOptions,
+    child_drop_target: Option<(u32, u32)>,
 ) -> Result<()> {
     let git_env = build_git_env(opts, home_dir);
-    let status = run_git_stdout(git_bin, work_dir, &git_env, &["status", "--porcelain"])?;
+    let status = run_git_stdout(
+        git_bin,
+        work_dir,
+        &git_env,
+        &["status", "--porcelain"],
+        opts.git_timeout,
+        child_drop_target,
+    )?;
     if !status.trim().is_empty() {
         bail!("checkout is not clean:\n{}", status.trim());
     }
@@ -700,26 +801,29 @@ fn git_check_ignored_paths(
     home_dir: &Path,
     opts: &BootstrapOptions,
     rel_paths: &[String],
+    child_drop_target: Option<(u32, u32)>,
 ) -> Result<HashSet<String>> {
     if rel_paths.is_empty() {
         return Ok(HashSet::new());
     }
     let git_env = build_git_env(opts, home_dir);
-    let mut child = Command::new(git_bin)
-        .current_dir(work_dir)
+    let mut cmd = Command::new(git_bin);
+    cmd.current_dir(work_dir)
         .args(["check-ignore", "-z", "--stdin"])
         .env_clear()
         .envs(&git_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawn git check-ignore -z --stdin")?;
+        .stderr(Stdio::piped());
+    apply_child_drop_target(&mut cmd, child_drop_target);
+    let mut child = cmd.spawn().context("spawn git check-ignore -z --stdin")?;
 
     let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| anyhow!("missing stdin on git check-ignore"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
 
     let mut input = Vec::new();
     for rel in rel_paths {
@@ -727,33 +831,41 @@ fn git_check_ignored_paths(
         input.push(0);
     }
 
-    let write_res = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || {
-            let res = stdin.write_all(&input);
-            drop(stdin);
-            res
-        });
-        let output = child.wait_with_output();
-        let write_err = writer
-            .join()
-            .unwrap_or_else(|_| Err(io::Error::other("git check-ignore writer thread panicked")));
-        (write_err, output)
+    let (write_tx, write_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let res = stdin.write_all(&input);
+        drop(stdin);
+        let _ = write_tx.send(res);
     });
+    let out_rx = spawn_bounded_pipe_reader(stdout, MAX_GIT_OUTPUT_BYTES * 4);
+    let err_rx = spawn_bounded_pipe_reader(stderr, MAX_GIT_OUTPUT_BYTES);
 
-    write_res.0.context("write paths to git check-ignore")?;
-    let out = write_res.1.context("wait for git check-ignore")?;
+    let deadline = Instant::now() + opts.git_timeout;
+    let status = match wait_child_with_deadline(&mut child, deadline)? {
+        Some(status) => status,
+        None => bail!(
+            "git check-ignore timed out after {}s",
+            opts.git_timeout.as_secs()
+        ),
+    };
+    if let Ok(Err(err)) = write_rx.recv_timeout(PIPE_DRAIN_GRACE) {
+        return Err(err).context("write paths to git check-ignore");
+    }
+    let stdout_bytes = out_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+    let stderr_bytes = err_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+
     // git check-ignore exits 0 when one or more paths are ignored, 1 when none are ignored,
     // and 128 on fatal error.
-    let code = out.status.code().unwrap_or(128);
+    let code = status.code().unwrap_or(128);
     if code != 0 && code != 1 {
         bail!(
             "git check-ignore failed (exit {code}): {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr_bytes).trim()
         );
     }
 
     let mut ignored = HashSet::new();
-    for entry in out.stdout.split(|b| *b == 0) {
+    for entry in stdout_bytes.split(|b| *b == 0) {
         if !entry.is_empty()
             && let Ok(text) = std::str::from_utf8(entry)
         {
@@ -774,19 +886,42 @@ fn run_git_status(
     work_dir: &Path,
     env: &BTreeMap<String, String>,
     args: &[&str],
+    timeout: Duration,
+    child_drop_target: Option<(u32, u32)>,
 ) -> Result<GitOutput> {
-    let out = Command::new(git_bin)
-        .current_dir(work_dir)
+    let mut cmd = Command::new(git_bin);
+    cmd.current_dir(work_dir)
         .args(args)
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_child_drop_target(&mut cmd, child_drop_target);
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("spawn git {}", args.join(" ")))?;
+
+    let out_rx = spawn_bounded_pipe_reader(child.stdout.take(), MAX_GIT_OUTPUT_BYTES);
+    let err_rx = spawn_bounded_pipe_reader(child.stderr.take(), MAX_GIT_OUTPUT_BYTES);
+
+    let deadline = Instant::now() + timeout;
+    let status = match wait_child_with_deadline(&mut child, deadline)? {
+        Some(status) => status,
+        None => bail!(
+            "git {} timed out after {}s",
+            args.join(" "),
+            timeout.as_secs()
+        ),
+    };
+
+    let stdout = out_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+
     Ok(GitOutput {
-        success: out.status.success(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        success: status.success(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
 }
 
@@ -795,8 +930,10 @@ fn run_git_checked(
     work_dir: &Path,
     env: &BTreeMap<String, String>,
     args: &[&str],
+    timeout: Duration,
+    child_drop_target: Option<(u32, u32)>,
 ) -> Result<()> {
-    let out = run_git_status(git_bin, work_dir, env, args)?;
+    let out = run_git_status(git_bin, work_dir, env, args, timeout, child_drop_target)?;
     if !out.success {
         bail!("git {} failed: {}", args.join(" "), out.stderr.trim());
     }
@@ -808,13 +945,73 @@ fn run_git_stdout(
     work_dir: &Path,
     env: &BTreeMap<String, String>,
     args: &[&str],
+    timeout: Duration,
+    child_drop_target: Option<(u32, u32)>,
 ) -> Result<String> {
-    let out = run_git_status(git_bin, work_dir, env, args)?;
+    let out = run_git_status(git_bin, work_dir, env, args, timeout, child_drop_target)?;
     if !out.success {
         bail!("git {} failed: {}", args.join(" "), out.stderr.trim());
     }
     Ok(out.stdout)
 }
+
+fn wait_child_with_deadline(
+    child: &mut Child,
+    deadline: Instant,
+) -> Result<Option<std::process::ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait().context("poll child process status")? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(CHILD_WAIT_POLL_INTERVAL));
+    }
+}
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut data = Vec::new();
+        if let Some(mut r) = reader {
+            let mut buf = [0_u8; 4096];
+            while data.len() < max_bytes {
+                match r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let keep = n.min(max_bytes - data.len());
+                        data.extend_from_slice(&buf[..keep]);
+                        if keep < n {
+                            // Stop reading and drop the pipe reader immediately to avoid CPU DoS.
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tx.send(data);
+    });
+    rx
+}
+
+#[cfg(unix)]
+fn apply_child_drop_target(cmd: &mut Command, target: Option<(u32, u32)>) {
+    use std::os::unix::process::CommandExt as _;
+    if let Some((uid, gid)) = target {
+        cmd.uid(uid).gid(gid);
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_child_drop_target(_cmd: &mut Command, _target: Option<(u32, u32)>) {}
 
 fn build_git_env(opts: &BootstrapOptions, home_dir: &Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -912,23 +1109,122 @@ fn effective_runner_path(opts: &BootstrapOptions) -> String {
 }
 
 #[cfg(unix)]
-fn resolve_drop_privs(opts: &BootstrapOptions) -> Option<(u32, u32)> {
+fn resolve_drop_privs(opts: &BootstrapOptions) -> Result<Option<(u32, u32)>> {
     if !opts.drop_privs {
-        return None;
+        return Ok(None);
     }
+    let (Some(uid), Some(gid)) = (opts.runner_uid, opts.runner_gid) else {
+        bail!("runner_uid and runner_gid must both be configured when drop_privs is enabled");
+    };
+    if uid == 0 || gid == 0 {
+        bail!("refusing to drop privileges to root (runner_uid={uid}, runner_gid={gid})");
+    }
+
     let euid = rustix::process::geteuid().as_raw();
-    if euid != 0 {
-        return None;
+    let egid = rustix::process::getegid().as_raw();
+    if euid == 0 {
+        return Ok(Some((uid, gid)));
     }
-    match (opts.runner_uid, opts.runner_gid) {
-        (Some(uid), Some(gid)) => Some((uid, gid)),
-        _ => None,
+
+    // Running unprivileged when drop_privs was requested: fail closed if control_dir (or its
+    // nearest existing ancestor) is root-owned or if we cannot match the configured runner uid/gid.
+    if let Some(owner_uid) = nearest_existing_owner_uid(&opts.control_dir)
+        && owner_uid == 0
+    {
+        bail!(
+            "cannot run unprivileged (uid {euid}) with drop_privs enabled against root-owned control_dir {}",
+            opts.control_dir.display()
+        );
     }
+    if euid != uid || egid != gid {
+        bail!("cannot drop privileges to {uid}:{gid} while running as unprivileged {euid}:{egid}");
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn nearest_existing_owner_uid(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if let Ok(meta) = fs::symlink_metadata(candidate) {
+            return Some(meta.uid());
+        }
+        current = candidate.parent();
+    }
+    None
 }
 
 #[cfg(not(unix))]
-fn resolve_drop_privs(_opts: &BootstrapOptions) -> Option<(u32, u32)> {
-    None
+fn resolve_drop_privs(opts: &BootstrapOptions) -> Result<Option<(u32, u32)>> {
+    if opts.drop_privs {
+        if matches!(opts.runner_uid, Some(0)) || matches!(opts.runner_gid, Some(0)) {
+            bail!("refusing to drop privileges to root");
+        }
+    }
+    Ok(None)
+}
+
+/// Transfers ownership of `work_dir` and `runtime_dir` to the unprivileged runner and permanently
+/// drops process privileges (groups, GID, UID, and `PR_SET_NO_NEW_PRIVS`) BEFORE running `git`,
+/// restoring `cue.mod/gen`, or spawning `cuenv ci`.
+///
+/// Returns `Some((uid, gid))` only on non-Linux Unix targets where per-child `Command::uid/gid`
+/// fallback is needed; on Linux privileges are already dropped in-process so returns `None`.
+#[cfg(unix)]
+fn drop_privileges_before_untrusted_work(
+    opts: &BootstrapOptions,
+    drop_target: Option<(u32, u32)>,
+) -> Result<Option<(u32, u32)>> {
+    if let Some((uid, gid)) = drop_target {
+        chown_recursive(&opts.work_dir, uid, gid).context("chown work_dir to runner")?;
+        chown_recursive(&opts.runtime_dir, uid, gid).context("chown runtime_dir to runner")?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let target_uid = rustix::process::Uid::from_raw(uid);
+            let target_gid = rustix::process::Gid::from_raw(gid);
+            rustix::thread::set_thread_groups(&[]).map_err(|err| {
+                anyhow!("clear supplementary groups before privilege drop: {err}")
+            })?;
+            rustix::thread::set_thread_res_gid(target_gid, target_gid, target_gid)
+                .map_err(|err| anyhow!("drop GID to {gid}: {err}"))?;
+            rustix::thread::set_thread_res_uid(target_uid, target_uid, target_uid)
+                .map_err(|err| anyhow!("drop UID to {uid}: {err}"))?;
+
+            if rustix::process::getuid().as_raw() != uid
+                || rustix::process::geteuid().as_raw() != uid
+                || rustix::process::getgid().as_raw() != gid
+                || rustix::process::getegid().as_raw() != gid
+            {
+                bail!("privilege drop verification failed after setresuid/setresgid");
+            }
+            rustix::thread::set_no_new_privs(true)
+                .map_err(|err| anyhow!("enable PR_SET_NO_NEW_PRIVS: {err}"))?;
+            return Ok(None);
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Ok(Some((uid, gid)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if opts.drop_privs {
+        rustix::thread::set_no_new_privs(true)
+            .map_err(|err| anyhow!("enable PR_SET_NO_NEW_PRIVS: {err}"))?;
+    }
+
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+fn drop_privileges_before_untrusted_work(
+    _opts: &BootstrapOptions,
+    _drop_target: Option<(u32, u32)>,
+) -> Result<Option<(u32, u32)>> {
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -944,7 +1240,7 @@ fn spawn_cuenv_with_report_fd(
     started: Instant,
 ) -> Result<BootstrapEnvelope> {
     use std::os::fd::AsRawFd as _;
-    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::os::unix::process::ExitStatusExt as _;
 
     // std::io::pipe() sets O_CLOEXEC on both ends. `fcntl_dupfd_cloexec(..., 3)` safely ensures
     // fd >= 3, then `fcntl_setfd(..., empty())` clears FD_CLOEXEC right before spawning (zero
@@ -975,14 +1271,7 @@ fn spawn_cuenv_with_report_fd(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    if let Some((uid, gid)) = drop_target {
-        // Clear root's supplementary groups (e.g. GID 0) on the spawning thread before fork/exec
-        // so the unprivileged child inherits an empty supplementary group list (zero `unsafe`).
-        #[cfg(target_os = "linux")]
-        rustix::thread::set_thread_groups(&[])
-            .map_err(|err| anyhow!("clear supplementary groups before privilege drop: {err}"))?;
-        cmd.uid(uid).gid(gid);
-    }
+    apply_child_drop_target(&mut cmd, drop_target);
 
     let mut child = cmd
         .spawn()
@@ -994,44 +1283,79 @@ fn spawn_cuenv_with_report_fd(
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
-    let (report_outcome, stdout_tail, stderr_tail) = std::thread::scope(|scope| {
-        let report_handle = scope.spawn(move || read_bounded_report(report_reader));
-        let out_handle = scope.spawn(move || match child_stdout {
-            Some(stream) => read_tail(stream, MAX_LOG_TAIL_BYTES / 2),
+    let (report_tx, report_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = report_tx.send(read_bounded_report(report_reader));
+    });
+    let (out_tx, out_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let data = match child_stdout {
+            Some(stream) => read_tail(stream, MAX_LOG_TAIL_BYTES / 2, MAX_LOG_DRAIN_BYTES),
             None => Vec::new(),
-        });
-        let err_handle = scope.spawn(move || match child_stderr {
-            Some(stream) => read_tail(stream, MAX_LOG_TAIL_BYTES / 2),
+        };
+        let _ = out_tx.send(data);
+    });
+    let (err_tx, err_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let data = match child_stderr {
+            Some(stream) => read_tail(stream, MAX_LOG_TAIL_BYTES / 2, MAX_LOG_DRAIN_BYTES),
             None => Vec::new(),
-        });
-
-        let report_outcome = report_handle
-            .join()
-            .unwrap_or_else(|_| Err(anyhow!("report reader thread panicked")));
-        let stdout_tail = out_handle.join().unwrap_or_default();
-        let stderr_tail = err_handle.join().unwrap_or_default();
-        (report_outcome, stdout_tail, stderr_tail)
+        };
+        let _ = err_tx.send(data);
     });
 
-    let status = child.wait().context("wait for cuenv ci")?;
-    let signal = status.signal();
-    let exit_code = match (status.code(), signal) {
-        (Some(code), _) => code,
-        (None, Some(sig)) => 128 + sig,
-        (None, None) => 1,
+    let effective_timeout = spec
+        .deadline_secs
+        .map(Duration::from_secs)
+        .unwrap_or(opts.execution_timeout);
+    let deadline = Instant::now() + effective_timeout;
+
+    let (exit_code, signal, timed_out) = match wait_child_with_deadline(&mut child, deadline)? {
+        Some(status) => {
+            let signal = status.signal();
+            let exit_code = match (status.code(), signal) {
+                (Some(code), _) => code,
+                (None, Some(sig)) => 128 + sig,
+                (None, None) => 1,
+            };
+            (exit_code, signal, false)
+        }
+        None => (124, None, true),
     };
 
-    let (report_bytes_b64, report_error, report_oversized) = match report_outcome {
-        Ok(ReportRead::Bytes(bytes)) if !bytes.is_empty() => {
-            (Some(STANDARD.encode(bytes)), None, false)
-        }
-        Ok(ReportRead::Bytes(_)) => (None, Some("empty report channel".to_owned()), false),
-        Ok(ReportRead::Oversized) => (
+    let drain_wait = if timed_out {
+        Duration::from_millis(500)
+    } else {
+        PIPE_DRAIN_GRACE
+    };
+    let report_outcome = report_rx
+        .recv_timeout(drain_wait)
+        .unwrap_or_else(|_| Err(anyhow!("report reader timed out after child exit")));
+    let stdout_tail = out_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let stderr_tail = err_rx.recv_timeout(drain_wait).unwrap_or_default();
+
+    let (report_bytes_b64, report_error, report_oversized) = if timed_out {
+        (
             None,
-            Some(format!("report exceeded {MAX_REPORT_BYTES} byte limit")),
-            true,
-        ),
-        Err(error) => (None, Some(format!("read report pipe: {error:#}")), false),
+            Some(format!(
+                "cuenv ci exceeded {}s execution timeout",
+                effective_timeout.as_secs()
+            )),
+            false,
+        )
+    } else {
+        match report_outcome {
+            Ok(ReportRead::Bytes(bytes)) if !bytes.is_empty() => {
+                (Some(STANDARD.encode(bytes)), None, false)
+            }
+            Ok(ReportRead::Bytes(_)) => (None, Some("empty report channel".to_owned()), false),
+            Ok(ReportRead::Oversized) => (
+                None,
+                Some(format!("report exceeded {MAX_REPORT_BYTES} byte limit")),
+                true,
+            ),
+            Err(error) => (None, Some(format!("read report pipe: {error:#}")), false),
+        }
     };
 
     let log_tail = combine_log_tail(&stdout_tail, &stderr_tail);
@@ -1046,6 +1370,7 @@ fn spawn_cuenv_with_report_fd(
         base_sha_resolved,
         elapsed_ms: elapsed_u64(started),
         log_tail,
+        timed_out,
     })
 }
 
@@ -1057,50 +1382,59 @@ enum ReportRead {
 fn read_bounded_report<R: Read>(mut reader: R) -> Result<ReportRead> {
     let mut captured = Vec::new();
     let mut buf = [0_u8; 8192];
-    let mut oversized = false;
 
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        if !oversized {
-            let remaining = MAX_REPORT_BYTES.saturating_sub(captured.len());
-            if n <= remaining {
-                captured.extend_from_slice(&buf[..n]);
-            } else {
-                oversized = true;
-                captured.clear();
-            }
+        let remaining = MAX_REPORT_BYTES.saturating_sub(captured.len());
+        if n <= remaining {
+            captured.extend_from_slice(&buf[..n]);
+        } else {
+            // Immediately stop draining and close the read end to prevent infinite-pipe CPU DoS.
+            drop(reader);
+            return Ok(ReportRead::Oversized);
         }
     }
 
-    if oversized {
-        Ok(ReportRead::Oversized)
-    } else {
-        Ok(ReportRead::Bytes(captured))
-    }
+    Ok(ReportRead::Bytes(captured))
 }
 
-fn read_tail<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+fn read_tail<R: Read>(mut reader: R, limit: usize, max_drain_bytes: usize) -> Vec<u8> {
     let mut ring = Vec::new();
     let mut buf = [0_u8; 4096];
+    let mut total_read = 0_usize;
     while let Ok(n) = reader.read(&mut buf) {
         if n == 0 {
             break;
         }
-        if limit == 0 {
-            continue;
-        }
-        if n >= limit {
-            ring.clear();
-            ring.extend_from_slice(&buf[n - limit..n]);
-        } else {
-            let total = ring.len() + n;
-            if total > limit {
-                ring.drain(..total - limit);
+        total_read = total_read.saturating_add(n);
+        if limit > 0 {
+            if n >= limit {
+                ring.clear();
+                ring.extend_from_slice(&buf[n - limit..n]);
+            } else {
+                let total = ring.len() + n;
+                if total > limit {
+                    ring.drain(..total - limit);
+                }
+                ring.extend_from_slice(&buf[..n]);
             }
-            ring.extend_from_slice(&buf[..n]);
+        }
+        if total_read >= max_drain_bytes {
+            // Stop draining infinite output and drop the pipe reader to prevent CPU DoS.
+            let marker = b"\n[output truncated]\n";
+            if limit >= marker.len() {
+                let keep = limit - marker.len();
+                if ring.len() > keep {
+                    let excess = ring.len() - keep;
+                    ring.drain(..excess);
+                }
+                ring.extend_from_slice(marker);
+            }
+            drop(reader);
+            break;
         }
     }
     ring
@@ -1127,7 +1461,12 @@ fn combine_log_tail(stdout: &[u8], stderr: &[u8]) -> Option<String> {
 }
 
 fn prepare_clean_dir(dir: &Path) -> Result<()> {
-    if dir.exists() {
+    if fs::symlink_metadata(dir).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
         fs::remove_dir_all(dir).with_context(|| format!("remove existing {}", dir.display()))?;
     }
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -1136,11 +1475,12 @@ fn prepare_clean_dir(dir: &Path) -> Result<()> {
 
 fn restore_gitignored_cue_gen(
     src_root: &Path,
-    dst_root: &Path,
+    _dst_root: &Path,
     git_bin: &Path,
     work_dir: &Path,
     home_dir: &Path,
     opts: &BootstrapOptions,
+    child_drop_target: Option<(u32, u32)>,
 ) -> Result<usize> {
     let mut files = Vec::new();
     collect_files_no_symlinks(src_root, src_root, &mut files)?;
@@ -1152,30 +1492,131 @@ fn restore_gitignored_cue_gen(
         .iter()
         .map(|(_, rel)| format!("cue.mod/gen/{}", rel.to_string_lossy().replace('\\', "/")))
         .collect();
-    let ignored = git_check_ignored_paths(git_bin, work_dir, home_dir, opts, &repo_rel_paths)?;
+    let ignored = git_check_ignored_paths(
+        git_bin,
+        work_dir,
+        home_dir,
+        opts,
+        &repo_rel_paths,
+        child_drop_target,
+    )?;
     if ignored.is_empty() {
         return Ok(0);
     }
 
-    let mut copied = 0_usize;
-    for ((src_path, rel), repo_rel) in files.iter().zip(&repo_rel_paths) {
-        if !ignored.contains(repo_rel) {
-            continue;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir_mode = Mode::from_raw_mode(0o755);
+        let file_mode = Mode::from_raw_mode(0o644);
+
+        let work_fd = openat(
+            CWD,
+            work_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| anyhow!("open work_dir {}: {err}", work_dir.display()))?;
+
+        // Open `cue.mod` with O_NOFOLLOW | O_DIRECTORY so a symlink `cue.mod` is rejected atomically.
+        let cue_mod_fd = openat(&work_fd, "cue.mod", dir_flags, Mode::empty()).map_err(|err| {
+            anyhow!(
+                "refusing to traverse cue.mod inside {} (symlink or non-directory): {err}",
+                work_dir.display()
+            )
+        })?;
+
+        // Ensure and open `cue.mod/gen` with O_NOFOLLOW | O_DIRECTORY.
+        ensure_mkdirat_no_symlink(&cue_mod_fd, "gen", dir_mode)?;
+        let gen_fd = openat(&cue_mod_fd, "gen", dir_flags, Mode::empty()).map_err(|err| {
+            anyhow!(
+                "refusing to traverse cue.mod/gen inside {} (symlink or non-directory): {err}",
+                work_dir.display()
+            )
+        })?;
+
+        let mut copied = 0_usize;
+        for ((src_path, rel), repo_rel) in files.iter().zip(&repo_rel_paths) {
+            if !ignored.contains(repo_rel) {
+                continue;
+            }
+            let components: Vec<&std::ffi::OsStr> = rel
+                .components()
+                .map(|c| match c {
+                    Component::Normal(part) => Ok(part),
+                    _ => bail!("unsafe relative path component in {}", rel.display()),
+                })
+                .collect::<Result<_>>()?;
+            let Some((file_name, parent_parts)) = components.split_last() else {
+                continue;
+            };
+
+            let mut current_dir = rustix::io::fcntl_dupfd_cloexec(&gen_fd, 0)
+                .map_err(|err| anyhow!("dup gen fd: {err}"))?;
+            for part in parent_parts {
+                ensure_mkdirat_no_symlink(&current_dir, *part, dir_mode)?;
+                current_dir = openat(&current_dir, *part, dir_flags, Mode::empty()).map_err(|err| {
+                    anyhow!(
+                        "refusing to traverse symlink or non-directory component {:?} under cue.mod/gen: {err}",
+                        part
+                    )
+                })?;
+            }
+
+            let src_fd = openat(
+                CWD,
+                src_path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| anyhow!("open pre-baked source {}: {err}", src_path.display()))?;
+
+            let dst_fd = openat(
+                &current_dir,
+                *file_name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                file_mode,
+            )
+            .map_err(|err| {
+                anyhow!(
+                    "refusing to create/overwrite cue.mod/gen/{} (existing file or symlink): {err}",
+                    rel.display()
+                )
+            })?;
+
+            let mut src_file = fs::File::from(src_fd);
+            let mut dst_file = fs::File::from(dst_fd);
+            io::copy(&mut src_file, &mut dst_file).with_context(|| {
+                format!(
+                    "copy {} -> cue.mod/gen/{}",
+                    src_path.display(),
+                    rel.display()
+                )
+            })?;
+            copied += 1;
         }
-        let dst_path = dst_root.join(rel);
-        if let Some(parent) = dst_path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-        }
-        if let Ok(dst_meta) = fs::symlink_metadata(&dst_path)
-            && dst_meta.file_type().is_symlink()
-        {
-            bail!("refusing to overwrite symlink {}", dst_path.display());
-        }
-        fs::copy(src_path, &dst_path)
-            .with_context(|| format!("copy {} -> {}", src_path.display(), dst_path.display()))?;
-        copied += 1;
+        Ok(copied)
     }
-    Ok(copied)
+
+    #[cfg(not(unix))]
+    {
+        let _ = _dst_root;
+        bail!("restore_gitignored_cue_gen requires Unix O_NOFOLLOW support");
+    }
+}
+
+#[cfg(unix)]
+fn ensure_mkdirat_no_symlink<P: rustix::path::Arg>(
+    dir_fd: &rustix::fd::OwnedFd,
+    name: P,
+    mode: rustix::fs::Mode,
+) -> Result<()> {
+    match rustix::fs::mkdirat(dir_fd, name, mode) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
+        Err(err) => Err(anyhow!("mkdirat under cue.mod/gen failed: {err}")),
+    }
 }
 
 fn collect_files_no_symlinks(
@@ -1253,17 +1694,90 @@ fn validate_commit_sha(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_clone_url(url: &str) -> Result<()> {
+fn validate_clone_url(url: &str, allow_local_path: bool) -> Result<()> {
     if url.trim().is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         bail!("clone_url must be non-empty without whitespace or control characters");
     }
     if let Some((scheme, rest)) = url.split_once("://") {
-        let authority = rest.split(['/', '?']).next().unwrap_or_default();
-        if matches!(scheme, "http" | "https") && authority.contains('@') {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() {
+            bail!("clone_url must specify a non-empty host");
+        }
+        if authority.contains('@') {
             bail!("clone_url must not contain embedded credentials");
         }
+        let host = extract_authority_host(authority)?;
+        match scheme {
+            "https" => Ok(()),
+            "http" => {
+                if is_loopback_host(host) {
+                    Ok(())
+                } else {
+                    bail!(
+                        "clone_url must use https:// (plain http:// is only permitted for loopback hosts)"
+                    );
+                }
+            }
+            other => {
+                bail!("clone_url scheme {other:?} is not permitted; only https:// is allowed");
+            }
+        }
+    } else if allow_local_path {
+        // Explicit offline test escape hatch: only permit bare local filesystem paths (never
+        // SCP-style `user@host:path` or `ext::...` Git remote helpers).
+        if url.contains(':') || url.starts_with('-') {
+            bail!("local clone_url must be a plain filesystem path without transport prefixes");
+        }
+        Ok(())
+    } else {
+        bail!(
+            "clone_url must be an https:// URL (bare paths and non-HTTPS transports are rejected)"
+        );
+    }
+}
+
+fn extract_authority_host(authority: &str) -> Result<&str> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            bail!("clone_url has unclosed IPv6 host bracket");
+        };
+        if ipv6.is_empty() {
+            bail!("clone_url IPv6 host is empty");
+        }
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                bail!("clone_url has invalid IPv6 authority suffix");
+            };
+            validate_port(port)?;
+        }
+        Ok(ipv6)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            bail!("clone_url host is empty");
+        }
+        validate_port(port)?;
+        Ok(host)
+    } else {
+        Ok(authority)
+    }
+}
+
+fn validate_port(port: &str) -> Result<()> {
+    let parsed = port
+        .parse::<u16>()
+        .map_err(|_| anyhow!("clone_url port {port:?} is not a valid TCP port"))?;
+    if parsed == 0 {
+        bail!("clone_url port must be >= 1");
     }
     Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn validate_project_root(root: &str) -> Result<()> {

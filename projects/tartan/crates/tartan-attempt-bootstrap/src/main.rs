@@ -11,6 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use clap::Parser;
 use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, BootstrapOptions,
+    DEFAULT_EXECUTION_TIMEOUT_SECS, DEFAULT_GIT_TIMEOUT_SECS, REGISTRY_GRANT_ENV_VAR,
     UnresolvableBasePolicy, run_attempt,
 };
 
@@ -105,62 +106,81 @@ struct Cli {
     /// Explicit PATH passed to the sanitized `cuenv` child environment.
     #[arg(long)]
     runner_path: Option<String>,
+    /// Execution timeout in seconds for `cuenv ci` (overridden by `spec.deadline_secs` if set).
+    #[arg(long, default_value_t = DEFAULT_EXECUTION_TIMEOUT_SECS)]
+    timeout_secs: u64,
+    /// Timeout in seconds for each `git` subprocess.
+    #[arg(long, default_value_t = DEFAULT_GIT_TIMEOUT_SECS)]
+    git_timeout_secs: u64,
+    /// Allow bare local filesystem repository paths as `clone_url` (offline tests only).
+    #[arg(long, hide = true)]
+    allow_local_clone_url: bool,
 }
 
 impl Cli {
     fn resolve_spec(&self) -> Result<BootstrapLaunchSpec> {
-        if let Some(json) = &self.spec_json {
-            return serde_json::from_str(json).context("parse --spec-json");
-        }
-        if let Some(b64) = &self.spec_b64 {
+        let mut spec = if let Some(json) = &self.spec_json {
+            serde_json::from_str(json).context("parse --spec-json")?
+        } else if let Some(b64) = &self.spec_b64 {
             let raw = STANDARD.decode(b64.trim()).context("decode --spec-b64")?;
-            return serde_json::from_slice(&raw).context("parse decoded --spec-b64 JSON");
-        }
-        if let Some(path) = &self.spec_file {
+            serde_json::from_slice(&raw).context("parse decoded --spec-b64 JSON")?
+        } else if let Some(path) = &self.spec_file {
             let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-            return serde_json::from_slice(&raw).context("parse --spec-file JSON");
+            serde_json::from_slice(&raw).context("parse --spec-file JSON")?
+        } else {
+            let clone_url = self
+                .clone_url
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("--clone-url is required without --spec-*"))?;
+            let head_sha = self
+                .head_sha
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("--head-sha is required without --spec-*"))?;
+            let run_id = self
+                .run_id
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("--run-id is required without --spec-*"))?;
+            let attempt_id = self
+                .attempt_id
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("--attempt-id is required without --spec-*"))?;
+            let ref_name = self
+                .ref_name
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("--ref-name is required without --spec-*"))?;
+
+            if self.base_sha.is_none() && self.no_base_reason.is_none() {
+                bail!("either --base-sha or --no-base-reason is required");
+            }
+
+            BootstrapLaunchSpec {
+                clone_url,
+                head_sha,
+                base_sha: self.base_sha.clone(),
+                no_base_reason: self.no_base_reason.clone(),
+                base_mode: BaseCompareMode::Revision,
+                on_unresolvable: UnresolvableBasePolicy::Fail,
+                project_root: self.project_root.clone(),
+                pipeline_name: self.pipeline.clone(),
+                run_id,
+                attempt_id,
+                ref_name,
+                event: self.event.clone(),
+                registry: None,
+                deadline_secs: None,
+            }
+        };
+
+        // Hydrate the registry grant from the process environment so it never needs to appear
+        // in CLI argv (`--spec-b64`).
+        if let Some(registry) = spec.registry.as_mut()
+            && registry.grant.is_empty()
+            && let Ok(env_grant) = std::env::var(REGISTRY_GRANT_ENV_VAR)
+        {
+            registry.grant = env_grant;
         }
 
-        let clone_url = self
-            .clone_url
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("--clone-url is required without --spec-*"))?;
-        let head_sha = self
-            .head_sha
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("--head-sha is required without --spec-*"))?;
-        let run_id = self
-            .run_id
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("--run-id is required without --spec-*"))?;
-        let attempt_id = self
-            .attempt_id
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("--attempt-id is required without --spec-*"))?;
-        let ref_name = self
-            .ref_name
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("--ref-name is required without --spec-*"))?;
-
-        if self.base_sha.is_none() && self.no_base_reason.is_none() {
-            bail!("either --base-sha or --no-base-reason is required");
-        }
-
-        Ok(BootstrapLaunchSpec {
-            clone_url,
-            head_sha,
-            base_sha: self.base_sha.clone(),
-            no_base_reason: self.no_base_reason.clone(),
-            base_mode: BaseCompareMode::Revision,
-            on_unresolvable: UnresolvableBasePolicy::Fail,
-            project_root: self.project_root.clone(),
-            pipeline_name: self.pipeline.clone(),
-            run_id,
-            attempt_id,
-            ref_name,
-            event: self.event.clone(),
-            registry: None,
-        })
+        Ok(spec)
     }
 
     fn options(&self) -> BootstrapOptions {
@@ -176,15 +196,65 @@ impl Cli {
             runner_gid: Some(self.runner_gid),
             drop_privs: !self.no_drop_privs,
             runner_path: self.runner_path.clone(),
+            git_timeout: Duration::from_secs(self.git_timeout_secs.max(1)),
+            execution_timeout: Duration::from_secs(self.timeout_secs.max(1)),
+            allow_local_clone_url: self.allow_local_clone_url,
         }
     }
+}
+
+fn run_standby(max_secs: u64) -> ExitCode {
+    let max_duration = Duration::from_secs(max_secs.clamp(1, 7200));
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("tartan-attempt-bootstrap: failed to initialize standby runtime");
+        return ExitCode::from(2);
+    };
+
+    rt.block_on(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = match signal(SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(error) => {
+                    eprintln!(
+                        "tartan-attempt-bootstrap: failed to install SIGTERM handler: {error}"
+                    );
+                    return ExitCode::from(2);
+                }
+            };
+            let mut sigint = match signal(SignalKind::interrupt()) {
+                Ok(s) => s,
+                Err(error) => {
+                    eprintln!(
+                        "tartan-attempt-bootstrap: failed to install SIGINT handler: {error}"
+                    );
+                    return ExitCode::from(2);
+                }
+            };
+            tokio::select! {
+                _ = sigterm.recv() => ExitCode::SUCCESS,
+                _ = sigint.recv() => ExitCode::SUCCESS,
+                () = tokio::time::sleep(max_duration) => ExitCode::SUCCESS,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => ExitCode::SUCCESS,
+                () = tokio::time::sleep(max_duration) => ExitCode::SUCCESS,
+            }
+        }
+    })
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.standby {
-        std::thread::sleep(Duration::from_secs(cli.standby_max_secs.clamp(1, 7200)));
-        return ExitCode::SUCCESS;
+        return run_standby(cli.standby_max_secs);
     }
     let envelope = match cli.resolve_spec() {
         Ok(spec) => run_attempt(&spec, &cli.options()),
@@ -198,11 +268,16 @@ fn main() -> ExitCode {
             base_sha_resolved: false,
             elapsed_ms: 0,
             log_tail: Some(format!("invalid bootstrap arguments: {error:#}")),
+            timed_out: false,
         },
     };
 
-    if let Ok(line) = serde_json::to_string(&envelope) {
-        println!("{line}");
+    match serde_json::to_string(&envelope) {
+        Ok(line) => println!("{line}"),
+        Err(error) => {
+            eprintln!("tartan-attempt-bootstrap: failed to serialize BootstrapEnvelope: {error}");
+            return ExitCode::from(2);
+        }
     }
 
     if envelope.exit_code == 0 {

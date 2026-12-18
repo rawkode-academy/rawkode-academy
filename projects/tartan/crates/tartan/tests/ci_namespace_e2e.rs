@@ -623,6 +623,7 @@ async fn handle_run_command(
                 base_sha_resolved: spec.base_sha.is_some(),
                 elapsed_ms: 150,
                 log_tail: Some("docs passed".to_owned()),
+                timed_out: false,
             }
         }
         MockRunBehavior::PassedNoWork => {
@@ -653,6 +654,7 @@ async fn handle_run_command(
                 base_sha_resolved: true,
                 elapsed_ms: 80,
                 log_tail: Some("no affected tasks".to_owned()),
+                timed_out: false,
             }
         }
         MockRunBehavior::OversizedReport => BootstrapEnvelope {
@@ -665,6 +667,7 @@ async fn handle_run_command(
             base_sha_resolved: true,
             elapsed_ms: 90,
             log_tail: None,
+            timed_out: false,
         },
         MockRunBehavior::CorruptReport => BootstrapEnvelope {
             exit_code: 0,
@@ -676,6 +679,7 @@ async fn handle_run_command(
             base_sha_resolved: true,
             elapsed_ms: 90,
             log_tail: None,
+            timed_out: false,
         },
         MockRunBehavior::TamperedShaReport => {
             let report = serde_json::to_vec(&json!({
@@ -705,6 +709,7 @@ async fn handle_run_command(
                 base_sha_resolved: true,
                 elapsed_ms: 90,
                 log_tail: None,
+                timed_out: false,
             }
         }
         MockRunBehavior::Hanging | MockRunBehavior::QuotaExceeded => unreachable!(),
@@ -1006,6 +1011,34 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
     assert!(ns_state.iam_exchanges.load(Ordering::SeqCst) >= 1);
     assert!(ns_state.live_instance_ids().await.is_empty());
 
+    // Verify GetCiRun JSON never exposes lease_token and CreateInstance tags tartan.pool.
+    let raw_run: Value = http
+        .get(format!(
+            "{base}/-/api/tree/{repo_path}/-/ci/runs/{}",
+            run1.run.run_id
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .expect("get raw run")
+        .json()
+        .await
+        .expect("raw run json");
+    assert!(
+        raw_run["attempts"][0].get("lease_token").is_none(),
+        "GetCiRun must never expose lease_token"
+    );
+    let first_create = ns_state.create_payloads.lock().await[0].clone();
+    let first_labels = labels_from_wire(&first_create["labels"]);
+    let expected_pool = first_labels
+        .get(tartan_runner_namespace::LABEL_POOL)
+        .expect("CreateInstance must propagate the CiLedger actor's pool label")
+        .clone();
+    assert!(
+        expected_pool.starts_with("m3ns-"),
+        "expected non-default pool starting with m3ns-, got {expected_pool:?}"
+    );
+
     // 3. Zero-work (`passed_no_work`).
     ns_state.push_behavior(MockRunBehavior::PassedNoWork).await;
     let run2 = dispatch("k-nowork", SHA_A, SHA_B, None).await;
@@ -1142,6 +1175,21 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
             now_ms + 600_000,
         )
         .await;
+
+    let live_before_sweep = ci_runtime
+        .runner
+        .list_managed()
+        .await
+        .expect("list managed before sweep");
+    let live_handle = live_before_sweep
+        .iter()
+        .find(|h| h.instance_id == live_instance_id)
+        .expect("live instance handle");
+    assert_eq!(
+        live_handle.pool.as_deref(),
+        Some(expected_pool.as_str()),
+        "InstanceHandle must carry the non-default pool label for the orphan sweeper"
+    );
 
     let sweep = sweep_orphans_once(
         ci_runtime.runner.as_ref(),

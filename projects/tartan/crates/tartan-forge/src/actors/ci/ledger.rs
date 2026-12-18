@@ -21,7 +21,7 @@ use crate::actors::oci::{ListOciTagged, PromoteOciImage};
 use crate::actors::projects::ListProjects;
 use crate::actors::repo::RepoStatusQuery;
 use crate::actors::{Destroy, apply_schema, key_id};
-use crate::ci::backend::{BackendError, CreateInstanceRequest, InstancePhase};
+use crate::ci::backend::{BackendError, CreateInstanceRequest, ExitDiagnostics, InstancePhase};
 use crate::ci::report::{AttemptOutcome, ExpectedReportContext, MAX_REPORT_BYTES, classify_exit};
 use crate::clients::{ci_control_handle, repo_handle};
 use crate::clock::real_time_ms;
@@ -39,6 +39,8 @@ const LEASE_TTL_MS: i64 = 120_000;
 const LEASE_RENEW_MARGIN_MS: i64 = 30_000;
 /// Reconciliation poll interval when active CI attempts exist (5 seconds).
 const RECONCILE_POLL_MS: i64 = 5_000;
+/// Maximum retry attempts for pending OCI image promotions before stopping automatic retries.
+const MAX_PROMOTION_RETRIES: i64 = 20;
 /// Default project name when a repository has no discovered cuenv projects.
 const DEFAULT_PROJECT_NAME: &str = "default";
 /// Default project root when a repository has no discovered cuenv projects.
@@ -158,6 +160,20 @@ const SCHEMA: &str = "
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (ref_name, project_name, pipeline_name)
     );
+    CREATE TABLE IF NOT EXISTS ci_pending_reaps (
+        instance_id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL,
+        lease_token TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        last_error TEXT
+    );
+    CREATE TABLE IF NOT EXISTS ci_pending_promotions (
+        attempt_id TEXT PRIMARY KEY,
+        head_sha TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT
+    );
 ";
 
 /// Summary view of one CI run.
@@ -225,10 +241,6 @@ pub struct CiAttemptView {
     pub attempt_number: u32,
     /// Current attempt state.
     pub state: String,
-    /// Fencing lease token. The registry grant derives from it, so the HTTP API blanks it and
-    /// it is then left out.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub lease_token: String,
     /// Lease expiration time in milliseconds since Unix epoch.
     pub lease_expires_at_ms: i64,
     /// Runner backend instance id, once created or recovered.
@@ -272,13 +284,10 @@ pub struct CiRunDetail {
 
 impl CiRunDetail {
     /// The run as anyone who can read the repository sees it, in the API and in
-    /// `ci.run.updated`: every attempt without its lease token, from which the attempt's
-    /// registry grant derives.
+    /// `ci.run.updated`. `CiAttemptView` omits `lease_token` structurally so callers
+    /// can never observe an attempt's fencing token.
     #[must_use]
-    pub fn redacted(mut self) -> Self {
-        for attempt in &mut self.attempts {
-            attempt.lease_token.clear();
-        }
+    pub fn redacted(self) -> Self {
         self
     }
 }
@@ -682,6 +691,10 @@ impl CiLedger {
         format!("ci_ledger:{}", self.repo_id)
     }
 
+    fn pool(&self, ctx: &Ctx<Self>) -> Option<String> {
+        ctx.inner().client_pool_name().map(str::to_owned)
+    }
+
     fn default_deadline_secs() -> u64 {
         services()
             .ok()
@@ -716,8 +729,12 @@ impl CiLedger {
             .query(
                 "SELECT 1 FROM ci_attempts
                  WHERE state IN ('queued', 'dispatching', 'running', 'cancelling')
+                 UNION ALL
+                 SELECT 1 FROM ci_pending_reaps
+                 UNION ALL
+                 SELECT 1 FROM ci_pending_promotions WHERE attempts < ?
                  LIMIT 1",
-                None,
+                Some(vec![param_integer(MAX_PROMOTION_RETRIES)]),
             )
             .await?;
         Ok(!rows.rows.is_empty())
@@ -791,7 +808,7 @@ impl CiLedger {
             return Ok(true);
         }
         if let Ok(client) = ctx.client()
-            && let Ok(handle) = repo_handle(&client, &self.repo_id, None)
+            && let Ok(handle) = repo_handle(&client, &self.repo_id, self.pool(ctx))
             && let Ok(status) = handle.send(RepoStatusQuery {}).await
         {
             return Ok(cfg.is_repo_allowed(&self.repo_id, &status.path.to_string()));
@@ -819,7 +836,7 @@ impl CiLedger {
         let run = row_to_run_summary(row)?;
         let attempt_rows = tx
             .execute(
-                "SELECT attempt_id, run_id, repo_id, attempt_number, state, lease_token,
+                "SELECT attempt_id, run_id, repo_id, attempt_number, state,
                         lease_expires_at_ms, instance_id, exit_code, report_object_key,
                         report_sha256, summary, failure_reason, dispatched_at_ms,
                         completed_at_ms, created_at_ms, updated_at_ms
@@ -1114,8 +1131,7 @@ impl CiLedger {
 
                     let attempt_id =
                         format!("att_{}", ulid::Ulid::new().to_string().to_lowercase());
-                    let lease_token =
-                        format!("lease_{}", ulid::Ulid::new().to_string().to_lowercase());
+                    let lease_token = generate_lease_token()?;
 
                     tx.execute(
                         "INSERT INTO ci_runs (
@@ -1256,7 +1272,7 @@ impl CiLedger {
         let Ok(client) = ctx.client() else {
             return Ok((0, 0));
         };
-        let repo = repo_handle(&client, &self.repo_id, None)?;
+        let repo = repo_handle(&client, &self.repo_id, self.pool(ctx))?;
         let allowed = self.is_repo_allowed(ctx, false).await?;
 
         let cursor_rows = ctx
@@ -1397,6 +1413,7 @@ impl CiLedger {
                             None,
                             None,
                             None,
+                            None,
                         )
                         .await?;
                         self.release_slot(ctx, &attempt.lease_token).await;
@@ -1417,6 +1434,7 @@ impl CiLedger {
                                     None,
                                     None,
                                     None,
+                                    None,
                                 )
                                 .await?;
                                 self.release_slot(ctx, &attempt.lease_token).await;
@@ -1426,6 +1444,7 @@ impl CiLedger {
                                     ctx,
                                     &attempt,
                                     AttemptOutcome::InfraError { reason: msg },
+                                    None,
                                     None,
                                     None,
                                     None,
@@ -1441,7 +1460,21 @@ impl CiLedger {
                                     "retry create during dispatch reconciliation hit transient error"
                                 );
                             }
-                            Err(BackendError::Disabled) => {}
+                            Err(BackendError::Disabled) => {
+                                self.commit_attempt_outcome(
+                                    ctx,
+                                    &attempt,
+                                    AttemptOutcome::InfraError {
+                                        reason: "CI runner backend is disabled".to_owned(),
+                                    },
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await?;
+                                self.release_slot(ctx, &attempt.lease_token).await;
+                            }
                         }
                     }
                 }
@@ -1475,9 +1508,16 @@ impl CiLedger {
                     .flatten()
                     .map(|h| h.instance_id),
             };
-            if let Some(id) = instance_id {
-                let _ = backend.cancel(&id).await;
-                let _ = backend.reap(&id).await;
+            if let Some(id) = &instance_id
+                && let Err(error) = backend.cancel(id).await
+            {
+                tracing::warn!(
+                    repo_id = %self.repo_id,
+                    attempt_id = %attempt.attempt_id,
+                    instance_id = %id,
+                    %error,
+                    "cancel failed during cancelling reconciliation; will track reap"
+                );
             }
             let reason = attempt
                 .failure_reason
@@ -1491,9 +1531,16 @@ impl CiLedger {
                 None,
                 None,
                 None,
+                None,
             )
             .await?;
-            self.release_slot(ctx, &attempt.lease_token).await;
+            self.reap_and_release(
+                ctx,
+                instance_id.as_deref(),
+                &attempt.attempt_id,
+                &attempt.lease_token,
+            )
+            .await;
         }
 
         Ok(count)
@@ -1515,6 +1562,7 @@ impl CiLedger {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await?;
                 self.release_slot(ctx, &attempt.lease_token).await;
@@ -1529,7 +1577,6 @@ impl CiLedger {
                 .saturating_mul(1000);
             if now >= dispatched_at.saturating_add(deadline_ms) {
                 let _ = backend.cancel(instance_id).await;
-                let _ = backend.reap(instance_id).await;
                 self.commit_attempt_outcome(
                     ctx,
                     &attempt,
@@ -1539,23 +1586,98 @@ impl CiLedger {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await?;
-                self.release_slot(ctx, &attempt.lease_token).await;
+                self.reap_and_release(
+                    ctx,
+                    Some(instance_id),
+                    &attempt.attempt_id,
+                    &attempt.lease_token,
+                )
+                .await;
                 completed += 1;
                 continue;
             }
 
-            // Renew lease if nearing expiry.
+            // Renew lease if nearing expiry; abort/cancel attempt if the lease was lost or
+            // expired so we never violate `max_concurrent`.
             if attempt.lease_expires_at_ms.saturating_sub(now) <= LEASE_RENEW_MARGIN_MS {
-                self.renew_slot(ctx, &attempt).await;
+                match self.renew_slot(ctx, &attempt).await {
+                    RenewOutcome::Renewed => {}
+                    RenewOutcome::Lost => {
+                        tracing::warn!(
+                            repo_id = %self.repo_id,
+                            attempt_id = %attempt.attempt_id,
+                            instance_id = %instance_id,
+                            "concurrency lease lost in CiControl; cancelling attempt"
+                        );
+                        let _ = backend.cancel(instance_id).await;
+                        self.commit_attempt_outcome(
+                            ctx,
+                            &attempt,
+                            AttemptOutcome::InfraError {
+                                reason: "concurrency lease lost or expired; attempt cancelled"
+                                    .to_owned(),
+                            },
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await?;
+                        self.reap_and_release(
+                            ctx,
+                            Some(instance_id),
+                            &attempt.attempt_id,
+                            &attempt.lease_token,
+                        )
+                        .await;
+                        completed += 1;
+                        continue;
+                    }
+                    RenewOutcome::Error(error) => {
+                        tracing::warn!(
+                            repo_id = %self.repo_id,
+                            attempt_id = %attempt.attempt_id,
+                            %error,
+                            "failed to renew concurrency lease"
+                        );
+                        if now >= attempt.lease_expires_at_ms {
+                            let _ = backend.cancel(instance_id).await;
+                            self.commit_attempt_outcome(
+                                ctx,
+                                &attempt,
+                                AttemptOutcome::InfraError {
+                                    reason: format!(
+                                        "concurrency lease expired during renewal failure: {error}"
+                                    ),
+                                },
+                                None,
+                                None,
+                                None,
+                                None,
+                            )
+                            .await?;
+                            self.reap_and_release(
+                                ctx,
+                                Some(instance_id),
+                                &attempt.attempt_id,
+                                &attempt.lease_token,
+                            )
+                            .await;
+                            completed += 1;
+                            continue;
+                        }
+                    }
+                }
             }
 
-            match backend.observe(instance_id).await {
+            let launch_req = self.build_create_request(ctx, &attempt).await;
+            match backend.observe(instance_id, Some(&launch_req)).await {
                 Ok(obs) => match obs.phase {
                     InstancePhase::Pending | InstancePhase::Running => {}
                     InstancePhase::Lost { reason } => {
-                        let _ = backend.reap(instance_id).await;
                         self.commit_attempt_outcome(
                             ctx,
                             &attempt,
@@ -1563,9 +1685,17 @@ impl CiLedger {
                             None,
                             None,
                             None,
+                            None,
                         )
                         .await?;
-                        self.release_slot(ctx, &attempt.lease_token).await;
+                        backend.ack_result(instance_id).await;
+                        self.reap_and_release(
+                            ctx,
+                            Some(instance_id),
+                            &attempt.attempt_id,
+                            &attempt.lease_token,
+                        )
+                        .await;
                         completed += 1;
                     }
                     InstancePhase::Exited {
@@ -1574,32 +1704,53 @@ impl CiLedger {
                         timed_out,
                         cancelled,
                         infra_error,
+                        diagnostics,
                     } => {
-                        let (report_key, report_sha) = match report_bytes.as_deref() {
-                            Some(bytes) if !bytes.is_empty() && bytes.len() <= MAX_REPORT_BYTES => {
-                                self.store_report_bytes(&attempt, bytes).await?
+                        let (report_key, report_sha) = if diagnostics.report_oversized {
+                            (None, None)
+                        } else {
+                            match report_bytes.as_deref() {
+                                Some(bytes)
+                                    if !bytes.is_empty() && bytes.len() <= MAX_REPORT_BYTES =>
+                                {
+                                    self.store_report_bytes(&attempt, bytes).await?
+                                }
+                                _ => (None, None),
                             }
-                            _ => (None, None),
                         };
 
-                        let outcome = classify_exit(
-                            exit_code,
-                            report_bytes.as_deref(),
-                            timed_out,
-                            cancelled,
-                            infra_error,
-                            ExpectedReportContext {
-                                run_id: &attempt.run_id,
-                                attempt_id: &attempt.attempt_id,
-                                head_sha: &attempt.head_sha,
-                                base_sha: attempt.base_sha.as_deref(),
-                                no_base_reason: attempt.no_base_reason.as_deref(),
-                                project_name: &attempt.project_name,
-                                pipeline_name: &attempt.pipeline_name,
-                            },
-                        );
+                        let outcome = if diagnostics.report_oversized
+                            && exit_code == 0
+                            && !timed_out
+                            && !cancelled
+                            && infra_error.is_none()
+                        {
+                            AttemptOutcome::ReportInvalid {
+                                reason: diagnostics.report_error.clone().unwrap_or_else(|| {
+                                    format!("CI report exceeded maximum {MAX_REPORT_BYTES} bytes")
+                                }),
+                            }
+                        } else {
+                            classify_exit(
+                                exit_code,
+                                report_bytes.as_deref(),
+                                timed_out,
+                                cancelled,
+                                infra_error,
+                                ExpectedReportContext {
+                                    run_id: &attempt.run_id,
+                                    attempt_id: &attempt.attempt_id,
+                                    head_sha: &attempt.head_sha,
+                                    base_sha: attempt.base_sha.as_deref(),
+                                    no_base_reason: attempt.no_base_reason.as_deref(),
+                                    project_name: &attempt.project_name,
+                                    pipeline_name: &attempt.pipeline_name,
+                                },
+                            )
+                        };
 
-                        let _ = backend.reap(instance_id).await;
+                        // Persist report to S3 and commit SQLite BEFORE acking/reaping the
+                        // backend so transient persistence errors never lose a completed result.
                         self.commit_attempt_outcome(
                             ctx,
                             &attempt,
@@ -1607,14 +1758,21 @@ impl CiLedger {
                             Some(exit_code),
                             report_key,
                             report_sha,
+                            Some(&diagnostics),
                         )
                         .await?;
-                        self.release_slot(ctx, &attempt.lease_token).await;
+                        backend.ack_result(instance_id).await;
+                        self.reap_and_release(
+                            ctx,
+                            Some(instance_id),
+                            &attempt.attempt_id,
+                            &attempt.lease_token,
+                        )
+                        .await;
                         completed += 1;
                     }
                 },
                 Err(BackendError::NotFound(msg)) => {
-                    let _ = backend.reap(instance_id).await;
                     self.commit_attempt_outcome(
                         ctx,
                         &attempt,
@@ -1624,9 +1782,17 @@ impl CiLedger {
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await?;
-                    self.release_slot(ctx, &attempt.lease_token).await;
+                    backend.ack_result(instance_id).await;
+                    self.reap_and_release(
+                        ctx,
+                        Some(instance_id),
+                        &attempt.attempt_id,
+                        &attempt.lease_token,
+                    )
+                    .await;
                     completed += 1;
                 }
                 Err(error) => {
@@ -1655,7 +1821,7 @@ impl CiLedger {
         let attempts = self.load_attempts_by_state(ctx, "queued").await?;
         let mut dispatched = 0_u32;
         let native = if attempts.iter().any(|a| a.trigger_kind == "push") {
-            self.native_pipelines(&client).await
+            self.native_pipelines(ctx, &client).await
         } else {
             None
         };
@@ -1680,6 +1846,7 @@ impl CiLedger {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await?;
                 continue;
@@ -1691,6 +1858,7 @@ impl CiLedger {
                     attempt_id: attempt.attempt_id.clone(),
                     lease_token: attempt.lease_token.clone(),
                     lease_ttl_ms: LEASE_TTL_MS,
+                    pool: self.pool(ctx),
                 })
                 .await?;
 
@@ -1729,6 +1897,7 @@ impl CiLedger {
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await?;
                     self.release_slot(ctx, &attempt.lease_token).await;
@@ -1738,6 +1907,7 @@ impl CiLedger {
                         ctx,
                         &attempt,
                         AttemptOutcome::InfraError { reason: msg },
+                        None,
                         None,
                         None,
                         None,
@@ -1756,6 +1926,18 @@ impl CiLedger {
                     );
                 }
                 Err(BackendError::Disabled) => {
+                    self.commit_attempt_outcome(
+                        ctx,
+                        &attempt,
+                        AttemptOutcome::InfraError {
+                            reason: "CI runner backend is disabled".to_owned(),
+                        },
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
                     self.release_slot(ctx, &attempt.lease_token).await;
                 }
             }
@@ -1768,9 +1950,10 @@ impl CiLedger {
     /// discovered projects (pushes then run [`FALLBACK_PIPELINES`]) or they can't be read.
     async fn native_pipelines(
         &self,
+        ctx: &Ctx<Self>,
         client: &rivetkit::client::Client,
     ) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
-        let repo = repo_handle(client, &self.repo_id, None).ok()?;
+        let repo = repo_handle(client, &self.repo_id, self.pool(ctx)).ok()?;
         let projects = repo.send(ListProjects {}).await.ok()?;
         (!projects.is_empty()).then(|| {
             projects
@@ -1785,7 +1968,7 @@ impl CiLedger {
             return format!("/{}.git", self.repo_id);
         };
         if let Ok(client) = ctx.client()
-            && let Ok(handle) = repo_handle(&client, &self.repo_id, None)
+            && let Ok(handle) = repo_handle(&client, &self.repo_id, self.pool(ctx))
             && let Ok(status) = handle.send(RepoStatusQuery {}).await
         {
             return svc.clone_url(&status.path);
@@ -1822,6 +2005,7 @@ impl CiLedger {
             trust_tier: attempt.trust_tier.clone(),
             deadline_secs: attempt.deadline_secs,
             lease_token: attempt.lease_token.clone(),
+            pool: self.pool(ctx),
         }
     }
 
@@ -2086,6 +2270,7 @@ impl CiLedger {
     /// 2. `ci_checks.head_sha == run.head_sha`
     /// 3. `ci_checks.active_run_id == run.run_id`
     /// 4. `attempt.attempt_number == run.latest_attempt`
+    #[allow(clippy::too_many_arguments)]
     async fn commit_attempt_outcome(
         &self,
         ctx: &Ctx<Self>,
@@ -2094,15 +2279,18 @@ impl CiLedger {
         exit_code: Option<i32>,
         report_object_key: Option<String>,
         report_sha256: Option<String>,
+        diagnostics: Option<&ExitDiagnostics>,
     ) -> Result<bool> {
         let source = self.source();
         let repo_id = self.repo_id.clone();
-        let attempt_for_promotion = attempt.clone();
+        let attempt_id_for_promo = attempt.attempt_id.clone();
+        let head_sha_for_promo = attempt.head_sha.clone();
         let attempt = attempt.clone();
         let state_str = outcome.state_str().to_owned();
         let outcome_state = state_str.clone();
         let summary = outcome.summary().to_owned();
         let failure_reason = outcome.failure_reason().map(str::to_owned);
+        let diagnostics_cloned = diagnostics.cloned();
 
         let check_was_updated = ctx
             .sql()
@@ -2165,6 +2353,9 @@ impl CiLedger {
                             "report_object_key": report_object_key,
                             "summary": summary,
                             "failure_reason": failure_reason,
+                            "signal": diagnostics_cloned.as_ref().and_then(|d| d.signal),
+                            "elapsed_ms": diagnostics_cloned.as_ref().and_then(|d| d.elapsed_ms),
+                            "report_error": diagnostics_cloned.as_ref().and_then(|d| d.report_error.as_deref()),
                         }),
                     )
                     .await?;
@@ -2214,6 +2405,22 @@ impl CiLedger {
                         .await?;
 
                     if check_updated.changes == 1 {
+                        if state_str == "passed" {
+                            // Durability outbox: record pending image promotion in the same
+                            // transaction so crashes or transient Repo errors never strand
+                            // a passed build's quarantined images.
+                            tx.execute(
+                                "INSERT OR IGNORE INTO ci_pending_promotions
+                                 (attempt_id, head_sha, created_at_ms, attempts)
+                                 VALUES (?, ?, ?, 0)",
+                                Some(vec![
+                                    param_text(attempt.attempt_id.as_str()),
+                                    param_text(attempt.head_sha.as_str()),
+                                    param_integer(now),
+                                ]),
+                            )
+                            .await?;
+                        }
                         append(
                             &tx,
                             &source,
@@ -2246,36 +2453,68 @@ impl CiLedger {
             .await?;
 
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
-        if check_was_updated
-            && matches!(outcome_state.as_str(), "passed")
-            && let Err(error) = self.promote_images(ctx, &attempt_for_promotion).await
-        {
-            tracing::warn!(
-                attempt_id = %attempt_for_promotion.attempt_id,
-                error = %error,
-                "could not promote the attempt's images"
-            );
+        if check_was_updated && matches!(outcome_state.as_str(), "passed") {
+            self.try_promote_pending(ctx, &attempt_id_for_promo, &head_sha_for_promo)
+                .await;
         }
         Ok(check_was_updated)
+    }
+
+    async fn try_promote_pending(&self, ctx: &Ctx<Self>, attempt_id: &str, head_sha: &str) {
+        match self.promote_images(ctx, attempt_id, head_sha).await {
+            Ok(()) => {
+                let _ = ctx
+                    .sql()
+                    .execute(
+                        "DELETE FROM ci_pending_promotions WHERE attempt_id = ?",
+                        Some(vec![param_text(attempt_id)]),
+                    )
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    repo_id = %self.repo_id,
+                    attempt_id = %attempt_id,
+                    error = %error,
+                    "could not promote the attempt's images; queued in ci_pending_promotions for retry"
+                );
+                let _ = ctx
+                    .sql()
+                    .execute(
+                        "UPDATE ci_pending_promotions
+                         SET attempts = attempts + 1, last_error = ?
+                         WHERE attempt_id = ?",
+                        Some(vec![
+                            param_optional_text(Some(error.to_string())),
+                            param_text(attempt_id),
+                        ]),
+                    )
+                    .await;
+            }
+        }
     }
 
     /// Promotes each image the attempt pushed under its quarantine name, tagged with the head
     /// commit and annotated with it as its revision, to the same name without the
     /// `ci/<attempt_id>` prefix. Runs only after the attempt passed and its check was updated,
     /// so a stale or failed attempt never reaches a real tag.
-    async fn promote_images(&self, ctx: &Ctx<Self>, attempt: &ActiveAttemptRow) -> Result<()> {
+    async fn promote_images(
+        &self,
+        ctx: &Ctx<Self>,
+        attempt_id: &str,
+        head_sha: &str,
+    ) -> Result<()> {
         let client = ctx.client()?;
-        let repo = repo_handle(&client, &self.repo_id, None)?;
-        let quarantine = crate::ci::registry::quarantine_name(&attempt.attempt_id);
+        let repo = repo_handle(&client, &self.repo_id, self.pool(ctx))?;
+        let quarantine = crate::ci::registry::quarantine_name(attempt_id);
         let tagged = repo
             .send(ListOciTagged {
                 prefix: quarantine,
-                tag: attempt.head_sha.clone(),
+                tag: head_sha.to_owned(),
             })
             .await?;
         for (name, digest) in tagged {
-            let Some(target) = crate::ci::registry::promoted_name(&attempt.attempt_id, &name)
-            else {
+            let Some(target) = crate::ci::registry::promoted_name(attempt_id, &name) else {
                 continue;
             };
             if crate::ci::registry::is_quarantine(&target) {
@@ -2285,9 +2524,9 @@ impl CiLedger {
             let revision = annotations
                 .get(crate::ci::registry::REVISION_ANNOTATION)
                 .map(String::as_str);
-            if revision != Some(attempt.head_sha.as_str()) {
+            if revision != Some(head_sha) {
                 tracing::warn!(
-                    attempt_id = %attempt.attempt_id,
+                    attempt_id = %attempt_id,
                     image = %name,
                     "not promoting an image whose revision annotation is not the head commit"
                 );
@@ -2296,41 +2535,141 @@ impl CiLedger {
             repo.send(PromoteOciImage {
                 from: name,
                 to: target,
-                tag: attempt.head_sha.clone(),
+                tag: head_sha.to_owned(),
                 digest,
                 annotations,
-                pusher: format!("ci:{}", attempt.attempt_id),
+                pusher: format!("ci:{attempt_id}"),
             })
             .await?;
         }
         Ok(())
     }
 
-    async fn renew_slot(&self, ctx: &Ctx<Self>, attempt: &ActiveAttemptRow) {
+    /// Attempts to reap `instance_id` and releases the concurrency slot ONLY once the instance is
+    /// confirmed destroyed (or `NotFound`). On reap error, persists a durable `ci_pending_reaps`
+    /// record and retains the concurrency slot until a subsequent reconcile reaps the instance.
+    async fn reap_and_release(
+        &self,
+        ctx: &Ctx<Self>,
+        instance_id: Option<&str>,
+        attempt_id: &str,
+        lease_token: &str,
+    ) {
+        let Some(instance_id) = instance_id else {
+            self.release_slot(ctx, lease_token).await;
+            return;
+        };
+        let Ok(svc) = services() else {
+            return;
+        };
+        match svc.ci_runner.reap(instance_id).await {
+            Ok(()) | Err(BackendError::NotFound(_)) => {
+                let _ = ctx
+                    .sql()
+                    .execute(
+                        "DELETE FROM ci_pending_reaps WHERE instance_id = ?",
+                        Some(vec![param_text(instance_id)]),
+                    )
+                    .await;
+                self.release_slot(ctx, lease_token).await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    repo_id = %self.repo_id,
+                    attempt_id = %attempt_id,
+                    instance_id = %instance_id,
+                    %error,
+                    "backend.reap failed; deferring slot release and queueing retry"
+                );
+                let _ = ctx
+                    .sql()
+                    .execute(
+                        "INSERT INTO ci_pending_reaps
+                         (instance_id, attempt_id, lease_token, created_at_ms, last_error)
+                         VALUES (?, ?, ?, ?, ?)
+                         ON CONFLICT (instance_id) DO UPDATE SET
+                             last_error = excluded.last_error",
+                        Some(vec![
+                            param_text(instance_id),
+                            param_text(attempt_id),
+                            param_text(lease_token),
+                            param_integer(now_ms()),
+                            param_optional_text(Some(error.to_string())),
+                        ]),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn reconcile_pending_reaps(&self, ctx: &Ctx<Self>) -> Result<()> {
+        let rows = ctx
+            .sql()
+            .query(
+                "SELECT instance_id, attempt_id, lease_token FROM ci_pending_reaps
+                 ORDER BY created_at_ms ASC",
+                None,
+            )
+            .await?;
+        for row in &rows.rows {
+            let instance_id = text(row, 0)?;
+            let attempt_id = text(row, 1)?;
+            let lease_token = text(row, 2)?;
+            self.reap_and_release(ctx, Some(&instance_id), &attempt_id, &lease_token)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_pending_promotions(&self, ctx: &Ctx<Self>) -> Result<()> {
+        let rows = ctx
+            .sql()
+            .query(
+                "SELECT attempt_id, head_sha FROM ci_pending_promotions
+                 WHERE attempts < ?
+                 ORDER BY created_at_ms ASC",
+                Some(vec![param_integer(MAX_PROMOTION_RETRIES)]),
+            )
+            .await?;
+        for row in &rows.rows {
+            let attempt_id = text(row, 0)?;
+            let head_sha = text(row, 1)?;
+            self.try_promote_pending(ctx, &attempt_id, &head_sha).await;
+        }
+        Ok(())
+    }
+
+    async fn renew_slot(&self, ctx: &Ctx<Self>, attempt: &ActiveAttemptRow) -> RenewOutcome {
         let Ok(client) = ctx.client() else {
-            return;
+            return RenewOutcome::Error("missing actor client".to_owned());
         };
-        let Ok(control) = ci_control_handle(&client) else {
-            return;
+        let control = match ci_control_handle(&client) {
+            Ok(c) => c,
+            Err(err) => return RenewOutcome::Error(err.to_string()),
         };
-        if let Ok(true) = control
+        match control
             .send(RenewCiSlot {
                 lease_token: attempt.lease_token.clone(),
                 lease_ttl_ms: LEASE_TTL_MS,
             })
             .await
         {
-            let new_exp = now_ms().saturating_add(LEASE_TTL_MS);
-            let _ = ctx
-                .sql()
-                .execute(
-                    "UPDATE ci_attempts SET lease_expires_at_ms = ? WHERE attempt_id = ?",
-                    Some(vec![
-                        param_integer(new_exp),
-                        param_text(attempt.attempt_id.as_str()),
-                    ]),
-                )
-                .await;
+            Ok(true) => {
+                let new_exp = now_ms().saturating_add(LEASE_TTL_MS);
+                let _ = ctx
+                    .sql()
+                    .execute(
+                        "UPDATE ci_attempts SET lease_expires_at_ms = ? WHERE attempt_id = ?",
+                        Some(vec![
+                            param_integer(new_exp),
+                            param_text(attempt.attempt_id.as_str()),
+                        ]),
+                    )
+                    .await;
+                RenewOutcome::Renewed
+            }
+            Ok(false) => RenewOutcome::Lost,
+            Err(err) => RenewOutcome::Error(err.to_string()),
         }
     }
 
@@ -2355,6 +2694,8 @@ impl CiLedger {
     ) -> Result<ReconcileSummary> {
         let _guard = self.driving.lock().await;
         let mut summary = ReconcileSummary::default();
+        self.reconcile_pending_reaps(ctx).await?;
+        self.reconcile_pending_promotions(ctx).await?;
         if sync_repo_events {
             let (scanned, ingested) = self.reconcile_repo_events(ctx).await?;
             summary.repo_events_scanned = scanned;
@@ -2379,6 +2720,12 @@ impl CiLedger {
 
         Ok(summary)
     }
+}
+
+enum RenewOutcome {
+    Renewed,
+    Lost,
+    Error(String),
 }
 
 impl Handler<ManualDispatchCi> for CiLedger {
@@ -2525,13 +2872,14 @@ impl Handler<ManualDispatchCi> for CiLedger {
                     let run_id = format!("run_{}", ulid::Ulid::new().to_string().to_lowercase());
                     let attempt_id =
                         format!("att_{}", ulid::Ulid::new().to_string().to_lowercase());
-                    let lease_token =
-                        format!("lease_{}", ulid::Ulid::new().to_string().to_lowercase());
+                    let lease_token = generate_lease_token()?;
 
-                    // Preserve existing head_seq if a check already exists for this key.
-                    let existing_seq = tx
+                    // Preserve monotonic ci_checks fencing: if a push has already established a
+                    // canonical ref tip (head_seq > 0), a manual dispatch for a different commit
+                    // MUST NOT regress or overwrite ci_checks!
+                    let existing_check = tx
                         .execute(
-                            "SELECT head_seq FROM ci_checks
+                            "SELECT head_seq, head_sha FROM ci_checks
                              WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?",
                             Some(vec![
                                 param_text(ref_name.as_str()),
@@ -2539,12 +2887,16 @@ impl Handler<ManualDispatchCi> for CiLedger {
                                 param_text(pipeline.as_str()),
                             ]),
                         )
-                        .await?
-                        .rows
-                        .first()
-                        .map(|r| integer(r, 0))
-                        .transpose()?
-                        .unwrap_or(0);
+                        .await?;
+                    let (existing_seq, existing_sha) = match existing_check.rows.first() {
+                        Some(r) => (integer(r, 0)?, Some(text(r, 1)?)),
+                        None => (0, None),
+                    };
+                    let run_host_seq = if existing_sha.as_deref() == Some(head_sha.as_str()) {
+                        existing_seq
+                    } else {
+                        0
+                    };
 
                     tx.execute(
                         "INSERT INTO ci_runs (
@@ -2559,7 +2911,7 @@ impl Handler<ManualDispatchCi> for CiLedger {
                             param_text(repo_id.as_str()),
                             param_text(dedupe_key.as_str()),
                             param_text(ref_name.as_str()),
-                            param_integer(existing_seq),
+                            param_integer(run_host_seq),
                             param_text(head_sha.as_str()),
                             param_optional_text(base_sha.clone()),
                             param_optional_text(no_base_reason.clone()),
@@ -2594,36 +2946,38 @@ impl Handler<ManualDispatchCi> for CiLedger {
                     )
                     .await?;
 
-                    tx.execute(
-                        "INSERT INTO ci_checks (
-                            ref_name, project_name, pipeline_name, repo_id, head_sha, head_seq,
-                            active_run_id, active_attempt_id, active_attempt_number, state,
-                            advisory, report_object_key, summary, updated_at_ms
-                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'queued', 1, NULL, NULL, ?)
-                         ON CONFLICT (ref_name, project_name, pipeline_name) DO UPDATE SET
-                            head_sha = excluded.head_sha,
-                            head_seq = MAX(ci_checks.head_seq, excluded.head_seq),
-                            active_run_id = excluded.active_run_id,
-                            active_attempt_id = excluded.active_attempt_id,
-                            active_attempt_number = excluded.active_attempt_number,
-                            state = excluded.state,
-                            advisory = 1,
-                            report_object_key = NULL,
-                            summary = NULL,
-                            updated_at_ms = excluded.updated_at_ms",
-                        Some(vec![
-                            param_text(ref_name.as_str()),
-                            param_text(project.as_str()),
-                            param_text(pipeline.as_str()),
-                            param_text(repo_id.as_str()),
-                            param_text(head_sha.as_str()),
-                            param_integer(existing_seq),
-                            param_text(run_id.as_str()),
-                            param_text(attempt_id.as_str()),
-                            param_integer(now),
-                        ]),
-                    )
-                    .await?;
+                    let check_updated = tx
+                        .execute(
+                            "INSERT INTO ci_checks (
+                                ref_name, project_name, pipeline_name, repo_id, head_sha, head_seq,
+                                active_run_id, active_attempt_id, active_attempt_number, state,
+                                advisory, report_object_key, summary, updated_at_ms
+                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'queued', 1, NULL, NULL, ?)
+                             ON CONFLICT (ref_name, project_name, pipeline_name) DO UPDATE SET
+                                head_sha = excluded.head_sha,
+                                head_seq = MAX(ci_checks.head_seq, excluded.head_seq),
+                                active_run_id = excluded.active_run_id,
+                                active_attempt_id = excluded.active_attempt_id,
+                                active_attempt_number = excluded.active_attempt_number,
+                                state = excluded.state,
+                                advisory = 1,
+                                report_object_key = NULL,
+                                summary = NULL,
+                                updated_at_ms = excluded.updated_at_ms
+                             WHERE ci_checks.head_seq = 0 OR ci_checks.head_sha = excluded.head_sha",
+                            Some(vec![
+                                param_text(ref_name.as_str()),
+                                param_text(project.as_str()),
+                                param_text(pipeline.as_str()),
+                                param_text(repo_id.as_str()),
+                                param_text(head_sha.as_str()),
+                                param_integer(run_host_seq),
+                                param_text(run_id.as_str()),
+                                param_text(attempt_id.as_str()),
+                                param_integer(now),
+                            ]),
+                        )
+                        .await?;
 
                     append(
                         &tx,
@@ -2643,23 +2997,25 @@ impl Handler<ManualDispatchCi> for CiLedger {
                     )
                     .await?;
 
-                    append(
-                        &tx,
-                        &source,
-                        "ci.check.updated",
-                        json!({
-                            "repo_id": repo_id,
-                            "ref_name": ref_name,
-                            "project_name": project,
-                            "pipeline_name": pipeline,
-                            "head_sha": head_sha,
-                            "run_id": run_id,
-                            "attempt_id": attempt_id,
-                            "state": "queued",
-                            "advisory": true,
-                        }),
-                    )
-                    .await?;
+                    if check_updated.changes == 1 {
+                        append(
+                            &tx,
+                            &source,
+                            "ci.check.updated",
+                            json!({
+                                "repo_id": repo_id,
+                                "ref_name": ref_name,
+                                "project_name": project,
+                                "pipeline_name": pipeline,
+                                "head_sha": head_sha,
+                                "run_id": run_id,
+                                "attempt_id": attempt_id,
+                                "state": "queued",
+                                "advisory": true,
+                            }),
+                        )
+                        .await?;
+                    }
 
                     Self::append_run_snapshot(&tx, &source, &run_id).await?;
                     let detail = Self::load_run_detail_tx(&tx, &run_id)
@@ -2757,8 +3113,7 @@ impl Handler<RerunCiRun> for CiLedger {
                     let new_number = latest + 1;
                     let attempt_id =
                         format!("att_{}", ulid::Ulid::new().to_string().to_lowercase());
-                    let lease_token =
-                        format!("lease_{}", ulid::Ulid::new().to_string().to_lowercase());
+                    let lease_token = generate_lease_token()?;
 
                     tx.execute(
                         "UPDATE ci_runs SET state = 'queued', latest_attempt = ?, updated_at_ms = ?
@@ -3202,6 +3557,12 @@ impl Handler<Destroy> for CiLedger {
     }
 }
 
+fn generate_lease_token() -> Result<String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| anyhow!("generate CI lease token: {err}"))?;
+    Ok(format!("lease_{}", hex::encode(bytes)))
+}
+
 fn normalize_sha(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if matches!(trimmed.len(), 40 | 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -3249,24 +3610,23 @@ fn row_to_attempt_view(row: &[rivetkit::ColumnValue]) -> Result<CiAttemptView> {
         repo_id: text(row, 2)?,
         attempt_number: u32::try_from(integer(row, 3)?.max(0))?,
         state: text(row, 4)?,
-        lease_token: text(row, 5)?,
-        lease_expires_at_ms: integer(row, 6)?,
-        instance_id: optional_text(row, 7)?,
-        exit_code: optional_integer(row, 8)?.and_then(|v| i32::try_from(v).ok()),
-        report_object_key: optional_text(row, 9)?,
-        report_sha256: optional_text(row, 10)?,
-        summary: optional_text(row, 11)?,
-        failure_reason: optional_text(row, 12)?,
-        dispatched_at_ms: optional_integer(row, 13)?,
-        completed_at_ms: optional_integer(row, 14)?,
-        created_at_ms: integer(row, 15)?,
-        updated_at_ms: integer(row, 16)?,
+        lease_expires_at_ms: integer(row, 5)?,
+        instance_id: optional_text(row, 6)?,
+        exit_code: optional_integer(row, 7)?.and_then(|v| i32::try_from(v).ok()),
+        report_object_key: optional_text(row, 8)?,
+        report_sha256: optional_text(row, 9)?,
+        summary: optional_text(row, 10)?,
+        failure_reason: optional_text(row, 11)?,
+        dispatched_at_ms: optional_integer(row, 12)?,
+        completed_at_ms: optional_integer(row, 13)?,
+        created_at_ms: integer(row, 14)?,
+        updated_at_ms: integer(row, 15)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::pipelines_to_run;
+    use super::{CiAttemptView, generate_lease_token, pipelines_to_run};
 
     #[test]
     fn a_push_runs_only_the_native_pipelines_once() {
@@ -3275,5 +3635,43 @@ mod tests {
             pipelines_to_run(vec!["image".into(), "image".into()]),
             vec!["image"]
         );
+    }
+
+    #[test]
+    fn lease_tokens_use_csprng_256_bit_entropy() {
+        let a = generate_lease_token().expect("token a");
+        let b = generate_lease_token().expect("token b");
+        assert_ne!(a, b);
+        let hex_part = a.strip_prefix("lease_").expect("lease_ prefix");
+        assert_eq!(hex_part.len(), 64);
+        assert!(
+            hex_part
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+    }
+
+    #[test]
+    fn attempt_view_never_serializes_lease_token() {
+        let view = CiAttemptView {
+            attempt_id: "att_1".to_owned(),
+            run_id: "run_1".to_owned(),
+            repo_id: "repo_1".to_owned(),
+            attempt_number: 1,
+            state: "running".to_owned(),
+            lease_expires_at_ms: 1000,
+            instance_id: Some("inst_1".to_owned()),
+            exit_code: None,
+            report_object_key: None,
+            report_sha256: None,
+            summary: None,
+            failure_reason: None,
+            dispatched_at_ms: Some(500),
+            completed_at_ms: None,
+            created_at_ms: 400,
+            updated_at_ms: 500,
+        };
+        let json = serde_json::to_value(&view).expect("serialize");
+        assert!(json.get("lease_token").is_none());
     }
 }

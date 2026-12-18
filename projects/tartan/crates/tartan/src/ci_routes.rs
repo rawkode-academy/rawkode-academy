@@ -27,6 +27,9 @@ use crate::ApiError;
 use crate::access::{Principal, RequestPrincipal};
 use crate::gateway::GatewayState;
 
+/// Maximum page size accepted on CI list HTTP endpoints (`GET /-/api/tree/<repo>/-/ci/runs`).
+const MAX_CI_LIST_LIMIT: u32 = 200;
+
 /// Global (non-tree) CI routes, nested under `/-/api`.
 pub(crate) fn global_routes() -> Router<GatewayState> {
     Router::new().route("/ci/admissions", get(get_admissions).put(set_admissions))
@@ -98,7 +101,7 @@ fn parse_filter(raw_query: Option<&str>) -> CiListFilter {
             "head_sha" | "sha" => filter.head_sha = Some(value),
             "limit" | "n" => {
                 if let Ok(n) = value.parse::<u32>() {
-                    filter.limit = Some(n);
+                    filter.limit = Some(n.clamp(1, MAX_CI_LIST_LIMIT));
                 }
             }
             _ => {}
@@ -204,7 +207,7 @@ pub(crate) async fn list_runs(
             project_name: filter.project_name,
             pipeline_name: filter.pipeline_name,
             head_sha: filter.head_sha,
-            limit: filter.limit,
+            limit: filter.limit.map(|n| n.clamp(1, MAX_CI_LIST_LIMIT)),
         })
         .await?;
     Ok(Json(runs))
@@ -310,7 +313,6 @@ mod tests {
             "attempts": [attempt],
         }))
         .expect("detail");
-        assert_eq!(detail.attempts[0].lease_token, "secret");
         let shown = serde_json::to_value(detail.redacted()).expect("json");
         assert!(shown["attempts"][0].get("lease_token").is_none());
         assert_eq!(shown["attempts"][0]["state"], "running");

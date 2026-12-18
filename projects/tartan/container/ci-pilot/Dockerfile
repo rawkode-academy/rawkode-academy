@@ -145,7 +145,7 @@ COPY --from=cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cach
 # Configure Nix for unprivileged read-only local store evaluation (`hooks.onEnter.nix` as UID 1000)
 # without requiring a running `nix-daemon`.
 RUN mkdir -p /etc/nix \
-	&& printf 'experimental-features = nix-command flakes\naccept-flake-config = true\nsandbox = false\nbuild-users-group =\n' > /etc/nix/nix.conf \
+	&& printf 'experimental-features = nix-command flakes\nsandbox = false\nbuild-users-group =\n' > /etc/nix/nix.conf \
 	&& chmod 0644 /etc/nix/nix.conf \
 	&& chmod -R a+rX /nix/var/nix/db /nix/var/nix/profiles \
 	&& chmod -R a-w /opt/tartan-cache/npm /opt/tartan-cache/cue-gen
