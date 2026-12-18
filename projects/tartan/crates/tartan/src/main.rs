@@ -23,7 +23,7 @@
 //! | `TARTAN_S3_ENDPOINT`, `TARTAN_S3_BUCKET` | the object store for the registry and extension packages |
 //! | `TARTAN_S3_ACCESS_KEY`, `TARTAN_S3_SECRET_KEY` | its credentials |
 //! | `TARTAN_S3_REGION` | optional, default `us-east-1` |
-//! | `TARTAN_MIRROR_<ID>_TOKEN` | the token of the deployment's push mirror credential `<id>` (`mirrors` in `TARTAN_CONFIG`) |
+//! | `TARTAN_SECRETS_KEY` | optional: 32 bytes, base64, sealing the secrets the forge keeps in the object store, such as push mirrors' SSH keys |
 //! | `TARTAN_MIRROR_INTERVAL_SECS` | optional: how often every repository's mirrors are caught up, default 600 |
 //! | `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE`, `RIVET_POOL` | the Rivet engine and the pool this process serves |
 
@@ -133,6 +133,17 @@ async fn main() -> Result<()> {
         .build()
         .context("the object store")?;
     let store: Arc<dyn ObjectStore> = Arc::new(PrefixStore::new(object_store, "tartan"));
+    let secrets = tartan::secrets::ObjectSecrets::new(
+        store.clone(),
+        std::env::var(tartan::secrets::KEY_VARIABLE).ok().as_deref(),
+    )?;
+    if !secrets.sealed() {
+        tracing::warn!(
+            "{} is not set, so the secrets the forge keeps (push mirror keys) are stored unsealed",
+            tartan::secrets::KEY_VARIABLE
+        );
+    }
+    let secrets: Arc<dyn tartan::secrets::SecretStore> = Arc::new(secrets);
     let registry = RegistryStore::new(store.clone());
     // The registry serves the listed modules it already holds from the moment it listens.
     registry.list(
@@ -232,9 +243,9 @@ async fn main() -> Result<()> {
         web_dir: settings.web_dir.as_deref().map(Arc::from),
         imports: Arc::default(),
         mirrors: Arc::new(tartan::mirror::Mirrors::new(
-            deployment.mirrors.clone(),
+            secrets,
+            deployment.mirror_known_hosts.clone(),
             settings.state_dir.join("mirrors"),
-            |name| std::env::var(name).ok(),
         )),
         ci_self_issuer: ci_runtime.self_issuer_public.clone(),
     };

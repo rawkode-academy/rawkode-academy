@@ -517,13 +517,13 @@ mod tests {
     #[tokio::test]
     async fn reads_mirrors_and_keeps_them_out_of_projects() {
         let config = evaluate(one(r#"package tartan
-mirrors: github: url: "https://github.com/acme/web.git"
+mirrors: github: url: "git@github.com:acme/web.git"
 "#))
         .await
         .expect("valid mirror");
-        assert_eq!(config.mirrors["github"].credential, "github");
+        assert_eq!(config.mirrors["github"].url, "git@github.com:acme/web.git");
         let error = evaluate(one(r#"package tartan
-projects: mirrors: github: url: "https://github.com/acme/web.git"
+projects: mirrors: github: url: "git@github.com:acme/web.git"
 "#))
         .await
         .expect_err("projects have no mirrors")

@@ -44,6 +44,7 @@ mod project_routes;
 mod pull_routes;
 pub mod registry;
 mod registry_images;
+pub mod secrets;
 pub mod settings;
 mod signature_routes;
 pub mod sync;

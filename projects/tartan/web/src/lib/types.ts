@@ -412,6 +412,24 @@ export interface ConfigStatus {
 	pending: { commit: string; waiting_on: "signature_check" | "signing_violation" | "evaluation" } | null;
 }
 
+/**
+ * `GET …/mirrors`: a push mirror from the repository's `tartan.cue`, with the deploy key the
+ * forge made for it and how its last push went.
+ */
+export interface MirrorStatus {
+	name: string;
+	url: string;
+	/** The deploy key to add to the mirror with write access, as an `authorized_keys` line. */
+	public_key: string;
+	force: boolean;
+	prune: boolean;
+	state: "pending" | "synced" | "diverged" | "failed" | "unconfigured";
+	at_ms?: number;
+	updated: number;
+	rejected?: { ref: string; reason: string }[];
+	detail?: string;
+}
+
 /** One step of an import, in order: `repository`, `code`, `configuration`, `issues`. */
 export interface ImportStep {
 	id: "repository" | "code" | "configuration" | "issues";

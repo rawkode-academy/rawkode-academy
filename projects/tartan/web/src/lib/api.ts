@@ -35,6 +35,7 @@ import type {
 	ProjectImpact,
 	InstalledTool,
 	Me,
+	MirrorStatus,
 	NewToken,
 	OrgStatus,
 	OrgSummary,
@@ -396,6 +397,9 @@ export const createClient = (options: ClientOptions) => {
 			request<RefSignature[]>("GET", `${repoPath(org, repo)}/signatures`, undefined, signal),
 		configStatus: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ConfigStatus>("GET", `${repoPath(org, repo)}/config/status`, undefined, signal),
+		/** The repository's push mirrors, their deploy keys and how each last went. */
+		mirrors: (org: string, repo: string, signal?: AbortSignal) =>
+			request<MirrorStatus[]>("GET", `${repoPath(org, repo)}/mirrors`, undefined, signal),
 		/** A node by its path: a group with its children, or a repository. */
 		node: async (path: string, signal?: AbortSignal) => {
 			// A stuck node lookup otherwise leaves the whole page loading until a reload.

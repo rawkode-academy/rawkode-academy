@@ -350,19 +350,21 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tree: Arc::default(),
         web_dir: None,
         imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
-        // The mirror test pushes to repositories of this forge with the owner's token.
-        mirrors: Arc::new(tartan::mirror::Mirrors::new(
-            [(
-                mirrors::CREDENTIAL.to_owned(),
-                tartan_config::deployment::MirrorCredential {
-                    allow: vec![format!("{base}/acme/")],
-                    username: "x-access-token".to_owned(),
-                },
-            )]
-            .into(),
-            dir.join("mirrors-state"),
-            |name| (name == "TARTAN_MIRROR_TEST_TOKEN").then(|| token().to_owned()),
-        )),
+        // The mirror test pushes over a stand-in for ssh to a repository on this machine.
+        mirrors: Arc::new(
+            tartan::mirror::Mirrors::new(
+                Arc::new(
+                    tartan::secrets::ObjectSecrets::new(
+                        Arc::new(object_store::memory::InMemory::new()),
+                        Some(mirrors::SECRETS_KEY),
+                    )
+                    .expect("secrets key"),
+                ),
+                vec![mirrors::KNOWN_HOST.to_owned()],
+                dir.join("mirrors-state"),
+            )
+            .with_ssh(mirrors::fake_ssh(dir).display().to_string()),
+        ),
         ci_self_issuer: None,
     };
     common::serve(listener, imports::github(router(state), &base));

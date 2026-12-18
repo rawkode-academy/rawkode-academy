@@ -99,6 +99,12 @@ describe("requests", () => {
 			"GET",
 			"/-/api/tree/acme/api/-/config/status",
 		],
+		[
+			"mirrors",
+			(c: ReturnType<typeof createClient>) => c.mirrors("acme", "api"),
+			"GET",
+			"/-/api/tree/acme/api/-/mirrors",
+		],
 	])("%s", async (_name, call, method, path) => {
 		const { calls, fetch } = stub(200, {});
 		await call(createClient({ fetch }));

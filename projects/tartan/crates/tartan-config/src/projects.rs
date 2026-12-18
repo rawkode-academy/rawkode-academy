@@ -494,7 +494,7 @@ projects: extensions: "issues.tartan.rawkode.academy": {
 
         let repo = files(&[(
             "apps/web/tartan.cue",
-            "package tartan\nmirrors: github: url: \"https://github.com/acme/web.git\"\n",
+            "package tartan\nmirrors: github: url: \"git@github.com:acme/web.git\"\n",
         )]);
         let error = evaluate_project(repo, "apps/web", None)
             .await

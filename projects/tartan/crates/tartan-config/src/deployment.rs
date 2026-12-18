@@ -34,9 +34,8 @@
 //! `participate`, such as opening an issue or commenting (default `"owners"`: nobody else). All
 //! three change only when the forge restarts with a new configuration.
 //!
-//! `mirrors` lists the credentials repositories' push mirrors use, by id ([`MirrorCredential`]):
-//! each lists, in `allow`, the URL prefixes it may push to, and its token comes from the
-//! environment ([`mirror_token_variable`]), never from this file.
+//! `mirrors: known_hosts` lists SSH host keys, as `known_hosts` lines, that repositories' push
+//! mirrors may push to besides GitHub's, which the forge knows.
 //!
 //! The package is evaluated natively, with no registry: it is the operator's file, not a
 //! repository's, and imports nothing but CUE's standard library. CUE's evaluator in the forge
@@ -88,35 +87,8 @@ pub struct Deployment {
     pub participants: Readers,
     /// Optional native CI deployment settings (`ci:` block).
     pub ci: Option<CiDeploymentConfig>,
-    /// The credentials push mirrors use, by id.
-    pub mirrors: BTreeMap<String, MirrorCredential>,
-}
-
-/// A credential repositories' push mirrors use (`mirrors: <id>: {…}`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MirrorCredential {
-    /// The URL prefixes the credential may push to: a mirror's URL must start with one.
-    pub allow: Vec<String>,
-    /// The user name sent with the token; `x-access-token`, as GitHub expects, by default.
-    pub username: String,
-}
-
-impl MirrorCredential {
-    /// Whether the credential may push to `url`.
-    pub fn allows(&self, url: &str) -> bool {
-        self.allow
-            .iter()
-            .any(|prefix| url.starts_with(prefix.as_str()))
-    }
-}
-
-/// The environment variable that holds push credential `id`'s token:
-/// `TARTAN_MIRROR_<ID>_TOKEN`, the id upper-cased with `-` written `_`.
-pub fn mirror_token_variable(id: &str) -> String {
-    format!(
-        "TARTAN_MIRROR_{}_TOKEN",
-        id.to_uppercase().replace('-', "_")
-    )
+    /// SSH host keys, as `known_hosts` lines, push mirrors may push to besides GitHub's.
+    pub mirror_known_hosts: Vec<String>,
 }
 
 /// An OpenID Connect provider people sign in with (`auth: oidc: <id>: {…}`).
@@ -501,10 +473,31 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
     };
     match root.remove("mirrors") {
         None => {}
-        Some(Value::Object(credentials)) => {
-            for (id, credential) in credentials {
-                let credential = mirror_credential(&id, credential)?;
-                deployment.mirrors.insert(id, credential);
+        Some(Value::Object(mut mirrors)) => {
+            match mirrors.remove("known_hosts") {
+                None => {}
+                Some(Value::Array(lines)) => {
+                    for line in lines {
+                        match line {
+                            Value::String(line) if valid_known_host(&line) => {
+                                deployment.mirror_known_hosts.push(line);
+                            }
+                            other => {
+                                return invalid(format!(
+                                    "mirrors.known_hosts: {other} is not a known_hosts line such as \"git.example.com ssh-ed25519 AAAA…\""
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some(other) => {
+                    return invalid(format!("mirrors.known_hosts is {other}, not a list"));
+                }
+            }
+            if let Some(key) = mirrors.keys().next() {
+                return invalid(format!(
+                    "mirrors.{key} is not a setting: mirrors has known_hosts"
+                ));
             }
         }
         Some(other) => return invalid(format!("mirrors is {other}, not a struct")),
@@ -521,65 +514,16 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
     Ok(deployment)
 }
 
-/// Reads push credential `id` of `mirrors`.
-fn mirror_credential(id: &str, value: Value) -> Result<MirrorCredential, DeploymentError> {
-    let invalid = |message: String| Err(DeploymentError::Invalid(message));
-    if !crate::mirrors::valid_name(id) {
-        return invalid(format!(
-            "mirrors: {id:?} is not a credential id (lower case letters, digits and -)"
-        ));
-    }
-    let Value::Object(mut entry) = value else {
-        return invalid(format!("mirrors.{id} is not a struct"));
-    };
-    let allow = match entry.remove("allow") {
-        Some(Value::Array(prefixes)) if !prefixes.is_empty() => prefixes,
-        _ => {
-            return invalid(format!(
-                "mirrors.{id}.allow must list the URL prefixes it may push to, such as \"https://github.com/acme/\""
-            ));
-        }
-    };
-    let mut credential = MirrorCredential {
-        allow: Vec::new(),
-        username: "x-access-token".into(),
-    };
-    for prefix in allow {
-        match prefix {
-            // A prefix ends at a path separator, so `https://github.com/acme` cannot match
-            // `https://github.com/acme-evil/…`.
-            Value::String(prefix)
-                if crate::mirrors::valid_url(&prefix)
-                    && prefix.ends_with('/')
-                    && prefix
-                        .split_once("://")
-                        .is_some_and(|(_, rest)| rest.contains('/')) =>
-            {
-                credential.allow.push(prefix);
-            }
-            other => {
-                return invalid(format!(
-                    "mirrors.{id}.allow: {other} is not an http(s) URL prefix ending in /"
-                ));
-            }
-        }
-    }
-    match entry.remove("username") {
-        None => {}
-        Some(Value::String(name)) if !name.is_empty() && !name.contains([':', '\n', '\r']) => {
-            credential.username = name;
-        }
-        Some(other) => {
-            return invalid(format!("mirrors.{id}.username is {other}, not a user name"));
-        }
-    }
-    if let Some(key) = entry.keys().next() {
-        return invalid(format!(
-            "mirrors.{id} has {key:?}: a credential has allow and username (its token is {})",
-            mirror_token_variable(id)
-        ));
-    }
-    Ok(credential)
+/// Whether `line` is a `known_hosts` line: hosts, a key type and a base64 key, on one line.
+fn valid_known_host(line: &str) -> bool {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    !line.contains(['\n', '\r'])
+        && parts.len() >= 3
+        && !parts[0].starts_with('#')
+        && (parts[1].starts_with("ssh-") || parts[1].starts_with("ecdsa-"))
+        && parts[2]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 fn no_owners() -> String {
@@ -1036,37 +980,19 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
     }
 
     #[test]
-    fn reads_mirror_credentials() {
+    fn reads_mirror_known_hosts() {
         let refused = |value: Value| parse(value).expect_err("refused").to_string();
-        let deployment = parse(json!({
-            "owners": [OWNER],
-            "mirrors": {"github": {"allow": ["https://github.com/acme/"]}},
-        }))
-        .expect("valid");
-        let github = &deployment.mirrors["github"];
-        assert_eq!(github.username, "x-access-token");
-        assert!(github.allows("https://github.com/acme/web.git"));
-        assert!(!github.allows("https://github.com/acme-evil/web.git"));
-        assert_eq!(
-            mirror_token_variable("git-hub"),
-            "TARTAN_MIRROR_GIT_HUB_TOKEN"
-        );
+        let line = "git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+        let deployment =
+            parse(json!({"owners": [OWNER], "mirrors": {"known_hosts": [line]}})).expect("valid");
+        assert_eq!(deployment.mirror_known_hosts, [line]);
         for (mirrors, expected) in [
-            (json!({"github": {}}), "must list"),
-            (json!({"github": {"allow": []}}), "must list"),
+            (json!({"known_hosts": "x"}), "not a list"),
             (
-                json!({"github": {"allow": ["https://github.com/acme"]}}),
-                "ending in /",
+                json!({"known_hosts": ["git.example.com"]}),
+                "not a known_hosts line",
             ),
-            (json!({"github": {"allow": ["https://"]}}), "ending in /"),
-            (
-                json!({"github": {"allow": ["https://github.com/a/"], "token": "x"}}),
-                "TARTAN_MIRROR_GITHUB_TOKEN",
-            ),
-            (
-                json!({"Git Hub": {"allow": ["https://github.com/a/"]}}),
-                "not a credential id",
-            ),
+            (json!({"github": {}}), "mirrors has known_hosts"),
         ] {
             let error = refused(json!({"owners": [OWNER], "mirrors": mirrors}));
             assert!(error.contains(expected), "{mirrors}: {error}");

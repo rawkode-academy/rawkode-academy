@@ -12,6 +12,7 @@ license.workspace = true
 dev-identity = ["tartan-atproto/dev-identity", "tartan-forge/dev-identity"]
 
 [dependencies]
+async-trait.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 axum.workspace = true
@@ -43,6 +44,9 @@ tartan-extensions.workspace = true
 tartan-forge.workspace = true
 tartan-identity-api = { workspace = true, features = ["rivetkit"] }
 tartan-runner-namespace.workspace = true
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+zeroize = "1.8"
+ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", "std"] }
 tempfile = "3"
 tokio.workspace = true
 tokio-util.workspace = true

@@ -104,15 +104,15 @@ The file is evaluated as `cue export` evaluates it, without a registry, and may 
 
 ### Push mirrors
 
-Repositories [mirror themselves](/configuration/#push-mirrors) with credentials the deployment lists under `mirrors`, by id. Each says which URLs it may push to: a mirror's URL must start with one of its `allow` prefixes, each an `http` or `https` URL ending in `/`.
+[Push mirrors](/configuration/#push-mirrors) push over SSH with a key the forge makes for each mirror, so a deployment needs no credentials for them. The forge trusts GitHub's published host keys; list the `known_hosts` lines of any other host repositories may mirror to:
 
 ```cue
-mirrors: github: {
-	allow: ["https://github.com/rawkode-academy/"]
-}
+mirrors: known_hosts: [
+	"git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…",
+]
 ```
 
-The token comes from `TARTAN_MIRROR_<ID>_TOKEN` (the id upper-cased, `-` as `_`: `TARTAN_MIRROR_GITHUB_TOKEN`), read each time it is used, so a rotated secret takes effect without a restart. It is sent as HTTP Basic authentication with the user name `x-access-token`, which GitHub expects for fine-grained personal access tokens and GitHub App installation tokens; set `username` for a host that wants another. For GitHub, give the token **Contents: read and write** on the mirrored repositories only, and allow it to bypass branch protection if a protected branch must follow the forge. The gateway keeps a bare copy of each mirrored repository in `$TARTAN_STATE_DIR/mirrors`; `TARTAN_MIRROR_INTERVAL_SECS` (default 600) sets how often every repository is caught up.
+The private keys are kept by the forge's secret store, behind the `SecretStore` trait (`crates/tartan/src/secrets.rs`). Its built-in store keeps them as objects under `secrets/` in the forge's object store; set `TARTAN_SECRETS_KEY` to 32 random bytes in base64 (`openssl rand -base64 32`) to seal them with XChaCha20-Poly1305, so a copy of the bucket alone does not reveal them. Without it they are stored unsealed and the forge warns when it starts. Keep the key safe: sealed secrets do not open without it, and losing it means adding new deploy keys. The gateway keeps a bare copy of each mirrored repository in `$TARTAN_STATE_DIR/mirrors`; `TARTAN_MIRROR_INTERVAL_SECS` (default 600) sets how often every repository is caught up. The runtime image needs `ssh` (`openssh-client`).
 
 ## Identity and sign-in
 

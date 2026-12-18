@@ -1,8 +1,9 @@
-//! Push mirrors through the real stack: a repository whose `tartan.cue` lists a mirror is
-//! copied to it after every push. The mirror is another repository of the same forge, reached
-//! through the gateway with the deployment's `test` credential.
+//! Push mirrors through the real stack: a repository whose `tartan.cue` lists a mirror gets an
+//! SSH key from the forge and is copied to the mirror after every push. The mirror is a bare
+//! repository on this machine, reached through a stand-in for `ssh` that checks it was handed
+//! the forge's key and a `known_hosts` file, then runs the Git command locally.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
@@ -10,8 +11,40 @@ use serde_json::{Value, json};
 
 use super::{DEADLINE, api, common, run, token};
 
-/// The deployment's credential the test mirror pushes with.
-pub(super) const CREDENTIAL: &str = "test";
+/// The key the test seals mirror keys with.
+pub(super) const SECRETS_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+/// The host key the forge is told to trust for the test mirror's host.
+pub(super) const KNOWN_HOST: &str =
+    "localhost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+/// Writes the stand-in for `ssh` into `dir`. It refuses, as a server refusing the key would,
+/// unless `-i` names an OpenSSH private key and `UserKnownHostsFile` names the trusted host,
+/// and otherwise runs the remote command (`git-receive-pack '<path>'`) here.
+pub(super) fn fake_ssh(dir: &Path) -> PathBuf {
+    let path = dir.join("fake-ssh");
+    std::fs::write(
+        &path,
+        r#"#!/bin/sh
+key=; hosts=; last=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i) key="$2"; shift ;;
+    -o) case "$2" in UserKnownHostsFile=*) hosts="${2#UserKnownHostsFile=}" ;; esac; shift ;;
+    -F|-p|-l) shift ;;
+  esac
+  last="$1"; shift
+done
+grep -q "OPENSSH PRIVATE KEY" "$key" || { echo "Permission denied (publickey)." >&2; exit 255; }
+grep -q "^localhost ssh-ed25519 " "$hosts" || { echo "Host key verification failed." >&2; exit 255; }
+exec sh -c "git ${last#git-}"
+"#,
+    )
+    .expect("write fake ssh");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
 
 async fn status(http: &Client, base: &str) -> Value {
     http.get(format!("{base}/-/api/tree/acme/mirrored/-/mirrors"))
@@ -40,40 +73,47 @@ async fn until(http: &Client, base: &str, what: &str, done: impl Fn(&Value) -> b
 }
 
 /// The mirror's branches and tags.
-async fn remote(work: &Path, url: &str, auth: &str) -> Vec<(String, String)> {
-    run(work, "git", &["-c", auth, "ls-remote", "--refs", url])
-        .await
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(sha, name)| (name.to_owned(), sha.to_owned()))
-        .collect()
+async fn remote(work: &Path, copy: &Path) -> Vec<(String, String)> {
+    run(
+        work,
+        "git",
+        &["ls-remote", "--refs", &copy.display().to_string()],
+    )
+    .await
+    .lines()
+    .filter_map(|line| line.split_once('\t'))
+    .map(|(sha, name)| (name.to_owned(), sha.to_owned()))
+    .collect()
 }
 
 pub(super) async fn mirrors(http: &Client, base: &str, dir: &Path) {
     let work = dir.join("mirrors");
     std::fs::create_dir(&work).expect("create work tree");
     let auth = format!("http.extraHeader=Authorization: Bearer {}", token());
-    let mut urls = Vec::new();
-    for slug in ["mirrored", "copy"] {
-        let created = api(
-            http,
-            base,
-            "/-/api/tree/acme",
-            json!({"kind": "repo", "slug": slug}),
-        )
-        .await;
-        urls.push(created["clone_url"].as_str().expect("clone URL").to_owned());
-    }
-    let (source, copy) = (urls[0].clone(), urls[1].clone());
+    let created = api(
+        http,
+        base,
+        "/-/api/tree/acme",
+        json!({"kind": "repo", "slug": "mirrored"}),
+    )
+    .await;
+    let source = created["clone_url"].as_str().expect("clone URL").to_owned();
+    let copy = dir.join("copy.git");
+    run(
+        dir,
+        "git",
+        &["init", "--quiet", "--bare", &copy.display().to_string()],
+    )
+    .await;
+    let copy_path = copy.display().to_string();
+    let url = format!("ssh://git@localhost{copy_path}");
     let git = async |args: &[&str]| run(&work, "git", args).await;
     git(&["init", "--quiet", "-b", "main"]).await;
     std::fs::create_dir(work.join("cue.mod")).expect("create module");
     std::fs::write(work.join("cue.mod/module.cue"), common::repository_module()).expect("module");
     std::fs::write(
         work.join("tartan.cue"),
-        format!(
-            "package tartan\n\nmirrors: copy: {{\n\turl: {copy:?}\n\tcredential: {CREDENTIAL:?}\n}}\n"
-        ),
+        format!("package tartan\n\nmirrors: copy: url: {url:?}\n"),
     )
     .expect("write configuration");
     git(&["add", "."]).await;
@@ -86,8 +126,14 @@ pub(super) async fn mirrors(http: &Client, base: &str, dir: &Path) {
         m["state"] == "synced" && m["updated"] == 2
     })
     .await;
-    assert_eq!(mirror["url"], copy.as_str(), "{mirror}");
-    let refs = remote(&work, &copy, &auth).await;
+    assert_eq!(mirror["url"], url.as_str(), "{mirror}");
+    assert!(
+        mirror["public_key"]
+            .as_str()
+            .is_some_and(|key| key.starts_with("ssh-ed25519 ")),
+        "{mirror}"
+    );
+    let refs = remote(&work, &copy).await;
     assert!(
         refs.contains(&("refs/heads/main".into(), first.clone())),
         "{refs:?}"
@@ -109,7 +155,7 @@ pub(super) async fn mirrors(http: &Client, base: &str, dir: &Path) {
     })
     .await;
     let start = Instant::now();
-    while !remote(&work, &copy, &auth)
+    while !remote(&work, &copy)
         .await
         .contains(&("refs/heads/feature".into(), a.clone()))
     {
@@ -123,7 +169,7 @@ pub(super) async fn mirrors(http: &Client, base: &str, dir: &Path) {
     ])
     .await;
     let start = Instant::now();
-    while !remote(&work, &copy, &auth)
+    while !remote(&work, &copy)
         .await
         .contains(&("refs/heads/feature".into(), rewritten.clone()))
     {
@@ -138,7 +184,7 @@ pub(super) async fn mirrors(http: &Client, base: &str, dir: &Path) {
     git(&["add", "."]).await;
     git(&["commit", "--quiet", "-m", "direct"]).await;
     let direct = git(&["rev-parse", "HEAD"]).await;
-    git(&["-c", &auth, "push", "--quiet", &copy, "main"]).await;
+    git(&["push", "--quiet", &copy_path, "main"]).await;
     git(&["reset", "--quiet", "--hard", &first]).await;
     std::fs::write(work.join("b.txt"), "b\n").expect("write");
     git(&["add", "."]).await;
@@ -146,7 +192,7 @@ pub(super) async fn mirrors(http: &Client, base: &str, dir: &Path) {
     git(&["-c", &auth, "push", "--quiet", &source, "main", ":feature"]).await;
     let mirror = until(http, base, "main diverges", |m| m["state"] == "diverged").await;
     assert_eq!(mirror["rejected"][0]["ref"], "refs/heads/main", "{mirror}");
-    let refs = remote(&work, &copy, &auth).await;
+    let refs = remote(&work, &copy).await;
     assert!(
         refs.contains(&("refs/heads/main".into(), direct)),
         "{refs:?}"

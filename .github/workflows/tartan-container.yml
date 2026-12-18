@@ -279,10 +279,10 @@ jobs:
           [ -n "$keys" ] || { echo "::error::TARTAN_OAUTH_KEYS is empty or unreadable in Infisical" >&2; exit 1; }
           put TARTAN_OAUTH_KEYS_B64 "$(printf '%s' "$keys" | base64 -w0)"
           put RIVET_TOKEN "$(read_secret /projects/code-rawkode-academy TARTAN_RIVET_TOKEN)"
-          # Optional: the token push mirrors use for GitHub (mirrors: github in forge.cue). Without
-          # it the forge runs and reports those mirrors as unconfigured.
-          mirror="$(read_secret /projects/tartan TARTAN_MIRROR_GITHUB_TOKEN || true)"
-          if [ -n "$mirror" ]; then put TARTAN_MIRROR_GITHUB_TOKEN "$mirror"; else echo "::warning::TARTAN_MIRROR_GITHUB_TOKEN is not in Infisical; GitHub mirrors stay unconfigured"; fi
+          # Optional: the key sealing the secrets the forge keeps, such as push mirrors' SSH keys.
+          # Without it they are stored unsealed in the forge's bucket.
+          sealing="$(read_secret /projects/tartan TARTAN_SECRETS_KEY || true)"
+          if [ -n "$sealing" ]; then put TARTAN_SECRETS_KEY "$sealing"; else echo "::warning::TARTAN_SECRETS_KEY is not in Infisical; the forge's secrets are stored unsealed"; fi
       - uses: superfly/flyctl-actions/setup-flyctl@master
       - name: Create the apps on their first deploy
         run: |
@@ -341,8 +341,8 @@ jobs:
           {
             printf 'TARTAN_S3_ACCESS_KEY=%s\nTARTAN_S3_SECRET_KEY=%s\nTARTAN_OAUTH_KEYS_B64=%s\nRIVET_TOKEN=%s\n' \
               "$TARTAN_S3_ACCESS_KEY" "$TARTAN_S3_SECRET_KEY" "$TARTAN_OAUTH_KEYS_B64" "$RIVET_TOKEN"
-            if [ -n "${TARTAN_MIRROR_GITHUB_TOKEN:-}" ]; then
-              printf 'TARTAN_MIRROR_GITHUB_TOKEN=%s\n' "$TARTAN_MIRROR_GITHUB_TOKEN"
+            if [ -n "${TARTAN_SECRETS_KEY:-}" ]; then
+              printf 'TARTAN_SECRETS_KEY=%s\n' "$TARTAN_SECRETS_KEY"
             fi
           } | flyctl secrets import --stage --app "$FLY_APP"
       # The forge ran its own engine on a volume until the engine became its own app. A Machine
