@@ -16,8 +16,12 @@ pub(crate) mod revisions;
 pub(crate) mod signing;
 pub(crate) mod subscriber;
 
+use std::future::Future;
+use std::time::Instant;
+
 use anyhow::Result;
 use rivetkit::SqliteDb;
+use tracing::Instrument as _;
 
 /// The registered name of the [`ci::CiControl`] actor type.
 pub(crate) const CI_CONTROL: &str = "ci_control";
@@ -87,7 +91,12 @@ pub(crate) async fn apply_schema(db: &SqliteDb, schema: &str) -> Result<()> {
         }
         Ok(())
     })
-    .await
+    .await?;
+    if schema == crate::event_log::EVENT_LOG_SCHEMA {
+        add_column(db, "_tartan_events", "traceparent", "TEXT").await?;
+        add_column(db, "_tartan_events", "tracestate", "TEXT").await?;
+    }
+    Ok(())
 }
 
 /// Whether `name` is a safe ASCII SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -109,6 +118,20 @@ fn is_safe_column_declaration(declaration: &str) -> bool {
         && !trimmed.contains("/*")
         && !trimmed.contains("*/")
         && !trimmed.chars().any(char::is_control)
+}
+
+/// Executes an actor RPC handler inside a structured span and records `tartan.actor.rpc.duration`
+/// and `tartan.actor.rpc.errors`.
+pub(crate) async fn trace_actor_rpc<T>(
+    actor: &'static str,
+    action: &'static str,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let started = Instant::now();
+    let span = tracing::info_span!("actor.rpc", actor, action);
+    let result = fut.instrument(span).await;
+    tartan_telemetry::metrics().record_actor_rpc(actor, action, started.elapsed(), result.is_ok());
+    result
 }
 
 /// Adds column `column` (`declaration` as `ALTER TABLE … ADD COLUMN` takes it) to `table` when

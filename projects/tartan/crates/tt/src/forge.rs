@@ -1,7 +1,7 @@
 //! Talking to a forge's HTTP API with the stored forge credential (`tartan_cli_` from
 //! `tt login`, or `tartan_pat_` from `tt login --with-token`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use reqwest::{Method, StatusCode};
@@ -143,6 +143,7 @@ impl Forge {
     }
 
     /// As `send`, with a byte limit for untrusted responses sent over stdio.
+    #[tracing::instrument(skip(self, body), fields(http.request.method = %method, url.path = path))]
     pub async fn send_bounded(
         &self,
         method: Method,
@@ -150,26 +151,45 @@ impl Forge {
         body: Option<&Value>,
         limit: usize,
     ) -> Result<Value, ForgeError> {
+        let method_str = method.as_str().to_owned();
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        tartan_telemetry::inject_http_context(&mut trace_headers);
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.origin))
-            .header("Accept", "application/json");
+            .header("Accept", "application/json")
+            .headers(trace_headers);
         if let Some(credential) = &self.credential {
             request = request.bearer_auth(&credential.secret);
         }
         if let Some(body) = body {
             request = request.json(body);
         }
-        let mut response = request.send().await.map_err(|error| ForgeError {
-            status: None,
-            message: format!(
-                "the forge {} could not be reached: {}",
-                self.origin,
-                without_url(&error)
-            ),
-            retry_after: None,
+        let started = Instant::now();
+        let mut response = request.send().await.map_err(|error| {
+            tartan_telemetry::metrics().record_http_client(
+                "forge",
+                &method_str,
+                None,
+                started.elapsed(),
+            );
+            ForgeError {
+                status: None,
+                message: format!(
+                    "the forge {} could not be reached: {}",
+                    self.origin,
+                    without_url(&error)
+                ),
+                retry_after: None,
+            }
         })?;
         let status = response.status();
+        tartan_telemetry::metrics().record_http_client(
+            "forge",
+            &method_str,
+            Some(status.as_u16()),
+            started.elapsed(),
+        );
         let retry_after = response
             .headers()
             .get("retry-after")

@@ -2285,6 +2285,7 @@ impl CiLedger {
         let repo_id = self.repo_id.clone();
         let attempt_id_for_promo = attempt.attempt_id.clone();
         let head_sha_for_promo = attempt.head_sha.clone();
+        let dispatched_at_ms = attempt.dispatched_at_ms;
         let attempt = attempt.clone();
         let state_str = outcome.state_str().to_owned();
         let outcome_state = state_str.clone();
@@ -2292,7 +2293,7 @@ impl CiLedger {
         let failure_reason = outcome.failure_reason().map(str::to_owned);
         let diagnostics_cloned = diagnostics.cloned();
 
-        let check_was_updated = ctx
+        let (attempt_updated, check_was_updated) = ctx
             .sql()
             .transaction(
                 move |tx| async move {
@@ -2322,7 +2323,7 @@ impl CiLedger {
                         )
                         .await?;
                     if updated_attempt.changes != 1 {
-                        return Ok(false);
+                        return Ok((false, false));
                     }
 
                     // Update ci_runs only when this attempt is still the latest attempt.
@@ -2441,9 +2442,9 @@ impl CiLedger {
                             }),
                         )
                         .await?;
-                        return Ok(true);
+                        return Ok((true, true));
                     }
-                    Ok(false)
+                    Ok((true, false))
                 },
                 SqliteTransactionOptions {
                     name: Some("commit_attempt_outcome"),
@@ -2451,6 +2452,16 @@ impl CiLedger {
                 },
             )
             .await?;
+
+        if attempt_updated {
+            let duration_ms = dispatched_at_ms
+                .map(|start| now_ms().saturating_sub(start).max(0) as u64)
+                .unwrap_or(0);
+            tartan_telemetry::metrics().record_ci_attempt(
+                &outcome_state,
+                std::time::Duration::from_millis(duration_ms),
+            );
+        }
 
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
         if check_was_updated && matches!(outcome_state.as_str(), "passed") {
@@ -3050,8 +3061,11 @@ impl Handler<IngestRefUpdate> for CiLedger {
         ctx: Ctx<Self>,
         action: IngestRefUpdate,
     ) -> Result<Option<CiRunDetail>> {
-        let (detail, _) = self.ingest_push_run(&ctx, action).await?;
-        Ok(detail)
+        crate::actors::trace_actor_rpc("ci_ledger", IngestRefUpdate::NAME, async move {
+            let (detail, _) = self.ingest_push_run(&ctx, action).await?;
+            Ok(detail)
+        })
+        .await
     }
 }
 
@@ -3521,7 +3535,10 @@ impl Handler<ReconcileCi> for CiLedger {
         ctx: Ctx<Self>,
         action: ReconcileCi,
     ) -> Result<ReconcileSummary> {
-        self.run_reconcile(&ctx, action.sync_repo_events).await
+        crate::actors::trace_actor_rpc("ci_ledger", ReconcileCi::NAME, async move {
+            self.run_reconcile(&ctx, action.sync_repo_events).await
+        })
+        .await
     }
 }
 

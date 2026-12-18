@@ -35,6 +35,11 @@ max_unavailable = 1
 TARTAN_S3_ENDPOINT = "https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com"
 TARTAN_S3_BUCKET = "rawkode-academy-tartan"
 TARTAN_S3_REGION = "auto"
+# OpenTelemetry tracing and metrics for the Rivet engine cluster.
+# Supply OTEL_EXPORTER_OTLP_ENDPOINT (and optional OTEL_EXPORTER_OTLP_HEADERS) via Fly secrets
+# to ship engine spans and metrics alongside the Tartan gateway.
+OTEL_SERVICE_NAME = "tartan-engine"
+OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf"
 
 [[mounts]]
 source = "engine_log"

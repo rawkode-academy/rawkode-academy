@@ -24,7 +24,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use reqwest::Url;
@@ -251,6 +251,7 @@ impl FetchClient {
     }
 
     /// Sends `request` without following redirects and reads at most `body_cap` bytes.
+    #[tracing::instrument(skip(self, request), fields(http.request.method = %request.method(), body_cap))]
     pub async fn send(
         &self,
         request: http::Request<Vec<u8>>,
@@ -259,22 +260,24 @@ impl FetchClient {
         let (parts, body) = request.into_parts();
         let url = Url::parse(&parts.uri.to_string()).map_err(|_| FetchError::InvalidUrl)?;
         self.policy.check_url(&url)?;
+        let method = parts.method.as_str().to_owned();
         let mut builder = self.inner.request(parts.method, url.clone()).body(body);
         for (name, value) in &parts.headers {
             builder = builder.header(name, value);
         }
-        self.execute(builder, url, body_cap).await
+        self.execute(&method, builder, url, body_cap).await
     }
 
     /// `GET`s `url`, following up to [`MAX_REDIRECTS`] redirects (each hop checked like the
     /// first), and reads at most `body_cap` bytes. Only handle resolution and did:web documents
     /// use this.
+    #[tracing::instrument(skip(self), fields(body_cap))]
     pub async fn get_following(&self, url: &str, body_cap: usize) -> Result<Fetched, FetchError> {
         let mut url = Url::parse(url).map_err(|_| FetchError::InvalidUrl)?;
         for _ in 0..=MAX_REDIRECTS {
             self.policy.check_url(&url)?;
             let fetched = self
-                .execute(self.inner.get(url.clone()), url.clone(), body_cap)
+                .execute("GET", self.inner.get(url.clone()), url.clone(), body_cap)
                 .await?;
             if !fetched.status.is_redirection() {
                 return Ok(fetched);
@@ -290,25 +293,54 @@ impl FetchClient {
     }
 
     /// `GET`s `url` without following redirects.
+    #[tracing::instrument(skip(self), fields(body_cap))]
     pub async fn get(&self, url: &str, body_cap: usize) -> Result<Fetched, FetchError> {
         let url = Url::parse(url).map_err(|_| FetchError::InvalidUrl)?;
         self.policy.check_url(&url)?;
-        self.execute(self.inner.get(url.clone()), url, body_cap)
+        self.execute("GET", self.inner.get(url.clone()), url, body_cap)
             .await
     }
 
+    #[tracing::instrument(
+        skip(self, builder, url),
+        fields(
+            http.request.method = method,
+            server.address = url.host_str().unwrap_or_default(),
+            http.response.status_code = tracing::field::Empty,
+        )
+    )]
     async fn execute(
         &self,
+        method: &str,
         builder: reqwest::RequestBuilder,
         url: Url,
         body_cap: usize,
     ) -> Result<Fetched, FetchError> {
         let host = url.host_str().unwrap_or_default().to_owned();
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        tartan_telemetry::inject_http_context(&mut trace_headers);
+        let started = Instant::now();
         let mut response = builder
+            .headers(trace_headers)
             .send()
             .await
-            .map_err(|error| transport_error(&host, &error))?;
+            .map_err(|error| {
+                tartan_telemetry::metrics().record_http_client(
+                    "atproto",
+                    method,
+                    None,
+                    started.elapsed(),
+                );
+                transport_error(&host, &error)
+            })?;
         let status = response.status();
+        tracing::Span::current().record("http.response.status_code", status.as_u16());
+        tartan_telemetry::metrics().record_http_client(
+            "atproto",
+            method,
+            Some(status.as_u16()),
+            started.elapsed(),
+        );
         let headers = response.headers().clone();
         let declared = headers
             .get(CONTENT_LENGTH)

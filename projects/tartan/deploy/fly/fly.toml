@@ -39,6 +39,12 @@ WALGIT__CACHE__MAX_BYTES = "2GiB"
 # key would refuse them), so this deployment opts in to unsealed secrets until they are moved to
 # a sealed store.
 TARTAN_ALLOW_UNSEALED_SECRETS = "1"
+# OpenTelemetry tracing, metrics, and JSON structured logs.
+# Supply OTEL_EXPORTER_OTLP_ENDPOINT (and optional OTEL_EXPORTER_OTLP_HEADERS) via Fly secrets
+# to enable OTLP export; when unset, tracing and metrics run in-process without exporting.
+OTEL_SERVICE_NAME = "tartan-gateway"
+OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf"
+TARTAN_LOG_FORMAT = "json"
 
 # The deployment configuration (package forge), shared with the cluster deployment.
 [[files]]

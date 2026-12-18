@@ -9,7 +9,7 @@ use sha2::Sha256;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::git_objects::{
     Conflicts, GitCache, JjCommit, ObjectNotServed, SearchLimits, SearchResult, Walk,
@@ -72,8 +72,32 @@ impl WalgitClient {
         Ok(format!("{}/{owner}/{name}/api", self.base_url))
     }
 
+    async fn send_instrumented(
+        &self,
+        method: &'static str,
+        operation: &'static str,
+        request: reqwest::RequestBuilder,
+    ) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        tartan_telemetry::inject_http_context(&mut trace_headers);
+        let started = Instant::now();
+        let response = tracing::Instrument::instrument(
+            request.headers(trace_headers).send(),
+            tracing::info_span!(
+                "walgit.http",
+                http.request.method = method,
+                walgit.operation = operation,
+            ),
+        )
+        .await;
+        let status = response.as_ref().ok().map(|r| r.status().as_u16());
+        tartan_telemetry::metrics().record_http_client("walgit", method, status, started.elapsed());
+        response
+    }
+
     /// Whether walgit still serves `oid` in `owner/name`. A fetch of an object walgit no longer
     /// serves fails without a readable reason, so this asks walgit's API instead.
+    #[tracing::instrument(skip(self), fields(owner, name, oid))]
     async fn serves(&self, owner: &str, name: &str, oid: &str) -> Result<bool> {
         // `GET /{owner}/{repo}/api/resolve/{sha}` resolves a commit or tag id, 404 otherwise.
         let base = self.repo_api_base(owner, name)?;
@@ -83,7 +107,10 @@ impl WalgitClient {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.with_context(|| format!("GET {url}"))?;
+        let response = self
+            .send_instrumented("GET", "serves", request)
+            .await
+            .with_context(|| format!("GET {url}"))?;
         match response.status() {
             reqwest::StatusCode::NOT_FOUND => Ok(false),
             status if status.is_success() => Ok(true),
@@ -94,6 +121,7 @@ impl WalgitClient {
 
 #[async_trait]
 impl GitHost for WalgitClient {
+    #[tracing::instrument(skip(self), fields(owner, name))]
     async fn create_repo(&self, owner: &str, name: &str) -> Result<()> {
         // walgit's `PUT /{owner}/{repo}/api` creates the repository (201) or finds it (200).
         let url = self.repo_api_base(owner, name)?;
@@ -101,7 +129,10 @@ impl GitHost for WalgitClient {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.with_context(|| format!("PUT {url}"))?;
+        let response = self
+            .send_instrumented("PUT", "create_repo", request)
+            .await
+            .with_context(|| format!("PUT {url}"))?;
         let status = response.status();
         if !status.is_success() {
             let body = read_error_snippet(response).await;
@@ -110,6 +141,7 @@ impl GitHost for WalgitClient {
         Ok(())
     }
 
+    #[tracing::instrument(skip(self), fields(owner, name))]
     async fn delete_repo(&self, owner: &str, name: &str) -> Result<()> {
         // walgit's `DELETE /{owner}/{repo}/api` drops the manifest and every object under the
         // repository's prefix; it needs an admin token.
@@ -118,8 +150,8 @@ impl GitHost for WalgitClient {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
-        let response = request
-            .send()
+        let response = self
+            .send_instrumented("DELETE", "delete_repo", request)
             .await
             .with_context(|| format!("DELETE {url}"))?;
         let status = response.status();
@@ -148,6 +180,7 @@ impl GitHost for WalgitClient {
         self.cache.as_ref()?.object_dir(&format!("{owner}/{name}"))
     }
 
+    #[tracing::instrument(skip(self), fields(owner, name, rev, path))]
     async fn list_dir(
         &self,
         owner: &str,
@@ -164,7 +197,10 @@ impl GitHost for WalgitClient {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.with_context(|| format!("GET {url}"))?;
+        let response = self
+            .send_instrumented("GET", "list_dir", request)
+            .await
+            .with_context(|| format!("GET {url}"))?;
         match response.status() {
             reqwest::StatusCode::NOT_FOUND => Ok(None),
             status if status.is_success() => {
@@ -192,6 +228,7 @@ impl GitHost for WalgitClient {
         }
     }
 
+    #[tracing::instrument(skip(self), fields(owner, name, rev, path))]
     async fn read_file(
         &self,
         owner: &str,
@@ -208,7 +245,10 @@ impl GitHost for WalgitClient {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.with_context(|| format!("GET {url}"))?;
+        let response = self
+            .send_instrumented("GET", "read_file", request)
+            .await
+            .with_context(|| format!("GET {url}"))?;
         match response.status() {
             reqwest::StatusCode::NOT_FOUND => Ok(None),
             status if status.is_success() => {
@@ -308,6 +348,7 @@ impl GitHost for WalgitClient {
         .await?
     }
 
+    #[tracing::instrument(skip(self), fields(owner, name, rest))]
     async fn browse(
         &self,
         owner: &str,
@@ -335,8 +376,8 @@ impl GitHost for WalgitClient {
         if let Some(tag) = if_none_match {
             request = request.header("if-none-match", tag);
         }
-        let response = request
-            .send()
+        let response = self
+            .send_instrumented("GET", "browse", request)
             .await
             .map_err(|error| anyhow::anyhow!("GET {url}: {}", error.without_url()))?;
         let header = |name: &str| {
@@ -631,6 +672,9 @@ pub struct RefEvent {
     /// The authenticated principal that pushed.
     #[serde(default)]
     pub pusher: String,
+    /// Optional correlation id supplied by walgit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
     /// `owner/name`.
     pub repo: String,
     /// walgit's log position of the change.
@@ -646,6 +690,9 @@ pub struct WalgitMeta {
     /// `push` or `ref_update`.
     #[serde(default)]
     pub entry_kind: String,
+    /// Optional request id recorded by walgit for the push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Whether `signature`, an `X-Walgit-Signature` header of the form `sha256=<hex>`, is the
@@ -695,6 +742,8 @@ mod tests {
         let event: RefEvent = serde_json::from_str(json).expect("decode");
         assert_eq!(event.walgit.seq, "42");
         assert_eq!(event.repo, "acme/monorepo");
+        assert_eq!(event.correlation_id.as_deref(), Some("d1f9"));
+        assert_eq!(event.walgit.request_id.as_deref(), Some("d1"));
     }
 
     #[test]

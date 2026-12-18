@@ -10,7 +10,7 @@ use rivetkit::{Handler, action};
 use serde::{Deserialize, Serialize};
 
 use crate::Envelope;
-use crate::actors::apply_schema;
+use crate::actors::{apply_schema, trace_actor_rpc};
 use crate::event_log::{READ_BYTES, READ_LIMIT};
 use crate::sql::{integer, param_integer, param_text, text};
 
@@ -117,66 +117,69 @@ impl Actor for Subscriber {
 
 impl Handler<Deliver> for Subscriber {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Deliver) -> Result<()> {
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let current = tx
-                        .execute(
-                            "SELECT seq FROM cursors WHERE source = ?",
-                            Some(vec![param_text(action.source.as_str())]),
-                        )
-                        .await?;
-                    let cursor = match current.rows.first() {
-                        Some(row) => u64::try_from(integer(row, 0)?)?,
-                        None => 0,
-                    };
-                    if action.after > cursor {
-                        tracing::warn!(source = %action.source, cursor, after = action.after,
-                            "events between the subscriber's cursor and this delivery are missing");
-                    }
-                    let mut inserted_any = false;
-                    for event in action.events.iter().filter(|event| event.seq > cursor) {
+        trace_actor_rpc("subscriber", Deliver::NAME, async move {
+            ctx.sql()
+                .transaction(
+                    move |tx| async move {
+                        let current = tx
+                            .execute(
+                                "SELECT seq FROM cursors WHERE source = ?",
+                                Some(vec![param_text(action.source.as_str())]),
+                            )
+                            .await?;
+                        let cursor = match current.rows.first() {
+                            Some(row) => u64::try_from(integer(row, 0)?)?,
+                            None => 0,
+                        };
+                        if action.after > cursor {
+                            tracing::warn!(source = %action.source, cursor, after = action.after,
+                                "events between the subscriber's cursor and this delivery are missing");
+                        }
+                        let mut inserted_any = false;
+                        for event in action.events.iter().filter(|event| event.seq > cursor) {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO received (source, seq, id, type, at_ms, data)
+                                 VALUES (?, ?, ?, ?, ?, ?)",
+                                Some(vec![
+                                    param_text(event.source.as_str()),
+                                    param_integer(i64::try_from(event.seq)?),
+                                    param_text(event.id.as_str()),
+                                    param_text(event.kind.as_str()),
+                                    param_integer(event.at_ms),
+                                    param_text(event.data.to_string()),
+                                ]),
+                            )
+                            .await?;
+                            inserted_any = true;
+                        }
                         tx.execute(
-                            "INSERT OR IGNORE INTO received (source, seq, id, type, at_ms, data)
-                             VALUES (?, ?, ?, ?, ?, ?)",
+                            "INSERT INTO cursors (source, seq) VALUES (?, ?)
+                             ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
                             Some(vec![
-                                param_text(event.source.as_str()),
-                                param_integer(i64::try_from(event.seq)?),
-                                param_text(event.id.as_str()),
-                                param_text(event.kind.as_str()),
-                                param_integer(event.at_ms),
-                                param_text(event.data.to_string()),
+                                param_text(action.source.as_str()),
+                                param_integer(i64::try_from(action.through)?),
                             ]),
                         )
                         .await?;
-                        inserted_any = true;
-                    }
-                    tx.execute(
-                        "INSERT INTO cursors (source, seq) VALUES (?, ?)
-                         ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-                        Some(vec![
-                            param_text(action.source.as_str()),
-                            param_integer(i64::try_from(action.through)?),
-                        ]),
-                    )
-                    .await?;
-                    if inserted_any {
-                        tx.execute(
-                            "DELETE FROM received WHERE n <= (
-                                 SELECT n FROM received ORDER BY n DESC LIMIT 1 OFFSET ?
-                             )",
-                            Some(vec![param_integer(MAX_RECEIVED)]),
-                        )
-                        .await?;
-                    }
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("deliver"),
-                    timeout: None,
-                },
-            )
-            .await
+                        if inserted_any {
+                            tx.execute(
+                                "DELETE FROM received WHERE n <= (
+                                     SELECT n FROM received ORDER BY n DESC LIMIT 1 OFFSET ?
+                                 )",
+                                Some(vec![param_integer(MAX_RECEIVED)]),
+                            )
+                            .await?;
+                        }
+                        Ok(())
+                    },
+                    SqliteTransactionOptions {
+                        name: Some("deliver"),
+                        timeout: None,
+                    },
+                )
+                .await
+        })
+        .await
     }
 }
 
@@ -254,6 +257,8 @@ fn decode_received_capped(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<Rec
                 kind,
                 at_ms: integer(row, 5)?,
                 data: serde_json::from_str(&data)?,
+                traceparent: None,
+                tracestate: None,
             },
         });
     }

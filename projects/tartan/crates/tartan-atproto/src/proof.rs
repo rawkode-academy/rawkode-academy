@@ -113,13 +113,25 @@ pub struct RecordRef {
 }
 
 /// Proves `record` from `car` against `key` (the DID's `#atproto` key) at time `now_ms`.
+#[tracing::instrument(
+    skip(car, key),
+    fields(
+        did = %record.did,
+        collection = %record.collection,
+        rkey = %record.rkey,
+        car_bytes = car.len(),
+    )
+)]
 pub async fn prove_record(
     car: Vec<u8>,
     record: RecordRef,
     key: AtprotoKey,
     now_ms: u64,
 ) -> ProofOutcome {
-    let task = tokio::spawn(async move { prove(&car, &record, &key, now_ms).await });
+    let task =
+        tartan_telemetry::spawn_instrumented(
+            async move { prove(&car, &record, &key, now_ms).await },
+        );
     match task.await {
         Ok(outcome) => outcome,
         Err(error) => ProofOutcome::Invalid(ProofFailure::Car(format!(
@@ -242,6 +254,15 @@ pub enum RecordAnswer {
 }
 
 /// Fetches the proof of `record` from `pds` (at most [`MAX_CAR_BYTES`]).
+#[tracing::instrument(
+    skip(fetch, record),
+    fields(
+        pds,
+        did = %record.did,
+        collection = %record.collection,
+        rkey = %record.rkey,
+    )
+)]
 pub async fn fetch_record(fetch: &FetchClient, pds: &str, record: &RecordRef) -> RecordAnswer {
     fetch_record_with(fetch, pds, record).await
 }

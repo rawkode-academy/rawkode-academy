@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Request, Response, StatusCode};
 use axum::middleware;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -158,6 +158,29 @@ pub fn router(state: GatewayState) -> Router {
         // match a wildcard before a suffix, so the fallback matches, then serves the web
         // interface when this gateway has one.
         .fallback(fallback)
+        .layer(
+            tower_http::trace::TraceLayer::new_for_http()
+                .make_span_with(|request: &Request<_>| {
+                    let span = tracing::info_span!(
+                        "http.request",
+                        http.request.method = %request.method(),
+                        url.path = %request.uri().path(),
+                        http.response.status_code = tracing::field::Empty,
+                    );
+                    tartan_telemetry::set_parent_from_http_headers(&span, request.headers());
+                    span
+                })
+                .on_response(
+                    |response: &Response<_>, latency: Duration, span: &tracing::Span| {
+                        span.record("http.response.status_code", response.status().as_u16());
+                        tracing::debug!(
+                            status = response.status().as_u16(),
+                            latency_ms = latency.as_millis() as u64,
+                            "http response"
+                        );
+                    },
+                ),
+        )
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
         .with_state(state)
 }
@@ -319,6 +342,7 @@ async fn received(
 /// record answer 503 and the host retries. Events name the host's `owner/name`, which the root
 /// group maps to a repository; events for locations this forge does not know are skipped, except
 /// while an org-based forge is still being migrated, when they answer 503 so none is lost.
+#[tracing::instrument(skip(state, headers, body), fields(body_bytes = body.len()))]
 async fn git_host_events(
     State(state): State<GatewayState>,
     headers: HeaderMap,

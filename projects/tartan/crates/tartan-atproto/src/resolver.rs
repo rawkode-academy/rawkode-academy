@@ -204,6 +204,7 @@ impl VerifyingResolver {
     }
 
     /// Resolves `did`, verifying the evidence.
+    #[tracing::instrument(skip(self), fields(did = %did))]
     pub async fn resolve_did(&self, did: &Did) -> Result<Resolved, ResolveError> {
         match did.method() {
             DidMethod::Plc => self.resolve_plc(did).await,
@@ -211,6 +212,7 @@ impl VerifyingResolver {
         }
     }
 
+    #[tracing::instrument(skip(self), fields(did = %did))]
     async fn resolve_plc(&self, did: &Did) -> Result<Resolved, ResolveError> {
         let url = format!("{}/{did}/log/audit", self.config.plc_url);
         let fetched = self
@@ -235,6 +237,7 @@ impl VerifyingResolver {
         })
     }
 
+    #[tracing::instrument(skip(self), fields(did = %did))]
     async fn resolve_web(&self, did: &Did) -> Result<Resolved, ResolveError> {
         let url = did_web_url(did, self.mode())
             .ok_or_else(|| ResolveError::Invalid(format!("{did} is not a resolvable did:web")))?;
@@ -257,11 +260,13 @@ impl VerifyingResolver {
     }
 
     /// Resolves `handle` to a DID (one direction).
+    #[tracing::instrument(skip(self), fields(handle = %handle))]
     pub async fn resolve_handle(&self, handle: &Handle) -> HandleResolution {
         resolve_handle(&self.fetch, &self.config.handles, handle).await
     }
 
     /// Checks the handle a resolved identity claims, in both directions.
+    #[tracing::instrument(skip(self, identity), fields(did = %identity.did))]
     pub async fn verify_handle(&self, identity: &AtprotoIdentity) -> HandleVerdict {
         verify_handle(
             &self.fetch,
@@ -273,6 +278,7 @@ impl VerifyingResolver {
     }
 
     /// Resolves a handle to a DID and requires the DID's document to claim the handle back.
+    #[tracing::instrument(skip(self), fields(handle = %handle))]
     pub async fn resolve_verified_handle(&self, handle: &Handle) -> Result<Did, ResolveError> {
         let did = match self.resolve_handle(handle).await {
             HandleResolution::Resolved(did) => did,

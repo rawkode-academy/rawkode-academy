@@ -552,6 +552,19 @@ impl Handler<Adopt> for Repo {
 
 impl Handler<RecordRefEvents> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordRefEvents) -> Result<u32> {
+        crate::actors::trace_actor_rpc("repo", RecordRefEvents::NAME, async move {
+            self.handle_record_ref_events(ctx, action).await
+        })
+        .await
+    }
+}
+
+impl Repo {
+    async fn handle_record_ref_events(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: RecordRefEvents,
+    ) -> Result<u32> {
         let location = self.node(&ctx).await?.git_location();
         let mut events = Vec::with_capacity(action.events.len());
         for event in action.events {

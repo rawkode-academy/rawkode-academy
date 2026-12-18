@@ -42,6 +42,16 @@ pub struct OrphanSweepReport {
 }
 
 /// Runs a single orphan sweep against `backend` using `CiLedger` as the source of truth.
+#[tracing::instrument(
+    skip(backend, client, clock),
+    fields(
+        backend = backend.name(),
+        default_deadline_secs,
+        scanned = tracing::field::Empty,
+        reaped = tracing::field::Empty,
+        skipped_on_error = tracing::field::Empty,
+    )
+)]
 pub async fn sweep_orphans_once(
     backend: &dyn RunnerBackend,
     client: &Client,
@@ -64,6 +74,7 @@ pub async fn sweep_orphans_once(
             }
             OrphanDecision::Reap(reason) => match backend.reap(&handle.instance_id).await {
                 Ok(()) => {
+                    tartan_telemetry::metrics().record_ci_sweeper_reaped(1, "orphan");
                     tracing::info!(
                         instance_id = %handle.instance_id,
                         attempt_id = %handle.attempt_id,
@@ -90,6 +101,11 @@ pub async fn sweep_orphans_once(
             },
         }
     }
+
+    let span = tracing::Span::current();
+    span.record("scanned", report.scanned as u64);
+    span.record("reaped", report.reaped.len() as u64);
+    span.record("skipped_on_error", report.skipped_on_error as u64);
 
     Ok(report)
 }

@@ -174,6 +174,8 @@ echo "cuenv stub completed"
         event: "push".to_owned(),
         registry: None,
         deadline_secs: None,
+        traceparent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned()),
+        tracestate: Some("tartan=1".to_owned()),
     };
     let spec_b64 = STANDARD.encode(serde_json::to_vec(&spec).expect("json"));
 
@@ -205,6 +207,9 @@ echo "cuenv stub completed"
         .env("INFISICAL_TOKEN", "inf_secret_leak")
         .env("OP_SERVICE_ACCOUNT_TOKEN", "op_secret_leak")
         .env("RIVET_TOKEN", "rivet_secret_leak")
+        // Safe OTel config vars that MUST pass through to `cuenv ci`.
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+        .env("OTEL_SERVICE_NAME", "cuenv-ci-test")
         .output()
         .expect("run bootstrap");
 
@@ -278,6 +283,22 @@ echo "cuenv stub completed"
     assert!(dumped_env.contains("CUENV_STATE_DIR="));
     assert!(dumped_env.contains("npm_config_offline=true"));
     assert!(dumped_env.contains(&format!("npm_config_cache={}", npm_cache.display())));
+    assert!(
+        dumped_env.contains("TRACEPARENT=00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        "expected TRACEPARENT to propagate to cuenv ci:\n{dumped_env}"
+    );
+    assert!(
+        dumped_env.contains("TRACESTATE=tartan=1"),
+        "expected TRACESTATE to propagate to cuenv ci:\n{dumped_env}"
+    );
+    assert!(
+        dumped_env.contains("OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf"),
+        "expected OTEL_* to propagate to cuenv ci:\n{dumped_env}"
+    );
+    assert!(
+        dumped_env.contains("OTEL_SERVICE_NAME=cuenv-ci-test"),
+        "expected OTEL_SERVICE_NAME to propagate to cuenv ci:\n{dumped_env}"
+    );
 
     let seen_fd: i32 = fs::read_to_string(&fd_record_path)
         .expect("fd")
@@ -313,6 +334,8 @@ fn rejects_missing_or_mismatched_head_sha_without_invoking_cuenv() {
         event: "manual".to_owned(),
         registry: None,
         deadline_secs: None,
+        traceparent: None,
+        tracestate: None,
     };
 
     let out = Command::new(BOOTSTRAP_BIN)
@@ -383,6 +406,8 @@ exit 0
         event: "push".to_owned(),
         registry: None,
         deadline_secs: None,
+        traceparent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned()),
+        tracestate: Some("tartan=1".to_owned()),
     };
 
     let out = Command::new(BOOTSTRAP_BIN)
@@ -490,6 +515,8 @@ fn rejects_unsafe_launch_spec_inputs() {
         event: "push".to_owned(),
         registry: None,
         deadline_secs: None,
+        traceparent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned()),
+        tracestate: Some("tartan=1".to_owned()),
     };
     assert!(valid.validate().is_ok());
 
@@ -599,6 +626,8 @@ printf '{"ok":true}' >&"$RFD"
         event: "manual".to_owned(),
         registry: None,
         deadline_secs: None,
+        traceparent: None,
+        tracestate: None,
     };
 
     let out = Command::new(BOOTSTRAP_BIN)
@@ -702,6 +731,8 @@ fn rejects_symlinks_in_intermediate_cue_gen_directories() {
             event: "push".to_owned(),
             registry: None,
             deadline_secs: None,
+            traceparent: None,
+            tracestate: None,
         };
 
         let out = Command::new(BOOTSTRAP_BIN)
@@ -760,6 +791,8 @@ fn enforces_privilege_drop_validation_and_root_control_dir_fail_closed() {
         event: "manual".to_owned(),
         registry: None,
         deadline_secs: None,
+        traceparent: None,
+        tracestate: None,
     };
 
     // runner_uid == 0 must be rejected.
@@ -837,6 +870,8 @@ fn enforces_cuenv_execution_timeout_and_bounds_infinite_pipe_output() {
         event: "push".to_owned(),
         registry: None,
         deadline_secs: Some(1),
+        traceparent: None,
+        tracestate: None,
     };
 
     let started = std::time::Instant::now();
@@ -951,6 +986,8 @@ printf '{{"ok":true}}' >&"$RFD"
             grant: String::new(),
         }),
         deadline_secs: None,
+        traceparent: None,
+        tracestate: None,
     };
     let spec_b64 = STANDARD.encode(serde_json::to_vec(&spec).expect("json"));
     assert!(!spec_b64.contains("tartan_ci_"));
@@ -1056,6 +1093,8 @@ exit 0
         event: "manual".to_owned(),
         registry: None,
         deadline_secs: None,
+        traceparent: None,
+        tracestate: None,
     };
 
     let started = std::time::Instant::now();

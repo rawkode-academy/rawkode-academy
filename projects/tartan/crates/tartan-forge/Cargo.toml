@@ -39,6 +39,7 @@ tartan-atproto.workspace = true
 tartan-config.workspace = true
 tartan-extensions.workspace = true
 tartan-identity-api = { workspace = true, features = ["rivetkit"] }
+tartan-telemetry.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

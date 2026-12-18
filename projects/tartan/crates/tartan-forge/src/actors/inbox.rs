@@ -417,44 +417,47 @@ async fn receive(tx: &SqliteTransaction, event: &Envelope) -> Result<()> {
 
 impl Handler<Deliver> for Inbox {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Deliver) -> Result<()> {
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let current = tx
-                        .execute(
-                            "SELECT seq FROM cursors WHERE source = ?",
-                            Some(vec![param_text(action.source.as_str())]),
+        crate::actors::trace_actor_rpc("inbox", Deliver::NAME, async move {
+            ctx.sql()
+                .transaction(
+                    move |tx| async move {
+                        let current = tx
+                            .execute(
+                                "SELECT seq FROM cursors WHERE source = ?",
+                                Some(vec![param_text(action.source.as_str())]),
+                            )
+                            .await?;
+                        let cursor = match current.rows.first() {
+                            Some(row) => u64::try_from(integer(row, 0)?)?,
+                            None => 0,
+                        };
+                        let mut filed_any = false;
+                        for event in action.events.iter().filter(|event| event.seq > cursor) {
+                            receive(&tx, event).await?;
+                            filed_any = true;
+                        }
+                        tx.execute(
+                            "INSERT INTO cursors (source, seq) VALUES (?, ?)
+                             ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                            Some(vec![
+                                param_text(action.source.as_str()),
+                                param_integer(i64::try_from(action.through)?),
+                            ]),
                         )
                         .await?;
-                    let cursor = match current.rows.first() {
-                        Some(row) => u64::try_from(integer(row, 0)?)?,
-                        None => 0,
-                    };
-                    let mut filed_any = false;
-                    for event in action.events.iter().filter(|event| event.seq > cursor) {
-                        receive(&tx, event).await?;
-                        filed_any = true;
-                    }
-                    tx.execute(
-                        "INSERT INTO cursors (source, seq) VALUES (?, ?)
-                         ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-                        Some(vec![
-                            param_text(action.source.as_str()),
-                            param_integer(i64::try_from(action.through)?),
-                        ]),
-                    )
-                    .await?;
-                    if filed_any {
-                        prune_retention(&tx).await?;
-                    }
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("inbox_deliver"),
-                    timeout: None,
-                },
-            )
-            .await
+                        if filed_any {
+                            prune_retention(&tx).await?;
+                        }
+                        Ok(())
+                    },
+                    SqliteTransactionOptions {
+                        name: Some("inbox_deliver"),
+                        timeout: None,
+                    },
+                )
+                .await
+        })
+        .await
     }
 }
 
@@ -614,6 +617,8 @@ mod tests {
             kind: kind.to_owned(),
             at_ms: 0,
             data,
+            traceparent: None,
+            tracestate: None,
         }
     }
 

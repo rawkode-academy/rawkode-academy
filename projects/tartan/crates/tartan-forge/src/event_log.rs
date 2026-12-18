@@ -4,7 +4,9 @@ use rivetkit::{ColumnValue, SqliteDb, SqliteTransaction};
 use serde::{Deserialize, Serialize};
 
 use crate::Envelope;
-use crate::sql::{integer, now_ms, param_integer, param_text, text};
+use crate::sql::{
+    integer, now_ms, optional_text, param_integer, param_optional_text, param_text, text,
+};
 
 /// The tables every event source keeps: its log, and how far each subscriber has been sent.
 pub(crate) const EVENT_LOG_SCHEMA: &str = "
@@ -13,7 +15,9 @@ pub(crate) const EVENT_LOG_SCHEMA: &str = "
         id TEXT NOT NULL UNIQUE,
         type TEXT NOT NULL,
         at_ms INTEGER NOT NULL,
-        data TEXT NOT NULL
+        data TEXT NOT NULL,
+        traceparent TEXT,
+        tracestate TEXT
     );
     CREATE TABLE IF NOT EXISTS _tartan_deliveries (
         subscriber TEXT PRIMARY KEY,
@@ -72,14 +76,18 @@ pub(crate) async fn append(
 ) -> Result<Envelope> {
     let id = ulid::Ulid::new().to_string().to_lowercase();
     let at_ms = now_ms();
+    let (traceparent, tracestate) = tartan_telemetry::current_trace_headers();
     let result = transaction
         .execute(
-            "INSERT INTO _tartan_events (id, type, at_ms, data) VALUES (?, ?, ?, ?) RETURNING seq",
+            "INSERT INTO _tartan_events (id, type, at_ms, data, traceparent, tracestate)
+             VALUES (?, ?, ?, ?, ?, ?) RETURNING seq",
             Some(vec![
                 param_text(id.clone()),
                 param_text(kind),
                 param_integer(at_ms),
                 param_text(data.to_string()),
+                param_optional_text(traceparent.clone()),
+                param_optional_text(tracestate.clone()),
             ]),
         )
         .await?;
@@ -94,6 +102,8 @@ pub(crate) async fn append(
         kind: kind.to_owned(),
         at_ms,
         data,
+        traceparent,
+        tracestate,
     })
 }
 
@@ -111,7 +121,7 @@ pub(crate) async fn read_recent(
     };
     let result = db
         .query(
-            "SELECT seq, id, type, at_ms, data FROM _tartan_events WHERE seq < ?
+            "SELECT seq, id, type, at_ms, data, traceparent, tracestate FROM _tartan_events WHERE seq < ?
              ORDER BY seq DESC LIMIT ?",
             Some(vec![param_integer(before), param_integer(i64::from(limit))]),
         )
@@ -129,7 +139,7 @@ pub(crate) async fn read(
     let limit = limit.clamp(1, READ_LIMIT);
     let result = db
         .query(
-            "SELECT seq, id, type, at_ms, data FROM _tartan_events WHERE seq > ? ORDER BY seq LIMIT ?",
+            "SELECT seq, id, type, at_ms, data, traceparent, tracestate FROM _tartan_events WHERE seq > ? ORDER BY seq LIMIT ?",
             Some(vec![
                 param_integer(i64::try_from(after)?),
                 param_integer(i64::from(limit)),
@@ -146,7 +156,22 @@ fn envelopes(rows: &[Vec<ColumnValue>], source: &str) -> Result<Vec<Envelope>> {
         let id = text(row, 1)?;
         let kind = text(row, 2)?;
         let data = text(row, 4)?;
-        bytes += id.len() + kind.len() + source.len() + data.len();
+        let traceparent = if row.len() > 5 {
+            optional_text(row, 5)?
+        } else {
+            None
+        };
+        let tracestate = if row.len() > 6 {
+            optional_text(row, 6)?
+        } else {
+            None
+        };
+        bytes += id.len()
+            + kind.len()
+            + source.len()
+            + data.len()
+            + traceparent.as_ref().map_or(0, String::len)
+            + tracestate.as_ref().map_or(0, String::len);
         if bytes > READ_BYTES && !envelopes.is_empty() {
             break;
         }
@@ -157,6 +182,8 @@ fn envelopes(rows: &[Vec<ColumnValue>], source: &str) -> Result<Vec<Envelope>> {
             at_ms: integer(row, 3)?,
             data: serde_json::from_str(&data)?,
             source: source.to_owned(),
+            traceparent,
+            tracestate,
         });
     }
     Ok(envelopes)

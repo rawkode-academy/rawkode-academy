@@ -63,6 +63,7 @@ enum Verdict {
 }
 
 /// Git's (or Jujutsu's) verify call: returns the exit code.
+#[tracing::instrument(skip(ctx), fields(status_fd))]
 pub async fn git_verify(ctx: &Ctx, status_fd: i32, file: &str) -> i32 {
     let status = StatusWriter::new(status_fd);
     let Some(payload) = read_payload() else {
@@ -196,6 +197,7 @@ fn trusted_signers(ctx: &Ctx) -> Vec<String> {
         .collect()
 }
 
+#[tracing::instrument(skip(ctx, signature, payload), fields(payload_bytes = payload.len()))]
 async fn verify(ctx: &Ctx, signature: &[u8], payload: &[u8]) -> Verdict {
     let block = match classify(signature, ctx.mode) {
         SignatureClass::Tartan(block) => block,
@@ -238,6 +240,7 @@ async fn verify(ctx: &Ctx, signature: &[u8], payload: &[u8]) -> Verdict {
     verdict
 }
 
+#[tracing::instrument(skip(ctx, block, payload), fields(did = %block.did, rkey = %block.rkey))]
 async fn prove(ctx: &Ctx, block: &SignatureBlock, payload: &[u8]) -> Verdict {
     let did = block.did.as_str().to_owned();
     let error = |reason: String| Verdict::Error {

@@ -158,6 +158,7 @@ impl ConfigError {
 
 /// Evaluates `files`, a repository's configuration package and what it imports. A root with no
 /// `package tartan` file is the empty configuration, which installs nothing.
+#[tracing::instrument(skip(files))]
 pub async fn evaluate(files: ConfigFiles) -> Result<Config, ConfigError> {
     if !files.has_root_package(PACKAGE) {
         return Ok(Config::default());
@@ -176,7 +177,7 @@ pub async fn evaluate(files: ConfigFiles) -> Result<Config, ConfigError> {
              evaluates ({LANGUAGE_VERSION})"
         )));
     }
-    tokio::task::spawn_blocking(move || evaluate_blocking(&files))
+    tartan_telemetry::spawn_blocking_instrumented(move || evaluate_blocking(&files))
         .await
         .map_err(|error| ConfigError::Evaluator(error.to_string()))?
 }
@@ -219,6 +220,7 @@ pub(crate) fn classify(message: String) -> ConfigError {
 }
 
 /// Export one concrete package, preserving CUE paths in configuration errors.
+#[tracing::instrument(skip(dir), fields(package))]
 pub(crate) fn evaluate_module_package(dir: &Path, package: &str) -> Result<Value, String> {
     let output = evaluate_dir(dir, package)?;
     let json = rscue_export::export_json(&output.value).map_err(|error| {
@@ -236,6 +238,7 @@ pub(crate) fn evaluate_module_package(dir: &Path, package: &str) -> Result<Value
 /// cannot pin worker threads indefinitely.
 pub const EVAL_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[tracing::instrument(skip(dir), fields(package))]
 fn evaluate_dir(dir: &Path, package: &str) -> Result<rscue_evaluator::EvalOutput, String> {
     evaluate_dir_with_timeout(dir, package, EVAL_TIMEOUT)
 }

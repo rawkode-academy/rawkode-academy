@@ -26,6 +26,8 @@
 //! | `TARTAN_SECRETS_KEY` | optional: 32 bytes, base64, sealing the secrets the forge keeps in the object store, such as push mirrors' SSH keys |
 //! | `TARTAN_MIRROR_INTERVAL_SECS` | optional: how often every repository's mirrors are caught up, default 600 |
 //! | `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE`, `RIVET_POOL` | the Rivet engine and the pool this process serves |
+//! | `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` | optional OpenTelemetry service identity and OTLP exporter configuration |
+//! | `TARTAN_LOG_FORMAT` | optional log format (`pretty` or `json`) |
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -52,9 +54,10 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let mut telemetry = tartan_telemetry::init(
+        tartan_telemetry::TelemetryConfig::from_env("tartan-gateway")
+            .with_service_version(env!("CARGO_PKG_VERSION")),
+    )?;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     tartan::settings::refuse_arguments(&args).map_err(refuse)?;
@@ -319,7 +322,7 @@ async fn main() -> Result<()> {
 
     // The registry serves what it already holds while the sync copies what is missing.
     // Repositories apply their configurations once the sync has finished.
-    let sync_task = tokio::spawn({
+    let sync_task = tartan_telemetry::spawn_instrumented({
         let shutdown = shutdown.clone();
         async move {
             let targets = SyncTargets {
@@ -368,6 +371,7 @@ async fn main() -> Result<()> {
         let _ = sweeper.await;
     }
     actors.await.context("actor host task")??;
+    telemetry.shutdown();
     Ok(())
 }
 
@@ -448,7 +452,7 @@ fn log_owners(
             }
         })
         .collect();
-    tokio::spawn(async move {
+    tartan_telemetry::spawn_instrumented(async move {
         for owner in owners {
             let handle = match tartan_atproto::did::Did::parse(&owner, resolver.mode()) {
                 Ok(did) => match resolver.resolve_did(&did).await {

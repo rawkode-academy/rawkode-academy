@@ -14,6 +14,7 @@
  */
 
 import { isAccountId } from "./account-id.ts";
+import { startRequestSpan } from "./telemetry.ts";
 import type { ActivityPage } from "./activity.ts";
 import type { MarkReadResult, NotificationPage } from "./notifications.ts";
 import type { Blob, CommitDetail, Conflicts, CommitPage, RefPage, Refs, Resolved, Revisions, SearchResult, TreeListing } from "./code.ts";
@@ -209,6 +210,7 @@ export const createClient = (options: ClientOptions) => {
 		const maxAttempts = method === "GET" ? maxGetRetries + 1 : 1;
 		for (let attempt = 0; attempt < maxAttempts; attempt++) {
 			const headers: Record<string, string> = { accept: "application/json" };
+			const span = startRequestSpan(method, path, headers);
 			const deadline = AbortSignal.timeout(timeoutMs);
 			const combinedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 			const init: RequestInit = {
@@ -225,6 +227,7 @@ export const createClient = (options: ClientOptions) => {
 			try {
 				response = await doFetch(`${baseUrl}${path}`, init);
 			} catch (cause) {
+				span.end({ error: cause instanceof Error ? cause.message : "network error" });
 				if (deadline.aborted && !signal?.aborted) {
 					if (timeoutMessage) throw new Error(timeoutMessage);
 					throw new ApiError(0, null, TIMEOUT_MESSAGE, method, path);
@@ -250,8 +253,12 @@ export const createClient = (options: ClientOptions) => {
 			// A page instead of JSON is not the gateway answering: a proxy's error page, or a static
 			// host's fallback when no gateway is behind it. Its markup is never shown.
 			const page = parsed === undefined && looksLikeHtml(response, text);
-			if (response.ok && page) throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
+			if (response.ok && page) {
+				span.end({ status: 0, error: UNREACHABLE_MESSAGE });
+				throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
+			}
 			if (!response.ok) {
+				span.end({ status: response.status });
 				const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
 				const transientStatus = response.status === 502 || response.status === 503 || response.status === 504;
 				const retryable429 = response.status === 429 &&
@@ -279,11 +286,14 @@ export const createClient = (options: ClientOptions) => {
 				throw new ApiError(response.status, problem, message, method, path, retryAfter);
 			}
 			if (response.status === 204 || text.trim().length === 0) {
+				span.end({ status: response.status });
 				return undefined as T;
 			}
 			if (parsed === undefined) {
+				span.end({ status: 0, error: INVALID_RESPONSE_MESSAGE });
 				throw new ApiError(0, null, INVALID_RESPONSE_MESSAGE, method, path);
 			}
+			span.end({ status: response.status });
 			return parsed as T;
 		}
 		throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);

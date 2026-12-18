@@ -13,7 +13,9 @@ clap.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
+tartan-telemetry.workspace = true
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "signal", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

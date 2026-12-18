@@ -705,6 +705,19 @@ impl Handler<CreateChild> for Group {
         ctx: Ctx<Self>,
         action: CreateChild,
     ) -> Result<CreateChildReply> {
+        crate::actors::trace_actor_rpc("group", CreateChild::NAME, async move {
+            self.handle_create_child(ctx, action).await
+        })
+        .await
+    }
+}
+
+impl Group {
+    async fn handle_create_child(
+        &self,
+        ctx: Ctx<Self>,
+        action: CreateChild,
+    ) -> Result<CreateChildReply> {
         let (_, own) = self.identity(&ctx).await?;
         let Ok(path) = own.child(&action.slug) else {
             return Ok(CreateChildReply::PathTooLong);
