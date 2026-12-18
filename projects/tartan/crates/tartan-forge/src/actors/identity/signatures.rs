@@ -5,6 +5,7 @@
 //! A revoked row is never un-revoked: nothing in this module clears `revoked_at`, and nothing
 //! deletes a `signature_records` row.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -28,7 +29,8 @@ use crate::event_log::append;
 use crate::proof_cache::proof_cache;
 use crate::services::services;
 use crate::sql::{
-    integer, now_ms, optional_integer, optional_text, param_integer, param_text, text,
+    SQL_VAR_CHUNK, integer, now_ms, optional_integer, optional_text, param_integer, param_text,
+    placeholders, text,
 };
 
 /// The longest record CID accepted from a withdrawal (a CIDv1 in base32 is 59 characters).
@@ -483,6 +485,16 @@ impl Handler<RecordSignature> for Identity {
             "the record key {:?} is not a TID",
             action.rkey
         );
+        anyhow::ensure!(
+            action.cid.len() <= MAX_CID_CHARS && cid::Cid::try_from(action.cid.as_str()).is_ok(),
+            "the record CID {:?} is not a valid CID",
+            action.cid
+        );
+        anyhow::ensure!(
+            Tid::parse(&action.rev).is_ok(),
+            "the repository revision {:?} is not a TID",
+            action.rev
+        );
         let now = now_ms();
         let RecordSignature {
             did,
@@ -562,34 +574,78 @@ impl Handler<SignerStanding> for Identity {
             action.pairs.len() <= MAX_STANDING_PAIRS,
             "at most {MAX_STANDING_PAIRS} pairs per call"
         );
+        if action.pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Batch-fetch person statuses by unique DID.
+        let mut unique_dids: Vec<&str> = Vec::with_capacity(action.pairs.len());
+        let mut seen_dids = HashSet::with_capacity(action.pairs.len());
+        let mut unique_pairs: Vec<(&str, &str)> = Vec::with_capacity(action.pairs.len());
+        let mut seen_pairs = HashSet::with_capacity(action.pairs.len());
+        for pair in &action.pairs {
+            if seen_dids.insert(pair.did.as_str()) {
+                unique_dids.push(pair.did.as_str());
+            }
+            if seen_pairs.insert((pair.did.as_str(), pair.rkey.as_str())) {
+                unique_pairs.push((pair.did.as_str(), pair.rkey.as_str()));
+            }
+        }
+        let mut statuses: HashMap<String, String> = HashMap::with_capacity(unique_dids.len());
+        for chunk in unique_dids.chunks(SQL_VAR_CHUNK) {
+            let marks = placeholders(chunk.len());
+            let params: Vec<_> = chunk.iter().map(|did| param_text(*did)).collect();
+            let rows = ctx
+                .sql()
+                .query(
+                    &format!("SELECT did, status FROM people WHERE did IN ({marks})"),
+                    Some(params),
+                )
+                .await?;
+            for row in &rows.rows {
+                statuses.insert(text(row, 0)?, text(row, 1)?);
+            }
+        }
+        // Batch-fetch signature revocation rows by unique (did, rkey) pairs.
+        let mut records: HashMap<(String, String), (Option<i64>, Option<String>)> =
+            HashMap::with_capacity(unique_pairs.len());
+        let pair_chunk_size = (SQL_VAR_CHUNK / 2).max(1);
+        for chunk in unique_pairs.chunks(pair_chunk_size) {
+            let tuple_marks = (0..chunk.len())
+                .map(|_| "(?, ?)")
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut params = Vec::with_capacity(chunk.len() * 2);
+            for (did, rkey) in chunk {
+                params.push(param_text(*did));
+                params.push(param_text(*rkey));
+            }
+            let rows = ctx
+                .sql()
+                .query(
+                    &format!(
+                        "SELECT did, rkey, revoked_at, revoked_reason FROM signature_records
+                         WHERE (did, rkey) IN (VALUES {tuple_marks})"
+                    ),
+                    Some(params),
+                )
+                .await?;
+            for row in &rows.rows {
+                records.insert(
+                    (text(row, 0)?, text(row, 1)?),
+                    (optional_integer(row, 2)?, optional_text(row, 3)?),
+                );
+            }
+        }
         let mut standing = Vec::with_capacity(action.pairs.len());
         for pair in &action.pairs {
-            let record = ctx
-                .sql()
-                .query(
-                    "SELECT revoked_at, revoked_reason FROM signature_records
-                     WHERE did = ? AND rkey = ?",
-                    Some(vec![
-                        param_text(pair.did.as_str()),
-                        param_text(pair.rkey.as_str()),
-                    ]),
-                )
-                .await?;
-            let (revoked_at, revoked_reason) = match record.rows.first() {
-                Some(row) => (optional_integer(row, 0)?, optional_text(row, 1)?),
-                None => (None, None),
-            };
-            let person = ctx
-                .sql()
-                .query(
-                    "SELECT status FROM people WHERE did = ?",
-                    Some(vec![param_text(pair.did.as_str())]),
-                )
-                .await?;
-            let status = match person.rows.first() {
-                Some(row) => text(row, 0)?,
-                None => "active".to_owned(),
-            };
+            let (revoked_at, revoked_reason) = records
+                .get(&(pair.did.clone(), pair.rkey.clone()))
+                .cloned()
+                .unwrap_or((None, None));
+            let status = statuses
+                .get(&pair.did)
+                .cloned()
+                .unwrap_or_else(|| "active".to_owned());
             standing.push(Standing {
                 revoked_at,
                 revoked_reason: revoked_reason.as_deref().and_then(RevokedReason::parse),

@@ -13,6 +13,7 @@
 //! (`ref.updated`'s `pusher`); pushes made with the Git host's own token concern no one. A
 //! person is never notified of their own action (an event whose data's `actor` is them).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -25,7 +26,10 @@ use serde_json::Value;
 use crate::Envelope;
 use crate::actors::apply_schema;
 use crate::actors::subscriber::Deliver;
-use crate::sql::{integer, param_integer, param_optional_text, param_text, text};
+use crate::sql::{
+    SQL_VAR_CHUNK, integer, param_integer, param_optional_text, param_text, placeholders, run_tx,
+    text,
+};
 
 /// The inbox actor.
 #[derive(Debug)]
@@ -69,6 +73,10 @@ const SCHEMA: &str = "
 const PAGE_MAX: u32 = 100;
 /// The most recipients an event's `notify` names that are filed.
 pub(super) const NOTIFY_MAX: usize = 50;
+/// Maximum retained notification rows before oldest rows are pruned.
+const MAX_NOTIFICATIONS: i64 = 50_000;
+/// Maximum retained push attribution rows before oldest rows are pruned.
+const MAX_PUSHES: i64 = 50_000;
 
 /// Why a notification was filed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,9 +282,33 @@ impl Actor for Inbox {
     }
 }
 
-/// `?, ?, …` for `n` parameters.
-fn placeholders(n: usize) -> String {
-    vec!["?"; n].join(", ")
+fn dedup_strings(items: &[String]) -> Vec<&str> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.as_str()) {
+            out.push(item.as_str());
+        }
+    }
+    out
+}
+
+async fn prune_retention(tx: &SqliteTransaction) -> Result<()> {
+    tx.execute(
+        "DELETE FROM notifications WHERE n <= (
+             SELECT n FROM notifications ORDER BY n DESC LIMIT 1 OFFSET ?
+         )",
+        Some(vec![param_integer(MAX_NOTIFICATIONS)]),
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM pushes WHERE rowid <= (
+             SELECT rowid FROM pushes ORDER BY rowid DESC LIMIT 1 OFFSET ?
+         )",
+        Some(vec![param_integer(MAX_PUSHES)]),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn file(
@@ -398,8 +430,10 @@ impl Handler<Deliver> for Inbox {
                         Some(row) => u64::try_from(integer(row, 0)?)?,
                         None => 0,
                     };
+                    let mut filed_any = false;
                     for event in action.events.iter().filter(|event| event.seq > cursor) {
                         receive(&tx, event).await?;
+                        filed_any = true;
                     }
                     tx.execute(
                         "INSERT INTO cursors (source, seq) VALUES (?, ?)
@@ -410,6 +444,9 @@ impl Handler<Deliver> for Inbox {
                         ]),
                     )
                     .await?;
+                    if filed_any {
+                        prune_retention(&tx).await?;
+                    }
                     Ok(())
                 },
                 SqliteTransactionOptions {
@@ -427,7 +464,8 @@ impl Handler<ListNotifications> for Inbox {
         ctx: Ctx<Self>,
         action: ListNotifications,
     ) -> Result<Vec<Notification>> {
-        if action.recipients.is_empty() {
+        let recipients = dedup_strings(&action.recipients);
+        if recipients.is_empty() {
             return Ok(Vec::new());
         }
         let before = match action.before {
@@ -435,26 +473,22 @@ impl Handler<ListNotifications> for Inbox {
             None => i64::MAX,
         };
         let limit = action.limit.clamp(1, PAGE_MAX);
-        let mut params: Vec<_> = action
-            .recipients
-            .iter()
-            .map(|r| param_text(r.as_str()))
-            .collect();
-        params.push(param_integer(before));
-        params.push(param_integer(i64::from(limit)));
         let unread = if action.unread { "AND read = 0" } else { "" };
-        let sql = format!(
-            "SELECT n, recipient, source, seq, type, at_ms, data, reason, repo_path, read
-             FROM notifications WHERE recipient IN ({}) AND n < ? {unread}
-             ORDER BY n DESC LIMIT ?",
-            placeholders(action.recipients.len())
-        );
-        let result = ctx.sql().query(&sql, Some(params)).await?;
-        result
-            .rows
-            .iter()
-            .map(|row| {
-                Ok(Notification {
+        let chunk_size = SQL_VAR_CHUNK.saturating_sub(2).max(1);
+        let mut collected = Vec::new();
+        for chunk in recipients.chunks(chunk_size) {
+            let mut params: Vec<_> = chunk.iter().map(|r| param_text(*r)).collect();
+            params.push(param_integer(before));
+            params.push(param_integer(i64::from(limit)));
+            let sql = format!(
+                "SELECT n, recipient, source, seq, type, at_ms, data, reason, repo_path, read
+                 FROM notifications WHERE recipient IN ({}) AND n < ? {unread}
+                 ORDER BY n DESC LIMIT ?",
+                placeholders(chunk.len())
+            );
+            let result = ctx.sql().query(&sql, Some(params)).await?;
+            for row in &result.rows {
+                collected.push(Notification {
                     n: u64::try_from(integer(row, 0)?)?,
                     recipient: text(row, 1)?,
                     source: text(row, 2)?,
@@ -465,59 +499,105 @@ impl Handler<ListNotifications> for Inbox {
                     reason: text(row, 7)?,
                     repo_path: text(row, 8).ok(),
                     read: integer(row, 9)? != 0,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        if recipients.len() > chunk_size {
+            collected.sort_by_key(|a| std::cmp::Reverse(a.n));
+            collected.truncate(limit as usize);
+        }
+        Ok(collected)
     }
 }
 
 impl Handler<UnreadCount> for Inbox {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: UnreadCount) -> Result<u64> {
-        if action.recipients.is_empty() {
+        let recipients = dedup_strings(&action.recipients);
+        if recipients.is_empty() {
             return Ok(0);
         }
-        let params: Vec<_> = action
-            .recipients
-            .iter()
-            .map(|r| param_text(r.as_str()))
-            .collect();
-        let sql = format!(
-            "SELECT COUNT(*) FROM notifications WHERE recipient IN ({}) AND read = 0",
-            placeholders(action.recipients.len())
-        );
-        let result = ctx.sql().query(&sql, Some(params)).await?;
-        match result.rows.first() {
-            Some(row) => Ok(u64::try_from(integer(row, 0)?)?),
-            None => Ok(0),
+        let mut total = 0_u64;
+        for chunk in recipients.chunks(SQL_VAR_CHUNK) {
+            let params: Vec<_> = chunk.iter().map(|r| param_text(*r)).collect();
+            let sql = format!(
+                "SELECT COUNT(*) FROM notifications WHERE recipient IN ({}) AND read = 0",
+                placeholders(chunk.len())
+            );
+            let result = ctx.sql().query(&sql, Some(params)).await?;
+            if let Some(row) = result.rows.first() {
+                total = total.saturating_add(u64::try_from(integer(row, 0)?)?);
+            }
         }
+        Ok(total)
     }
 }
 
 impl Handler<MarkRead> for Inbox {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: MarkRead) -> Result<u64> {
-        if action.recipients.is_empty() {
+        let recipients: Vec<String> = dedup_strings(&action.recipients)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if recipients.is_empty() {
             return Ok(0);
         }
-        let mut params: Vec<_> = action
-            .recipients
-            .iter()
-            .map(|r| param_text(r.as_str()))
-            .collect();
-        let mut sql = format!(
-            "UPDATE notifications SET read = 1 WHERE read = 0 AND recipient IN ({})",
-            placeholders(action.recipients.len())
-        );
-        if let Some(ns) = &action.ns {
-            if ns.is_empty() {
-                return Ok(0);
+        let ns: Option<Vec<i64>> = match action.ns {
+            None => None,
+            Some(list) if list.is_empty() => return Ok(0),
+            Some(list) => {
+                let mut seen = HashSet::with_capacity(list.len());
+                let mut out = Vec::with_capacity(list.len());
+                for n in list {
+                    let n = i64::try_from(n)?;
+                    if seen.insert(n) {
+                        out.push(n);
+                    }
+                }
+                Some(out)
             }
-            sql.push_str(&format!(" AND n IN ({})", placeholders(ns.len())));
-            for n in ns {
-                params.push(param_integer(i64::try_from(*n)?));
+        };
+        run_tx(ctx.sql(), "inbox_mark_read", move |tx| async move {
+            let mut changed = 0_u64;
+            match ns {
+                None => {
+                    for r_chunk in recipients.chunks(SQL_VAR_CHUNK) {
+                        let params: Vec<_> =
+                            r_chunk.iter().map(|r| param_text(r.as_str())).collect();
+                        let sql = format!(
+                            "UPDATE notifications SET read = 1 WHERE read = 0 AND recipient IN ({})",
+                            placeholders(r_chunk.len())
+                        );
+                        let res = tx.execute(&sql, Some(params)).await?;
+                        changed = changed.saturating_add(u64::try_from(res.changes)?);
+                    }
+                }
+                Some(ns) => {
+                    let r_cap = (SQL_VAR_CHUNK / 2).max(1);
+                    for r_chunk in recipients.chunks(r_cap) {
+                        let n_cap = SQL_VAR_CHUNK.saturating_sub(r_chunk.len()).max(1);
+                        for n_chunk in ns.chunks(n_cap) {
+                            let mut params = Vec::with_capacity(r_chunk.len() + n_chunk.len());
+                            for r in r_chunk {
+                                params.push(param_text(r.as_str()));
+                            }
+                            for n in n_chunk {
+                                params.push(param_integer(*n));
+                            }
+                            let sql = format!(
+                                "UPDATE notifications SET read = 1
+                                 WHERE read = 0 AND recipient IN ({}) AND n IN ({})",
+                                placeholders(r_chunk.len()),
+                                placeholders(n_chunk.len())
+                            );
+                            let res = tx.execute(&sql, Some(params)).await?;
+                            changed = changed.saturating_add(u64::try_from(res.changes)?);
+                        }
+                    }
+                }
             }
-        }
-        let result = ctx.sql().execute(&sql, Some(params)).await?;
-        Ok(u64::try_from(result.changes)?)
+            Ok(changed)
+        })
+        .await
     }
 }
 

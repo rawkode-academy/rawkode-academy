@@ -69,14 +69,46 @@ pub(crate) async fn destroy_quietly<A>(
     }
 }
 
-/// Runs each `;`-separated statement of `schema`.
+/// Runs each `;`-separated statement of `schema` atomically inside a single transaction so a
+/// partial failure never leaves half-created tables or indexes behind.
 pub(crate) async fn apply_schema(db: &SqliteDb, schema: &str) -> Result<()> {
-    for statement in schema.split(';') {
-        if !statement.trim().is_empty() {
-            db.exec(statement).await?;
-        }
+    let statements: Vec<String> = schema
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if statements.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    crate::sql::run_tx(db, "apply_schema", move |tx| async move {
+        for statement in &statements {
+            tx.execute(statement, None).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Whether `name` is a safe ASCII SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_sql_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether `declaration` is a safe column type/default clause for `ALTER TABLE ... ADD COLUMN`.
+fn is_safe_column_declaration(declaration: &str) -> bool {
+    let trimmed = declaration.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains(';')
+        && !trimmed.contains("--")
+        && !trimmed.contains("/*")
+        && !trimmed.contains("*/")
+        && !trimmed.chars().any(char::is_control)
 }
 
 /// Adds column `column` (`declaration` as `ALTER TABLE … ADD COLUMN` takes it) to `table` when
@@ -87,23 +119,42 @@ pub(crate) async fn add_column(
     column: &str,
     declaration: &str,
 ) -> Result<()> {
-    let columns = db
-        .query(format!("PRAGMA table_info({table})"), None)
-        .await?;
-    if columns.rows.is_empty() {
-        return Ok(());
-    }
-    let present = columns
-        .rows
-        .iter()
-        .any(|row| crate::sql::text(row, 1).is_ok_and(|name| name == column));
-    if !present {
-        db.exec(&format!(
-            "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
-        ))
-        .await?;
-    }
-    Ok(())
+    anyhow::ensure!(
+        is_sql_identifier(table),
+        "invalid SQL table identifier {table:?}"
+    );
+    anyhow::ensure!(
+        is_sql_identifier(column),
+        "invalid SQL column identifier {column:?}"
+    );
+    anyhow::ensure!(
+        is_safe_column_declaration(declaration),
+        "invalid SQL column declaration {declaration:?}"
+    );
+    let table = table.to_owned();
+    let column = column.to_owned();
+    let declaration = declaration.to_owned();
+    crate::sql::run_tx(db, "add_column", move |tx| async move {
+        let columns = tx
+            .execute(&format!("PRAGMA table_info(\"{table}\")"), None)
+            .await?;
+        if columns.rows.is_empty() {
+            return Ok(());
+        }
+        let present = columns
+            .rows
+            .iter()
+            .any(|row| crate::sql::text(row, 1).is_ok_and(|name| name == column));
+        if !present {
+            tx.execute(
+                &format!("ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {declaration}"),
+                None,
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Whether the actor's database has a table named `name`.
@@ -136,5 +187,26 @@ pub(crate) fn key_id(key: &rivetkit::ActorKey) -> Result<String> {
         other => Err(anyhow::anyhow!(
             "expected a string actor key, got {other:?}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_safe_column_declaration, is_sql_identifier};
+
+    #[test]
+    fn validates_sql_identifiers_and_declarations() {
+        assert!(is_sql_identifier("projects"));
+        assert!(is_sql_identifier("_tartan_events"));
+        assert!(!is_sql_identifier(""));
+        assert!(!is_sql_identifier("1table"));
+        assert!(!is_sql_identifier("projects; DROP TABLE x"));
+        assert!(!is_sql_identifier("a\"b"));
+
+        assert!(is_safe_column_declaration("TEXT NOT NULL DEFAULT ''"));
+        assert!(!is_safe_column_declaration(""));
+        assert!(!is_safe_column_declaration("TEXT; DROP TABLE projects"));
+        assert!(!is_safe_column_declaration("TEXT -- comment"));
+        assert!(!is_safe_column_declaration("TEXT /* block */"));
     }
 }

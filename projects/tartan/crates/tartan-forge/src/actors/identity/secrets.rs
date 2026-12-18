@@ -29,9 +29,17 @@ pub(crate) fn s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-/// Compares two byte strings in time that depends only on their lengths.
+/// Compares two byte strings in constant time (relative to their length) using `black_box`
+/// barriers so LLVM cannot optimize the loop into a short-circuiting comparison.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0_u8, |diff, (x, y)| diff | (x ^ y)) == 0
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff = std::hint::black_box(diff | (std::hint::black_box(x) ^ std::hint::black_box(y)));
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// Whether `value` is made only of base64url characters.

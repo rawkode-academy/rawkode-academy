@@ -577,6 +577,31 @@ impl Repo {
         Ok(out)
     }
 
+    /// Which OIDs among `candidates` already have a stored result, queried in bounded chunks so
+    /// we never load the entire repository's `object_signatures` table into memory.
+    async fn stored_oids_among(
+        &self,
+        ctx: &Ctx<Self>,
+        candidates: &[String],
+    ) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        for chunk in candidates.chunks(400) {
+            let marks = crate::sql::placeholders(chunk.len());
+            let params: Vec<BindParam> = chunk.iter().map(|oid| param_text(oid.as_str())).collect();
+            let result = ctx
+                .sql()
+                .query(
+                    &format!("SELECT oid FROM object_signatures WHERE oid IN ({marks})"),
+                    Some(params),
+                )
+                .await?;
+            for row in &result.rows {
+                out.insert(text(row, 0)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// One attempt at one queued row (design D8, *Bounded attempts*).
     async fn attempt(
         self: &Arc<Self>,
@@ -590,25 +615,55 @@ impl Repo {
         let node = self.node(ctx).await?;
         let hidden: Vec<String> = row.old.iter().cloned().collect();
         let host = services()?.git_host.clone();
-        // Results already stored are reused, not read again.
-        let known: HashSet<String> = ctx
-            .sql()
-            .query("SELECT oid FROM object_signatures", None)
-            .await?
-            .rows
-            .iter()
-            .map(|r| text(r, 0))
-            .collect::<Result<_>>()?;
-        let walked = host
+        // List candidate OIDs first without reading raw payloads, then check SQLite only for
+        // those candidates (avoiding loading every verified OID in the repository into RAM).
+        let listed_only = host
             .read_new_objects(
                 &node.git_owner,
                 &node.git_name,
                 &row.new,
                 &hidden,
                 WALK_LIMIT,
-                &move |oid| known.contains(oid),
+                &|_| true,
             )
             .await;
+        let walked = match listed_only {
+            Ok(mut walk) => {
+                let candidates: Vec<String> =
+                    walk.listed.iter().map(|(oid, _)| oid.clone()).collect();
+                let known = self.stored_oids_among(ctx, &candidates).await?;
+                let wanted: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|oid| !known.contains(oid))
+                    .collect();
+                if wanted.is_empty() {
+                    Ok(walk)
+                } else {
+                    match host
+                        .read_objects(&node.git_owner, &node.git_name, &wanted)
+                        .await
+                    {
+                        Ok(Some(raw)) => {
+                            walk.raw = raw;
+                            Ok(walk)
+                        }
+                        Ok(None) => {
+                            host.read_new_objects(
+                                &node.git_owner,
+                                &node.git_name,
+                                &row.new,
+                                &hidden,
+                                WALK_LIMIT,
+                                &|oid| known.contains(oid),
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        };
         let walk = match walked {
             Ok(walk) => walk,
             Err(error) => {
@@ -717,6 +772,7 @@ impl Repo {
 
         let permits = Arc::new(tokio::sync::Semaphore::new(OBJECTS_IN_FLIGHT));
         let mut tasks = tokio::task::JoinSet::new();
+        let mut spawned: HashMap<tokio::task::Id, (String, String)> = HashMap::new();
         for (raw, local) in to_check {
             let Local::Tartan {
                 block,
@@ -726,8 +782,10 @@ impl Repo {
             else {
                 continue;
             };
+            let oid_meta = raw.oid.clone();
+            let did_meta = block.did.to_string();
             let (verifier, permits) = (verifier.clone(), permits.clone());
-            tasks.spawn(async move {
+            let handle = tasks.spawn(async move {
                 let oid = raw.oid.clone();
                 let checked = tokio::time::timeout_at(deadline, async {
                     let _permit = permits.acquire().await;
@@ -736,20 +794,54 @@ impl Repo {
                 .await;
                 (oid, checked.ok())
             });
+            spawned.insert(handle.id(), (oid_meta, did_meta));
         }
         while let Some(joined) = tasks.join_next().await {
             match joined {
-                Ok((_, Some(Outcome::Final(stored)))) => finals.push(*stored),
+                Ok((oid, Some(Outcome::Final(stored)))) => {
+                    spawned.retain(|_, (o, _)| *o != oid);
+                    finals.push(*stored);
+                }
                 Ok((oid, Some(Outcome::Failed(failure)))) => {
+                    spawned.retain(|_, (o, _)| *o != oid);
                     unfinished.failures.insert(oid, failure);
                 }
                 Ok((oid, None)) => {
+                    spawned.retain(|_, (o, _)| *o != oid);
                     unfinished.carried.insert(oid);
                 }
                 Err(error) => {
-                    tracing::error!(repo = %self.id, %error, "a signature check panicked")
+                    let task_id = error.id();
+                    if let Some((oid, did)) = spawned.remove(&task_id) {
+                        tracing::error!(
+                            repo = %self.id,
+                            %oid,
+                            %error,
+                            "a signature check panicked; recording as retryable failure"
+                        );
+                        unfinished.failures.insert(
+                            oid,
+                            Failure {
+                                reason: format!("signature verification task panicked: {error}"),
+                                waiting: false,
+                                did: Some(did),
+                            },
+                        );
+                    } else {
+                        tracing::error!(repo = %self.id, %error, "a signature check panicked");
+                    }
                 }
             }
+        }
+        for (_, (oid, did)) in spawned {
+            unfinished.failures.insert(
+                oid,
+                Failure {
+                    reason: "signature verification task did not complete".to_owned(),
+                    waiting: false,
+                    did: Some(did),
+                },
+            );
         }
         // Progress is kept: final results are stored whatever happens to the update.
         self.store_results(ctx, finals).await?;

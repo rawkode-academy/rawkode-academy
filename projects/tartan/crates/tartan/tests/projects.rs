@@ -464,5 +464,6 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
     let rechecked = completed(&retry).await;
     assert_eq!(rechecked["state"], "partial");
     assert_eq!(rechecked["problems"], partial["problems"]);
-    assert_eq!(rechecked["mapCommit"], broken);
+    // Partial discoveries with problems are not digest-cached so retries always re-evaluate.
+    assert_eq!(rechecked["mapCommit"], retry);
 }

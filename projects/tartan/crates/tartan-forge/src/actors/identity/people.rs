@@ -1,6 +1,7 @@
 //! People: the DIDs the forge watches, their verified PDS, key and account status (design D3,
 //! D10, D13), and the scheduled sweep.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -21,8 +22,8 @@ use super::{DAY_MS, HOUR_MS, Identity, SOURCE, parse_did};
 use crate::event_log::append;
 use crate::services::services;
 use crate::sql::{
-    integer, now_ms, optional_integer, optional_text, param_integer, param_optional_text,
-    param_text, text,
+    SQL_VAR_CHUNK, integer, now_ms, optional_integer, optional_text, param_integer,
+    param_optional_text, param_text, placeholders, run_tx, text,
 };
 
 /// A known DID whose status is older than this is refreshed by the sweep.
@@ -40,19 +41,16 @@ const PEOPLE_LIMIT: usize = 1000;
 
 /// `known_as` as stored: a sorted JSON array without duplicates, so equal sets compare equal
 /// as text.
-fn encode_known_as(known_as: &[KnownAs]) -> String {
+pub(super) fn encode_known_as(known_as: &[KnownAs]) -> String {
     let mut set = known_as.to_vec();
     set.sort();
     set.dedup();
     serde_json::to_string(&set).unwrap_or_else(|_| "[]".to_owned())
 }
 
-fn decode_known_as(stored: &str) -> Vec<KnownAs> {
+pub(super) fn decode_known_as(stored: &str) -> Vec<KnownAs> {
     serde_json::from_str(stored).unwrap_or_default()
 }
-
-const PERSON_COLUMNS: &str = "did, handle, pds, atproto_key, status, status_checked_at, known_as, \
-     first_seen_at, last_signed_at, handle_checked_at";
 
 fn person_from_row(row: &[ColumnValue]) -> Result<Person> {
     Ok(Person {
@@ -295,8 +293,12 @@ impl Identity {
         }
     }
 
-    /// Runs the sweep (design D3, *Scheduled sweep*).
+    /// Runs the sweep (design D3, *Scheduled sweep*), guarded against concurrent overlap.
     async fn sweep(self: Arc<Self>, ctx: Ctx<Self>) -> Result<SweepReport> {
+        let Ok(_guard) = self.sweeping.try_lock() else {
+            tracing::info!("identity sweep already in progress; skipping overlap");
+            return Ok(SweepReport::default());
+        };
         let expired = delete_expired(&ctx).await?;
         let mut dropped: Vec<(String, KnownAs)> = drop_former_owners(&ctx)
             .await?
@@ -442,62 +444,55 @@ fn is_status_word(status: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// Deletes expired pending sign-ins, outcome records, CLI codes and sessions, and answers how
-/// many rows went.
+/// Deletes expired pending sign-ins, outcome records, CLI codes, sessions, and expired tokens,
+/// and answers how many rows went.
 pub(super) async fn delete_expired(ctx: &Ctx<Identity>) -> Result<u64> {
     let now = now_ms();
     let idle_before = now - super::sessions::SESSION_IDLE_MS;
-    ctx.sql()
-        .transaction(
-            move |tx| async move {
-                let mut deleted = tx
-                    .execute(
-                        "DELETE FROM sessions WHERE expires_at <= ? OR last_used_at <= ?",
-                        Some(vec![param_integer(now), param_integer(idle_before)]),
-                    )
-                    .await?
-                    .changes;
-                for table in ["oauth_requests", "auth_outcomes", "cli_codes"] {
-                    deleted += tx
-                        .execute(
-                            &format!("DELETE FROM {table} WHERE expires_at <= ?"),
-                            Some(vec![param_integer(now)]),
-                        )
-                        .await?
-                        .changes;
-                }
-                Ok(u64::try_from(deleted).unwrap_or_default())
-            },
-            SqliteTransactionOptions {
-                name: Some("delete_expired"),
-                timeout: None,
-            },
-        )
-        .await
+    run_tx(ctx.sql(), "delete_expired", move |tx| async move {
+        let mut deleted = tx
+            .execute(
+                "DELETE FROM sessions WHERE expires_at <= ? OR last_used_at <= ?",
+                Some(vec![param_integer(now), param_integer(idle_before)]),
+            )
+            .await?
+            .changes;
+        for table in ["oauth_requests", "auth_outcomes", "cli_codes", "tokens"] {
+            deleted += tx
+                .execute(
+                    &format!("DELETE FROM {table} WHERE expires_at <= ?"),
+                    Some(vec![param_integer(now)]),
+                )
+                .await?
+                .changes;
+        }
+        Ok(u64::try_from(deleted).unwrap_or_default())
+    })
+    .await
 }
 
-/// Drops the `owner` tag from DIDs no longer in `owners`, and answers them.
+/// Drops the `owner` tag from DIDs no longer in `owners` atomically inside one transaction, and
+/// answers them.
 pub(super) async fn drop_former_owners(ctx: &Ctx<Identity>) -> Result<Vec<String>> {
-    let services = services()?;
-    let tagged = ctx
-        .sql()
-        .query(
-            "SELECT did, known_as FROM people WHERE known_as LIKE '%\"owner\"%'",
-            None,
-        )
-        .await?;
-    let mut dropped = Vec::new();
-    for row in &tagged.rows {
-        let did = text(row, 0)?;
-        if services.owner_dids().contains(&did) {
-            continue;
-        }
-        let known_as: Vec<KnownAs> = decode_known_as(&text(row, 1)?)
-            .into_iter()
-            .filter(|reason| *reason != KnownAs::Owner)
-            .collect();
-        ctx.sql()
+    let owner_dids: HashSet<String> = services()?.owner_dids().into_iter().collect();
+    run_tx(ctx.sql(), "drop_former_owners", move |tx| async move {
+        let tagged = tx
             .execute(
+                "SELECT did, known_as FROM people WHERE known_as LIKE '%\"owner\"%'",
+                None,
+            )
+            .await?;
+        let mut dropped = Vec::new();
+        for row in &tagged.rows {
+            let did = text(row, 0)?;
+            if owner_dids.contains(&did) {
+                continue;
+            }
+            let known_as: Vec<KnownAs> = decode_known_as(&text(row, 1)?)
+                .into_iter()
+                .filter(|reason| *reason != KnownAs::Owner)
+                .collect();
+            tx.execute(
                 "UPDATE people SET known_as = ? WHERE did = ?",
                 Some(vec![
                     param_text(encode_known_as(&known_as)),
@@ -505,9 +500,11 @@ pub(super) async fn drop_former_owners(ctx: &Ctx<Identity>) -> Result<Vec<String
                 ]),
             )
             .await?;
-        dropped.push(did);
-    }
-    Ok(dropped)
+            dropped.push(did);
+        }
+        Ok(dropped)
+    })
+    .await
 }
 
 impl Handler<KnowDid> for Identity {
@@ -538,26 +535,46 @@ impl Handler<People> for Identity {
         if action.dids.len() > PEOPLE_LIMIT {
             anyhow::bail!("at most {PEOPLE_LIMIT} DIDs per lookup");
         }
-        let mut people = Vec::with_capacity(action.dids.len());
+        if action.dids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(action.dids.len());
+        let mut seen = HashSet::with_capacity(action.dids.len());
         for did in &action.dids {
+            if seen.insert(did.as_str()) {
+                unique.push(did.as_str());
+            }
+        }
+        let mut by_did: HashMap<String, Person> = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(SQL_VAR_CHUNK) {
+            let marks = placeholders(chunk.len());
+            let params: Vec<_> = chunk.iter().map(|did| param_text(*did)).collect();
             let result = ctx
                 .sql()
                 .query(
-                    &format!("SELECT {PERSON_COLUMNS} FROM people WHERE did = ?"),
-                    Some(vec![param_text(did.as_str())]),
+                    &format!(
+                        "SELECT p.did, p.handle, p.pds, p.atproto_key, p.status,
+                                p.status_checked_at, p.known_as, p.first_seen_at,
+                                p.last_signed_at, p.handle_checked_at, i.account
+                         FROM people p
+                         LEFT JOIN identities i
+                           ON i.kind = 'atproto' AND i.provider = '' AND i.subject = p.did
+                         WHERE p.did IN ({marks})"
+                    ),
+                    Some(params),
                 )
                 .await?;
-            let mut person = result
-                .rows
-                .first()
-                .map(|row| person_from_row(row))
-                .transpose()?;
-            if let Some(person) = &mut person {
-                person.account = super::accounts::account_of_did(ctx.sql(), &person.did).await?;
+            for row in &result.rows {
+                let mut person = person_from_row(row)?;
+                person.account = optional_text(row, 10)?;
+                by_did.insert(person.did.clone(), person);
             }
-            people.push(person);
         }
-        Ok(people)
+        Ok(action
+            .dids
+            .iter()
+            .map(|did| by_did.get(did).cloned())
+            .collect())
     }
 }
 

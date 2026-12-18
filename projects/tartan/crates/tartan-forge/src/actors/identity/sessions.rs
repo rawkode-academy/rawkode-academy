@@ -26,6 +26,8 @@ pub(super) const SESSION_IDLE_MS: i64 = 7 * DAY_MS;
 const LAST_USED_EVERY_MS: i64 = HOUR_MS;
 /// The longest browser user agent kept.
 const MAX_USER_AGENT_CHARS: usize = 256;
+/// Maximum sessions returned by [`ListSessions`].
+const LIST_SESSIONS_LIMIT: i64 = 500;
 
 fn kind_from_str(kind: &str) -> Option<SessionKind> {
     match kind {
@@ -274,11 +276,12 @@ impl Handler<ListSessions> for Identity {
             .query(
                 "SELECT id, kind, device, created_at, last_used_at, expires_at FROM sessions
                  WHERE account = ? AND expires_at > ? AND last_used_at > ?
-                 ORDER BY created_at DESC, id DESC",
+                 ORDER BY created_at DESC, id DESC LIMIT ?",
                 Some(vec![
                     param_text(action.account.as_str()),
                     param_integer(now),
                     param_integer(now - SESSION_IDLE_MS),
+                    param_integer(LIST_SESSIONS_LIMIT),
                 ]),
             )
             .await?;
