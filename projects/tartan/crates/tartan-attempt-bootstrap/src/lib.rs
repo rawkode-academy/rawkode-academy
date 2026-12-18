@@ -27,6 +27,13 @@ pub const CONTEXT_FILE_VERSION: &str = "1";
 pub const CONTEXT_PROVIDER_NAME: &str = "tartan";
 /// Environment variable used to pass [`RegistryLogin::grant`] outside CLI argv (`--spec-b64`).
 pub const REGISTRY_GRANT_ENV_VAR: &str = "TARTAN_BOOTSTRAP_REGISTRY_GRANT";
+/// Environment variable carrying the secret the bootstrap presents when it pushes its result
+/// to `--result-url` (never in CLI argv, never passed to `cuenv`).
+pub const RESULT_TOKEN_ENV_VAR: &str = "TARTAN_BOOTSTRAP_RESULT_TOKEN";
+/// Largest envelope pushed to the forge; a larger one is pushed without its report.
+pub const MAX_PUSHED_RESULT_BYTES: usize = 960 * 1024;
+/// How long the bootstrap keeps retrying a result push the forge has not yet accepted.
+pub const RESULT_PUSH_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Hard upper bound on report bytes drained from `--report-fd` (1 MiB).
 pub const MAX_REPORT_BYTES: usize = 1024 * 1024;
 /// Maximum combined stdout/stderr tail retained in [`BootstrapEnvelope::log_tail`].
@@ -1948,5 +1955,219 @@ mod registry_login_tests {
         assert_eq!(env["DOCKER_CONFIG"], "/run/x/docker");
         assert_eq!(env["TARTAN_CI_IMAGE_PREFIX"], login().image_prefix);
         assert_eq!(env["TARTAN_CI_REVISION"], "abc");
+    }
+}
+
+/// Serializes `envelope` for a result push, dropping the report when the whole envelope would
+/// exceed [`MAX_PUSHED_RESULT_BYTES`] so the forge still learns the exit and log tail.
+///
+/// # Errors
+///
+/// Fails only when the envelope cannot be serialized.
+pub fn pushable_result(envelope: &BootstrapEnvelope) -> serde_json::Result<String> {
+    let body = serde_json::to_string(envelope)?;
+    if body.len() <= MAX_PUSHED_RESULT_BYTES {
+        return Ok(body);
+    }
+    let mut smaller = envelope.clone();
+    smaller.report_bytes_b64 = None;
+    smaller.report_oversized = true;
+    smaller.report_error = Some(format!(
+        "report too large to deliver: the result exceeded {MAX_PUSHED_RESULT_BYTES} bytes"
+    ));
+    serde_json::to_string(&smaller)
+}
+
+/// Outcome of [`push_result`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// The forge recorded the result.
+    Recorded,
+    /// The forge refused it for good (wrong secret, attempt ended, bad body): retrying is futile.
+    Refused(u16),
+    /// The forge could not be reached or kept failing until `window` ran out.
+    GaveUp(String),
+}
+
+/// Pushes `body` (see [`pushable_result`]) to `url` with `Authorization: Bearer <token>`,
+/// retrying connection errors and 5xx/429 answers with backoff for up to `window`.
+#[must_use]
+pub fn push_result(url: &str, token: &str, body: String, window: Duration) -> PushOutcome {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return PushOutcome::GaveUp(format!("start runtime: {error}")),
+    };
+    runtime.block_on(async move {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => return PushOutcome::GaveUp(format!("build HTTP client: {error}")),
+        };
+        let give_up_at = tokio::time::Instant::now() + window;
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let last = match client
+                .post(url)
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone())
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        return PushOutcome::Recorded;
+                    }
+                    if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+                    {
+                        return PushOutcome::Refused(status.as_u16());
+                    }
+                    format!("forge answered {status}")
+                }
+                Err(error) => format!("{error}"),
+            };
+            if tokio::time::Instant::now() + backoff >= give_up_at {
+                return PushOutcome::GaveUp(last);
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    })
+}
+
+#[cfg(test)]
+mod result_push_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn envelope(report: Option<String>) -> BootstrapEnvelope {
+        BootstrapEnvelope {
+            exit_code: 0,
+            signal: None,
+            report_bytes_b64: report,
+            report_error: None,
+            report_oversized: false,
+            head_sha_verified: true,
+            base_sha_resolved: true,
+            elapsed_ms: 10,
+            log_tail: Some("tail".to_owned()),
+            timed_out: false,
+        }
+    }
+
+    /// Answers each connection with the next status in `statuses` and records the requests.
+    fn serve(statuses: Vec<u16>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://{}/-/ci/attempts/att_1/result",
+            listener.local_addr().expect("addr")
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        std::thread::spawn(move || {
+            for status in statuses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                seen_srv
+                    .lock()
+                    .expect("lock")
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn small_results_keep_their_report() {
+        let body = pushable_result(&envelope(Some("cmVwb3J0".to_owned()))).expect("json");
+        let parsed: BootstrapEnvelope = serde_json::from_str(&body).expect("parse");
+        assert_eq!(parsed.report_bytes_b64.as_deref(), Some("cmVwb3J0"));
+        assert!(!parsed.report_oversized);
+    }
+
+    #[test]
+    fn oversized_results_drop_the_report_but_keep_the_exit() {
+        let body =
+            pushable_result(&envelope(Some("A".repeat(MAX_PUSHED_RESULT_BYTES)))).expect("json");
+        assert!(body.len() <= MAX_PUSHED_RESULT_BYTES);
+        let parsed: BootstrapEnvelope = serde_json::from_str(&body).expect("parse");
+        assert!(parsed.report_bytes_b64.is_none());
+        assert!(parsed.report_oversized);
+        assert!(parsed.report_error.is_some());
+        assert_eq!(parsed.exit_code, 0);
+        assert_eq!(parsed.log_tail.as_deref(), Some("tail"));
+    }
+
+    #[test]
+    fn push_retries_server_errors_then_records() {
+        let (url, seen) = serve(vec![503, 204]);
+        let outcome = push_result(
+            &url,
+            "secret-token",
+            "{}".to_owned(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(outcome, PushOutcome::Recorded);
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].starts_with("POST /-/ci/attempts/att_1/result "));
+        assert!(
+            seen[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer secret-token")
+        );
+        assert!(seen[0].ends_with("{}"));
+    }
+
+    #[test]
+    fn push_stops_when_the_forge_refuses() {
+        let (url, seen) = serve(vec![401, 204]);
+        let outcome = push_result(&url, "wrong", "{}".to_owned(), Duration::from_secs(10));
+        assert_eq!(outcome, PushOutcome::Refused(401));
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn push_gives_up_when_the_window_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/r", listener.local_addr().expect("addr"));
+        drop(listener);
+        let outcome = push_result(&url, "t", "{}".to_owned(), Duration::from_millis(500));
+        assert!(matches!(outcome, PushOutcome::GaveUp(_)), "{outcome:?}");
     }
 }

@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES,
-    REGISTRY_GRANT_ENV_VAR, RegistryLogin, UnresolvableBasePolicy,
+    REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR, RegistryLogin, UnresolvableBasePolicy,
 };
 use tartan_config::deployment::NamespaceBackendConfig;
 use tartan_forge::Clock;
@@ -79,6 +79,9 @@ pub struct NamespaceBackendOptions {
     pub command_timeout: Duration,
     /// How long to retry `RunCommandSync` while Namespace cannot reach the instance's agent.
     pub command_connect_grace: Duration,
+    /// Base URL runners push their result to (`<base>/-/ci/attempts/<id>/result`). `None`
+    /// derives it from the attempt's `https://` clone URL, which is the forge's own address.
+    pub result_base_url: Option<String>,
 }
 
 impl Default for NamespaceBackendOptions {
@@ -91,20 +94,36 @@ impl Default for NamespaceBackendOptions {
             control_timeout: CONTROL_RPC_TIMEOUT,
             command_timeout: COMMAND_RPC_TIMEOUT,
             command_connect_grace: COMMAND_CONNECT_GRACE,
+            result_base_url: None,
         }
     }
 }
 
 enum CommandExecutionState {
+    /// The short `RunCommandSync` that starts the detached bootstrap is in flight.
     Running { task: JoinHandle<()> },
+    /// The bootstrap is running detached; its result arrives through the forge
+    /// (`CreateInstanceRequest::runner_result`).
+    Started,
+    /// Starting the bootstrap failed.
     Completed(Result<RunCommandSyncResponse, BackendError>),
+}
+
+/// Everything needed to start one attempt's bootstrap.
+#[derive(Clone)]
+struct LaunchPlan {
+    spec: BootstrapLaunchSpec,
+    /// Where the bootstrap pushes its result.
+    result_url: String,
+    /// The secret it presents there ([`tartan_forge::ci::registry::result_secret`]).
+    result_secret: String,
 }
 
 #[derive(Default)]
 struct ExecutionTracker {
     /// Launch specs stored by `attempt_id` BEFORE calling `CreateInstance` so crash / ambiguous-create
     /// recovery (`find_by_attempt` -> `observe`) can still execute the bootstrapper.
-    specs_by_attempt: HashMap<String, BootstrapLaunchSpec>,
+    specs_by_attempt: HashMap<String, LaunchPlan>,
     /// Mapping from `instance_id` -> `attempt_id` so completed / reaped instances prune their
     /// stored launch specs and prevent unbounded memory growth.
     attempt_by_instance: HashMap<String, String>,
@@ -240,6 +259,32 @@ impl NamespaceRunnerBackend {
         }
     }
 
+    fn build_launch_plan(&self, req: &CreateInstanceRequest) -> Result<LaunchPlan, BackendError> {
+        let base = match &self.options.result_base_url {
+            Some(base) => base.trim_end_matches('/').to_owned(),
+            None => req
+                .clone_url
+                .strip_prefix("https://")
+                .and_then(|rest| rest.split('/').next())
+                .filter(|host| !host.is_empty() && !host.contains('@'))
+                .map(|host| format!("https://{host}"))
+                .ok_or_else(|| {
+                    BackendError::Permanent(format!(
+                        "cannot tell where the runner should push its result: clone URL {:?} is not https",
+                        req.clone_url
+                    ))
+                })?,
+        };
+        Ok(LaunchPlan {
+            spec: self.build_launch_spec(req),
+            result_url: format!("{base}/-/ci/attempts/{}/result", req.attempt_id),
+            result_secret: tartan_forge::ci::registry::result_secret(
+                &req.attempt_id,
+                &req.lease_token,
+            ),
+        })
+    }
+
     /// Builds bootstrap CLI arguments and per-command environment variables.
     ///
     /// Keeps [`RegistryLogin::grant`] strictly out of `--spec-b64` CLI argv so the secret never
@@ -247,10 +292,11 @@ impl NamespaceRunnerBackend {
     /// [`REGISTRY_GRANT_ENV_VAR`].
     fn build_bootstrap_invocation(
         &self,
-        spec: &BootstrapLaunchSpec,
+        plan: &LaunchPlan,
     ) -> Result<(Vec<String>, BTreeMap<String, String>), BackendError> {
-        let mut cli_spec = spec.clone();
+        let mut cli_spec = plan.spec.clone();
         let mut env = BTreeMap::new();
+        env.insert(RESULT_TOKEN_ENV_VAR.to_owned(), plan.result_secret.clone());
         if let Some(registry) = cli_spec.registry.as_mut()
             && !registry.grant.is_empty()
         {
@@ -259,7 +305,16 @@ impl NamespaceRunnerBackend {
         }
         let json = serde_json::to_vec(&cli_spec)
             .map_err(|err| BackendError::Permanent(format!("serialize bootstrap spec: {err}")))?;
-        let mut args = vec!["--spec-b64".to_owned(), STANDARD.encode(json)];
+        // `--detach` returns as soon as the attempt has started: Namespace cuts a
+        // `RunCommandSync` held open for minutes, so the build never runs inside one and pushes
+        // its result to the forge instead.
+        let mut args = vec![
+            "--detach".to_owned(),
+            "--result-url".to_owned(),
+            plan.result_url.clone(),
+            "--spec-b64".to_owned(),
+            STANDARD.encode(json),
+        ];
         if let Some(cue_gen) = &self.options.prebaked_cue_gen {
             args.push("--prebaked-cue-gen".to_owned());
             args.push(cue_gen.clone());
@@ -470,10 +525,20 @@ impl NamespaceRunnerBackend {
                 Err(err) => Err(err),
             };
 
+            // A clean start leaves the build running detached; anything else is an infra error.
+            let state = match result {
+                Ok(resp) if resp.exit_code == 0 => CommandExecutionState::Started,
+                Ok(resp) => {
+                    CommandExecutionState::Completed(Err(BackendError::Permanent(format!(
+                        "tartan-attempt-bootstrap did not start (exit {}): {}",
+                        resp.exit_code,
+                        resp.stderr.trim()
+                    ))))
+                }
+                Err(err) => CommandExecutionState::Completed(Err(err)),
+            };
             let mut guard = tracker.lock().await;
-            guard
-                .commands
-                .insert(instance_id, CommandExecutionState::Completed(result));
+            guard.commands.insert(instance_id, state);
         })
     }
 
@@ -540,13 +605,13 @@ impl RunnerBackend for NamespaceRunnerBackend {
             )));
         }
 
-        let spec = self.build_launch_spec(req);
+        let plan = self.build_launch_plan(req)?;
 
         // Persist launch spec by attempt_id before calling CreateInstance so ambiguous-create
         // recovery (`find_by_attempt` -> `observe`) has the launch spec ready.
         {
             let mut guard = self.tracker.lock().await;
-            guard.specs_by_attempt.insert(req.attempt_id.clone(), spec);
+            guard.specs_by_attempt.insert(req.attempt_id.clone(), plan);
         }
 
         let now_ms = self.clock.now_ms();
@@ -685,7 +750,26 @@ impl RunnerBackend for NamespaceRunnerBackend {
         instance_id: &str,
         launch_req: Option<&CreateInstanceRequest>,
     ) -> Result<InstanceObservation, BackendError> {
-        // 1. Check if an in-flight `RunCommandSync` task has already completed.
+        // 0. The runner pushed its result to the forge, which hands it back here.
+        if let Some(result) = launch_req.and_then(|req| req.runner_result.as_deref()) {
+            let phase = match parse_bootstrap_envelope(result) {
+                Some(envelope) => envelope_to_phase(&envelope),
+                None => InstancePhase::Exited {
+                    exit_code: 1,
+                    report_bytes: None,
+                    timed_out: false,
+                    cancelled: false,
+                    infra_error: Some("the runner pushed an unreadable result".to_owned()),
+                    diagnostics: ExitDiagnostics::default(),
+                },
+            };
+            return Ok(InstanceObservation {
+                instance_id: instance_id.to_owned(),
+                phase,
+            });
+        }
+
+        // 1. Check if starting the bootstrap failed.
         //    CRITICAL: Peek/clone WITHOUT popping or destroying the result! The ledger must
         //    persist the report to object storage and commit SQLite BEFORE calling `ack_result`
         //    / `reap`, so transient persistence errors never lose a completed build result.
@@ -830,15 +914,18 @@ impl RunnerBackend for NamespaceRunnerBackend {
                                     .cloned()
                                     .map(|spec| (att_id.clone(), spec))
                             })
+                            .map(Ok)
                             .or_else(|| {
                                 launch_req.map(|req| {
-                                    (req.attempt_id.clone(), self.build_launch_spec(req))
+                                    self.build_launch_plan(req)
+                                        .map(|plan| (req.attempt_id.clone(), plan))
                                 })
                             })
                     }
                 };
-                if let Some((att_id, spec)) = maybe_spec {
-                    let (args, env) = self.build_bootstrap_invocation(&spec)?;
+                if let Some(plan) = maybe_spec {
+                    let (att_id, plan) = plan?;
+                    let (args, env) = self.build_bootstrap_invocation(&plan)?;
                     let mut guard = self.tracker.lock().await;
                     if !guard.commands.contains_key(instance_id) {
                         // Drop the in-memory spec once the command task holds its invocation
@@ -871,7 +958,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
         let mut guard = self.tracker.lock().await;
         if matches!(
             guard.commands.get(instance_id),
-            Some(CommandExecutionState::Completed(_))
+            Some(CommandExecutionState::Completed(_) | CommandExecutionState::Started)
         ) {
             guard.commands.remove(instance_id);
         }
@@ -1262,6 +1349,7 @@ mod tests {
             deadline_secs: 600,
             lease_token: "lease_secret_token".to_owned(),
             pool: None,
+            runner_result: None,
         };
 
         let err = backend.create(&req).await.expect_err("quota failure");

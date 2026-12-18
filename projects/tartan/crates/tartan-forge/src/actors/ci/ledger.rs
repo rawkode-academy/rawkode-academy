@@ -20,7 +20,7 @@ use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, Slot
 use crate::actors::oci::{ListOciTagged, PromoteOciImage};
 use crate::actors::projects::ListProjects;
 use crate::actors::repo::RepoStatusQuery;
-use crate::actors::{Destroy, apply_schema, key_id};
+use crate::actors::{Destroy, add_column, apply_schema, key_id};
 use crate::ci::backend::{BackendError, CreateInstanceRequest, ExitDiagnostics, InstancePhase};
 use crate::ci::report::{AttemptOutcome, ExpectedReportContext, MAX_REPORT_BYTES, classify_exit};
 use crate::clients::{ci_control_handle, repo_handle};
@@ -535,6 +535,26 @@ impl Action for CheckRegistryGrant {
     const NAME: &'static str = "checkRegistryGrant";
 }
 
+/// Records the result a runner pushed for one of its attempts (`POST /-/ci/attempts/<id>/result`)
+/// and schedules a reconcile, which decodes it through the attempt's backend like any other
+/// exit. Returns `false` when the secret is wrong, the attempt is no longer live, or a result is
+/// already recorded.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecordRunnerResult {
+    /// The attempt the runner ran.
+    pub attempt_id: String,
+    /// The runner's [`crate::ci::registry::result_secret`].
+    pub secret: String,
+    /// The runner's `BootstrapEnvelope` JSON.
+    pub result: String,
+}
+
+impl Action for RecordRunnerResult {
+    type Output = bool;
+
+    const NAME: &'static str = "recordRunnerResult";
+}
+
 /// Fire-and-forget wake sent by `Repo::handle(RecordRefEvents)` when new ref updates arrive.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WakeFromRepo {}
@@ -616,6 +636,7 @@ type CiLedgerActions = (
     GetCiRun,
     ListCiChecks,
     CheckRegistryGrant,
+    RecordRunnerResult,
     WakeFromRepo,
     ReconcileCi,
     ReadEvents,
@@ -635,6 +656,7 @@ impl Actor for CiLedger {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        add_column(ctx.sql(), "ci_attempts", "runner_result", "TEXT").await?;
         let repo_id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("ci_ledger:{repo_id}"));
         // The repository's installations receive the ledger's events, a build extension's
@@ -684,6 +706,8 @@ struct ActiveAttemptRow {
     trust_tier: String,
     deadline_secs: u64,
     failure_reason: Option<String>,
+    /// The result the runner pushed for this attempt, if it has.
+    runner_result: Option<String>,
 }
 
 impl CiLedger {
@@ -931,7 +955,7 @@ impl CiLedger {
                         r.trigger_kind, r.ref_name, r.head_sha, r.base_sha, r.no_base_reason,
                         r.project_name, r.project_root, r.pipeline_name,
                         r.runner_image, r.cuenv_pin, r.trust_tier, r.deadline_secs,
-                        a.failure_reason
+                        a.failure_reason, a.runner_result
                  FROM ci_attempts a
                  JOIN ci_runs r ON r.run_id = a.run_id
                  WHERE a.state = ?
@@ -962,6 +986,7 @@ impl CiLedger {
                 trust_tier: text(row, 17)?,
                 deadline_secs: u64::try_from(integer(row, 18)?.max(60))?,
                 failure_reason: optional_text(row, 19)?,
+                runner_result: optional_text(row, 20)?,
             });
         }
         Ok(out)
@@ -2006,6 +2031,7 @@ impl CiLedger {
             deadline_secs: attempt.deadline_secs,
             lease_token: attempt.lease_token.clone(),
             pool: self.pool(ctx),
+            runner_result: attempt.runner_result.clone(),
         }
     }
 
@@ -3466,6 +3492,50 @@ impl Handler<CheckRegistryGrant> for CiLedger {
             && now_ms() < started_at_ms.saturating_add(deadline_ms);
         let expected = crate::ci::registry::grant_secret(&action.attempt_id, &lease_token);
         Ok(live && crate::ci::registry::secrets_match(&action.secret, &expected))
+    }
+}
+
+impl Handler<RecordRunnerResult> for CiLedger {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordRunnerResult) -> Result<bool> {
+        let rows = ctx
+            .sql()
+            .query(
+                "SELECT lease_token, state, runner_result IS NOT NULL
+                 FROM ci_attempts WHERE attempt_id = ? AND repo_id = ?",
+                Some(vec![
+                    param_text(action.attempt_id.as_str()),
+                    param_text(self.repo_id.as_str()),
+                ]),
+            )
+            .await?;
+        let Some(row) = rows.rows.first() else {
+            return Ok(false);
+        };
+        let lease_token = text(row, 0)?;
+        let state = text(row, 1)?;
+        let recorded = integer(row, 2)? != 0;
+        let expected = crate::ci::registry::result_secret(&action.attempt_id, &lease_token);
+        if recorded
+            || !matches!(state.as_str(), "dispatching" | "running")
+            || !crate::ci::registry::secrets_match(&action.secret, &expected)
+        {
+            return Ok(false);
+        }
+        ctx.sql()
+            .execute(
+                "UPDATE ci_attempts SET runner_result = ?, updated_at_ms = ?
+                 WHERE attempt_id = ? AND lease_token = ? AND runner_result IS NULL
+                   AND state IN ('dispatching', 'running')",
+                Some(vec![
+                    param_text(action.result.as_str()),
+                    param_integer(now_ms()),
+                    param_text(action.attempt_id.as_str()),
+                    param_text(lease_token.as_str()),
+                ]),
+            )
+            .await?;
+        self.ensure_reconcile_at(&ctx, now_ms()).await?;
+        Ok(true)
     }
 }
 

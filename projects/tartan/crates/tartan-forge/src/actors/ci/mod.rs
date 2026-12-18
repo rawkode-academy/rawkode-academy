@@ -11,5 +11,6 @@ pub use control::{
 pub use ledger::{
     CancelCiRun, CheckRegistryGrant, CiAttemptView, CiCheckView, CiLedger, CiRunDetail,
     CiRunMutationReply, CiRunSummary, DispatchCiReply, GetCiRun, IngestRefUpdate, ListCiChecks,
-    ListCiRuns, ManualDispatchCi, ReconcileCi, ReconcileSummary, RerunCiRun, WakeFromRepo,
+    ListCiRuns, ManualDispatchCi, ReconcileCi, ReconcileSummary, RecordRunnerResult, RerunCiRun,
+    WakeFromRepo,
 };

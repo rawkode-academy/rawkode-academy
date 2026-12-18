@@ -8,6 +8,8 @@
 //! - `GET  /-/api/tree/<repo>/-/ci/checks` (reader: list advisory checks)
 //! - `PUT  /-/api/ci/admissions` (owner-only: global stop/drain switch)
 //! - `GET  /-/api/ci/admissions` (owner-only: inspect global admissions state)
+//! - `POST /-/ci/attempts/<attempt_id>/result` (runner: push its result with the attempt's
+//!   result secret; outside `/-/api` authentication)
 
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
@@ -29,6 +31,66 @@ use crate::gateway::GatewayState;
 
 /// Maximum page size accepted on CI list HTTP endpoints (`GET /-/api/tree/<repo>/-/ci/runs`).
 const MAX_CI_LIST_LIMIT: u32 = 200;
+
+/// Largest runner result accepted. A `BootstrapEnvelope` carries at most a 1 MiB report as
+/// base64 and must also fit the ledger actor's 1 MiB incoming message limit, so a runner whose
+/// envelope is larger sends one without the report instead.
+pub(crate) const MAX_RUNNER_RESULT_BYTES: usize = 960 * 1024;
+
+/// `POST /-/ci/attempts/<attempt_id>/result`: a runner pushes its `BootstrapEnvelope` JSON,
+/// authenticated by `Authorization: Bearer <result secret>` for that attempt. 204 when recorded;
+/// 401 when the secret is wrong or the attempt has ended (the runner stops retrying); 503 when
+/// the forge cannot record it now (the runner retries).
+pub(crate) async fn runner_result(
+    State(state): State<GatewayState>,
+    axum::extract::Path(attempt_id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(secret) = crate::git_proxy::presented_secret(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if body.len() > MAX_RUNNER_RESULT_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(result) = String::from_utf8(body.to_vec()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !serde_json::from_str::<serde_json::Value>(&result).is_ok_and(|value| value.is_object()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let unavailable = |error: anyhow::Error| {
+        tracing::warn!(%attempt_id, %error, "could not record a CI runner result");
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    };
+    let slots = match ci_control_handle(&state.client) {
+        Ok(control) => match control.send(tartan_forge::ListCiSlots {}).await {
+            Ok(slots) => slots,
+            Err(error) => return unavailable(error),
+        },
+        Err(error) => return unavailable(error),
+    };
+    let Some(slot) = slots.into_iter().find(|slot| slot.attempt_id == attempt_id) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let recorded = match ci_ledger_handle(&state.client, &slot.repo_id, slot.pool) {
+        Ok(ledger) => {
+            ledger
+                .send(tartan_forge::RecordRunnerResult {
+                    attempt_id: attempt_id.clone(),
+                    secret,
+                    result,
+                })
+                .await
+        }
+        Err(error) => return unavailable(error),
+    };
+    match recorded {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(error) => unavailable(error),
+    }
+}
 
 /// Global (non-tree) CI routes, nested under `/-/api`.
 pub(crate) fn global_routes() -> Router<GatewayState> {

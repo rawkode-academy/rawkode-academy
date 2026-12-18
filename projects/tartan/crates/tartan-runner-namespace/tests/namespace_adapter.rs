@@ -22,7 +22,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use serde_json::{Value, json};
-use tartan_attempt_bootstrap::{BootstrapEnvelope, REGISTRY_GRANT_ENV_VAR};
+use tartan_attempt_bootstrap::{BootstrapEnvelope, REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR};
 use tartan_config::deployment::{
     NamespaceAuthConfig, NamespaceBackendConfig, OidcHttpMethod, OidcTokenProviderConfig,
 };
@@ -538,15 +538,16 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         .route(
             "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync",
             post(move |Json(body): Json<Value>| {
-                let stdout = envelope_stdout.clone();
                 let seen_cmd = seen_run_cmd_srv.clone();
                 async move {
                     *seen_cmd.lock().await = Some(body);
+                    // `--detach` returns as soon as the bootstrap is running; the runner
+                    // pushes its envelope to the forge later.
                     (
                         StatusCode::OK,
                         Json(json!({
                             "exit_code": 0,
-                            "stdout": STANDARD.encode(stdout),
+                            "stdout": STANDARD.encode("started\n"),
                             "stderr": ""
                         })),
                     )
@@ -716,22 +717,35 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     assert_eq!(found.instance_id, "ns-vm-01");
     assert_eq!(found.pool.as_deref(), Some("eu-west"));
 
-    // observe kicks off RunCommandSync and returns Exited with decoded report bytes.
+    // observe starts the detached bootstrap with one short RunCommandSync. Once it has
+    // started, the attempt stays Running until the runner pushes its result.
     let obs1 = backend.observe("ns-vm-01", Some(&req)).await.expect("obs1");
     assert_eq!(obs1.phase, InstancePhase::Running);
-
-    let mut final_obs = None;
     for _ in 0..40 {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let obs = backend.observe("ns-vm-01", Some(&req)).await.expect("obs");
-        if matches!(obs.phase, InstancePhase::Exited { .. }) {
-            final_obs = Some(obs);
+        if seen_run_cmd.lock().await.is_some() {
             break;
         }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    let Some(obs) = final_obs else {
-        panic!("expected Exited observation from RunCommandSync");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    for _ in 0..3 {
+        let obs = backend.observe("ns-vm-01", Some(&req)).await.expect("obs");
+        assert_eq!(
+            obs.phase,
+            InstancePhase::Running,
+            "a started bootstrap stays Running until the runner pushes its result"
+        );
+    }
+
+    // The forge hands the pushed envelope back through the launch request.
+    let pushed = CreateInstanceRequest {
+        runner_result: Some(envelope_stdout.clone()),
+        ..sample_request()
     };
+    let obs = backend
+        .observe("ns-vm-01", Some(&pushed))
+        .await
+        .expect("obs with pushed result");
     match obs.phase {
         InstancePhase::Exited {
             exit_code,
@@ -777,10 +791,36 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         .expect("grant in command.environment");
     assert!(env_grant.starts_with("tartan_ci_att_1_"));
 
+    // The bootstrap is detached and told where and how to push its result.
+    assert!(cmd_args.iter().any(|a| a == "--detach"));
+    let result_url = cmd_args
+        .windows(2)
+        .find(|w| w[0] == "--result-url")
+        .map(|w| w[1].clone())
+        .expect("--result-url");
+    assert_eq!(
+        result_url,
+        "https://code.rawkode.academy/-/ci/attempts/att_1/result"
+    );
+    assert_eq!(
+        cmd_payload["command"]["environment"][RESULT_TOKEN_ENV_VAR],
+        json!(tartan_forge::ci::registry::result_secret(
+            "att_1", "lease_1"
+        ))
+    );
+    assert!(
+        !cmd_args
+            .iter()
+            .any(|a| a.contains(&tartan_forge::ci::registry::result_secret(
+                "att_1", "lease_1"
+            ))),
+        "the result token must never appear in argv"
+    );
+
     // Calling observe() a second time BEFORE ack_result()/reap() MUST still return the same
     // completed Exited phase (never pop/lose the result before SQLite + S3 persist!).
     let obs_repeat = backend
-        .observe("ns-vm-01", Some(&req))
+        .observe("ns-vm-01", Some(&pushed))
         .await
         .expect("repeat obs");
     assert!(matches!(
@@ -829,6 +869,7 @@ fn sample_request() -> CreateInstanceRequest {
         deadline_secs: 900,
         lease_token: "lease_1".to_owned(),
         pool: Some("eu-west".to_owned()),
+        runner_result: None,
     }
 }
 
@@ -903,6 +944,9 @@ JSON
     let regional_run_calls_srv = regional_run_calls.clone();
     let run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let run_calls_srv = run_calls.clone();
+    // What the detached runner would POST to the forge's result URL.
+    let pushed = Arc::new(Mutex::new(Option::<(String, String)>::None));
+    let pushed_srv = pushed.clone();
     let app = Router::new()
         .route(
             "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance",
@@ -972,6 +1016,7 @@ JSON
                 let exec_root = exec_root.clone();
                 let stub = stub_for_srv.clone();
                 let run_calls = run_calls_srv.clone();
+                let pushed = pushed_srv.clone();
                 async move {
                     // Namespace can answer before the instance's agent is reachable.
                     if run_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -1006,12 +1051,24 @@ JSON
                         allow_local_clone_url: true,
                         ..BootstrapOptions::default()
                     };
-                    let envelope = run_attempt(&spec, &opts);
+                    assert!(cmd.iter().any(|a| a == "--detach"));
+                    let result_url = cmd
+                        .windows(2)
+                        .find(|w| w[0] == "--result-url")
+                        .map(|w| w[1].clone())
+                        .expect("--result-url");
+                    // The detached child runs the attempt after RunCommandSync returns.
+                    tokio::task::spawn_blocking(move || {
+                        let envelope = run_attempt(&spec, &opts);
+                        let body = tartan_attempt_bootstrap::pushable_result(&envelope)
+                            .expect("pushable");
+                        *pushed.blocking_lock() = Some((result_url, body));
+                    });
                     (
                         StatusCode::OK,
                         Json(json!({
-                            "exit_code": envelope.exit_code,
-                            "stdout": STANDARD.encode(serde_json::to_string(&envelope).expect("json")),
+                            "exit_code": 0,
+                            "stdout": STANDARD.encode("started\n"),
                             "stderr": ""
                         })),
                     )
@@ -1055,6 +1112,8 @@ JSON
         clock,
         NamespaceBackendOptions {
             command_connect_grace: std::time::Duration::from_secs(1),
+            // The clone URL is a local path, so name the forge explicitly.
+            result_base_url: Some("https://forge.test".to_owned()),
             ..NamespaceBackendOptions::default()
         },
     )
@@ -1080,6 +1139,7 @@ JSON
         deadline_secs: 900,
         lease_token: "lease_vs".to_owned(),
         pool: None,
+        runner_result: None,
     };
 
     let handle = backend.create(&req).await.expect("create");
@@ -1089,10 +1149,19 @@ JSON
         .expect("start cmd");
 
     let mut exited = None;
-    for _ in 0..200 {
+    for _ in 0..400 {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        // The forge records the pushed result on the attempt and hands it back on observe.
+        let runner_result = pushed.lock().await.as_ref().map(|(url, body)| {
+            assert_eq!(url, "https://forge.test/-/ci/attempts/att_vs/result");
+            body.clone()
+        });
+        let observed_req = CreateInstanceRequest {
+            runner_result,
+            ..req.clone()
+        };
         let obs = backend
-            .observe(&handle.instance_id, Some(&req))
+            .observe(&handle.instance_id, Some(&observed_req))
             .await
             .expect("obs");
         if matches!(obs.phase, InstancePhase::Exited { .. }) {
@@ -1293,6 +1362,7 @@ async fn list_managed_paginates_reattach_works_and_bounds_and_validation_hold() 
         timed_out: false,
     };
     let oversized_stdout = serde_json::to_string(&oversized_env).expect("json");
+    let pushed_oversized = oversized_stdout.clone();
 
     let app = Router::new()
         .route(
@@ -1458,28 +1528,30 @@ async fn list_managed_paginates_reattach_works_and_bounds_and_validation_hold() 
     assert_eq!(managed[1].pool.as_deref(), Some("pool-b"));
 
     // Crash-recovery re-attach: `fresh_backend` never saw `create()`, yet `observe` with
-    // `Some(&req)` re-attaches `RunCommandSync` and surfaces `ExitDiagnostics::report_oversized`
-    // without allocating a dummy 1 MiB Vec.
+    // `Some(&req)` re-issues the (idempotent) detached start, and the result the runner
+    // pushed surfaces `ExitDiagnostics::report_oversized` without allocating a dummy 1 MiB Vec.
     let req = sample_request();
     let obs = fresh_backend
         .observe("vm-reattach", Some(&req))
         .await
         .expect("reattach");
     assert_eq!(obs.phase, InstancePhase::Running);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let obs = fresh_backend
+        .observe("vm-reattach", Some(&req))
+        .await
+        .expect("poll");
+    assert_eq!(obs.phase, InstancePhase::Running);
 
-    let mut final_obs = None;
-    for _ in 0..40 {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let obs = fresh_backend
-            .observe("vm-reattach", Some(&req))
-            .await
-            .expect("poll");
-        if matches!(obs.phase, InstancePhase::Exited { .. }) {
-            final_obs = Some(obs);
-            break;
-        }
-    }
-    match final_obs.expect("reattached exited").phase {
+    let pushed_req = CreateInstanceRequest {
+        runner_result: Some(pushed_oversized),
+        ..sample_request()
+    };
+    let final_obs = fresh_backend
+        .observe("vm-reattach", Some(&pushed_req))
+        .await
+        .expect("pushed");
+    match final_obs.phase {
         InstancePhase::Exited {
             exit_code,
             report_bytes,

@@ -62,6 +62,10 @@ pub struct CreateInstanceRequest {
     /// Optional Rivet placement pool owning the repository's `CiLedger` actor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// The result the runner pushed to the forge for this attempt (its `BootstrapEnvelope`
+    /// JSON), once it has. Backends whose runners push their result decode it on `observe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_result: Option<String>,
 }
 
 /// Handle identifying an ephemeral runner instance managed by a [`RunnerBackend`].
