@@ -60,6 +60,11 @@ pub(crate) struct Outbox {
     // The project of the installation the source is, `""` for the repository's own
     // installations; the repository itself has none, and reaches every project.
     project: std::sync::Mutex<String>,
+    // Where an event's data names the project it concerns (JSON pointers, the first present
+    // wins), for a source whose
+    // events each concern one project, like the CI ledger's runs: an installation on a project
+    // then receives only that project's events. Events that name none reach every project.
+    event_project: std::sync::Mutex<&'static [&'static str]>,
     // One flush at a time per source, so a subscriber sees each source's events in order.
     flushing: Mutex<()>,
 }
@@ -71,6 +76,7 @@ impl Outbox {
             source,
             repo: std::sync::Mutex::new(None),
             project: std::sync::Mutex::new(String::new()),
+            event_project: std::sync::Mutex::new(&[]),
             flushing: Mutex::new(()),
         })
     }
@@ -89,6 +95,32 @@ impl Outbox {
             .project
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = project;
+    }
+
+    /// Records where each event's data names the project it concerns: JSON pointers such as
+    /// `/run/project_name`, the first present wins.
+    pub(crate) fn set_event_project(&self, pointers: &'static [&'static str]) {
+        *self
+            .event_project
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pointers;
+    }
+
+    /// Whether `event` goes to an installation on `project` (`""`: the repository's own): the
+    /// repository's installations receive every event, a project's those that concern it or
+    /// name no project.
+    fn concerns(&self, data: &serde_json::Value, project: &str) -> bool {
+        if project.is_empty() {
+            return true;
+        }
+        let pointers = *self
+            .event_project
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pointers
+            .iter()
+            .find_map(|pointer| data.pointer(pointer).and_then(serde_json::Value::as_str))
+            .is_none_or(|named| named == project)
     }
 
     fn project(&self) -> String {
@@ -164,9 +196,9 @@ impl Outbox {
 
     async fn deliver_to<A: Actor>(&self, ctx: &Ctx<A>, recipient: &Recipient) -> Result<()> {
         let every: EventPattern = ">".parse()?;
-        let pattern = match recipient {
-            Recipient::Inbox => &every,
-            Recipient::Store { subscriber } => &subscriber.pattern,
+        let (pattern, project) = match recipient {
+            Recipient::Inbox => (&every, ""),
+            Recipient::Store { subscriber } => (&subscriber.pattern, ""),
             Recipient::Installation {
                 installation_id,
                 pattern,
@@ -177,7 +209,7 @@ impl Outbox {
                 if !self.reaches(installation_id, repo_id, project) {
                     return Ok(());
                 }
-                pattern
+                (pattern, project.as_str())
             }
         };
         let key = recipient.delivery_key();
@@ -189,7 +221,7 @@ impl Outbox {
             };
             let matching: Vec<_> = events
                 .into_iter()
-                .filter(|event| pattern.matches(&event.kind))
+                .filter(|event| pattern.matches(&event.kind) && self.concerns(&event.data, project))
                 .collect();
             if !matching.is_empty() {
                 let client = ctx.client()?;
@@ -309,6 +341,27 @@ mod tests {
         assert!(ledger.reaches("installation-1", "repo-1", ""));
         assert!(ledger.reaches("installation-1", "repo-1", "tartan"));
         assert!(!ledger.reaches("installation-2", "repo-2", ""));
+    }
+
+    #[test]
+    fn a_ci_ledger_gives_a_project_only_its_own_runs() {
+        let ledger = Outbox::new("ci_ledger:repo-1".to_owned());
+        let web = serde_json::json!({"run": {"project_name": "web"}});
+        let check = serde_json::json!({"project_name": "web"});
+        let nameless = serde_json::json!({"attempt_id": "a"});
+        assert!(
+            ledger.concerns(&web, "api"),
+            "unscoped sources reach every project"
+        );
+        ledger.set_event_project(&["/run/project_name", "/project_name"]);
+        assert!(ledger.concerns(&web, "web"));
+        assert!(!ledger.concerns(&web, "api"));
+        assert!(!ledger.concerns(&check, "api"));
+        assert!(
+            ledger.concerns(&web, ""),
+            "the repository's installations see every run"
+        );
+        assert!(ledger.concerns(&nameless, "api"));
     }
 
     #[test]

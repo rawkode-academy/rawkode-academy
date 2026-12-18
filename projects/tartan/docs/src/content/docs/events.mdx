@@ -60,7 +60,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" localhost:8080/-/api/notification
 
 ## Extensions
 
-An extension installation receives the events matching its manifest's `subscribe` patterns from its repository (`repo:<id>`), from the repository's CI ledger (`ci_ledger:<id>`) and from the other extensions installed on that repository (`extension:<id>`), never its own and never another repository's. When it subscribes, those sources deliver their history at once. See [Extensions](/extensions/#events).
+An extension installation receives the events matching its manifest's `subscribe` patterns from its repository (`repo:<id>`), from the repository's CI ledger (`ci_ledger:<id>`) and from the other extensions installed on that repository (`extension:<id>`), never its own and never another repository's. When it subscribes, those sources deliver their history at once. An installation on a [project](/projects/) receives only the CI ledger events that concern its project, or that name none (`ci.attempt.*`). See [Extensions](/extensions/#events).
 
 ## Event types
 

@@ -20,6 +20,7 @@ use run::{Outcome, Run, status};
 const LEDGER: &str = "ci_ledger:";
 const PAGE: i64 = 30;
 const OUTCOME_FILTER: &str = "outcome";
+const PROJECT_FILTER: &str = "project";
 
 struct CuenvBuild;
 
@@ -134,6 +135,24 @@ fn count(outcome: Outcome, project: Option<&str>) -> Result<i64, Error> {
     .unwrap_or_default())
 }
 
+/// The cuenv projects with builds, and how many each has: a monorepo's, for the repository's
+/// own Builds tab to narrow to one.
+fn projects() -> Result<Vec<(String, i64)>, Error> {
+    let rows = sql::query(
+        "SELECT project_name, COUNT(*) AS c FROM builds GROUP BY project_name ORDER BY project_name",
+        &[],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            (
+                row.text("project_name").unwrap_or_default().to_owned(),
+                row.int("c").unwrap_or_default(),
+            )
+        })
+        .collect())
+}
+
 fn read(run_id: &str, project: Option<&str>) -> Result<Run, Error> {
     let row = sql::first(
         "SELECT snapshot FROM builds WHERE run_id = ? AND (? IS NULL OR project_name = ?)",
@@ -187,44 +206,82 @@ fn columns() -> [QueryColumn<'static>; 5] {
     ]
 }
 
-/// The Builds tab: outcomes with counts, then the runs newest first, a page at a time.
+/// The Builds tab: outcomes with counts, then the runs newest first, a page at a time. An
+/// installation on a cuenv project shows that project's builds; the repository's own shows
+/// every project's, with a project filter once there is more than one (a monorepo).
 fn builds_doc(ctx: &SlotContext, props: &Value) -> Result<Value, Error> {
-    let project = installed_project(ctx);
+    let installed = installed_project(ctx);
     let outcome = props[OUTCOME_FILTER]
         .as_str()
         .and_then(|s| decode::<Outcome>(json!(s)).ok())
         .unwrap_or(Outcome::All);
+    let projects = match installed {
+        Some(_) => Vec::new(),
+        None => projects()?,
+    };
+    let chosen = installed.clone().or_else(|| {
+        props[PROJECT_FILTER]
+            .as_str()
+            .filter(|name| projects.iter().any(|(p, _)| p == name))
+            .map(str::to_owned)
+    });
+    let project = chosen.as_deref();
     let counts = [
-        count(Outcome::All, project.as_deref())?,
-        count(Outcome::Active, project.as_deref())?,
-        count(Outcome::Failed, project.as_deref())?,
-        count(Outcome::Passed, project.as_deref())?,
+        count(Outcome::All, project)?,
+        count(Outcome::Active, project)?,
+        count(Outcome::Failed, project)?,
+        count(Outcome::Passed, project)?,
     ];
-    if counts[0] == 0 {
+    if counts[0] == 0 && projects.is_empty() {
         return Ok(ui::empty(
             "No builds yet",
-            Some(
-                "Runs of this repository's Tartan pipelines appear here once a push or a dispatch queues them.",
-            ),
+            Some(match installed {
+                Some(_) => {
+                    "Runs of this project's Tartan pipelines appear here once a push or a dispatch queues them."
+                }
+                None => {
+                    "Runs of this repository's Tartan pipelines appear here once a push or a dispatch queues them."
+                }
+            }),
         ));
     }
-    let bar = ui::filter_bar_with(
-        &[ui::Filter {
-            name: OUTCOME_FILTER,
-            label: Some("Outcome"),
+    let mut filters = vec![ui::Filter {
+        name: OUTCOME_FILTER,
+        label: Some("Outcome"),
+        kind: "select",
+        options: &OUTCOMES,
+        counts: &counts,
+        value: Some(json!(outcome.as_str())),
+        variant: Some("segmented"),
+        ..Default::default()
+    }];
+    let project_options: Vec<(&str, &str)> = std::iter::once(("", "All projects"))
+        .chain(projects.iter().map(|(p, _)| (p.as_str(), p.as_str())))
+        .collect();
+    let project_counts: Vec<i64> = std::iter::once(projects.iter().map(|(_, c)| c).sum())
+        .chain(projects.iter().map(|(_, c)| *c))
+        .collect();
+    if projects.len() > 1 {
+        filters.push(ui::Filter {
+            name: PROJECT_FILTER,
+            label: Some("Project"),
             kind: "select",
-            options: &OUTCOMES,
-            counts: &counts,
-            value: Some(json!(outcome.as_str())),
-            variant: Some("segmented"),
+            options: &project_options,
+            counts: &project_counts,
+            value: Some(json!(project.unwrap_or_default())),
             ..Default::default()
-        }],
-        true,
-        Vec::new(),
-    );
+        });
+    }
+    let bar = ui::filter_bar_with(&filters, true, Vec::new());
+    let mut args = json!({ "outcome": outcome.as_str(), "limit": PAGE });
+    if installed.is_none()
+        && let Some(project) = project
+    {
+        args["project"] = json!(project);
+    }
     let mut list = ui::query_list(
         "list",
-        json!({ "outcome": outcome.as_str(), "limit": PAGE }),
+        args,
         "builds",
         &columns(),
         Some("{run_id}"),
