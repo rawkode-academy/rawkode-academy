@@ -14,7 +14,7 @@ use axum::extract::{OriginalUri, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,11 +24,20 @@ use tartan_forge::{
 };
 
 use crate::ApiError;
-use crate::access::{PrincipalKind, RequestPrincipal};
+use crate::access::{AuthenticatedPrincipal, Principal, PrincipalKind};
 use crate::gateway::{GatewayState, create_child};
 
 /// The prefix every tree request starts with.
 const PREFIX: &str = "/-/api/tree";
+/// Maximum request body for small JSON control mutations (creating nodes, moving issues, CI ops).
+const JSON_MUTATION_BODY_MAX: usize = 64 * 1024;
+/// Maximum request body for WASM extension calls (`render`, `tools`, `actions`).
+const EXTENSION_CALL_BODY_MAX: usize = 1024 * 1024;
+
+/// Cached result of [`parse`] stored in request extensions by `access::authenticate` so
+/// [`dispatch`] does not parse the URI a second time.
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedTreeTarget(pub(crate) Option<TreeTarget>);
 
 /// The routes, relative to `/-/api`.
 pub(crate) fn routes() -> Router<GatewayState> {
@@ -241,6 +250,11 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
 }
 
 /// Percent-decodes one path segment; `None` when it is not valid UTF-8 or a `%` is malformed.
+pub(crate) fn percent_decode(segment: &str) -> Option<String> {
+    decode(segment)
+}
+
+/// Percent-decodes one path segment; `None` when it is not valid UTF-8 or a `%` is malformed.
 fn decode(segment: &str) -> Option<String> {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -356,22 +370,85 @@ pub(crate) fn append_server_timing(
     }
 }
 
+/// Maximum body bytes allowed for `method` on `resource`, or `None` when the method is not
+/// allowed for that resource. Enforced *before* reading the request body so unauthenticated or
+/// read-only requests cannot buffer large payloads in RAM.
+fn body_limit(method: &Method, resource: &Resource) -> Option<usize> {
+    let reading = *method == Method::GET || *method == Method::HEAD;
+    match resource {
+        Resource::Node => match *method {
+            Method::GET | Method::HEAD | Method::DELETE => Some(0),
+            Method::POST => Some(JSON_MUTATION_BODY_MAX),
+            _ => None,
+        },
+        Resource::Recheck(_) | Resource::CiRerun(_) => (*method == Method::POST).then_some(0),
+        Resource::MoveIssue(_) | Resource::CiDispatch | Resource::CiCancel(_) => {
+            (*method == Method::POST).then_some(JSON_MUTATION_BODY_MAX)
+        }
+        Resource::ExtensionCall { .. } => {
+            (*method == Method::POST).then_some(EXTENSION_CALL_BODY_MAX)
+        }
+        Resource::Extensions
+        | Resource::Tools
+        | Resource::Events(_)
+        | Resource::Contributions
+        | Resource::Impact(_)
+        | Resource::Signature(_)
+        | Resource::Proof(_)
+        | Resource::Signatures
+        | Resource::ConfigStatus
+        | Resource::Mirrors
+        | Resource::Pull(_)
+        | Resource::Activity
+        | Resource::Code(_)
+        | Resource::Projects
+        | Resource::Project(_)
+        | Resource::CiRuns
+        | Resource::CiRun(_)
+        | Resource::CiChecks => reading.then_some(0),
+    }
+}
+
 /// Every tree request.
 async fn dispatch(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     OriginalUri(uri): OriginalUri,
     Query(query): Query<TreeQuery>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     let method = request.method().clone();
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), 16 * 1024 * 1024).await {
-        Ok(body) => body,
-        Err(_) => return ApiError::BadRequest("the body is too large".to_owned()).into_response(),
-    };
-    let Some(target) = parse(uri.path(), uri.query()) else {
+    let parsed = request
+        .extensions_mut()
+        .remove::<ParsedTreeTarget>()
+        .map(|cached| cached.0)
+        .unwrap_or_else(|| parse(uri.path(), uri.query()));
+    let Some(target) = parsed else {
         return ApiError::NotFound(uri.path().to_owned()).into_response();
+    };
+    let Some(max_bytes) = body_limit(&method, &target.resource) else {
+        return ApiError::MethodNotAllowed.into_response();
+    };
+    let body = if max_bytes == 0 {
+        // Still reject a non-empty payload on GET/HEAD/DELETE without buffering more than 0 bytes.
+        match axum::body::to_bytes(request.into_body(), 0).await {
+            Ok(body) => body,
+            Err(_) => {
+                return ApiError::PayloadTooLarge("this route does not accept a body".to_owned())
+                    .into_response();
+            }
+        }
+    } else {
+        match axum::body::to_bytes(request.into_body(), max_bytes).await {
+            Ok(body) => body,
+            Err(_) => {
+                return ApiError::PayloadTooLarge(format!(
+                    "the body exceeds the {max_bytes}-byte limit"
+                ))
+                .into_response();
+            }
+        }
     };
     let reading = method == Method::GET || method == Method::HEAD;
     let measured = match &target.resource {
@@ -386,7 +463,7 @@ async fn dispatch(
     let started = Instant::now();
     let result = handle(
         &state,
-        &caller,
+        &principal,
         &method,
         &headers,
         uri.query(),
@@ -398,11 +475,7 @@ async fn dispatch(
     .await;
     let mut response = result.unwrap_or_else(|error| error.into_response());
     // A private node must look like an unknown path, including timing headers.
-    if response.status() != StatusCode::NOT_FOUND
-        || !caller
-            .0
-            .as_ref()
-            .is_some_and(|p| matches!(p.kind, PrincipalKind::Guest))
+    if response.status() != StatusCode::NOT_FOUND || !matches!(principal.kind, PrincipalKind::Guest)
     {
         timing.finish(&mut response, started);
     }
@@ -412,7 +485,7 @@ async fn dispatch(
 #[allow(clippy::too_many_arguments)]
 async fn handle(
     state: &GatewayState,
-    caller: &RequestPrincipal,
+    principal: &Principal,
     method: &Method,
     headers: &axum::http::HeaderMap,
     raw_query: Option<&str>,
@@ -421,7 +494,6 @@ async fn handle(
     body: Bytes,
     timing: &mut TreeTiming,
 ) -> Result<Response, ApiError> {
-    let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
     let guest = matches!(principal.kind, PrincipalKind::Guest);
     let reading = method == Method::GET || method == Method::HEAD;
     let not_found = || ApiError::NotFound("no such group or repository".to_owned());
@@ -643,7 +715,7 @@ fn method_not_allowed() -> ApiError {
     ApiError::MethodNotAllowed
 }
 
-/// A node as the tree API shows it.
+/// A node as the tree API shows it to authenticated readers.
 pub(crate) fn node_view(node: &NodeInfo) -> Value {
     let mut view = json!({
         "kind": node.kind,
@@ -656,6 +728,23 @@ pub(crate) fn node_view(node: &NodeInfo) -> Value {
     if node.kind == NodeKind::Repo {
         view["clone_url"] = json!(node.clone_url);
         view["git_location"] = json!(node.git_location);
+    }
+    view
+}
+
+/// A node as shown to an unauthenticated guest: strips internal actor ids, parent ids, pools,
+/// hosting placement, and internal Git locations.
+fn node_view_for(node: &NodeInfo, guest: bool) -> Value {
+    if !guest {
+        return node_view(node);
+    }
+    let mut view = json!({
+        "kind": node.kind,
+        "slug": node.slug(),
+        "path": node.path,
+    });
+    if node.kind == NodeKind::Repo {
+        view["clone_url"] = json!(node.clone_url);
     }
     view
 }
@@ -687,6 +776,37 @@ pub(crate) async fn is_private(state: &GatewayState, repo: &NodeInfo) -> Result<
         .private)
 }
 
+/// Whether a group has at least one public repository anywhere below it.
+async fn group_has_public_repo(
+    state: &GatewayState,
+    group_id: &str,
+    pool: Option<String>,
+) -> Result<bool, ApiError> {
+    let mut pending = vec![(group_id.to_owned(), pool)];
+    while let Some((id, pool)) = pending.pop() {
+        let listed = group_handle(&state.client, &id, pool)?
+            .send(ListChildren {})
+            .await?;
+        let mut repos = Vec::new();
+        for child in listed {
+            state.tree.remember(&child);
+            match child.kind {
+                NodeKind::Repo => repos.push(child),
+                NodeKind::Group => pending.push((child.id, child.pool)),
+            }
+        }
+        let checks: Vec<bool> = stream::iter(repos)
+            .map(|repo| async move { is_private(state, &repo).await })
+            .buffered(8)
+            .try_collect()
+            .await?;
+        if checks.into_iter().any(|private| !private) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn children(
     state: &GatewayState,
     group_id: &str,
@@ -704,10 +824,21 @@ async fn children(
     }
     let visible: Vec<Option<NodeInfo>> = stream::iter(children)
         .map(|child| async move {
-            if child.kind == NodeKind::Repo && is_private(state, &child).await? {
-                return Ok::<_, ApiError>(None);
+            match child.kind {
+                NodeKind::Repo => {
+                    if is_private(state, &child).await? {
+                        return Ok::<_, ApiError>(None);
+                    }
+                    Ok(Some(child))
+                }
+                NodeKind::Group => {
+                    if group_has_public_repo(state, &child.id, child.pool.clone()).await? {
+                        Ok(Some(child))
+                    } else {
+                        Ok(None)
+                    }
+                }
             }
-            Ok(Some(child))
         })
         .buffered(8)
         .try_collect()
@@ -809,21 +940,24 @@ async fn read_node(
         .stage("path", state.tree.resolve(&state.client, path))
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("{path}")))?;
-    let mut view = node_view(&node);
+    let mut view = node_view_for(&node, guest);
     match node.kind {
         NodeKind::Group => {
-            let group = group_handle(&state.client, &node.id, node.pool.clone())?;
-            let status = timing
-                .stage("group_status", group.send(GroupStatusQuery {}))
-                .await?;
-            view["hosted_in"] = json!(status.pool);
             let visible = timing
                 .stage(
                     "children",
                     children(state, &node.id, node.pool.clone(), guest),
                 )
                 .await?;
+            if guest && visible.is_empty() {
+                return Err(ApiError::NotFound(format!("{path}")));
+            }
             if !guest {
+                let group = group_handle(&state.client, &node.id, node.pool.clone())?;
+                let status = timing
+                    .stage("group_status", group.send(GroupStatusQuery {}))
+                    .await?;
+                view["hosted_in"] = json!(status.pool);
                 view["open_issues"] = json!(status.open_issues);
             }
             view["children"] = Value::Array(
@@ -840,7 +974,9 @@ async fn read_node(
             if guest && status.private {
                 return Err(ApiError::NotFound(format!("{path}")));
             }
-            view["hosted_in"] = json!(status.pool);
+            if !guest {
+                view["hosted_in"] = json!(status.pool);
+            }
             view["open_issues"] = json!(status.open_issues);
             if let Some(image) = &status.image {
                 view["image"] = json!(crate::code_routes::image_url(&path.to_string(), image));
@@ -1162,5 +1298,68 @@ mod tests {
             &at("/-/api/tree/BAD/-/signatures"),
             true
         ));
+    }
+
+    #[test]
+    fn body_limits_reject_bodies_on_reads_and_cap_mutations() {
+        assert_eq!(body_limit(&Method::GET, &Resource::Node), Some(0));
+        assert_eq!(body_limit(&Method::HEAD, &Resource::Node), Some(0));
+        assert_eq!(body_limit(&Method::DELETE, &Resource::Node), Some(0));
+        assert_eq!(
+            body_limit(&Method::POST, &Resource::Node),
+            Some(JSON_MUTATION_BODY_MAX)
+        );
+        assert_eq!(body_limit(&Method::PUT, &Resource::Node), None);
+        assert_eq!(
+            body_limit(
+                &Method::POST,
+                &Resource::ExtensionCall {
+                    extension: "issues".into(),
+                    call: "render".into(),
+                    name: "board".into(),
+                }
+            ),
+            Some(EXTENSION_CALL_BODY_MAX)
+        );
+        assert_eq!(
+            body_limit(
+                &Method::GET,
+                &Resource::ExtensionCall {
+                    extension: "issues".into(),
+                    call: "render".into(),
+                    name: "board".into(),
+                }
+            ),
+            None
+        );
+        assert_eq!(body_limit(&Method::GET, &Resource::Mirrors), Some(0));
+        assert_eq!(body_limit(&Method::POST, &Resource::Mirrors), None);
+    }
+
+    #[test]
+    fn guest_node_view_strips_internal_metadata() {
+        let node = NodeInfo {
+            kind: NodeKind::Repo,
+            id: "actor-123".into(),
+            path: "acme/api".parse().expect("path"),
+            parent_id: "group-456".into(),
+            pool: Some("eu-west".into()),
+            clone_url: Some("https://forge.example/acme/api.git".into()),
+            git_location: Some("internal/loc".into()),
+            open_issues: 3,
+        };
+        let guest = node_view_for(&node, true);
+        assert!(guest.get("id").is_none());
+        assert!(guest.get("parent_id").is_none());
+        assert!(guest.get("pool").is_none());
+        assert!(guest.get("git_location").is_none());
+        assert_eq!(guest["slug"], "api");
+        assert_eq!(guest["clone_url"], "https://forge.example/acme/api.git");
+
+        let authed = node_view_for(&node, false);
+        assert_eq!(authed["id"], "actor-123");
+        assert_eq!(authed["parent_id"], "group-456");
+        assert_eq!(authed["pool"], "eu-west");
+        assert_eq!(authed["git_location"], "internal/loc");
     }
 }

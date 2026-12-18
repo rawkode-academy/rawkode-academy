@@ -432,6 +432,21 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             .is_some_and(|v| v.to_str().unwrap_or_default().starts_with("Basic")),
         "Git is asked for credentials"
     );
+    // Unauthenticated pushes and arbitrary Authorization headers are rejected at the gateway
+    // even on a public repository.
+    let anon_push = http
+        .get(format!("{clone_url}/info/refs?service=git-receive-pack"))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(anon_push.status().as_u16(), 401);
+    let arbitrary_push = http
+        .post(format!("{clone_url}/git-receive-pack"))
+        .bearer_auth("some-arbitrary-header-not-the-git-host-token")
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(arbitrary_push.status().as_u16(), 401);
     let push = |refspec: &'static str| {
         let auth = auth.clone();
         let url = clone_url.clone();

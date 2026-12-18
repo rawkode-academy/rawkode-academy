@@ -8,9 +8,11 @@
 //! cookie-authenticated writes, the `Origin` header.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{MatchedPath, OriginalUri, RawPathParams, Request, State};
+use axum::extract::{FromRequestParts, MatchedPath, OriginalUri, RawPathParams, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -26,14 +28,89 @@ use tartan_identity_api::{
 };
 
 use crate::ApiError;
-use crate::client_ip::RateLimiter;
+use crate::client_ip::{RateLimiter, client_address};
 use crate::gateway::GatewayState;
 use crate::oidc::OidcProviders;
 use crate::settings::{PublicUrl, WebClient};
-use crate::tree_routes::{self, Resource, TreeTarget};
+use crate::tree_routes::{self, ParsedTreeTarget, Resource, TreeTarget};
 
 /// How long an answer about a credential is reused within one gateway process.
 const CACHE_MS: i64 = 30_000;
+/// Hard cap on positive credential cache entries per gateway process.
+const CACHE_MAX_ENTRIES: usize = 10_000;
+
+/// Cached positive credential entry with TTL and LRU sequence.
+struct CachedAuth {
+    authenticated: Authenticated,
+    inserted_at: i64,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct CredentialCache {
+    entries: HashMap<String, CachedAuth>,
+    seq: u64,
+}
+
+impl CredentialCache {
+    fn get(&mut self, key: &str, now: i64) -> Option<Authenticated> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now - entry.inserted_at >= CACHE_MS);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = seq;
+        Some(entry.authenticated.clone())
+    }
+
+    fn insert(&mut self, key: String, authenticated: Authenticated, now: i64, max_entries: usize) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let max_entries = max_entries.max(1);
+        if !self.entries.contains_key(&key) && self.entries.len() >= max_entries {
+            self.entries
+                .retain(|_, entry| now - entry.inserted_at < CACHE_MS);
+            if self.entries.len() >= max_entries {
+                let target_len = max_entries - (max_entries / 10).max(1);
+                let to_evict = self.entries.len().saturating_sub(target_len);
+                let mut order: Vec<(u64, String)> = self
+                    .entries
+                    .iter()
+                    .map(|(k, entry)| (entry.last_used, k.clone()))
+                    .collect();
+                if to_evict < order.len() {
+                    order.select_nth_unstable_by_key(to_evict, |(used, _)| *used);
+                }
+                for (_, victim) in order.into_iter().take(to_evict) {
+                    self.entries.remove(&victim);
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedAuth {
+                authenticated,
+                inserted_at: now,
+                last_used: seq,
+            },
+        );
+    }
+
+    fn retain(&mut self, mut predicate: impl FnMut(&Authenticated) -> bool) {
+        self.entries
+            .retain(|_, entry| predicate(&entry.authenticated));
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+}
 
 /// What the gateway needs to sign people in and to authorize requests.
 #[derive(Clone)]
@@ -64,7 +141,8 @@ pub(crate) type ManifestKey = (String, String, String);
 pub struct Access {
     pub(crate) mcp: Option<crate::mcp_oauth::Server>,
     pub(crate) config: AccessConfig,
-    cache: Mutex<HashMap<String, (Option<Authenticated>, i64)>>,
+    cache: Mutex<CredentialCache>,
+    cache_max_entries: usize,
     /// Starting sign-ins, per client address.
     pub(crate) sign_ins: RateLimiter,
     /// `GET /-/api/people` lookups of DIDs not cached yet, per client address.
@@ -82,6 +160,12 @@ pub struct Access {
     /// Every participant's `participate` calls together, forge-wide: 3,600 an hour, bursts of
     /// 200, so many accounts cannot flood the forge either.
     pub(crate) participation_total: RateLimiter,
+    /// Unauthenticated guest calls to WASM extension `render`/`tools`, per client address:
+    /// 60 a minute, bursts of 30.
+    pub(crate) guest_extensions: RateLimiter,
+    /// Unauthenticated guest calls to WASM extension `render`/`tools`, forge-wide:
+    /// 300 a minute, bursts of 120.
+    pub(crate) guest_extensions_total: RateLimiter,
     /// Registered manifests by (id, version, digest). Installations and caller rights are
     /// still looked up per request.
     pub(crate) manifests: Mutex<HashMap<ManifestKey, Arc<serde_json::Value>>>,
@@ -96,14 +180,17 @@ impl Access {
         Self {
             config,
             mcp: None,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(CredentialCache::default()),
+            cache_max_entries: CACHE_MAX_ENTRIES,
             sign_ins: RateLimiter::new(30, 6_000, clock.clone()),
             people_lookups: RateLimiter::new(200, 500, clock.clone()),
             resolves: RateLimiter::new(30, 2_000, clock.clone()),
             cli_tokens: RateLimiter::new(10, 6_000, clock.clone()),
             self_calls: RateLimiter::new(100, 6_000, clock.clone()),
             participation: RateLimiter::new(10, 30_000, clock.clone()),
-            participation_total: RateLimiter::new(200, 1_000, clock),
+            participation_total: RateLimiter::new(200, 1_000, clock.clone()),
+            guest_extensions: RateLimiter::new(30, 1_000, clock.clone()),
+            guest_extensions_total: RateLimiter::new(120, 200, clock),
             manifests: Mutex::new(HashMap::new()),
             lookups: Mutex::new(std::collections::HashSet::new()),
         }
@@ -239,7 +326,9 @@ impl Access {
             .map(|authenticated| self.principal(authenticated)))
     }
 
-    /// Looks up a presented secret, through the per-process cache.
+    /// Looks up a presented secret, through the per-process positive cache.
+    /// Invalid credentials (`None`) are never cached, preventing memory exhaustion from
+    /// forged/random bearer tokens.
     pub(crate) async fn lookup(
         &self,
         client: &Client,
@@ -249,10 +338,8 @@ impl Access {
         let digest = hex::encode(Sha256::digest(secret.as_bytes()));
         let key = format!("{kind:?}:{digest}");
         let now = self.config.clock.now_ms();
-        if let Some((answer, at)) = self.lock_cache().get(&key)
-            && now - at < CACHE_MS
-        {
-            return Ok(answer.clone());
+        if let Some(answer) = self.lock_cache().get(&key, now) {
+            return Ok(Some(answer));
         }
         let answer = identity_handle(client)?
             .send(Authenticate {
@@ -260,33 +347,27 @@ impl Access {
                 kind,
             })
             .await?;
-        let mut cache = self.lock_cache();
-        if cache.len() > 50_000 {
-            cache.retain(|_, (_, at)| now - *at < CACHE_MS);
+        if let Some(authenticated) = &answer {
+            self.lock_cache()
+                .insert(key, authenticated.clone(), now, self.cache_max_entries);
         }
-        cache.insert(key, (answer.clone(), now));
         Ok(answer)
     }
 
     /// Forgets cached answers for the session or token `id`, after it ended or was revoked.
     pub(crate) fn forget(&self, id: &str) {
-        self.lock_cache().retain(|_, (answer, _)| {
-            !answer
-                .as_ref()
-                .is_some_and(|answer| match &answer.credential {
-                    Credential::Session { id: cached, .. }
-                    | Credential::Token { id: cached, .. } => cached == id,
-                })
+        self.lock_cache().retain(|answer| {
+            !matches!(
+                &answer.credential,
+                Credential::Session { id: cached, .. } | Credential::Token { id: cached, .. }
+                if cached == id
+            )
         });
     }
 
     /// Forgets every cached answer for `account`'s credentials, after its identities changed.
     pub(crate) fn forget_account(&self, account: &str) {
-        self.lock_cache().retain(|_, (answer, _)| {
-            !answer
-                .as_ref()
-                .is_some_and(|answer| answer.account == account)
-        });
+        self.lock_cache().retain(|answer| answer.account != account);
     }
 
     /// Forgets a cached answer for a presented secret.
@@ -295,9 +376,7 @@ impl Access {
         self.lock_cache().remove(&format!("{kind:?}:{digest}"));
     }
 
-    fn lock_cache(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, (Option<Authenticated>, i64)>> {
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, CredentialCache> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -476,6 +555,74 @@ impl Principal {
 #[derive(Clone, Debug)]
 pub struct RequestPrincipal(pub Option<Principal>);
 
+/// Axum extractor that requires an authenticated [`Principal`] placed in request extensions by
+/// [`authenticate`], answering 401 when absent.
+#[derive(Clone, Debug)]
+pub struct AuthenticatedPrincipal(pub Principal);
+
+impl<S: Send + Sync> FromRequestParts<S> for AuthenticatedPrincipal {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<RequestPrincipal>()
+            .and_then(|p| p.0.clone())
+            .map(Self)
+            .ok_or(ApiError::Unauthorized)
+    }
+}
+
+/// Axum extractor for an optional [`Principal`] on routes that also serve anonymous callers.
+#[derive(Clone, Debug)]
+pub struct OptionalPrincipal(pub Option<Principal>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalPrincipal {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<RequestPrincipal>()
+                .and_then(|p| p.0.clone()),
+        ))
+    }
+}
+
+/// Middleware that enforces the browser `Origin` CSRF check on non-safe methods against
+/// `TARTAN_PUBLIC_URL`.
+pub(crate) async fn csrf_origin_middleware(
+    State(state): State<GatewayState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let is_safe = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    if !is_safe && let Some(refused) = state.access.check_origin(request.headers()) {
+        return refused;
+    }
+    next.run(request).await
+}
+
+/// Applies the CSRF `Origin` enforcement layer to a router of browser mutation endpoints.
+pub(crate) struct CsrfOriginLayer;
+
+impl CsrfOriginLayer {
+    /// Wraps `router` with [`csrf_origin_middleware`].
+    pub(crate) fn apply(
+        router: axum::Router<GatewayState>,
+        state: GatewayState,
+    ) -> axum::Router<GatewayState> {
+        router.route_layer(axum::middleware::from_fn_with_state(
+            state,
+            csrf_origin_middleware,
+        ))
+    }
+}
+
 /// The class of a route (design D4, *Route classes*).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteClass {
@@ -514,9 +661,11 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
         "/people" | "/people/resolve" => RouteClass::Read,
         // Only the caller's own notifications; marking them read changes nothing else.
         "/notifications" | "/notifications/read" => RouteClass::Read,
-        "/placements" | "/subscribers/{name}" | "/subscribers/{name}/events" | "/ci/admissions" => {
-            RouteClass::Admin
-        }
+        "/placements"
+        | "/placements/{*target}"
+        | "/subscribers/{name}"
+        | "/subscribers/{name}/events"
+        | "/ci/admissions" => RouteClass::Admin,
         _ if is_get => RouteClass::Read,
         // A new non-GET route is forge administration until it is classified.
         _ => RouteClass::Admin,
@@ -534,6 +683,8 @@ pub fn tree_class(method: &Method, target: Option<&TreeTarget>, rights: Rights) 
     let limited = rights.read && !rights.write;
     match target.map(|target| &target.resource) {
         Some(Resource::Recheck(_)) => RouteClass::Recheck,
+        // Mirror status and deploy keys are repository administration.
+        Some(Resource::Mirrors) => RouteClass::Admin,
         // Moving an issue closes it and opens another: a write, as Issues' own tools check.
         Some(Resource::MoveIssue(_)) if !is_get => RouteClass::Write,
         // Manual CI dispatch, rerun, and cancel require writer rights on the repository.
@@ -679,6 +830,7 @@ pub async fn authenticate(
         })
     };
 
+    let client_ip_bucket = client_address(&request, &access.config.trusted_proxies);
     let principal = if guest && class == RouteClass::Read {
         Some(Principal {
             account: "anonymous".into(),
@@ -722,6 +874,7 @@ pub async fn authenticate(
     }
 
     let rights = principal.rights;
+    let decoded_did_param = param("did").and_then(|raw| tree_routes::percent_decode(&raw));
     let allowed = match class {
         RouteClass::Me => true,
         RouteClass::Sessions => principal.session_id().is_some(),
@@ -729,7 +882,7 @@ pub async fn authenticate(
             principal.session_id().is_some() && (rights.read || rights.write || rights.admin)
         }
         RouteClass::OwnDid => {
-            (principal.did.is_some() && param("did") == principal.did) || principal.owner
+            (principal.did.is_some() && decoded_did_param == principal.did) || principal.owner
         }
         RouteClass::Recheck => true,
         RouteClass::Read => rights.read,
@@ -751,6 +904,32 @@ pub async fn authenticate(
         };
         return forbidden(message);
     }
+    // Rate-limit unauthenticated guest calls to WASM extension render/tools before reading bodies
+    // or invoking any extension actor.
+    if matches!(principal.kind, PrincipalKind::Guest)
+        && matches!(
+            target.as_ref().map(|target| &target.resource),
+            Some(Resource::ExtensionCall { .. })
+        )
+    {
+        if let Err(retry_after) = access.guest_extensions.take(&client_ip_bucket) {
+            return ApiError::TooManyRequests {
+                message: "too many extension calls; try again shortly".to_owned(),
+                retry_after,
+            }
+            .into_response();
+        }
+        if let Err(retry_after) = access.guest_extensions_total.take("all") {
+            return ApiError::TooManyRequests {
+                message: "too many extension calls; try again shortly".to_owned(),
+                retry_after,
+            }
+            .into_response();
+        }
+    }
+    if tree {
+        request.extensions_mut().insert(ParsedTreeTarget(target));
+    }
     request
         .extensions_mut()
         .insert(RequestPrincipal(Some(principal)));
@@ -762,8 +941,9 @@ pub async fn authenticate(
     response
 }
 
-/// Adds `X-Content-Type-Options: nosniff` and a sandboxing `Content-Security-Policy` to a
-/// response (design D4, *Registry responses on the forge origin*).
+/// Adds defensive browser headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy`,
+/// `X-Frame-Options: DENY`, and a sandboxing `Content-Security-Policy` unless the handler already
+/// set one) to a response (design D4, *Registry responses on the forge origin*).
 pub async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -772,9 +952,15 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("sandbox; default-src 'none'"),
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
     );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| {
+            HeaderValue::from_static("sandbox; default-src 'none'; frame-ancestors 'none'")
+        });
     response
 }
 
@@ -788,6 +974,7 @@ mod tests {
         let post = Method::POST;
         assert_eq!(classify(&get, "/me"), RouteClass::Me);
         assert_eq!(classify(&Method::PUT, "/placements"), RouteClass::Admin);
+        assert_eq!(classify(&get, "/placements/{*target}"), RouteClass::Admin);
         assert_eq!(
             classify(&get, "/subscribers/{name}/events"),
             RouteClass::Admin
@@ -898,6 +1085,49 @@ mod tests {
         assert_eq!(
             class(&get, "/-/api/tree/acme/app/-/ci/checks"),
             RouteClass::Read
+        );
+        assert_eq!(
+            class(&get, "/-/api/tree/acme/app/-/mirrors"),
+            RouteClass::Admin
+        );
+        assert_eq!(
+            tree_class(&get, at("/-/api/tree/acme/app/-/mirrors").as_ref(), reader),
+            RouteClass::Admin
+        );
+    }
+
+    #[test]
+    fn credential_cache_evicts_and_expires() {
+        let mut cache = CredentialCache::default();
+        let make = |id: &str| Authenticated {
+            account: format!("acct_{id}"),
+            name: None,
+            did: None,
+            references: vec![],
+            credential: Credential::Token {
+                id: format!("tok_{id}"),
+                scopes: vec![TokenScope::Read],
+                repos: None,
+                tool_grant: None,
+            },
+        };
+        for i in 0..50 {
+            cache.insert(format!("k{i}"), make(&i.to_string()), 1_000, 10);
+            assert!(cache.entries.len() <= 10);
+        }
+        assert!(cache.get("k49", 1_000).is_some());
+        assert!(cache.get("k49", 1_000 + CACHE_MS).is_none());
+    }
+
+    #[test]
+    fn own_did_percent_decoding_matches_canonical_did() {
+        assert_eq!(
+            tree_routes::percent_decode("did%3Aplc%3Aabcdefghijklmnopqrstuvwx").as_deref(),
+            Some("did:plc:abcdefghijklmnopqrstuvwx")
+        );
+        assert_eq!(
+            tree_routes::percent_decode("did%3Aweb%3Alocalhost%253A8080").as_deref(),
+            Some("did:web:localhost%3A8080")
         );
     }
 

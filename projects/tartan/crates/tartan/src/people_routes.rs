@@ -2,11 +2,8 @@
 //! records*, D15, `oidc-accounts` D6): `GET /-/api/people`, `POST /-/api/people/resolve` and
 //! `POST /-/api/people/{did}/signatures/{rkey}/refresh`.
 
-use std::net::SocketAddr;
-
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Extension, Path, RawQuery, State};
-use axum::http::HeaderMap;
+use axum::extract::{Path, RawQuery, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -22,8 +19,8 @@ use tartan_identity_api::{
 };
 
 use crate::ApiError;
-use crate::access::{Principal, PrincipalKind, RequestPrincipal};
-use crate::client_ip::{bucket, client_ip};
+use crate::access::{AuthenticatedPrincipal, PrincipalKind};
+use crate::client_ip::ClientIp;
 use crate::gateway::GatewayState;
 
 /// The most DIDs one `GET /-/api/people` answers.
@@ -39,23 +36,6 @@ pub(crate) fn routes() -> Router<GatewayState> {
         .route("/people", get(people))
         .route("/people/resolve", post(resolve))
         .route("/people/{did}/signatures/{rkey}/refresh", post(refresh))
-}
-
-fn principal(caller: &RequestPrincipal) -> Result<&Principal, ApiError> {
-    caller.0.as_ref().ok_or(ApiError::Unauthorized)
-}
-
-/// The client address of a request (design D4, *Client address*).
-fn address(
-    state: &GatewayState,
-    peer: Option<&ConnectInfo<SocketAddr>>,
-    headers: &HeaderMap,
-) -> String {
-    bucket(client_ip(
-        peer.map(|info| info.0.ip()),
-        headers,
-        &state.access.config.trusted_proxies,
-    ))
 }
 
 /// Starts a background refresh of `did`, unless one is already running in this process. It
@@ -100,8 +80,7 @@ fn look_up_later(state: &GatewayState, did: String) {
 /// `null`. Stale and unknown DIDs are looked up in the background.
 async fn people(
     State(state): State<GatewayState>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    ClientIp(client): ClientIp,
     RawQuery(query): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let mode = state.access.config.resolver.mode();
@@ -147,7 +126,6 @@ async fn people(
             .await?
     };
     let now = state.access.config.clock.now_ms();
-    let client = address(&state, peer.as_ref().map(|peer| &peer.0), &headers);
     let mut answer = Map::new();
     for (id, account) in accounts.into_iter().zip(found_accounts) {
         answer.insert(
@@ -213,8 +191,7 @@ struct ResolveBody {
 /// for person inputs. Rate-limited per client address; it does not make the DID known.
 async fn resolve(
     State(state): State<GatewayState>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    ClientIp(client): ClientIp,
     Json(body): Json<ResolveBody>,
 ) -> Result<Json<Value>, ApiError> {
     let resolver = state.access.config.resolver.clone();
@@ -225,17 +202,22 @@ async fn resolve(
         .to_ascii_lowercase();
     let handle = Handle::parse(&text, resolver.mode())
         .map_err(|_| ApiError::BadRequest(format!("{:?} is not a handle", body.handle)))?;
-    let client = address(&state, peer.as_ref().map(|peer| &peer.0), &headers);
     if let Err(retry_after) = state.access.resolves.take(&client) {
         return Err(ApiError::TooManyRequests {
             message: "too many handle lookups; try again shortly".to_owned(),
             retry_after,
         });
     }
-    let task = tokio::spawn(async move { resolver.resolve_verified_handle(&handle).await });
-    let resolved = match tokio::time::timeout(RESOLVE_TIMEOUT, task).await {
+    let mut task = tokio::spawn(async move { resolver.resolve_verified_handle(&handle).await });
+    let resolved = match tokio::time::timeout(RESOLVE_TIMEOUT, &mut task).await {
         Ok(Ok(resolved)) => resolved,
-        Ok(Err(_)) | Err(_) => {
+        Ok(Err(_)) => {
+            return Err(ApiError::Upstream(format!(
+                "{text} could not be resolved now"
+            )));
+        }
+        Err(_) => {
+            task.abort();
             return Err(ApiError::Upstream(format!(
                 "{text} could not be resolved now"
             )));
@@ -278,11 +260,10 @@ struct RefreshBody {
 /// marks the record revoked as `withdrawn` without fetching, tracked or not.
 async fn refresh(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path((did, rkey)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = principal(&caller)?;
     let mode = state.access.config.resolver.mode();
     let did = Did::parse(&did, mode)
         .map_err(|error| ApiError::BadRequest(format!("{did:?} is not a DID: {error}")))?
@@ -331,7 +312,7 @@ async fn refresh(
         // Withdrawing a tracked record only sets `revoked_at`, so only untracked inserts are
         // rate-limited.
         if !tracked {
-            take_self_call(&state, &did)?;
+            take_self_call(&state, &principal.account)?;
         }
         let withdrawn = identity
             .send(WithdrawSignature {
@@ -372,7 +353,7 @@ async fn refresh(
                 "signature record at://{did}/academy.rawkode.tartan.signature/{rkey} on this forge"
             )));
         }
-        take_self_call(&state, &did)?;
+        take_self_call(&state, &principal.account)?;
     }
     let reproved = identity
         .send(ReproveSignature {
@@ -403,12 +384,13 @@ async fn refresh(
     Ok(Json(answer))
 }
 
-/// Takes one `self` call for `did`, or answers 429 with `Retry-After`.
-fn take_self_call(state: &GatewayState, did: &str) -> Result<(), ApiError> {
+/// Takes one `self` call for `account` (matching `signature_routes::recheck`), or answers 429
+/// with `Retry-After`.
+fn take_self_call(state: &GatewayState, account: &str) -> Result<(), ApiError> {
     state
         .access
         .self_calls
-        .take(did)
+        .take(account)
         .map_err(|retry_after| ApiError::TooManyRequests {
             message: "too many signature refreshes for this account; try again later".to_owned(),
             retry_after,
