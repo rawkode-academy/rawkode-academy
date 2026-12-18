@@ -102,17 +102,27 @@ pub use crate::slug::{NodePath, NodePathError, PATH_MAX, Slug, SlugError};
 pub use crate::ui_check::{check_action_result, check_document, check_person_nodes, safe_link};
 pub use crate::walgit::{RefEvent, WalgitClient, verify_signature};
 
-use rivetkit::Registry;
+use rivetkit::{ActorConfig, Registry};
+
+/// The largest action call an actor accepts. Rivet's default is 64 KiB, far below its 1 MiB
+/// limit on replies, and an actor-to-actor call over it fails for good: an outbox delivering one
+/// large event (an import, a big config apply) would retry it forever. Reads stay well under it
+/// anyway (`event_log::READ_BYTES`); this is the room for a single event that is larger.
+const MAX_INCOMING_MESSAGE_BYTES: u32 = 1024 * 1024;
 
 /// Registers every Tartan actor type with `registry`.
 pub fn register_actors(registry: &mut Registry) {
-    registry.register_actor::<Forge>(actors::FORGE);
-    registry.register_actor::<Identity>(actors::IDENTITY);
-    registry.register_actor::<Group>(actors::GROUP);
-    registry.register_actor::<Repo>(actors::REPO);
-    registry.register_actor::<Subscriber>(actors::SUBSCRIBER);
-    registry.register_actor::<Inbox>(actors::INBOX);
-    registry.register_actor::<Extension>(actors::EXTENSION);
-    registry.register_actor::<CiControl>(actors::CI_CONTROL);
-    registry.register_actor::<CiLedger>(actors::CI_LEDGER);
+    let config = || ActorConfig {
+        max_incoming_message_size: MAX_INCOMING_MESSAGE_BYTES,
+        ..ActorConfig::default()
+    };
+    registry.register_actor_with::<Forge>(actors::FORGE, config());
+    registry.register_actor_with::<Identity>(actors::IDENTITY, config());
+    registry.register_actor_with::<Group>(actors::GROUP, config());
+    registry.register_actor_with::<Repo>(actors::REPO, config());
+    registry.register_actor_with::<Subscriber>(actors::SUBSCRIBER, config());
+    registry.register_actor_with::<Inbox>(actors::INBOX, config());
+    registry.register_actor_with::<Extension>(actors::EXTENSION, config());
+    registry.register_actor_with::<CiControl>(actors::CI_CONTROL, config());
+    registry.register_actor_with::<CiLedger>(actors::CI_LEDGER, config());
 }

@@ -5,6 +5,9 @@
 #   walgit and the engine run as tartan. Without a volume the directory is already tartan's.
 # - TARTAN_OAUTH_KEYS_B64 (a Fly secret) is the forge's private JWKS, base64-encoded. The forge
 #   refuses a key file anyone but its owner can read, so it is written 0600 and owned by tartan.
+# - Fly's machine API socket (/.fly/api) is root's alone. Native CI signs in to Namespace with
+#   the machine's OIDC token from it (ci.backend.namespace.auth.provider.kind "fly"), so the
+#   socket is handed to tartan's group. walgit and the Rivet engine run as tartan too.
 set -euo pipefail
 
 data=/var/lib/tartan
@@ -23,6 +26,13 @@ if [[ -d "$engine_logs" ]]; then
 		echo "--- previous rivet engine log: $log (last 40 lines)"
 		tail -n 40 "$engine_logs/$log" || true
 	done
+fi
+
+fly_api=/.fly/api
+if [[ -S "$fly_api" ]]; then
+	chmod o+x "$(dirname "$fly_api")"
+	chgrp "$gid" "$fly_api"
+	chmod g+rw "$fly_api"
 fi
 
 if [[ -n "${TARTAN_OAUTH_KEYS_B64:-}" ]]; then
