@@ -168,11 +168,12 @@ async fn classify_orphan(
         return OrphanDecision::Reap("instance exceeded backend deadline_at".to_owned());
     }
 
-    let ledger = match ci_ledger_handle(client, &handle.repo_id, None) {
+    let ledger = match ci_ledger_handle(client, &handle.repo_id, handle.pool.clone()) {
         Ok(h) => h,
         Err(error) => {
             tracing::warn!(
                 repo_id = %handle.repo_id,
+                pool = ?handle.pool,
                 instance_id = %handle.instance_id,
                 %error,
                 "could not open CiLedger handle during orphan sweep"
