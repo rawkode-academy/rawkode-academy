@@ -541,7 +541,18 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
                 let stdout = envelope_stdout.clone();
                 let seen_cmd = seen_run_cmd_srv.clone();
                 async move {
-                    *seen_cmd.lock().await = Some(body);
+                    let cmd: Vec<String> =
+                        serde_json::from_value(body["command"]["command"].clone()).expect("cmd");
+                    assert_eq!(cmd[0], "/bin/sh", "{cmd:?}");
+                    // The detached start carries the bootstrap; polls do not.
+                    if cmd.iter().any(|arg| arg == "--spec-b64") {
+                        *seen_cmd.lock().await = Some(body);
+                        return (
+                            StatusCode::OK,
+                            Json(json!({"exit_code": 0, "stdout": STANDARD.encode("started"), "stderr": ""})),
+                        );
+                    }
+                    assert!(body["command"].get("environment").is_none(), "polls carry no secrets");
                     (
                         StatusCode::OK,
                         Json(json!({
@@ -903,6 +914,10 @@ JSON
     let regional_run_calls_srv = regional_run_calls.clone();
     let run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let run_calls_srv = run_calls.clone();
+    let poll_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let poll_calls_srv = poll_calls.clone();
+    let finished: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let finished_srv = finished.clone();
     let app = Router::new()
         .route(
             "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance",
@@ -972,7 +987,26 @@ JSON
                 let exec_root = exec_root.clone();
                 let stub = stub_for_srv.clone();
                 let run_calls = run_calls_srv.clone();
+                let poll_calls = poll_calls_srv.clone();
+                let finished = finished_srv.clone();
                 async move {
+                    let cmd: Vec<String> =
+                        serde_json::from_value(body["command"]["command"].clone()).expect("cmd");
+                    if !cmd.iter().any(|arg| arg == "--spec-b64") {
+                        // A poll: the first finds the build still running, later ones its output.
+                        let polls = poll_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let done = finished.lock().await.clone();
+                        return match done {
+                            Some(stdout) if polls > 0 => (
+                                StatusCode::OK,
+                                Json(json!({"exit_code": 0, "stdout": STANDARD.encode(stdout), "stderr": ""})),
+                            ),
+                            _ => (
+                                StatusCode::OK,
+                                Json(json!({"exit_code": 75, "stdout": STANDARD.encode("tartan-attempt:running\n"), "stderr": ""})),
+                            ),
+                        };
+                    }
                     // Namespace can answer before the instance's agent is reachable.
                     if run_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                         return (
@@ -983,8 +1017,6 @@ JSON
                             })),
                         );
                     }
-                    let cmd: Vec<String> =
-                        serde_json::from_value(body["command"]["command"].clone()).expect("cmd");
                     let spec: BootstrapLaunchSpec = cmd
                         .windows(2)
                         .find(|w| w[0] == "--spec-b64")
@@ -1007,13 +1039,11 @@ JSON
                         ..BootstrapOptions::default()
                     };
                     let envelope = run_attempt(&spec, &opts);
+                    *finished.lock().await =
+                        Some(serde_json::to_string(&envelope).expect("json"));
                     (
                         StatusCode::OK,
-                        Json(json!({
-                            "exit_code": envelope.exit_code,
-                            "stdout": STANDARD.encode(serde_json::to_string(&envelope).expect("json")),
-                            "stderr": ""
-                        })),
+                        Json(json!({"exit_code": 0, "stdout": STANDARD.encode("started"), "stderr": ""})),
                     )
                 }
             }),
@@ -1055,6 +1085,7 @@ JSON
         clock,
         NamespaceBackendOptions {
             command_connect_grace: std::time::Duration::from_secs(1),
+            command_poll_interval: std::time::Duration::from_millis(20),
             ..NamespaceBackendOptions::default()
         },
     )
@@ -1103,7 +1134,11 @@ JSON
     assert_eq!(
         run_calls.load(std::sync::atomic::Ordering::SeqCst),
         2,
-        "RunCommandSync is retried once Namespace can reach the agent"
+        "the detached start is retried once Namespace can reach the agent"
+    );
+    assert!(
+        poll_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the build is polled while it runs, not held in one RunCommandSync"
     );
     assert_eq!(
         regional_run_calls.load(std::sync::atomic::Ordering::SeqCst),

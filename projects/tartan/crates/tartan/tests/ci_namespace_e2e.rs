@@ -156,6 +156,8 @@ struct MockNamespaceState {
     instances: Mutex<BTreeMap<String, MockInstance>>,
     create_payloads: Mutex<Vec<Value>>,
     destroyed_ids: Mutex<Vec<String>>,
+    /// Bootstrap command each instance's detached start received, replayed by its polls.
+    started: Mutex<BTreeMap<String, Vec<String>>>,
 }
 
 impl MockNamespaceState {
@@ -173,6 +175,7 @@ impl MockNamespaceState {
             instances: Mutex::new(BTreeMap::new()),
             create_payloads: Mutex::new(Vec::new()),
             destroyed_ids: Mutex::new(Vec::new()),
+            started: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -573,6 +576,27 @@ async fn handle_run_command(
     let cmd: Vec<String> =
         serde_json::from_value(body["command"]["command"].clone()).expect("command.command");
 
+    // The backend starts the bootstrap detached (`/bin/sh -c <start> ... <bootstrap args>`), then
+    // polls it with short calls (`/bin/sh -c <poll> ...`). Record the start and answer polls.
+    assert_eq!(cmd.first().map(String::as_str), Some("/bin/sh"), "{cmd:?}");
+    if cmd.iter().any(|arg| arg == "--spec-b64") {
+        st.started.lock().await.insert(id.to_owned(), cmd);
+        return (
+            StatusCode::OK,
+            Json(json!({"exit_code": 0, "stdout": STANDARD.encode("started"), "stderr": ""})),
+        );
+    }
+    let Some(cmd) = st.started.lock().await.get(id).cloned() else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "exit_code": 76,
+                "stdout": STANDARD.encode("tartan-attempt:missing"),
+                "stderr": ""
+            })),
+        );
+    };
+
     // Parse `--spec-b64` from the bootstrap invocation args so our mock builds exact matching reports.
     let spec: BootstrapLaunchSpec = cmd
         .windows(2)
@@ -591,7 +615,14 @@ async fn handle_run_command(
 
     if matches!(behavior, MockRunBehavior::Hanging) {
         // Stay running until aborted by cancel/timeout/drain.
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "exit_code": 75,
+                "stdout": STANDARD.encode("tartan-attempt:running"),
+                "stderr": ""
+            })),
+        );
     }
 
     let envelope = match behavior {

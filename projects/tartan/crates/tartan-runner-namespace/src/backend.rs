@@ -59,6 +59,30 @@ const FIRST_CONNECT_BACKOFF: Duration = Duration::from_secs(2);
 /// `Duration::ZERO`.
 const MIN_CONNECT_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONNECT_BACKOFF: Duration = Duration::from_secs(15);
+/// How often the detached bootstrap is polled. Each poll is a short `RunCommandSync`: Namespace
+/// cuts a single `RunCommandSync` held open for minutes (503 "error reading from server: EOF"),
+/// so the build itself never runs inside one.
+const COMMAND_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Consecutive transient poll failures tolerated before the attempt is reported as an
+/// infrastructure error.
+const MAX_POLL_FAILURES: u32 = 24;
+/// Directory inside the runner container holding the detached bootstrap's output and exit code.
+const DETACHED_STATE_DIR: &str = "/tmp/tartan-attempt";
+/// Starts the bootstrap (`"$@"`) in its own session so it outlives the `RunCommandSync` that
+/// started it. `mkdir` makes a retried start a no-op instead of a second build.
+const DETACHED_START_SCRIPT: &str = r#"d=$1; shift
+mkdir "$d" 2>/dev/null || { echo already-started; exit 0; }
+setsid sh -c 'd=$1; shift; "$@" >"$d/stdout" 2>"$d/stderr" </dev/null; echo $? >"$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"' tartan-attempt "$d" "$@" >/dev/null 2>&1 </dev/null &
+echo started"#;
+/// Reports the detached bootstrap: still running ([`POLL_RUNNING_EXIT`]), lost
+/// ([`POLL_MISSING_EXIT`]), or finished with its own stdout, stderr tail and exit code.
+const DETACHED_POLL_SCRIPT: &str = r#"d=$1
+[ -d "$d" ] || { echo tartan-attempt:missing; exit 76; }
+[ -f "$d/exit" ] || { echo tartan-attempt:running; exit 75; }
+cat "$d/stdout"; tail -c 65536 "$d/stderr" >&2; exit "$(cat "$d/exit")""#;
+const POLL_RUNNING_EXIT: i32 = 75;
+const POLL_MISSING_EXIT: i32 = 76;
+
 /// Maximum pages fetched in a single `ListInstances` pagination loop (guards against cursor cycles).
 const MAX_LIST_PAGES: usize = 100;
 
@@ -79,6 +103,8 @@ pub struct NamespaceBackendOptions {
     pub command_timeout: Duration,
     /// How long to retry `RunCommandSync` while Namespace cannot reach the instance's agent.
     pub command_connect_grace: Duration,
+    /// How often the detached bootstrap is polled for its exit status.
+    pub command_poll_interval: Duration,
 }
 
 impl Default for NamespaceBackendOptions {
@@ -91,6 +117,7 @@ impl Default for NamespaceBackendOptions {
             control_timeout: CONTROL_RPC_TIMEOUT,
             command_timeout: COMMAND_RPC_TIMEOUT,
             command_connect_grace: COMMAND_CONNECT_GRACE,
+            command_poll_interval: COMMAND_POLL_INTERVAL,
         }
     }
 }
@@ -415,6 +442,7 @@ impl NamespaceRunnerBackend {
         let tracker = self.tracker.clone();
         let bootstrap_bin = self.options.bootstrap_bin.clone();
         let connect_grace = self.options.command_connect_grace;
+        let poll_interval = self.options.command_poll_interval;
 
         tartan_telemetry::spawn_instrumented(async move {
             // Wait until the VM is ready before invoking CommandService/RunCommandSync.
@@ -434,37 +462,15 @@ impl NamespaceRunnerBackend {
                     let mut command = Vec::with_capacity(1 + bootstrap_args.len());
                     command.push(bootstrap_bin);
                     command.extend(bootstrap_args);
-                    let run_payload = RunCommandSyncPayload {
-                        instance_id: instance_id.clone(),
-                        target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
-                        command: CommandPayload {
-                            command,
-                            environment: bootstrap_env,
-                        },
+                    let commands = DetachedCommand {
+                        client: &client,
+                        endpoint: &command_endpoint,
+                        auth: &auth,
+                        instance_id: &instance_id,
                     };
-                    let give_up_at = tokio::time::Instant::now() + connect_grace;
-                    let mut backoff = FIRST_CONNECT_BACKOFF
-                        .min(connect_grace / 10)
-                        .max(MIN_CONNECT_BACKOFF);
-                    loop {
-                        let result = Self::call_rpc::<_, RunCommandSyncResponse>(
-                            &client,
-                            &command_endpoint,
-                            &auth,
-                            RPC_RUN_COMMAND_SYNC,
-                            &run_payload,
-                        )
-                        .await;
-                        match result {
-                            Err(BackendError::Transient(ref msg))
-                                if agent_not_reachable(msg)
-                                    && tokio::time::Instant::now() + backoff < give_up_at =>
-                            {
-                                tokio::time::sleep(backoff).await;
-                                backoff = (backoff * 2).min(MAX_CONNECT_BACKOFF);
-                            }
-                            other => break other,
-                        }
+                    match commands.start(command, bootstrap_env, connect_grace).await {
+                        Ok(()) => commands.wait(poll_interval).await,
+                        Err(err) => Err(err),
                     }
                 }
                 Err(err) => Err(err),
@@ -1126,9 +1132,119 @@ fn is_digest_pinned(image: &str) -> bool {
 
 /// True when Namespace's command service could not open a connection to the instance's agent,
 /// so the command was never delivered and retrying cannot run it twice.
-fn agent_not_reachable(msg: &str) -> bool {
-    msg.contains("RunCommandSync")
-        && (msg.contains("Error while dialing") || msg.contains("connection refused"))
+/// Runs the bootstrap detached inside the runner container and polls it with short
+/// `RunCommandSync` calls, so no RPC is held open for the length of the build.
+struct DetachedCommand<'a> {
+    client: &'a reqwest::Client,
+    endpoint: &'a str,
+    auth: &'a Arc<NamespaceAuth>,
+    instance_id: &'a str,
+}
+
+impl DetachedCommand<'_> {
+    async fn run(
+        &self,
+        command: Vec<String>,
+        environment: BTreeMap<String, String>,
+    ) -> Result<RunCommandSyncResponse, BackendError> {
+        let payload = RunCommandSyncPayload {
+            instance_id: self.instance_id.to_owned(),
+            target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
+            command: CommandPayload {
+                command,
+                environment,
+            },
+        };
+        NamespaceRunnerBackend::call_rpc(
+            self.client,
+            self.endpoint,
+            self.auth,
+            RPC_RUN_COMMAND_SYNC,
+            &payload,
+        )
+        .await
+    }
+
+    /// Starts the bootstrap, retrying transient failures for `grace`: the agent can be
+    /// unreachable just after `WaitInstanceSync`, and a retried start never starts a second build.
+    async fn start(
+        &self,
+        bootstrap: Vec<String>,
+        environment: BTreeMap<String, String>,
+        grace: Duration,
+    ) -> Result<(), BackendError> {
+        let mut command = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            DETACHED_START_SCRIPT.to_owned(),
+            "tartan-attempt".to_owned(),
+            DETACHED_STATE_DIR.to_owned(),
+        ];
+        command.extend(bootstrap);
+        let give_up_at = tokio::time::Instant::now() + grace;
+        let mut backoff = FIRST_CONNECT_BACKOFF
+            .min(grace / 10)
+            .max(MIN_CONNECT_BACKOFF);
+        loop {
+            match self.run(command.clone(), environment.clone()).await {
+                Ok(resp) if resp.exit_code == 0 => return Ok(()),
+                Ok(resp) => {
+                    return Err(BackendError::Permanent(format!(
+                        "starting tartan-attempt-bootstrap exited {}: {}",
+                        resp.exit_code,
+                        resp.stderr.trim()
+                    )));
+                }
+                Err(BackendError::Transient(_))
+                    if tokio::time::Instant::now() + backoff < give_up_at =>
+                {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_CONNECT_BACKOFF);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Polls until the bootstrap exits and returns its stdout, stderr tail and exit code.
+    async fn wait(&self, interval: Duration) -> Result<RunCommandSyncResponse, BackendError> {
+        let command = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            DETACHED_POLL_SCRIPT.to_owned(),
+            "tartan-attempt".to_owned(),
+            DETACHED_STATE_DIR.to_owned(),
+        ];
+        let mut failures = 0;
+        loop {
+            match self.run(command.clone(), BTreeMap::new()).await {
+                Ok(resp)
+                    if resp.exit_code == POLL_RUNNING_EXIT
+                        && resp.stdout.trim() == "tartan-attempt:running" =>
+                {
+                    failures = 0;
+                }
+                Ok(resp)
+                    if resp.exit_code == POLL_MISSING_EXIT
+                        && resp.stdout.trim() == "tartan-attempt:missing" =>
+                {
+                    return Err(BackendError::Transient(
+                        "tartan-attempt-bootstrap state is gone from the runner container"
+                            .to_owned(),
+                    ));
+                }
+                Ok(resp) => return Ok(resp),
+                Err(BackendError::Transient(msg)) => {
+                    failures += 1;
+                    if failures >= MAX_POLL_FAILURES {
+                        return Err(BackendError::Transient(msg));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }
 }
 
 fn classify_rpc_error(
@@ -1180,6 +1296,73 @@ mod tests {
     use super::*;
     use tartan_config::deployment::NamespaceAuthConfig;
     use tartan_forge::oidc_source::WorkloadAuth;
+
+    /// Runs one of the detached scripts through the real `/bin/sh`, as the agent would.
+    fn sh(script: &str, dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("tartan-attempt")
+            .arg(dir)
+            .args(extra)
+            .output()
+            .expect("run /bin/sh")
+    }
+
+    #[test]
+    fn detached_scripts_start_once_report_running_then_the_bootstrap_output() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("attempt");
+        let gate = tmp.path().join("gate");
+        let gate_arg = gate.to_str().expect("utf8");
+        let bootstrap = [
+            "/bin/sh",
+            "-c",
+            "while [ ! -e \"$1\" ]; do sleep 0.05; done; echo '{\"exit_code\":3}'; echo boom >&2; exit 3",
+            "bootstrap",
+            gate_arg,
+        ];
+
+        let poll = sh(DETACHED_POLL_SCRIPT, &dir, &[]);
+        assert_eq!(poll.status.code(), Some(POLL_MISSING_EXIT));
+        assert_eq!(
+            String::from_utf8_lossy(&poll.stdout).trim(),
+            "tartan-attempt:missing"
+        );
+
+        let start = sh(DETACHED_START_SCRIPT, &dir, &bootstrap);
+        assert!(start.status.success(), "{start:?}");
+        assert_eq!(String::from_utf8_lossy(&start.stdout).trim(), "started");
+        // A retried start does not start a second build.
+        let again = sh(DETACHED_START_SCRIPT, &dir, &bootstrap);
+        assert!(again.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&again.stdout).trim(),
+            "already-started"
+        );
+
+        let poll = sh(DETACHED_POLL_SCRIPT, &dir, &[]);
+        assert_eq!(poll.status.code(), Some(POLL_RUNNING_EXIT));
+        assert_eq!(
+            String::from_utf8_lossy(&poll.stdout).trim(),
+            "tartan-attempt:running"
+        );
+
+        std::fs::write(&gate, b"").expect("open gate");
+        let done = (0..200)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(25));
+                sh(DETACHED_POLL_SCRIPT, &dir, &[])
+            })
+            .find(|out| out.status.code() != Some(POLL_RUNNING_EXIT))
+            .expect("bootstrap finishes");
+        assert_eq!(done.status.code(), Some(3));
+        assert_eq!(
+            String::from_utf8_lossy(&done.stdout).trim(),
+            "{\"exit_code\":3}"
+        );
+        assert_eq!(String::from_utf8_lossy(&done.stderr).trim(), "boom");
+    }
 
     #[derive(Debug)]
     struct FixedClock;
