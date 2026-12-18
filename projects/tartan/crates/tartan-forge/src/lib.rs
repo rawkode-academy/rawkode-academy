@@ -34,11 +34,11 @@ mod walgit;
 
 pub use crate::actors::Destroy;
 pub use crate::actors::ci::{
-    AcquireCiSlot, CancelCiRun, CiAdmissionsStatus, CiAttemptView, CiCheckView, CiControl,
-    CiLeaseSlot, CiLedger, CiRunDetail, CiRunMutationReply, CiRunSummary, DispatchCiReply,
-    GetCiAdmissions, GetCiRun, IngestRefUpdate, ListCiChecks, ListCiRuns, ListCiSlots,
-    ManualDispatchCi, ReconcileCi, ReconcileSummary, ReleaseCiSlot, RenewCiSlot, RerunCiRun,
-    SetCiAdmissions, SlotAcquireResult, WakeFromRepo,
+    AcquireCiSlot, CancelCiRun, CheckRegistryGrant, CiAdmissionsStatus, CiAttemptView, CiCheckView,
+    CiControl, CiLeaseSlot, CiLedger, CiRunDetail, CiRunMutationReply, CiRunSummary,
+    DispatchCiReply, GetCiAdmissions, GetCiRun, IngestRefUpdate, ListCiChecks, ListCiRuns,
+    ListCiSlots, ManualDispatchCi, ReconcileCi, ReconcileSummary, ReleaseCiSlot, RenewCiSlot,
+    RerunCiRun, SetCiAdmissions, SlotAcquireResult, WakeFromRepo,
 };
 pub use crate::actors::extension::{
     Act, Badges, CallReply, CallTool, Caller, CallerKind, DeliverEvents, Disable, Extension,
@@ -63,8 +63,8 @@ pub use crate::actors::installations::{
 #[cfg(feature = "legacy-org-seed")]
 pub use crate::actors::legacy::LegacySeed;
 pub use crate::actors::oci::{
-    ListOciTags, OCI_TAGS_MAX, OciBlobQuery, PutOciManifest, PutOciManifestReply, RecordOciBlob,
-    ResolveOciManifest,
+    ListOciTagged, ListOciTags, OCI_TAGS_MAX, OciBlobQuery, PromoteOciImage, PromoteOciImageReply,
+    PutOciManifest, PutOciManifestReply, RecordOciBlob, ResolveOciManifest,
 };
 pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 pub use crate::actors::repo::{

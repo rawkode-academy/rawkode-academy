@@ -20,7 +20,8 @@ use crate::actors::installations::{
     ListInstallations, Wanted,
 };
 use crate::actors::oci::{
-    ListOciTags, OCI_SCHEMA, OciBlobQuery, PutOciManifest, RecordOciBlob, ResolveOciManifest,
+    ListOciTagged, ListOciTags, OCI_SCHEMA, OciBlobQuery, PromoteOciImage, PutOciManifest,
+    RecordOciBlob, ResolveOciManifest,
 };
 use crate::actors::projects::{self, ListProjects, PROJECTS_SCHEMA, ProjectInfo, ProjectQuery};
 use crate::actors::revisions::{ChangeRevisions, REVISIONS_SCHEMA};
@@ -251,6 +252,8 @@ crate::actors::action_set!(
         ResolveOciManifest,
         ListOciTags,
         PutOciManifest,
+        ListOciTagged,
+        PromoteOciImage,
         InstallationQuery,
         ListInstallations,
         ListProjects,
@@ -289,7 +292,7 @@ impl Actor for Repo {
         installations::migrate(ctx.sql()).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), PROJECTS_SCHEMA).await?;
-        for column in ["display_name", "group_name", "image"] {
+        for column in ["display_name", "group_name", "image", "ci_pipelines"] {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
         }
         crate::actors::add_column(ctx.sql(), "repo_image", "sha", "TEXT").await?;

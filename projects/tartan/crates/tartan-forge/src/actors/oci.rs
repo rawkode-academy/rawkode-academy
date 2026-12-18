@@ -148,6 +148,59 @@ impl Action for PutOciManifest {
     const NAME: &'static str = "putOciManifest";
 }
 
+/// The images under `prefix` (the image `prefix` itself and every sub-name below it) whose tag
+/// `tag` exists, with the digest it points at.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListOciTagged {
+    /// The image name, relative to the repository's path, to look under.
+    pub prefix: String,
+    /// The tag to look for.
+    pub tag: String,
+}
+
+impl Action for ListOciTagged {
+    type Output = Vec<(String, String)>;
+
+    const NAME: &'static str = "listOciTagged";
+}
+
+/// Copies what image `from` holds into image `to` and points `to`'s tag `tag` at `digest`,
+/// once `from`'s tag `tag` points at `digest`. CI uses it to promote an image an attempt pushed
+/// to its quarantine name, after the attempt passed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PromoteOciImage {
+    /// The image to copy from, relative to the repository's path.
+    pub from: String,
+    /// The image to copy into, relative to the repository's path.
+    pub to: String,
+    /// The tag, the same in both.
+    pub tag: String,
+    /// The manifest digest `from`'s tag must point at.
+    pub digest: String,
+    /// The manifest's annotations, for the event.
+    pub annotations: BTreeMap<String, String>,
+    /// Who promotes it, recorded as the pusher.
+    pub pusher: String,
+}
+
+impl Action for PromoteOciImage {
+    type Output = PromoteOciImageReply;
+
+    const NAME: &'static str = "promoteOciImage";
+}
+
+/// What [`PromoteOciImage`] did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PromoteOciImageReply {
+    /// `to`'s tag points at the digest; `previous` is what it pointed at before.
+    Promoted {
+        /// The tag's previous digest.
+        previous: Option<String>,
+    },
+    /// `from`'s tag no longer points at the digest, so nothing changed.
+    Moved,
+}
+
 /// What [`PutOciManifest`] did.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PutOciManifestReply {
@@ -354,6 +407,168 @@ impl Handler<PutOciManifest> for Repo {
                 },
                 SqliteTransactionOptions {
                     name: Some("put_oci_manifest"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        if appended {
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        }
+        Ok(reply)
+    }
+}
+
+impl Handler<ListOciTagged> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ListOciTagged,
+    ) -> Result<Vec<(String, String)>> {
+        let rows = ctx
+            .sql()
+            .query(
+                "SELECT name, digest FROM oci_tags
+                 WHERE tag = ?1 AND (name = ?2 OR substr(name, 1, length(?2) + 1) = ?2 || '/')
+                 ORDER BY name LIMIT ?3",
+                Some(vec![
+                    param_text(action.tag),
+                    param_text(action.prefix),
+                    param_integer(i64::try_from(OCI_TAGS_MAX)?),
+                ]),
+            )
+            .await?;
+        rows.rows
+            .iter()
+            .map(|row| Ok((text(row, 0)?, text(row, 1)?)))
+            .collect()
+    }
+}
+
+impl Handler<PromoteOciImage> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: PromoteOciImage,
+    ) -> Result<PromoteOciImageReply> {
+        let path = self.node(&ctx).await?.path.to_string();
+        let source = self.source();
+        let (reply, appended) = ctx
+            .sql()
+            .transaction(
+                move |tx| async move {
+                    let current = tx
+                        .execute(
+                            "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
+                            Some(vec![
+                                param_text(action.from.as_str()),
+                                param_text(action.tag.as_str()),
+                            ]),
+                        )
+                        .await?;
+                    let current = current.rows.first().map(|row| text(row, 0)).transpose()?;
+                    if current.as_deref() != Some(action.digest.as_str()) {
+                        return Ok((PromoteOciImageReply::Moved, false));
+                    }
+                    let now = now_ms();
+                    tx.execute(
+                        "INSERT OR IGNORE INTO oci_blobs (name, digest, added_at)
+                         SELECT ?1, digest, ?3 FROM oci_blobs WHERE name = ?2",
+                        Some(vec![
+                            param_text(action.to.as_str()),
+                            param_text(action.from.as_str()),
+                            param_integer(now),
+                        ]),
+                    )
+                    .await?;
+                    let copied = tx
+                        .execute(
+                            "INSERT OR IGNORE INTO oci_manifests
+                               (name, digest, media_type, artifact_type, subject, size,
+                                pushed_by, pushed_at)
+                             SELECT ?1, digest, media_type, artifact_type, subject, size, ?3, ?4
+                             FROM oci_manifests WHERE name = ?2",
+                            Some(vec![
+                                param_text(action.to.as_str()),
+                                param_text(action.from.as_str()),
+                                param_text(action.pusher.as_str()),
+                                param_integer(now),
+                            ]),
+                        )
+                        .await?;
+                    let image = full_name(&path, &action.to);
+                    let from_image = full_name(&path, &action.from);
+                    let mut appended = false;
+                    if copied.changes > 0 {
+                        let manifest = tx
+                            .execute(
+                                "SELECT media_type, artifact_type, subject, size
+                                 FROM oci_manifests WHERE name = ? AND digest = ?",
+                                Some(vec![
+                                    param_text(action.to.as_str()),
+                                    param_text(action.digest.as_str()),
+                                ]),
+                            )
+                            .await?;
+                        if let Some(row) = manifest.rows.first() {
+                            let data = json!({
+                                "image": image,
+                                "name": action.to,
+                                "digest": action.digest,
+                                "media_type": text(row, 0)?,
+                                "artifact_type": crate::sql::optional_text(row, 1)?,
+                                "subject": crate::sql::optional_text(row, 2)?,
+                                "size": crate::sql::integer(row, 3)?,
+                                "annotations": action.annotations,
+                                "tag": action.tag,
+                                "pusher": action.pusher,
+                                "promoted_from": from_image,
+                            });
+                            append(&tx, &source, "registry.manifest.pushed", data).await?;
+                            appended = true;
+                        }
+                    }
+                    let before = tx
+                        .execute(
+                            "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
+                            Some(vec![
+                                param_text(action.to.as_str()),
+                                param_text(action.tag.as_str()),
+                            ]),
+                        )
+                        .await?;
+                    let previous = before.rows.first().map(|row| text(row, 0)).transpose()?;
+                    if previous.as_deref() != Some(action.digest.as_str()) {
+                        tx.execute(
+                            "INSERT INTO oci_tags (name, tag, digest, pushed_by, updated_at)
+                             VALUES (?, ?, ?, ?, ?)
+                             ON CONFLICT (name, tag) DO UPDATE SET digest = excluded.digest,
+                               pushed_by = excluded.pushed_by,
+                               updated_at = excluded.updated_at",
+                            Some(vec![
+                                param_text(action.to.as_str()),
+                                param_text(action.tag.as_str()),
+                                param_text(action.digest.as_str()),
+                                param_text(action.pusher.as_str()),
+                                param_integer(now),
+                            ]),
+                        )
+                        .await?;
+                        let data = json!({
+                            "image": image,
+                            "name": action.to,
+                            "tag": action.tag,
+                            "digest": action.digest,
+                            "previous": previous,
+                            "pusher": action.pusher,
+                            "promoted_from": from_image,
+                        });
+                        append(&tx, &source, "registry.tag.updated", data).await?;
+                        appended = true;
+                    }
+                    Ok((PromoteOciImageReply::Promoted { previous }, appended))
+                },
+                SqliteTransactionOptions {
+                    name: Some("promote_oci_image"),
                     timeout: None,
                 },
             )

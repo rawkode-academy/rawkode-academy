@@ -1,6 +1,7 @@
 //! Native CI runner backend interface, deterministic test double, and strict report validation.
 
 pub mod backend;
+pub mod registry;
 pub mod report;
 
 pub use backend::{

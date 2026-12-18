@@ -159,6 +159,7 @@ impl Cli {
             attempt_id,
             ref_name,
             event: self.event.clone(),
+            registry: None,
         })
     }
 

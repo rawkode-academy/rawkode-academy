@@ -123,6 +123,44 @@ Configure one OIDC trust relationship in your Namespace tenant for audience `fed
 - **Custom HTTP metadata endpoint (`provider.kind: "http"`)**: point `url` at your platform's OIDC token endpoint (`https://...`), optionally passing the audience via `audience_param` or `audience_field`, extracting the token via `response_field`, and authenticating via `auth_env`.
 - **Self-hosted ES256 issuer (`provider.kind: "self_issuer"`)**: generate a mode-`0600` ES256 private JWKS (`tt admin oauth keygen > ci-oidc-key.json`), point `key_file_env` at its path, and set `issuer` to `TARTAN_PUBLIC_URL`. Tartan automatically exposes unauthenticated `GET /.well-known/openid-configuration` and `GET /-/oidc/jwks.json` (public coordinates only; the private key never leaves memory). Register `TARTAN_PUBLIC_URL` as a trusted OIDC issuer in Namespace IAM matching your configured `subject`.
 
+## Which pipelines run
+
+A push to a branch or tag runs, for every [project](/projects/) of the repository, its cuenv pipeline `default`, then each pipeline that only the forge runs: one whose `providers` include `tartan` (or that sets none while `ci.providers` does). Project discovery reads them from `env.cue` on the default branch. `cuenv sync ci` writes no GitHub workflow for them, so GitHub never runs them:
+
+```cue
+ci: {
+	providers: ["github"]
+	pipelines: {
+		default: tasks: [_t.test]
+		image: {
+			providers: ["tartan"]
+			tasks: [_t.image]
+		}
+	}
+}
+```
+
+## Images from CI
+
+An attempt can build container images and push them to the forge's own [registry](/images/), but only to a quarantine name. The forge promotes them once the attempt passes.
+
+- **Grant.** The runner backend gives the attempt a registry grant, `tartan_ci_<attempt_id>_<secret>`, derived from the attempt's lease token. The bootstrap writes it to a Docker `config.json` and gives `cuenv ci` three variables: `DOCKER_CONFIG`, `TARTAN_CI_IMAGE_PREFIX` (`<host>/<repository>/ci/<attempt_id>`) and `TARTAN_CI_REVISION` (the head commit).
+- **Quarantine.** The grant pushes and pulls only `<repository>/ci/<attempt_id>` and the names under it, and only while the attempt is dispatching or running and inside its deadline. Any other image it pulls is read anonymously. No other credential may push to a `ci/` name.
+- **Promotion.** When the attempt passes and its check moves, the ledger looks at every image under the attempt's quarantine tagged with the head commit. Each one whose manifest carries `org.opencontainers.image.revision` set to the head commit is copied to the same name without `ci/<attempt_id>` and tagged with the head commit. For example, `acme/api/ci/att_…/worker:<sha>` becomes `acme/api/worker:<sha>`. The `registry.manifest.pushed` and `registry.tag.updated` events carry `promoted_from`. An attempt that fails, or is superseded by a newer head, promotes nothing.
+
+The pilot runner image ships rootless BuildKit, so an image task builds and pushes without a daemon or root:
+
+```sh
+export XDG_RUNTIME_DIR="$HOME/.run" && mkdir -p "$XDG_RUNTIME_DIR"
+buildctl-daemonless.sh build \
+  --frontend dockerfile.v0 --local context=. --local dockerfile=. \
+  --output "type=image,name=$TARTAN_CI_IMAGE_PREFIX/worker:$TARTAN_CI_REVISION,push=true,annotation-manifest.org.opencontainers.image.revision=$TARTAN_CI_REVISION"
+```
+
+`docker buildx build --annotation "manifest:org.opencontainers.image.revision=…" --push` does the same where a Docker daemon exists. The pilot VMs block outbound traffic, so a build that fetches base images or dependencies needs them allowed or pre-fetched.
+
+The grant reaches the runner VM inside the bootstrap's launch spec, so Namespace's command API sees it. It can only write a quarantine that dies with the attempt.
+
 ## Pilot runner image and digest pinning
 
 The pilot Linux `amd64` runner image is defined in `projects/tartan/container/ci-pilot/Dockerfile`:

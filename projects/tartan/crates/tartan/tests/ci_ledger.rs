@@ -27,6 +27,7 @@ const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const SHA_D: &str = "dddddddddddddddddddddddddddddddddddddddd";
+const SHA_E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 const RUNNER_IMAGE: &str = "ghcr.io/rawkode-academy/tartan-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -330,6 +331,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_cancellation_and_timeout(&env).await;
     test_stop_and_drain_admissions_switch(&env).await;
     test_stale_success_fencing_out_of_order_completion(&env).await;
+    test_image_lane_quarantine_and_promotion(&env).await;
 
     // Final invariant: zero leaked/unreaped runner instances across all scenarios!
     assert!(
@@ -1270,4 +1272,214 @@ async fn test_stale_success_fencing_out_of_order_completion(env: &CiTestEnv) {
         .expect("fence check");
     assert_eq!(check.head_sha, SHA_B);
     assert_eq!(check.state, "failed");
+}
+
+fn sha256_digest(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+fn basic(secret: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("tartan:{secret}"))
+    )
+}
+
+/// Pushes a one-layer OCI image as `name:tag` with `revision` as its revision annotation; the
+/// status of the manifest push, and the manifest's digest.
+async fn push_image(
+    env: &CiTestEnv,
+    auth: &str,
+    name: &str,
+    tag: &str,
+    revision: &str,
+) -> (u16, String) {
+    let config = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+    let layer = format!("layer for {name} at {revision}").into_bytes();
+    for blob in [&config, &layer] {
+        let response = env
+            .http
+            .post(format!(
+                "{}/v2/{name}/blobs/uploads/?digest={}",
+                env.base,
+                sha256_digest(blob)
+            ))
+            .header("authorization", auth)
+            .body(blob.clone())
+            .send()
+            .await
+            .expect("blob upload");
+        if response.status().as_u16() != 201 {
+            return (response.status().as_u16(), String::new());
+        }
+    }
+    let manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": sha256_digest(&config),
+            "size": config.len(),
+        },
+        "layers": [{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "digest": sha256_digest(&layer),
+            "size": layer.len(),
+        }],
+        "annotations": { "org.opencontainers.image.revision": revision },
+    }))
+    .expect("manifest");
+    let digest = sha256_digest(&manifest);
+    let response = env
+        .http
+        .put(format!("{}/v2/{name}/manifests/{tag}", env.base))
+        .header("authorization", auth)
+        .header("content-type", "application/vnd.oci.image.manifest.v1+json")
+        .body(manifest)
+        .send()
+        .await
+        .expect("manifest push");
+    (response.status().as_u16(), digest)
+}
+
+async fn test_image_lane_quarantine_and_promotion(env: &CiTestEnv) {
+    let ledger = ci_ledger_handle(&env.client, &env.repo_id, None).expect("ledger");
+    env.fake.script_for_head(SHA_E, FakeScript::Hanging);
+    let run = ledger
+        .send(IngestRefUpdate {
+            host_seq: 300,
+            ref_name: "refs/heads/image-branch".into(),
+            old_sha: ZERO_SHA.into(),
+            new_sha: SHA_E.into(),
+            project_name: "web".into(),
+            project_root: ".".into(),
+            pipeline_name: "ci".into(),
+        })
+        .await
+        .expect("run")
+        .expect("detail");
+    let attempt = run.attempts[0].attempt_id.clone();
+    env.reconcile(&env.repo_id, false).await;
+    let request = env
+        .fake
+        .create_calls()
+        .into_iter()
+        .find(|r| r.attempt_id == attempt)
+        .expect("the attempt was dispatched");
+    let grant = basic(&tartan_forge::ci::registry::registry_grant(
+        &attempt,
+        &request.lease_token,
+    ));
+    let repo = &env.repo_path;
+
+    // The grant logs in, and pushes to the attempt's quarantine image.
+    let login = env
+        .http
+        .get(format!("{}/v2/", env.base))
+        .header("authorization", &grant)
+        .send()
+        .await
+        .expect("login");
+    assert_eq!(login.status().as_u16(), 200);
+    let quarantined = format!("{repo}/ci/{attempt}/tartan");
+    let (status, digest) = push_image(env, &grant, &quarantined, SHA_E, SHA_E).await;
+    assert_eq!(status, 201, "a grant pushes to its quarantine image");
+    let wrong_revision = format!("{repo}/ci/{attempt}/other");
+    let (status, _) = push_image(env, &grant, &wrong_revision, SHA_E, SHA_A).await;
+    assert_eq!(status, 201);
+
+    // Nowhere else: not a real image, not another attempt's quarantine.
+    let (status, _) = push_image(env, &grant, &format!("{repo}/tartan"), SHA_E, SHA_E).await;
+    assert_eq!(status, 403, "a grant never pushes outside its quarantine");
+    let (status, _) = push_image(
+        env,
+        &grant,
+        &format!("{repo}/ci/att_someoneelse/tartan"),
+        SHA_E,
+        SHA_E,
+    )
+    .await;
+    assert_eq!(status, 403);
+    // And people don't push to quarantine names.
+    let (status, _) = push_image(
+        env,
+        &format!("Bearer {}", env.writer_token),
+        &format!("{repo}/ci/{attempt}/tartan"),
+        "manual",
+        SHA_E,
+    )
+    .await;
+    assert_eq!(status, 403, "only a grant pushes to ci/ images");
+
+    // Nothing is promoted while the attempt runs.
+    let pending = env
+        .http
+        .head(format!("{}/v2/{repo}/tartan/manifests/{SHA_E}", env.base))
+        .bearer_auth(&env.reader_token)
+        .send()
+        .await
+        .expect("head");
+    assert_eq!(pending.status().as_u16(), 404);
+
+    assert!(env.fake.complete_attempt(
+        &attempt,
+        FakeScript::Pass {
+            tasks: vec![FakeTaskResult::passed("image")],
+        },
+    ));
+    env.reconcile(&env.repo_id, false).await;
+
+    // The passed attempt's image is promoted under the head commit; the one whose revision
+    // annotation is another commit is not.
+    let promoted = env
+        .http
+        .head(format!("{}/v2/{repo}/tartan/manifests/{SHA_E}", env.base))
+        .bearer_auth(&env.reader_token)
+        .send()
+        .await
+        .expect("head");
+    assert_eq!(promoted.status().as_u16(), 200);
+    assert_eq!(
+        promoted
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|v| v.to_str().ok()),
+        Some(digest.as_str())
+    );
+    let other = env
+        .http
+        .head(format!("{}/v2/{repo}/other/manifests/{SHA_E}", env.base))
+        .bearer_auth(&env.reader_token)
+        .send()
+        .await
+        .expect("head");
+    assert_eq!(other.status().as_u16(), 404);
+
+    // The grant ends with the attempt.
+    let ended = env
+        .http
+        .get(format!("{}/v2/{quarantined}/tags/list", env.base))
+        .header("authorization", &grant)
+        .send()
+        .await
+        .expect("tags");
+    assert_eq!(ended.status().as_u16(), 401);
+
+    let events = repo_handle(&env.client, &env.repo_id, None)
+        .expect("repo")
+        .send(ReadEvents {
+            after: 0,
+            limit: 500,
+        })
+        .await
+        .expect("events");
+    assert!(
+        events.iter().any(|e| e.kind == "registry.tag.updated"
+            && e.data["name"] == "tartan"
+            && e.data["tag"] == SHA_E
+            && e.data["promoted_from"] == format!("{repo}/ci/{attempt}/tartan")),
+        "the promotion is an event"
+    );
 }

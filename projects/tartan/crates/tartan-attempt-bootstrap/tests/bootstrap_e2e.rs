@@ -172,6 +172,7 @@ echo "cuenv stub completed"
         attempt_id: "att_01".to_owned(),
         ref_name: "refs/heads/main".to_owned(),
         event: "push".to_owned(),
+        registry: None,
     };
     let spec_b64 = STANDARD.encode(serde_json::to_vec(&spec).expect("json"));
 
@@ -308,6 +309,7 @@ fn rejects_missing_or_mismatched_head_sha_without_invoking_cuenv() {
         attempt_id: "att_02".to_owned(),
         ref_name: "refs/heads/main".to_owned(),
         event: "manual".to_owned(),
+        registry: None,
     };
 
     let out = Command::new(BOOTSTRAP_BIN)
@@ -375,6 +377,7 @@ exit 0
         attempt_id: "att_03".to_owned(),
         ref_name: "refs/heads/main".to_owned(),
         event: "push".to_owned(),
+        registry: None,
     };
 
     let out = Command::new(BOOTSTRAP_BIN)
@@ -477,6 +480,7 @@ fn rejects_unsafe_launch_spec_inputs() {
         attempt_id: "att_1".to_owned(),
         ref_name: "refs/heads/main".to_owned(),
         event: "push".to_owned(),
+        registry: None,
     };
     assert!(valid.validate().is_ok());
 
@@ -555,6 +559,7 @@ printf '{"ok":true}' >&"$RFD"
         attempt_id: "att_non_cue".to_owned(),
         ref_name: "refs/heads/main".to_owned(),
         event: "manual".to_owned(),
+        registry: None,
     };
 
     let out = Command::new(BOOTSTRAP_BIN)
