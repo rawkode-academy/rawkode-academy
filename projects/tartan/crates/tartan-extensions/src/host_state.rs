@@ -46,6 +46,28 @@ pub enum Effect {
 const RANDOM_MAX: u32 = 4096;
 /// The most keys `kv.list-keys` returns.
 const KV_LIST_MAX: u32 = 1000;
+/// Maximum key size in bytes for `kv.put` / `kv.get` / `kv.delete`.
+pub(crate) const KV_KEY_MAX_BYTES: usize = 1024;
+/// Maximum value size in bytes for `kv.put`.
+pub(crate) const KV_VALUE_MAX_BYTES: usize = 1024 * 1024;
+/// Maximum length in bytes of one `host.log` message before truncation.
+pub(crate) const LOG_MSG_MAX_BYTES: usize = 4096;
+/// Maximum rows returned from a single `sql.exec` call.
+pub(crate) const SQL_MAX_ROWS: usize = 10_000;
+/// Maximum approximate bytes returned from a single `sql.exec` call.
+pub(crate) const SQL_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum query length in bytes accepted by `sql.exec`.
+pub(crate) const SQL_MAX_QUERY_BYTES: usize = 256 * 1024;
+/// Maximum bind parameters accepted by `sql.exec`.
+pub(crate) const SQL_MAX_PARAMS: usize = 1000;
+/// Maximum buffered effects in a single extension call.
+pub(crate) const EFFECTS_MAX_COUNT: usize = 256;
+/// Maximum byte length of a single emitted effect payload.
+pub(crate) const EFFECT_DATA_MAX_BYTES: usize = 256 * 1024;
+/// Maximum total buffered effect bytes in a single extension call.
+pub(crate) const EFFECTS_TOTAL_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum timer key length in bytes.
+pub(crate) const TIMER_KEY_MAX_BYTES: usize = 256;
 
 /// What a call's host functions reach.
 pub(crate) struct HostState {
@@ -53,6 +75,7 @@ pub(crate) struct HostState {
     pub(crate) config: String,
     pub(crate) kind: CallKind,
     pub(crate) effects: Vec<Effect>,
+    effects_bytes: usize,
     pub(crate) limits: StoreLimits,
     /// Names the installation in logs.
     pub(crate) label: String,
@@ -75,6 +98,7 @@ impl HostState {
             config,
             kind,
             effects: Vec::new(),
+            effects_bytes: 0,
             limits,
             label,
             caller,
@@ -86,8 +110,32 @@ impl HostState {
         matches!(self.kind, CallKind::ReadOnly | CallKind::ReadTool)
     }
 
-    /// Runs a host statement, which the guard does not apply to.
-    async fn host_exec(&mut self, query: &str, params: Vec<SqlValue>) -> wasmtime::Result<SqlRows> {
+    /// Runs a host KV read without ever executing DDL. When `_tartan_kv` does not exist yet,
+    /// returns `Ok(None)` so read-only calls stay strictly read-only.
+    async fn host_kv_read(
+        &self,
+        query: &str,
+        params: Vec<SqlValue>,
+    ) -> wasmtime::Result<Option<SqlRows>> {
+        let result = if self.read_only() {
+            self.sql.exec_read_only(query, params).await
+        } else {
+            self.sql.exec(query, params).await
+        };
+        match result {
+            Ok(rows) => Ok(Some(rows)),
+            Err(error) if is_missing_kv_table(&error) => Ok(None),
+            Err(error) => Err(wasmtime::Error::from_anyhow(error)),
+        }
+    }
+
+    /// Runs a host KV write (only reachable in read-write calls), creating `_tartan_kv` on first
+    /// write if the actor has not created it yet.
+    async fn host_kv_write(
+        &mut self,
+        query: &str,
+        params: Vec<SqlValue>,
+    ) -> wasmtime::Result<SqlRows> {
         if !self.kv_ready {
             self.sql
                 .exec(
@@ -103,6 +151,23 @@ impl HostState {
             .await
             .map_err(wasmtime::Error::from_anyhow)
     }
+}
+
+fn is_missing_kv_table(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    text.contains("no such table") && text.contains("_tartan_kv")
+}
+
+/// Truncates `msg` to at most `max_bytes` on a UTF-8 character boundary.
+fn truncate_utf8(msg: &str, max_bytes: usize) -> &str {
+    if msg.len() <= max_bytes {
+        return msg;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    &msg[..end]
 }
 
 /// Milliseconds since the Unix epoch.
@@ -121,6 +186,16 @@ impl sql::Host for HostState {
         query: String,
         params: Vec<sql::Value>,
     ) -> wasmtime::Result<Result<sql::Rows, types::Error>> {
+        if query.len() > SQL_MAX_QUERY_BYTES {
+            return Ok(Err(types::Error::Invalid(format!(
+                "query exceeds {SQL_MAX_QUERY_BYTES} bytes"
+            ))));
+        }
+        if params.len() > SQL_MAX_PARAMS {
+            return Ok(Err(types::Error::Invalid(format!(
+                "query has more than {SQL_MAX_PARAMS} parameters"
+            ))));
+        }
         if let Some(reason) = check_statement(&query, self.read_only()) {
             return Ok(Err(types::Error::Denied(reason.to_owned())));
         }
@@ -131,15 +206,27 @@ impl sql::Host for HostState {
             self.sql.exec(&query, params).await
         };
         match result {
-            Ok(rows) => Ok(Ok(sql::Rows {
-                columns: rows.columns,
-                values: rows
-                    .values
-                    .into_iter()
-                    .map(|row| row.into_iter().map(to_wit).collect())
-                    .collect(),
-                rows_written: rows.rows_written,
-            })),
+            Ok(rows) => {
+                if rows.values.len() > SQL_MAX_ROWS {
+                    return Ok(Err(types::Error::Invalid(format!(
+                        "query returned more than {SQL_MAX_ROWS} rows"
+                    ))));
+                }
+                if rows.approx_bytes() > SQL_MAX_BYTES {
+                    return Ok(Err(types::Error::Invalid(format!(
+                        "query result exceeds {SQL_MAX_BYTES} bytes"
+                    ))));
+                }
+                Ok(Ok(sql::Rows {
+                    columns: rows.columns,
+                    values: rows
+                        .values
+                        .into_iter()
+                        .map(|row| row.into_iter().map(to_wit).collect())
+                        .collect(),
+                    rows_written: rows.rows_written,
+                }))
+            }
             Err(error) => Ok(Err(types::Error::Invalid(format!("{error:#}")))),
         }
     }
@@ -167,12 +254,18 @@ fn to_wit(value: SqlValue) -> sql::Value {
 
 impl kv::Host for HostState {
     async fn get(&mut self, key: String) -> wasmtime::Result<Option<Vec<u8>>> {
-        let rows = self
-            .host_exec(
+        if key.len() > KV_KEY_MAX_BYTES {
+            wasmtime::bail!("kv.get key exceeds {KV_KEY_MAX_BYTES} bytes");
+        }
+        let Some(rows) = self
+            .host_kv_read(
                 "SELECT value FROM _tartan_kv WHERE key = ?",
                 vec![SqlValue::Text(key)],
             )
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
         Ok(
             match rows
                 .values
@@ -190,7 +283,13 @@ impl kv::Host for HostState {
         if self.read_only() {
             wasmtime::bail!("kv.put in a read-only call");
         }
-        self.host_exec(
+        if key.len() > KV_KEY_MAX_BYTES {
+            wasmtime::bail!("kv.put key exceeds {KV_KEY_MAX_BYTES} bytes");
+        }
+        if value.len() > KV_VALUE_MAX_BYTES {
+            wasmtime::bail!("kv.put value exceeds {KV_VALUE_MAX_BYTES} bytes");
+        }
+        self.host_kv_write(
             "INSERT INTO _tartan_kv (key, value) VALUES (?, ?)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             vec![SqlValue::Text(key), SqlValue::Blob(value)],
@@ -203,8 +302,11 @@ impl kv::Host for HostState {
         if self.read_only() {
             wasmtime::bail!("kv.delete in a read-only call");
         }
+        if key.len() > KV_KEY_MAX_BYTES {
+            wasmtime::bail!("kv.delete key exceeds {KV_KEY_MAX_BYTES} bytes");
+        }
         let rows = self
-            .host_exec(
+            .host_kv_write(
                 "DELETE FROM _tartan_kv WHERE key = ?",
                 vec![SqlValue::Text(key)],
             )
@@ -213,16 +315,22 @@ impl kv::Host for HostState {
     }
 
     async fn list_keys(&mut self, prefix: String, limit: u32) -> wasmtime::Result<Vec<String>> {
+        if prefix.len() > KV_KEY_MAX_BYTES {
+            wasmtime::bail!("kv.list-keys prefix exceeds {KV_KEY_MAX_BYTES} bytes");
+        }
         // `prefix` is matched with substr, not LIKE, so `%` and `_` in it are literal.
-        let rows = self
-            .host_exec(
+        let Some(rows) = self
+            .host_kv_read(
                 "SELECT key FROM _tartan_kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key LIMIT ?2",
                 vec![
                     SqlValue::Text(prefix),
                     SqlValue::Integer(i64::from(limit.min(KV_LIST_MAX))),
                 ],
             )
-            .await?;
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
         Ok(rows
             .values
             .into_iter()
@@ -237,11 +345,17 @@ impl kv::Host for HostState {
 impl host::Host for HostState {
     async fn log(&mut self, level: host::Level, msg: String) -> wasmtime::Result<()> {
         let installation = self.label.as_str();
-        match level {
-            host::Level::Debug => tracing::debug!(installation, "{msg}"),
-            host::Level::Info => tracing::info!(installation, "{msg}"),
-            host::Level::Warn => tracing::warn!(installation, "{msg}"),
-            host::Level::Error => tracing::error!(installation, "{msg}"),
+        let truncated = msg.len() > LOG_MSG_MAX_BYTES;
+        let msg = truncate_utf8(&msg, LOG_MSG_MAX_BYTES);
+        match (level, truncated) {
+            (host::Level::Debug, false) => tracing::debug!(installation, "{msg}"),
+            (host::Level::Info, false) => tracing::info!(installation, "{msg}"),
+            (host::Level::Warn, false) => tracing::warn!(installation, "{msg}"),
+            (host::Level::Error, false) => tracing::error!(installation, "{msg}"),
+            (host::Level::Debug, true) => tracing::debug!(installation, "{msg}... [truncated]"),
+            (host::Level::Info, true) => tracing::info!(installation, "{msg}... [truncated]"),
+            (host::Level::Warn, true) => tracing::warn!(installation, "{msg}... [truncated]"),
+            (host::Level::Error, true) => tracing::error!(installation, "{msg}... [truncated]"),
         }
         Ok(())
     }
@@ -275,9 +389,30 @@ impl effects::Host for HostState {
         if self.read_only() {
             return Ok(Err(types::Error::Denied("read-only".to_owned())));
         }
+        if self.effects.len() >= EFFECTS_MAX_COUNT {
+            return Ok(Err(types::Error::Invalid(format!(
+                "call exceeded maximum of {EFFECTS_MAX_COUNT} effects"
+            ))));
+        }
+        if data.len() > EFFECT_DATA_MAX_BYTES {
+            return Ok(Err(types::Error::Invalid(format!(
+                "effect payload exceeds {EFFECT_DATA_MAX_BYTES} bytes"
+            ))));
+        }
+        let added = kind.len().saturating_add(data.len()).saturating_add(
+            subject
+                .as_ref()
+                .map_or(0, |s| s.kind.len().saturating_add(s.id.len())),
+        );
+        if self.effects_bytes.saturating_add(added) > EFFECTS_TOTAL_MAX_BYTES {
+            return Ok(Err(types::Error::Invalid(format!(
+                "buffered effects exceed {EFFECTS_TOTAL_MAX_BYTES} bytes"
+            ))));
+        }
         if serde_json::from_str::<serde_json::Value>(&data).is_err() {
             return Ok(Err(types::Error::Invalid("data is not JSON".to_owned())));
         }
+        self.effects_bytes = self.effects_bytes.saturating_add(added);
         self.effects.push(Effect::Emit {
             kind,
             subject,
@@ -312,6 +447,16 @@ impl effects::Host for HostState {
         if self.read_only() {
             wasmtime::bail!("effects.set-timer in a read-only call");
         }
+        if key.is_empty() || key.len() > TIMER_KEY_MAX_BYTES {
+            wasmtime::bail!("effects.set-timer key must be 1..={TIMER_KEY_MAX_BYTES} bytes");
+        }
+        if self.effects.len() >= EFFECTS_MAX_COUNT {
+            wasmtime::bail!("call exceeded maximum of {EFFECTS_MAX_COUNT} effects");
+        }
+        if self.effects_bytes.saturating_add(key.len()) > EFFECTS_TOTAL_MAX_BYTES {
+            wasmtime::bail!("buffered effects exceed {EFFECTS_TOTAL_MAX_BYTES} bytes");
+        }
+        self.effects_bytes = self.effects_bytes.saturating_add(key.len());
         self.effects.push(Effect::SetTimer { key, at_ms });
         Ok(())
     }
@@ -342,65 +487,106 @@ impl calls::Host for HostState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use anyhow::Result;
     use async_trait::async_trait;
     use wasmtime::StoreLimitsBuilder;
 
-    use super::{CallKind, HostState};
-    use crate::bindings::{sql::Host as _, types};
+    use super::{
+        CallKind, EFFECT_DATA_MAX_BYTES, EFFECTS_MAX_COUNT, HostState, KV_KEY_MAX_BYTES,
+        KV_VALUE_MAX_BYTES, SQL_MAX_ROWS, TIMER_KEY_MAX_BYTES,
+    };
+    use crate::bindings::{
+        effects::Host as _, host, host::Host as _, kv::Host as _, sql::Host as _, types,
+    };
     use crate::{SqlBackend, SqlRows, SqlValue};
 
     /// An in-memory database whose read-only statements run with `query_only`, as the actor's do.
-    struct Memory(Mutex<rusqlite::Connection>);
+    struct Memory {
+        conn: Mutex<rusqlite::Connection>,
+        write_calls: AtomicUsize,
+    }
 
     impl Memory {
+        fn new(conn: rusqlite::Connection) -> Arc<Self> {
+            Arc::new(Self {
+                conn: Mutex::new(conn),
+                write_calls: AtomicUsize::new(0),
+            })
+        }
+
         fn count(&self) -> i64 {
-            let connection = self.0.lock().expect("never poisoned");
+            let connection = self.conn.lock().expect("never poisoned");
             connection
                 .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
                 .expect("count rows")
+        }
+
+        fn exec_inner(&self, query: &str, params: Vec<SqlValue>) -> Result<SqlRows> {
+            let connection = self.conn.lock().expect("never poisoned");
+            let mut statement = connection.prepare(query)?;
+            let params: Vec<rusqlite::types::Value> = params
+                .into_iter()
+                .map(|v| match v {
+                    SqlValue::Null => rusqlite::types::Value::Null,
+                    SqlValue::Integer(i) => rusqlite::types::Value::Integer(i),
+                    SqlValue::Real(f) => rusqlite::types::Value::Real(f),
+                    SqlValue::Text(s) => rusqlite::types::Value::Text(s),
+                    SqlValue::Blob(b) => rusqlite::types::Value::Blob(b),
+                })
+                .collect();
+            let width = statement.column_count();
+            let mut rows = statement.query(rusqlite::params_from_iter(params))?;
+            let mut values = Vec::new();
+            while let Some(row) = rows.next()? {
+                let mut out = Vec::with_capacity(width);
+                for index in 0..width {
+                    out.push(match row.get_ref(index)? {
+                        rusqlite::types::ValueRef::Null => SqlValue::Null,
+                        rusqlite::types::ValueRef::Integer(v) => SqlValue::Integer(v),
+                        rusqlite::types::ValueRef::Real(v) => SqlValue::Real(v),
+                        rusqlite::types::ValueRef::Text(v) => {
+                            SqlValue::Text(String::from_utf8_lossy(v).into_owned())
+                        }
+                        rusqlite::types::ValueRef::Blob(v) => SqlValue::Blob(v.to_vec()),
+                    });
+                }
+                values.push(out);
+            }
+            drop(rows);
+            let rows_written = if width == 0 { connection.changes() } else { 0 };
+            Ok(SqlRows {
+                columns: Vec::new(),
+                values,
+                rows_written,
+            })
         }
     }
 
     #[async_trait]
     impl SqlBackend for Memory {
-        async fn exec(&self, query: &str, _params: Vec<SqlValue>) -> Result<SqlRows> {
-            let connection = self.0.lock().expect("never poisoned");
-            let mut statement = connection.prepare(query)?;
-            let width = statement.column_count();
-            let mut rows = statement.query([])?;
-            let mut values = Vec::new();
-            while let Some(row) = rows.next()? {
-                let mut out = Vec::with_capacity(width);
-                for index in 0..width {
-                    out.push(SqlValue::Integer(row.get(index)?));
-                }
-                values.push(out);
-            }
-            Ok(SqlRows {
-                columns: Vec::new(),
-                values,
-                rows_written: 0,
-            })
+        async fn exec(&self, query: &str, params: Vec<SqlValue>) -> Result<SqlRows> {
+            self.write_calls.fetch_add(1, Ordering::Relaxed);
+            self.exec_inner(query, params)
         }
 
         async fn exec_read_only(&self, query: &str, params: Vec<SqlValue>) -> Result<SqlRows> {
             let set = |on: bool| {
-                self.0
+                self.conn
                     .lock()
                     .expect("never poisoned")
                     .pragma_update(None, "query_only", on)
             };
             set(true)?;
-            let result = self.exec(query, params).await;
-            set(false)?;
-            result
+            let result = self.exec_inner(query, params);
+            let reset = set(false);
+            result.and_then(|rows| reset.map(|_| rows).map_err(anyhow::Error::from))
         }
 
         async fn exec_script(&self, script: &str) -> Result<()> {
-            self.0
+            self.conn
                 .lock()
                 .expect("never poisoned")
                 .execute_batch(script)?;
@@ -426,7 +612,7 @@ mod tests {
         connection
             .execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
             .expect("seed");
-        let memory = Arc::new(Memory(Mutex::new(connection)));
+        let memory = Memory::new(connection);
         for kind in [CallKind::ReadOnly, CallKind::ReadTool] {
             let mut host = state(&memory, kind);
             for query in [
@@ -457,5 +643,132 @@ mod tests {
             .expect("no trap");
         assert!(answer.is_ok());
         assert_eq!(memory.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_only_kv_does_not_create_table_or_call_exec() {
+        let connection = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        let memory = Memory::new(connection);
+        for kind in [CallKind::ReadOnly, CallKind::ReadTool] {
+            let mut host = state(&memory, kind);
+            assert_eq!(host.get("k".to_owned()).await.expect("get"), None);
+            assert!(
+                host.list_keys(String::new(), 10)
+                    .await
+                    .expect("list")
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            memory.write_calls.load(Ordering::Relaxed),
+            0,
+            "read-only kv must not run DDL or exec()"
+        );
+    }
+
+    #[tokio::test]
+    async fn caps_kv_effects_logs_and_sql_rows() {
+        let connection = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        let memory = Memory::new(connection);
+        let mut host = state(&memory, CallKind::ReadWrite);
+
+        assert!(
+            host.put("k".repeat(KV_KEY_MAX_BYTES + 1), vec![1])
+                .await
+                .is_err()
+        );
+        assert!(
+            host.put("k".to_owned(), vec![0; KV_VALUE_MAX_BYTES + 1])
+                .await
+                .is_err()
+        );
+        host.put("ok".to_owned(), b"val".to_vec())
+            .await
+            .expect("put ok");
+        assert_eq!(
+            host.get("ok".to_owned()).await.expect("get"),
+            Some(b"val".to_vec())
+        );
+
+        // Log truncation succeeds without panicking even on multi-byte UTF-8.
+        let huge_log = "é".repeat(5000);
+        host.log(host::Level::Info, huge_log).await.expect("log ok");
+
+        // Oversized effect payload rejected.
+        let big = format!(r#"{{"x":"{}"}}"#, "a".repeat(EFFECT_DATA_MAX_BYTES));
+        let res = host
+            .emit("a.b".to_owned(), None, big)
+            .await
+            .expect("no trap");
+        assert!(matches!(res, Err(types::Error::Invalid(_))));
+
+        // Invalid timer key rejected.
+        assert!(host.set_timer(String::new(), 10).await.is_err());
+        assert!(
+            host.set_timer("k".repeat(TIMER_KEY_MAX_BYTES + 1), 10)
+                .await
+                .is_err()
+        );
+
+        // Effect count cap enforced.
+        for i in 0..EFFECTS_MAX_COUNT {
+            let res = host
+                .emit(format!("e.{i}"), None, "{}".to_owned())
+                .await
+                .expect("no trap");
+            assert!(res.is_ok(), "effect {i}");
+        }
+        let extra = host
+            .emit("e.overflow".to_owned(), None, "{}".to_owned())
+            .await
+            .expect("no trap");
+        assert!(matches!(extra, Err(types::Error::Invalid(_))));
+
+        // SQL row cap enforced.
+        let too_many = host
+            .exec(
+                format!(
+                    "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x <= {}) SELECT x FROM cnt",
+                    SQL_MAX_ROWS + 5
+                ),
+                Vec::new(),
+            )
+            .await
+            .expect("no trap");
+        assert!(matches!(too_many, Err(types::Error::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn pragma_query_only_recovers_after_errors_and_allows_writes() {
+        let connection = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        connection
+            .execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+            .expect("seed");
+        let memory = Memory::new(connection);
+
+        // Trigger both a SQLite syntax/table error and a query_only violation in read-only mode.
+        let mut ro = state(&memory, CallKind::ReadOnly);
+        let bad_table = ro
+            .exec("SELECT * FROM does_not_exist".to_owned(), Vec::new())
+            .await
+            .expect("no trap");
+        assert!(matches!(bad_table, Err(types::Error::Invalid(_))));
+        let write_cte = ro
+            .exec("WITH a AS (SELECT 1) DELETE FROM t".to_owned(), Vec::new())
+            .await
+            .expect("no trap");
+        assert!(matches!(write_cte, Err(types::Error::Invalid(_))));
+
+        // Connection must not be poisoned read-only: a subsequent read-write insert must succeed.
+        let mut rw = state(&memory, CallKind::ReadWrite);
+        let inserted = rw
+            .exec("INSERT INTO t VALUES (2)".to_owned(), Vec::new())
+            .await
+            .expect("no trap");
+        assert!(
+            inserted.is_ok(),
+            "subsequent write after RO errors failed: {inserted:?}"
+        );
+        assert_eq!(memory.count(), 2);
     }
 }
