@@ -1014,8 +1014,11 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let config_sha = run(&work, "git", &["rev-parse", "HEAD"]).await;
-    // The same applied config hides the repository from discovery and direct reads.
+    // The same applied config hides the repository (and its private-only ancestor groups)
+    // from discovery and direct reads.
     for path in [
+        "acme",
+        "acme/platform",
         "acme/platform/api",
         "acme/platform/api/-/extensions",
         "acme/platform/api/-/code/refs",
@@ -1031,20 +1034,15 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             .expect("answers");
         assert_eq!(response.status(), 404, "{path}");
     }
-    for suffix in ["/acme/platform", "?flat=1"] {
+    for suffix in ["", "?flat=1"] {
         let listing = http
             .get(format!("{base}/-/api/tree{suffix}"))
             .send()
             .await
             .expect("answers");
         assert_eq!(listing.status(), 200);
-        assert!(
-            !listing
-                .text()
-                .await
-                .expect("listing")
-                .contains("acme/platform/api")
-        );
+        let body = listing.text().await.expect("listing");
+        assert!(!body.contains("acme/platform"), "{suffix}: {body}");
     }
     let fetch = http
         .get(format!("{clone_url}/info/refs?service=git-upload-pack"))
