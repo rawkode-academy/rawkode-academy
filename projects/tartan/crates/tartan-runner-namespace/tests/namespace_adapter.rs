@@ -840,6 +840,11 @@ JSON
 
     let exec_root = tmp.path().join("vm-fs");
     let stub_for_srv = stub_cuenv.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let cell_endpoint = format!("{url}/ord4");
+    let regional_run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let regional_run_calls_srv = regional_run_calls.clone();
     let run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let run_calls_srv = run_calls.clone();
     let app = Router::new()
@@ -861,10 +866,14 @@ JSON
         )
         .route(
             "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance",
-            post(|| async {
+            post(move || {
+                let cell_endpoint = cell_endpoint.clone();
+                async move {
                 (
                     StatusCode::OK,
+                    // Namespace answers in protojson camelCase.
                     Json(json!({
+                        "extendedMetadata": {"commandServiceEndpoint": cell_endpoint},
                         "metadata": {
                             "instance_id": "ns-vs-1",
                             "status": "RUNNING",
@@ -878,6 +887,7 @@ JSON
                         }
                     })),
                 )
+                }
             }),
         )
         .route(
@@ -886,6 +896,22 @@ JSON
         )
         .route(
             "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync",
+            post(move || {
+                // The regional endpoint cannot reach instances placed in another cluster.
+                regional_run_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "code": "unavailable",
+                            "message": "connection error: desc = \"transport: Error while dialing: dial tcp 10.0.0.2:2000: i/o timeout\""
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/ord4/namespace.cloud.compute.v1beta.CommandService/RunCommandSync",
             post(move |Json(body): Json<Value>| {
                 let exec_root = exec_root.clone();
                 let stub = stub_for_srv.clone();
@@ -939,8 +965,6 @@ JSON
             post(|| async { (StatusCode::OK, Json(json!({}))) }),
         );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let url = format!("http://{}", listener.local_addr().expect("addr"));
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -1018,6 +1042,11 @@ JSON
         run_calls.load(std::sync::atomic::Ordering::SeqCst),
         2,
         "RunCommandSync is retried once Namespace can reach the agent"
+    );
+    assert_eq!(
+        regional_run_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "RunCommandSync goes to the instance's command_service_endpoint, not the region"
     );
     let Some(InstancePhase::Exited {
         exit_code,
