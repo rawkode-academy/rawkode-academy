@@ -43,8 +43,12 @@ owners: ["rawkode-academy:sub:HmYDQjc3JVFo7visJIL5FneGFzNAJjDT"]
 readers:      "signed_in"
 participants: "signed_in"
 
-// Native CI on Namespace Compute (docs/ci.mdx). Tartan signs in to Namespace with its Fly
-// workload identity; the trust relationship admits the audience "federation.namespaceapis.com".
+// Native CI on Namespace Compute (docs/ci.mdx). Tartan signs in to Namespace as its own OIDC
+// issuer (self_issuer): Namespace fetches /.well-known/openid-configuration and
+// /-/oidc/jwks.json from code.rawkode.academy, and its trust relationship admits subject
+// "tartan-ci" with audience "federation.namespaceapis.com". (Fly machine tokens are refused:
+// Namespace only accepts Fly orgs it has linked itself.) The signing key is the Fly secret
+// TARTAN_CI_OIDC_KEY_B64, written to a file by deploy/fly/entrypoint.sh.
 // Runner VMs block egress except for the forge itself.
 ci: {
 	max_concurrent:        1
@@ -63,8 +67,11 @@ ci: {
 			kind:     "oidc"
 			audience: "federation.namespaceapis.com"
 			provider: {
-				kind:   "fly"
-				socket: "/.fly/api"
+				kind:         "self_issuer"
+				issuer:       "https://code.rawkode.academy"
+				subject:      "tartan-ci"
+				key_file_env: "TARTAN_CI_OIDC_KEY_FILE"
+				ttl_secs:     300
 			}
 		}
 	}

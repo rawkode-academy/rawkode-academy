@@ -43,4 +43,15 @@ if [[ -n "${TARTAN_OAUTH_KEYS_B64:-}" ]]; then
 fi
 unset TARTAN_OAUTH_KEYS_B64
 
+# TARTAN_CI_OIDC_KEY_B64 (a Fly secret) is native CI's ES256 signing key, base64-encoded: the
+# forge signs in to Namespace as its own OIDC issuer (forge.cue ci...provider "self_issuer").
+# Like the OAuth keys it must be 0600 and owned by tartan.
+if [[ -n "${TARTAN_CI_OIDC_KEY_B64:-}" ]]; then
+	ci_key="${TARTAN_CI_OIDC_KEY_FILE:-$data/ci-oidc-key.json}"
+	(umask 077 && printf '%s' "$TARTAN_CI_OIDC_KEY_B64" | base64 -d >"$ci_key")
+	chown "$uid:$gid" "$ci_key"
+	export TARTAN_CI_OIDC_KEY_FILE="$ci_key"
+fi
+unset TARTAN_CI_OIDC_KEY_B64
+
 exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- /usr/local/bin/tartan-container "$@"
