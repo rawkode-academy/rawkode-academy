@@ -7,7 +7,7 @@
 #
 #   docker build --platform linux/amd64 \
 #     -f projects/tartan/container/ci-pilot/Dockerfile \
-#     -t nscr.io/<tenant>/tartan-ci-pilot:0.91.1 \
+#     -t nscr.io/<tenant>/tartan-ci-pilot:0.92.0 \
 #     .
 #
 # Push and pin the immutable digest (`@sha256:...`) into `ci.runner_image` in `TARTAN_CONFIG`.
@@ -18,9 +18,9 @@ ARG DEBIAN_RELEASE=trixie
 ARG RUST_VERSION=1.100.1
 ARG NODE_VERSION=22
 ARG NIX_VERSION=2.28.3
-ARG CUENV_VERSION=0.91.1
+ARG CUENV_VERSION=0.92.0
 # SHA-256 of the release asset cuenv-linux-x64 (matches GitHub's asset digest). Change both together.
-ARG CUENV_SHA256_AMD64=da1aaf3307f3e33e5692cab92ac4f35e0cfc7620f77a6f453df73d12dba688f4
+ARG CUENV_SHA256_AMD64=75ec7bdedb33ca2cb76cc03f33f5ed8a68dd7b7cd5797a505d8fd3346a35f961
 ARG CUENV_DOWNLOAD_URL=""
 # Rootless BuildKit for image tasks (see "Images from CI" in docs/ci.mdx). Change both together.
 ARG BUILDKIT_IMAGE=docker.io/moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585

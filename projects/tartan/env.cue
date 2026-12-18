@@ -17,9 +17,10 @@ group:       "Applications"
 
 let _t = tasks
 
-// The container image and module publishing stay in
+// The published container image and module publishing stay in
 // .github/workflows/tartan-container.yml, which builds each architecture on a
-// native runner.
+// native runner. The `image` pipeline is Tartan CI's own build of the same
+// Dockerfile: GitHub never runs it.
 
 // The forge's tests start actors on a local Rivet engine (scripts/rivet-engine.sh).
 let _engine = "RIVET_ENGINE_BINARY_PATH=\"$(scripts/rivet-engine.sh)\" "
@@ -77,6 +78,12 @@ ci: pipelines: {
 	e2e: _readOnly & _onPullRequestAndMain & {
 		tasks: [_t.e2e]
 	}
+	// Run by Tartan CI on Namespace, not GitHub: the attempt pushes the image to its registry
+	// quarantine and the forge promotes it when the attempt passes (docs "Images from CI").
+	image: {
+		providers: ["tartan"]
+		tasks: [_t.image]
+	}
 }
 
 tasks: [string]: hermetic: false
@@ -127,6 +134,22 @@ tasks: {
 			npm run build
 			"""]
 		inputs: ["web/**", "extensions/**", "sdk/**", "wit/**", "scripts/**"]
+	}
+
+	image: schema.#Task & {
+		description: "The forge's container image, pushed to the CI attempt's registry quarantine (Tartan CI only)"
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", """
+			: "${TARTAN_CI_IMAGE_PREFIX:?the image task runs only on Tartan CI}"
+			export XDG_RUNTIME_DIR="$HOME/.run"
+			mkdir -p "$XDG_RUNTIME_DIR"
+			buildctl-daemonless.sh build \\
+			  --frontend dockerfile.v0 --local context=. --local dockerfile=. \\
+			  --opt platform=linux/amd64 \\
+			  --opt build-arg:SOURCE_URL=https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/tartan \\
+			  --output "type=image,name=$TARTAN_CI_IMAGE_PREFIX/tartan:$TARTAN_CI_REVISION,push=true,annotation-manifest.org.opencontainers.image.revision=$TARTAN_CI_REVISION"
+			"""]
+		inputs: list.Concat([_rust, ["Dockerfile", ".dockerignore", "web/**", "extensions/**", "sdk/**", "wit/**", "mcp/**", "dev/**"]])
 	}
 
 	docs: schema.#Task & {

@@ -17,5 +17,5 @@
 - [x] 3.3 Rootless BuildKit (v0.35.2, digest-pinned) in the pilot runner image
 - [x] 3.4a cuenv `tartan` provider; GitHub sync honours per-pipeline `providers` (cuenv/cuenv#855)
 - [x] 3.4b Discovery records each project's `tartan` pipelines; a push runs `default` and those
-- [ ] 3.4c `image` task and pipeline in `projects/tartan/env.cue` (needs the cuenv release with `tartan`)
+- [x] 3.4c `image` task and pipeline in `projects/tartan/env.cue` (cuenv 0.92.0)
 - [ ] 3.5 Live run on Namespace: the Tartan image is built, promoted, and pulled back by the registry test
