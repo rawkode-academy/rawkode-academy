@@ -1,23 +1,28 @@
 //! The extension actor: one per installation. Its SQLite database is the installation's own;
 //! the host keeps its tables there under the `_tartan_` prefix, which the extension cannot reach.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use rivetkit::prelude::*;
-use rivetkit::{BindParam, ColumnValue, Handler, SqliteDb, TypedClientExt, action};
+use rivetkit::{
+    BindParam, ColumnValue, Handler, SqliteDb, SqliteTransaction, TypedClientExt, action,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tartan_extensions::contributions::{
     ContextField, RenderTarget, Slot, check_input, match_route,
 };
 use tartan_extensions::{
-    Actor as ExtensionActor, ActorKind, CallEnvironment, CallLimits, CallOutcome, Contributes,
-    Effect, EntityRef, ExtensionError, InstallMode, Right, SlotContext, SqlBackend, SqlRows,
-    SqlValue, ToolCaller, apply_migrations,
+    Actor as ExtensionActor, ActorKind, CallEntry, CallEnvironment, CallLimits, CallOutcome,
+    Contributes, Effect, EntityRef, ExtensionError, InstallMode, Right, SlotContext, SqlBackend,
+    SqlRows, SqlValue, ToolCaller, apply_migrations, check_statement,
 };
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
 use crate::Envelope;
 use crate::actors::{Destroy, apply_schema, key_id};
@@ -26,15 +31,37 @@ use crate::extensions::Loaded;
 use crate::outbox::{Flush, Outbox, SubscriberSource};
 use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA};
 use crate::services::services;
-use crate::sql::{param_text, text};
+use crate::sql::{param_integer, param_text, text};
+
+/// Maximum nested extension-to-extension tool call depth.
+const MAX_CALL_DEPTH: usize = 8;
+
+/// Maximum time a nested extension-to-extension call waits for the target installation's lock
+/// before returning `unavailable` (prevents AB-BA cross-call deadlocks).
+const NESTED_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum active scheduled timers per installation.
+const MAX_ACTIVE_TIMERS: usize = 256;
+
+/// Maximum timer key length in bytes.
+const MAX_TIMER_KEY_BYTES: usize = 256;
+
+/// Maximum future horizon for `Effect::SetTimer` (365 days in milliseconds).
+const MAX_TIMER_HORIZON_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+
+/// Transaction timeout for a single read-only SQL statement.
+const READ_ONLY_TX_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The extension actor.
 pub struct Extension {
     id: String,
     outbox: Arc<Outbox>,
-    // One call at a time: an extension's statements are not wrapped in a transaction, so calls
-    // must not interleave.
-    calls: Mutex<()>,
+    // Read lock for read-only calls (`Render`, `Badges`, read-only `CallTool`); write lock for
+    // mutating calls, migrations, upgrades, disable and destroy.
+    calls: RwLock<()>,
+    // Tracks whether a read-only statement ever failed to reset connection-scoped
+    // `PRAGMA query_only = OFF`, so the next DB operation clears it before proceeding.
+    query_only_dirty: Arc<AtomicBool>,
 }
 
 // `org_id` holds the parent group's id: a migrated org's id is its group's, so the column keeps
@@ -63,6 +90,15 @@ const SCHEMA: &str = "
         reason TEXT NOT NULL,
         at_ms INTEGER NOT NULL,
         PRIMARY KEY (source, seq)
+    );
+    CREATE TABLE IF NOT EXISTS _tartan_kv (
+        key TEXT PRIMARY KEY,
+        value BLOB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS _tartan_timers (
+        key TEXT PRIMARY KEY,
+        event_id TEXT NOT NULL,
+        at_ms INTEGER NOT NULL
     );
 ";
 
@@ -222,6 +258,22 @@ impl Action for CallTool {
     const NAME: &'static str = "callTool";
 }
 
+/// Extension-to-extension tool call carrying the active installation call chain for
+/// cycle and depth detection.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallToolNested {
+    /// The underlying tool call.
+    pub call: CallTool,
+    /// Installation IDs already active on this call chain.
+    pub call_stack: Vec<String>,
+}
+
+impl Action for CallToolNested {
+    type Output = CallReply;
+
+    const NAME: &'static str = "callToolNested";
+}
+
 /// Where a view is shown, as the web gives it: the context a contribution's slot may provide
 /// to `render` and `on-action`. The host keeps only what the slot's catalogue entry provides.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,7 +370,8 @@ impl Action for Badges {
 }
 
 /// Events for the installation's `on-event`, in order, from one source. Each event reaches
-/// `on-event` once; one the extension fails is kept as a dead letter and the rest continue.
+/// `on-event` once; one the extension fails permanently is kept as a dead letter and the rest
+/// continue, while transient `unavailable` errors fail delivery so the outbox retries.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeliverEvents {
     /// The source.
@@ -353,6 +406,7 @@ impl Actor for Extension {
         Init,
         Disable,
         CallTool,
+        CallToolNested,
         Render,
         Act,
         Badges,
@@ -389,7 +443,8 @@ impl Actor for Extension {
         Ok(Self {
             outbox,
             id,
-            calls: Mutex::new(()),
+            calls: RwLock::new(()),
+            query_only_dirty: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -400,7 +455,37 @@ impl Actor for Extension {
     }
 }
 
+/// Validated effects ready to commit in SQL (`emitted`) and schedule after commit (`timers`).
+struct PreparedEffects {
+    emitted: Vec<(String, Value)>,
+    timers: BTreeMap<String, i64>,
+}
+
+/// Post-commit follow-up flags computed while appending events inside the call transaction.
+struct CommitEffectsOutcome {
+    has_emitted: bool,
+    push_open_issues: bool,
+    timers: BTreeMap<String, i64>,
+}
+
 impl Extension {
+    async fn ensure_query_only_clean(&self, ctx: &Ctx<Self>) -> Result<()> {
+        ensure_query_only_clean_db(ctx.sql(), &self.query_only_dirty).await
+    }
+
+    async fn begin_call_tx(
+        &self,
+        ctx: &Ctx<Self>,
+        name: &str,
+        limits: CallLimits,
+    ) -> Result<SqliteTransaction> {
+        self.ensure_query_only_clean(ctx).await?;
+        let tx_timeout = limits.timeout.saturating_add(Duration::from_secs(5));
+        ctx.sql()
+            .begin_named_transaction(Some(name), Some(tx_timeout))
+            .await
+    }
+
     async fn spec(&self, ctx: &Ctx<Self>) -> Result<Option<InstallationSpec>> {
         let result = ctx
             .sql()
@@ -454,26 +539,43 @@ impl Extension {
         Ok((spec, loaded))
     }
 
-    /// The environment of a call acting for `viewer`.
+    /// The environment of a call: defaults `caller` to `None` (fail closed) and selects limits
+    /// from the manifest clamped to host maxima. Handlers that allow outbound extension calls
+    /// must set `env.caller` explicitly with the appropriate rights and call stack.
     fn environment(
         &self,
-        ctx: &Ctx<Self>,
         spec: &InstallationSpec,
         loaded: &Loaded,
-        viewer: &Caller,
+        entry: CallEntry,
+        sql: Arc<dyn SqlBackend>,
     ) -> CallEnvironment {
-        let caller = self.caller(ctx, spec, loaded, viewer, full_rights());
         CallEnvironment {
-            sql: Arc::new(ActorSql(ctx.sql().clone())),
+            sql,
             config: spec.config.clone(),
-            limits: CallLimits::default(),
+            limits: loaded.package.manifest.limits_for(entry),
             label: format!("{}@{}", spec.extension_id, self.id),
-            caller,
+            caller: None,
         }
     }
 
-    /// The installation's `calls` import acting for `viewer` with `rights`: every tool it calls
-    /// must declare access within them, and with only `read` runs read-only.
+    fn read_only_sql(&self, ctx: &Ctx<Self>) -> Arc<dyn SqlBackend> {
+        Arc::new(ActorSql::ReadOnly {
+            db: ctx.sql().clone(),
+            query_only_dirty: Arc::clone(&self.query_only_dirty),
+        })
+    }
+
+    fn tx_sql(&self, ctx: &Ctx<Self>, tx: SqliteTransaction) -> Arc<dyn SqlBackend> {
+        Arc::new(ActorSql::Tx {
+            db: ctx.sql().clone(),
+            tx: Box::new(tx),
+            query_only_dirty: Arc::clone(&self.query_only_dirty),
+        })
+    }
+
+    /// The installation's `calls` import acting for `viewer` with `rights` and active
+    /// `call_stack`: every tool it calls must declare access within `rights`, empty rights fail
+    /// closed, and self-calls or cycles in `call_stack` are refused.
     fn caller(
         &self,
         ctx: &Ctx<Self>,
@@ -481,10 +583,16 @@ impl Extension {
         loaded: &Loaded,
         viewer: &Caller,
         rights: Vec<String>,
+        mut call_stack: Vec<String>,
     ) -> Option<Arc<dyn ToolCaller>> {
+        if !call_stack.contains(&self.id) {
+            call_stack.push(self.id.clone());
+        }
         ctx.client().ok().map(|client| {
             Arc::new(InstallationCaller {
                 client,
+                caller_installation_id: self.id.clone(),
+                caller_extension_id: spec.extension_id.clone(),
                 repo_id: spec.repo_id.clone(),
                 project: spec
                     .project
@@ -493,49 +601,21 @@ impl Extension {
                 allowed: loaded.package.manifest.raw["permissions"]["calls"].clone(),
                 viewer: viewer.clone(),
                 rights,
+                call_stack,
             }) as Arc<dyn ToolCaller>
         })
     }
 
-    /// The principal an installation acts as when no person does: for events and timers.
-    fn own_principal(&self) -> Caller {
-        Caller {
-            kind: CallerKind::Ext,
-            id: format!("extension:{}", self.id),
-            on_behalf_of: None,
-        }
-    }
-
-    /// Applies a successful call's effects and turns its result into a reply.
-    async fn reply(
+    /// Validates and prepares buffered effects before committing the transaction.
+    fn prepare_effects(
         &self,
-        ctx: &Ctx<Self>,
-        spec: &InstallationSpec,
-        viewer: &Caller,
-        outcome: CallOutcome<String>,
-    ) -> Result<CallReply> {
-        self.apply_effects(ctx, spec, Some(viewer), outcome.effects)
-            .await?;
-        Ok(match outcome.result {
-            Ok(json) => match serde_json::from_str(&json) {
-                Ok(value) => CallReply::Ok(value),
-                Err(_) => CallReply::Failed {
-                    kind: "internal".to_owned(),
-                    message: "the extension returned a result that is not JSON".to_owned(),
-                },
-            },
-            Err(error) => failed(error),
-        })
-    }
-
-    async fn apply_effects(
-        &self,
-        ctx: &Ctx<Self>,
         spec: &InstallationSpec,
         viewer: Option<&Caller>,
         effects: Vec<Effect>,
-    ) -> Result<()> {
+    ) -> Result<PreparedEffects> {
+        let now_ms = crate::sql::now_ms();
         let mut emitted = Vec::new();
+        let mut timers = BTreeMap::new();
         for effect in effects {
             match effect {
                 Effect::Emit {
@@ -567,52 +647,326 @@ impl Extension {
                     emitted.push((format!("x.{}.{kind}", spec.extension_id), envelope));
                 }
                 Effect::SetTimer { key, at_ms } => {
-                    let args = rivetkit::action::encode_positional(&Timer { key })?;
-                    ctx.schedule()
-                        .at(i64::try_from(at_ms)?, Timer::NAME, &args)
-                        .await?;
+                    let at_ms = validate_timer(&key, at_ms, now_ms)?;
+                    // Last write for the same key wins within one call.
+                    timers.insert(key, at_ms);
                 }
             }
         }
-        if emitted.is_empty() {
-            return Ok(());
+        Ok(PreparedEffects { emitted, timers })
+    }
+
+    /// Appends prepared events and checks timer capacity inside `tx`, before commit.
+    async fn stage_effects_in_tx(
+        &self,
+        tx: &SqliteTransaction,
+        spec: &InstallationSpec,
+        prepared: PreparedEffects,
+    ) -> Result<CommitEffectsOutcome> {
+        if !prepared.timers.is_empty() {
+            let existing = tx.execute("SELECT key FROM _tartan_timers", None).await?;
+            let existing_keys: BTreeSet<String> = existing
+                .rows
+                .iter()
+                .filter_map(|row| text(row, 0).ok())
+                .collect();
+            let new_keys = prepared
+                .timers
+                .keys()
+                .filter(|k| !existing_keys.contains(*k))
+                .count();
+            if existing_keys.len().saturating_add(new_keys) > MAX_ACTIVE_TIMERS {
+                bail!("installation exceeded maximum of {MAX_ACTIVE_TIMERS} active timers");
+            }
         }
-        let source = self.outbox_source();
-        // Issue snapshots update the open-issue count with the events that carry them. Before
-        // the first count the whole log is counted instead, these events included.
-        let counted = rollup::counted(ctx.sql()).await?;
-        let snapshots: Vec<ChildCount> = emitted
-            .iter()
-            .filter_map(|(kind, data)| issue_count(&spec.extension_id, kind, &data["data"]))
-            .collect();
-        let count_now = !counted || !snapshots.is_empty();
-        let changed = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    for (kind, data) in emitted {
-                        append(&tx, &source, &kind, data).await?;
-                    }
-                    if counted && !snapshots.is_empty() {
-                        return rollup::record_in(&tx, &snapshots).await;
-                    }
-                    Ok(false)
-                },
-                SqliteTransactionOptions {
-                    name: Some("emit"),
-                    timeout: None,
-                },
-            )
-            .await?;
-        self.outbox.flush_later(ctx, SubscriberSource::Forge);
-        if changed || (count_now && !counted) {
+
+        let has_emitted = !prepared.emitted.is_empty();
+        let mut push_open_issues = false;
+        if has_emitted {
+            let source = self.outbox_source();
+            let counted = !tx
+                .execute("SELECT 1 FROM _tartan_open_total", None)
+                .await?
+                .rows
+                .is_empty();
+            let snapshots: Vec<ChildCount> = prepared
+                .emitted
+                .iter()
+                .filter_map(|(kind, data)| issue_count(&spec.extension_id, kind, &data["data"]))
+                .collect();
+            let count_now = !counted || !snapshots.is_empty();
+            for (kind, data) in prepared.emitted {
+                append(tx, &source, &kind, data).await?;
+            }
+            let changed = if counted && !snapshots.is_empty() {
+                rollup::record_in(tx, &snapshots).await?
+            } else {
+                false
+            };
+            push_open_issues = changed || (count_now && !counted);
+        }
+
+        Ok(CommitEffectsOutcome {
+            has_emitted,
+            push_open_issues,
+            timers: prepared.timers,
+        })
+    }
+
+    /// Schedules timers (replacing any existing timer with the same key cleanly) and kicks
+    /// background outbox / rollup tasks AFTER the DB transaction has committed.
+    async fn finish_committed_effects(
+        &self,
+        ctx: &Ctx<Self>,
+        outcome: CommitEffectsOutcome,
+    ) -> Result<()> {
+        for (key, at_ms) in outcome.timers {
+            self.replace_timer(ctx, key, at_ms).await?;
+        }
+        if outcome.has_emitted {
+            self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        }
+        if outcome.push_open_issues {
             push_open_issues_later(ctx, &self.id);
         }
         Ok(())
     }
 
+    /// Replaces any previously scheduled timer for `key` by cancelling its old Rivet schedule
+    /// event before recording the new one.
+    async fn replace_timer(&self, ctx: &Ctx<Self>, key: String, at_ms: i64) -> Result<()> {
+        let existing = ctx
+            .sql()
+            .query(
+                "SELECT event_id FROM _tartan_timers WHERE key = ?",
+                Some(vec![param_text(key.as_str())]),
+            )
+            .await?;
+        if let Some(row) = existing.rows.first() {
+            let old_event_id = text(row, 0)?;
+            if let Err(error) = ctx.schedule().cancel(&old_event_id).await {
+                tracing::debug!(
+                    installation = %self.id,
+                    %key,
+                    %old_event_id,
+                    %error,
+                    "previous timer event could not be cancelled (may already have fired)"
+                );
+            }
+        }
+        let args = rivetkit::action::encode_positional(&Timer { key: key.clone() })?;
+        let event_id = ctx.schedule().at(at_ms, Timer::NAME, &args).await?;
+        ctx.sql()
+            .execute(
+                "INSERT INTO _tartan_timers (key, event_id, at_ms) VALUES (?, ?, ?)
+                 ON CONFLICT (key) DO UPDATE SET event_id = excluded.event_id, at_ms = excluded.at_ms",
+                Some(vec![
+                    param_text(key.as_str()),
+                    param_text(event_id.as_str()),
+                    param_integer(at_ms),
+                ]),
+            )
+            .await?;
+        Ok(())
+    }
+
     fn outbox_source(&self) -> String {
         format!("extension:{}", self.id)
+    }
+
+    async fn handle_call_tool(
+        &self,
+        ctx: Ctx<Self>,
+        action: CallTool,
+        call_stack: Vec<String>,
+        nested: bool,
+    ) -> Result<CallReply> {
+        if nested {
+            if call_stack.len() >= MAX_CALL_DEPTH {
+                return Ok(refusal(
+                    "denied",
+                    format!("maximum extension call depth ({MAX_CALL_DEPTH}) exceeded"),
+                ));
+            }
+            if call_stack.contains(&self.id) {
+                return Ok(refusal(
+                    "denied",
+                    format!("cyclic extension call to installation {}", self.id),
+                ));
+            }
+        }
+
+        // First determine whether this tool runs read-only or read-write. Acquire the lock
+        // before reading spec/manifest so `pin` checks cannot race with upgrades.
+        let _write_guard;
+        let _read_guard;
+        if nested {
+            // Take write lock lazily or bound lock wait to prevent AB-BA cross-call deadlock.
+            // Determine access after acquiring a read lock first? Wait: if it's a write tool we
+            // need a write lock; taking write lock directly with bounded timeout is simplest
+            // and race-free if write, or read lock if read-only. Since we cannot inspect the
+            // manifest without a lock, acquire write lock with timeout for nested calls?
+            // Wait: if A (read) -> B (read), B taking read lock allows concurrency too!
+            // Acquiring read lock first to inspect declared access, then upgrading only when
+            // needed? Upgrading drops the lock between check and run. For write tools, taking
+            // write lock with timeout avoids lock upgrade races; for read-only callers
+            // (`Right::level(&action.rights) == Right::Read && !action.granted`), we ALREADY
+            // know the call MUST be read-only (or denied) before even reading the manifest!
+            let definitely_read_only =
+                !action.granted && Right::level(&action.rights) == Right::Read;
+            if definitely_read_only {
+                let Ok(guard) = tokio::time::timeout(NESTED_LOCK_TIMEOUT, self.calls.read()).await
+                else {
+                    return Ok(refusal(
+                        "unavailable",
+                        "target extension is busy".to_owned(),
+                    ));
+                };
+                _read_guard = Some(guard);
+                _write_guard = None;
+            } else {
+                let Ok(guard) = tokio::time::timeout(NESTED_LOCK_TIMEOUT, self.calls.write()).await
+                else {
+                    return Ok(refusal(
+                        "unavailable",
+                        "target extension is busy".to_owned(),
+                    ));
+                };
+                _write_guard = Some(guard);
+                _read_guard = None;
+            }
+        } else {
+            let definitely_read_only =
+                !action.granted && Right::level(&action.rights) == Right::Read;
+            if definitely_read_only {
+                _read_guard = Some(self.calls.read().await);
+                _write_guard = None;
+            } else {
+                _write_guard = Some(self.calls.write().await);
+                _read_guard = None;
+            }
+        }
+
+        let (spec, loaded) = self.installed(&ctx).await?;
+        if let Some(pin) = &action.pin
+            && *pin != format!("{}.{}", spec.installation_id, spec.digest)
+        {
+            return Ok(CallReply::Failed {
+                kind: "conflict".to_owned(),
+                message: "installation changed; list tools again".to_owned(),
+            });
+        }
+        let mut context = slot_context(&spec, &action.viewer);
+        let declared = declared_tool_access(&loaded.package.manifest.raw, &action.tool);
+        // Keep the token's actual rights intact for nested calls. Augment only the
+        // pinned outer tool after checking the immutable manifest under this lock.
+        let mut local = action.rights.clone();
+        if action.granted {
+            if action.pin.is_none()
+                || action.viewer.kind != CallerKind::Agent
+                || action.rights != ["read"]
+                || declared == Right::Read
+            {
+                return Ok(refusal("denied", "invalid tool grant".into()));
+            }
+            local.push(declared.as_str().into());
+        }
+        if Right::set(&local).is_empty() {
+            return Ok(refusal("denied", "read right required".into()));
+        }
+        grant(&mut context, &local);
+        let level = Right::level(&local);
+        if declared > level {
+            let message = match level {
+                Right::Participate => format!(
+                    "{} {} is declared access {}: participants may call only participate \
+                     tools; only forge owners can make other changes",
+                    spec.extension_id,
+                    action.tool,
+                    declared.as_str()
+                ),
+                _ => format!(
+                    "read-only: {} {} changes data; only forge owners can make changes \
+                     until membership exists",
+                    spec.extension_id, action.tool
+                ),
+            };
+            return Ok(CallReply::Failed {
+                kind: "denied".to_owned(),
+                message,
+            });
+        }
+
+        if level == Right::Read {
+            let mut env =
+                self.environment(&spec, &loaded, CallEntry::Tool, self.read_only_sql(&ctx));
+            env.caller = self.caller(
+                &ctx,
+                &spec,
+                &loaded,
+                &action.viewer,
+                action.rights.clone(),
+                call_stack,
+            );
+            let outcome = loaded
+                .component
+                .call_read_tool(env, &action.tool, &action.args.to_string(), &context)
+                .await?;
+            return Ok(parse_json_reply(outcome.result));
+        }
+
+        let limits = loaded.package.manifest.limits_for(CallEntry::Tool);
+        let tx = self.begin_call_tx(&ctx, "ext_call_tool", limits).await?;
+        let mut env = self.environment(
+            &spec,
+            &loaded,
+            CallEntry::Tool,
+            self.tx_sql(&ctx, tx.clone()),
+        );
+        env.caller = self.caller(
+            &ctx,
+            &spec,
+            &loaded,
+            &action.viewer,
+            action.rights.clone(),
+            call_stack,
+        );
+        let outcome = match loaded
+            .component
+            .call_tool(env, &action.tool, &action.args.to_string(), &context)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+        let reply = parse_json_reply(outcome.result);
+        if !matches!(reply, CallReply::Ok(_)) {
+            let _ = tx.rollback().await;
+            return Ok(reply);
+        }
+        let prepared = match self.prepare_effects(&spec, Some(&action.viewer), outcome.effects) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+        let staged = match self.stage_effects_in_tx(&tx, &spec, prepared).await {
+            Ok(staged) => staged,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = tx.commit().await {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+        self.finish_committed_effects(&ctx, staged).await?;
+        Ok(reply)
     }
 }
 
@@ -626,7 +980,8 @@ impl Handler<Init> for Extension {
                 self.id
             );
         }
-        let _call = self.calls.lock().await;
+        let _call = self.calls.write().await;
+        self.ensure_query_only_clean(&ctx).await?;
         let current = self.spec(&ctx).await?;
         let disabled = self.disabled(&ctx).await?;
         if current.as_ref() == Some(&spec) && !disabled {
@@ -642,26 +997,56 @@ impl Handler<Init> for Extension {
                 .as_ref()
                 .map_or_else(String::new, |project| project.name.clone()),
         );
-        // A new package (or none yet) runs its migrations and `init`; a configuration change
-        // alone does not.
-        if current.as_ref().map(|c| c.digest.as_str()) != Some(spec.digest.as_str()) {
-            let sql = ActorSql(ctx.sql().clone());
-            apply_migrations(&sql, &loaded.package.migrations).await?;
-            let principal = self.own_principal();
-            let outcome = loaded
-                .component
-                .init(self.environment(&ctx, &spec, &loaded, &principal))
-                .await?;
+        let project_json = spec
+            .project
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let limits = loaded.package.manifest.limits_for(CallEntry::Init);
+        let tx = self.begin_call_tx(&ctx, "ext_init", limits).await?;
+
+        // A new package (or none yet) runs its migrations and `init` atomically inside `tx`;
+        // a configuration change alone updates only `_tartan_installation`.
+        let staged = if current.as_ref().map(|c| c.digest.as_str()) != Some(spec.digest.as_str()) {
+            let sql = self.tx_sql(&ctx, tx.clone());
+            if let Err(error) = apply_migrations(sql.as_ref(), &loaded.package.migrations).await {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+            let env = self.environment(&spec, &loaded, CallEntry::Init, sql);
+            let outcome = match loaded.component.init(env).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(error);
+                }
+            };
             if let Err(error) = outcome.result {
+                let _ = tx.rollback().await;
                 let CallReply::Failed { kind, message } = failed(error) else {
                     unreachable!("failed() returns Failed");
                 };
                 bail!("{} init failed ({kind}): {message}", spec.extension_id);
             }
-            self.apply_effects(&ctx, &spec, None, outcome.effects)
-                .await?;
-        }
-        ctx.sql()
+            let prepared = match self.prepare_effects(&spec, None, outcome.effects) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(error);
+                }
+            };
+            match self.stage_effects_in_tx(&tx, &spec, prepared).await {
+                Ok(staged) => Some(staged),
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(error) = tx
             .execute(
                 "INSERT OR REPLACE INTO _tartan_installation
                  (id, extension_id, version, digest, config, org_id, repo_id, path, disabled,
@@ -676,15 +1061,21 @@ impl Handler<Init> for Extension {
                     param_text(spec.parent_id.as_str()),
                     param_text(spec.repo_id.as_str()),
                     param_text(spec.path.as_str()),
-                    crate::sql::param_optional_text(
-                        spec.project
-                            .as_ref()
-                            .map(serde_json::to_string)
-                            .transpose()?,
-                    ),
+                    crate::sql::param_optional_text(project_json),
                 ]),
             )
-            .await?;
+            .await
+        {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+        if let Err(error) = tx.commit().await {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+        if let Some(staged) = staged {
+            self.finish_committed_effects(&ctx, staged).await?;
+        }
         // An enabled installation's issues count again, and its repository may only now know it.
         rollup::set_active(ctx.sql(), true).await?;
         push_open_issues_later(&ctx, &self.id);
@@ -694,7 +1085,8 @@ impl Handler<Init> for Extension {
 
 impl Handler<Disable> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Disable) -> Result<()> {
-        let _call = self.calls.lock().await;
+        let _call = self.calls.write().await;
+        self.ensure_query_only_clean(&ctx).await?;
         ctx.sql()
             .execute("UPDATE _tartan_installation SET disabled = 1", None)
             .await?;
@@ -714,7 +1106,7 @@ impl Handler<Disable> for Extension {
 impl Handler<Destroy> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
         // Waits for a call in progress, so none is cut short.
-        let _call = self.calls.lock().await;
+        let _call = self.calls.write().await;
         ctx.destroy()
     }
 }
@@ -868,6 +1260,20 @@ fn resolver_mode() -> tartan_atproto::Mode {
         .unwrap_or_default()
 }
 
+/// Parses an extension's JSON result into a [`CallReply`].
+fn parse_json_reply(result: Result<String, ExtensionError>) -> CallReply {
+    match result {
+        Ok(json) => match serde_json::from_str(&json) {
+            Ok(value) => CallReply::Ok(value),
+            Err(_) => CallReply::Failed {
+                kind: "internal".to_owned(),
+                message: "the extension returned a result that is not JSON".to_owned(),
+            },
+        },
+        Err(error) => failed(error),
+    }
+}
+
 /// A `render` reply whose `tartan-ui@2` document the host accepts (spec:
 /// extension-contributions), else `internal`.
 fn checked_document(reply: CallReply, contributes: &Contributes) -> CallReply {
@@ -918,73 +1324,20 @@ fn lacks(rights: &[String], needed: Right, what: &str) -> Option<CallReply> {
 
 impl Handler<CallTool> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallTool) -> Result<CallReply> {
-        let _call = self.calls.lock().await;
-        let (spec, loaded) = self.installed(&ctx).await?;
-        if let Some(pin) = &action.pin
-            && *pin != format!("{}.{}", spec.installation_id, spec.digest)
-        {
-            return Ok(CallReply::Failed {
-                kind: "conflict".to_owned(),
-                message: "installation changed; list tools again".to_owned(),
-            });
-        }
-        let mut context = slot_context(&spec, &action.viewer);
-        let declared = declared_tool_access(&loaded.package.manifest.raw, &action.tool);
-        // Keep the token's actual rights intact for nested calls. Augment only the
-        // pinned outer tool after checking the immutable manifest under this lock.
-        let mut local = action.rights.clone();
-        if action.granted {
-            if action.pin.is_none()
-                || action.viewer.kind != CallerKind::Agent
-                || action.rights != ["read"]
-                || declared == Right::Read
-            {
-                return Ok(refusal("denied", "invalid tool grant".into()));
-            }
-            local.push(declared.as_str().into());
-        }
-        grant(&mut context, &local);
-        let level = Right::level(&local);
-        if declared > level {
-            let message = match level {
-                Right::Participate => format!(
-                    "{} {} is declared access {}: participants may call only participate \
-                     tools; only forge owners can make other changes",
-                    spec.extension_id,
-                    action.tool,
-                    declared.as_str()
-                ),
-                _ => format!(
-                    "read-only: {} {} changes data; only forge owners can make changes \
-                     until membership exists",
-                    spec.extension_id, action.tool
-                ),
-            };
-            return Ok(CallReply::Failed {
-                kind: "denied".to_owned(),
-                message,
-            });
-        }
-        let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
-        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, action.rights.clone());
-        let outcome = if level == Right::Read {
-            loaded
-                .component
-                .call_read_tool(env, &action.tool, &action.args.to_string(), &context)
-                .await?
-        } else {
-            loaded
-                .component
-                .call_tool(env, &action.tool, &action.args.to_string(), &context)
-                .await?
-        };
-        self.reply(&ctx, &spec, &action.viewer, outcome).await
+        self.handle_call_tool(ctx, action, Vec::new(), false).await
+    }
+}
+
+impl Handler<CallToolNested> for Extension {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallToolNested) -> Result<CallReply> {
+        self.handle_call_tool(ctx, action.call, action.call_stack, true)
+            .await
     }
 }
 
 impl Handler<Render> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Render) -> Result<CallReply> {
-        let _call = self.calls.lock().await;
+        let _call = self.calls.read().await;
         let (spec, loaded) = self.installed(&ctx).await?;
         let contributes = &loaded.package.manifest.contributes;
         let Some(target) = contributes.render_target(&action.contribution) else {
@@ -1009,20 +1362,27 @@ impl Handler<Render> for Extension {
             Ok(context) => context,
             Err(reply) => return Ok(reply),
         };
-        let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
-        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, read_rights());
+        let mut env = self.environment(&spec, &loaded, CallEntry::Render, self.read_only_sql(&ctx));
+        env.caller = self.caller(
+            &ctx,
+            &spec,
+            &loaded,
+            &action.viewer,
+            read_rights(),
+            Vec::new(),
+        );
         let outcome = loaded
             .component
             .render(env, &target.renderer, &context, &action.props.to_string())
             .await?;
-        let reply = self.reply(&ctx, &spec, &action.viewer, outcome).await?;
+        let reply = parse_json_reply(outcome.result);
         Ok(checked_document(reply, contributes))
     }
 }
 
 impl Handler<Act> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Act) -> Result<CallReply> {
-        let _call = self.calls.lock().await;
+        let _call = self.calls.write().await;
         let (spec, loaded) = self.installed(&ctx).await?;
         let contributes = &loaded.package.manifest.contributes;
         let Some(declared) = contributes.action(&action.action) else {
@@ -1068,20 +1428,64 @@ impl Handler<Act> for Extension {
             Ok(context) => context,
             Err(reply) => return Ok(reply),
         };
-        let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
-        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, action.rights.clone());
-        let outcome = loaded
+        let limits = loaded.package.manifest.limits_for(CallEntry::Action);
+        let tx = self.begin_call_tx(&ctx, "ext_act", limits).await?;
+        let mut env = self.environment(
+            &spec,
+            &loaded,
+            CallEntry::Action,
+            self.tx_sql(&ctx, tx.clone()),
+        );
+        env.caller = self.caller(
+            &ctx,
+            &spec,
+            &loaded,
+            &action.viewer,
+            action.rights.clone(),
+            Vec::new(),
+        );
+        let outcome = match loaded
             .component
             .on_action(env, &action.action, &action.payload.to_string(), &context)
-            .await?;
-        let reply = self.reply(&ctx, &spec, &action.viewer, outcome).await?;
-        Ok(checked_action_result(reply, contributes))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+        let reply = checked_action_result(parse_json_reply(outcome.result), contributes);
+        if !matches!(reply, CallReply::Ok(_)) {
+            let _ = tx.rollback().await;
+            return Ok(reply);
+        }
+        let prepared = match self.prepare_effects(&spec, Some(&action.viewer), outcome.effects) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+        let staged = match self.stage_effects_in_tx(&tx, &spec, prepared).await {
+            Ok(staged) => staged,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = tx.commit().await {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+        self.finish_committed_effects(&ctx, staged).await?;
+        Ok(reply)
     }
 }
 
 impl Handler<Badges> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Badges) -> Result<CallReply> {
-        let _call = self.calls.lock().await;
+        let _call = self.calls.read().await;
         let (spec, loaded) = self.installed(&ctx).await?;
         let contributes = &loaded.package.manifest.contributes;
         if !contributes.has_badges() {
@@ -1097,33 +1501,44 @@ impl Handler<Badges> for Extension {
             Ok(context) => context,
             Err(reply) => return Ok(reply),
         };
-        let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
-        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, read_rights());
+        let mut env = self.environment(&spec, &loaded, CallEntry::Badges, self.read_only_sql(&ctx));
+        env.caller = self.caller(
+            &ctx,
+            &spec,
+            &loaded,
+            &action.viewer,
+            read_rights(),
+            Vec::new(),
+        );
         let outcome = loaded.component.badges(env, &context).await?;
-        Ok(
-            match self.reply(&ctx, &spec, &action.viewer, outcome).await? {
-                CallReply::Ok(Value::Object(values)) => {
-                    let declared: Vec<&str> = contributes
-                        .slots
-                        .iter()
-                        .filter_map(|s| s.badge.as_deref())
-                        .collect();
-                    let kept = values
-                        .into_iter()
-                        .filter(|(key, value)| {
-                            declared.contains(&key.as_str())
-                                && (value.is_number()
-                                    || value.is_null()
-                                    || value.as_str().is_some_and(|s| s.chars().count() <= 16))
-                        })
-                        .collect();
-                    CallReply::Ok(Value::Object(kept))
-                }
-                CallReply::Ok(_) => refusal("internal", "badges returns an object".to_owned()),
-                failed => failed,
-            },
-        )
+        Ok(match parse_json_reply(outcome.result) {
+            CallReply::Ok(Value::Object(values)) => {
+                let declared: Vec<&str> = contributes
+                    .slots
+                    .iter()
+                    .filter_map(|s| s.badge.as_deref())
+                    .collect();
+                let kept = values
+                    .into_iter()
+                    .filter(|(key, value)| {
+                        declared.contains(&key.as_str())
+                            && (value.is_number()
+                                || value.is_null()
+                                || value.as_str().is_some_and(|s| s.chars().count() <= 16))
+                    })
+                    .collect();
+                CallReply::Ok(Value::Object(kept))
+            }
+            CallReply::Ok(_) => refusal("internal", "badges returns an object".to_owned()),
+            failed => failed,
+        })
     }
+}
+
+enum EventOutcome {
+    Succeeded(CommitEffectsOutcome),
+    Transient(String),
+    DeadLetter(String),
 }
 
 impl Handler<DeliverEvents> for Extension {
@@ -1133,64 +1548,135 @@ impl Handler<DeliverEvents> for Extension {
         if action.source == self.outbox_source() {
             return Ok(());
         }
-        let _call = self.calls.lock().await;
-        let (spec, loaded) = self.installed(&ctx).await?;
-        let mut cursor = event_cursor(&ctx, &action.source).await?;
         for envelope in action.events {
+            // Acquire and release the lock per event so interactive calls are not starved by
+            // large event batches.
+            let _call = self.calls.write().await;
+            let (spec, loaded) = self.installed(&ctx).await?;
+            let cursor = event_cursor(&ctx, &action.source).await?;
             if envelope.seq <= cursor {
                 continue;
             }
             let event = to_extension_event(&envelope, &spec);
-            let failure = match loaded
-                .component
-                .on_event(
-                    self.environment(&ctx, &spec, &loaded, &self.own_principal()),
-                    &event,
-                )
-                .await
-            {
-                Ok(outcome) => match outcome.result {
-                    Ok(()) => {
-                        self.apply_effects(&ctx, &spec, None, outcome.effects)
-                            .await?;
-                        None
-                    }
-                    Err(error) => match failed(error) {
-                        CallReply::Failed { kind, message } => Some(format!("{kind}: {message}")),
-                        CallReply::Ok(_) => None,
+            let limits = loaded.package.manifest.limits_for(CallEntry::Event);
+            let tx = self.begin_call_tx(&ctx, "ext_event", limits).await?;
+            let env = self.environment(
+                &spec,
+                &loaded,
+                CallEntry::Event,
+                self.tx_sql(&ctx, tx.clone()),
+            );
+            let outcome = match loaded.component.on_event(env, &event).await {
+                Ok(CallOutcome {
+                    result: Ok(()),
+                    effects,
+                }) => match self.prepare_effects(&spec, None, effects) {
+                    Ok(prepared) => match self.stage_effects_in_tx(&tx, &spec, prepared).await {
+                        Ok(staged) => EventOutcome::Succeeded(staged),
+                        Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
                     },
+                    Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
+                },
+                Ok(CallOutcome {
+                    result: Err(ExtensionError::Unavailable(message)),
+                    ..
+                }) => EventOutcome::Transient(message),
+                Ok(CallOutcome {
+                    result: Err(error), ..
+                }) => match failed(error) {
+                    CallReply::Failed { kind, message } => {
+                        EventOutcome::DeadLetter(format!("{kind}: {message}"))
+                    }
+                    CallReply::Ok(_) => EventOutcome::DeadLetter("unknown error".to_owned()),
                 },
                 // A trap, an exhausted limit or a timeout: the same event would fail again.
-                Err(error) => Some(format!("{error:#}")),
+                Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
             };
-            if let Some(reason) = failure {
-                tracing::warn!(installation = %self.id, source = %envelope.source,
-                    seq = envelope.seq, %reason, "on-event failed; kept as a dead letter");
-                ctx.sql()
-                    .execute(
-                        "INSERT OR REPLACE INTO _tartan_dead_letters
-                         (source, seq, type, reason, at_ms) VALUES (?, ?, ?, ?, ?)",
-                        Some(vec![
-                            param_text(envelope.source.as_str()),
-                            BindParam::Integer(i64::try_from(envelope.seq)?),
-                            param_text(envelope.kind.as_str()),
-                            param_text(reason),
-                            BindParam::Integer(crate::sql::now_ms()),
-                        ]),
-                    )
-                    .await?;
+
+            match outcome {
+                EventOutcome::Succeeded(staged) => {
+                    if let Err(error) = tx
+                        .execute(
+                            "INSERT INTO _tartan_cursors (source, seq) VALUES (?, ?)
+                             ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                            Some(vec![
+                                param_text(action.source.as_str()),
+                                BindParam::Integer(i64::try_from(envelope.seq)?),
+                            ]),
+                        )
+                        .await
+                    {
+                        let _ = tx.rollback().await;
+                        return Err(error);
+                    }
+                    if let Err(error) = tx.commit().await {
+                        let _ = tx.rollback().await;
+                        return Err(error);
+                    }
+                    self.finish_committed_effects(&ctx, staged).await?;
+                }
+                EventOutcome::Transient(message) => {
+                    let _ = tx.rollback().await;
+                    bail!(
+                        "{} on-event temporarily unavailable for {}#{}: {message}",
+                        spec.extension_id,
+                        envelope.source,
+                        envelope.seq
+                    );
+                }
+                EventOutcome::DeadLetter(reason) => {
+                    // Roll back any partial writes from the failed event before recording the
+                    // dead letter and advancing the cursor atomically.
+                    let _ = tx.rollback().await;
+                    tracing::warn!(
+                        installation = %self.id,
+                        source = %envelope.source,
+                        seq = envelope.seq,
+                        %reason,
+                        "on-event failed; kept as a dead letter"
+                    );
+                    let source_for_cursor = action.source.clone();
+                    let env_source = envelope.source.clone();
+                    let env_kind = envelope.kind.clone();
+                    let seq_i64 = i64::try_from(envelope.seq)?;
+                    ctx.sql()
+                        .transaction(
+                            move |dead_tx| async move {
+                                dead_tx
+                                    .execute(
+                                        "INSERT OR REPLACE INTO _tartan_dead_letters
+                                         (source, seq, type, reason, at_ms) VALUES (?, ?, ?, ?, ?)",
+                                        Some(vec![
+                                            param_text(env_source.as_str()),
+                                            BindParam::Integer(seq_i64),
+                                            param_text(env_kind.as_str()),
+                                            param_text(reason),
+                                            BindParam::Integer(crate::sql::now_ms()),
+                                        ]),
+                                    )
+                                    .await?;
+                                dead_tx
+                                    .execute(
+                                        "INSERT INTO _tartan_cursors (source, seq) VALUES (?, ?)
+                                         ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                                        Some(vec![
+                                            param_text(source_for_cursor.as_str()),
+                                            BindParam::Integer(seq_i64),
+                                        ]),
+                                    )
+                                    .await?;
+                                Ok(())
+                            },
+                            SqliteTransactionOptions {
+                                name: Some("ext_dead_letter"),
+                                timeout: None,
+                            },
+                        )
+                        .await?;
+                }
             }
-            cursor = envelope.seq;
-            ctx.sql()
-                .execute(
-                    "INSERT INTO _tartan_cursors (source, seq) VALUES (?, ?)
-                     ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-                    Some(vec![
-                        param_text(action.source.as_str()),
-                        BindParam::Integer(i64::try_from(cursor)?),
-                    ]),
-                )
-                .await?;
+            drop(_call);
+            tokio::task::yield_now().await;
         }
         Ok(())
     }
@@ -1198,19 +1684,67 @@ impl Handler<DeliverEvents> for Extension {
 
 impl Handler<Timer> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Timer) -> Result<()> {
-        let _call = self.calls.lock().await;
+        let _call = self.calls.write().await;
         let (spec, loaded) = self.installed(&ctx).await?;
-        let outcome = loaded
-            .component
-            .on_timer(
-                self.environment(&ctx, &spec, &loaded, &self.own_principal()),
-                &action.key,
+        let limits = loaded.package.manifest.limits_for(CallEntry::Timer);
+        let tx = self.begin_call_tx(&ctx, "ext_timer", limits).await?;
+        let _ = tx
+            .execute(
+                "DELETE FROM _tartan_timers WHERE key = ?",
+                Some(vec![param_text(action.key.as_str())]),
             )
-            .await?;
+            .await;
+        let env = self.environment(
+            &spec,
+            &loaded,
+            CallEntry::Timer,
+            self.tx_sql(&ctx, tx.clone()),
+        );
+        let outcome = match loaded.component.on_timer(env, &action.key).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                let _ = ctx
+                    .sql()
+                    .execute(
+                        "DELETE FROM _tartan_timers WHERE key = ?",
+                        Some(vec![param_text(action.key.as_str())]),
+                    )
+                    .await;
+                return Err(error);
+            }
+        };
         if let Err(error) = &outcome.result {
             tracing::warn!(installation = %self.id, key = %action.key, ?error, "on-timer failed");
+            let _ = tx.rollback().await;
+            let _ = ctx
+                .sql()
+                .execute(
+                    "DELETE FROM _tartan_timers WHERE key = ?",
+                    Some(vec![param_text(action.key.as_str())]),
+                )
+                .await;
+            return Ok(());
         }
-        self.apply_effects(&ctx, &spec, None, outcome.effects).await
+        let prepared = match self.prepare_effects(&spec, None, outcome.effects) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+        let staged = match self.stage_effects_in_tx(&tx, &spec, prepared).await {
+            Ok(staged) => staged,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = tx.commit().await {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+        self.finish_committed_effects(&ctx, staged).await
     }
 }
 
@@ -1449,13 +1983,6 @@ fn declared_tool_access(manifest: &Value, tool: &str) -> Right {
         .map_or(Right::Write, Right::tool_access)
 }
 
-/// The rights of a call no person makes (events, timers, setup): every one.
-fn full_rights() -> Vec<String> {
-    ["read", "participate", "write", "admin"]
-        .map(str::to_owned)
-        .to_vec()
-}
-
 /// The rights of a read-only call: renders and badges.
 fn read_rights() -> Vec<String> {
     vec!["read".to_owned()]
@@ -1473,11 +2000,99 @@ fn valid_event_kind(kind: &str) -> bool {
         })
 }
 
-/// Serves an installation's `calls` import: checks its manifest's `permissions.calls` and that
-/// the target is on the caller's own repository, then calls the target installation's tool as
-/// the same principal.
+/// Validates a timer's key and timestamp against host caps.
+fn validate_timer(key: &str, at_ms: u64, now_ms: i64) -> Result<i64> {
+    if key.is_empty() || key.len() > MAX_TIMER_KEY_BYTES {
+        bail!("invalid timer key length");
+    }
+    let at_ms = i64::try_from(at_ms).map_err(|_| anyhow!("timer timestamp exceeds i64::MAX"))?;
+    let max_at_ms = now_ms.saturating_add(MAX_TIMER_HORIZON_MS);
+    if at_ms > max_at_ms {
+        bail!("timer timestamp exceeds maximum horizon");
+    }
+    Ok(at_ms)
+}
+
+/// Checks whether invoking `target_installation_id` would form a self-call or cycle with
+/// `caller_installation_id` / `call_stack`.
+fn check_target_cycle(
+    caller_installation_id: &str,
+    call_stack: &[String],
+    extension: &str,
+    target_installation_id: &str,
+) -> Result<(), ExtensionError> {
+    if target_installation_id == caller_installation_id
+        || call_stack.iter().any(|id| id == target_installation_id)
+    {
+        return Err(ExtensionError::Denied(format!(
+            "cyclic extension call to {extension} ({target_installation_id})"
+        )));
+    }
+    Ok(())
+}
+
+/// Pre-RPC validation for an extension-to-extension call (rights, permissions, repo scope,
+/// depth limit, self-call detection, and JSON args).
+#[allow(clippy::too_many_arguments)]
+fn check_outbound_call(
+    caller_extension_id: &str,
+    caller_repo_id: &str,
+    allowed: &Value,
+    rights: &[String],
+    call_stack: &[String],
+    extension: &str,
+    repo: Option<&str>,
+    tool: &str,
+    args: &str,
+) -> Result<(String, Value), ExtensionError> {
+    if Right::set(rights).is_empty() {
+        return Err(ExtensionError::Denied(
+            "no rights for extension calls".to_owned(),
+        ));
+    }
+    if call_stack.len() >= MAX_CALL_DEPTH {
+        return Err(ExtensionError::Denied(format!(
+            "maximum extension call depth ({MAX_CALL_DEPTH}) exceeded"
+        )));
+    }
+    let permitted = allowed[extension]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t == tool));
+    if !permitted {
+        return Err(ExtensionError::Denied(format!(
+            "permissions.calls does not allow {extension} {tool}"
+        )));
+    }
+    let Some(repo_id) = repo else {
+        return Err(ExtensionError::Invalid(
+            "repo is required: the caller's repository id".to_owned(),
+        ));
+    };
+    if repo_id != caller_repo_id {
+        return Err(ExtensionError::Denied(
+            "an installation may only call into its own repository".to_owned(),
+        ));
+    }
+    if extension == caller_extension_id {
+        return Err(ExtensionError::Denied(format!(
+            "cyclic extension call: {extension} cannot call itself"
+        )));
+    }
+    let Ok(args) = serde_json::from_str::<Value>(args) else {
+        return Err(ExtensionError::Invalid("args is not JSON".to_owned()));
+    };
+    Ok((repo_id.to_owned(), args))
+}
+
+/// Serves an installation's `calls` import: checks its manifest's `permissions.calls`, cycle and
+/// depth bounds, and that the target is on the caller's own repository, then calls the target
+/// installation's tool as the same principal.
 struct InstallationCaller {
     client: rivetkit::client::Client,
+    /// The caller's installation id (for cycle detection).
+    caller_installation_id: String,
+    /// The caller's extension id (for fast self-call rejection).
+    caller_extension_id: String,
     /// The caller's repository, the only one it may call into.
     repo_id: String,
     /// The caller's project (`""`: the repository's own installations), whose installations
@@ -1488,6 +2103,8 @@ struct InstallationCaller {
     viewer: Caller,
     /// The rights of the call it serves, which every nested call is checked against.
     rights: Vec<String>,
+    /// Active installation ids in the current call chain.
+    call_stack: Vec<String>,
 }
 
 #[async_trait]
@@ -1502,30 +2119,24 @@ impl ToolCaller for InstallationCaller {
         use rivetkit::TypedClientExt;
         use rivetkit::client::GetOptions;
 
-        let permitted = self.allowed[extension]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|t| t == tool));
-        if !permitted {
-            return Ok(Err(ExtensionError::Denied(format!(
-                "permissions.calls does not allow {extension} {tool}"
-            ))));
-        }
-        let Some(repo_id) = repo else {
-            return Ok(Err(ExtensionError::Invalid(
-                "repo is required: the caller's repository id".to_owned(),
-            )));
+        let (repo_id, args) = match check_outbound_call(
+            &self.caller_extension_id,
+            &self.repo_id,
+            &self.allowed,
+            &self.rights,
+            &self.call_stack,
+            extension,
+            repo,
+            tool,
+            args,
+        ) {
+            Ok(checked) => checked,
+            Err(error) => return Ok(Err(error)),
         };
-        if repo_id != self.repo_id {
-            return Ok(Err(ExtensionError::Denied(
-                "an installation may only call into its own repository".to_owned(),
-            )));
-        }
-        let Ok(args) = serde_json::from_str::<Value>(args) else {
-            return Ok(Err(ExtensionError::Invalid("args is not JSON".to_owned())));
-        };
+
         let target = self.client.get_typed::<crate::Repo>(
             crate::actors::REPO,
-            [repo_id],
+            [repo_id.as_str()],
             GetOptions::default(),
         )?;
         let installation = target
@@ -1539,6 +2150,14 @@ impl ToolCaller for InstallationCaller {
                 "{extension} on repository {repo_id}"
             ))));
         };
+        if let Err(error) = check_target_cycle(
+            &self.caller_installation_id,
+            &self.call_stack,
+            extension,
+            &installation.installation_id,
+        ) {
+            return Ok(Err(error));
+        }
         let reply = self
             .client
             .get_typed::<Extension>(
@@ -1546,13 +2165,16 @@ impl ToolCaller for InstallationCaller {
                 [installation.installation_id.as_str()],
                 GetOptions::default(),
             )?
-            .send(CallTool {
-                pin: None,
-                granted: false,
-                tool: tool.to_owned(),
-                args,
-                viewer: self.viewer.clone(),
-                rights: self.rights.clone(),
+            .send(CallToolNested {
+                call: CallTool {
+                    pin: None,
+                    granted: false,
+                    tool: tool.to_owned(),
+                    args,
+                    viewer: self.viewer.clone(),
+                    rights: self.rights.clone(),
+                },
+                call_stack: self.call_stack.clone(),
             })
             .await?;
         Ok(match reply {
@@ -1569,8 +2191,77 @@ impl ToolCaller for InstallationCaller {
     }
 }
 
+async fn ensure_query_only_clean_db(db: &SqliteDb, dirty: &AtomicBool) -> Result<()> {
+    if dirty.load(Ordering::Acquire) {
+        db.exec("PRAGMA query_only = OFF").await?;
+        dirty.store(false, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Executes a read-only statement inside a non-cancellable spawned task so even if the outer
+/// WASM call future is cancelled by a timeout, `PRAGMA query_only = OFF` and `ROLLBACK` always
+/// run to completion and never leave the SQLite connection poisoned read-only.
+async fn run_read_only_unpoisonable(
+    db: SqliteDb,
+    dirty: Arc<AtomicBool>,
+    query: String,
+    params: Vec<SqlValue>,
+) -> Result<SqlRows> {
+    let handle = tokio::spawn(async move {
+        let transaction = db
+            .begin_named_transaction(Some("ext_read_only"), Some(READ_ONLY_TX_TIMEOUT))
+            .await?;
+        let mut needs_reset = false;
+        let outcome = match transaction.exec("PRAGMA query_only = ON").await {
+            Ok(_) => {
+                needs_reset = true;
+                let result = transaction.execute(&query, Some(bind_params(params))).await;
+                let reset = transaction.exec("PRAGMA query_only = OFF").await;
+                if reset.is_ok() {
+                    needs_reset = false;
+                }
+                match (result, reset) {
+                    (Ok(rows), Ok(_)) => Ok(rows),
+                    (Err(err), _) => Err(err),
+                    (Ok(_), Err(err)) => Err(err),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let _ = transaction.rollback().await;
+        if needs_reset {
+            // Fallback reset directly on the connection in case the transaction expired or
+            // aborted before `PRAGMA query_only = OFF` could run inside it.
+            if db.exec("PRAGMA query_only = OFF").await.is_err() {
+                dirty.store(true, Ordering::Release);
+            }
+        }
+        let result = outcome?;
+        Ok::<_, anyhow::Error>(sql_rows(
+            &query,
+            result.columns,
+            result.rows,
+            result.changes,
+        ))
+    });
+    handle
+        .await
+        .map_err(|error| anyhow!("read-only SQL task panicked: {error}"))?
+}
+
 /// The installation's database, as the extension host sees it.
-struct ActorSql(SqliteDb);
+enum ActorSql {
+    ReadOnly {
+        db: SqliteDb,
+        query_only_dirty: Arc<AtomicBool>,
+    },
+    Tx {
+        db: SqliteDb,
+        tx: Box<SqliteTransaction>,
+        query_only_dirty: Arc<AtomicBool>,
+    },
+}
 
 fn bind_params(params: Vec<SqlValue>) -> Vec<BindParam> {
     params
@@ -1592,12 +2283,7 @@ fn sql_rows(
     changes: i64,
 ) -> SqlRows {
     // SQLite's change count is the last write's, so a query reports none of its own.
-    let leading = query
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let reads_only = matches!(leading.as_str(), "select" | "with");
+    let reads_only = check_statement(query, true).is_none();
     SqlRows {
         columns,
         values: rows
@@ -1615,30 +2301,84 @@ fn sql_rows(
 #[async_trait]
 impl SqlBackend for ActorSql {
     async fn exec(&self, query: &str, params: Vec<SqlValue>) -> Result<SqlRows> {
-        let result = self.0.execute(query, Some(bind_params(params))).await?;
-        Ok(sql_rows(query, result.columns, result.rows, result.changes))
+        match self {
+            ActorSql::ReadOnly { .. } => bail!("write SQL is not allowed in a read-only call"),
+            ActorSql::Tx { tx, .. } => {
+                let result = tx.execute(query, Some(bind_params(params))).await?;
+                Ok(sql_rows(query, result.columns, result.rows, result.changes))
+            }
+        }
     }
 
     async fn exec_read_only(&self, query: &str, params: Vec<SqlValue>) -> Result<SqlRows> {
-        // The transaction keeps the actor's other statements off the connection while
-        // `query_only` is on, and its rollback undoes anything that slipped through.
-        let transaction = self.0.begin_transaction(None).await?;
-        let outcome = match transaction.exec("PRAGMA query_only = ON").await {
-            Ok(_) => {
-                let result = transaction.execute(query, Some(bind_params(params))).await;
-                let reset = transaction.exec("PRAGMA query_only = OFF").await;
-                result.and_then(|result| reset.map(|_| result))
+        match self {
+            ActorSql::ReadOnly {
+                db,
+                query_only_dirty,
+            } => {
+                run_read_only_unpoisonable(
+                    db.clone(),
+                    Arc::clone(query_only_dirty),
+                    query.to_owned(),
+                    params,
+                )
+                .await
             }
-            Err(error) => Err(error),
-        };
-        transaction.rollback().await?;
-        let result = outcome?;
-        Ok(sql_rows(query, result.columns, result.rows, result.changes))
+            ActorSql::Tx {
+                db,
+                tx,
+                query_only_dirty,
+            } => {
+                // Inside an existing write transaction, still enforce `PRAGMA query_only`
+                // non-cancellably so even a `WITH ... DELETE` cannot mutate.
+                let tx = (**tx).clone();
+                let db = db.clone();
+                let dirty = Arc::clone(query_only_dirty);
+                let query = query.to_owned();
+                let handle = tokio::spawn(async move {
+                    let mut needs_reset = false;
+                    let outcome = match tx.exec("PRAGMA query_only = ON").await {
+                        Ok(_) => {
+                            needs_reset = true;
+                            let result = tx.execute(&query, Some(bind_params(params))).await;
+                            let reset = tx.exec("PRAGMA query_only = OFF").await;
+                            if reset.is_ok() {
+                                needs_reset = false;
+                            }
+                            match (result, reset) {
+                                (Ok(rows), Ok(_)) => Ok(rows),
+                                (Err(err), _) => Err(err),
+                                (Ok(_), Err(err)) => Err(err),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if needs_reset && db.exec("PRAGMA query_only = OFF").await.is_err() {
+                        dirty.store(true, Ordering::Release);
+                    }
+                    let result = outcome?;
+                    Ok::<_, anyhow::Error>(sql_rows(
+                        &query,
+                        result.columns,
+                        result.rows,
+                        result.changes,
+                    ))
+                });
+                handle
+                    .await
+                    .map_err(|error| anyhow!("read-only SQL task panicked: {error}"))?
+            }
+        }
     }
 
     async fn exec_script(&self, script: &str) -> Result<()> {
-        self.0.exec(script).await?;
-        Ok(())
+        match self {
+            ActorSql::ReadOnly { .. } => bail!("exec_script is not allowed in a read-only call"),
+            ActorSql::Tx { tx, .. } => {
+                tx.exec(script).await?;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1835,6 +2575,145 @@ mod tests {
         assert!(issue_count(ext, "issue.commented", &open).is_none());
         assert!(
             issue_count(ext, "issue.created", &json!({"number": 1, "state": "open"})).is_none()
+        );
+    }
+
+    #[test]
+    fn outbound_call_guard_rejects_self_calls_depth_and_empty_rights() {
+        let allowed = json!({
+            "x.self": ["ping"],
+            "x.other": ["get"]
+        });
+        let read = vec!["read".to_owned()];
+
+        // Empty rights fail closed.
+        let err = check_outbound_call(
+            "x.self",
+            "repo-1",
+            &allowed,
+            &[],
+            &["inst-1".to_owned()],
+            "x.other",
+            Some("repo-1"),
+            "get",
+            "{}",
+        )
+        .expect_err("empty rights must fail closed");
+        assert!(matches!(err, ExtensionError::Denied(_)), "{err:?}");
+
+        // Self-call is refused immediately.
+        let err = check_outbound_call(
+            "x.self",
+            "repo-1",
+            &allowed,
+            &read,
+            &["inst-1".to_owned()],
+            "x.self",
+            Some("repo-1"),
+            "ping",
+            "{}",
+        )
+        .expect_err("self-call must be refused");
+        assert!(
+            matches!(err, ExtensionError::Denied(ref msg) if msg.contains("cyclic")),
+            "{err:?}"
+        );
+
+        // Exceeding max call depth is refused.
+        let deep_stack: Vec<String> = (0..MAX_CALL_DEPTH).map(|i| format!("inst-{i}")).collect();
+        let err = check_outbound_call(
+            "x.self",
+            "repo-1",
+            &allowed,
+            &read,
+            &deep_stack,
+            "x.other",
+            Some("repo-1"),
+            "get",
+            "{}",
+        )
+        .expect_err("max call depth must be refused");
+        assert!(
+            matches!(err, ExtensionError::Denied(ref msg) if msg.contains("depth")),
+            "{err:?}"
+        );
+
+        // Normal cross-extension call passes pre-RPC check.
+        let (repo, args) = check_outbound_call(
+            "x.self",
+            "repo-1",
+            &allowed,
+            &read,
+            &["inst-1".to_owned()],
+            "x.other",
+            Some("repo-1"),
+            "get",
+            r#"{"id":1}"#,
+        )
+        .expect("allowed call");
+        assert_eq!(repo, "repo-1");
+        assert_eq!(args, json!({"id": 1}));
+    }
+
+    #[test]
+    fn sql_rows_ignores_leading_comments_for_reads_only() {
+        let rows = sql_rows("/* lead */ SELECT 1", vec!["x".into()], vec![], 5);
+        assert_eq!(rows.rows_written, 0);
+        let rows = sql_rows("INSERT INTO t VALUES (1)", vec![], vec![], 3);
+        assert_eq!(rows.rows_written, 3);
+    }
+
+    #[test]
+    fn target_cycle_detection_rejects_self_and_indirect_cycles() {
+        // Direct self-call
+        let err = check_target_cycle("inst-a", &["inst-a".into()], "x.a", "inst-a")
+            .expect_err("self-call");
+        assert!(matches!(err, ExtensionError::Denied(_)));
+
+        // Indirect cycle: A -> B -> A
+        let err = check_target_cycle(
+            "inst-b",
+            &["inst-a".into(), "inst-b".into()],
+            "x.a",
+            "inst-a",
+        )
+        .expect_err("indirect cycle");
+        assert!(
+            matches!(err, ExtensionError::Denied(ref msg) if msg.contains("cyclic")),
+            "{err:?}"
+        );
+
+        // Acyclic chain: A -> B -> C
+        assert!(
+            check_target_cycle(
+                "inst-b",
+                &["inst-a".into(), "inst-b".into()],
+                "x.c",
+                "inst-c",
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn timer_validation_enforces_key_and_horizon_caps() {
+        let now = 1_700_000_000_000_i64;
+        assert!(validate_timer("", 1_700_000_001_000, now).is_err());
+        assert!(
+            validate_timer(&"k".repeat(MAX_TIMER_KEY_BYTES + 1), 1_700_000_001_000, now).is_err()
+        );
+        assert!(validate_timer("ok", u64::MAX, now).is_err());
+        assert!(
+            validate_timer(
+                "too-far",
+                u64::try_from(now + MAX_TIMER_HORIZON_MS + 1).expect("u64"),
+                now
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_timer("ok", 1_700_000_060_000, now).expect("valid"),
+            1_700_000_060_000
         );
     }
 }
