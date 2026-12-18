@@ -211,6 +211,19 @@ static HOST: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+fn valid_registry_host(host: &str) -> bool {
+    if !HOST.is_match(host) {
+        return false;
+    }
+    if let Some((base, port)) = host.rsplit_once(':')
+        && !base.is_empty()
+        && !host.ends_with(']')
+    {
+        return crate::ci_deployment::valid_port_str(port);
+    }
+    true
+}
+
 impl ModuleVersion {
     /// The module's major version: `v0` for `v0.6.0`.
     pub fn major(&self) -> &str {
@@ -261,8 +274,10 @@ impl std::str::FromStr for Source {
             None => (text, None),
         };
         let (host, prefix) = location.split_once('/').unwrap_or((location, ""));
-        if !HOST.is_match(host) {
-            return Err(format!("{text:?} does not start with a registry host"));
+        if !valid_registry_host(host) {
+            return Err(format!(
+                "{text:?} does not start with a valid registry host"
+            ));
         }
         if !prefix.is_empty() && !PATH_PREFIX.is_match(prefix) {
             return Err(format!("{text:?} has an invalid repository prefix"));
@@ -336,9 +351,9 @@ pub fn load(path: &Path) -> Result<Deployment, DeploymentError> {
 
 /// The module a deployment configuration without its own module is evaluated in: it declares
 /// no dependencies and holds no package to import, so only the standard library can be
-/// imported, as outside any module. Its language version is the evaluator's (CUE v0.16.0).
+/// imported, as outside any module. Its language version matches [`crate::LANGUAGE_VERSION`].
 const OUTSIDE_MODULE: &str =
-    "module: \"tartan.invalid/outside-any-module\"\nlanguage: version: \"v0.16.0\"\n";
+    "module: \"tartan.invalid/outside-any-module\"\nlanguage: version: \"v0.18.0\"\n";
 
 /// The subdirectory of [`OUTSIDE_MODULE`] that holds the configuration's files.
 const OUTSIDE_DIR: &str = "files";
@@ -520,7 +535,13 @@ fn valid_known_host(line: &str) -> bool {
     !line.contains(['\n', '\r'])
         && parts.len() >= 3
         && !parts[0].starts_with('#')
-        && (parts[1].starts_with("ssh-") || parts[1].starts_with("ecdsa-"))
+        && (parts[1].starts_with("ssh-")
+            || parts[1].starts_with("ecdsa-")
+            || matches!(
+                parts[1],
+                "sk-ssh-ed25519@openssh.com" | "sk-ecdsa-sha2-nistp256@openssh.com"
+            ))
+        && !parts[2].is_empty()
         && parts[2]
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
@@ -1355,5 +1376,102 @@ ci: {{
             },
         }));
         assert!(bad_ttl.contains("must be between 1 and 300"), "{bad_ttl}");
+    }
+
+    #[test]
+    fn validates_ports_fido2_known_hosts_egress_and_get_audience_field() {
+        // Registry host ports strictly 1..=65535.
+        assert!("registry.example.com:443".parse::<Source>().is_ok());
+        assert!("registry.example.com:65535".parse::<Source>().is_ok());
+        assert!("[::1]:5000".parse::<Source>().is_ok());
+        assert!("registry.example.com:0".parse::<Source>().is_err());
+        assert!("registry.example.com:65536".parse::<Source>().is_err());
+        assert!("registry.example.com:99999".parse::<Source>().is_err());
+
+        // FIDO2 SSH key types accepted in known_hosts.
+        assert!(valid_known_host(
+            "git.example.com sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t"
+        ));
+        assert!(valid_known_host(
+            "git.example.com sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20="
+        ));
+
+        let digest_image = "ghcr.io/rawkode/ci@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        // Reject invalid egress_allowlist entries.
+        for bad in [
+            "https://example.com",
+            "example.com/path",
+            "example.com:0",
+            "example.com:65536",
+            "-bad.example.com:443",
+        ] {
+            let err = parse(json!({
+                "owners": [OWNER],
+                "ci": {
+                    "runner_image": digest_image,
+                    "cuenv_pin": "v0.27.1",
+                    "backend": {
+                        "kind": "namespace",
+                        "region_endpoint": "https://eu.compute.namespaceapis.com",
+                        "iam_endpoint": "https://iam.namespaceapis.com",
+                        "tenant_id": "t1",
+                        "egress_allowlist": [bad],
+                        "auth": { "kind": "static_token", "token_env": "TOKEN" },
+                    },
+                },
+            }))
+            .expect_err(bad);
+            assert!(err.to_string().contains("egress_allowlist"), "{bad}: {err}");
+        }
+
+        // Accept valid egress_allowlist entries (host, host:port, wildcard, IPv4, [IPv6]:port).
+        parse(json!({
+            "owners": [OWNER],
+            "ci": {
+                "runner_image": digest_image,
+                "cuenv_pin": "v0.27.1",
+                "backend": {
+                    "kind": "namespace",
+                    "region_endpoint": "https://eu.compute.namespaceapis.com",
+                    "iam_endpoint": "https://iam.namespaceapis.com",
+                    "tenant_id": "t1",
+                    "egress_allowlist": [
+                        "code.rawkode.academy:443",
+                        "*.npmjs.org:443",
+                        "cache.example.com",
+                        "1.1.1.1:443",
+                        "[2001:db8::1]:443",
+                    ],
+                    "auth": { "kind": "static_token", "token_env": "TOKEN" },
+                },
+            },
+        }))
+        .expect("valid egress_allowlist");
+
+        // Reject audience_field on GET HTTP OIDC provider.
+        let err = parse(json!({
+            "owners": [OWNER],
+            "ci": {
+                "runner_image": digest_image,
+                "cuenv_pin": "v0.27.1",
+                "backend": {
+                    "kind": "namespace",
+                    "region_endpoint": "https://eu.compute.namespaceapis.com",
+                    "iam_endpoint": "https://iam.namespaceapis.com",
+                    "tenant_id": "t1",
+                    "auth": {
+                        "kind": "oidc",
+                        "provider": {
+                            "kind": "http",
+                            "url": "https://oidc.example.com/token",
+                            "method": "GET",
+                            "audience_field": "aud",
+                        },
+                    },
+                },
+            },
+        }))
+        .expect_err("audience_field on GET must fail");
+        assert!(err.to_string().contains("audience_field"), "{err}");
     }
 }

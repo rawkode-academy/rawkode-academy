@@ -1,12 +1,53 @@
 //! Reading a configuration package and what it needs from a repository at one commit.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::LazyLock;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use regex::Regex;
+use sha2::{Digest as _, Sha256};
 
 use crate::ConfigError;
+
+/// Restores generated CUE provider schemas matching a repository's `cuenv.lock`.
+pub trait ProviderSchemaCache: Send + Sync {
+    /// Populates any missing generated `cue.mod/gen/.../*.cue` files into `files`.
+    fn sync(&self, files: &mut BTreeMap<String, String>) -> anyhow::Result<()>;
+}
+
+/// A [`ProviderSchemaCache`] backed by a trusted directory on disk.
+#[derive(Clone, Debug)]
+pub struct DirProviderSchemaCache(pub PathBuf);
+
+impl ProviderSchemaCache for DirProviderSchemaCache {
+    fn sync(&self, files: &mut BTreeMap<String, String>) -> anyhow::Result<()> {
+        crate::providers::sync(files, &self.0)
+    }
+}
+
+/// A [`ProviderSchemaCache`] reading `TARTAN_CUENV_CACHE` from the process environment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnvProviderSchemaCache;
+
+impl ProviderSchemaCache for EnvProviderSchemaCache {
+    fn sync(&self, files: &mut BTreeMap<String, String>) -> anyhow::Result<()> {
+        if let Some(cache) = std::env::var_os("TARTAN_CUENV_CACHE") {
+            crate::providers::sync(files, std::path::Path::new(&cache))?;
+        }
+        Ok(())
+    }
+}
+
+/// A no-op [`ProviderSchemaCache`] that restores no generated provider schemas.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopProviderSchemaCache;
+
+impl ProviderSchemaCache for NoopProviderSchemaCache {
+    fn sync(&self, _files: &mut BTreeMap<String, String>) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
 
 /// A directory entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,17 +128,17 @@ impl ConfigFiles {
             .and_then(|text| module_of(text))
     }
 
-    /// The total size of the files, in bytes, and a digest of their paths and contents: two
-    /// sets of files with the same digest evaluate the same.
+    /// A deterministic SHA-256 digest of the file paths and contents plus file count: two sets of
+    /// files with the same digest evaluate the same, stably across restarts and Rust versions.
     pub fn digest(&self) -> String {
-        use std::hash::{Hash, Hasher};
-        // Not cryptographic: it only decides whether to evaluate again.
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = Sha256::new();
         for (path, contents) in self.files.iter() {
-            path.hash(&mut hasher);
-            contents.hash(&mut hasher);
+            hasher.update((path.len() as u64).to_be_bytes());
+            hasher.update(path.as_bytes());
+            hasher.update((contents.len() as u64).to_be_bytes());
+            hasher.update(contents.as_bytes());
         }
-        format!("{:016x}-{}", hasher.finish(), self.files.len())
+        format!("{}-{}", hex::encode(hasher.finalize()), self.files.len())
     }
 
     /// Whether a root file declares `package <name>`.
@@ -195,17 +236,28 @@ pub fn tree_wants(path: &str) -> bool {
 }
 
 /// Every CUE file of a module at one commit, `cue` (path to contents, as [`tree_wants`] picks
-/// them), and the files they embed, read from `source`, within `limits`.
+/// them), and the files they embed, read from `source`, within `limits`. Restores generated
+/// provider schemas via [`EnvProviderSchemaCache`].
 pub async fn load_tree(
+    source: &dyn ConfigSource,
+    cue: BTreeMap<String, String>,
+    limits: Limits,
+) -> Result<ConfigFiles, ConfigError> {
+    let cache: Arc<dyn ProviderSchemaCache> = Arc::new(EnvProviderSchemaCache);
+    load_tree_with_cache(source, cue, limits, cache).await
+}
+
+/// Like [`load_tree`], using an explicit [`ProviderSchemaCache`] instead of reading the process
+/// environment directly.
+pub async fn load_tree_with_cache(
     source: &dyn ConfigSource,
     mut cue: BTreeMap<String, String>,
     limits: Limits,
+    cache: Arc<dyn ProviderSchemaCache>,
 ) -> Result<ConfigFiles, ConfigError> {
-    if let Some(cache) = std::env::var_os("TARTAN_CUENV_CACHE")
-        && cue.contains_key("cuenv.lock")
-    {
+    if cue.contains_key("cuenv.lock") {
         cue = tokio::task::spawn_blocking(move || {
-            crate::providers::sync(&mut cue, std::path::Path::new(&cache))?;
+            cache.sync(&mut cue)?;
             Ok::<_, anyhow::Error>(cue)
         })
         .await
@@ -482,10 +534,90 @@ enum Embed {
     Glob(String),
 }
 
+/// Strips CUE `//` line comments while preserving string literals (`"..."`, `'...'`, `"""..."""`,
+/// `'''...'''`, and raw `#"..."#`) so commented-out `@embed` attributes or `import` clauses are
+/// ignored.
+fn strip_line_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Line comment outside any string literal.
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Raw string prefix: one or more `#` immediately followed by `"` or `'`.
+        if bytes[i] == b'#' {
+            let mut hashes = 0;
+            while i + hashes < bytes.len() && bytes[i + hashes] == b'#' {
+                hashes += 1;
+            }
+            if i + hashes < bytes.len() && matches!(bytes[i + hashes], b'"' | b'\'') {
+                let quote = bytes[i + hashes];
+                let triple = i + hashes + 2 < bytes.len()
+                    && bytes[i + hashes + 1] == quote
+                    && bytes[i + hashes + 2] == quote;
+                let delim_len = if triple { 3 } else { 1 };
+                let start = i;
+                i += hashes + delim_len;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + hashes + 1 < bytes.len() {
+                        // Raw escape is `\#...<char>`; skip past the hashes and escaped char.
+                        let is_raw_esc = (1..=hashes).all(|k| bytes[i + k] == b'#');
+                        if is_raw_esc {
+                            i += hashes + 2;
+                            continue;
+                        }
+                    }
+                    let quotes_match = i + delim_len + hashes <= bytes.len()
+                        && (0..delim_len).all(|k| bytes[i + k] == quote)
+                        && (0..hashes).all(|k| bytes[i + delim_len + k] == b'#');
+                    if quotes_match {
+                        i += delim_len + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&text[start..i]);
+                continue;
+            }
+        }
+        // Normal or multiline string/bytes literal.
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote;
+            let delim_len = if triple { 3 } else { 1 };
+            let start = i;
+            i += delim_len;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if i + delim_len <= bytes.len() && (0..delim_len).all(|k| bytes[i + k] == quote) {
+                    i += delim_len;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// The files and globs a CUE file's `@embed` attributes name, relative to its directory.
 fn embeds_of(text: &str) -> Vec<Embed> {
+    let stripped = strip_line_comments(text);
     EMBED_ATTRIBUTE
-        .captures_iter(text)
+        .captures_iter(&stripped)
         .filter_map(|c| c.get(1))
         .flat_map(|args| EMBED_ARGUMENT.captures_iter(args.as_str()))
         .filter_map(|c| {
@@ -519,12 +651,16 @@ fn resolve(dir: &str, path: &str) -> Option<String> {
 
 /// The import paths in a CUE file, without `:package` qualifiers.
 fn imports_of(text: &str) -> Vec<String> {
+    let stripped = strip_line_comments(text);
     let mut paths: Vec<String> = SINGLE_IMPORT
-        .captures_iter(text)
+        .captures_iter(&stripped)
         .filter_map(|c| c.get(1))
         .map(|m| m.as_str().to_owned())
         .collect();
-    for block in IMPORT_BLOCK.captures_iter(text).filter_map(|c| c.get(1)) {
+    for block in IMPORT_BLOCK
+        .captures_iter(&stripped)
+        .filter_map(|c| c.get(1))
+    {
         paths.extend(
             QUOTED
                 .captures_iter(block.as_str())
@@ -710,5 +846,57 @@ mod tests {
             module_of("module: \"example.com/acme@v0\"\n").as_deref(),
             Some("example.com/acme")
         );
+    }
+
+    #[test]
+    fn embeds_and_imports_skip_line_comments() {
+        let cue = r#"
+package tartan
+// import "example.com/acme/commented"
+import (
+    // "example.com/acme/also-commented"
+    "example.com/acme/real"
+)
+// x: _ @embed(file="secret.json")
+y: _ @embed(file="real.json") // @embed(glob="*.secret")
+url: "https://example.com//not-a-comment"
+"#;
+        assert_eq!(imports_of(cue), vec!["example.com/acme/real"]);
+        assert_eq!(embeds_of(cue), vec![Embed::File("real.json".to_owned())]);
+    }
+
+    #[test]
+    fn digest_is_deterministic_sha256_and_boundary_safe() {
+        let a = ConfigFiles::from_iter([("a".into(), "bc".into())]);
+        let b = ConfigFiles::from_iter([("ab".into(), "c".into())]);
+        let a_again = ConfigFiles::from_iter([("a".into(), "bc".into())]);
+        assert_eq!(a.digest(), a_again.digest());
+        assert_ne!(a.digest(), b.digest());
+        // 64 lowercase hex chars + "-" + count.
+        let digest = a.digest();
+        let (hex_part, count_part) = digest.split_once('-').expect("dash");
+        assert_eq!(hex_part.len(), 64);
+        assert!(hex_part.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(count_part, "1");
+    }
+
+    #[tokio::test]
+    async fn load_tree_with_cache_uses_injected_provider_cache() {
+        struct FakeCache;
+        impl ProviderSchemaCache for FakeCache {
+            fn sync(&self, files: &mut BTreeMap<String, String>) -> anyhow::Result<()> {
+                files.insert(
+                    "cue.mod/gen/example/provider.cue".to_owned(),
+                    "package provider\n".to_owned(),
+                );
+                Ok(())
+            }
+        }
+        let repo = Memory::new(&[]);
+        let cue = BTreeMap::from([("cuenv.lock".to_owned(), String::new())]);
+        let files = load_tree_with_cache(&repo, cue, TREE_LIMITS, Arc::new(FakeCache))
+            .await
+            .expect("loads");
+        assert!(files.contains("cue.mod/gen/example/provider.cue"));
     }
 }
