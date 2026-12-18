@@ -9,7 +9,7 @@ pub use control::{
     ReleaseCiSlot, RenewCiSlot, SetCiAdmissions, SlotAcquireResult,
 };
 pub use ledger::{
-    CancelCiRun, CiAttemptView, CiCheckView, CiLedger, CiRunDetail, CiRunMutationReply,
-    CiRunSummary, DispatchCiReply, GetCiRun, IngestRefUpdate, ListCiChecks, ListCiRuns,
-    ManualDispatchCi, ReconcileCi, ReconcileSummary, RerunCiRun, WakeFromRepo,
+    CancelCiRun, CheckRegistryGrant, CiAttemptView, CiCheckView, CiLedger, CiRunDetail,
+    CiRunMutationReply, CiRunSummary, DispatchCiReply, GetCiRun, IngestRefUpdate, ListCiChecks,
+    ListCiRuns, ManualDispatchCi, ReconcileCi, ReconcileSummary, RerunCiRun, WakeFromRepo,
 };

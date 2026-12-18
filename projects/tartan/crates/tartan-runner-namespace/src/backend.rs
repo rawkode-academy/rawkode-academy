@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tartan_attempt_bootstrap::{
-    BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES,
+    BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES, RegistryLogin,
     UnresolvableBasePolicy,
 };
 use tartan_config::deployment::NamespaceBackendConfig;
@@ -185,6 +185,18 @@ impl NamespaceRunnerBackend {
             attempt_id: req.attempt_id.clone(),
             ref_name,
             event,
+            registry: tartan_forge::ci::registry::quarantine_prefix(
+                &req.clone_url,
+                &req.attempt_id,
+            )
+            .map(|(host, image_prefix)| RegistryLogin {
+                host,
+                image_prefix,
+                grant: tartan_forge::ci::registry::registry_grant(
+                    &req.attempt_id,
+                    &req.lease_token,
+                ),
+            }),
         }
     }
 

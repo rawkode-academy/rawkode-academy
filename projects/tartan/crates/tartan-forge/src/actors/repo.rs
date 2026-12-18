@@ -20,7 +20,8 @@ use crate::actors::installations::{
     ListInstallations, Wanted,
 };
 use crate::actors::oci::{
-    ListOciTags, OCI_SCHEMA, OciBlobQuery, PutOciManifest, RecordOciBlob, ResolveOciManifest,
+    ListOciTagged, ListOciTags, OCI_SCHEMA, OciBlobQuery, PromoteOciImage, PutOciManifest,
+    RecordOciBlob, ResolveOciManifest,
 };
 use crate::actors::projects::{self, ListProjects, PROJECTS_SCHEMA, ProjectInfo, ProjectQuery};
 use crate::actors::revisions::{ChangeRevisions, REVISIONS_SCHEMA};
@@ -251,6 +252,8 @@ crate::actors::action_set!(
         ResolveOciManifest,
         ListOciTags,
         PutOciManifest,
+        ListOciTagged,
+        PromoteOciImage,
         InstallationQuery,
         ListInstallations,
         ListProjects,

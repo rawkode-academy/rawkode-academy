@@ -100,6 +100,26 @@ async fn authorize(
     image: &Image,
     write: bool,
 ) -> Result<Option<String>, RegistryError> {
+    if let Some(secret) = crate::git_proxy::presented_secret(headers)
+        && let Some((attempt_id, grant)) = tartan_forge::ci::registry::parse_grant(&secret)
+    {
+        if write || tartan_forge::ci::registry::grant_covers(attempt_id, &image.name) {
+            return authorize_grant(state, image, attempt_id, grant).await;
+        }
+        // Reading anything else, such as a base image from the same forge, is anonymous.
+        return if crate::tree_routes::is_private(state, &image.repo).await? {
+            Err(RegistryError::denied(
+                "a CI grant may not read this private repository",
+            ))
+        } else {
+            Ok(None)
+        };
+    }
+    if write && tartan_forge::ci::registry::is_quarantine(&image.name) {
+        return Err(RegistryError::denied(
+            "only a CI attempt's grant may push to a ci/ image",
+        ));
+    }
     let person =
         crate::git_proxy::tartan_person(state, headers, &image.repo.path, &image.repo.id, write)
             .await;
@@ -136,6 +156,44 @@ async fn authorize(
     }
 }
 
+/// A CI attempt's registry grant: good only for the attempt's quarantine image in its own
+/// repository, while the attempt is dispatching or running.
+async fn authorize_grant(
+    state: &GatewayState,
+    image: &Image,
+    attempt_id: &str,
+    grant: &str,
+) -> Result<Option<String>, RegistryError> {
+    if !tartan_forge::ci::registry::grant_covers(attempt_id, &image.name) {
+        return Err(RegistryError::denied(
+            "a CI grant may only use its attempt's ci/<attempt> image",
+        ));
+    }
+    let unavailable = |_| {
+        RegistryError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "temporarily unavailable",
+        )
+    };
+    let live =
+        tartan_forge::ci_ledger_handle(&state.client, &image.repo.id, image.repo.pool.clone())
+            .map_err(unavailable)?
+            .send(tartan_forge::CheckRegistryGrant {
+                attempt_id: attempt_id.to_owned(),
+                secret: grant.to_owned(),
+            })
+            .await
+            .map_err(unavailable)?;
+    if live {
+        Ok(Some(format!("ci:{attempt_id}")))
+    } else {
+        Err(RegistryError::unauthorized(
+            "this CI grant is not valid or its attempt has ended",
+        ))
+    }
+}
+
 /// `GET /v2/`: 401 with a challenge when no credential is presented, so clients log in; 200
 /// for a valid Tartan credential; 401 for any other.
 pub(crate) async fn check_login(
@@ -145,8 +203,11 @@ pub(crate) async fn check_login(
     let Some(secret) = crate::git_proxy::presented_secret(headers) else {
         return Err(RegistryError::unauthorized("sign in to use the registry"));
     };
-    if secret.starts_with("tartan_oauth_") {
-        // An MCP Git token is bound to one repository, which `/v2/` does not name.
+    if secret.starts_with("tartan_oauth_")
+        || tartan_forge::ci::registry::parse_grant(&secret).is_some()
+    {
+        // An MCP Git token and a CI grant are each bound to one repository, which `/v2/` does
+        // not name; each request that names one checks them.
         return Ok(());
     }
     match state.access.bearer_principal(&state.client, &secret).await {

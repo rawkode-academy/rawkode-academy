@@ -67,6 +67,58 @@ pub enum UnresolvableBasePolicy {
     FullRun,
 }
 
+/// The forge registry login an attempt's image task pushes with. The grant is good only for
+/// `image_prefix` (the attempt's `ci/<attempt_id>` quarantine image) and only while the attempt
+/// runs; the forge promotes what the attempt pushed there after it passes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryLogin {
+    /// The forge's registry host (`code.example.com`, with a port if it has one).
+    pub host: String,
+    /// The quarantine image prefix, `<host>/<repository path>/ci/<attempt_id>`.
+    pub image_prefix: String,
+    /// The attempt's registry grant.
+    pub grant: String,
+}
+
+impl std::fmt::Debug for RegistryLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryLogin")
+            .field("host", &self.host)
+            .field("image_prefix", &self.image_prefix)
+            .field("grant", &"<redacted>")
+            .finish()
+    }
+}
+
+impl RegistryLogin {
+    fn validate(&self) -> Result<()> {
+        if self.host.is_empty()
+            || self.host.contains("://")
+            || self.host.contains('/')
+            || self.host.chars().any(char::is_whitespace)
+        {
+            bail!("registry host must be a bare host");
+        }
+        let Some(rest) = self.image_prefix.strip_prefix(&format!("{}/", self.host)) else {
+            bail!("registry image_prefix must start with the registry host");
+        };
+        if rest.is_empty() || !rest.contains("/ci/") {
+            bail!("registry image_prefix must name a ci/<attempt> quarantine image");
+        }
+        if !self.grant.starts_with("tartan_ci_") {
+            bail!("registry grant is not a Tartan CI grant");
+        }
+        Ok(())
+    }
+
+    /// The Docker `config.json` that logs in to the forge with the grant.
+    #[must_use]
+    pub fn docker_config(&self) -> serde_json::Value {
+        let auth = STANDARD.encode(format!("tartan:{}", self.grant));
+        serde_json::json!({ "auths": { self.host.clone(): { "auth": auth } } })
+    }
+}
+
 /// Non-secret attempt launch specification passed from Tartan's runner backend into the VM.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapLaunchSpec {
@@ -98,6 +150,9 @@ pub struct BootstrapLaunchSpec {
     pub ref_name: String,
     /// Trigger event name (e.g. `"push"` or `"manual"`).
     pub event: String,
+    /// The registry login for an attempt that pushes images, if the forge gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<RegistryLogin>,
 }
 
 impl BootstrapLaunchSpec {
@@ -128,6 +183,9 @@ impl BootstrapLaunchSpec {
             bail!("ref_name must not be the placeholder value 'current'");
         }
         validate_non_empty("event", &self.event)?;
+        if let Some(registry) = &self.registry {
+            registry.validate()?;
+        }
         Ok(())
     }
 
@@ -341,6 +399,23 @@ fn run_attempt_inner(
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
 
+    // The registry login, if any, goes where Docker and BuildKit read it (`DOCKER_CONFIG`),
+    // readable only by the runner once the runtime dir is handed over below.
+    let docker_config_dir = config_dir.join("docker");
+    if let Some(registry) = &spec.registry {
+        fs::create_dir_all(&docker_config_dir)
+            .with_context(|| format!("create {}", docker_config_dir.display()))?;
+        let path = docker_config_dir.join("config.json");
+        fs::write(&path, serde_json::to_vec(&registry.docker_config())?)
+            .with_context(|| format!("write {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 0600 {}", path.display()))?;
+        }
+    }
+
     // 1. Pristine Git checkout of exact head_sha (and optional base_sha) with zero stored credentials.
     let checkout_info =
         pristine_git_checkout(&opts.git_bin, &opts.work_dir, &home_dir, spec, opts)?;
@@ -404,7 +479,7 @@ fn run_attempt_inner(
     }
 
     // 5. Build sanitized allowlist environment for `cuenv ci`.
-    let child_env = build_sanitized_env(
+    let mut child_env = build_sanitized_env(
         opts,
         &home_dir,
         &tmp_dir,
@@ -412,6 +487,9 @@ fn run_attempt_inner(
         &cache_dir,
         &config_dir,
     );
+    if let Some(registry) = &spec.registry {
+        child_env.extend(registry_env(registry, &spec.head_sha, &docker_config_dir));
+    }
 
     // 6. Create zero-unsafe inherited report pipe (FD >= 3, FD_CLOEXEC cleared via POSIX F_DUPFD).
     let outcome = spawn_cuenv_with_report_fd(
@@ -753,6 +831,27 @@ fn build_git_env(opts: &BootstrapOptions, home_dir: &Path) -> BTreeMap<String, S
         }
     }
     env
+}
+
+/// What an image task needs to push: where Docker's login is, the quarantine image prefix and
+/// the commit to tag and annotate the image with.
+#[must_use]
+pub fn registry_env(
+    registry: &RegistryLogin,
+    head_sha: &str,
+    docker_config_dir: &Path,
+) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "DOCKER_CONFIG".to_owned(),
+            docker_config_dir.display().to_string(),
+        ),
+        (
+            "TARTAN_CI_IMAGE_PREFIX".to_owned(),
+            registry.image_prefix.clone(),
+        ),
+        ("TARTAN_CI_REVISION".to_owned(), head_sha.to_owned()),
+    ])
 }
 
 /// Constructs a strictly allowlisted environment for `cuenv ci`.
@@ -1184,4 +1283,59 @@ fn validate_project_root(root: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod registry_login_tests {
+    use super::*;
+
+    fn login() -> RegistryLogin {
+        RegistryLogin {
+            host: "code.example.com".to_owned(),
+            image_prefix: "code.example.com/acme/api/ci/att_01".to_owned(),
+            grant: format!("tartan_ci_att_01_{}", "a".repeat(64)),
+        }
+    }
+
+    #[test]
+    fn the_grant_never_shows_in_debug_output() {
+        let text = format!("{:?}", login());
+        assert!(text.contains("<redacted>"));
+        assert!(!text.contains("tartan_ci_"));
+    }
+
+    #[test]
+    fn docker_config_logs_in_to_the_forge_host() {
+        let config = login().docker_config();
+        let auth = config["auths"]["code.example.com"]["auth"]
+            .as_str()
+            .expect("auth");
+        let decoded = String::from_utf8(STANDARD.decode(auth).expect("base64")).expect("utf8");
+        assert_eq!(decoded, format!("tartan:{}", login().grant));
+    }
+
+    #[test]
+    fn logins_are_validated() {
+        assert!(login().validate().is_ok());
+        let mut scheme = login();
+        scheme.host = "https://code.example.com".to_owned();
+        assert!(scheme.validate().is_err());
+        let mut elsewhere = login();
+        elsewhere.image_prefix = "other.example.com/acme/api/ci/att_01".to_owned();
+        assert!(elsewhere.validate().is_err());
+        let mut not_quarantine = login();
+        not_quarantine.image_prefix = "code.example.com/acme/api".to_owned();
+        assert!(not_quarantine.validate().is_err());
+        let mut token = login();
+        token.grant = "tartan_pat_x".to_owned();
+        assert!(token.validate().is_err());
+    }
+
+    #[test]
+    fn registry_env_points_docker_at_the_login() {
+        let env = registry_env(&login(), "abc", Path::new("/run/x/docker"));
+        assert_eq!(env["DOCKER_CONFIG"], "/run/x/docker");
+        assert_eq!(env["TARTAN_CI_IMAGE_PREFIX"], login().image_prefix);
+        assert_eq!(env["TARTAN_CI_REVISION"], "abc");
+    }
 }

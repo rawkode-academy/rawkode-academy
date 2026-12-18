@@ -17,6 +17,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, SlotAcquireResult};
+use crate::actors::oci::{ListOciTagged, PromoteOciImage};
 use crate::actors::projects::ListProjects;
 use crate::actors::repo::RepoStatusQuery;
 use crate::actors::{Destroy, apply_schema, key_id};
@@ -471,6 +472,23 @@ impl Action for ListCiChecks {
     const NAME: &'static str = "listCiChecks";
 }
 
+/// Whether a registry grant presented by an attempt's workload is good now: the attempt is this
+/// repository's, it is dispatching or running, it is inside its deadline, and the secret is the
+/// one derived from its lease token.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CheckRegistryGrant {
+    /// The attempt the grant names.
+    pub attempt_id: String,
+    /// The grant's secret part.
+    pub secret: String,
+}
+
+impl Action for CheckRegistryGrant {
+    type Output = bool;
+
+    const NAME: &'static str = "checkRegistryGrant";
+}
+
 /// Fire-and-forget wake sent by `Repo::handle(RecordRefEvents)` when new ref updates arrive.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WakeFromRepo {}
@@ -517,6 +535,32 @@ pub struct ReconcileSummary {
     pub queued_dispatched: u32,
 }
 
+/// The annotations of the manifest stored as blob `digest`.
+async fn manifest_annotations(digest: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| anyhow!("unsupported digest {digest}"))?;
+    let path = object_store::path::Path::from(format!("registry/blobs/sha256/{hex}"));
+    let bytes = services()?
+        .objects
+        .get(&path)
+        .await
+        .map_err(|e| anyhow!("read manifest {digest}: {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| anyhow!("read manifest {digest}: {e}"))?;
+    if hex::encode(Sha256::digest(&bytes)) != hex {
+        return Err(anyhow!("manifest {digest} does not match its digest"));
+    }
+    #[derive(Deserialize)]
+    struct Manifest {
+        #[serde(default)]
+        annotations: std::collections::BTreeMap<String, String>,
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    Ok(manifest.annotations)
+}
+
 type CiLedgerActions = (
     ManualDispatchCi,
     IngestRefUpdate,
@@ -525,6 +569,7 @@ type CiLedgerActions = (
     ListCiRuns,
     GetCiRun,
     ListCiChecks,
+    CheckRegistryGrant,
     WakeFromRepo,
     ReconcileCi,
     ReadEvents,
@@ -1888,8 +1933,10 @@ impl CiLedger {
     ) -> Result<bool> {
         let source = self.source();
         let repo_id = self.repo_id.clone();
+        let attempt_for_promotion = attempt.clone();
         let attempt = attempt.clone();
         let state_str = outcome.state_str().to_owned();
+        let outcome_state = state_str.clone();
         let summary = outcome.summary().to_owned();
         let failure_reason = outcome.failure_reason().map(str::to_owned);
 
@@ -2034,7 +2081,64 @@ impl CiLedger {
             .await?;
 
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        if check_was_updated
+            && matches!(outcome_state.as_str(), "passed")
+            && let Err(error) = self.promote_images(ctx, &attempt_for_promotion).await
+        {
+            tracing::warn!(
+                attempt_id = %attempt_for_promotion.attempt_id,
+                error = %error,
+                "could not promote the attempt's images"
+            );
+        }
         Ok(check_was_updated)
+    }
+
+    /// Promotes each image the attempt pushed under its quarantine name, tagged with the head
+    /// commit and annotated with it as its revision, to the same name without the
+    /// `ci/<attempt_id>` prefix. Runs only after the attempt passed and its check was updated,
+    /// so a stale or failed attempt never reaches a real tag.
+    async fn promote_images(&self, ctx: &Ctx<Self>, attempt: &ActiveAttemptRow) -> Result<()> {
+        let client = ctx.client()?;
+        let repo = repo_handle(&client, &self.repo_id, None)?;
+        let quarantine = crate::ci::registry::quarantine_name(&attempt.attempt_id);
+        let tagged = repo
+            .send(ListOciTagged {
+                prefix: quarantine,
+                tag: attempt.head_sha.clone(),
+            })
+            .await?;
+        for (name, digest) in tagged {
+            let Some(target) = crate::ci::registry::promoted_name(&attempt.attempt_id, &name)
+            else {
+                continue;
+            };
+            if crate::ci::registry::is_quarantine(&target) {
+                continue;
+            }
+            let annotations = manifest_annotations(&digest).await?;
+            let revision = annotations
+                .get(crate::ci::registry::REVISION_ANNOTATION)
+                .map(String::as_str);
+            if revision != Some(attempt.head_sha.as_str()) {
+                tracing::warn!(
+                    attempt_id = %attempt.attempt_id,
+                    image = %name,
+                    "not promoting an image whose revision annotation is not the head commit"
+                );
+                continue;
+            }
+            repo.send(PromoteOciImage {
+                from: name,
+                to: target,
+                tag: attempt.head_sha.clone(),
+                digest,
+                annotations,
+                pusher: format!("ci:{}", attempt.attempt_id),
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     async fn renew_slot(&self, ctx: &Ctx<Self>, attempt: &ActiveAttemptRow) {
@@ -2796,6 +2900,35 @@ impl Handler<GetCiRun> for CiLedger {
         action: GetCiRun,
     ) -> Result<Option<CiRunDetail>> {
         self.load_run_detail(&ctx, &action.run_id).await
+    }
+}
+
+impl Handler<CheckRegistryGrant> for CiLedger {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CheckRegistryGrant) -> Result<bool> {
+        let rows = ctx
+            .sql()
+            .query(
+                "SELECT a.lease_token, a.state, COALESCE(a.dispatched_at_ms, a.created_at_ms),
+                        r.deadline_secs
+                 FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
+                 WHERE a.attempt_id = ? AND a.repo_id = ?",
+                Some(vec![
+                    param_text(action.attempt_id.as_str()),
+                    param_text(self.repo_id.as_str()),
+                ]),
+            )
+            .await?;
+        let Some(row) = rows.rows.first() else {
+            return Ok(false);
+        };
+        let lease_token = text(row, 0)?;
+        let state = text(row, 1)?;
+        let started_at_ms = integer(row, 2)?;
+        let deadline_ms = integer(row, 3)?.saturating_mul(1000);
+        let live = matches!(state.as_str(), "dispatching" | "running")
+            && now_ms() < started_at_ms.saturating_add(deadline_ms);
+        let expected = crate::ci::registry::grant_secret(&action.attempt_id, &lease_token);
+        Ok(live && crate::ci::registry::secrets_match(&action.secret, &expected))
     }
 }
 
