@@ -13,6 +13,27 @@ use tower_http::services::{ServeDir, ServeFile};
 
 /// Paths the gateway owns, which are never the web's even where no route matched.
 const GATEWAY_PREFIXES: [&str; 4] = ["/-/api/", "/-/auth/", "/-/hooks/", "/v2/"];
+/// Content-Security-Policy for the web interface: allows the bundled Astro app and same-origin
+/// assets/APIs while blocking framing, plugins, and base-URI hijacking.
+const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+
+/// Applies baseline browser security headers to every web UI response.
+fn apply_web_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(WEB_CSP),
+    );
+}
 
 /// Whether `path` is a page of the app rather than a file. Slugs have no dots, so a dot before
 /// any `/-/` names a file (`/favicon.svg`, `/_astro/index.js`); after it, a dot is part of a page
@@ -30,10 +51,14 @@ pub(crate) async fn serve(dir: &Path, request: Request) -> Response {
         .any(|prefix| path.starts_with(prefix))
         || path == "/v2"
     {
-        return (StatusCode::NOT_FOUND, "not found\n").into_response();
+        let mut response = (StatusCode::NOT_FOUND, "not found\n").into_response();
+        apply_web_security_headers(&mut response);
+        return response;
     }
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        apply_web_security_headers(&mut response);
+        return response;
     }
     let index = dir.join("index.html");
     // Only Astro's fingerprinted build outputs are immutable. A new deployment must
@@ -51,7 +76,7 @@ pub(crate) async fn serve(dir: &Path, request: Request) -> Response {
     } else {
         ServeDir::new(dir).try_call(request).await
     };
-    match answer {
+    let mut response = match answer {
         Ok(mut response) => {
             if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED {
                 let headers = response.headers_mut();
@@ -71,7 +96,9 @@ pub(crate) async fn serve(dir: &Path, request: Request) -> Response {
             tracing::error!(%error, "serving the web interface");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
-    }
+    };
+    apply_web_security_headers(&mut response);
+    response
 }
 
 #[cfg(test)]
@@ -148,9 +175,22 @@ mod tests {
         }
         let shell = serve(dir.path(), request("/acme/api", "br")).await;
         assert_eq!(shell.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(shell.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            shell.headers()[header::REFERRER_POLICY],
+            "strict-origin-when-cross-origin"
+        );
+        assert_eq!(shell.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert!(
+            shell.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .expect("csp")
+                .contains("frame-ancestors 'none'")
+        );
         let missing = serve(dir.path(), request("/_astro/missing.js", "br")).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert!(!missing.headers().contains_key(header::CACHE_CONTROL));
+        assert_eq!(missing.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
     #[tokio::test]
