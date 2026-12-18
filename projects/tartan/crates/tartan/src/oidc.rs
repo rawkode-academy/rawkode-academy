@@ -31,18 +31,18 @@ use serde_json::json;
 use tartan_config::deployment::OidcProvider;
 use tartan_forge::identity_handle;
 use tartan_identity_api::{
-    AuthPurpose, BeginAuth, CompleteAuth, Credential, CredentialKind, EndSession, PendingSignIn,
-    SignInCapacity, SignInOidc,
+    AuthPurpose, BeginAuth, CompleteAuth, Credential, CredentialKind, EndSession, MAX_DEVICE_CHARS,
+    PendingSignIn, SignInCapacity, SignInOidc,
 };
 use tokio::sync::Mutex;
 
-use crate::access::cookie_value;
+use crate::access::{CsrfOriginLayer, cookie_value};
 use crate::auth::{
     FLOW_COOKIE_SECS, Failure, Page, SESSION_COOKIE_SECS, constant_time_eq, guarded, problem,
     random_secret, refusal_failure, see_other, sha256_hex, valid_return_to,
 };
-use crate::client_ip::client_address;
-use crate::gateway::GatewayState;
+use crate::client_ip::ClientIp;
+use crate::gateway::{GatewayState, HttpClientFactory};
 
 /// A discovery document is fetched again after this long, so rotated keys are picked up.
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
@@ -124,20 +124,13 @@ impl OidcProviders {
                 },
             );
         }
-        // Following a redirect from a token endpoint would send the code and secret elsewhere.
-        let mut http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10));
         // A development provider on this machine is never reached through a proxy.
         let all_loopback = !configured.is_empty()
             && configured
                 .values()
                 .all(|config| is_loopback(&config.issuer));
-        if all_loopback {
-            http = http.no_proxy();
-        }
-        let http = http
-            .build()
+        // Following a redirect from a token endpoint would send the code and secret elsewhere.
+        let http = HttpClientFactory::oidc(all_loopback)
             .map_err(|error| format!("could not build the OpenID Connect client: {error}"))?;
         Ok(Self { providers, http })
     }
@@ -177,29 +170,44 @@ impl OidcProviders {
             .get(id)
             .ok_or_else(|| Failure::new("unknown_provider"))?;
         let unreachable = || Failure::new("server_unreachable").host(&provider.config.issuer);
-        let metadata = {
-            let mut cached = provider.discovered.lock().await;
-            match cached.as_ref() {
-                Some((metadata, at)) if at.elapsed() < DISCOVERY_TTL => metadata.clone(),
-                _ => {
-                    let issuer = IssuerUrl::new(provider.config.issuer.clone())
-                        .map_err(|_| unreachable())?;
-                    let http = self.http.clone();
-                    let discovered = guarded(async move {
-                        CoreProviderMetadata::discover_async(issuer, &http).await
-                    })
+        let cached = {
+            let guard = provider.discovered.lock().await;
+            match guard.as_ref() {
+                Some((metadata, at)) if at.elapsed() < DISCOVERY_TTL => Some(metadata.clone()),
+                _ => None,
+            }
+        };
+        let metadata = match cached {
+            Some(metadata) => metadata,
+            None => {
+                // Perform network discovery without holding `provider.discovered`.
+                let issuer =
+                    IssuerUrl::new(provider.config.issuer.clone()).map_err(|_| unreachable())?;
+                let http = self.http.clone();
+                let discovered =
+                    guarded(
+                        async move { CoreProviderMetadata::discover_async(issuer, &http).await },
+                    )
                     .await;
-                    let metadata = match discovered {
-                        Some(Ok(metadata)) => metadata,
-                        Some(Err(error)) => {
-                            tracing::warn!(provider = id, %error, "OpenID discovery failed");
-                            return Err(unreachable());
-                        }
-                        None => return Err(unreachable()),
-                    };
-                    *cached = Some((metadata.clone(), std::time::Instant::now()));
-                    metadata
+                let metadata = match discovered {
+                    Some(Ok(metadata)) => metadata,
+                    Some(Err(error)) => {
+                        tracing::warn!(provider = id, %error, "OpenID discovery failed");
+                        return Err(unreachable());
+                    }
+                    None => return Err(unreachable()),
+                };
+                if !discovery_endpoints_safe(&provider.config.issuer, &metadata) {
+                    tracing::warn!(
+                        provider = id,
+                        issuer = %provider.config.issuer,
+                        "OpenID discovery document advertises non-HTTPS endpoints outside development"
+                    );
+                    return Err(Failure::new("client_rejected").host(&provider.config.issuer));
                 }
+                let mut guard = provider.discovered.lock().await;
+                *guard = Some((metadata.clone(), std::time::Instant::now()));
+                metadata
             }
         };
         let redirect = RedirectUrl::new(redirect.to_owned()).map_err(|_| unreachable())?;
@@ -219,6 +227,21 @@ impl OidcProviders {
         .set_redirect_uri(redirect);
         Ok((client, &provider.config))
     }
+}
+
+/// Ensures discovered OIDC endpoints use `https://` unless the configured issuer is loopback
+/// (development/test).
+fn discovery_endpoints_safe(configured_issuer: &str, metadata: &CoreProviderMetadata) -> bool {
+    if is_loopback(configured_issuer) {
+        return true;
+    }
+    let https = |url: &str| url.starts_with("https://");
+    https(metadata.issuer().as_str())
+        && https(metadata.authorization_endpoint().as_str())
+        && https(metadata.jwks_uri().as_str())
+        && metadata
+            .token_endpoint()
+            .is_none_or(|url| https(url.as_str()))
 }
 
 /// The ID token signing algorithms the forge accepts from a provider: those its discovery
@@ -254,11 +277,15 @@ fn is_loopback(issuer: &str) -> bool {
 }
 
 /// The `/-/auth` routes of OpenID Connect sign-in.
-pub(crate) fn routes() -> axum::Router<GatewayState> {
+pub(crate) fn routes(state: GatewayState) -> axum::Router<GatewayState> {
+    let login_route = CsrfOriginLayer::apply(
+        axum::Router::new().route("/-/auth/login", axum::routing::post(login)),
+        state,
+    );
     axum::Router::new()
         .route("/-/auth/providers", axum::routing::get(providers))
-        .route("/-/auth/login", axum::routing::post(login))
         .route(CALLBACK_PATH, axum::routing::get(callback))
+        .merge(login_route)
 }
 
 /// `GET /-/auth/providers`: what the sign-in and settings pages offer.
@@ -289,12 +316,11 @@ struct OidcRequest {
 }
 
 /// `POST /-/auth/login`: starts signing in with a provider.
-async fn login(State(state): State<GatewayState>, request: Request) -> Response {
-    let access = state.access.clone();
-    if let Some(response) = access.check_origin(request.headers()) {
-        return response;
-    }
-    let client_ip = client_address(&request, &access.config.trusted_proxies);
+async fn login(
+    State(state): State<GatewayState>,
+    ClientIp(client_ip): ClientIp,
+    request: Request,
+) -> Response {
     let form = match axum::Form::<LoginForm>::from_request(request, &state).await {
         Ok(axum::Form(form)) => form,
         Err(_) => LoginForm {
@@ -420,12 +446,11 @@ fn claimed_name<AC: openidconnect::AdditionalClaims>(
 /// `GET /-/auth/oidc/callback`.
 async fn callback(
     State(state): State<GatewayState>,
+    ClientIp(client_ip): ClientIp,
     Query(query): Query<CallbackQuery>,
-    request: Request,
+    headers: HeaderMap,
 ) -> Response {
     let access = state.access.clone();
-    let client_ip = client_address(&request, &access.config.trusted_proxies);
-    let headers = request.headers().clone();
     // 1. The state is consumed, whatever happens next.
     let pending = match &query.state {
         Some(state_key) => match identity_handle(&state.client) {
@@ -504,10 +529,7 @@ async fn callback(
             .await;
         access.forget(id);
     }
-    let device = headers
-        .get(header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let device = capped_user_agent(&headers);
     let signed_in = match identity
         .send(SignInOidc {
             provider: provider.clone(),
@@ -538,6 +560,15 @@ async fn callback(
         access.clear_cookie(access.oauth_cookie()),
     );
     see_other(&access.config.public_url.join(&return_to), response_headers)
+}
+
+/// Caps the `User-Agent` header before persisting it as a session's device string.
+fn capped_user_agent(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::USER_AGENT)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.chars().take(MAX_DEVICE_CHARS).collect())
 }
 
 /// Exchanges `code` at provider `provider_id` and verifies the ID token it answers.

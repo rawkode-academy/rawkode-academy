@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::body::Bytes;
@@ -34,6 +35,7 @@ use serde::Serialize;
 use tartan_config::deployment::{Deployment, ModuleVersion, Source};
 use tartan_extensions::ExtensionPackage;
 use tartan_forge::{Extensions, RegisterError, register_package};
+use tokio_util::sync::CancellationToken;
 
 use crate::registry::{RegistryStore, digest_of};
 
@@ -41,6 +43,12 @@ use crate::registry::{RegistryStore, digest_of};
 const MODULE_ZIP: &str = "application/zip";
 /// The most a module's files may hold, uncompressed.
 const MODULE_MAX_BYTES: u64 = 64 << 20;
+/// The most file entries a module zip archive may contain.
+const MODULE_MAX_FILES: usize = 4_096;
+/// Timeout for pulling a single OCI manifest from an upstream module source.
+const OCI_MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for pulling a single OCI blob from an upstream module source.
+const OCI_BLOB_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What a sync did, module by module.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -79,9 +87,31 @@ pub struct SyncTargets<'a> {
     pub extensions: &'a Extensions,
 }
 
+impl SyncTargets<'_> {
+    /// Copies every module `deployment` lists into the registry and registers the packages in
+    /// them, stopping early if `cancel` fires during shutdown.
+    pub async fn sync_with_cancel(
+        &self,
+        deployment: &Deployment,
+        cancel: &CancellationToken,
+    ) -> SyncReport {
+        sync_modules_with_cancel(deployment, self, cancel).await
+    }
+}
+
 /// Copies every module `deployment` lists into the registry and registers the packages in
 /// them. It never fails as a whole: each module's outcome is in the report.
 pub async fn sync_modules(deployment: &Deployment, targets: &SyncTargets<'_>) -> SyncReport {
+    sync_modules_with_cancel(deployment, targets, &CancellationToken::new()).await
+}
+
+/// Copies every module `deployment` lists into the registry and registers the packages in
+/// them, stopping early if `cancel` fires during shutdown.
+pub async fn sync_modules_with_cancel(
+    deployment: &Deployment,
+    targets: &SyncTargets<'_>,
+    cancel: &CancellationToken,
+) -> SyncReport {
     targets.registry.list(
         deployment
             .modules
@@ -91,13 +121,17 @@ pub async fn sync_modules(deployment: &Deployment, targets: &SyncTargets<'_>) ->
     targets.extensions.begin_sync();
     let mut report = SyncReport::default();
     for module in &deployment.modules {
+        if cancel.is_cancelled() {
+            tracing::info!("module sync cancelled during shutdown");
+            break;
+        }
         let name = module.to_string();
         let problem = |reason: String| Problem {
             module: name.clone(),
             reason,
         };
         match deployment.source_for(&module.path) {
-            Some(source) => match copy(targets.registry, source, module).await {
+            Some(source) => match copy(targets.registry, source, module, cancel).await {
                 Ok(CopyOutcome::Copied) => report.copied.push(name.clone()),
                 Ok(CopyOutcome::Unchanged) => report.unchanged.push(name.clone()),
                 Ok(CopyOutcome::Mismatched { held, source }) => {
@@ -111,7 +145,10 @@ pub async fn sync_modules(deployment: &Deployment, targets: &SyncTargets<'_>) ->
                 .unreachable
                 .push(problem("no source serves it".to_owned())),
         }
-        match register(targets, module).await {
+        if cancel.is_cancelled() {
+            break;
+        }
+        match register(targets, module, cancel).await {
             Ok(Some(package)) => report.registered.push(package),
             Ok(None) => {}
             Err(Registration::NotHeld) => {}
@@ -119,9 +156,11 @@ pub async fn sync_modules(deployment: &Deployment, targets: &SyncTargets<'_>) ->
             Err(Registration::Mismatched(reason)) => report.mismatched.push(problem(reason)),
         }
     }
-    targets
-        .extensions
-        .set_available(report.registered.iter().cloned());
+    if !cancel.is_cancelled() {
+        targets
+            .extensions
+            .set_available(report.registered.iter().cloned());
+    }
     report
 }
 
@@ -148,6 +187,7 @@ async fn copy(
     registry: &RegistryStore,
     source: &Source,
     module: &ModuleVersion,
+    cancel: &CancellationToken,
 ) -> Result<CopyOutcome> {
     let held = registry.manifest(&module.path, &module.version).await?;
     let client = source_client(source);
@@ -157,10 +197,17 @@ async fn copy(
         module.version.clone(),
     );
     let auth = RegistryAuth::Anonymous;
-    let (manifest, digest) = client
-        .pull_manifest_raw(&reference, &auth, &[OCI_IMAGE_MEDIA_TYPE])
-        .await
-        .with_context(|| format!("pull the manifest of {reference}"))?;
+    let (manifest, digest) = tokio::select! {
+        () = cancel.cancelled() => bail!("module sync cancelled"),
+        result = tokio::time::timeout(
+            OCI_MANIFEST_TIMEOUT,
+            client.pull_manifest_raw(&reference, &auth, &[OCI_IMAGE_MEDIA_TYPE]),
+        ) => {
+            result
+                .with_context(|| format!("timed out pulling the manifest of {reference}"))?
+                .with_context(|| format!("pull the manifest of {reference}"))?
+        }
+    };
     if digest_of(&manifest) != digest {
         bail!("the source's manifest does not have its digest {digest}");
     }
@@ -189,10 +236,17 @@ async fn copy(
             );
         }
         let mut bytes = Capped::new(MODULE_MAX_BYTES);
-        client
-            .pull_blob(&reference, digest.as_str(), &mut bytes)
-            .await
-            .with_context(|| format!("pull blob {digest} of {reference}"))?;
+        tokio::select! {
+            () = cancel.cancelled() => bail!("module sync cancelled"),
+            result = tokio::time::timeout(
+                OCI_BLOB_TIMEOUT,
+                client.pull_blob(&reference, digest.as_str(), &mut bytes),
+            ) => {
+                result
+                    .with_context(|| format!("timed out pulling blob {digest} of {reference}"))?
+                    .with_context(|| format!("pull blob {digest} of {reference}"))?;
+            }
+        }
         registry
             .put_blob(&digest, Bytes::from(bytes.into_inner()))
             .await?;
@@ -267,6 +321,7 @@ enum Registration {
 async fn register(
     targets: &SyncTargets<'_>,
     module: &ModuleVersion,
+    cancel: &CancellationToken,
 ) -> Result<Option<String>, Registration> {
     let refused = |error: anyhow::Error| Registration::Refused(format!("{error:#}"));
     let Some((manifest, _)) = targets
@@ -302,7 +357,12 @@ async fn register(
             Err(RegisterError::Conflict(reason)) => return Err(Registration::Mismatched(reason)),
             Err(RegisterError::Unavailable(error)) if delay <= REGISTER_LAST_DELAY => {
                 tracing::info!(module = %module, error = format!("{error:#}"), "registering again shortly");
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        return Err(Registration::Refused("module sync cancelled".to_owned()));
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
                 delay *= 2;
             }
             Err(error) => return Err(Registration::Refused(error.to_string())),
@@ -338,6 +398,12 @@ async fn module_files(
 fn unzip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut archive =
         zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("the module zip")?;
+    if archive.len() > MODULE_MAX_FILES {
+        bail!(
+            "the module zip holds {} entries, more than {MODULE_MAX_FILES}",
+            archive.len()
+        );
+    }
     let mut files = BTreeMap::new();
     let mut total: u64 = 0;
     for index in 0..archive.len() {
@@ -391,6 +457,19 @@ mod tests {
         assert_eq!(files["a/b.cue"].len(), 3);
         let half = usize::try_from(MODULE_MAX_BYTES / 2).expect("fits");
         assert!(unzip(&zip_of(&[("a", half), ("b", half), ("c", 1)])).is_err());
+    }
+
+    #[test]
+    fn refuses_zip_with_too_many_entries() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..=MODULE_MAX_FILES {
+            writer
+                .start_file(format!("f/{i}"), zip::write::SimpleFileOptions::default())
+                .expect("start");
+        }
+        let bytes = writer.finish().expect("finish").into_inner();
+        let err = unzip(&bytes).expect_err("too many entries");
+        assert!(err.to_string().contains("more than"), "{err}");
     }
 
     #[tokio::test]

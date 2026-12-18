@@ -38,9 +38,7 @@ use rivetkit::client::{Client, ClientConfig};
 use rivetkit::{Registry, ServeConfig};
 use tartan::oidc::OidcProviders;
 use tartan::settings::{self, Settings};
-use tartan::{
-    Access, AccessConfig, GatewayState, RegistryStore, SyncTargets, router, sync_modules,
-};
+use tartan::{Access, AccessConfig, GatewayState, RegistryStore, SyncTargets, router};
 use tartan_atproto::Mode;
 use tartan_atproto::fetch::{FetchClient, FetchConfig};
 use tartan_atproto::resolver::{ResolverConfig, VerifyingResolver};
@@ -109,7 +107,7 @@ async fn main() -> Result<()> {
         "{}",
         settings::participation_mode_line(&deployment.participants)
     );
-    log_owners(&resolver, &deployment);
+    let owner_log = log_owners(&resolver, &deployment);
 
     let listen: SocketAddr = env_or("TARTAN_LISTEN", "127.0.0.1:8080")
         .parse()
@@ -123,9 +121,10 @@ async fn main() -> Result<()> {
         settings.state_dir.join("git"),
         GIT_CACHE_MAX_BYTES,
     ));
+    let s3_endpoint = required("TARTAN_S3_ENDPOINT")?;
     let object_store = AmazonS3Builder::new()
-        .with_endpoint(required("TARTAN_S3_ENDPOINT")?)
-        .with_allow_http(true)
+        .with_endpoint(&s3_endpoint)
+        .with_allow_http(allow_http_endpoint(&s3_endpoint))
         .with_bucket_name(required("TARTAN_S3_BUCKET")?)
         .with_region(env_or("TARTAN_S3_REGION", "us-east-1"))
         .with_access_key_id(required("TARTAN_S3_ACCESS_KEY")?)
@@ -146,6 +145,16 @@ async fn main() -> Result<()> {
                 std::env::var(tartan::secrets::KEY_VARIABLE).ok().as_deref(),
             )?;
             if !secrets.sealed() {
+                let non_dev = !resolver.mode().is_development() && !settings.public_url.is_http();
+                let allow_unsealed =
+                    std::env::var("TARTAN_ALLOW_UNSEALED_SECRETS").as_deref() == Ok("1");
+                if non_dev && !allow_unsealed {
+                    return Err(refuse(format!(
+                        "{} must be set outside development so forge secrets are sealed \
+                         (set TARTAN_ALLOW_UNSEALED_SECRETS=1 to override)",
+                        tartan::secrets::KEY_VARIABLE
+                    )));
+                }
                 tracing::warn!(
                     "{} is not set, so the secrets the forge keeps (push mirror keys) are stored unsealed",
                     tartan::secrets::KEY_VARIABLE
@@ -252,12 +261,15 @@ async fn main() -> Result<()> {
         registry: registry.clone(),
         tree: Arc::default(),
         web_dir: settings.web_dir.as_deref().map(Arc::from),
-        imports: Arc::default(),
-        mirrors: Arc::new(tartan::mirror::Mirrors::new(
-            secrets,
-            deployment.mirror_known_hosts.clone(),
-            settings.state_dir.join("mirrors"),
-        )),
+        imports: Arc::new(tartan::import::Imports::default().with_shutdown(shutdown.clone())),
+        mirrors: Arc::new(
+            tartan::mirror::Mirrors::new(
+                secrets,
+                deployment.mirror_known_hosts.clone(),
+                settings.state_dir.join("mirrors"),
+            )
+            .with_shutdown(shutdown.clone()),
+        ),
         ci_self_issuer: ci_runtime.self_issuer_public.clone(),
     };
     let orphan_sweeper = if ci_runtime.enabled {
@@ -272,19 +284,23 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    tartan::mirror::Mirrors::start(state.clone());
+    let mirror_task = tartan::mirror::Mirrors::start(state.clone(), shutdown.clone());
     // Jetstream turns identity, account and signature-record events into re-checks (design
     // D10); an empty TARTAN_JETSTREAM_URL disables it, leaving the 6-hourly sweep.
-    match &settings.jetstream_url {
+    let jetstream_task = match &settings.jetstream_url {
         Some(url) => {
-            tartan::jetstream::spawn(
+            let (_, handle) = tartan::jetstream::spawn_with_handle(
                 client.clone(),
                 tartan::jetstream::JetstreamOptions::new(url),
                 shutdown.clone(),
             );
+            Some(handle)
         }
-        None => tracing::info!("Jetstream is disabled (TARTAN_JETSTREAM_URL is empty)"),
-    }
+        None => {
+            tracing::info!("Jetstream is disabled (TARTAN_JETSTREAM_URL is empty)");
+            None
+        }
+    };
 
     // An org-based forge becomes a tree before the gateway serves anything (design D5).
     let migrated = migrate(&client).await?;
@@ -303,25 +319,28 @@ async fn main() -> Result<()> {
 
     // The registry serves what it already holds while the sync copies what is missing.
     // Repositories apply their configurations once the sync has finished.
-    tokio::spawn(async move {
-        let targets = SyncTargets {
-            registry: &registry,
-            client: &client,
-            extensions: &extensions,
-        };
-        let report = sync_modules(&deployment, &targets).await;
-        for problem in report.unreachable.iter().chain(&report.mismatched) {
-            tracing::warn!(module = %problem.module, reason = %problem.reason, "module not synced");
+    let sync_task = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            let targets = SyncTargets {
+                registry: &registry,
+                client: &client,
+                extensions: &extensions,
+            };
+            let report = targets.sync_with_cancel(&deployment, &shutdown).await;
+            for problem in report.unreachable.iter().chain(&report.mismatched) {
+                tracing::warn!(module = %problem.module, reason = %problem.reason, "module not synced");
+            }
+            for problem in &report.refused {
+                tracing::warn!(module = %problem.module, reason = %problem.reason, "package not available");
+            }
+            tracing::info!(
+                copied = ?report.copied,
+                unchanged = ?report.unchanged,
+                registered = ?report.registered,
+                "modules synced"
+            );
         }
-        for problem in &report.refused {
-            tracing::warn!(module = %problem.module, reason = %problem.reason, "package not available");
-        }
-        tracing::info!(
-            copied = ?report.copied,
-            unchanged = ?report.unchanged,
-            registered = ?report.registered,
-            "modules synced"
-        );
     });
 
     let gateway = axum::serve(
@@ -331,17 +350,55 @@ async fn main() -> Result<()> {
     .with_graceful_shutdown({
         let shutdown = shutdown.clone();
         async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
+            tracing::info!("shutdown signal received; draining gateway and background tasks");
             shutdown.cancel();
         }
     });
 
     gateway.await.context("gateway")?;
+    shutdown.cancel();
+    owner_log.abort();
+    let _ = mirror_task.await;
+    if let Some(jetstream) = jetstream_task {
+        let _ = jetstream.await;
+    }
+    let _ = sync_task.await;
     if let Some(sweeper) = orphan_sweeper {
         let _ = sweeper.await;
     }
     actors.await.context("actor host task")??;
     Ok(())
+}
+
+/// Waits for `SIGINT` (Ctrl-C) or `SIGTERM` (container/Fly stop signal).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+/// Only allow plain HTTP to S3 when the configured endpoint explicitly uses the `http://` scheme.
+fn allow_http_endpoint(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint.trim()).is_ok_and(|url| url.scheme() == "http")
 }
 
 /// Whether this build has the `dev-identity` feature.
@@ -479,5 +536,13 @@ mod tests {
             "the lookup is still waiting on the directory"
         );
         logging.abort();
+    }
+
+    #[test]
+    fn s3_allow_http_is_only_enabled_for_http_endpoints() {
+        assert!(allow_http_endpoint("http://127.0.0.1:9000"));
+        assert!(allow_http_endpoint("http://minio.local:9000"));
+        assert!(!allow_http_endpoint("https://r2.cloudflarestorage.com"));
+        assert!(!allow_http_endpoint("not-a-url"));
     }
 }

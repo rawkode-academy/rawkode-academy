@@ -11,7 +11,7 @@
 //! data's `notify`. An access token limited to some repositories may not read them, since they
 //! come from every repository.
 
-use axum::extract::{Extension, Query, State};
+use axum::extract::{Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tartan_forge::{ListNotifications, MarkRead, Notification, UnreadCount, inbox_handle};
 
 use crate::ApiError;
-use crate::access::{Principal, PrincipalKind, RequestPrincipal};
+use crate::access::{AuthenticatedPrincipal, Principal, PrincipalKind};
 use crate::activity_routes::trimmed;
 use crate::gateway::GatewayState;
 
@@ -36,8 +36,7 @@ pub(crate) fn routes() -> Router<GatewayState> {
 }
 
 /// The ids notifications are filed under for `principal`: its account and linked DID.
-fn recipients(caller: &RequestPrincipal) -> Result<Vec<String>, ApiError> {
-    let principal: &Principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+fn recipients(principal: &Principal) -> Result<Vec<String>, ApiError> {
     if let PrincipalKind::Token { repos: Some(_), .. } = &principal.kind {
         return Err(ApiError::Forbidden(
             "a token limited to some repositories cannot read notifications".to_owned(),
@@ -58,10 +57,10 @@ struct ListQuery {
 
 async fn list(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let recipients = recipients(&caller)?;
+    let recipients = recipients(&principal)?;
     let n = query.n.unwrap_or(PAGE).clamp(1, PAGE_MAX);
     let inbox = inbox_handle(&state.client)?;
     let mut page = inbox
@@ -105,10 +104,10 @@ struct MarkBody {
 
 async fn mark_read(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     body: Option<Json<MarkBody>>,
 ) -> Result<Json<Value>, ApiError> {
-    let recipients = recipients(&caller)?;
+    let recipients = recipients(&principal)?;
     let ns = body.and_then(|Json(body)| body.ns);
     if ns.as_ref().is_some_and(|ns| ns.len() > PAGE_MAX as usize) {
         return Err(ApiError::BadRequest(format!(

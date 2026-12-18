@@ -121,7 +121,7 @@ async fn rights_by_read_mode() {
     let bob = sign_in(&private, "bob.test", "/", None).await.session();
     let carol = sign_in(&private, "carol.test", "/", None).await.session();
 
-    // Public reads do not grant account or write privileges.
+    // Public reads do not grant account or write privileges, and strip internal metadata.
     for path in [
         "/-/api/tree",
         "/-/api/tree?flat=1",
@@ -132,6 +132,74 @@ async fn rights_by_read_mode() {
         assert_eq!(get(&private, As::Nobody, path).await, 200, "{path}");
         assert_eq!(get(&private, As::Cookie(&bob), path).await, 200, "{path}");
     }
+    let (status, guest_repo, _) = call(
+        &private,
+        As::Nobody,
+        reqwest::Method::GET,
+        "/-/api/tree/acme/api",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    for stripped in ["id", "parent_id", "pool", "hosted_in", "git_location"] {
+        assert!(
+            guest_repo.get(stripped).is_none(),
+            "guest repo response must strip {stripped}: {guest_repo}"
+        );
+    }
+    let (status, guest_group, _) = call(
+        &private,
+        As::Nobody,
+        reqwest::Method::GET,
+        "/-/api/tree/acme",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    for stripped in ["id", "parent_id", "pool", "hosted_in"] {
+        assert!(
+            guest_group.get(stripped).is_none(),
+            "guest group response must strip {stripped}: {guest_group}"
+        );
+    }
+    // GET requests with a non-empty body are rejected before buffering 16 MiB.
+    let bad_get_body = browser()
+        .get(format!("{private}/-/api/tree/acme/api"))
+        .body("unexpected")
+        .send()
+        .await
+        .expect("gateway answers");
+    assert_eq!(bad_get_body.status().as_u16(), 413);
+    // Placements and mirrors require admin rights, never readable by guests or readers.
+    assert_eq!(
+        get(&private, As::Nobody, "/-/api/placements/group/acme").await,
+        401
+    );
+    assert_eq!(
+        get(&open, As::Cookie(&bob), "/-/api/placements/group/acme").await,
+        403
+    );
+    assert_eq!(
+        get(&private, As::Cookie(&alice), "/-/api/placements/group/acme").await,
+        200
+    );
+    assert_eq!(
+        get(&private, As::Nobody, "/-/api/tree/acme/api/-/mirrors").await,
+        401
+    );
+    assert_eq!(
+        get(&open, As::Cookie(&bob), "/-/api/tree/acme/api/-/mirrors").await,
+        403
+    );
+    assert_eq!(
+        get(
+            &private,
+            As::Cookie(&alice),
+            "/-/api/tree/acme/api/-/mirrors"
+        )
+        .await,
+        200
+    );
     assert_eq!(get(&private, As::Nobody, "/-/api/notifications").await, 401);
     assert_eq!(
         post(
@@ -294,6 +362,52 @@ async fn rights_by_read_mode() {
     assert_eq!(get(&private, As::Cookie(&alice), web).await, 200);
     apply(None).await;
     assert_eq!(get(&private, As::Nobody, web).await, 200);
+
+    // Private-only groups are hidden from guests (both in listings and direct reads).
+    assert_eq!(
+        forge
+            .post("/-/api/tree", json!({"kind": "group", "slug": "secret"}))
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        forge
+            .post(
+                "/-/api/tree/secret",
+                json!({"kind": "repo", "slug": "vault"})
+            )
+            .await
+            .0,
+        201
+    );
+    let vault_commit = forge
+        .push_config("secret/vault", Some("package tartan\nprivate: true\n"))
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let (_, status) = forge.get("/-/api/tree/secret/vault/-/config/status").await;
+            if status["applied"]["commit"] == vault_commit {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("vault config applied");
+    assert_eq!(get(&private, As::Nobody, "/-/api/tree/secret").await, 404);
+    for path in ["/-/api/tree", "/-/api/tree?flat=1"] {
+        let (code, listing, _) = call(&private, As::Nobody, reqwest::Method::GET, path, None).await;
+        assert_eq!(code, 200);
+        assert!(
+            !listing.to_string().contains("secret"),
+            "private-only group leaked in {path}: {listing}"
+        );
+    }
+    assert_eq!(
+        get(&private, As::Cookie(&alice), "/-/api/tree/secret").await,
+        200
+    );
 
     assert_eq!(get(&listed, As::Cookie(&bob), "/-/api/tree").await, 200);
     assert_eq!(get(&listed, As::Cookie(&carol), "/-/api/tree").await, 200);
@@ -583,28 +697,31 @@ async fn rights_by_read_mode() {
     assert_eq!(status, 204);
     assert_eq!(get(&private, As::Bearer(&cli), "/-/api/me").await, 401);
 
-    // Response headers on the API and the registry; webhooks need no credential.
-    let (_, _, headers) = call(
-        &private,
-        As::Nobody,
-        reqwest::Method::GET,
-        "/-/api/me",
-        None,
-    )
-    .await;
-    assert_eq!(headers["x-content-type-options"], "nosniff");
-    assert_eq!(
-        headers["content-security-policy"],
-        "sandbox; default-src 'none'"
-    );
+    // Response headers on the API, auth routes, and the registry; webhooks need no credential.
+    for path in ["/-/api/me", "/-/auth/providers"] {
+        let (_, _, headers) = call(&private, As::Nobody, reqwest::Method::GET, path, None).await;
+        assert_eq!(headers["x-content-type-options"], "nosniff", "{path}");
+        assert_eq!(headers["referrer-policy"], "no-referrer", "{path}");
+        assert_eq!(headers["x-frame-options"], "DENY", "{path}");
+        assert_eq!(
+            headers["content-security-policy"],
+            "sandbox; default-src 'none'; frame-ancestors 'none'",
+            "{path}"
+        );
+    }
+    for health in ["/healthz", "/readyz", "/-/health"] {
+        assert_eq!(get(&private, As::Nobody, health).await, 200, "{health}");
+    }
     // `/v2/` asks for a credential so registry clients log in; resources need none.
     let (status, _, headers) = call(&private, As::Nobody, reqwest::Method::GET, "/v2/", None).await;
     assert_eq!(status, 401);
     assert_eq!(headers["www-authenticate"], "Basic realm=\"Tartan\"");
     assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(headers["x-frame-options"], "DENY");
     assert_eq!(
         headers["content-security-policy"],
-        "sandbox; default-src 'none'"
+        "sandbox; default-src 'none'; frame-ancestors 'none'"
     );
     assert_eq!(forge.hook(&json!([])).await, 204);
 

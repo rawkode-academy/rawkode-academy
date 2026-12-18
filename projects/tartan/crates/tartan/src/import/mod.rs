@@ -29,22 +29,64 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tartan_forge::{
     InstallationQuery, NodeInfo, NodeKind, NodePath, Slug, git_host_forwarding_token,
     git_host_local_objects, git_host_url, repo_handle,
 };
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
-use crate::access::{Principal, RequestPrincipal};
+use crate::access::{AuthenticatedPrincipal, Principal};
 use crate::gateway::GatewayState;
 use crate::{ApiError, gateway::create_child};
 
 use github::{GitHub, GitHubError, RepoMeta};
+
+/// External forge provider abstraction so import orchestration is decoupled from GitHub and
+/// testable without network calls.
+#[async_trait]
+pub(crate) trait ImportProvider: Send + Sync {
+    /// Source identifier recorded on jobs and issue payloads (e.g. `"github"`).
+    fn kind(&self) -> &'static str;
+
+    /// Fetches repository metadata.
+    async fn repo(&self, repository: &str) -> Result<RepoMeta, GitHubError>;
+
+    /// Builds the validated Git remote for cloning or refreshing `meta`.
+    fn remote(&self, meta: &RepoMeta) -> Result<git::Remote, GitHubError>;
+
+    /// Lists label names on `repository`.
+    async fn labels(&self, repository: &str) -> Result<Vec<String>, GitHubError>;
+
+    /// Fetches specific issue numbers from `repository`.
+    async fn selected_issues(
+        &self,
+        repository: &str,
+        numbers: Vec<u32>,
+    ) -> Result<Vec<Value>, GitHubError>;
+
+    /// Fetches one page of non-PR issues starting at `cursor` (or the first page when `None`),
+    /// returning `(issues, next_cursor)`.
+    async fn issues_page(
+        &self,
+        repository: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>), GitHubError>;
+
+    /// Fetches comment threads for `issues` in input order.
+    async fn comments_for(
+        &self,
+        repository: &str,
+        issues: &[Value],
+    ) -> Result<Vec<Vec<Value>>, GitHubError>;
+}
 
 /// The Issues extension.
 const ISSUES: &str = "issues.tartan.rawkode.academy";
@@ -54,11 +96,17 @@ const CONFIG_BRANCH: &str = "main";
 const BATCH: usize = 25;
 /// Jobs kept in memory; the oldest finished ones go first.
 const JOBS_KEPT: usize = 100;
+/// Maximum concurrent import jobs running in one gateway process.
+const MAX_CONCURRENT_IMPORTS: usize = 4;
+/// Maximum pages read from an issue provider listing.
+const MAX_ISSUE_PAGES: usize = 2_000;
 
 /// The gateway's import jobs.
 pub struct Imports {
     jobs: Mutex<HashMap<String, Arc<Mutex<Job>>>>,
     github_api: String,
+    slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
 }
 
 impl Imports {
@@ -67,11 +115,20 @@ impl Imports {
         Self {
             jobs: Mutex::default(),
             github_api,
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_IMPORTS)),
+            shutdown: CancellationToken::new(),
         }
     }
 
-    fn github(&self, token: Option<String>) -> GitHub {
-        GitHub::new(&self.github_api, token)
+    /// Associates a graceful-shutdown token so running imports stop cleanly on `SIGTERM`/`SIGINT`.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    fn provider(&self, token: Option<String>) -> Arc<dyn ImportProvider> {
+        Arc::new(GitHub::new(&self.github_api, token))
     }
 }
 
@@ -217,16 +274,12 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn principal(caller: &RequestPrincipal) -> Result<&Principal, ApiError> {
-    caller.0.as_ref().ok_or(ApiError::Unauthorized)
-}
-
 /// `GET /-/api/imports`: the caller's imports, newest first.
 async fn list(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
 ) -> Result<Json<Value>, ApiError> {
-    let account = &principal(&caller)?.account;
+    let account = &principal.account;
     let jobs = state.imports.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let mut mine: Vec<Job> = jobs
         .values()
@@ -240,10 +293,10 @@ async fn list(
 /// `GET /-/api/imports/<id>`: one of the caller's imports.
 async fn read(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let account = &principal(&caller)?.account;
+    let account = &principal.account;
     let job = state
         .imports
         .jobs
@@ -275,7 +328,7 @@ struct Selection {
     slug: Slug,
     parent_path: NodePath,
     path: NodePath,
-    github: GitHub,
+    provider: Arc<dyn ImportProvider>,
     meta: RepoMeta,
 }
 
@@ -330,11 +383,11 @@ async fn select(state: &GatewayState, body: &mut ImportBody) -> Result<Selection
         .child(&slug)
         .map_err(|error| ApiError::BadRequest(format!("{error}")))?;
 
-    let github = state.imports.github(body.token.take());
-    let meta = github.repo(&repository).await.map_err(upstream)?;
+    let provider = state.imports.provider(body.token.take());
+    let meta = provider.repo(&repository).await.map_err(upstream)?;
     if body.code {
         // Check the clone origin before creating any repository on the forge.
-        github.remote(&meta).map_err(upstream)?;
+        provider.remote(&meta).map_err(upstream)?;
     }
     if body.issues && !meta.has_issues {
         return Err(ApiError::BadRequest(format!(
@@ -347,7 +400,7 @@ async fn select(state: &GatewayState, body: &mut ImportBody) -> Result<Selection
         slug,
         parent_path,
         path,
-        github,
+        provider,
         meta,
     })
 }
@@ -373,21 +426,23 @@ fn destination(repo: &NodeInfo, principal: &Principal) -> anyhow::Result<git::Re
 /// `POST /-/api/imports/preview` reads both tips. It neither creates a job nor changes Git.
 async fn preview(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Json(mut body): Json<ImportBody>,
 ) -> Result<Json<git::Preview>, ApiError> {
-    let principal = principal(&caller)?;
     if !body.code || body.issues || body.refresh.is_some() {
         return Err(ApiError::BadRequest(
             "Compare main before submitting a code refresh.".into(),
         ));
     }
     let Selection {
-        path, github, meta, ..
+        path,
+        provider,
+        meta,
+        ..
     } = select(&state, &mut body).await?;
     let repo = state.tree.repo(&state.client, &path).await?;
-    let target = destination(&repo, principal)?;
-    let source = github.remote(&meta).map_err(upstream)?;
+    let target = destination(&repo, &principal)?;
+    let source = provider.remote(&meta).map_err(upstream)?;
     git::Preview::read(meta.full_name, path.to_string(), repo.id, &source, &target)
         .await
         .map(Json)
@@ -397,15 +452,19 @@ async fn preview(
 /// `POST /-/api/imports`: start an owner-authorized job.
 async fn start(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Json(mut body): Json<ImportBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let principal = principal(&caller)?.clone();
+    if state.imports.shutdown.is_cancelled() {
+        return Err(ApiError::Unavailable(anyhow::anyhow!(
+            "gateway is shutting down"
+        )));
+    }
     let Selection {
         slug,
         parent_path,
         path,
-        github,
+        provider,
         meta,
     } = select(&state, &mut body).await?;
     let repo = if let Some(preview) = &body.refresh {
@@ -493,9 +552,9 @@ async fn start(
         steps.push(step("issues", "Issues"));
     }
     let job = Job {
-        id: format!("imp_{}", random_id()),
+        id: format!("imp_{}", random_id()?),
         account: principal.account.clone(),
-        source: "github",
+        source: provider.kind(),
         repository: meta.full_name.clone(),
         path: path.to_string(),
         project: body.project.clone(),
@@ -514,7 +573,7 @@ async fn start(
     let run = Run {
         state: state.clone(),
         principal,
-        github,
+        provider,
         meta,
         repo,
         job: shared,
@@ -546,10 +605,11 @@ fn remember(imports: &Imports, job: &Arc<Mutex<Job>>) {
     jobs.insert(id, job.clone());
 }
 
-fn random_id() -> String {
+fn random_id() -> Result<String, ApiError> {
     let mut bytes = [0u8; 10];
-    getrandom::fill(&mut bytes).unwrap_or_default();
-    hex::encode(bytes)
+    getrandom::fill(&mut bytes)
+        .map_err(|error| ApiError::Unavailable(anyhow::anyhow!("no randomness: {error}")))?;
+    Ok(hex::encode(bytes))
 }
 
 fn upstream(error: GitHubError) -> ApiError {
@@ -563,7 +623,7 @@ fn upstream(error: GitHubError) -> ApiError {
 struct Run {
     state: GatewayState,
     principal: Principal,
-    github: GitHub,
+    provider: Arc<dyn ImportProvider>,
     meta: RepoMeta,
     repo: NodeInfo,
     job: Arc<Mutex<Job>>,
@@ -614,7 +674,20 @@ impl Run {
             (job.id.clone(), job.path.clone())
         };
         tracing::info!(%id, %path, repository = %self.meta.full_name, "import started");
-        let outcome = self.steps().await;
+        let shutdown = self.state.imports.shutdown.clone();
+        let outcome = tokio::select! {
+            () = shutdown.cancelled() => Err("import cancelled during gateway shutdown".to_owned()),
+            result = async {
+                let _permit = self
+                    .state
+                    .imports
+                    .slots
+                    .acquire()
+                    .await
+                    .map_err(|_| "import runner unavailable".to_owned())?;
+                self.steps().await
+            } => result,
+        };
         if let Err(error) = &outcome {
             tracing::warn!(%id, %path, %error, "import failed");
         } else {
@@ -625,7 +698,7 @@ impl Run {
 
     async fn steps(&self) -> StepResult<()> {
         let labels = if self.issues {
-            self.github
+            self.provider
                 .labels(&self.meta.full_name)
                 .await
                 .map_err(|e| e.to_string())?
@@ -654,7 +727,7 @@ impl Run {
             StepState::Running,
             Some("Checking Tartan main".into()),
         );
-        let source = self.github.remote(&self.meta)?;
+        let source = self.provider.remote(&self.meta)?;
         let target = destination(&self.repo, &self.principal)?;
         let (owner, name) = location(&self.repo)?;
         let objects = git_host_local_objects(owner, name);
@@ -688,7 +761,7 @@ impl Run {
         };
         let clone = git::Clone::bare(
             &self
-                .github
+                .provider
                 .remote(&self.meta)
                 .map_err(|e| fail("code", e.into()))?,
             &std::env::temp_dir(),
@@ -824,8 +897,12 @@ impl Run {
         let (mut imported, mut skipped, mut page) = (0usize, 0usize, 0usize);
         // A selection is at most one batch. Resolve every requested number before
         // writing. A missing issue or a pull request stops the entire selection.
-        enum Source<'a> {
-            Listing(github::Pages<'a>),
+        enum Source {
+            Listing {
+                started: bool,
+                next_cursor: Option<String>,
+                remaining: usize,
+            },
             Selection(Option<Vec<Value>>),
         }
         let mut source = match &self.issue_numbers {
@@ -837,18 +914,43 @@ impl Run {
                     .collect();
                 skipped = numbers.len() - missing.len();
                 let issues = self
-                    .github
+                    .provider
                     .selected_issues(repository, missing)
                     .await
                     .map_err(|e| fail(e.to_string()))?;
                 Source::Selection(Some(issues))
             }
-            None => Source::Listing(self.github.issues(repository)),
+            None => Source::Listing {
+                started: false,
+                next_cursor: None,
+                remaining: MAX_ISSUE_PAGES,
+            },
         };
         loop {
             let next = match &mut source {
-                Source::Listing(pages) => {
-                    pages.next_issues().await.map_err(|e| fail(e.to_string()))?
+                Source::Listing {
+                    started,
+                    next_cursor,
+                    remaining,
+                } => {
+                    if *started && next_cursor.is_none() {
+                        None
+                    } else {
+                        *remaining = remaining.checked_sub(1).ok_or_else(|| {
+                            fail(format!(
+                                "{repository} exceeded {MAX_ISSUE_PAGES} issue pages"
+                            ))
+                        })?;
+                        let cursor = next_cursor.take();
+                        *started = true;
+                        let (issues, next) = self
+                            .provider
+                            .issues_page(repository, cursor.as_deref())
+                            .await
+                            .map_err(|e| fail(e.to_string()))?;
+                        *next_cursor = next;
+                        Some(issues)
+                    }
                 }
                 Source::Selection(selection) => selection.take(),
             };
@@ -880,7 +982,7 @@ impl Run {
             progress(imported, skipped);
             for chunk in issues.chunks(BATCH) {
                 let comments = self
-                    .github
+                    .provider
                     .comments_for(repository, chunk)
                     .await
                     .map_err(|e| fail(e.to_string()))?;
@@ -895,7 +997,7 @@ impl Run {
                     &self.project,
                     ISSUES,
                     crate::extension_routes::Operation::tool("import"),
-                    json!({ "source": "github", "issues": batch }),
+                    json!({ "source": self.provider.kind(), "issues": batch }),
                     &self.principal,
                 )
                 .await

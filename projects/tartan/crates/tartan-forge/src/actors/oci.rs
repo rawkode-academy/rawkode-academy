@@ -8,19 +8,25 @@
 //! (`acme/api` and `acme/api/worker`); the actor keys everything by the part after the
 //! repository's path, `""` for the repository's own image.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
+use object_store::ObjectStoreExt;
 use rivetkit::Handler;
 use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::actors::repo::Repo;
 use crate::event_log::append;
 use crate::outbox::SubscriberSource;
+use crate::services::services;
 use crate::sql::{now_ms, param_integer, param_optional_text, param_text, text};
+
+/// The most manifests a single promoted image index may transitively reference.
+const MAX_PROMOTED_MANIFESTS: usize = 256;
 
 /// `oci_blobs` holds the blobs pushed or mounted under an image, `oci_manifests` its manifests
 /// and `oci_tags` what each of its tags points at.
@@ -424,24 +430,115 @@ impl Handler<ListOciTagged> for Repo {
         ctx: Ctx<Self>,
         action: ListOciTagged,
     ) -> Result<Vec<(String, String)>> {
-        let rows = ctx
-            .sql()
-            .query(
-                "SELECT name, digest FROM oci_tags
-                 WHERE tag = ?1 AND (name = ?2 OR substr(name, 1, length(?2) + 1) = ?2 || '/')
-                 ORDER BY name LIMIT ?3",
-                Some(vec![
-                    param_text(action.tag),
-                    param_text(action.prefix),
-                    param_integer(i64::try_from(OCI_TAGS_MAX)?),
-                ]),
-            )
-            .await?;
+        let rows = if action.prefix.is_empty() {
+            ctx.sql()
+                .query(
+                    "SELECT name, digest FROM oci_tags
+                     WHERE tag = ?1
+                     ORDER BY name LIMIT ?2",
+                    Some(vec![
+                        param_text(action.tag),
+                        param_integer(i64::try_from(OCI_TAGS_MAX)?),
+                    ]),
+                )
+                .await?
+        } else {
+            ctx.sql()
+                .query(
+                    "SELECT name, digest FROM oci_tags
+                     WHERE tag = ?1 AND (name = ?2 OR substr(name, 1, length(?2) + 1) = ?2 || '/')
+                     ORDER BY name LIMIT ?3",
+                    Some(vec![
+                        param_text(action.tag),
+                        param_text(action.prefix),
+                        param_integer(i64::try_from(OCI_TAGS_MAX)?),
+                    ]),
+                )
+                .await?
+        };
         rows.rows
             .iter()
             .map(|row| Ok((text(row, 0)?, text(row, 1)?)))
             .collect()
     }
+}
+
+/// Validates a `sha256:<64 lowercase hex>` digest and returns its hex part.
+fn sha256_hex(digest: &str) -> Result<&str> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| anyhow!("unsupported OCI digest {digest:?}"))?;
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        bail!("invalid OCI digest {digest:?}");
+    }
+    Ok(hex)
+}
+
+/// Collects the transitive set of `(manifests, blobs)` referenced by `root_digest` from the
+/// object store, verifying every manifest's digest before parsing its descriptors.
+async fn collect_oci_references(
+    objects: &dyn object_store::ObjectStore,
+    root_digest: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut manifests = BTreeSet::new();
+    let mut blobs = BTreeSet::new();
+    let mut pending = vec![root_digest.to_owned()];
+
+    while let Some(digest) = pending.pop() {
+        if !manifests.insert(digest.clone()) {
+            continue;
+        }
+        if manifests.len() > MAX_PROMOTED_MANIFESTS {
+            bail!("promoted image references more than {MAX_PROMOTED_MANIFESTS} manifests");
+        }
+        let hex = sha256_hex(&digest)?;
+        let path = object_store::path::Path::from(format!("registry/blobs/sha256/{hex}"));
+        let bytes = objects
+            .get(&path)
+            .await
+            .map_err(|e| anyhow!("read manifest {digest}: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("read manifest {digest}: {e}"))?;
+        if hex::encode(Sha256::digest(&bytes)) != hex {
+            bail!("manifest {digest} does not match its digest");
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| anyhow!("parse manifest {digest}: {e}"))?;
+        if let Some(children) = value.get("manifests").and_then(serde_json::Value::as_array) {
+            for child in children {
+                let child_digest = child
+                    .get("digest")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("index {digest} has a descriptor without a digest"))?;
+                sha256_hex(child_digest)?;
+                if !manifests.contains(child_digest) {
+                    pending.push(child_digest.to_owned());
+                }
+            }
+        } else {
+            if let Some(config) = value.get("config").and_then(serde_json::Value::as_object) {
+                let config_digest = config
+                    .get("digest")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("manifest {digest} config has no digest"))?;
+                sha256_hex(config_digest)?;
+                blobs.insert(config_digest.to_owned());
+            }
+            if let Some(layers) = value.get("layers").and_then(serde_json::Value::as_array) {
+                for layer in layers {
+                    let layer_digest = layer
+                        .get("digest")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| anyhow!("manifest {digest} layer has no digest"))?;
+                    sha256_hex(layer_digest)?;
+                    blobs.insert(layer_digest.to_owned());
+                }
+            }
+        }
+    }
+
+    Ok((manifests, blobs))
 }
 
 impl Handler<PromoteOciImage> for Repo {
@@ -450,6 +547,26 @@ impl Handler<PromoteOciImage> for Repo {
         ctx: Ctx<Self>,
         action: PromoteOciImage,
     ) -> Result<PromoteOciImageReply> {
+        // Fast check before touching the object store: if `from`'s tag already moved, skip.
+        let current = ctx
+            .sql()
+            .query(
+                "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
+                Some(vec![
+                    param_text(action.from.as_str()),
+                    param_text(action.tag.as_str()),
+                ]),
+            )
+            .await?;
+        let current = current.rows.first().map(|row| text(row, 0)).transpose()?;
+        if current.as_deref() != Some(action.digest.as_str()) {
+            return Ok(PromoteOciImageReply::Moved);
+        }
+
+        let objects = services()?.objects.clone();
+        let (referenced_manifests, referenced_blobs) =
+            collect_oci_references(objects.as_ref(), &action.digest).await?;
+
         let path = self.node(&ctx).await?.path.to_string();
         let source = self.source();
         let (reply, appended) = ctx
@@ -470,35 +587,43 @@ impl Handler<PromoteOciImage> for Repo {
                         return Ok((PromoteOciImageReply::Moved, false));
                     }
                     let now = now_ms();
-                    tx.execute(
-                        "INSERT OR IGNORE INTO oci_blobs (name, digest, added_at)
-                         SELECT ?1, digest, ?3 FROM oci_blobs WHERE name = ?2",
-                        Some(vec![
-                            param_text(action.to.as_str()),
-                            param_text(action.from.as_str()),
-                            param_integer(now),
-                        ]),
-                    )
-                    .await?;
-                    let copied = tx
-                        .execute(
-                            "INSERT OR IGNORE INTO oci_manifests
-                               (name, digest, media_type, artifact_type, subject, size,
-                                pushed_by, pushed_at)
-                             SELECT ?1, digest, media_type, artifact_type, subject, size, ?3, ?4
-                             FROM oci_manifests WHERE name = ?2",
+                    for digest in &referenced_blobs {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO oci_blobs (name, digest, added_at)
+                             SELECT ?1, digest, ?3 FROM oci_blobs WHERE name = ?2 AND digest = ?4",
                             Some(vec![
                                 param_text(action.to.as_str()),
                                 param_text(action.from.as_str()),
-                                param_text(action.pusher.as_str()),
                                 param_integer(now),
+                                param_text(digest.as_str()),
                             ]),
                         )
                         .await?;
+                    }
+                    let mut copied_changes: i64 = 0;
+                    for digest in &referenced_manifests {
+                        let copied = tx
+                            .execute(
+                                "INSERT OR IGNORE INTO oci_manifests
+                                   (name, digest, media_type, artifact_type, subject, size,
+                                    pushed_by, pushed_at)
+                                 SELECT ?1, digest, media_type, artifact_type, subject, size, ?3, ?4
+                                 FROM oci_manifests WHERE name = ?2 AND digest = ?5",
+                                Some(vec![
+                                    param_text(action.to.as_str()),
+                                    param_text(action.from.as_str()),
+                                    param_text(action.pusher.as_str()),
+                                    param_integer(now),
+                                    param_text(digest.as_str()),
+                                ]),
+                            )
+                            .await?;
+                        copied_changes = copied_changes.saturating_add(copied.changes);
+                    }
                     let image = full_name(&path, &action.to);
                     let from_image = full_name(&path, &action.from);
                     let mut appended = false;
-                    if copied.changes > 0 {
+                    if copied_changes > 0 {
                         let manifest = tx
                             .execute(
                                 "SELECT media_type, artifact_type, subject, size
@@ -582,11 +707,118 @@ impl Handler<PromoteOciImage> for Repo {
 
 #[cfg(test)]
 mod tests {
-    use super::full_name;
+    use object_store::PutPayload;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+
+    use super::*;
+
+    fn put_digest(bytes: &[u8]) -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    }
+
+    async fn store_blob(store: &InMemory, bytes: &[u8]) -> String {
+        let digest = put_digest(bytes);
+        let hex = digest.strip_prefix("sha256:").expect("sha256");
+        store
+            .put(
+                &Path::from(format!("registry/blobs/sha256/{hex}")),
+                PutPayload::from(bytes.to_vec()),
+            )
+            .await
+            .expect("put");
+        digest
+    }
 
     #[test]
     fn image_names_follow_the_repository_path() {
         assert_eq!(full_name("acme/api", ""), "acme/api");
         assert_eq!(full_name("acme/api", "worker"), "acme/api/worker");
+    }
+
+    #[tokio::test]
+    async fn collect_oci_references_only_returns_referenced_manifests_and_blobs() {
+        let store = InMemory::new();
+        let config_a = store_blob(&store, b"{}").await;
+        let layer_a = store_blob(&store, b"layer-a").await;
+        let unrelated_blob = store_blob(&store, b"secret-unrelated-blob").await;
+
+        let manifest_a = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"digest": config_a, "size": 2},
+            "layers": [{"digest": layer_a, "size": 7}],
+        }))
+        .expect("json");
+        let manifest_a_digest = store_blob(&store, &manifest_a).await;
+
+        let unrelated_manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"digest": unrelated_blob, "size": 21},
+            "layers": [],
+        }))
+        .expect("json");
+        let unrelated_manifest_digest = store_blob(&store, &unrelated_manifest).await;
+
+        let (manifests, blobs) = collect_oci_references(&store, &manifest_a_digest)
+            .await
+            .expect("collect");
+        assert_eq!(manifests, BTreeSet::from([manifest_a_digest.clone()]));
+        assert_eq!(blobs, BTreeSet::from([config_a.clone(), layer_a.clone()]));
+        assert!(!manifests.contains(&unrelated_manifest_digest));
+        assert!(!blobs.contains(&unrelated_blob));
+
+        // Multi-arch index collects root index, child manifests, and their blobs only.
+        let config_b = store_blob(&store, b"{\"arch\":\"arm64\"}").await;
+        let layer_b = store_blob(&store, b"layer-b").await;
+        let manifest_b = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"digest": config_b, "size": 16},
+            "layers": [{"digest": layer_b, "size": 7}],
+        }))
+        .expect("json");
+        let manifest_b_digest = store_blob(&store, &manifest_b).await;
+
+        let index = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {"digest": manifest_a_digest, "size": manifest_a.len()},
+                {"digest": manifest_b_digest, "size": manifest_b.len()},
+            ],
+        }))
+        .expect("json");
+        let index_digest = store_blob(&store, &index).await;
+
+        let (manifests, blobs) = collect_oci_references(&store, &index_digest)
+            .await
+            .expect("collect index");
+        assert_eq!(
+            manifests,
+            BTreeSet::from([index_digest, manifest_a_digest, manifest_b_digest])
+        );
+        assert_eq!(
+            blobs,
+            BTreeSet::from([config_a, layer_a, config_b, layer_b])
+        );
+        assert!(!manifests.contains(&unrelated_manifest_digest));
+        assert!(!blobs.contains(&unrelated_blob));
+    }
+
+    #[tokio::test]
+    async fn collect_oci_references_rejects_digest_mismatch() {
+        let store = InMemory::new();
+        let fake_digest = put_digest(b"expected");
+        let hex = fake_digest.strip_prefix("sha256:").expect("sha256");
+        store
+            .put(
+                &Path::from(format!("registry/blobs/sha256/{hex}")),
+                PutPayload::from_static(b"tampered"),
+            )
+            .await
+            .expect("put");
+        assert!(collect_oci_references(&store, &fake_digest).await.is_err());
     }
 }

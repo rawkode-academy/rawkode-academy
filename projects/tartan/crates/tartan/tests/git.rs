@@ -432,6 +432,21 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             .is_some_and(|v| v.to_str().unwrap_or_default().starts_with("Basic")),
         "Git is asked for credentials"
     );
+    // Unauthenticated pushes and arbitrary Authorization headers are rejected at the gateway
+    // even on a public repository.
+    let anon_push = http
+        .get(format!("{clone_url}/info/refs?service=git-receive-pack"))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(anon_push.status().as_u16(), 401);
+    let arbitrary_push = http
+        .post(format!("{clone_url}/git-receive-pack"))
+        .bearer_auth("some-arbitrary-header-not-the-git-host-token")
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(arbitrary_push.status().as_u16(), 401);
     let push = |refspec: &'static str| {
         let auth = auth.clone();
         let url = clone_url.clone();
@@ -999,8 +1014,11 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let config_sha = run(&work, "git", &["rev-parse", "HEAD"]).await;
-    // The same applied config hides the repository from discovery and direct reads.
+    // The same applied config hides the repository (and its private-only ancestor groups)
+    // from discovery and direct reads.
     for path in [
+        "acme",
+        "acme/platform",
         "acme/platform/api",
         "acme/platform/api/-/extensions",
         "acme/platform/api/-/code/refs",
@@ -1016,20 +1034,15 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             .expect("answers");
         assert_eq!(response.status(), 404, "{path}");
     }
-    for suffix in ["/acme/platform", "?flat=1"] {
+    for suffix in ["", "?flat=1"] {
         let listing = http
             .get(format!("{base}/-/api/tree{suffix}"))
             .send()
             .await
             .expect("answers");
         assert_eq!(listing.status(), 200);
-        assert!(
-            !listing
-                .text()
-                .await
-                .expect("listing")
-                .contains("acme/platform/api")
-        );
+        let body = listing.text().await.expect("listing");
+        assert!(!body.contains("acme/platform"), "{suffix}: {body}");
     }
     let fetch = http
         .get(format!("{clone_url}/info/refs?service=git-upload-pack"))

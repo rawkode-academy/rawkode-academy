@@ -50,6 +50,8 @@ const BLOB_MAX: u64 = 10 * 1024 * 1024 * 1024;
 const MANIFEST_MAX: usize = 4 * 1024 * 1024;
 /// An upload session left this long is dropped.
 const UPLOAD_TTL: Duration = Duration::from_secs(60 * 60);
+/// Hard cap on concurrent open blob upload sessions per gateway process.
+const MAX_UPLOAD_SESSIONS: usize = 256;
 /// Multipart parts uploaded at once per session.
 const PART_CONCURRENCY: usize = 4;
 
@@ -195,7 +197,8 @@ async fn authorize_grant(
 }
 
 /// `GET /v2/`: 401 with a challenge when no credential is presented, so clients log in; 200
-/// for a valid Tartan credential; 401 for any other.
+/// for a valid Tartan credential (access token, CLI session, MCP OAuth token, or active CI
+/// registry grant); 401 for any invalid credential.
 pub(crate) async fn check_login(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -203,12 +206,45 @@ pub(crate) async fn check_login(
     let Some(secret) = crate::git_proxy::presented_secret(headers) else {
         return Err(RegistryError::unauthorized("sign in to use the registry"));
     };
-    if secret.starts_with("tartan_oauth_")
-        || tartan_forge::ci::registry::parse_grant(&secret).is_some()
-    {
-        // An MCP Git token and a CI grant are each bound to one repository, which `/v2/` does
-        // not name; each request that names one checks them.
-        return Ok(());
+    if let Some((attempt_id, grant)) = tartan_forge::ci::registry::parse_grant(&secret) {
+        let slots = tartan_forge::ci_control_handle(&state.client)?
+            .send(tartan_forge::ListCiSlots {})
+            .await?;
+        let valid = slots.iter().any(|slot| {
+            slot.attempt_id == attempt_id
+                && tartan_forge::ci::registry::secrets_match(
+                    grant,
+                    &tartan_forge::ci::registry::grant_secret(attempt_id, &slot.lease_token),
+                )
+        });
+        return if valid {
+            Ok(())
+        } else {
+            Err(RegistryError::unauthorized(
+                "this CI grant is not valid or its attempt has ended",
+            ))
+        };
+    }
+    if secret.starts_with(crate::mcp_oauth::API_PREFIX) {
+        return match crate::mcp_oauth::principal(state, &secret).await {
+            Ok(_) => Ok(()),
+            Err(crate::ApiError::Unavailable(error)) => Err(error.into()),
+            Err(_) => Err(RegistryError::unauthorized(
+                "this Tartan OAuth token is not valid",
+            )),
+        };
+    }
+    if secret.starts_with("tartan_oauth_") {
+        // Validate MCP Git tokens through `mcp_oauth::git`, which verifies the token and its
+        // backing session before checking the repository restriction (`Forbidden` proves the token
+        // is valid; `Unauthorized`/`NotFound` means invalid or MCP disabled).
+        return match crate::mcp_oauth::git(state, &secret, &NodePath::root(), "", false).await {
+            Ok(_) | Err(crate::ApiError::Forbidden(_)) => Ok(()),
+            Err(crate::ApiError::Unavailable(error)) => Err(error.into()),
+            Err(_) => Err(RegistryError::unauthorized(
+                "this Tartan OAuth token is not valid",
+            )),
+        };
     }
     match state.access.bearer_principal(&state.client, &secret).await {
         Ok(Some(_)) => Ok(()),
@@ -585,15 +621,27 @@ pub(crate) struct Upload {
     sink: Sink,
 }
 
+/// Error writing a chunk into an [`Upload`].
+enum UploadWriteError {
+    TooLarge(String),
+    Store(anyhow::Error),
+}
+
 impl Upload {
     /// Adds `chunk` to the upload.
-    async fn write(&mut self, store: &Arc<dyn ObjectStore>, chunk: Bytes) -> Result<()> {
-        anyhow::ensure!(
-            self.size + chunk.len() as u64 <= BLOB_MAX,
-            "a blob may be at most {BLOB_MAX} bytes"
-        );
+    async fn write(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+        chunk: Bytes,
+    ) -> std::result::Result<(), UploadWriteError> {
+        let next_size = self.size.saturating_add(chunk.len() as u64);
+        if next_size > BLOB_MAX {
+            return Err(UploadWriteError::TooLarge(format!(
+                "a blob may be at most {BLOB_MAX} bytes"
+            )));
+        }
         self.hasher.update(&chunk);
-        self.size += chunk.len() as u64;
+        self.size = next_size;
         if let Sink::Buffer(buffer) = &mut self.sink {
             if buffer.len() + chunk.len() <= BUFFER_MAX {
                 buffer.extend_from_slice(&chunk);
@@ -602,7 +650,8 @@ impl Upload {
             let upload = store
                 .put_multipart(&self.path)
                 .await
-                .with_context(|| format!("start {}", self.path))?;
+                .with_context(|| format!("start {}", self.path))
+                .map_err(UploadWriteError::Store)?;
             let mut writer = WriteMultipart::new(upload);
             writer.write(buffer);
             self.sink = Sink::Multipart(writer);
@@ -611,7 +660,8 @@ impl Upload {
             writer
                 .wait_for_capacity(PART_CONCURRENCY)
                 .await
-                .with_context(|| format!("write {}", self.path))?;
+                .with_context(|| format!("write {}", self.path))
+                .map_err(UploadWriteError::Store)?;
             writer.write(&chunk);
         }
         Ok(())
@@ -674,19 +724,60 @@ impl Upload {
 /// One upload session; `None` once it is completed or cancelled.
 type Session = Arc<tokio::sync::Mutex<Option<Upload>>>;
 
-/// The upload sessions of one gateway, by id.
-#[derive(Clone, Default)]
-pub(crate) struct Uploads(Arc<Mutex<HashMap<String, Session>>>);
+/// The upload sessions of one gateway, by id, with a hard cap on concurrent sessions.
+#[derive(Clone)]
+pub(crate) struct Uploads {
+    sessions: Arc<Mutex<HashMap<String, Session>>>,
+    max_sessions: usize,
+}
+
+impl Default for Uploads {
+    fn default() -> Self {
+        Self::with_max_sessions(MAX_UPLOAD_SESSIONS)
+    }
+}
 
 impl Uploads {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn with_max_sessions(max_sessions: usize) -> Self {
+        Self {
+            sessions: Arc::default(),
+            max_sessions: max_sessions.max(1),
+        }
     }
 
-    /// Opens a session for `image`, dropping sessions older than [`UPLOAD_TTL`].
-    fn open(&self, image: &str, pusher: &str) -> (String, Session) {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Removes expired upload sessions and returns their [`Upload`] handles so any in-progress S3
+    /// multipart uploads can be aborted.
+    fn take_expired(sessions: &mut HashMap<String, Session>) -> Vec<Upload> {
+        let mut expired_ids = Vec::new();
+        let mut expired_uploads = Vec::new();
+        for (id, session) in sessions.iter() {
+            if let Ok(mut guard) = session.try_lock() {
+                let stale = guard
+                    .as_ref()
+                    .is_none_or(|upload| upload.started.elapsed() >= UPLOAD_TTL);
+                if stale {
+                    expired_ids.push(id.clone());
+                    if let Some(upload) = guard.take() {
+                        expired_uploads.push(upload);
+                    }
+                }
+            }
+        }
+        for id in expired_ids {
+            sessions.remove(&id);
+        }
+        expired_uploads
+    }
+
+    /// Opens a session for `image`, aborting expired sessions and refusing new ones past capacity.
+    async fn open(&self, image: &str, pusher: &str) -> Result<(String, Session), RegistryError> {
         let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes).expect("the system has randomness");
+        getrandom::fill(&mut bytes)
+            .map_err(|error| anyhow::anyhow!("could not generate upload session id: {error}"))?;
         let id = hex::encode(bytes);
         let upload = Upload {
             image: image.to_owned(),
@@ -698,16 +789,27 @@ impl Uploads {
             sink: Sink::Buffer(Vec::new()),
         };
         let session = Arc::new(tokio::sync::Mutex::new(Some(upload)));
-        let mut sessions = self.lock();
-        sessions.retain(|_, session| match session.try_lock() {
-            Ok(guard) => guard
-                .as_ref()
-                .is_some_and(|upload| upload.started.elapsed() < UPLOAD_TTL),
-            // In use, so not abandoned.
-            Err(_) => true,
-        });
-        sessions.insert(id.clone(), session.clone());
-        (id, session)
+        let (expired, inserted) = {
+            let mut sessions = self.lock();
+            let expired = Self::take_expired(&mut sessions);
+            if sessions.len() >= self.max_sessions {
+                (expired, false)
+            } else {
+                sessions.insert(id.clone(), session.clone());
+                (expired, true)
+            }
+        };
+        for stale in expired {
+            stale.abort().await;
+        }
+        if !inserted {
+            return Err(RegistryError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "TOOMANYREQUESTS",
+                "too many concurrent blob uploads; try again shortly",
+            ));
+        }
+        Ok((id, session))
     }
 
     fn get(&self, id: &str) -> Option<Session> {
@@ -774,17 +876,15 @@ async fn write_body(
                 error.to_string(),
             )
         })?;
-        upload.write(store, chunk).await.map_err(|error| {
-            if upload.size > BLOB_MAX {
-                RegistryError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "SIZE_INVALID",
-                    error.to_string(),
-                )
-            } else {
-                error.into()
-            }
-        })?;
+        upload
+            .write(store, chunk)
+            .await
+            .map_err(|error| match error {
+                UploadWriteError::TooLarge(message) => {
+                    RegistryError::new(StatusCode::PAYLOAD_TOO_LARGE, "SIZE_INVALID", message)
+                }
+                UploadWriteError::Store(error) => error.into(),
+            })?;
     }
     Ok(())
 }
@@ -806,16 +906,22 @@ async fn start_upload(
         }
     }
     let store = state.registry.objects();
-    let (id, session) = state.registry.uploads.open(&image.full, &pusher);
+    let (id, session) = state.registry.uploads.open(&image.full, &pusher).await?;
     if let Some(digest) = request.query.get("digest").cloned() {
-        check_digest(&digest)?;
+        if let Err(error) = check_digest(&digest) {
+            state.registry.uploads.remove(&id);
+            return Err(error);
+        }
         state.registry.uploads.remove(&id);
         let mut upload = session
             .lock()
             .await
             .take()
             .ok_or_else(|| upload_unknown(&id))?;
-        write_body(&store, &mut upload, request.body).await?;
+        if let Err(error) = write_body(&store, &mut upload, request.body).await {
+            upload.abort().await;
+            return Err(error);
+        }
         upload.complete(&store, &digest).await?;
         record_blob(state, &image, &digest).await?;
         return Ok(blob_created(&image.full, &digest));
@@ -901,7 +1007,10 @@ async fn continue_upload(
             check_digest(&digest)?;
             state.registry.uploads.remove(id);
             let mut upload = guard.take().ok_or_else(|| upload_unknown(id))?;
-            write_body(&store, &mut upload, request.body).await?;
+            if let Err(error) = write_body(&store, &mut upload, request.body).await {
+                upload.abort().await;
+                return Err(error);
+            }
             upload.complete(&store, &digest).await?;
             record_blob(state, image, &digest).await?;
             Ok(blob_created(&image.full, &digest))
@@ -945,9 +1054,11 @@ mod tests {
         let mut up = upload("a");
         up.write(&store, Bytes::from_static(b"hello "))
             .await
+            .ok()
             .expect("write");
         up.write(&store, Bytes::from_static(b"world"))
             .await
+            .ok()
             .expect("write");
         let digest = digest_of(b"hello world");
         assert_eq!(up.digest(), digest);
@@ -970,7 +1081,7 @@ mod tests {
         let chunk = Bytes::from(vec![7_u8; 3 * 1024 * 1024]);
         let mut whole = Vec::new();
         for _ in 0..4 {
-            up.write(&store, chunk.clone()).await.expect("write");
+            up.write(&store, chunk.clone()).await.ok().expect("write");
             whole.extend_from_slice(&chunk);
         }
         assert!(matches!(up.sink, Sink::Multipart(_)));
@@ -997,6 +1108,7 @@ mod tests {
         let mut up = upload("c");
         up.write(&store, Bytes::from_static(b"x"))
             .await
+            .ok()
             .expect("write");
         let wrong = digest_of(b"y");
         assert!(up.complete(&store, &wrong).await.is_err());
@@ -1059,12 +1171,34 @@ mod tests {
         assert!(manifest_facts(bad_digest, None).is_err());
     }
 
-    #[test]
-    fn sessions_are_kept_until_they_expire() {
-        let uploads = Uploads::default();
-        let (id, _) = uploads.open("acme/api", "acct_a");
-        assert!(uploads.get(&id).is_some());
-        uploads.remove(&id);
-        assert!(uploads.get(&id).is_none());
+    #[tokio::test]
+    async fn sessions_are_kept_until_they_expire_and_capped() {
+        let uploads = Uploads::with_max_sessions(2);
+        let (id1, _) = uploads.open("acme/api", "acct_a").await.expect("open 1");
+        let (id2, _) = uploads.open("acme/api", "acct_a").await.expect("open 2");
+        assert!(uploads.get(&id1).is_some());
+        assert!(uploads.get(&id2).is_some());
+        let err = uploads
+            .open("acme/api", "acct_a")
+            .await
+            .err()
+            .expect("3rd session refused");
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        uploads.remove(&id1);
+        assert!(uploads.get(&id1).is_none());
+        let (id3, _) = uploads.open("acme/api", "acct_a").await.expect("open 3");
+        assert!(uploads.get(&id3).is_some());
+    }
+
+    #[tokio::test]
+    async fn oversized_upload_returns_413_payload_too_large() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut up = upload("oversized");
+        up.size = BLOB_MAX;
+        let err = write_body(&store, &mut up, Body::from(Bytes::from_static(b"x")))
+            .await
+            .expect_err("must reject oversized chunk");
+        assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code(), "SIZE_INVALID");
     }
 }

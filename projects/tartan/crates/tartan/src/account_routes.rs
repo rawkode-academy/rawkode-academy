@@ -1,7 +1,7 @@
 //! The caller's own account: `GET /-/api/me`, its linked ATProto identity, sessions and access
 //! tokens (design D15, `oidc-accounts` D5).
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -13,7 +13,7 @@ use tartan_identity_api::{
 };
 
 use crate::ApiError;
-use crate::access::{Principal, RequestPrincipal};
+use crate::access::{AuthenticatedPrincipal, OptionalPrincipal, Principal};
 use crate::gateway::GatewayState;
 
 /// The account routes, relative to `/-/api`.
@@ -28,16 +28,12 @@ pub(crate) fn routes() -> Router<GatewayState> {
         .route("/tokens/{id}", delete(revoke_token))
 }
 
-fn principal(caller: &RequestPrincipal) -> Result<&Principal, ApiError> {
-    caller.0.as_ref().ok_or(ApiError::Unauthorized)
-}
-
 async fn me(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    OptionalPrincipal(caller): OptionalPrincipal,
 ) -> Result<Json<Value>, ApiError> {
     let dev_identity = state.access.config.resolver.mode().is_development();
-    let Some(principal) = caller.0 else {
+    let Some(principal) = caller else {
         return Ok(Json(
             json!({"anonymous": true, "dev_identity": dev_identity}),
         ));
@@ -72,9 +68,8 @@ async fn me(
 
 async fn list_sessions(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = principal(&caller)?;
     let current = principal.session_id().unwrap_or_default();
     let sessions = identity_handle(&state.client)?
         .send(ListSessions {
@@ -112,29 +107,27 @@ async fn end(
 
 async fn end_current_session(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
 ) -> Result<StatusCode, ApiError> {
-    let principal = principal(&caller)?;
     let id = principal
         .session_id()
         .ok_or_else(|| ApiError::Forbidden("an access token has no session".to_owned()))?
         .to_owned();
-    end(&state, principal, &id).await
+    end(&state, &principal, &id).await
 }
 
 async fn end_session(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    end(&state, principal(&caller)?, &id).await
+    end(&state, &principal, &id).await
 }
 
 async fn list_tokens(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
 ) -> Result<Json<Vec<TokenInfo>>, ApiError> {
-    let principal = principal(&caller)?;
     Ok(Json(
         identity_handle(&state.client)?
             .send(ListTokens {
@@ -156,15 +149,14 @@ fn refused(refusal: TokenRefusal) -> ApiError {
 
 async fn create_token(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Json(request): Json<TokenRequest>,
 ) -> Result<(StatusCode, Json<NewToken>), ApiError> {
-    let principal = principal(&caller)?;
     let session_id = principal
         .session_id()
         .ok_or_else(|| ApiError::Forbidden("tokens never create tokens".to_owned()))?;
     if let Some(grant) = &request.tool_grant {
-        crate::extension_routes::validate_grant(&state, principal, &request, grant).await?;
+        crate::extension_routes::validate_grant(&state, &principal, &request, grant).await?;
     }
     let created = identity_handle(&state.client)?
         .send(CreateToken {
@@ -178,10 +170,9 @@ async fn create_token(
 
 async fn revoke_token(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let principal = principal(&caller)?;
     identity_handle(&state.client)?
         .send(RevokeToken {
             by: principal.account.clone(),
@@ -197,9 +188,8 @@ async fn revoke_token(
 /// may: an access token must not change who its account is.
 async fn unlink_atproto(
     State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
 ) -> Result<StatusCode, ApiError> {
-    let principal = principal(&caller)?;
     if principal.session_id().is_none() {
         return Err(ApiError::Forbidden(
             "only a browser or CLI session may unlink an identity".to_owned(),

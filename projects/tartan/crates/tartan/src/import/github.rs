@@ -3,9 +3,12 @@
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::Value;
+
+use crate::gateway::HttpClientFactory;
 
 /// GitHub's REST API, unless `TARTAN_GITHUB_API_URL` names another (a GitHub Enterprise
 /// server's `https://<host>/api/v3`, or a test's fake).
@@ -15,6 +18,10 @@ pub(crate) const DEFAULT_API: &str = "https://api.github.com";
 const PER_PAGE: usize = 100;
 /// The most pages read of one listing, so a runaway listing ends.
 const MAX_PAGES: usize = 2000;
+/// Maximum JSON response body read from a single GitHub API request (8 MiB).
+const MAX_API_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum error response body read from a failed GitHub API request (64 KiB).
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// A GitHub repository, as the import needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +93,7 @@ impl Pages<'_> {
     }
 
     /// Keep an empty page of pull requests distinct from the end of the listing.
+    #[cfg(test)]
     pub(crate) async fn next_issues(&mut self) -> Result<Option<Vec<Value>>, GitHubError> {
         let Some(mut issues) = self.page().await? else {
             return Ok(None);
@@ -98,11 +106,8 @@ impl Pages<'_> {
 impl GitHub {
     /// The API at `api`, called with `token` when there is one.
     pub(crate) fn new(api: &str, token: Option<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .user_agent("tartan-import")
-            .build()
-            .unwrap_or_default();
+        let http = HttpClientFactory::api("tartan-import", Duration::from_secs(60))
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             api: api.trim_end_matches('/').to_owned(),
             token: token.filter(|token| !token.trim().is_empty()),
@@ -176,11 +181,14 @@ impl GitHub {
         let (remaining, reset) = (header("x-ratelimit-remaining"), header("x-ratelimit-reset"));
         let next = header("link").and_then(|link| next_link(&link));
         match status.as_u16() {
-            200..=299 => response
-                .json()
-                .await
-                .map(|value| (value, next))
-                .map_err(|error| GitHubError::Other(error.without_url().to_string())),
+            200..=299 => {
+                let bytes = HttpClientFactory::read_capped_bytes(response, MAX_API_BODY_BYTES)
+                    .await
+                    .map_err(GitHubError::Other)?;
+                serde_json::from_slice(&bytes)
+                    .map(|value| (value, next))
+                    .map_err(|error| GitHubError::Other(error.to_string()))
+            }
             401 => Err(GitHubError::BadToken),
             404 => Err(GitHubError::NotFound(what.to_owned())),
             403 | 429 if remaining.as_deref() == Some("0") || status.as_u16() == 429 => {
@@ -191,7 +199,10 @@ impl GitHub {
                 Err(GitHubError::RateLimited(until))
             }
             _ => {
-                let body = response.text().await.unwrap_or_default();
+                let body = HttpClientFactory::read_capped_bytes(response, MAX_ERROR_BODY_BYTES)
+                    .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
                 let message = serde_json::from_str::<Value>(&body)
                     .ok()
                     .and_then(|value| value["message"].as_str().map(str::to_owned))
@@ -246,6 +257,7 @@ impl GitHub {
     }
 
     /// All issues, open and closed, oldest first.
+    #[cfg(test)]
     pub(crate) fn issues<'a>(&'a self, repository: &'a str) -> Pages<'a> {
         self.pages(
             &format!("/repos/{repository}/issues?state=all&sort=created&direction=asc"),
@@ -318,6 +330,62 @@ impl GitHub {
             .buffered(4)
             .try_collect()
             .await
+    }
+}
+
+#[async_trait]
+impl super::ImportProvider for GitHub {
+    fn kind(&self) -> &'static str {
+        "github"
+    }
+
+    async fn repo(&self, repository: &str) -> Result<RepoMeta, GitHubError> {
+        GitHub::repo(self, repository).await
+    }
+
+    fn remote(&self, meta: &RepoMeta) -> Result<super::git::Remote, GitHubError> {
+        GitHub::remote(self, meta)
+    }
+
+    async fn labels(&self, repository: &str) -> Result<Vec<String>, GitHubError> {
+        GitHub::labels(self, repository).await
+    }
+
+    async fn selected_issues(
+        &self,
+        repository: &str,
+        numbers: Vec<u32>,
+    ) -> Result<Vec<Value>, GitHubError> {
+        GitHub::selected_issues(self, repository, numbers).await
+    }
+
+    async fn issues_page(
+        &self,
+        repository: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>), GitHubError> {
+        let url = match cursor {
+            Some(url) => url.to_owned(),
+            None => format!(
+                "{}/repos/{repository}/issues?state=all&sort=created&direction=asc&per_page={PER_PAGE}",
+                self.api
+            ),
+        };
+        let (listed, next) = self.fetch(&url, repository).await?;
+        let Value::Array(mut listed) = listed else {
+            return Err(GitHubError::Other(format!("{repository}: not a list")));
+        };
+        listed.retain(|issue| issue.get("pull_request").is_none());
+        let next = next.filter(|url| url.starts_with(&format!("{}/", self.api)));
+        Ok((listed, next))
+    }
+
+    async fn comments_for(
+        &self,
+        repository: &str,
+        issues: &[Value],
+    ) -> Result<Vec<Vec<Value>>, GitHubError> {
+        GitHub::comments_for(self, repository, issues).await
     }
 }
 

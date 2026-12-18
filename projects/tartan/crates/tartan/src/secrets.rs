@@ -149,9 +149,11 @@ impl ObjectSecrets {
         let cipher = match key.map(str::trim).filter(|k| !k.is_empty()) {
             None => None,
             Some(key) => {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(key)
-                    .with_context(|| format!("{KEY_VARIABLE} is not base64"))?;
+                let bytes = Zeroizing::new(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(key)
+                        .with_context(|| format!("{KEY_VARIABLE} is not base64"))?,
+                );
                 if bytes.len() != 32 {
                     bail!(
                         "{KEY_VARIABLE} must be 32 bytes, base64; it is {}",
@@ -196,7 +198,10 @@ impl ObjectSecrets {
 
     fn open(&self, name: &str, stored: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         match (stored.strip_prefix(SEALED), &self.cipher) {
-            (None, _) => Ok(Zeroizing::new(stored.to_vec())),
+            (None, None) => Ok(Zeroizing::new(stored.to_vec())),
+            (None, Some(_)) => bail!(
+                "{name} is unsealed, but {KEY_VARIABLE} is configured; refusing plaintext secret"
+            ),
             (Some(_), None) => bail!("{name} is sealed, and {KEY_VARIABLE} is not set"),
             (Some(rest), Some(cipher)) => {
                 if rest.len() < NONCE {
@@ -327,5 +332,33 @@ mod tests {
         for name in ["", "../x", "a//b", "a/./b", "a b", "a.b"] {
             assert!(ObjectSecrets::path(name).is_err(), "{name:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn refuses_plaintext_downgrade_when_sealing_is_configured() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        objects
+            .put(
+                &Path::from("secrets/mirrors/r/injected"),
+                PutPayload::from_static(b"-----BEGIN OPENSSH PRIVATE KEY-----"),
+            )
+            .await
+            .expect("put plaintext");
+        let sealed = ObjectSecrets::new(objects.clone(), Some(KEY)).expect("key");
+        let err = sealed
+            .get("mirrors/r/injected")
+            .await
+            .expect_err("must reject plaintext secret when key is configured");
+        assert!(err.to_string().contains("unsealed"), "{err}");
+
+        // Without a key (development mode), unsealed blobs still open.
+        let unsealed = ObjectSecrets::new(objects, None).expect("no key");
+        assert!(
+            unsealed
+                .get("mirrors/r/injected")
+                .await
+                .expect("unsealed get")
+                .is_some()
+        );
     }
 }

@@ -328,6 +328,18 @@ impl RegistryError {
         }
     }
 
+    /// The HTTP status code this error produces.
+    #[cfg(test)]
+    pub(crate) fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The OCI error code string.
+    #[cfg(test)]
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
     /// 401, asking the client for a credential.
     pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
         Self {

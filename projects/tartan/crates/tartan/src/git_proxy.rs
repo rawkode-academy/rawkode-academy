@@ -25,7 +25,7 @@ use tartan_forge::{NodePath, git_host_forwarding_token, git_host_url};
 use tartan_identity_api::{CLI_SESSION_PREFIX, TOKEN_PREFIX};
 
 use crate::access::PrincipalKind;
-use crate::gateway::GatewayState;
+use crate::gateway::{GatewayState, HttpClientFactory};
 use crate::tree_routes::repos_cover;
 
 /// Request headers forwarded to the Git host.
@@ -78,8 +78,8 @@ fn parse(uri_path: &str) -> Option<(NodePath, &str)> {
 
 fn http() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    // No timeout: a push of a large repository may take as long as it takes.
-    CLIENT.get_or_init(reqwest::Client::new)
+    // Connect timeout and redirect suppression; no overall timeout so large pushes finish.
+    CLIENT.get_or_init(HttpClientFactory::proxy)
 }
 
 fn not_found() -> Response {
@@ -228,27 +228,32 @@ pub(crate) async fn git_smart_http(
         Ok(account) => account,
         Err(response) => return *response,
     };
+    let mut trusted_forwarder = false;
     if account.is_none() {
-        match crate::tree_routes::is_private(&state, &repo).await {
-            Ok(true) => {
-                // The host also accepts anonymous reads. Only pass through its
-                // configured credential, never an arbitrary Authorization header.
-                let trusted = match (
-                    presented_secret(request.headers()),
-                    git_host_forwarding_token(),
-                ) {
-                    (Some(secret), Ok(Some(token))) => {
-                        !token.is_empty()
-                            && crate::auth::constant_time_eq(secret.as_bytes(), token.as_bytes())
-                    }
-                    _ => false,
-                };
-                if !trusted {
+        // Only the configured Git host forwarding token may pass through without a Tartan
+        // principal; never forward arbitrary client `Authorization` headers to walgit.
+        trusted_forwarder = match (
+            presented_secret(request.headers()),
+            git_host_forwarding_token(),
+        ) {
+            (Some(secret), Ok(Some(token))) => {
+                !token.is_empty()
+                    && crate::auth::constant_time_eq(secret.as_bytes(), token.as_bytes())
+            }
+            _ => false,
+        };
+        if push {
+            if !trusted_forwarder {
+                return challenge("sign in to push to this repository");
+            }
+        } else {
+            match crate::tree_routes::is_private(&state, &repo).await {
+                Ok(true) if !trusted_forwarder => {
                     return challenge("sign in to access this repository");
                 }
+                Ok(_) => {}
+                Err(error) => return error.into_response(),
             }
-            Ok(false) => {}
-            Err(error) => return error.into_response(),
         }
     }
     let Some((owner, name)) = repo.git_location.as_deref().and_then(|l| l.split_once('/')) else {
@@ -268,6 +273,9 @@ pub(crate) async fn git_smart_http(
     let (parts, body) = request.into_parts();
     let mut forwarded = reqwest::header::HeaderMap::new();
     for name in REQUEST_HEADERS {
+        if name == header::AUTHORIZATION && !trusted_forwarder {
+            continue;
+        }
         for value in parts.headers.get_all(&name) {
             forwarded.append(name.clone(), value.clone());
         }

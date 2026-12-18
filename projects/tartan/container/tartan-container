@@ -100,35 +100,88 @@ all)
 	walgit_env
 	forge_env
 
+	tartan_pid=""
+	mcp_pid=""
+	walgit_pid=""
 	pids=()
 	signalled=""
+
+	wait_for_exit() {
+		local pid="$1"
+		local timeout_s="$2"
+		local deadline=$((SECONDS + timeout_s))
+		while kill -0 "$pid" 2>/dev/null; do
+			if ((SECONDS >= deadline)); then
+				kill -KILL "$pid" 2>/dev/null || true
+				break
+			fi
+			sleep 0.2
+		done
+		wait "$pid" 2>/dev/null || true
+	}
+
+	# Ordered graceful shutdown: stop the HTTP gateway first so in-flight requests drain while
+	# MCP and walgit remain available, then stop MCP, then stop walgit-server last.
 	stop() {
 		trap - TERM INT
-		kill -TERM "${pids[@]}" 2>/dev/null || true
+		if [[ -n "$tartan_pid" ]]; then
+			kill -TERM "$tartan_pid" 2>/dev/null || true
+			wait_for_exit "$tartan_pid" 25
+		fi
+		if [[ -n "$mcp_pid" ]]; then
+			kill -TERM "$mcp_pid" 2>/dev/null || true
+			wait_for_exit "$mcp_pid" 10
+		fi
+		if [[ -n "$walgit_pid" ]]; then
+			kill -TERM "$walgit_pid" 2>/dev/null || true
+			wait_for_exit "$walgit_pid" 15
+		fi
 	}
 	trap 'signalled=1; stop' TERM INT
 
 	# The MCP process has no need for storage, identity, Git host or engine secrets.
 	# The gateway proxies /mcp and the adapter calls back over loopback.
-	if [[ -n "${TARTAN_MCP_REDIRECT_URI:-}" ]]; then
+	if [[ -n "${TARTAN_MCP_REDIRECT_URI:-}" && -x /usr/local/bin/node && -f /usr/share/tartan/mcp/server.js ]]; then
 		mcp_env=("TARTAN_ORIGIN=${TARTAN_PUBLIC_URL:?}" "TARTAN_GATEWAY=http://127.0.0.1:8080")
 		if [[ -n "${TARTAN_MCP_REPO:-}" ]]; then
 			mcp_env+=("TARTAN_REPO=$TARTAN_MCP_REPO")
 		fi
 		env -i "${mcp_env[@]}" /usr/local/bin/node /usr/share/tartan/mcp/server.js &
-		pids+=($!)
+		mcp_pid=$!
+		pids+=("$mcp_pid")
 	fi
-	walgit-server &
-	pids+=($!)
-	tartan &
-	pids+=($!)
 
-	# Whichever stops first stops the other, and the container exits with its status so an
-	# orchestrator restarts the pair; a signal stops both and exits cleanly once they have.
+	# Isolate walgit-server's environment so gateway/engine/identity secrets (RIVET_TOKEN,
+	# TARTAN_SECRETS_KEY, OIDC secrets, OAuth keys) are never exposed to it.
+	walgit_clean_env=(
+		"PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}"
+		"HOME=${HOME:-/var/lib/tartan}"
+		"TARTAN_GIT_HOST_TOKEN=$TARTAN_GIT_HOST_TOKEN"
+		"TARTAN_S3_ACCESS_KEY=$TARTAN_S3_ACCESS_KEY"
+		"TARTAN_S3_SECRET_KEY=$TARTAN_S3_SECRET_KEY"
+	)
+	for var in RUST_LOG SSL_CERT_FILE SSL_CERT_DIR WALGIT_CONFIG; do
+		if [[ -n "${!var:-}" ]]; then
+			walgit_clean_env+=("$var=${!var}")
+		fi
+	done
+	while IFS= read -r var; do
+		walgit_clean_env+=("$var=${!var}")
+	done < <(compgen -e | grep '^WALGIT__' || true)
+
+	env -i "${walgit_clean_env[@]}" walgit-server &
+	walgit_pid=$!
+	pids+=("$walgit_pid")
+
+	tartan &
+	tartan_pid=$!
+	pids+=("$tartan_pid")
+
+	# Whichever stops first stops the others in graceful order, and the container exits with its
+	# status so an orchestrator restarts the pair; a signal stops all cleanly and exits 0.
 	status=0
 	wait -n "${pids[@]}" || status=$?
 	stop
-	wait "${pids[@]}" 2>/dev/null || true
 	[[ -n "$signalled" ]] && status=0
 	exit "$status"
 	;;
