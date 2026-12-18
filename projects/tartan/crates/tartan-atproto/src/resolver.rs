@@ -119,6 +119,61 @@ impl ResolverConfig {
     }
 }
 
+/// Abstraction over DID and handle resolution with verification.
+///
+/// Implemented by [`VerifyingResolver`]; tests can substitute an in-memory resolver
+/// without hitting PLC, DNS, or HTTP.
+pub trait DidResolver: Send + Sync {
+    /// The identity mode (`Production` or `Development`).
+    fn mode(&self) -> Mode;
+
+    /// Resolves `did`, verifying the evidence.
+    fn resolve_did(
+        &self,
+        did: &Did,
+    ) -> impl std::future::Future<Output = Result<Resolved, ResolveError>> + Send;
+
+    /// Resolves `handle` to a DID (one direction).
+    fn resolve_handle(
+        &self,
+        handle: &Handle,
+    ) -> impl std::future::Future<Output = HandleResolution> + Send;
+
+    /// Checks the handle a resolved identity claims, in both directions.
+    fn verify_handle(
+        &self,
+        identity: &AtprotoIdentity,
+    ) -> impl std::future::Future<Output = HandleVerdict> + Send;
+
+    /// Resolves a handle to a DID and requires the DID's document to claim the handle back.
+    fn resolve_verified_handle(
+        &self,
+        handle: &Handle,
+    ) -> impl std::future::Future<Output = Result<Did, ResolveError>> + Send;
+}
+
+impl DidResolver for VerifyingResolver {
+    fn mode(&self) -> Mode {
+        VerifyingResolver::mode(self)
+    }
+
+    async fn resolve_did(&self, did: &Did) -> Result<Resolved, ResolveError> {
+        VerifyingResolver::resolve_did(self, did).await
+    }
+
+    async fn resolve_handle(&self, handle: &Handle) -> HandleResolution {
+        VerifyingResolver::resolve_handle(self, handle).await
+    }
+
+    async fn verify_handle(&self, identity: &AtprotoIdentity) -> HandleVerdict {
+        VerifyingResolver::verify_handle(self, identity).await
+    }
+
+    async fn resolve_verified_handle(&self, handle: &Handle) -> Result<Did, ResolveError> {
+        VerifyingResolver::resolve_verified_handle(self, handle).await
+    }
+}
+
 /// The verifying identity resolver.
 #[derive(Clone)]
 pub struct VerifyingResolver {
@@ -370,7 +425,14 @@ impl IdentityResolver for VerifyingResolver {
                 None,
             )
         })?;
-        let body = serde_json::to_vec(&document_json(&identity)).unwrap_or_default();
+        let body = serde_json::to_vec(&document_json(&identity)).map_err(|error| {
+            IdentityError::new(
+                IdentityErrorKind::InvalidDoc(SmolStr::from(format!(
+                    "encoding verified DID document for {parsed}: {error}"
+                ))),
+                None,
+            )
+        })?;
         Ok(DidDocResponse {
             buffer: Bytes::from(body),
             status: reqwest::StatusCode::OK,
@@ -513,7 +575,11 @@ mod tests {
         })
         .await;
         let did_text = format!("did:web:t1.localhost%3A{}", server.addr.port());
-        holder.lock().expect("document")["id"] = serde_json::json!(did_text);
+        {
+            let mut doc = holder.lock().expect("document");
+            doc["id"] = serde_json::json!(did_text);
+            doc["verificationMethod"][0]["controller"] = serde_json::json!(did_text);
+        }
         let fetch = FetchClient::new(FetchConfig::new(Mode::Development)).expect("client");
         let resolver = VerifyingResolver::new(
             fetch,

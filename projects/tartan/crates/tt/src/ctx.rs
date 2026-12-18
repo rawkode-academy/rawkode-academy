@@ -14,7 +14,7 @@ use tartan_atproto::Mode;
 use tartan_atproto::fetch::{FetchClient, FetchConfig};
 use tartan_atproto::resolver::{ResolverConfig, VerifyingResolver};
 
-use crate::credentials::Store;
+use crate::credentials::{CredentialStore, Store};
 use crate::paths::Dirs;
 
 /// The development network, under `TARTAN_DEV_IDENTITY=1`.
@@ -52,6 +52,11 @@ impl Ctx {
             dirs,
             store,
         })
+    }
+
+    /// Credential storage interface.
+    pub fn credentials(&self) -> &dyn CredentialStore {
+        &self.store
     }
 
     /// A fetch-safe client with `timeout` and an optional connect timeout.

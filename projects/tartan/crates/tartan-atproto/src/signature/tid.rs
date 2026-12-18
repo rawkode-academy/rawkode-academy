@@ -5,9 +5,12 @@
 //! then a 10-bit clock identifier.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+const MAX_MICROS: u64 = (1 << 53) - 1;
+static LAST_MICROS: AtomicU64 = AtomicU64::new(0);
 
 /// A syntactically valid TID.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -44,12 +47,26 @@ impl Tid {
         Tid(String::from_utf8_lossy(&out).into_owned())
     }
 
-    /// A TID for now, with a random clock identifier.
+    /// A strictly monotonic TID for now, with a random clock identifier.
+    ///
+    /// If the wall clock has not advanced since the previous call (or moved backward), the
+    /// microsecond timestamp is incremented by 1 so successive calls always sort strictly after
+    /// earlier ones, even across threads.
     pub fn now() -> Self {
-        let micros = SystemTime::now()
+        let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
+            .map(|d| (d.as_micros() as u64).min(MAX_MICROS))
             .unwrap_or_default();
+        let mut micros = wall;
+        let _ = LAST_MICROS.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            let next = if wall > last {
+                wall
+            } else {
+                last.saturating_add(1).min(MAX_MICROS)
+            };
+            micros = next;
+            Some(next)
+        });
         let mut clock = [0u8; 2];
         // A failure leaves clock id 0, which is still a valid TID.
         let _ = getrandom::fill(&mut clock);
@@ -98,6 +115,16 @@ mod tests {
     fn now_is_valid() {
         let tid = Tid::now();
         assert!(Tid::parse(tid.as_str()).is_ok());
+    }
+
+    #[test]
+    fn now_is_strictly_monotonic() {
+        let mut prev = Tid::now();
+        for _ in 0..1000 {
+            let next = Tid::now();
+            assert!(next > prev, "{next} must sort after {prev}");
+            prev = next;
+        }
     }
 
     #[test]

@@ -234,7 +234,7 @@ async fn tt_against_a_forge() {
     let uri = first.signed_commit("withdrawn");
     let output = first
         .login(
-            &["sign", "revoke", &uri, "--no-open"],
+            &["signature", "revoke", &uri, "--no-open"],
             vec![Answer::Follow { extra: "" }],
         )
         .await;
@@ -287,7 +287,7 @@ async fn tt_against_a_forge() {
     let uri = first.signed_commit("re-proved");
     let output = ci
         .login(
-            &["sign", "revoke", &uri, "--no-open"],
+            &["signature", "revoke", &uri, "--no-open"],
             vec![Answer::Follow { extra: "" }],
         )
         .await;
@@ -303,7 +303,7 @@ async fn tt_against_a_forge() {
     tartan::settings::parse_keyset(&String::from_utf8_lossy(&keygen.stdout))
         .expect("the forge accepts the generated JWKS");
 
-    // Signing consent cancelled: the CLI session is kept, tt names `tt sign --login`.
+    // Signing consent cancelled: the CLI session is kept, tt names `tt login --signing`.
     let cancelled = Machine::new(&tt, &forge);
     let output = cancelled
         .login(
@@ -320,7 +320,7 @@ async fn tt_against_a_forge() {
         .await;
     assert!(!output.status.success(), "{}", text(&output));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("tt sign --login"),
+        String::from_utf8_lossy(&output.stderr).contains("tt login --signing"),
         "{}",
         text(&output)
     );

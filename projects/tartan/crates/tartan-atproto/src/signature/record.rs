@@ -139,10 +139,16 @@ impl SignatureRecord {
         }
     }
 
+    /// Encodes the record as DAG-CBOR, `$type` included.
+    pub fn try_to_dag_cbor(&self) -> Result<Vec<u8>, crate::ipld::IpldError> {
+        serde_ipld_dagcbor::to_vec(&Encoded(self))
+            .map_err(|error| crate::ipld::IpldError::Encode(error.to_string()))
+    }
+
     /// The record's DAG-CBOR encoding, `$type` included.
     pub fn to_dag_cbor(&self) -> Vec<u8> {
-        // Encoding a map of strings and bytes into a Vec cannot fail.
-        serde_ipld_dagcbor::to_vec(&Encoded(self)).unwrap_or_default()
+        self.try_to_dag_cbor()
+            .expect("SignatureRecord DAG-CBOR encoding is infallible")
     }
 
     /// The record's CID: CIDv1, dag-cbor, sha2-256 of [`Self::to_dag_cbor`].

@@ -8,6 +8,7 @@
 //! a browser: Git shows its standard error only when signing fails.
 
 use std::io::Read as _;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use tartan_atproto::Mode;
@@ -27,9 +28,13 @@ use crate::state;
 /// The largest payload `tt` signs.
 pub const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
+/// Minimum timeout granted to a 401 refresh-and-retry write so an expired token never starves
+/// the retry down to zero.
+const MIN_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The message for a repository not set up for `tt` as its x509 program.
 pub const FORMAT_MESSAGE: &str =
-    "tt is Git's x509 program; set gpg.format=x509 (run `tt sign --setup`)";
+    "tt is Git's x509 program; set gpg.format=x509 (run `tt git setup`)";
 
 /// Reads standard input to its end, keeping at most [`MAX_PAYLOAD`] bytes. `None` when it was
 /// longer.
@@ -68,26 +73,30 @@ pub fn choose_account(ctx: &Ctx, config: &Config, key: &str) -> Result<String> {
     match (dids.next(), dids.next()) {
         (Some(only), None) => Ok(only.clone()),
         (None, _) => bail!(
-            "no signing session — run `tt sign --login` (and `tt sign --setup` to set \
+            "no signing session — run `tt login --signing` (and `tt git setup` to set \
              user.signingKey)"
         ),
         (Some(_), Some(_)) => bail!(
             "several signing sessions and no default signing DID; set user.signingKey to the DID \
-             to sign as (`tt sign --setup --did <DID>`)"
+             to sign as (`tt git setup --did <DID>`)"
         ),
     }
 }
 
-/// Git's sign call: returns the process exit code.
+/// Git's (or Jujutsu's) sign call: returns the process exit code.
 pub async fn git_sign(ctx: &Ctx, status_fd: i32, key: &str) -> i32 {
     let status = StatusWriter::new(status_fd);
     let payload = read_payload();
-    match crate::git::config_get("gpg.format") {
-        Ok(Some(format)) if format == "x509" => {}
-        _ => {
-            eprintln!("{FORMAT_MESSAGE}");
-            state::record_failure(&ctx.dirs, None, FORMAT_MESSAGE);
-            return 1;
+    // Only enforce gpg.format=x509 when invoked by Git; standalone gpgsm callers such as Jujutsu
+    // (`jj` with `signing.backend = "gpgsm"`) do not use Git's gpg.format setting.
+    if crate::git::invoked_by_git() {
+        match crate::git::config_get("gpg.format") {
+            Ok(Some(format)) if format.eq_ignore_ascii_case("x509") => {}
+            _ => {
+                eprintln!("{FORMAT_MESSAGE}");
+                state::record_failure(&ctx.dirs, None, FORMAT_MESSAGE);
+                return 1;
+            }
         }
     }
     let Some(payload) = payload else {
@@ -99,12 +108,16 @@ pub async fn git_sign(ctx: &Ctx, status_fd: i32, key: &str) -> i32 {
             print!("{}", signed.block.write());
             use std::io::Write as _;
             let _ = std::io::stdout().flush();
-            status.line("BEGIN_SIGNING");
-            status.line(&format!(
-                "SIG_CREATED D 0 8 00 {} {}",
-                signed.created_unix,
-                signed.block.uri()
-            ));
+            if !status.line("BEGIN_SIGNING")
+                || !status.line(&format!(
+                    "SIG_CREATED D 0 8 00 {} {}",
+                    signed.created_unix,
+                    signed.block.uri()
+                ))
+            {
+                state::record_failure(&ctx.dirs, None, "failed to write status lines to status-fd");
+                return 1;
+            }
             if let Some(note) = signed.queued {
                 state::record_failure(&ctx.dirs, Some(signed.block.did.as_str()), &note);
             } else {
@@ -136,7 +149,7 @@ pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
     let config = Config::load(&ctx.dirs.config)?;
     let did = choose_account(ctx, &config, key)?;
     let session = SigningSession::load(ctx, &did)?.ok_or_else(|| {
-        anyhow!("no signing session for {did} — run `tt sign --login --handle <handle or DID>`")
+        anyhow!("no signing session for {did} — run `tt login --signing --handle <handle or DID>`")
     })?;
 
     let salt = Salt::generate().map_err(|_| anyhow!("the operating system's RNG failed"))?;
@@ -180,38 +193,22 @@ pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
         });
     }
 
-    let session = match oauth::fresh_session(ctx, session).await {
-        Ok(session) => session,
-        Err(RefreshFailure::Authorization(message)) => bail!("{message}"),
-        Err(RefreshFailure::Transient(message)) => {
-            let _ = queue.back_off(&message);
-            let note = format!("the record for {} was queued: {message}", block.uri());
-            return queue_or_fail(&queue, &entry, offline, note).map(|queued| Signed {
-                block,
-                created_unix,
-                queued: Some(queued),
-            });
-        }
-    };
-    let resolver = ctx.resolver()?;
-    let create = Create {
-        rkey: entry.rkey.clone(),
-        value: entry.record.clone(),
-    };
-    let mut session = session;
-    let mut outcome = pds::apply_writes(
-        &resolver,
-        &mut session,
-        std::slice::from_ref(&create),
-        WRITE_TIMEOUT,
-    )
-    .await;
-    if let WriteOutcome::Unauthorized(_) = outcome {
-        // The access token was refused before its stated expiry: refresh once and retry.
-        session = match oauth::force_refresh(ctx, session).await {
-            Ok(session) => session,
-            Err(RefreshFailure::Authorization(message)) => bail!("{message}"),
-            Err(RefreshFailure::Transient(message)) => {
+    let session =
+        match tokio::time::timeout(WRITE_TIMEOUT, oauth::fresh_session(ctx, session)).await {
+            Ok(Ok(session)) => session,
+            Ok(Err(RefreshFailure::Authorization(message))) => bail!("{message}"),
+            Ok(Err(RefreshFailure::Transient(message))) => {
+                let _ = queue.back_off(&message);
+                let note = format!("the record for {} was queued: {message}", block.uri());
+                return queue_or_fail(&queue, &entry, offline, note).map(|queued| Signed {
+                    block,
+                    created_unix,
+                    queued: Some(queued),
+                });
+            }
+            Err(_) => {
+                let message =
+                    format!("refreshing the signing session timed out after {WRITE_TIMEOUT:?}");
                 let _ = queue.back_off(&message);
                 let note = format!("the record for {} was queued: {message}", block.uri());
                 return queue_or_fail(&queue, &entry, offline, note).map(|queued| Signed {
@@ -221,16 +218,62 @@ pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
                 });
             }
         };
-        let remaining = WRITE_TIMEOUT.saturating_sub(started.elapsed());
+    let resolver = ctx.resolver()?;
+    let create = Create {
+        rkey: entry.rkey.clone(),
+        value: entry.record.clone(),
+    };
+    let mut session = session;
+    let initial_timeout = WRITE_TIMEOUT
+        .saturating_sub(started.elapsed())
+        .max(MIN_RETRY_TIMEOUT);
+    let mut outcome = pds::apply_writes(
+        &resolver,
+        &mut session,
+        std::slice::from_ref(&create),
+        initial_timeout,
+    )
+    .await;
+    if let WriteOutcome::Unauthorized(_) = outcome {
+        // The access token was refused before its stated expiry: refresh once and retry with
+        // its own bounded timeout so a slow initial attempt cannot starve the retry to zero.
+        session =
+            match tokio::time::timeout(WRITE_TIMEOUT, oauth::force_refresh(ctx, session)).await {
+                Ok(Ok(session)) => session,
+                Ok(Err(RefreshFailure::Authorization(message))) => bail!("{message}"),
+                Ok(Err(RefreshFailure::Transient(message))) => {
+                    let _ = queue.back_off(&message);
+                    let note = format!("the record for {} was queued: {message}", block.uri());
+                    return queue_or_fail(&queue, &entry, offline, note).map(|queued| Signed {
+                        block,
+                        created_unix,
+                        queued: Some(queued),
+                    });
+                }
+                Err(_) => {
+                    let message =
+                        format!("refreshing the signing session timed out after {WRITE_TIMEOUT:?}");
+                    let _ = queue.back_off(&message);
+                    let note = format!("the record for {} was queued: {message}", block.uri());
+                    return queue_or_fail(&queue, &entry, offline, note).map(|queued| Signed {
+                        block,
+                        created_unix,
+                        queued: Some(queued),
+                    });
+                }
+            };
+        let retry_timeout = WRITE_TIMEOUT
+            .saturating_sub(started.elapsed())
+            .max(MIN_RETRY_TIMEOUT);
         outcome = pds::apply_writes(
             &resolver,
             &mut session,
             std::slice::from_ref(&create),
-            remaining,
+            retry_timeout,
         )
         .await;
     }
-    let _ = session.save(ctx);
+    let _ = session.save_if_unchanged(ctx);
     let queued = match outcome {
         WriteOutcome::Written(results) => {
             let expected = (block.uri(), entry.cid.clone());
@@ -264,7 +307,7 @@ pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
             block.uri()
         )),
         WriteOutcome::Unauthorized(reason) => {
-            bail!("{reason}; the signing session was refused — run `tt sign --login`")
+            bail!("{reason}; the signing session was refused — run `tt login --signing`")
         }
         WriteOutcome::Refused(reason) => bail!("the PDS refused the signature record: {reason}"),
     };

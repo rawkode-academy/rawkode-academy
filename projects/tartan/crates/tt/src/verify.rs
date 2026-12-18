@@ -62,10 +62,15 @@ enum Verdict {
     Unsupported,
 }
 
-/// Git's verify call: returns the exit code.
+/// Git's (or Jujutsu's) verify call: returns the exit code.
 pub async fn git_verify(ctx: &Ctx, status_fd: i32, file: &str) -> i32 {
     let status = StatusWriter::new(status_fd);
-    let payload = read_payload().unwrap_or_default();
+    let Some(payload) = read_payload() else {
+        status.line("NEWSIG");
+        status.line(&errsig("tartan"));
+        eprintln!("tt: the payload is larger than 16 MiB; tt does not verify it");
+        return 1;
+    };
     let signature = match std::fs::read(file) {
         Ok(signature) => signature,
         Err(error) => {
@@ -86,10 +91,8 @@ pub async fn git_verify(ctx: &Ctx, status_fd: i32, file: &str) -> i32 {
                 eprintln!("tt: the signature names values that cannot be shown safely");
                 return 1;
             }
-            status.line(&format!(
-                "GOODSIG {} {} ({})",
-                proved.did, proved.name, proved.did
-            ));
+            let shown = display_signer(&proved.did, &proved.name);
+            status.line(&format!("GOODSIG {} {shown}", proved.did));
             let date = jacquard_common::deps::chrono::DateTime::from_timestamp(proved.rev_time, 0)
                 .map(|time| time.format("%Y-%m-%d").to_string())
                 .unwrap_or_else(|| "1970-01-01".to_owned());
@@ -105,11 +108,6 @@ pub async fn git_verify(ctx: &Ctx, status_fd: i32, file: &str) -> i32 {
             let since = jacquard_common::deps::chrono::DateTime::from_timestamp(proved.rev_time, 0)
                 .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
                 .unwrap_or_default();
-            let shown = if proved.name == proved.did {
-                proved.did.clone()
-            } else {
-                format!("{} ({})", proved.name, proved.did)
-            };
             eprintln!(
                 "tt: Good signature by {shown}, record {}, in the account's repository since \
                  {since}{}",
@@ -146,6 +144,14 @@ pub async fn git_verify(ctx: &Ctx, status_fd: i32, file: &str) -> i32 {
             );
             1
         }
+    }
+}
+
+fn display_signer(did: &str, name: &str) -> String {
+    if name == did {
+        did.to_owned()
+    } else {
+        format!("{name} ({did})")
     }
 }
 
@@ -217,8 +223,8 @@ async fn verify(ctx: &Ctx, signature: &[u8], payload: &[u8]) -> Verdict {
         return Verdict::Error {
             did: Some(did),
             reason: format!(
-                "the record {} has not been published yet; it is in tt's queue (run `tt sign \
-                 --flush`)",
+                "the record {} has not been published yet; it is in tt's queue (run `tt git \
+                 flush`)",
                 block.uri()
             ),
         };
@@ -458,6 +464,16 @@ mod tests {
         assert_eq!(
             first,
             key_for(block([1; 32]).as_bytes(), payload).expect("key")
+        );
+    }
+
+    #[test]
+    fn goodsig_deduplicates_unverified_did() {
+        let did = "did:plc:abcdefghijklmnopqrstuvwx";
+        assert_eq!(display_signer(did, did), did);
+        assert_eq!(
+            display_signer(did, "@alice.test"),
+            format!("@alice.test ({did})")
         );
     }
 }

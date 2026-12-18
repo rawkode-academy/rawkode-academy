@@ -144,9 +144,10 @@ fn stored(
 }
 
 /// The `{name, email}` of a Git identity line's value (`Name <email> time zone`).
+/// Splits from the right so angle brackets inside the name do not truncate it.
 fn ident(value: &str) -> Option<serde_json::Value> {
-    let (name, rest) = value.split_once(" <")?;
-    let (email, _) = rest.split_once('>')?;
+    let (before_gt, _) = value.rsplit_once('>')?;
+    let (name, email) = before_gt.rsplit_once('<')?;
     Some(serde_json::json!({ "name": name.trim(), "email": email.trim() }))
 }
 
@@ -184,11 +185,20 @@ fn committed_at(raw: &RawObject) -> Option<i64> {
     seconds.checked_mul(1000)
 }
 
+/// Detects the Git object hash algorithm from an object ID's hex length (64 = SHA-256, 40 = SHA-1).
+fn hash_algorithm_for_oid(oid: &str) -> HashAlgorithm {
+    if oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        HashAlgorithm::Sha256
+    } else {
+        HashAlgorithm::Sha1
+    }
+}
+
 /// Design D8 steps 1 and 2: extracts the signature and parses it.
 pub(crate) fn classify(raw: &RawObject, mode: Mode) -> Local {
     let at = committed_at(raw);
     let extracted = match raw.kind {
-        ObjectKind::Commit => match extract_commit(&raw.bytes, HashAlgorithm::Sha1) {
+        ObjectKind::Commit => match extract_commit(&raw.bytes, hash_algorithm_for_oid(&raw.oid)) {
             Ok(extracted) => extracted,
             Err(error) => {
                 return Local::Final(stored(
@@ -260,8 +270,8 @@ fn host_of(url: &str) -> String {
 pub(crate) struct FetchMemo {
     /// Each DID's resolution in this run.
     resolved: HashMap<String, Arc<OnceCell<Result<Resolved, ResolveError>>>>,
-    /// The DIDs `RefreshIdentity` ran for in this run, with the status it stored.
-    refreshed: HashMap<String, Arc<OnceCell<Option<String>>>>,
+    /// The DIDs `RefreshIdentity` succeeded for in this run, with the status it stored.
+    refreshed: HashMap<String, Arc<OnceCell<String>>>,
     /// Hosts that failed in this run, with the reason they failed.
     failed_hosts: HashMap<String, String>,
     /// At most two requests to one host at a time.
@@ -344,31 +354,37 @@ impl Verifier {
         .clone()
     }
 
-    /// Runs `RefreshIdentity` for `did` at most once per run and answers the status it stored.
-    async fn refresh(&self, did: &str) -> Option<String> {
-        let cell = self
-            .memo()
-            .refreshed
-            .entry(did.to_owned())
-            .or_insert_with(|| Arc::new(OnceCell::new()))
-            .clone();
-        cell.get_or_init(|| async {
-            let handle = identity_handle(&self.client).ok()?;
+    /// Runs `RefreshIdentity` for `did` at most once per run (or afresh when `fresh`), without
+    /// caching transient failures in the `OnceCell`.
+    async fn refresh(&self, did: &str, fresh: bool) -> Option<String> {
+        let cell = {
+            let mut memo = self.memo();
+            if fresh {
+                memo.refreshed.remove(did);
+            }
+            memo.refreshed
+                .entry(did.to_owned())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        };
+        cell.get_or_try_init(|| async {
+            let handle = identity_handle(&self.client).map_err(|_| ())?;
             match handle
                 .send(RefreshIdentity {
                     did: did.to_owned(),
                 })
                 .await
             {
-                Ok(refreshed) => Some(refreshed.status),
+                Ok(refreshed) => Ok(refreshed.status),
                 Err(error) => {
                     tracing::warn!(%did, %error, "could not refresh a signer's identity");
-                    None
+                    Err(())
                 }
             }
         })
         .await
-        .clone()
+        .ok()
+        .cloned()
     }
 
     /// The DID's stored account status, refreshing it when the forge has none yet.
@@ -382,7 +398,7 @@ impl Verifier {
             .ok()?;
         match people.into_iter().next().flatten() {
             Some(person) if person.status_checked_at.is_some() => Some(person.status),
-            _ => self.refresh(did).await,
+            _ => self.refresh(did, false).await,
         }
     }
 
@@ -477,7 +493,7 @@ impl Verifier {
                     return failed(format!("signature record {uri} not found at {host}"), true);
                 }
                 Err(Fetched::Account(error)) => {
-                    let status = self.refresh(&did).await;
+                    let status = self.refresh(&did, true).await;
                     if let Some(status) = status
                         && status_is_inactive(&status)
                     {
@@ -548,7 +564,7 @@ impl Verifier {
                             Some(format!("record {uri} was replaced (now {found})")),
                         );
                     }
-                    self.refresh(&did).await;
+                    self.refresh(&did, true).await;
                     match self.resolve(&block.did, true).await {
                         Ok(fresh) => resolved = fresh,
                         Err(error) => {
@@ -580,7 +596,7 @@ impl Verifier {
                         );
                     }
                     proof_cache().drop_did(&did);
-                    self.refresh(&did).await;
+                    self.refresh(&did, true).await;
                     match self.resolve(&block.did, true).await {
                         Ok(fresh) => resolved = fresh,
                         Err(error) => {
@@ -700,5 +716,55 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn ident_parses_angle_brackets_in_name_from_right() {
+        let raw = RawObject {
+            oid: "a".repeat(40),
+            kind: ObjectKind::Commit,
+            bytes: b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Foo <nick> <real@example.com> 1 +0000\ncommitter Bar <b@c> <committer@example.com> 1700000000 +0000\n\nmessage\n".to_vec(),
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&idents(&raw).expect("idents")).expect("json");
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "author": {"name": "Foo <nick>", "email": "real@example.com"},
+                "committer": {"name": "Bar <b@c>", "email": "committer@example.com"},
+            })
+        );
+    }
+
+    #[test]
+    fn classify_detects_sha256_commit_signature_header() {
+        let block = SignatureBlock {
+            did: Did::parse("did:plc:abcdefghijklmnopqrstuvwx", Mode::Production).expect("did"),
+            rkey: tartan_atproto::signature::tid::Tid::parse("3lbmxyz2abc2k").expect("tid"),
+            cid: tartan_atproto::ipld::cid_for_dag_cbor(b"record"),
+            salt: tartan_atproto::signature::record::Salt::from_bytes([3; 32]),
+        };
+        let sig = block.write();
+        let mut commit = format!(
+            "tree {}\nauthor A <a@b> 1 +0000\ncommitter C <c@d> 1 +0000\ngpgsig-sha256 ",
+            "a".repeat(64)
+        );
+        for (i, line) in sig.lines().enumerate() {
+            if i > 0 {
+                commit.push(' ');
+            }
+            commit.push_str(line);
+            commit.push('\n');
+        }
+        commit.push_str("\nsha256 commit\n");
+        let raw = RawObject {
+            oid: "b".repeat(64),
+            kind: ObjectKind::Commit,
+            bytes: commit.into_bytes(),
+        };
+        match classify(&raw, Mode::Production) {
+            Local::Tartan { block: parsed, .. } => assert_eq!(parsed, block),
+            Local::Final(stored) => panic!("expected Tartan signature, got {stored:?}"),
+        }
     }
 }

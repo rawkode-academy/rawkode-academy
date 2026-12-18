@@ -28,11 +28,11 @@ test("signing instructions name this forge and the person's DID", async () => {
 	const { wrapper } = await mountAt("/-/settings");
 	const signing = wrapper.find("[data-signing]").text();
 	expect(signing).toContain(`tt login --forge ${globalThis.location.origin}`);
-	expect(signing).toContain("tt sign --setup --global");
+	expect(signing).toContain("tt git setup --global");
 	expect(signing).toContain("user.signingKey=did:plc:a7lic3a7lic3a7lic3a7lic3");
 	expect(signing).toContain("gpg.x509.program=tt");
-	expect(signing).toContain("tt sign --setup --hook");
-	expect(signing).toContain("tt sign revoke");
+	expect(signing).toContain("tt git setup --hook");
+	expect(signing).toContain("tt signature revoke");
 });
 
 test("a created token's secret is shown once and gone after the dialog closes", async () => {

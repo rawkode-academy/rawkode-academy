@@ -13,12 +13,21 @@ use crate::ctx::Ctx;
 use crate::state;
 
 /// A forge credential as stored.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ForgeCredential {
     /// `cli` or `token`.
     pub kind: String,
     /// The secret.
     pub secret: String,
+}
+
+impl std::fmt::Debug for ForgeCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgeCredential")
+            .field("kind", &self.kind)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl ForgeCredential {
@@ -78,6 +87,9 @@ impl std::fmt::Display for ForgeError {
 
 impl std::error::Error for ForgeError {}
 
+/// The default response body limit for forge API calls (16 MiB).
+pub const DEFAULT_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+
 impl Forge {
     /// A client for `origin` with its stored credential, if any.
     pub fn new(ctx: &Ctx, origin: &str) -> Result<Self> {
@@ -118,14 +130,16 @@ impl Forge {
         })
     }
 
-    /// Sends a request to `path` (absolute, starting with `/-/`), with the credential.
+    /// Sends a request to `path` (absolute, starting with `/-/`), with the credential,
+    /// capping the response body at [`DEFAULT_RESPONSE_LIMIT`].
     pub async fn send(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ForgeError> {
-        self.send_bounded(method, path, body, usize::MAX).await
+        self.send_bounded(method, path, body, DEFAULT_RESPONSE_LIMIT)
+            .await
     }
 
     /// As `send`, with a byte limit for untrusted responses sent over stdio.
@@ -161,6 +175,19 @@ impl Forge {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse().ok());
+        if let Some(declared) = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            && declared > limit
+        {
+            return Err(ForgeError {
+                status: Some(status),
+                message: "forge response too large; narrow the request".to_owned(),
+                retry_after,
+            });
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| ForgeError {
             status: Some(status),
@@ -311,4 +338,21 @@ pub fn require_session(credential: &ForgeCredential) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_forge_secret() {
+        let cred = ForgeCredential {
+            kind: "cli".to_owned(),
+            secret: "tartan_cli_super_secret_token".to_owned(),
+        };
+        let rendered = format!("{cred:?}");
+        assert!(!rendered.contains("tartan_cli_super_secret_token"));
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("cli"));
+    }
 }

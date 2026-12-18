@@ -2,9 +2,9 @@
 //! RustFS, the gateway, tartan-devnet and the real `tt` and `git`.
 //!
 //! A person signs in through the devnet, logs `tt` in through the CLI hand-off (the forge's
-//! approval, then the devnet's signing consent) and makes a token; `tt sign --setup` configures
+//! approval, then the devnet's signing consent) and makes a token; `tt git setup` configures
 //! a clone, and signed commits pushed through walgit are verified by the forge. A commit made
-//! while the devnet's PDS is offline is verified once `tt sign --flush` publishes its record.
+//! while the devnet's PDS is offline is verified once `tt git flush` publishes its record.
 //! `git verify-commit` checks a signature with `tt`. On a `main` protected by the signing
 //! rule, an unsigned commit is a violation and its configuration is refused.
 //!
@@ -416,7 +416,7 @@ async fn sign_in_sign_push_and_protect_main() {
         .await;
     let clone_url = repo["clone_url"].as_str().expect("clone url").to_owned();
 
-    // `tt sign --setup` in a clone, then a signed commit pushed through walgit is verified as
+    // `tt git setup` in a clone, then a signed commit pushed through walgit is verified as
     // signed by the owner.
     let work = dir.join("work");
     git_ok(
@@ -434,10 +434,10 @@ async fn sign_in_sign_push_and_protect_main() {
         .envs(laptop.envs())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["sign", "--setup"])
+        .args(["git", "setup"])
         .current_dir(&work)
         .output()
-        .expect("tt sign --setup");
+        .expect("tt git setup");
     assert!(setup.status.success(), "{}", text(&setup));
     assert_eq!(git_ok(&laptop, &work, &["config", "gpg.format"]), "x509");
     assert_eq!(
@@ -458,7 +458,7 @@ async fn sign_in_sign_push_and_protect_main() {
     assert!(verify.status.success(), "{}", text(&verify));
 
     // A commit made while the PDS is offline is queued, pushed, and verified once
-    // `tt sign --flush` publishes its record.
+    // `tt git flush` publishes its record.
     devnet.set_switches(|s| s.pds_offline = true).await;
     std::fs::write(work.join("README.md"), "signed offline\n").expect("write");
     git_ok(
@@ -478,7 +478,7 @@ async fn sign_in_sign_push_and_protect_main() {
             }
         }
     }
-    let flush = laptop.run(&["sign", "--flush"], None);
+    let flush = laptop.run(&["git", "flush"], None);
     assert!(flush.status.success(), "{}", text(&flush));
     forge
         .event("ref.signatures.checked", |d| verified(d, &offline, &alice))

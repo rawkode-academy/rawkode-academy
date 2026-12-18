@@ -41,7 +41,7 @@ use crate::state::{self, SigningEntry};
 
 /// The scope signing asks for.
 pub const CREATE_SCOPE: &str = "atproto repo:academy.rawkode.tartan.signature?action=create";
-/// The scope `tt sign revoke` asks for, once.
+/// The scope `tt signature revoke` asks for, once.
 pub const DELETE_SCOPE: &str = "atproto repo:academy.rawkode.tartan.signature?action=delete";
 /// The scope the client metadata declares: both permissions, verbatim, because authorization
 /// servers compare requested scope tokens literally with the declared ones.
@@ -145,7 +145,7 @@ fn percent(text: &str) -> String {
 }
 
 /// A signing session, stored as one secret under its DID.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SigningSession {
     /// The account.
     pub did: String,
@@ -169,10 +169,30 @@ pub struct SigningSession {
     pub dpop: DpopClientData,
 }
 
+impl std::fmt::Debug for SigningSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SigningSession")
+            .field("did", &self.did)
+            .field("client", &self.client)
+            .field("pds", &self.pds)
+            .field("issuer", &self.issuer)
+            .field("created_at", &self.created_at)
+            .field("scope", &self.scope)
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("dpop", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl SigningSession {
     /// Reads the stored session of `did`.
     pub fn load(ctx: &Ctx, did: &str) -> Result<Option<Self>> {
-        let Some(text) = ctx.store.get(did)? else {
+        let Some(text) = ctx.credentials().get(did)? else {
             return Ok(None);
         };
         serde_json::from_str(&text)
@@ -183,7 +203,7 @@ impl SigningSession {
     /// Stores the session and indexes it.
     pub fn save(&self, ctx: &Ctx) -> Result<crate::credentials::Written> {
         let text = serde_json::to_string(self).context("encoding the signing session")?;
-        let written = ctx.store.set(&self.did, &text)?;
+        let written = ctx.credentials().set(&self.did, &text)?;
         let entry = SigningEntry {
             client_id: self.client.client_id(),
             forge: self.client.forge().map(str::to_owned),
@@ -208,16 +228,53 @@ impl SigningSession {
         Ok(written)
     }
 
+    /// Persists updated DPoP nonces under the per-DID refresh lock only if the stored session
+    /// still holds the same access and refresh tokens (compare-and-swap). This prevents an
+    /// in-flight PDS call from clobbering a rotated refresh token saved concurrently by another
+    /// process. Returns `Ok(true)` if saved, `Ok(false)` if the stored session changed.
+    pub fn save_if_unchanged(&self, ctx: &Ctx) -> Result<bool> {
+        let lock_path = ctx
+            .dirs
+            .locks()
+            .join(format!("{}.lock", paths::file_name(&self.did)));
+        let lock = paths::lock_file(&lock_path)?;
+        crate::credentials::blocking(|| lock.lock())
+            .with_context(|| format!("locking {}'s session", self.did))?;
+        let Some(mut stored) = Self::load(ctx, &self.did)? else {
+            return Ok(false);
+        };
+        if stored.access_token != self.access_token || stored.refresh_token != self.refresh_token {
+            return Ok(false);
+        }
+        stored.dpop.dpop_host_nonce = self.dpop.dpop_host_nonce.clone();
+        if !self.dpop.dpop_authserver_nonce.is_empty() {
+            stored.dpop.dpop_authserver_nonce = self.dpop.dpop_authserver_nonce.clone();
+        }
+        stored.save(ctx)?;
+        drop(lock);
+        Ok(true)
+    }
+
+    /// Whether the access token is usable for at least another minute at `now_ms`.
+    pub fn fresh_at(&self, now_ms: i64) -> bool {
+        self.expires_at
+            .is_none_or(|expires| expires > now_ms + 60_000)
+    }
+
+    /// Whether the access token is usable for at least another minute according to `clock`.
+    pub fn fresh_with(&self, clock: &dyn state::Clock) -> bool {
+        self.fresh_at(clock.now_ms())
+    }
+
     /// Whether the access token is usable for at least another minute.
     pub fn fresh(&self) -> bool {
-        self.expires_at
-            .is_none_or(|expires| expires > state::now_ms() + 60_000)
+        self.fresh_with(&state::SystemClock)
     }
 }
 
 /// Deletes the stored session of `did` and its index entry.
 pub fn forget(ctx: &Ctx, did: &str) -> Result<()> {
-    ctx.store.delete(did)?;
+    ctx.credentials().delete(did)?;
     state::update_index(&ctx.dirs, |index| {
         index.signing.remove(did);
     })
@@ -363,7 +420,7 @@ async fn check_client_metadata(ctx: &Ctx, client: &ClientSpec) -> Result<()> {
     if !ctx.forge_serves_client_metadata(forge) {
         bail!(
             "the forge {forge} is not on https, so authorization servers cannot load tt's client \
-             metadata from it; use `tt sign --login --client localhost`, or with a dev-identity \
+             metadata from it; use `tt login --signing --client localhost`, or with a dev-identity \
              build `--client-metadata-url <https URL>`"
         );
     }
@@ -505,7 +562,11 @@ pub async fn login(request: LoginRequest<'_>) -> Result<SigningSession> {
         request.no_open,
     );
     let query = listener
-        .wait(CALLBACK, &loopback::page("tt has your answer."))
+        .wait(
+            CALLBACK,
+            auth.state.as_str(),
+            &loopback::page("tt has your answer."),
+        )
         .await?;
     if query.get("state").map(String::as_str) != Some(auth.state.as_str()) {
         bail!("the authorization server's redirect carried the wrong state; nothing was stored");
@@ -646,7 +707,7 @@ fn par_refused(client: &ClientSpec, issuer: &str, error: &RequestError) -> anyho
             anyhow!(
                 "{issuer} refused tt's client {} ({code}{detail}). If your forge is not reachable \
                  over public https, or the server does not accept loopback redirects for it, try \
-                 `tt sign --login --client localhost`",
+                 `tt login --signing --client localhost`",
                 client.client_id()
             )
         }
@@ -686,7 +747,7 @@ fn relogin(did: &str, cause: &str) -> RefreshFailure {
     RefreshFailure::Authorization(format!(
         "the signing session of {did} can no longer be used ({cause}). It ended, was revoked at \
          your authorization server, or was refreshed by a copy of it on another machine (signing \
-         sessions cannot be shared between machines). Run `tt sign --login` here"
+         sessions cannot be shared between machines). Run `tt login --signing` here"
     ))
 }
 
@@ -707,7 +768,7 @@ pub async fn fresh_session(
         .join(format!("{}.lock", paths::file_name(&did)));
     let lock = paths::lock_file(&lock_path)
         .map_err(|error| RefreshFailure::Transient(error.to_string()))?;
-    tokio::task::block_in_place(|| lock.lock())
+    crate::credentials::blocking(|| lock.lock())
         .map_err(|error| RefreshFailure::Transient(format!("locking {did}'s session: {error}")))?;
     let current = SigningSession::load(ctx, &did)
         .map_err(|error| RefreshFailure::Transient(error.to_string()))?
@@ -737,7 +798,7 @@ pub async fn force_refresh(
         .join(format!("{}.lock", paths::file_name(&did)));
     let lock = paths::lock_file(&lock_path)
         .map_err(|error| RefreshFailure::Transient(error.to_string()))?;
-    tokio::task::block_in_place(|| lock.lock())
+    crate::credentials::blocking(|| lock.lock())
         .map_err(|error| RefreshFailure::Transient(format!("locking {did}'s session: {error}")))?;
     let current = SigningSession::load(ctx, &did)
         .map_err(|error| RefreshFailure::Transient(error.to_string()))?
@@ -789,7 +850,7 @@ async fn refresh(ctx: &Ctx, mut session: SigningSession) -> Result<SigningSessio
             Some(server) if server.issuer.as_str() == session.issuer => session.pds = pds,
             Some(_) => {
                 return Err(RefreshFailure::Authorization(format!(
-                    "{did} has moved to another PDS ({pds}); run `tt sign --login`"
+                    "{did} has moved to another PDS ({pds}); run `tt login --signing`"
                 )));
             }
             None => {
@@ -923,20 +984,53 @@ pub async fn revoke_session(ctx: &Ctx, session: &SigningSession) -> Result<bool>
     if server.revocation_endpoint.is_none() {
         return Ok(false);
     }
+    let scope = if session.scope.is_empty() {
+        CREATE_SCOPE
+    } else {
+        session.scope.as_str()
+    };
     let metadata = OAuthMetadata {
         server_metadata: server,
-        client_metadata: session.client.metadata(0, CREATE_SCOPE)?,
+        client_metadata: session.client.metadata(0, scope)?,
         keyset: None,
     };
-    let mut tokens = vec![session.access_token.clone()];
-    tokens.extend(session.refresh_token.clone());
+    // Always attempt refresh_token revocation even if access_token revocation fails,
+    // and carry the updated DPoP nonce across both requests.
+    let mut tokens = Vec::with_capacity(2);
+    if let Some(refresh) = &session.refresh_token {
+        tokens.push(refresh.clone());
+    }
+    tokens.push(session.access_token.clone());
+    let mut dpop = session.dpop.clone();
+    let mut first_error: Option<anyhow::Error> = None;
     for token in tokens {
         let resolver = resolver.clone();
         let metadata = metadata.clone();
-        let mut dpop = session.dpop.clone();
-        guarded(async move { revoke(&resolver, &mut dpop, &token, &metadata).await })
-            .await?
-            .map_err(|error| anyhow!("revoking at the authorization server: {error}"))?;
+        let mut dpop_step = dpop.clone();
+        match guarded(async move {
+            let result = revoke(&resolver, &mut dpop_step, &token, &metadata).await;
+            (result, dpop_step)
+        })
+        .await
+        {
+            Ok((Ok(()), updated_dpop)) => {
+                dpop = updated_dpop;
+            }
+            Ok((Err(error), updated_dpop)) => {
+                dpop = updated_dpop;
+                if first_error.is_none() {
+                    first_error = Some(anyhow!("revoking at the authorization server: {error}"));
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(true)
 }
@@ -1026,5 +1120,89 @@ mod tests {
             "http://127.0.0.1:4321/callback"
         );
         assert_eq!(metadata.scope.as_deref(), Some(CREATE_SCOPE));
+    }
+
+    fn test_session(did: &str, access: &str, refresh: &str, nonce: &str) -> SigningSession {
+        let dpop_key =
+            jacquard_oauth::utils::generate_key(&[SmolStr::from("ES256")]).expect("dpop key");
+        SigningSession {
+            did: did.to_owned(),
+            client: ClientSpec::Localhost,
+            pds: "https://pds.example".to_owned(),
+            issuer: "https://auth.example".to_owned(),
+            created_at: 1_700_000_000_000,
+            scope: CREATE_SCOPE.to_owned(),
+            access_token: access.to_owned(),
+            refresh_token: Some(refresh.to_owned()),
+            expires_at: Some(i64::MAX / 2),
+            dpop: DpopClientData {
+                dpop_key,
+                dpop_authserver_nonce: SmolStr::default(),
+                dpop_host_nonce: SmolStr::from(nonce),
+            },
+        }
+    }
+
+    #[test]
+    fn debug_redacts_signing_session_secrets() {
+        let session = test_session(
+            "did:plc:abcdefghijklmnopqrstuvwx",
+            "secret-access-token",
+            "secret-refresh-token",
+            "nonce-1",
+        );
+        let rendered = format!("{session:?}");
+        assert!(!rendered.contains("secret-access-token"), "{rendered}");
+        assert!(!rendered.contains("secret-refresh-token"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(rendered.contains("did:plc:abcdefghijklmnopqrstuvwx"));
+    }
+
+    #[tokio::test]
+    async fn save_if_unchanged_does_not_clobber_rotated_refresh_token() {
+        // Also verifies save_if_unchanged (and blocking lock acquisition) works on a
+        // current_thread tokio runtime without panicking.
+        let temp = tempfile::tempdir().expect("temp");
+        let dirs = paths::Dirs {
+            config: temp.path().join("config"),
+            state: temp.path().join("state"),
+            cache: temp.path().join("cache"),
+        };
+        let ctx = Ctx {
+            mode: tartan_atproto::Mode::Production,
+            dev: None,
+            store: crate::credentials::Store::File(dirs.credentials()),
+            dirs,
+        };
+        let did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let initial = test_session(did, "access-1", "refresh-1", "nonce-1");
+        initial.save(&ctx).expect("save initial");
+
+        // Concurrent process refreshes and rotates the tokens.
+        let mut rotated = initial.clone();
+        rotated.access_token = "access-2".to_owned();
+        rotated.refresh_token = Some("refresh-2".to_owned());
+        rotated.save(&ctx).expect("save rotated");
+
+        // Stale process finishes applyWrites with an updated DPoP nonce and tries to save.
+        let mut stale = initial;
+        stale.dpop.dpop_host_nonce = SmolStr::from("nonce-stale");
+        let saved = stale.save_if_unchanged(&ctx).expect("save_if_unchanged");
+        assert!(!saved, "stale session must not overwrite rotated tokens");
+
+        let loaded = SigningSession::load(&ctx, did)
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded.access_token, "access-2");
+        assert_eq!(loaded.refresh_token.as_deref(), Some("refresh-2"));
+
+        // An up-to-date session CAN update its DPoP nonce.
+        let mut fresh = loaded;
+        fresh.dpop.dpop_host_nonce = SmolStr::from("nonce-2");
+        assert!(fresh.save_if_unchanged(&ctx).expect("save_if_unchanged"));
+        let reloaded = SigningSession::load(&ctx, did)
+            .expect("load")
+            .expect("present");
+        assert_eq!(reloaded.dpop.dpop_host_nonce.as_str(), "nonce-2");
     }
 }

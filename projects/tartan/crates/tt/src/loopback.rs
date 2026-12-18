@@ -13,6 +13,9 @@ use tokio::net::{TcpListener, TcpStream};
 /// How long `tt` waits for the browser.
 pub const WAIT: Duration = Duration::from_secs(10 * 60);
 
+/// Total per-connection timeout for reading the request and sending the response.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A bound loopback listener.
 pub struct Loopback {
     listener: TcpListener,
@@ -37,10 +40,29 @@ impl Loopback {
         self.port
     }
 
-    /// Waits for `GET <path>?…` and answers it with `page`; returns the query parameters.
-    /// Requests for other paths (a browser's favicon, for example) get 404.
-    pub async fn wait(&self, path: &str, page: &str) -> Result<HashMap<String, String>> {
-        let deadline = tokio::time::Instant::now() + WAIT;
+    /// Waits for `GET <path>?…` carrying `state=<expected_state>` and answers it with `page`;
+    /// returns the query parameters. Requests for other paths get 404, and requests with a
+    /// missing or mismatched `state` get 400 and are ignored so a local probe or stale tab cannot
+    /// prematurely abort the login flow.
+    pub async fn wait(
+        &self,
+        path: &str,
+        expected_state: &str,
+        page: &str,
+    ) -> Result<HashMap<String, String>> {
+        self.wait_with_timeouts(path, expected_state, page, WAIT, REQUEST_TIMEOUT)
+            .await
+    }
+
+    async fn wait_with_timeouts(
+        &self,
+        path: &str,
+        expected_state: &str,
+        page: &str,
+        total_wait: Duration,
+        request_timeout: Duration,
+    ) -> Result<HashMap<String, String>> {
+        let deadline = tokio::time::Instant::now() + total_wait;
         loop {
             let accepted = tokio::time::timeout_at(deadline, self.listener.accept()).await;
             let (stream, _) = match accepted {
@@ -48,18 +70,25 @@ impl Loopback {
                 Ok(Err(error)) => return Err(error).context("accepting the browser's redirect"),
                 Err(_) => bail!("no answer from the browser within ten minutes"),
             };
-            if let Some(query) = serve(stream, path, page).await {
+            let req_deadline = (tokio::time::Instant::now() + request_timeout).min(deadline);
+            if let Some(query) = serve(stream, path, expected_state, page, req_deadline).await {
                 return Ok(query);
             }
         }
     }
 }
 
-async fn serve(mut stream: TcpStream, path: &str, page: &str) -> Option<HashMap<String, String>> {
+async fn serve(
+    mut stream: TcpStream,
+    path: &str,
+    expected_state: &str,
+    page: &str,
+    deadline: tokio::time::Instant,
+) -> Option<HashMap<String, String>> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let head = loop {
-        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+        let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .ok()?
             .ok()?;
@@ -82,9 +111,19 @@ async fn serve(mut stream: TcpStream, path: &str, page: &str) -> Option<HashMap<
         .unwrap_or_default()
         .to_owned();
     let url = Url::parse(&format!("http://127.0.0.1{target}")).ok();
-    let matched = url.as_ref().is_some_and(|url| url.path() == path);
-    let (status, body) = if matched {
+    let path_matched = url.as_ref().is_some_and(|url| url.path() == path);
+    let query: Option<HashMap<String, String>> = if path_matched {
+        url.map(|url| url.query_pairs().into_owned().collect())
+    } else {
+        None
+    };
+    let state_matched = query
+        .as_ref()
+        .is_some_and(|q| q.get("state").map(String::as_str) == Some(expected_state));
+    let (status, body) = if path_matched && state_matched {
         ("200 OK", page.to_owned())
+    } else if path_matched {
+        ("400 Bad Request", "Invalid state".to_owned())
     } else {
         ("404 Not Found", "Not found".to_owned())
     };
@@ -93,12 +132,13 @@ async fn serve(mut stream: TcpStream, path: &str, page: &str) -> Option<HashMap<
          Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
-    if !matched {
-        return None;
+    let _ = tokio::time::timeout_at(deadline, stream.write_all(response.as_bytes())).await;
+    let _ = tokio::time::timeout_at(deadline, stream.shutdown()).await;
+    if path_matched && state_matched {
+        query
+    } else {
+        None
     }
-    url.map(|url| url.query_pairs().into_owned().collect())
 }
 
 /// The page the browser shows once `tt` has its answer.
@@ -131,20 +171,28 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn answers_the_expected_path_only() {
+    async fn answers_the_expected_path_and_state_only() {
         let loopback = Loopback::bind(None).await.expect("bind");
         let port = loopback.port();
         let client = reqwest::Client::builder()
             .no_proxy()
             .build()
             .expect("client");
-        let waiting = tokio::spawn(async move { loopback.wait("/forge", &page("done")).await });
+        let waiting =
+            tokio::spawn(async move { loopback.wait("/forge", "s t", &page("done")).await });
         let missing = client
             .get(format!("http://127.0.0.1:{port}/favicon.ico"))
             .send()
             .await
             .expect("send");
         assert_eq!(missing.status(), 404);
+        // A wrong-state probe is rejected with 400 and does NOT abort the login.
+        let wrong_state = client
+            .get(format!("http://127.0.0.1:{port}/forge?code=evil&state=bad"))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(wrong_state.status(), 400);
         let hit = client
             .get(format!(
                 "http://127.0.0.1:{port}/forge?code=abc&state=s%20t"
@@ -156,5 +204,45 @@ mod tests {
         let query = waiting.await.expect("join").expect("query");
         assert_eq!(query.get("code").map(String::as_str), Some("abc"));
         assert_eq!(query.get("state").map(String::as_str), Some("s t"));
+    }
+
+    #[tokio::test]
+    async fn slow_client_hits_total_request_timeout() {
+        let loopback = Loopback::bind(None).await.expect("bind");
+        let port = loopback.port();
+        let waiting = tokio::spawn(async move {
+            loopback
+                .wait_with_timeouts(
+                    "/callback",
+                    "good",
+                    &page("done"),
+                    Duration::from_secs(5),
+                    Duration::from_millis(150),
+                )
+                .await
+        });
+        // Trickle bytes slowly without finishing headers; total timeout must cut it off.
+        let mut slow = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        slow.write_all(b"GET /callback").await.expect("write");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(slow);
+
+        // Listener is still alive for the real callback.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let hit = client
+            .get(format!(
+                "http://127.0.0.1:{port}/callback?code=ok&state=good"
+            ))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(hit.status(), 200);
+        let query = waiting.await.expect("join").expect("query");
+        assert_eq!(query.get("code").map(String::as_str), Some("ok"));
     }
 }

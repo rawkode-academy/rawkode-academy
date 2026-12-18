@@ -80,6 +80,7 @@ pub fn read_document(
         .get("verificationMethod")
         .and_then(Value::as_array)
         .and_then(|methods| methods.iter().find(|m| names("#atproto", m.get("id"))))
+        .filter(|method| method.get("controller").and_then(Value::as_str) == Some(did.as_str()))
         .and_then(|method| {
             let kind = method.get("type")?.as_str()?;
             let key = method.get("publicKeyMultibase")?.as_str()?;
@@ -274,6 +275,20 @@ mod tests {
         let identity = read(&doc).expect("valid");
         assert_eq!(identity.signing_key, None);
         assert_eq!(identity.pds, None);
+    }
+
+    #[test]
+    fn atproto_key_requires_matching_controller() {
+        let mut wrong = document();
+        wrong["verificationMethod"][0]["controller"] = json!("did:web:other.example");
+        assert_eq!(read(&wrong).expect("valid").signing_key, None);
+
+        let mut missing = document();
+        missing["verificationMethod"][0]
+            .as_object_mut()
+            .expect("object")
+            .remove("controller");
+        assert_eq!(read(&missing).expect("valid").signing_key, None);
     }
 
     #[test]

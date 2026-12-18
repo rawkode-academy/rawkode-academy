@@ -6,8 +6,11 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `tt`'s three directories.
 #[derive(Debug, Clone)]
@@ -103,8 +106,21 @@ pub fn from_file_name(encoded: &str) -> Option<String> {
 
 /// Creates `dir` (and its parents) with mode 0700 where it is created.
 pub fn private_dir(dir: &Path) -> Result<()> {
-    if dir.is_dir() {
-        return Ok(());
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "{} is a symbolic link; tt refuses to follow it",
+                    dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!("{} exists and is not a directory", dir.display());
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("inspecting {}", dir.display())),
     }
     #[cfg(unix)]
     {
@@ -121,52 +137,154 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     }
 }
 
-/// Refuses `path` when group or others can access it, as ssh does with its keys.
+/// Refuses `path` when it is a symlink, owned by another user, or accessible by group or others,
+/// as ssh does with its keys.
 pub fn check_private(path: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("inspecting {}", path.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        bail!(
+            "{} is a symbolic link; tt refuses to use it",
+            path.display()
+        );
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Ok(metadata) = std::fs::metadata(path) {
-            let mode = metadata.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let my_uid = rustix::process::getuid().as_raw();
+        if metadata.uid() != my_uid {
+            bail!(
+                "{} is owned by uid {}, not the current user ({my_uid}); tt refuses to use it",
+                path.display(),
+                metadata.uid()
+            );
+        }
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "{} is accessible by group or others (mode {mode:o}); tt refuses to use it. \
+                 Restrict it with `chmod {} {}`",
+                path.display(),
+                if metadata.is_dir() { "700" } else { "600" },
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `path` is not a symlink and (on Unix) is owned by the current user.
+fn check_owned_not_symlink(path: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("inspecting {}", path.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        bail!(
+            "{} is a symbolic link; tt refuses to use it",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let my_uid = rustix::process::getuid().as_raw();
+        if metadata.uid() != my_uid {
+            bail!(
+                "{} is owned by uid {}, not the current user ({my_uid}); tt refuses to use it",
+                path.display(),
+                metadata.uid()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Writes `contents` to `path` with mode 0600, through a uniquely named temporary file in the
+/// same directory (`O_CREAT | O_EXCL`) and a rename, so readers never see a partial file and
+/// pre-planted symlinks cannot be clobbered.
+pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
+    let dir = path.parent().context("a file path has a directory")?;
+    private_dir(dir)?;
+    check_owned_not_symlink(dir)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "{} is a symbolic link; tt refuses to overwrite it",
+            path.display()
+        );
+    }
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temporary = dir.join(format!(
+        ".{}.{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file"),
+        std::process::id(),
+        seq,
+        hex::encode(rand_bytes),
+    ));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> Result<()> {
+        let mut file = options
+            .open(&temporary)
+            .with_context(|| format!("creating {}", temporary.display()))?;
+        file.write_all(contents)
+            .with_context(|| format!("writing {}", temporary.display()))?;
+        file.sync_all().ok();
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Opens `path` for writing with mode 0600 (creating it), truncating when asked, else
+/// appending. Refuses symlinks and foreign-owned files, and tightens permissions on existing
+/// files to 0600.
+pub fn open_private(path: &Path, truncate: bool) -> Result<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "{} is a symbolic link; tt refuses to open it",
+                path.display()
+            );
+        }
+        if !meta.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let my_uid = rustix::process::getuid().as_raw();
+            if meta.uid() != my_uid {
                 bail!(
-                    "{} is accessible by group or others (mode {mode:o}); tt refuses to use it. \
-                     Restrict it with `chmod {} {}`",
+                    "{} is owned by uid {}, not the current user ({my_uid}); tt refuses to open it",
                     path.display(),
-                    if metadata.is_dir() { "700" } else { "600" },
-                    path.display()
+                    meta.uid()
                 );
             }
         }
     }
-    let _ = path;
-    Ok(())
-}
-
-/// Writes `contents` to `path` with mode 0600, through a temporary file in the same directory
-/// and a rename, so readers never see a partial file.
-pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
-    let dir = path.parent().context("a file path has a directory")?;
-    private_dir(dir)?;
-    let temporary = dir.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("file"),
-        std::process::id()
-    ));
-    {
-        let mut file = open_private(&temporary, true)?;
-        file.write_all(contents)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all().ok();
-    }
-    std::fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))
-}
-
-/// Opens `path` for writing with mode 0600 (creating it), truncating when asked, else
-/// appending.
-pub fn open_private(path: &Path, truncate: bool) -> Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).write(true);
     if truncate {
@@ -179,9 +297,32 @@ pub fn open_private(path: &Path, truncate: bool) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    options
+    let file = options
         .open(path)
-        .with_context(|| format!("opening {}", path.display()))
+        .with_context(|| format!("opening {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let meta = file
+            .metadata()
+            .with_context(|| format!("inspecting {}", path.display()))?;
+        if !meta.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        let my_uid = rustix::process::getuid().as_raw();
+        if meta.uid() != my_uid {
+            bail!(
+                "{} is owned by uid {}, not the current user ({my_uid}); tt refuses to use it",
+                path.display(),
+                meta.uid()
+            );
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("tightening permissions on {}", path.display()))?;
+        }
+    }
+    Ok(file)
 }
 
 /// Opens (creating) the lock file `path` for [`File::lock`].
@@ -243,5 +384,34 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         let error = check_private(&file).expect_err("loosened").to_string();
         assert!(error.contains("secret.json"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_refused_and_existing_files_are_tightened() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let temp = tempfile::tempdir().expect("temp");
+        let dir = temp.path().join("priv");
+        private_dir(&dir).expect("dir");
+        let target = temp.path().join("target.txt");
+        std::fs::write(&target, b"orig").expect("write");
+        let link = dir.join("link.json");
+        symlink(&target, &link).expect("symlink");
+        assert!(check_private(&link).is_err());
+        assert!(write_private(&link, b"nope").is_err());
+        assert!(open_private(&link, false).is_err());
+        assert_eq!(std::fs::read(&target).expect("read"), b"orig");
+
+        // Existing file with loose permissions is tightened by open_private.
+        let loose = dir.join("loose.jsonl");
+        std::fs::write(&loose, b"line1\n").expect("write");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let _file = open_private(&loose, false).expect("open_private");
+        let mode = std::fs::metadata(&loose)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

@@ -3,7 +3,7 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-/// The compromise procedure, shown by `tt logout --help` and `tt sign revoke --help`.
+/// The compromise procedure, shown by `tt logout --help` and `tt signature revoke --help`.
 pub const COMPROMISE: &str = "\
 If a signing credential may be compromised: any credential with write access to your \
 account's repository can sign Git objects as you, not only tt's session. In this order:
@@ -11,9 +11,9 @@ account's repository can sign Git objects as you, not only tt's session. In this
 access (transition:generic, repo:*, or a repo: permission covering \
 academy.rawkode.tartan.signature), tt's own included; change the account password if it may \
 be known.
-  2. Run `tt sign revoke <commit or at:// URI>` for each forged signature. Signed in to the \
+  2. Run `tt signature revoke <commit or at:// URI>` for each forged signature. Signed in to the \
 forge with `tt login` as the account, this also withdraws it there.
-  3. Run `tt sign --login` for a fresh session.
+  3. Run `tt login --signing` for a fresh session.
 Do not start with `tt logout`: it ends the forge CLI session step 2 uses.";
 
 /// tt, the Tartan command-line interface.
@@ -44,8 +44,10 @@ pub enum Command {
     Events(EventsArgs),
     /// Resolve and verify ATProto identities.
     Identity(IdentityArgs),
-    /// Sign and verify Git objects with ATProto records; set up Git; manage the queue.
-    Sign(Box<SignArgs>),
+    /// Configure Git signing and flush queued signature records.
+    Git(GitArgs),
+    /// Revoke or recheck ATProto Git signatures.
+    Signature(SignatureArgs),
     /// Operator commands that reach the forge's actors directly.
     Admin(AdminArgs),
 }
@@ -120,8 +122,14 @@ pub struct LoginArgs {
     #[arg(long, env = "TT_CLIENT_METADATA_URL", conflicts_with = "client")]
     pub client_metadata_url: Option<String>,
     /// Do not set up signing after signing in.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "signing")]
     pub no_signing: bool,
+    /// Sign in to your PDS for Git signing only (without signing in to the forge).
+    #[arg(long, conflicts_with_all = ["no_signing", "with_token"])]
+    pub signing: bool,
+    /// With --signing: the handle or DID to sign in as.
+    #[arg(long, requires = "signing")]
+    pub handle: Option<String>,
     /// Read a `tartan_pat_` access token from standard input instead of signing in.
     #[arg(long)]
     pub with_token: bool,
@@ -255,74 +263,99 @@ pub enum IdentityCommand {
     },
 }
 
-/// `tt sign`.
+/// `tt git`.
 #[derive(Debug, Args)]
-#[command(args_conflicts_with_subcommands = true)]
-pub struct SignArgs {
-    /// `revoke` or `recheck`.
+pub struct GitArgs {
+    /// The git signing management command.
     #[command(subcommand)]
-    pub command: Option<SignCommand>,
-    /// Sign in to your PDS for signing.
-    #[arg(long, conflicts_with_all = ["setup", "flush"])]
-    pub login: bool,
-    /// With --login: the handle or DID to sign in as.
-    #[arg(long, requires = "login")]
-    pub handle: Option<String>,
-    /// With --login: the forge whose client metadata the session uses.
-    #[arg(long)]
-    pub forge: Option<String>,
-    /// With --login: the OAuth client.
-    #[arg(long, value_enum)]
-    pub client: Option<ClientChoice>,
-    /// With --login: a development client: the https URL where you host tt's client metadata, for
-    /// authorization servers that refuse `--client localhost` (dev-identity builds only; tt
-    /// prints the document to host).
-    #[arg(long, env = "TT_CLIENT_METADATA_URL", conflicts_with = "client")]
-    pub client_metadata_url: Option<String>,
-    /// With --login: print the URL instead of opening a browser.
-    #[arg(long)]
-    pub no_open: bool,
-    /// With --login: the loopback port.
-    #[arg(long)]
-    pub port: Option<u16>,
-    /// With --login: make this DID the default signing DID.
-    #[arg(long)]
-    pub set_default: bool,
-    /// Configure Git to sign with tt.
-    #[arg(long, conflicts_with = "flush")]
-    pub setup: bool,
-    /// With --setup: write the user's Git configuration instead of the repository's.
-    #[arg(long)]
-    pub global: bool,
-    /// With --setup: the DID to sign as.
-    #[arg(long)]
-    pub did: Option<String>,
-    /// With --setup: the program path Git runs.
-    #[arg(long)]
-    pub program: Option<String>,
-    /// With --setup: do not sign tags by default.
-    #[arg(long)]
-    pub no_tags: bool,
-    /// With --setup: configure verification only.
-    #[arg(long)]
-    pub verify_only: bool,
-    /// With --setup: install the pre-push hook. With --flush: run as the hook (always exit 0).
-    #[arg(long)]
-    pub hook: bool,
-    /// With --setup --hook: accept a shared or tracked hooks directory.
-    #[arg(long)]
-    pub hooks_path_ok: bool,
-    /// With --setup: undo what --setup wrote.
-    #[arg(long)]
-    pub undo: bool,
-    /// Publish queued signature records.
-    #[arg(long)]
-    pub flush: bool,
+    pub command: GitCommand,
 }
 
-/// `tt sign` subcommands.
+/// `tt git` subcommands.
 #[derive(Debug, Subcommand)]
-pub enum SignCommand {
+pub enum GitCommand {
+    /// Configure Git to sign and verify commits and tags with tt.
+    Setup(Box<GitSetupArgs>),
+    /// Undo what `tt git setup` wrote to Git configuration and hooks.
+    Undo(GitUndoArgs),
+    /// Publish queued signature records to your PDS.
+    Flush(GitFlushArgs),
+}
+
+/// `tt git setup`.
+#[derive(Debug, Args)]
+pub struct GitSetupArgs {
+    /// Write the user's Git configuration instead of the repository's.
+    #[arg(long)]
+    pub global: bool,
+    /// The DID to sign as.
+    #[arg(long)]
+    pub did: Option<String>,
+    /// The program path Git runs.
+    #[arg(long)]
+    pub program: Option<String>,
+    /// Do not sign tags by default.
+    #[arg(long)]
+    pub no_tags: bool,
+    /// Configure verification only.
+    #[arg(long)]
+    pub verify_only: bool,
+    /// Install the pre-push hook that flushes queued signature records.
+    #[arg(long)]
+    pub hook: bool,
+    /// With --hook: accept a shared or tracked hooks directory.
+    #[arg(long)]
+    pub hooks_path_ok: bool,
+    /// If signing in during setup: the handle or DID to sign in as.
+    #[arg(long)]
+    pub handle: Option<String>,
+    /// If signing in during setup: the forge whose client metadata the session uses.
+    #[arg(long)]
+    pub forge: Option<String>,
+    /// If signing in during setup: the OAuth client.
+    #[arg(long, value_enum)]
+    pub client: Option<ClientChoice>,
+    /// If signing in during setup: a development client metadata URL (dev-identity builds only).
+    #[arg(long, env = "TT_CLIENT_METADATA_URL", conflicts_with = "client")]
+    pub client_metadata_url: Option<String>,
+    /// If signing in during setup: print the URL instead of opening a browser.
+    #[arg(long)]
+    pub no_open: bool,
+    /// If signing in during setup: the loopback port.
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// If signing in during setup: make this DID the default signing DID.
+    #[arg(long)]
+    pub set_default: bool,
+}
+
+/// `tt git undo`.
+#[derive(Debug, Args)]
+pub struct GitUndoArgs {
+    /// Undo the user's global Git configuration instead of the current repository's.
+    #[arg(long)]
+    pub global: bool,
+}
+
+/// `tt git flush`.
+#[derive(Debug, Args)]
+pub struct GitFlushArgs {
+    /// Run as a Git pre-push hook (always exit 0).
+    #[arg(long)]
+    pub hook: bool,
+}
+
+/// `tt signature`.
+#[derive(Debug, Args)]
+pub struct SignatureArgs {
+    /// The signature command.
+    #[command(subcommand)]
+    pub command: SignatureCommand,
+}
+
+/// `tt signature` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum SignatureCommand {
     /// Delete a signature record and withdraw it on the signed-in forge.
     #[command(after_help = COMPROMISE)]
     Revoke(RevokeArgs),
@@ -330,7 +363,7 @@ pub enum SignCommand {
     Recheck(RecheckArgs),
 }
 
-/// `tt sign revoke`.
+/// `tt signature revoke`.
 #[derive(Debug, Args)]
 pub struct RevokeArgs {
     /// A signed commit or tag, or the record's `at://` URI.
@@ -354,7 +387,7 @@ pub struct RevokeArgs {
     pub port: Option<u16>,
 }
 
-/// `tt sign recheck`.
+/// `tt signature recheck`.
 #[derive(Debug, Args)]
 pub struct RecheckArgs {
     /// The commit.
@@ -454,7 +487,16 @@ mod tests {
         assert_eq!(
             names,
             [
-                "login", "logout", "status", "token", "repo", "events", "identity", "sign", "admin"
+                "login",
+                "logout",
+                "status",
+                "token",
+                "repo",
+                "events",
+                "identity",
+                "git",
+                "signature",
+                "admin"
             ]
         );
     }
@@ -462,12 +504,13 @@ mod tests {
     #[test]
     fn revoke_help_states_the_procedure() {
         let mut command = Cli::command();
-        let sign = command.find_subcommand_mut("sign").expect("sign");
-        let revoke = sign.find_subcommand_mut("revoke").expect("revoke");
+        let signature = command.find_subcommand_mut("signature").expect("signature");
+        let revoke = signature.find_subcommand_mut("revoke").expect("revoke");
         let help = revoke.render_long_help().to_string();
         assert!(help.contains("any credential with write access"), "{help}");
         assert!(help.contains("revoke every app password"), "{help}");
-        assert!(help.contains("tt sign --login"), "{help}");
+        assert!(help.contains("tt login --signing"), "{help}");
+        assert!(help.contains("tt signature revoke"), "{help}");
         let logout = command.find_subcommand_mut("logout").expect("logout");
         assert!(
             logout

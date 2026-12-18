@@ -474,7 +474,7 @@ tt_login() {
 	# outgoing connections; a port that is taken anyway is skipped.
 	for port in $(seq 29100 29199); do
 		port_in_use "$port" && continue
-		as "$name" "$tt" sign --login --forge "$web" --handle "$name.test" --no-open \
+		as "$name" "$tt" login --signing --forge "$web" --handle "$name.test" --no-open \
 			--port "$port" >"$log" 2>&1 &
 		pid=$!
 		url=""
@@ -489,13 +489,13 @@ tt_login() {
 		grep -q 'Address already in use' "$log" || break
 	done
 	if [[ -z "$url" ]]; then
-		echo "tt sign --login for $name printed no URL; see $log" >&2
+		echo "tt login --signing for $name printed no URL; see $log" >&2
 		cat "$log" >&2
 		exit 1
 	fi
 	curl -fsSL -o /dev/null "$url" || true
 	if ! wait "$pid"; then
-		echo "tt sign --login for $name failed:" >&2
+		echo "tt login --signing for $name failed:" >&2
 		cat "$log" >&2
 		exit 1
 	fi
@@ -925,9 +925,9 @@ EOF
 EOF
 	fi
 	cat <<EOF
-  Signing         tt sign --login --client localhost --handle <your handle>, or, where the
+  Signing         tt login --signing --client localhost --handle <your handle>, or, where the
                   authorization server refuses that client, host the document tt prints and run
-                  tt sign --login --client-metadata-url <https URL> --handle <your handle>; then
+                  tt login --signing --client-metadata-url <https URL> --handle <your handle>; then
                   git -c gpg.format=x509 -c gpg.x509.program=$tt -c user.signingKey=$owner commit -S
                   (signing also needs the server to grant the granular scope
                   repo:academy.rawkode.tartan.signature?action=create)

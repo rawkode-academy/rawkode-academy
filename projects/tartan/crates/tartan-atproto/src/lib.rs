@@ -32,6 +32,9 @@ pub mod proof;
 pub mod resolver;
 pub mod signature;
 
+pub use fetch::AtprotoTransport;
+pub use resolver::DidResolver;
+
 #[cfg(test)]
 mod testutil;
 

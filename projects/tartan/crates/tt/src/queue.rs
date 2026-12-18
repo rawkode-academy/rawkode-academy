@@ -250,7 +250,7 @@ pub struct Drained {
     pub reason: Option<String>,
     /// When retrying is next worth it (Unix milliseconds).
     pub retry_at: Option<i64>,
-    /// Whether the remaining records need `tt sign --login` first.
+    /// Whether the remaining records need `tt login --signing` first.
     pub needs_login: bool,
 }
 
@@ -285,16 +285,31 @@ pub async fn drain(
         return Ok(report);
     };
 
-    // 1. Reconcile.
+    // 1. Reconcile, bounding every getRecord call by `deadline`.
     let mut to_send = Vec::new();
     let mut kept = Vec::new();
     let mut read_failure = None;
+    let mut timed_out = false;
     for entry in entries.drain(..) {
-        if tokio::time::Instant::now() >= deadline {
+        if timed_out || tokio::time::Instant::now() >= deadline {
             kept.push(entry);
             continue;
         }
-        match pds::get_record(&resolver, &pds, &entry.did, &entry.rkey).await {
+        let lookup = match tokio::time::timeout_at(
+            deadline,
+            pds::get_record(&resolver, &pds, &entry.did, &entry.rkey),
+        )
+        .await
+        {
+            Ok(lookup) => lookup,
+            Err(_) => {
+                timed_out = true;
+                read_failure = Some("time ran out".to_owned());
+                kept.push(entry);
+                continue;
+            }
+        };
+        match lookup {
             Lookup::Present(cid) if cid == entry.cid => report.published += 1,
             Lookup::Present(found) => {
                 report.replaced += 1;
@@ -371,26 +386,31 @@ async fn send(
     };
     let Some(current) = session.take() else {
         sent.reason = Some(format!(
-            "no signing session for {}; run `tt sign --login`",
+            "no signing session for {}; run `tt login --signing`",
             queue.did()
         ));
         sent.needs_login = true;
         return sent;
     };
-    let mut current = match oauth::fresh_session(ctx, current).await {
-        Ok(fresh) => fresh,
-        Err(RefreshFailure::Authorization(message)) => {
-            sent.reason = Some(message);
-            sent.needs_login = true;
-            return sent;
-        }
-        Err(RefreshFailure::Transient(message)) => {
-            let _ = queue.back_off(&message);
-            sent.retry_at = Some(state::now_ms() + BACKOFF_MS);
-            sent.reason = Some(message);
-            return sent;
-        }
-    };
+    let mut current =
+        match tokio::time::timeout_at(deadline, oauth::fresh_session(ctx, current)).await {
+            Ok(Ok(fresh)) => fresh,
+            Ok(Err(RefreshFailure::Authorization(message))) => {
+                sent.reason = Some(message);
+                sent.needs_login = true;
+                return sent;
+            }
+            Ok(Err(RefreshFailure::Transient(message))) => {
+                let _ = queue.back_off(&message);
+                sent.retry_at = Some(state::now_ms() + BACKOFF_MS);
+                sent.reason = Some(message);
+                return sent;
+            }
+            Err(_) => {
+                sent.reason = Some("time ran out".to_owned());
+                return sent;
+            }
+        };
     let mut retried = false;
     while !pending.is_empty() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -407,7 +427,7 @@ async fn send(
             })
             .collect();
         let outcome = pds::apply_writes(resolver, &mut current, &creates, remaining).await;
-        let _ = current.save(ctx);
+        let _ = current.save_if_unchanged(ctx);
         match outcome {
             WriteOutcome::Written(_) => {
                 pending.drain(..count);
@@ -430,7 +450,7 @@ async fn send(
                 break;
             }
             WriteOutcome::Unauthorized(reason) => {
-                sent.reason = Some(format!("{reason}; run `tt sign --login`"));
+                sent.reason = Some(format!("{reason}; run `tt login --signing`"));
                 sent.needs_login = true;
                 break;
             }
@@ -443,7 +463,19 @@ async fn send(
                 // Reconcile this batch again: one of its records may exist after all.
                 let mut still_absent = Vec::new();
                 for entry in pending.drain(..count) {
-                    match pds::get_record(resolver, &current.pds, &entry.did, &entry.rkey).await {
+                    let lookup = match tokio::time::timeout_at(
+                        deadline,
+                        pds::get_record(resolver, &current.pds, &entry.did, &entry.rkey),
+                    )
+                    .await
+                    {
+                        Ok(lookup) => lookup,
+                        Err(_) => {
+                            still_absent.push(entry);
+                            continue;
+                        }
+                    };
+                    match lookup {
                         Lookup::Present(cid) if cid == entry.cid => sent.published += 1,
                         Lookup::Present(_) => {}
                         _ => still_absent.push(entry),

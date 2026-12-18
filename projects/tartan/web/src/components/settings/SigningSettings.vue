@@ -18,7 +18,7 @@ const did = computed(() => signedIn.value?.did ?? "<your DID>");
 const linked = computed(() => !!signedIn.value?.did);
 
 const login = computed(() => `tt login --forge ${forge.value}`);
-const setup = "tt sign --setup --global";
+const setup = "tt git setup --global";
 const writes = computed(() =>
 	[
 		"gpg.format=x509",
@@ -28,8 +28,8 @@ const writes = computed(() =>
 		"tag.gpgSign=true",
 	].join("\n")
 );
-const hook = "# in each repository where you push work signed offline\ntt sign --setup --hook\n# or, before pushing\ntt sign --flush";
-const revoke = "tt sign revoke <commit>";
+const hook = "# in each repository where you push work signed offline\ntt git setup --hook\n# or, before pushing\ntt git flush";
+const revoke = "tt signature revoke <commit>";
 
 const styles = {
 	steps: css({ display: "grid", gap: "6", listStyle: "none" }),

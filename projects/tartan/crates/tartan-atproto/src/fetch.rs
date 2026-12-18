@@ -23,7 +23,7 @@
 //! one listener. Nothing else changes.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -124,6 +124,51 @@ pub struct Fetched {
     pub headers: reqwest::header::HeaderMap,
     /// The body.
     pub body: Vec<u8>,
+}
+
+/// Transport abstraction for outbound ATProto HTTP requests.
+///
+/// Implemented by [`FetchClient`]; mock implementations let unit tests exercise
+/// resolution, record proofs, and PDS calls without opening network sockets.
+pub trait AtprotoTransport: Send + Sync {
+    /// Sends `request` without following redirects and reads at most `body_cap` bytes.
+    fn send(
+        &self,
+        request: http::Request<Vec<u8>>,
+        body_cap: usize,
+    ) -> impl std::future::Future<Output = Result<Fetched, FetchError>> + Send;
+
+    /// `GET`s `url` without following redirects, reading at most `body_cap` bytes.
+    fn get(
+        &self,
+        url: &str,
+        body_cap: usize,
+    ) -> impl std::future::Future<Output = Result<Fetched, FetchError>> + Send;
+
+    /// `GET`s `url`, following up to [`MAX_REDIRECTS`] redirects, reading at most `body_cap` bytes.
+    fn get_following(
+        &self,
+        url: &str,
+        body_cap: usize,
+    ) -> impl std::future::Future<Output = Result<Fetched, FetchError>> + Send;
+}
+
+impl AtprotoTransport for FetchClient {
+    async fn send(
+        &self,
+        request: http::Request<Vec<u8>>,
+        body_cap: usize,
+    ) -> Result<Fetched, FetchError> {
+        FetchClient::send(self, request, body_cap).await
+    }
+
+    async fn get(&self, url: &str, body_cap: usize) -> Result<Fetched, FetchError> {
+        FetchClient::get(self, url, body_cap).await
+    }
+
+    async fn get_following(&self, url: &str, body_cap: usize) -> Result<Fetched, FetchError> {
+        FetchClient::get_following(self, url, body_cap).await
+    }
 }
 
 /// The fetch-safe HTTP client.
@@ -371,9 +416,9 @@ fn ip_literal(url: &Url) -> Option<IpAddr> {
 /// True when `ip` is a public unicast address. Refused: loopback, RFC 1918, link-local
 /// (169.254.0.0/16 and fe80::/10), CGNAT (100.64.0.0/10), ULA (fc00::/7), site-local
 /// (fec0::/10), multicast, unspecified, broadcast and the rest of 240.0.0.0/4, the IETF
-/// protocol, documentation and benchmarking ranges, discard (100::/64), Teredo, and the NAT64
-/// prefixes. IPv4-mapped, IPv4-compatible and 6to4 IPv6 addresses are judged by the IPv4
-/// address they embed.
+/// protocol, documentation and benchmarking ranges, discard (100::/64), Teredo, ORCHID
+/// (`2001:10::/28`, `2001:20::/28`), IPv4-mapped IPv6 (`::ffff:0:0/96`), and the NAT64
+/// prefixes. IPv4-compatible and 6to4 IPv6 addresses are judged by the IPv4 address they embed.
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
@@ -402,11 +447,14 @@ const V4_REFUSED: &[(&str, &str)] = &[
 const V6_REFUSED: &[(&str, &str)] = &[
     ("::/128", "unspecified"),
     ("::1/128", "loopback"),
+    ("::ffff:0:0/96", "IPv4-mapped"),
     ("64:ff9b::/96", "NAT64"),
     ("64:ff9b:1::/48", "local-use NAT64"),
     ("100::/64", "discard"),
     ("2001::/32", "Teredo"),
     ("2001:2::/48", "benchmarking"),
+    ("2001:10::/28", "ORCHID"),
+    ("2001:20::/28", "ORCHIDv2"),
     ("2001:db8::/32", "documentation"),
     ("3fff::/20", "documentation"),
     ("fc00::/7", "unique local"),
@@ -415,29 +463,63 @@ const V6_REFUSED: &[(&str, &str)] = &[
     ("ff00::/8", "multicast"),
 ];
 
-fn in_any_v4(ip: Ipv4Addr, table: &[(&str, &str)]) -> bool {
+const V4_PRIVATE: &[(&str, &str)] = &[
+    ("10.0.0.0/8", ""),
+    ("100.64.0.0/10", ""),
+    ("127.0.0.0/8", ""),
+    ("169.254.0.0/16", ""),
+    ("172.16.0.0/12", ""),
+    ("192.168.0.0/16", ""),
+];
+
+const V6_PRIVATE: &[(&str, &str)] = &[("::1/128", ""), ("fc00::/7", ""), ("fe80::/10", "")];
+
+fn parse_v4_table(table: &[(&str, &str)]) -> Vec<Ipv4Net> {
     table
         .iter()
-        .filter_map(|(net, _)| net.parse::<Ipv4Net>().ok())
-        .any(|net| net.contains(&ip))
+        .map(|(net, _)| net.parse::<Ipv4Net>().expect("valid static IPv4 CIDR"))
+        .collect()
 }
 
-fn in_any_v6(ip: Ipv6Addr, table: &[(&str, &str)]) -> bool {
+fn parse_v6_table(table: &[(&str, &str)]) -> Vec<Ipv6Net> {
     table
         .iter()
-        .filter_map(|(net, _)| net.parse::<Ipv6Net>().ok())
-        .any(|net| net.contains(&ip))
+        .map(|(net, _)| net.parse::<Ipv6Net>().expect("valid static IPv6 CIDR"))
+        .collect()
+}
+
+fn v4_refused() -> &'static [Ipv4Net] {
+    static TABLE: OnceLock<Vec<Ipv4Net>> = OnceLock::new();
+    TABLE.get_or_init(|| parse_v4_table(V4_REFUSED))
+}
+
+fn v6_refused() -> &'static [Ipv6Net] {
+    static TABLE: OnceLock<Vec<Ipv6Net>> = OnceLock::new();
+    TABLE.get_or_init(|| parse_v6_table(V6_REFUSED))
+}
+
+fn v4_private() -> &'static [Ipv4Net] {
+    static TABLE: OnceLock<Vec<Ipv4Net>> = OnceLock::new();
+    TABLE.get_or_init(|| parse_v4_table(V4_PRIVATE))
+}
+
+fn v6_private() -> &'static [Ipv6Net] {
+    static TABLE: OnceLock<Vec<Ipv6Net>> = OnceLock::new();
+    TABLE.get_or_init(|| parse_v6_table(V6_PRIVATE))
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
-    !in_any_v4(ip, V4_REFUSED)
+    !v4_refused().iter().any(|net| net.contains(&ip))
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
+    if v6_refused().iter().any(|net| net.contains(&ip)) {
+        return false;
+    }
     if let Some(v4) = embedded_v4(ip) {
         return is_public_v4(v4);
     }
-    !in_any_v6(ip, V6_REFUSED)
+    true
 }
 
 /// The IPv4 address an IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`) or 6to4
@@ -461,20 +543,11 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 /// The private ranges development mode also allows: loopback, RFC 1918, CGNAT, link-local and
 /// ULA, directly or embedded in an IPv6 address.
 fn is_private(ip: IpAddr) -> bool {
-    const V4: &[(&str, &str)] = &[
-        ("10.0.0.0/8", ""),
-        ("100.64.0.0/10", ""),
-        ("127.0.0.0/8", ""),
-        ("169.254.0.0/16", ""),
-        ("172.16.0.0/12", ""),
-        ("192.168.0.0/16", ""),
-    ];
-    const V6: &[(&str, &str)] = &[("::1/128", ""), ("fc00::/7", ""), ("fe80::/10", "")];
     match ip {
-        IpAddr::V4(v4) => in_any_v4(v4, V4),
+        IpAddr::V4(v4) => v4_private().iter().any(|net| net.contains(&v4)),
         IpAddr::V6(v6) => match embedded_v4(v6) {
-            Some(v4) => in_any_v4(v4, V4),
-            None => in_any_v6(v6, V6),
+            Some(v4) => v4_private().iter().any(|net| net.contains(&v4)),
+            None => v6_private().iter().any(|net| net.contains(&v6)),
         },
     }
 }
@@ -572,21 +645,18 @@ mod tests {
             "ff02::1",
             "::ffff:10.0.0.5",
             "::ffff:127.0.0.1",
+            "::ffff:1.1.1.1",
             "::10.0.0.5",
             "64:ff9b::a00:5",
+            "2001:10::1",
+            "2001:20::1",
             "2001:db8::1",
             "2002:a00:5::1",
         ] {
             let ip: IpAddr = ip.parse().expect(ip);
             assert!(!is_public(ip), "{ip} must not be public");
         }
-        for ip in [
-            "1.1.1.1",
-            "8.8.8.8",
-            "100.63.255.255",
-            "2606:4700::1111",
-            "::ffff:1.1.1.1",
-        ] {
+        for ip in ["1.1.1.1", "8.8.8.8", "100.63.255.255", "2606:4700::1111"] {
             let ip: IpAddr = ip.parse().expect(ip);
             assert!(is_public(ip), "{ip} must be public");
         }

@@ -1,6 +1,6 @@
-//! End-to-end tests of `tt sign` with real Git against the development network (design D12,
-//! *Tests*): the signing login, Git's signing and verification calls, the offline queue, the
-//! setup and the pre-push hook.
+//! End-to-end tests of `tt` signing with real Git and Jujutsu-style gpgsm calls against the
+//! development network (design D12, *Tests*): the signing login, Git's signing and verification
+//! calls, the offline queue, the setup and the pre-push hook.
 //!
 //! Every `tt` and `git` process runs with `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
 //! `XDG_CACHE_HOME` under the test's own temporary directory and `TT_CREDENTIAL_STORE=file`, so
@@ -140,10 +140,10 @@ impl World {
         assert!(output.status.success(), "commit: {}", text(&output));
     }
 
-    /// `tt sign --login` for `handle` with extra `args`, approved by following the printed
+    /// `tt login --signing` for `handle` with extra `args`, approved by following the printed
     /// URL with a plain HTTP client (the devnet auto-approves the `login_hint`).
     async fn sign_login(&self, handle: &str, args: &[&str]) -> Output {
-        let mut all = vec!["sign", "--login", "--handle", handle, "--no-open"];
+        let mut all = vec!["login", "--signing", "--handle", handle, "--no-open"];
         all.extend_from_slice(args);
         self.run_login(&all, None).await
     }
@@ -376,7 +376,7 @@ async fn sign_login_asks_exactly_the_create_scope_and_never_writes_the_default_f
 #[tokio::test(flavor = "multi_thread")]
 async fn no_forge_configured_fails_before_any_request() {
     let world = World::start().await;
-    let output = world.tt(&["sign", "--login", "--handle", "alice.test", "--no-open"]);
+    let output = world.tt(&["login", "--signing", "--handle", "alice.test", "--no-open"]);
     assert!(!output.status.success());
     assert!(
         stderr(&output)
@@ -626,14 +626,14 @@ fn write_object(world: &World, repo: &Path, kind: &str, content: &str) -> String
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn not_logged_in_fails_naming_tt_sign_login() {
+async fn not_logged_in_fails_naming_tt_login_signing() {
     let world = World::start().await;
     let alice = world.did("alice.test").await;
     let repo = world.repo("repo", Some(&alice));
     let output = world.commit(&repo, "first");
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("tt sign --login"),
+        stderr(&output).contains("tt login --signing"),
         "{}",
         text(&output)
     );
@@ -834,14 +834,14 @@ async fn rate_limited_signing_queues_at_once_and_flush_reports_the_reset() {
         "no write before the reset"
     );
     assert_eq!(world.queue_len(), 11);
-    let flush = world.tt(&["sign", "--flush"]);
+    let flush = world.tt(&["git", "flush"]);
     assert_eq!(flush.status.code(), Some(1), "{}", text(&flush));
     let message = stderr(&flush);
     assert!(message.contains("11 signature record(s)"), "{message}");
     assert!(message.contains("rate limit"), "{message}");
     assert!(message.contains("retry after"), "{message}");
     // The hook form never fails.
-    let hook = world.tt(&["sign", "--flush", "--hook"]);
+    let hook = world.tt(&["git", "flush", "--hook"]);
     assert_eq!(hook.status.code(), Some(0));
     // With `fail`, signing fails instead of queueing.
     std::fs::write(
@@ -881,7 +881,7 @@ async fn a_revoked_session_fails_naming_shared_sessions() {
     let output = world.commit(&repo, "after revocation");
     assert!(!output.status.success());
     let message = stderr(&output);
-    assert!(message.contains("tt sign --login"), "{message}");
+    assert!(message.contains("tt login --signing"), "{message}");
     assert!(message.contains("shared between machines"), "{message}");
     assert_eq!(world.queue_len(), 0, "nothing is queued");
 }
@@ -919,7 +919,7 @@ async fn the_forge_down_while_signing_queues_and_names_the_client_metadata() {
         })
         .await;
     world.close_windows();
-    let flush = world.tt(&["sign", "--flush"]);
+    let flush = world.tt(&["git", "flush"]);
     assert!(flush.status.success(), "{}", text(&flush));
     assert_eq!(world.queue_len(), 0);
 }
@@ -987,7 +987,7 @@ async fn two_accounts_and_explicit_dids() {
 
     // Setup writes --did, never config.toml.
     let config = world.config_toml();
-    let setup = world.git_repo_tt(&repo, &["sign", "--setup", "--did", &bob]);
+    let setup = world.git_repo_tt(&repo, &["git", "setup", "--did", &bob]);
     assert!(setup.status.success(), "{}", text(&setup));
     assert_eq!(
         world.git_ok(&repo, &["config", "user.signingKey"]).trim(),
@@ -998,7 +998,7 @@ async fn two_accounts_and_explicit_dids() {
     // With no default and two sessions, setup refuses naming --did.
     std::fs::write(world.home().join("config/tt/config.toml"), "").expect("config");
     let other = world.repo("other", None);
-    let refused = world.git_repo_tt(&other, &["sign", "--setup"]);
+    let refused = world.git_repo_tt(&other, &["git", "setup"]);
     assert!(!refused.status.success());
     assert!(stderr(&refused).contains("--did"), "{}", text(&refused));
     assert!(
@@ -1047,9 +1047,9 @@ async fn setup_hooks_and_undo() {
     std::fs::write(hooks.join("pre-push"), &original).expect("hook");
     set_executable(&hooks.join("pre-push"));
 
-    let setup = world.git_repo_tt(&repo, &["sign", "--setup", "--hook"]);
+    let setup = world.git_repo_tt(&repo, &["git", "setup", "--hook"]);
     assert!(setup.status.success(), "{}", text(&setup));
-    let again = world.git_repo_tt(&repo, &["sign", "--setup", "--hook"]);
+    let again = world.git_repo_tt(&repo, &["git", "setup", "--hook"]);
     assert!(again.status.success(), "{}", text(&again));
     assert_eq!(
         world.git_ok(&repo, &["config", "gpg.format"]).trim(),
@@ -1121,7 +1121,7 @@ async fn setup_hooks_and_undo() {
     std::fs::write(hooks.join("pre-push.tt-chained"), &original).expect("hook");
 
     // --global with --hook is refused and changes nothing.
-    let global = world.git_repo_tt(&repo, &["sign", "--setup", "--global", "--hook"]);
+    let global = world.git_repo_tt(&repo, &["git", "setup", "--global", "--hook"]);
     assert!(!global.status.success());
     assert!(stderr(&global).contains("per repository"));
     assert!(!world.home().join(".gitconfig").exists());
@@ -1135,7 +1135,7 @@ async fn setup_hooks_and_undo() {
             "/home/alice/.ssh/id_ed25519.pub",
         ],
     );
-    let undo = world.git_repo_tt(&repo, &["sign", "--setup", "--undo"]);
+    let undo = world.git_repo_tt(&repo, &["git", "undo"]);
     assert!(undo.status.success(), "{}", text(&undo));
     assert_eq!(
         std::fs::read_to_string(hooks.join("pre-push")).expect("hook"),
@@ -1171,7 +1171,7 @@ async fn shared_or_tracked_hook_directories_need_the_flag() {
         &repo,
         &["config", "core.hooksPath", shared.to_str().expect("utf8")],
     );
-    let refused = world.git_repo_tt(&repo, &["sign", "--setup", "--verify-only", "--hook"]);
+    let refused = world.git_repo_tt(&repo, &["git", "setup", "--verify-only", "--hook"]);
     assert!(!refused.status.success());
     assert!(
         stderr(&refused).contains("--hooks-path-ok"),
@@ -1181,13 +1181,7 @@ async fn shared_or_tracked_hook_directories_need_the_flag() {
     assert!(!shared.join("pre-push").exists());
     let accepted = world.git_repo_tt(
         &repo,
-        &[
-            "sign",
-            "--setup",
-            "--verify-only",
-            "--hook",
-            "--hooks-path-ok",
-        ],
+        &["git", "setup", "--verify-only", "--hook", "--hooks-path-ok"],
     );
     assert!(accepted.status.success(), "{}", text(&accepted));
     assert!(shared.join("pre-push").exists());
@@ -1198,7 +1192,7 @@ async fn shared_or_tracked_hook_directories_need_the_flag() {
     std::fs::write(husky.join(".husky/pre-commit"), "#!/bin/sh\n").expect("write");
     world.git_ok(&husky, &["add", ".husky"]);
     world.git_ok(&husky, &["config", "core.hooksPath", ".husky"]);
-    let refused = world.git_repo_tt(&husky, &["sign", "--setup", "--verify-only", "--hook"]);
+    let refused = world.git_repo_tt(&husky, &["git", "setup", "--verify-only", "--hook"]);
     assert!(!refused.status.success());
     assert!(
         stderr(&refused).contains("--hooks-path-ok"),
@@ -1224,7 +1218,7 @@ async fn shared_or_tracked_hook_directories_need_the_flag() {
         &linked,
         &["config", "core.hooksPath", hooks.to_str().expect("utf8")],
     );
-    let accepted = world.git_repo_tt(&linked, &["sign", "--setup", "--verify-only", "--hook"]);
+    let accepted = world.git_repo_tt(&linked, &["git", "setup", "--verify-only", "--hook"]);
     assert!(accepted.status.success(), "{}", text(&accepted));
 }
 
@@ -1239,7 +1233,7 @@ async fn verify_only_leaves_ssh_signing_alone() {
         world.home(),
         &["config", "--global", "commit.gpgSign", "true"],
     );
-    let output = world.git_repo_tt(&repo, &["sign", "--setup", "--verify-only", "--global"]);
+    let output = world.git_repo_tt(&repo, &["git", "setup", "--verify-only", "--global"]);
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(
         world
@@ -1437,7 +1431,7 @@ async fn a_signing_login_for_another_forge_changes_no_default() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_ended_public_client_session_fails_naming_tt_sign_login() {
+async fn an_ended_public_client_session_fails_naming_tt_login_signing() {
     let world = World::start().await;
     let alice = world.did("alice.test").await;
     let forge = world.forge.clone();
@@ -1460,7 +1454,7 @@ async fn an_ended_public_client_session_fails_naming_tt_sign_login() {
     let output = world.commit(&repo, "after the session ended");
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("tt sign --login"),
+        stderr(&output).contains("tt login --signing"),
         "{}",
         text(&output)
     );
@@ -1496,8 +1490,8 @@ async fn an_unreachable_client_metadata_url_is_named_before_any_request() {
             .port()
     );
     let output = world.tt(&[
-        "sign",
-        "--login",
+        "login",
+        "--signing",
         "--handle",
         "alice.test",
         "--no-open",
@@ -1541,7 +1535,7 @@ async fn a_record_replaced_while_queued_is_dropped_and_reported() {
         .await
         .expect("write");
     world.close_windows();
-    let flush = world.tt(&["sign", "--flush"]);
+    let flush = world.tt(&["git", "flush"]);
     assert!(flush.status.success(), "{}", text(&flush));
     assert!(stderr(&flush).contains("replaced"), "{}", text(&flush));
     assert_eq!(world.queue_len(), 0);
@@ -1672,7 +1666,7 @@ async fn revoking_a_queued_signature_needs_no_authorization() {
     world.commit_ok(&repo, "queued");
     assert_eq!(world.queue_len(), 1);
     let pars = world.devnet.par_requests().await.len();
-    let output = world.git_repo_tt(&repo, &["sign", "revoke", "HEAD"]);
+    let output = world.git_repo_tt(&repo, &["signature", "revoke", "HEAD"]);
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(world.queue_len(), 0);
     assert_eq!(world.devnet.par_requests().await.len(), pars);
@@ -1698,7 +1692,7 @@ async fn revoking_with_the_localhost_client_deletes_the_record() {
         .run_login_in(
             &repo,
             &[
-                "sign",
+                "signature",
                 "revoke",
                 "HEAD",
                 "--client",
@@ -1789,7 +1783,7 @@ async fn an_unmarked_hook_beside_a_chained_one_is_refused() {
     let hooks = repo.join(".git/hooks");
     std::fs::write(hooks.join("pre-push"), "#!/bin/sh\nexit 0\n").expect("hook");
     std::fs::write(hooks.join("pre-push.tt-chained"), "#!/bin/sh\nexit 0\n").expect("hook");
-    let output = world.git_repo_tt(&repo, &["sign", "--setup", "--verify-only", "--hook"]);
+    let output = world.git_repo_tt(&repo, &["git", "setup", "--verify-only", "--hook"]);
     assert!(!output.status.success());
     assert_eq!(
         std::fs::read_to_string(hooks.join("pre-push")).expect("hook"),
@@ -1797,7 +1791,7 @@ async fn an_unmarked_hook_beside_a_chained_one_is_refused() {
     );
     // The program is the absolute path: the tt on PATH (none here) is not this binary.
     world.git_ok(&repo, &["config", "--unset", "gpg.x509.program"]);
-    let output = world.git_repo_tt(&repo, &["sign", "--setup", "--verify-only"]);
+    let output = world.git_repo_tt(&repo, &["git", "setup", "--verify-only"]);
     assert!(output.status.success(), "{}", text(&output));
     let program = world.git_ok(&repo, &["config", "gpg.x509.program"]);
     assert!(Path::new(program.trim()).is_absolute(), "{program}");
@@ -1818,8 +1812,8 @@ async fn a_hook_whose_tt_is_gone_warns_and_still_runs_the_chained_hook() {
     let output = world.git_repo_tt(
         &repo,
         &[
-            "sign",
-            "--setup",
+            "git",
+            "setup",
             "--verify-only",
             "--hook",
             "--program",
@@ -1842,4 +1836,184 @@ async fn a_hook_whose_tt_is_gone_warns_and_still_runs_the_chained_hook() {
     assert!(push.status.success(), "{}", text(&push));
     assert!(stderr(&push).contains("was not found"), "{}", text(&push));
     assert!(marker.exists(), "the chained hook ran");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jj_style_gpgsm_sign_and_verify_without_git_env() {
+    let world = World::start().await;
+    let alice = world.did("alice.test").await;
+    let forge = world.forge.clone();
+    assert!(
+        world
+            .sign_login("alice.test", &["--forge", &forge])
+            .await
+            .status
+            .success()
+    );
+    // Invoke tt directly as Jujutsu's gpgsm backend does: no GIT_DIR/GIT_EXEC_PATH, arbitrary
+    // flag order, --batch, --no-tty, --pinentry-mode=cancel, attached -u<did>, 2-arg --status-fd.
+    let payload = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\njj commit\n";
+    let mut cmd = Command::new(TT);
+    world.env(&mut cmd);
+    let mut child = cmd
+        .args([
+            "--batch",
+            "--no-tty",
+            "--pinentry-mode=cancel",
+            "-b",
+            "-a",
+            &format!("-u{alice}"),
+            "--status-fd",
+            "2",
+        ])
+        .current_dir(world.home())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tt");
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(payload)
+            .expect("write");
+    }
+    let output = child.wait_with_output().expect("wait");
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        stderr(&output).contains("[GNUPG:] SIG_CREATED"),
+        "{}",
+        text(&output)
+    );
+    let sig_file = world.home().join("-jj-sig.asc");
+    std::fs::write(&sig_file, &output.stdout).expect("write sig");
+
+    // Verify with JJ-style flags and `--` before a leading-dash filename.
+    let mut verify = Command::new(TT);
+    world.env(&mut verify);
+    let mut vchild = verify
+        .args([
+            "--batch",
+            "--verify",
+            "--status-fd",
+            "1",
+            "--",
+            "-jj-sig.asc",
+            "-",
+        ])
+        .current_dir(world.home())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tt verify");
+    {
+        use std::io::Write as _;
+        vchild
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(payload)
+            .expect("write");
+    }
+    let vout = vchild.wait_with_output().expect("wait");
+    assert!(vout.status.success(), "{}", text(&vout));
+    let status_out = String::from_utf8_lossy(&vout.stdout);
+    assert!(
+        status_out.contains(&format!("[GNUPG:] GOODSIG {alice} @alice.test ({alice})")),
+        "{status_out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_undo_errors_outside_repo_and_cleans_custom_wrapper() {
+    let world = World::start().await;
+    let forge = world.forge.clone();
+    assert!(
+        world
+            .sign_login("alice.test", &["--forge", &forge])
+            .await
+            .status
+            .success()
+    );
+    // `tt git undo` outside any repository must fail.
+    let outside = world.tt(&["git", "undo"]);
+    assert!(!outside.status.success(), "{}", text(&outside));
+    assert!(
+        stderr(&outside).contains("not in a Git repository"),
+        "{}",
+        text(&outside)
+    );
+
+    // Custom wrapper program name recorded by setup is cleaned up by undo.
+    let repo = world.home().join("custom-wrapper-repo");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    world.git_ok(&repo, &["init", "-q", "-b", "main"]);
+    let setup = world.git_repo_tt(
+        &repo,
+        &["git", "setup", "--program", "/opt/bin/custom-signer"],
+    );
+    assert!(setup.status.success(), "{}", text(&setup));
+    assert_eq!(
+        world.git_ok(&repo, &["config", "gpg.x509.program"]).trim(),
+        "/opt/bin/custom-signer"
+    );
+    let undo = world.git_repo_tt(&repo, &["git", "undo"]);
+    assert!(undo.status.success(), "{}", text(&undo));
+    assert!(
+        world
+            .git(&repo, &["config", "gpg.x509.program"])
+            .stdout
+            .is_empty(),
+        "custom wrapper program must be unset by undo"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sha256_git_repo_signs_verifies_and_revokes_queued() {
+    let world = World::start().await;
+    let alice = world.did("alice.test").await;
+    let forge = world.forge.clone();
+    assert!(
+        world
+            .sign_login("alice.test", &["--forge", &forge])
+            .await
+            .status
+            .success()
+    );
+    let repo = world.home().join("sha256-repo");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    world.git_ok(
+        &repo,
+        &["init", "-q", "--object-format=sha256", "-b", "main"],
+    );
+    world.git_ok(&repo, &["config", "gpg.format", "x509"]);
+    world.git_ok(&repo, &["config", "gpg.x509.program", TT]);
+    world.git_ok(&repo, &["config", "user.signingKey", &alice]);
+
+    world.commit_ok(&repo, "sha256 commit");
+    let sha = world.git_ok(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(sha.trim().len(), 64, "expected 64-hex SHA-256 OID");
+    let verified = world.git(&repo, &["verify-commit", "HEAD"]);
+    assert!(verified.status.success(), "{}", text(&verified));
+
+    // Queue an offline commit in the SHA-256 repo and revoke it by commit ref (uses gpgsig-sha256).
+    world.devnet.set_switches(|s| s.pds_offline = true).await;
+    world.commit_ok(&repo, "sha256 queued");
+    assert_eq!(world.queue_len(), 1);
+    let revoked = world.git_repo_tt(&repo, &["signature", "revoke", "HEAD"]);
+    assert!(revoked.status.success(), "{}", text(&revoked));
+    assert_eq!(world.queue_len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tt_sign_subcommand_and_alias_are_removed() {
+    let world = World::start().await;
+    let sub = world.tt(&["sign", "--login"]);
+    assert!(!sub.status.success());
+    let alias = world.tt(&["sign", "--status-fd=2", "-bsau", "did:plc:abc"]);
+    assert!(!alias.status.success());
 }
