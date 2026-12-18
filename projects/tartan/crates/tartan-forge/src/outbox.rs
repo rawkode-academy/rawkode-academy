@@ -349,12 +349,18 @@ mod tests {
         let web = serde_json::json!({"run": {"project_name": "web"}});
         let check = serde_json::json!({"project_name": "web"});
         let nameless = serde_json::json!({"attempt_id": "a"});
-        assert!(ledger.concerns(&web, "api"), "unscoped sources reach every project");
+        assert!(
+            ledger.concerns(&web, "api"),
+            "unscoped sources reach every project"
+        );
         ledger.set_event_project(&["/run/project_name", "/project_name"]);
         assert!(ledger.concerns(&web, "web"));
         assert!(!ledger.concerns(&web, "api"));
         assert!(!ledger.concerns(&check, "api"));
-        assert!(ledger.concerns(&web, ""), "the repository's installations see every run");
+        assert!(
+            ledger.concerns(&web, ""),
+            "the repository's installations see every run"
+        );
         assert!(ledger.concerns(&nameless, "api"));
     }
 
