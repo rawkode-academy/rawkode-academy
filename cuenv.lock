@@ -18,6 +18,12 @@ flake = "."
 digest = "sha256:6b721d24de6292eedebc4cc8450837019db57cb10dd3998ab89decedc873094a"
 lockfile = "flake.lock"
 
+[runtimes."infrastructure/rawkode-cloud"]
+type = "nix"
+flake = "."
+digest = "sha256:6b721d24de6292eedebc4cc8450837019db57cb10dd3998ab89decedc873094a"
+lockfile = "flake.lock"
+
 [runtimes."infrastructure/review-drafts"]
 type = "nix"
 flake = "."
@@ -571,3 +577,22 @@ linux_arm64 = "sha256:0ab29fc21699f34345cf0bbbe44745fd1b143b7c73b410c1dc4abe05ff
 windows_386 = "sha256:a676549a98164b61630658cbeb6c17820331ca04a049dc9b5095996a0c31ffbe"
 windows_amd64 = "sha256:6b757d034831243d67ddda869eac4368cef539848bd97511f4d68f1aa38a9c88"
 windows_arm64 = "sha256:e739a0b7e81ca816944a18a38e679f4015edf8be7ac319815cdea865ba7727d7"
+
+[infrastructure_providers."registry.terraform.io/scaleway/scaleway"]
+version = "2.95.0"
+schema_digest = "sha256:89b41198a6aeb0037b005ff9fd07735c96d2ae244f7151a7ab9ebc5e7db22448"
+
+[infrastructure_providers."registry.terraform.io/scaleway/scaleway".platforms]
+darwin_amd64 = "sha256:d8e12a631473835c213f45e74d1a8f5718a6fc8dae297451de0bedeade4ade50"
+darwin_arm64 = "sha256:1be83fa690d71700025b0a71feb64acdb424ac034813d81979e38b69bf611f42"
+freebsd_386 = "sha256:7b3b3e51f3d42f04fa2b8da7fd5288f143775905ce8e9cd309d5b72d27289da5"
+freebsd_amd64 = "sha256:cc8dea87a6b1e05b40549cd44bffafe051404e16b4092ec9cdea8dfd7a24e5c5"
+freebsd_arm = "sha256:858aa4873716accecf8530a4af3d08e9ae4b3ad85b9ed033a6ce873a39a2fed9"
+freebsd_arm64 = "sha256:2264e0bdddf912c45675770cabfb81a7aac0ba5b9052ff082b2bddc95c1ec984"
+linux_386 = "sha256:fcea3a208ab5f2208351b36585008bec55371048cea373ff0110aba96beb04d3"
+linux_amd64 = "sha256:1eb0c2616d6170f0009dc02cdeb8b13b7a9946389d1c91dc133d9d0e2d451ea8"
+linux_arm = "sha256:99b815c6ae4164a7719b5afed093772bc57f23381c70c16d4da1c3667649da0f"
+linux_arm64 = "sha256:07fa5e4c2bc0975f1b27226103eab4814f445cad34321a7be5e820fcd1ebcc71"
+windows_386 = "sha256:5c8aba7eb8a7d89572bf15ca72f726aa0b31d0acb46e95dd4f638289a1842a1d"
+windows_amd64 = "sha256:864a72cbeae0f13b219b7419318e04dc2c2e9fdc107d1332244c18544522f291"
+windows_arm64 = "sha256:0fa031cadcdf80c1410dcbb7ca4e9e5079cc89167a2afbf4a851c280ddebaefc"
