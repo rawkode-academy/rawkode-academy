@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -251,6 +251,7 @@ impl NamespaceAuth {
         }
     }
 
+    #[tracing::instrument(skip(self, oidc_jwt), fields(tenant_id = %self.tenant_id))]
     async fn exchange_oidc_token(&self, oidc_jwt: &str) -> Result<CachedTenantToken, BackendError> {
         let url = format!("{}{}", self.iam_endpoint, ISSUE_TENANT_TOKEN_PATH);
         let payload = json!({
@@ -258,19 +259,35 @@ impl NamespaceAuth {
             "tenant_id": self.tenant_id,
         });
 
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        tartan_telemetry::inject_http_context(&mut trace_headers);
+        let started = Instant::now();
         let response = self
             .client
             .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "application/json")
+            .headers(trace_headers)
             .json(&payload)
             .send()
             .await
             .map_err(|err| {
+                tartan_telemetry::metrics().record_http_client(
+                    "namespace-iam",
+                    "POST",
+                    None,
+                    started.elapsed(),
+                );
                 BackendError::Transient(format!("Namespace IAM request failed: {err}"))
             })?;
 
         let status = response.status();
+        tartan_telemetry::metrics().record_http_client(
+            "namespace-iam",
+            "POST",
+            Some(status.as_u16()),
+            started.elapsed(),
+        );
         let bytes =
             read_response_bounded(response, MAX_IAM_RESPONSE_BYTES, "Namespace IAM").await?;
 

@@ -7631,6 +7631,7 @@ dependencies = [
  "tartan-forge",
  "tartan-identity-api",
  "tartan-runner-namespace",
+ "tartan-telemetry",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7668,6 +7669,7 @@ dependencies = [
  "serde_ipld_dagcbor",
  "serde_json",
  "sha2 0.10.9",
+ "tartan-telemetry",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7684,8 +7686,10 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "tartan-telemetry",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -7703,10 +7707,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tartan-telemetry",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -7758,6 +7764,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tartan-telemetry",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7792,6 +7799,7 @@ dependencies = [
  "tartan-config",
  "tartan-extensions",
  "tartan-identity-api",
+ "tartan-telemetry",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7825,6 +7833,7 @@ dependencies = [
  "tartan-attempt-bootstrap",
  "tartan-config",
  "tartan-forge",
+ "tartan-telemetry",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8400,6 +8409,7 @@ dependencies = [
  "tartan-atproto",
  "tartan-devnet",
  "tartan-identity-api",
+ "tartan-telemetry",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

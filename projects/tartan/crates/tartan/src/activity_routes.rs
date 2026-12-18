@@ -204,6 +204,8 @@ mod tests {
             kind: kind.to_owned(),
             at_ms: 1,
             data,
+            traceparent: None,
+            tracestate: None,
         }
     }
 

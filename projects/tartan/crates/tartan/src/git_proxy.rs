@@ -15,6 +15,7 @@
 //! `trusted_forwarders`. The Git host's configured token is forwarded unchanged.
 
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -29,12 +30,14 @@ use crate::gateway::{GatewayState, HttpClientFactory};
 use crate::tree_routes::repos_cover;
 
 /// Request headers forwarded to the Git host.
-const REQUEST_HEADERS: [HeaderName; 5] = [
+const REQUEST_HEADERS: [HeaderName; 7] = [
     header::AUTHORIZATION,
     header::CONTENT_TYPE,
     header::CONTENT_ENCODING,
     header::ACCEPT,
     HeaderName::from_static("git-protocol"),
+    HeaderName::from_static("traceparent"),
+    HeaderName::from_static("tracestate"),
 ];
 
 /// The header that names the person a forwarded push is for.
@@ -280,6 +283,9 @@ pub(crate) async fn git_smart_http(
             forwarded.append(name.clone(), value.clone());
         }
     }
+    // Inject the active span's W3C trace context (overwriting any incoming header with this hop's
+    // child span ID, while preserving an incoming header if no OTel subscriber is active).
+    tartan_telemetry::inject_http_context(&mut forwarded);
     if let Some(account) = account {
         // The person's credential stays here; the Git host sees the forge's, and who it is for.
         let token = match git_host_forwarding_token() {
@@ -301,15 +307,40 @@ pub(crate) async fn git_smart_http(
         forwarded.insert(header::AUTHORIZATION, authorization);
         forwarded.insert(HeaderName::from_static(PRINCIPAL_HEADER), principal);
     }
-    let upstream = http()
-        .request(parts.method, &url)
-        .headers(forwarded)
-        .body(reqwest::Body::wrap_stream(body.into_data_stream()))
-        .send()
-        .await;
+    let method = parts.method;
+    let started = Instant::now();
+    let upstream = tracing::Instrument::instrument(
+        http()
+            .request(method.clone(), &url)
+            .headers(forwarded)
+            .body(reqwest::Body::wrap_stream(body.into_data_stream()))
+            .send(),
+        tracing::info_span!(
+            "git_proxy.forward",
+            repo = %path,
+            suffix,
+            push,
+            http.request.method = %method
+        ),
+    )
+    .await;
     let upstream = match upstream {
-        Ok(response) => response,
+        Ok(response) => {
+            tartan_telemetry::metrics().record_http_client(
+                "walgit-git",
+                method.as_str(),
+                Some(response.status().as_u16()),
+                started.elapsed(),
+            );
+            response
+        }
         Err(error) => {
+            tartan_telemetry::metrics().record_http_client(
+                "walgit-git",
+                method.as_str(),
+                None,
+                started.elapsed(),
+            );
             // The error names the URL, never the request's headers.
             tracing::warn!(%path, %suffix, error = %error.without_url(), "the Git host did not answer");
             return (StatusCode::BAD_GATEWAY, "the Git host did not answer\n").into_response();
@@ -395,5 +426,19 @@ mod tests {
         ] {
             assert!(parse(refused).is_none(), "{refused}");
         }
+    }
+
+    #[test]
+    fn forwarded_request_headers_include_w3c_trace_context() {
+        assert!(
+            super::REQUEST_HEADERS
+                .iter()
+                .any(|h| h.as_str() == tartan_telemetry::TRACEPARENT_HEADER)
+        );
+        assert!(
+            super::REQUEST_HEADERS
+                .iter()
+                .any(|h| h.as_str() == tartan_telemetry::TRACESTATE_HEADER)
+        );
     }
 }

@@ -294,6 +294,7 @@ impl Jetstream {
         identity_handle(&self.client)?.send(WatchedDids {}).await
     }
 
+    #[tracing::instrument(skip_all, fields(url = %self.options.url))]
     async fn connection(
         &self,
         cancel: &CancellationToken,
@@ -477,15 +478,19 @@ impl Jetstream {
         Ok((!dids.is_empty()).then(Instant::now))
     }
 
+    #[tracing::instrument(skip(self, watched, event), fields(did = %event.did, kind = %event.kind))]
     async fn handle(&self, watched: &HashSet<String>, event: Event) {
+        let metrics = tartan_telemetry::metrics();
         if !watched.contains(&event.did) {
             JetstreamStats::bump(&self.stats.ignored_unwatched);
+            metrics.record_jetstream_event(&event.kind, "ignored_unwatched");
             return;
         }
         let identity = match identity_handle(&self.client) {
             Ok(identity) => identity,
             Err(error) => {
                 tracing::warn!(%error, "Jetstream: no identity actor client");
+                metrics.record_jetstream_event(&event.kind, "client_error");
                 return;
             }
         };
@@ -496,10 +501,12 @@ impl Jetstream {
                 };
                 if commit.collection != COLLECTION {
                     JetstreamStats::bump(&self.stats.other_collections);
+                    metrics.record_jetstream_event("commit", "other_collection");
                     return;
                 }
                 if !matches!(commit.operation.as_str(), "delete" | "update") {
                     JetstreamStats::bump(&self.stats.creates_ignored);
+                    metrics.record_jetstream_event("commit", "create_ignored");
                     return;
                 }
                 proof_cache().drop_record(&event.did, &commit.rkey);
@@ -512,9 +519,11 @@ impl Jetstream {
                     .await;
                 match reproved {
                     Ok(outcome) => {
+                        metrics.record_jetstream_event("commit", "reproved");
                         tracing::debug!(did = %event.did, rkey = %commit.rkey, ?outcome, "Jetstream: re-proved")
                     }
                     Err(error) => {
+                        metrics.record_jetstream_event("commit", "reprove_error");
                         tracing::warn!(did = %event.did, %error, "Jetstream: re-proof failed")
                     }
                 }
@@ -528,10 +537,15 @@ impl Jetstream {
                     })
                     .await
                 {
+                    metrics.record_jetstream_event(&event.kind, "refresh_error");
                     tracing::warn!(did = %event.did, %error, "Jetstream: refresh failed");
+                } else {
+                    metrics.record_jetstream_event(&event.kind, "refreshed");
                 }
             }
-            _ => {}
+            _ => {
+                metrics.record_jetstream_event(&event.kind, "ignored");
+            }
         }
     }
 }

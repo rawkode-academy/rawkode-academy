@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
+use tracing::Instrument as _;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimitsBuilder};
 
@@ -238,14 +239,10 @@ impl ExtensionComponent {
 
     /// Calls `init`.
     pub async fn init(&self, env: CallEnvironment) -> Result<CallOutcome<()>> {
-        let timeout = env.limits.clamped().timeout;
-        let (store, result) = with_timeout(timeout, async {
-            let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
-            let result = extension.call_init(&mut store).await?;
-            Ok((store, result))
+        self.run_export(env, CallKind::ReadWrite, "init", |extension, store| {
+            Box::pin(async move { extension.call_init(store).await })
         })
-        .await?;
-        Ok(finish(store, result))
+        .await
     }
 
     /// Calls `call-tool`.
@@ -281,17 +278,17 @@ impl ExtensionComponent {
         context: &types::SlotContext,
         kind: CallKind,
     ) -> Result<CallOutcome<String>> {
-        let timeout = env.limits.clamped().timeout;
-        let (name, args) = (name.to_owned(), args.to_owned());
-        let (store, result) = with_timeout(timeout, async {
-            let (mut store, extension) = self.instantiate(env, kind).await?;
-            let result = extension
-                .call_call_tool(&mut store, &name, &args, context)
-                .await?;
-            Ok((store, result))
+        let name = name.to_owned();
+        let args = args.to_owned();
+        let context = context.clone();
+        self.run_export(env, kind, "call-tool", move |extension, store| {
+            Box::pin(async move {
+                extension
+                    .call_call_tool(store, &name, &args, &context)
+                    .await
+            })
         })
-        .await?;
-        Ok(finish(store, result))
+        .await
     }
 
     /// Calls `render` with the contribution's renderer. It may only read: SQL is read-only,
@@ -304,17 +301,22 @@ impl ExtensionComponent {
         context: &types::SlotContext,
         props: &str,
     ) -> Result<CallOutcome<String>> {
-        let timeout = env.limits.clamped().timeout;
-        let (renderer, props) = (renderer.to_owned(), props.to_owned());
-        let (store, result) = with_timeout(timeout, async {
-            let (mut store, extension) = self.instantiate(env, CallKind::ReadTool).await?;
-            let result = extension
-                .call_render(&mut store, &renderer, context, &props)
-                .await?;
-            Ok((store, result))
-        })
-        .await?;
-        Ok(finish(store, result))
+        let renderer = renderer.to_owned();
+        let props = props.to_owned();
+        let context = context.clone();
+        self.run_export(
+            env,
+            CallKind::ReadTool,
+            "render",
+            move |extension, store| {
+                Box::pin(async move {
+                    extension
+                        .call_render(store, &renderer, &context, &props)
+                        .await
+                })
+            },
+        )
+        .await
     }
 
     /// Calls `badges`, which may only read, as `render` does.
@@ -323,14 +325,16 @@ impl ExtensionComponent {
         env: CallEnvironment,
         context: &types::SlotContext,
     ) -> Result<CallOutcome<String>> {
-        let timeout = env.limits.clamped().timeout;
-        let (store, result) = with_timeout(timeout, async {
-            let (mut store, extension) = self.instantiate(env, CallKind::ReadTool).await?;
-            let result = extension.call_badges(&mut store, context).await?;
-            Ok((store, result))
-        })
-        .await?;
-        Ok(finish(store, result))
+        let context = context.clone();
+        self.run_export(
+            env,
+            CallKind::ReadTool,
+            "badges",
+            move |extension, store| {
+                Box::pin(async move { extension.call_badges(store, &context).await })
+            },
+        )
+        .await
     }
 
     /// Calls `on-action`.
@@ -341,17 +345,22 @@ impl ExtensionComponent {
         payload: &str,
         context: &types::SlotContext,
     ) -> Result<CallOutcome<String>> {
-        let timeout = env.limits.clamped().timeout;
-        let (action, payload) = (action.to_owned(), payload.to_owned());
-        let (store, result) = with_timeout(timeout, async {
-            let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
-            let result = extension
-                .call_on_action(&mut store, &action, &payload, context)
-                .await?;
-            Ok((store, result))
-        })
-        .await?;
-        Ok(finish(store, result))
+        let action = action.to_owned();
+        let payload = payload.to_owned();
+        let context = context.clone();
+        self.run_export(
+            env,
+            CallKind::ReadWrite,
+            "on-action",
+            move |extension, store| {
+                Box::pin(async move {
+                    extension
+                        .call_on_action(store, &action, &payload, &context)
+                        .await
+                })
+            },
+        )
+        .await
     }
 
     /// Calls `on-event`.
@@ -360,27 +369,121 @@ impl ExtensionComponent {
         env: CallEnvironment,
         event: &types::Event,
     ) -> Result<CallOutcome<()>> {
-        let timeout = env.limits.clamped().timeout;
-        let (store, result) = with_timeout(timeout, async {
-            let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
-            let result = extension.call_on_event(&mut store, event).await?;
-            Ok((store, result))
-        })
-        .await?;
-        Ok(finish(store, result))
+        let event = event.clone();
+        self.run_export(
+            env,
+            CallKind::ReadWrite,
+            "on-event",
+            move |extension, store| {
+                Box::pin(async move { extension.call_on_event(store, &event).await })
+            },
+        )
+        .await
     }
 
     /// Calls `on-timer`.
     pub async fn on_timer(&self, env: CallEnvironment, key: &str) -> Result<CallOutcome<()>> {
-        let timeout = env.limits.clamped().timeout;
         let key = key.to_owned();
-        let (store, result) = with_timeout(timeout, async {
-            let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
-            let result = extension.call_on_timer(&mut store, &key).await?;
-            Ok((store, result))
-        })
-        .await?;
-        Ok(finish(store, result))
+        self.run_export(
+            env,
+            CallKind::ReadWrite,
+            "on-timer",
+            move |extension, store| {
+                Box::pin(async move { extension.call_on_timer(store, &key).await })
+            },
+        )
+        .await
+    }
+
+    async fn run_export<T, F>(
+        &self,
+        env: CallEnvironment,
+        kind: CallKind,
+        export: &'static str,
+        invoke: F,
+    ) -> Result<CallOutcome<T>>
+    where
+        F: for<'a> FnOnce(
+            &'a Extension,
+            &'a mut Store<HostState>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = wasmtime::Result<Result<T, ExtensionError>>> + Send + 'a>,
+        >,
+    {
+        let extension_id = env.label.clone();
+        let limits = env.limits.clamped();
+        let initial_fuel = limits.fuel;
+        let timeout = limits.timeout;
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "extension.call",
+            extension_id = %extension_id,
+            export,
+            fuel_consumed = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+        );
+        async {
+            let outcome = with_timeout(timeout, async {
+                let (mut store, extension) = self.instantiate(env, kind).await?;
+                let result = invoke(&extension, &mut store).await;
+                let remaining_fuel = store.get_fuel().unwrap_or(0);
+                Ok((store, result, remaining_fuel))
+            })
+            .await;
+            let elapsed = started.elapsed();
+            let current = tracing::Span::current();
+            match outcome {
+                Ok((store, Ok(result), remaining_fuel)) => {
+                    let fuel_consumed = initial_fuel.saturating_sub(remaining_fuel);
+                    let outcome_label = if result.is_ok() {
+                        "ok"
+                    } else {
+                        "extension_error"
+                    };
+                    current.record("fuel_consumed", fuel_consumed);
+                    current.record("duration_ms", elapsed.as_millis() as u64);
+                    current.record("outcome", outcome_label);
+                    tartan_telemetry::metrics().record_extension_call(
+                        &extension_id,
+                        export,
+                        outcome_label,
+                        elapsed,
+                        fuel_consumed,
+                    );
+                    Ok(finish(store, result))
+                }
+                Ok((_store, Err(err), remaining_fuel)) => {
+                    let fuel_consumed = initial_fuel.saturating_sub(remaining_fuel);
+                    current.record("fuel_consumed", fuel_consumed);
+                    current.record("duration_ms", elapsed.as_millis() as u64);
+                    current.record("outcome", "trap_or_timeout");
+                    tartan_telemetry::metrics().record_extension_call(
+                        &extension_id,
+                        export,
+                        "trap_or_timeout",
+                        elapsed,
+                        fuel_consumed,
+                    );
+                    Err(err.into())
+                }
+                Err(error) => {
+                    current.record("fuel_consumed", 0_u64);
+                    current.record("duration_ms", elapsed.as_millis() as u64);
+                    current.record("outcome", "trap_or_timeout");
+                    tartan_telemetry::metrics().record_extension_call(
+                        &extension_id,
+                        export,
+                        "trap_or_timeout",
+                        elapsed,
+                        0,
+                    );
+                    Err(error)
+                }
+            }
+        }
+        .instrument(span)
+        .await
     }
 
     async fn instantiate(

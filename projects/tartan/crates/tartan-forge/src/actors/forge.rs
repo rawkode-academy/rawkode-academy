@@ -667,6 +667,19 @@ impl Handler<Placement> for Forge {
 
 impl Handler<RegisterSubscriber> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RegisterSubscriber) -> Result<()> {
+        crate::actors::trace_actor_rpc("forge", RegisterSubscriber::NAME, async move {
+            self.handle_register_subscriber(ctx, action).await
+        })
+        .await
+    }
+}
+
+impl Forge {
+    async fn handle_register_subscriber(
+        &self,
+        ctx: Ctx<Self>,
+        action: RegisterSubscriber,
+    ) -> Result<()> {
         let subscriber = action.subscriber;
         let subscriber_name = subscriber.name.as_str().to_owned();
         ctx.sql()

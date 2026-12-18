@@ -45,6 +45,7 @@ tartan-extensions.workspace = true
 tartan-forge.workspace = true
 tartan-identity-api = { workspace = true, features = ["rivetkit"] }
 tartan-runner-namespace.workspace = true
+tartan-telemetry.workspace = true
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 zeroize = "1.8"
 ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", "std"] }

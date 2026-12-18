@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -208,6 +208,7 @@ impl NamespaceRunnerBackend {
         } else {
             req.event.clone()
         };
+        let (traceparent, tracestate) = tartan_telemetry::current_trace_headers();
         BootstrapLaunchSpec {
             clone_url: req.clone_url.clone(),
             head_sha: req.head_sha.clone(),
@@ -234,6 +235,8 @@ impl NamespaceRunnerBackend {
                 ),
             }),
             deadline_secs: Some(req.deadline_secs),
+            traceparent,
+            tracestate,
         }
     }
 
@@ -314,6 +317,7 @@ impl NamespaceRunnerBackend {
         }
     }
 
+    #[tracing::instrument(skip(client, region_endpoint, auth, body), fields(rpc_path))]
     async fn call_rpc<Req, Resp>(
         client: &reqwest::Client,
         region_endpoint: &str,
@@ -330,21 +334,37 @@ impl NamespaceRunnerBackend {
 
         loop {
             let token = auth.bearer_token().await?;
+            let mut trace_headers = reqwest::header::HeaderMap::new();
+            tartan_telemetry::inject_http_context(&mut trace_headers);
+            let started = Instant::now();
             let response = client
                 .post(&url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header(reqwest::header::ACCEPT, "application/json")
+                .headers(trace_headers)
                 .bearer_auth(&token)
                 .json(body)
                 .send()
                 .await
                 .map_err(|err| {
+                    tartan_telemetry::metrics().record_http_client(
+                        "namespace-compute",
+                        "POST",
+                        None,
+                        started.elapsed(),
+                    );
                     BackendError::Transient(format!(
                         "Namespace RPC {rpc_path} transport error: {err}"
                     ))
                 })?;
 
             let status = response.status();
+            tartan_telemetry::metrics().record_http_client(
+                "namespace-compute",
+                "POST",
+                Some(status.as_u16()),
+                started.elapsed(),
+            );
             let bytes = read_response_bounded(
                 response,
                 MAX_CONTROL_RESPONSE_BYTES,
@@ -396,7 +416,7 @@ impl NamespaceRunnerBackend {
         let bootstrap_bin = self.options.bootstrap_bin.clone();
         let connect_grace = self.options.command_connect_grace;
 
-        tokio::spawn(async move {
+        tartan_telemetry::spawn_instrumented(async move {
             // Wait until the VM is ready before invoking CommandService/RunCommandSync.
             let wait_payload = InstanceIdPayload {
                 instance_id: instance_id.clone(),
@@ -511,6 +531,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
         "namespace"
     }
 
+    #[tracing::instrument(skip(self, req), fields(repo_id = %req.repo_id, run_id = %req.run_id, attempt_id = %req.attempt_id))]
     async fn create(&self, req: &CreateInstanceRequest) -> Result<InstanceHandle, BackendError> {
         if !is_digest_pinned(&req.runner_image) {
             return Err(BackendError::Permanent(format!(
@@ -632,6 +653,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
         })
     }
 
+    #[tracing::instrument(skip(self), fields(attempt_id))]
     async fn find_by_attempt(
         &self,
         attempt_id: &str,
@@ -657,6 +679,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
         Ok(found)
     }
 
+    #[tracing::instrument(skip(self, launch_req), fields(instance_id))]
     async fn observe(
         &self,
         instance_id: &str,
@@ -861,6 +884,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
         self.reap(instance_id).await
     }
 
+    #[tracing::instrument(skip(self), fields(instance_id))]
     async fn reap(&self, instance_id: &str) -> Result<(), BackendError> {
         self.abort_and_forget(instance_id).await;
         match Self::call_rpc::<_, serde_json::Value>(
@@ -879,6 +903,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
         }
     }
 
+    #[tracing::instrument(skip(self))]
     async fn list_managed(&self) -> Result<Vec<InstanceHandle>, BackendError> {
         let instances = self
             .list_instances_paginated(&[(LABEL_MANAGED, "true"), (LABEL_FORGE_ID, &self.forge_id)])

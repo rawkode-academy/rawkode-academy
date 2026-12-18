@@ -59,6 +59,8 @@ const SAFE_PASSTHROUGH_ENV_VARS: &[&str] = &[
     "LANG",
     "LC_ALL",
     "TZ",
+    "TRACEPARENT",
+    "TRACESTATE",
 ];
 
 /// How `HEAD` is compared against a base commit SHA in `context.json`.
@@ -174,6 +176,12 @@ pub struct BootstrapLaunchSpec {
     /// Optional hard execution timeout in seconds enforced on `cuenv ci`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_secs: Option<u64>,
+    /// Optional W3C Trace Context `traceparent` propagated from the dispatching forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+    /// Optional W3C Trace Context `tracestate` propagated from the dispatching forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracestate: Option<String>,
 }
 
 impl BootstrapLaunchSpec {
@@ -217,6 +225,12 @@ impl BootstrapLaunchSpec {
         }
         if let Some(registry) = &self.registry {
             registry.validate()?;
+        }
+        if let Some(tp) = &self.traceparent {
+            validate_no_control("traceparent", tp)?;
+        }
+        if let Some(ts) = &self.tracestate {
+            validate_no_control("tracestate", ts)?;
         }
         Ok(())
     }
@@ -399,6 +413,19 @@ pub fn run_attempt(spec: &BootstrapLaunchSpec, opts: &BootstrapOptions) -> Boots
     let started = Instant::now();
     let mut head_sha_verified = false;
     let mut base_sha_resolved = false;
+    let root_span = tracing::info_span!(
+        "bootstrap.run_attempt",
+        run_id = %spec.run_id,
+        attempt_id = %spec.attempt_id,
+        pipeline = %spec.pipeline_name,
+        project_root = %spec.project_root,
+    );
+    tartan_telemetry::set_parent_from_traceparent(
+        &root_span,
+        spec.traceparent.as_deref(),
+        spec.tracestate.as_deref(),
+    );
+    let _enter = root_span.enter();
 
     match run_attempt_inner(
         spec,
@@ -469,35 +496,48 @@ fn run_attempt_inner(
     // 1. Write read-only (0444) generic M2 context.json inside root-owned control_dir (0555)
     //    BEFORE dropping privileges so the unprivileged runner can read but never tamper with it.
     let context_path = opts.control_dir.join("context.json");
-    let context_doc = spec.to_context_file_document();
-    let context_bytes =
-        serde_json::to_vec_pretty(&context_doc).context("serialize M2 context.json")?;
-    fs::write(&context_path, &context_bytes)
-        .with_context(|| format!("write {}", context_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&context_path, fs::Permissions::from_mode(0o444))
-            .with_context(|| format!("chmod 0444 {}", context_path.display()))?;
-        if drop_target.is_some() {
-            fs::set_permissions(&opts.control_dir, fs::Permissions::from_mode(0o555))
-                .with_context(|| format!("chmod 0555 {}", opts.control_dir.display()))?;
+    tracing::info_span!("bootstrap.write_context").in_scope(|| -> Result<()> {
+        let context_doc = spec.to_context_file_document();
+        let context_bytes =
+            serde_json::to_vec_pretty(&context_doc).context("serialize M2 context.json")?;
+        fs::write(&context_path, &context_bytes)
+            .with_context(|| format!("write {}", context_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&context_path, fs::Permissions::from_mode(0o444))
+                .with_context(|| format!("chmod 0444 {}", context_path.display()))?;
+            if drop_target.is_some() {
+                fs::set_permissions(&opts.control_dir, fs::Permissions::from_mode(0o555))
+                    .with_context(|| format!("chmod 0555 {}", opts.control_dir.display()))?;
+            }
         }
-    }
+        Ok(())
+    })?;
 
     // 2. Hand work_dir and runtime_dir to the unprivileged runner and permanently drop privileges
     //    BEFORE running `git` or touching any untrusted repository paths (`cue.mod/gen`).
     let child_drop_target = drop_privileges_before_untrusted_work(opts, drop_target)?;
 
     // 3. Pristine Git checkout of exact head_sha (and optional base_sha) with zero stored credentials.
-    let checkout_info = pristine_git_checkout(
-        &opts.git_bin,
-        &opts.work_dir,
-        &home_dir,
-        spec,
-        opts,
-        child_drop_target,
-    )?;
+    let checkout_started = Instant::now();
+    let checkout_info = tracing::info_span!("bootstrap.git_checkout").in_scope(|| {
+        pristine_git_checkout(
+            &opts.git_bin,
+            &opts.work_dir,
+            &home_dir,
+            spec,
+            opts,
+            child_drop_target,
+        )
+    })?;
+    tracing::info!(
+        phase = "git_checkout",
+        duration_ms = elapsed_u64(checkout_started),
+        head_sha_verified = checkout_info.head_sha_verified,
+        base_sha_resolved = checkout_info.base_sha_resolved,
+        "bootstrap phase complete"
+    );
     *head_sha_verified = checkout_info.head_sha_verified;
     *base_sha_resolved = checkout_info.base_sha_resolved;
 
@@ -517,23 +557,27 @@ fn run_attempt_inner(
                 );
             }
             Ok(meta) if meta.is_dir() => {
+                let restore_started = Instant::now();
                 let gen_dst = cue_mod_path.join("gen");
-                let restored = restore_gitignored_cue_gen(
-                    gen_src,
-                    &gen_dst,
-                    &opts.git_bin,
-                    &opts.work_dir,
-                    &home_dir,
-                    opts,
-                    child_drop_target,
-                )
-                .with_context(|| {
-                    format!(
-                        "restore pre-baked cue.mod/gen from {} to {}",
-                        gen_src.display(),
-                        gen_dst.display()
-                    )
-                })?;
+                let restored = tracing::info_span!("bootstrap.restore_cue_gen")
+                    .in_scope(|| {
+                        restore_gitignored_cue_gen(
+                            gen_src,
+                            &gen_dst,
+                            &opts.git_bin,
+                            &opts.work_dir,
+                            &home_dir,
+                            opts,
+                            child_drop_target,
+                        )
+                    })
+                    .with_context(|| {
+                        format!(
+                            "restore pre-baked cue.mod/gen from {} to {}",
+                            gen_src.display(),
+                            gen_dst.display()
+                        )
+                    })?;
                 if restored > 0 {
                     verify_git_clean(
                         &opts.git_bin,
@@ -544,6 +588,12 @@ fn run_attempt_inner(
                     )
                     .context("verify git status stays clean after restoring cue.mod/gen")?;
                 }
+                tracing::info!(
+                    phase = "restore_cue_gen",
+                    restored,
+                    duration_ms = elapsed_u64(restore_started),
+                    "bootstrap phase complete"
+                );
             }
             _ => {}
         }
@@ -558,21 +608,48 @@ fn run_attempt_inner(
         &cache_dir,
         &config_dir,
     );
+    // Propagate W3C trace context into `cuenv ci`: active span context when available, else the
+    // launch spec's `traceparent`/`tracestate`.
+    let (active_tp, active_ts) = tartan_telemetry::current_trace_headers();
+    if let Some(tp) = active_tp.or_else(|| spec.traceparent.clone())
+        && !tp.trim().is_empty()
+    {
+        child_env.insert("TRACEPARENT".to_owned(), tp);
+    }
+    if let Some(ts) = active_ts.or_else(|| spec.tracestate.clone())
+        && !ts.trim().is_empty()
+    {
+        child_env.insert("TRACESTATE".to_owned(), ts);
+    }
     if let Some(registry) = &spec.registry {
         child_env.extend(registry_env(registry, &spec.head_sha, &docker_config_dir));
     }
 
     // 6. Create zero-unsafe inherited report pipe (FD >= 3, FD_CLOEXEC cleared via POSIX F_DUPFD).
-    let outcome = spawn_cuenv_with_report_fd(
-        spec,
-        opts,
-        &context_path,
-        &child_env,
-        child_drop_target,
-        *head_sha_verified,
-        *base_sha_resolved,
-        started,
-    )?;
+    let cuenv_started = Instant::now();
+    let outcome = tracing::info_span!(
+        "bootstrap.cuenv_ci",
+        pipeline = %spec.pipeline_name,
+        project_root = %spec.project_root
+    )
+    .in_scope(|| {
+        spawn_cuenv_with_report_fd(
+            spec,
+            opts,
+            &context_path,
+            &child_env,
+            child_drop_target,
+            *head_sha_verified,
+            *base_sha_resolved,
+            started,
+        )
+    })?;
+    tracing::info!(
+        phase = "cuenv_ci",
+        exit_code = outcome.exit_code,
+        duration_ms = elapsed_u64(cuenv_started),
+        "bootstrap phase complete"
+    );
 
     Ok(outcome)
 }
@@ -1082,6 +1159,19 @@ pub fn build_sanitized_env(
             && !val.is_empty()
         {
             env.insert((*key).to_owned(), val);
+        }
+    }
+
+    // Forward standard `OTEL_*` observability variables (e.g., `OTEL_EXPORTER_OTLP_ENDPOINT`,
+    // `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`) so `cuenv ci` joins the distributed trace.
+    for (key, val) in std::env::vars() {
+        if key.starts_with("OTEL_")
+            && !val.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            env.insert(key, val);
         }
     }
 
@@ -1676,6 +1766,13 @@ fn elapsed_u64(started: Instant) -> u64 {
 fn validate_non_empty(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() || value.chars().any(|c| c.is_control()) {
         bail!("{field} must be a non-empty string without control characters");
+    }
+    Ok(())
+}
+
+fn validate_no_control(field: &str, value: &str) -> Result<()> {
+    if value.chars().any(|c| c.is_control()) {
+        bail!("{field} must not contain control characters");
     }
     Ok(())
 }

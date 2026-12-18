@@ -168,6 +168,12 @@ impl Cli {
                 event: self.event.clone(),
                 registry: None,
                 deadline_secs: None,
+                traceparent: std::env::var("TRACEPARENT")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty()),
+                tracestate: std::env::var("TRACESTATE")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty()),
             }
         };
 
@@ -256,6 +262,20 @@ fn main() -> ExitCode {
     if cli.standby {
         return run_standby(cli.standby_max_secs);
     }
+    // Emit OTLP traces when configured and stderr logs only when RUST_LOG is set; stdout stays
+    // strictly reserved for the single JSON `BootstrapEnvelope` line.
+    let mut telemetry = {
+        let mut config = tartan_telemetry::TelemetryConfig::from_env("tartan-attempt-bootstrap")
+            .with_service_version(env!("CARGO_PKG_VERSION"))
+            .with_stderr_logs(std::env::var_os("RUST_LOG").is_some());
+        if config.otlp_endpoint.is_some() || config.emit_stderr_logs {
+            tartan_telemetry::init(config).ok()
+        } else {
+            config.emit_stderr_logs = false;
+            tartan_telemetry::init_propagator();
+            None
+        }
+    };
     let envelope = match cli.resolve_spec() {
         Ok(spec) => run_attempt(&spec, &cli.options()),
         Err(error) => BootstrapEnvelope {
@@ -271,6 +291,10 @@ fn main() -> ExitCode {
             timed_out: false,
         },
     };
+
+    if let Some(guard) = telemetry.as_mut() {
+        guard.shutdown();
+    }
 
     match serde_json::to_string(&envelope) {
         Ok(line) => println!("{line}"),

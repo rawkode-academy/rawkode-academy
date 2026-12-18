@@ -84,6 +84,7 @@ pub fn choose_account(ctx: &Ctx, config: &Config, key: &str) -> Result<String> {
 }
 
 /// Git's (or Jujutsu's) sign call: returns the process exit code.
+#[tracing::instrument(skip(ctx), fields(status_fd))]
 pub async fn git_sign(ctx: &Ctx, status_fd: i32, key: &str) -> i32 {
     let status = StatusWriter::new(status_fd);
     let payload = read_payload();
@@ -145,6 +146,7 @@ pub struct Signed {
 }
 
 /// Signs `payload` as the account `key` chooses.
+#[tracing::instrument(skip(ctx, payload), fields(payload_bytes = payload.len()))]
 pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
     let config = Config::load(&ctx.dirs.config)?;
     let did = choose_account(ctx, &config, key)?;

@@ -347,15 +347,48 @@ impl host::Host for HostState {
         let installation = self.label.as_str();
         let truncated = msg.len() > LOG_MSG_MAX_BYTES;
         let msg = truncate_utf8(&msg, LOG_MSG_MAX_BYTES);
-        match (level, truncated) {
-            (host::Level::Debug, false) => tracing::debug!(installation, "{msg}"),
-            (host::Level::Info, false) => tracing::info!(installation, "{msg}"),
-            (host::Level::Warn, false) => tracing::warn!(installation, "{msg}"),
-            (host::Level::Error, false) => tracing::error!(installation, "{msg}"),
-            (host::Level::Debug, true) => tracing::debug!(installation, "{msg}... [truncated]"),
-            (host::Level::Info, true) => tracing::info!(installation, "{msg}... [truncated]"),
-            (host::Level::Warn, true) => tracing::warn!(installation, "{msg}... [truncated]"),
-            (host::Level::Error, true) => tracing::error!(installation, "{msg}... [truncated]"),
+        let formatted: std::borrow::Cow<'_, str> = if truncated {
+            std::borrow::Cow::Owned(format!("{msg}... [truncated]"))
+        } else {
+            std::borrow::Cow::Borrowed(msg)
+        };
+        match level {
+            host::Level::Debug => {
+                tracing::debug!(
+                    target: "tartan_extension",
+                    extension_id = installation,
+                    installation,
+                    extension_level = "debug",
+                    message = %formatted,
+                );
+            }
+            host::Level::Info => {
+                tracing::info!(
+                    target: "tartan_extension",
+                    extension_id = installation,
+                    installation,
+                    extension_level = "info",
+                    message = %formatted,
+                );
+            }
+            host::Level::Warn => {
+                tracing::warn!(
+                    target: "tartan_extension",
+                    extension_id = installation,
+                    installation,
+                    extension_level = "warn",
+                    message = %formatted,
+                );
+            }
+            host::Level::Error => {
+                tracing::error!(
+                    target: "tartan_extension",
+                    extension_id = installation,
+                    installation,
+                    extension_level = "error",
+                    message = %formatted,
+                );
+            }
         }
         Ok(())
     }

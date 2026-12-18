@@ -1324,14 +1324,20 @@ fn lacks(rights: &[String], needed: Right, what: &str) -> Option<CallReply> {
 
 impl Handler<CallTool> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallTool) -> Result<CallReply> {
-        self.handle_call_tool(ctx, action, Vec::new(), false).await
+        crate::actors::trace_actor_rpc("extension", CallTool::NAME, async move {
+            self.handle_call_tool(ctx, action, Vec::new(), false).await
+        })
+        .await
     }
 }
 
 impl Handler<CallToolNested> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallToolNested) -> Result<CallReply> {
-        self.handle_call_tool(ctx, action.call, action.call_stack, true)
-            .await
+        crate::actors::trace_actor_rpc("extension", CallToolNested::NAME, async move {
+            self.handle_call_tool(ctx, action.call, action.call_stack, true)
+                .await
+        })
+        .await
     }
 }
 
@@ -1557,124 +1563,147 @@ impl Handler<DeliverEvents> for Extension {
             if envelope.seq <= cursor {
                 continue;
             }
-            let event = to_extension_event(&envelope, &spec);
-            let limits = loaded.package.manifest.limits_for(CallEntry::Event);
-            let tx = self.begin_call_tx(&ctx, "ext_event", limits).await?;
-            let env = self.environment(
-                &spec,
-                &loaded,
-                CallEntry::Event,
-                self.tx_sql(&ctx, tx.clone()),
+            let event_span = tracing::info_span!(
+                "extension.deliver_event",
+                installation = %self.id,
+                source = %envelope.source,
+                seq = envelope.seq,
+                kind = %envelope.kind,
             );
-            let outcome = match loaded.component.on_event(env, &event).await {
-                Ok(CallOutcome {
-                    result: Ok(()),
-                    effects,
-                }) => match self.prepare_effects(&spec, None, effects) {
-                    Ok(prepared) => match self.stage_effects_in_tx(&tx, &spec, prepared).await {
-                        Ok(staged) => EventOutcome::Succeeded(staged),
+            tartan_telemetry::set_parent_from_traceparent(
+                &event_span,
+                envelope.traceparent.as_deref(),
+                envelope.tracestate.as_deref(),
+            );
+            let event = to_extension_event(&envelope, &spec);
+            tracing::Instrument::instrument(
+                async {
+                    let limits = loaded.package.manifest.limits_for(CallEntry::Event);
+                    let tx = self.begin_call_tx(&ctx, "ext_event", limits).await?;
+                    let env = self.environment(
+                        &spec,
+                        &loaded,
+                        CallEntry::Event,
+                        self.tx_sql(&ctx, tx.clone()),
+                    );
+                    let outcome = match loaded.component.on_event(env, &event).await {
+                        Ok(CallOutcome {
+                            result: Ok(()),
+                            effects,
+                        }) => match self.prepare_effects(&spec, None, effects) {
+                            Ok(prepared) => {
+                                match self.stage_effects_in_tx(&tx, &spec, prepared).await {
+                                    Ok(staged) => EventOutcome::Succeeded(staged),
+                                    Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
+                                }
+                            }
+                            Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
+                        },
+                        Ok(CallOutcome {
+                            result: Err(ExtensionError::Unavailable(message)),
+                            ..
+                        }) => EventOutcome::Transient(message),
+                        Ok(CallOutcome {
+                            result: Err(error), ..
+                        }) => match failed(error) {
+                            CallReply::Failed { kind, message } => {
+                                EventOutcome::DeadLetter(format!("{kind}: {message}"))
+                            }
+                            CallReply::Ok(_) => {
+                                EventOutcome::DeadLetter("unknown error".to_owned())
+                            }
+                        },
+                        // A trap, an exhausted limit or a timeout: the same event would fail again.
                         Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
-                    },
-                    Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
-                },
-                Ok(CallOutcome {
-                    result: Err(ExtensionError::Unavailable(message)),
-                    ..
-                }) => EventOutcome::Transient(message),
-                Ok(CallOutcome {
-                    result: Err(error), ..
-                }) => match failed(error) {
-                    CallReply::Failed { kind, message } => {
-                        EventOutcome::DeadLetter(format!("{kind}: {message}"))
-                    }
-                    CallReply::Ok(_) => EventOutcome::DeadLetter("unknown error".to_owned()),
-                },
-                // A trap, an exhausted limit or a timeout: the same event would fail again.
-                Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
-            };
+                    };
 
-            match outcome {
-                EventOutcome::Succeeded(staged) => {
-                    if let Err(error) = tx
-                        .execute(
-                            "INSERT INTO _tartan_cursors (source, seq) VALUES (?, ?)
-                             ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-                            Some(vec![
-                                param_text(action.source.as_str()),
-                                BindParam::Integer(i64::try_from(envelope.seq)?),
-                            ]),
-                        )
-                        .await
-                    {
-                        let _ = tx.rollback().await;
-                        return Err(error);
+                    match outcome {
+                        EventOutcome::Succeeded(staged) => {
+                            if let Err(error) = tx
+                                .execute(
+                                    "INSERT INTO _tartan_cursors (source, seq) VALUES (?, ?)
+                                     ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                                    Some(vec![
+                                        param_text(action.source.as_str()),
+                                        BindParam::Integer(i64::try_from(envelope.seq)?),
+                                    ]),
+                                )
+                                .await
+                            {
+                                let _ = tx.rollback().await;
+                                return Err(error);
+                            }
+                            if let Err(error) = tx.commit().await {
+                                let _ = tx.rollback().await;
+                                return Err(error);
+                            }
+                            self.finish_committed_effects(&ctx, staged).await?;
+                        }
+                        EventOutcome::Transient(message) => {
+                            let _ = tx.rollback().await;
+                            bail!(
+                                "{} on-event temporarily unavailable for {}#{}: {message}",
+                                spec.extension_id,
+                                envelope.source,
+                                envelope.seq
+                            );
+                        }
+                        EventOutcome::DeadLetter(reason) => {
+                            // Roll back any partial writes from the failed event before recording
+                            // the dead letter and advancing the cursor atomically.
+                            let _ = tx.rollback().await;
+                            tracing::warn!(
+                                installation = %self.id,
+                                source = %envelope.source,
+                                seq = envelope.seq,
+                                %reason,
+                                "on-event failed; kept as a dead letter"
+                            );
+                            let source_for_cursor = action.source.clone();
+                            let env_source = envelope.source.clone();
+                            let env_kind = envelope.kind.clone();
+                            let seq_i64 = i64::try_from(envelope.seq)?;
+                            ctx.sql()
+                                .transaction(
+                                    move |dead_tx| async move {
+                                        dead_tx
+                                            .execute(
+                                                "INSERT OR REPLACE INTO _tartan_dead_letters
+                                                 (source, seq, type, reason, at_ms) VALUES (?, ?, ?, ?, ?)",
+                                                Some(vec![
+                                                    param_text(env_source.as_str()),
+                                                    BindParam::Integer(seq_i64),
+                                                    param_text(env_kind.as_str()),
+                                                    param_text(reason),
+                                                    BindParam::Integer(crate::sql::now_ms()),
+                                                ]),
+                                            )
+                                            .await?;
+                                        dead_tx
+                                            .execute(
+                                                "INSERT INTO _tartan_cursors (source, seq) VALUES (?, ?)
+                                                 ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                                                Some(vec![
+                                                    param_text(source_for_cursor.as_str()),
+                                                    BindParam::Integer(seq_i64),
+                                                ]),
+                                            )
+                                            .await?;
+                                        Ok(())
+                                    },
+                                    SqliteTransactionOptions {
+                                        name: Some("ext_dead_letter"),
+                                        timeout: None,
+                                    },
+                                )
+                                .await?;
+                        }
                     }
-                    if let Err(error) = tx.commit().await {
-                        let _ = tx.rollback().await;
-                        return Err(error);
-                    }
-                    self.finish_committed_effects(&ctx, staged).await?;
-                }
-                EventOutcome::Transient(message) => {
-                    let _ = tx.rollback().await;
-                    bail!(
-                        "{} on-event temporarily unavailable for {}#{}: {message}",
-                        spec.extension_id,
-                        envelope.source,
-                        envelope.seq
-                    );
-                }
-                EventOutcome::DeadLetter(reason) => {
-                    // Roll back any partial writes from the failed event before recording the
-                    // dead letter and advancing the cursor atomically.
-                    let _ = tx.rollback().await;
-                    tracing::warn!(
-                        installation = %self.id,
-                        source = %envelope.source,
-                        seq = envelope.seq,
-                        %reason,
-                        "on-event failed; kept as a dead letter"
-                    );
-                    let source_for_cursor = action.source.clone();
-                    let env_source = envelope.source.clone();
-                    let env_kind = envelope.kind.clone();
-                    let seq_i64 = i64::try_from(envelope.seq)?;
-                    ctx.sql()
-                        .transaction(
-                            move |dead_tx| async move {
-                                dead_tx
-                                    .execute(
-                                        "INSERT OR REPLACE INTO _tartan_dead_letters
-                                         (source, seq, type, reason, at_ms) VALUES (?, ?, ?, ?, ?)",
-                                        Some(vec![
-                                            param_text(env_source.as_str()),
-                                            BindParam::Integer(seq_i64),
-                                            param_text(env_kind.as_str()),
-                                            param_text(reason),
-                                            BindParam::Integer(crate::sql::now_ms()),
-                                        ]),
-                                    )
-                                    .await?;
-                                dead_tx
-                                    .execute(
-                                        "INSERT INTO _tartan_cursors (source, seq) VALUES (?, ?)
-                                         ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-                                        Some(vec![
-                                            param_text(source_for_cursor.as_str()),
-                                            BindParam::Integer(seq_i64),
-                                        ]),
-                                    )
-                                    .await?;
-                                Ok(())
-                            },
-                            SqliteTransactionOptions {
-                                name: Some("ext_dead_letter"),
-                                timeout: None,
-                            },
-                        )
-                        .await?;
-                }
-            }
+                    Ok::<(), anyhow::Error>(())
+                },
+                event_span,
+            )
+            .await?;
             drop(_call);
             tokio::task::yield_now().await;
         }

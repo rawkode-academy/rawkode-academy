@@ -41,6 +41,7 @@ pub enum WriteOutcome {
 }
 
 /// `applyWrites` holding exactly `creates`, bounded to `timeout`.
+#[tracing::instrument(skip(resolver, session, creates), fields(did = %session.did, count = creates.len()))]
 pub async fn apply_writes(
     resolver: &VerifyingResolver,
     session: &mut SigningSession,
@@ -107,6 +108,7 @@ pub async fn apply_writes(
 }
 
 /// `deleteRecord` of `rkey` in the signature collection.
+#[tracing::instrument(skip(resolver, session), fields(did = %session.did, rkey))]
 pub async fn delete_record(
     resolver: &VerifyingResolver,
     session: &mut SigningSession,
@@ -149,6 +151,7 @@ fn describe(status: u16, body: &Value) -> String {
     }
 }
 
+#[tracing::instrument(skip(resolver, session, body), fields(pds = %session.pds, xrpc_method = method))]
 async fn post(
     resolver: &VerifyingResolver,
     session: &mut SigningSession,
@@ -156,13 +159,14 @@ async fn post(
     body: &Value,
     timeout: Duration,
 ) -> Result<http::Response<Vec<u8>>, String> {
-    let request = http::Request::builder()
+    let mut request = http::Request::builder()
         .method("POST")
         .uri(format!("{}/xrpc/{method}", session.pds))
         .header("Authorization", format!("DPoP {}", session.access_token))
         .header("Content-Type", "application/json")
         .body(serde_json::to_vec(body).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())?;
+    tartan_telemetry::inject_http_context(request.headers_mut());
     let host = host_of(&session.pds);
     match tokio::time::timeout(
         timeout,
@@ -201,6 +205,7 @@ pub enum Lookup {
 }
 
 /// Reads a signature record (public; no session).
+#[tracing::instrument(skip(resolver), fields(pds, did, rkey))]
 pub async fn get_record(resolver: &VerifyingResolver, pds: &str, did: &str, rkey: &str) -> Lookup {
     let Ok(mut url) = reqwest::Url::parse(&format!("{pds}/xrpc/com.atproto.repo.getRecord")) else {
         return Lookup::Failed(format!("{pds} is not a PDS URL"));

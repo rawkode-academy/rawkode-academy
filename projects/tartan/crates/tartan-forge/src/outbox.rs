@@ -6,6 +6,7 @@
 //! in order and at least once. A failed flush is retried by a scheduled `flush` action.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use rivetkit::prelude::*;
@@ -19,8 +20,9 @@ use crate::actors::subscriber::Deliver;
 use crate::clients::{existing_extension_handle, existing_subscriber_handle};
 use crate::clock::{RetryBackoff, RetryPolicy};
 use crate::event_log::read;
-use crate::sql::{integer, param_integer, param_text};
+use crate::sql::{integer, now_ms, param_integer, param_text};
 use crate::{EventPattern, Recipient, inbox_handle};
+use tracing::Instrument as _;
 
 /// The most events sent to a subscriber in one call.
 const BATCH: u32 = 100;
@@ -156,6 +158,12 @@ impl Outbox {
         }
     }
 
+    fn source_kind(&self) -> &str {
+        self.source
+            .split_once(':')
+            .map_or(self.source.as_str(), |(prefix, _)| prefix)
+    }
+
     /// Flushes in the background, and schedules a retry with exponential backoff if delivery fails.
     pub(crate) fn flush_later<A>(self: &Arc<Self>, ctx: &Ctx<A>, subscribers: SubscriberSource)
     where
@@ -163,16 +171,21 @@ impl Outbox {
     {
         let outbox = Arc::clone(self);
         let ctx = ctx.clone();
-        ctx.clone().wait_until(async move {
-            if let Err(error) = outbox.flush(&ctx, subscribers).await {
-                tracing::warn!(source = %outbox.source, %error, "event delivery failed");
+        let parent_span = tracing::Span::current();
+        ctx.clone().wait_until(
+            async move {
+                if let Err(error) = outbox.flush(&ctx, subscribers).await {
+                    tracing::warn!(source = %outbox.source, %error, "event delivery failed");
+                }
             }
-        });
+            .instrument(parent_span),
+        );
     }
 
     /// Delivers every undelivered event to every scoped subscriber with bounded concurrency.
     /// Aggregates all recipient errors without overwriting earlier failures, and schedules an
     /// exponential-backoff retry (with circuit breaker) when any delivery fails.
+    #[tracing::instrument(skip(self, ctx, subscribers), fields(source = %self.source))]
     pub(crate) async fn flush<A: Actor>(
         self: &Arc<Self>,
         ctx: &Ctx<A>,
@@ -302,38 +315,72 @@ impl Outbox {
                 .filter(|event| pattern.matches(&event.kind) && self.concerns(&event.data, project))
                 .collect();
             if !matching.is_empty() {
+                let recipient_kind = match recipient {
+                    Recipient::Inbox => "inbox",
+                    Recipient::Store { .. } => "subscriber",
+                    Recipient::Installation { .. } => "extension",
+                };
+                let delivery_span = tracing::info_span!(
+                    "outbox.deliver",
+                    source = %self.source,
+                    recipient_kind,
+                    count = matching.len(),
+                );
+                if tartan_telemetry::current_traceparent().is_none()
+                    && let Some(event) = matching.iter().rev().find(|e| e.traceparent.is_some())
+                {
+                    tartan_telemetry::set_parent_from_traceparent(
+                        &delivery_span,
+                        event.traceparent.as_deref(),
+                        event.tracestate.as_deref(),
+                    );
+                }
+                let oldest_at_ms = matching.first().map(|e| e.at_ms);
                 let client = ctx.client()?;
-                match recipient {
-                    Recipient::Inbox => {
-                        inbox_handle(&client)?
-                            .send(Deliver {
-                                source: self.source.clone(),
-                                after: cursor,
-                                through: last,
-                                events: matching,
-                            })
-                            .await?;
+                async {
+                    match recipient {
+                        Recipient::Inbox => {
+                            inbox_handle(&client)?
+                                .send(Deliver {
+                                    source: self.source.clone(),
+                                    after: cursor,
+                                    through: last,
+                                    events: matching,
+                                })
+                                .await?;
+                        }
+                        Recipient::Store { subscriber } => {
+                            existing_subscriber_handle(&client, subscriber.name.as_str())?
+                                .send(Deliver {
+                                    source: self.source.clone(),
+                                    after: cursor,
+                                    through: last,
+                                    events: matching,
+                                })
+                                .await?;
+                        }
+                        Recipient::Installation {
+                            installation_id, ..
+                        } => {
+                            existing_extension_handle(&client, installation_id)?
+                                .send(DeliverEvents {
+                                    source: self.source.clone(),
+                                    events: matching,
+                                })
+                                .await?;
+                        }
                     }
-                    Recipient::Store { subscriber } => {
-                        existing_subscriber_handle(&client, subscriber.name.as_str())?
-                            .send(Deliver {
-                                source: self.source.clone(),
-                                after: cursor,
-                                through: last,
-                                events: matching,
-                            })
-                            .await?;
-                    }
-                    Recipient::Installation {
-                        installation_id, ..
-                    } => {
-                        existing_extension_handle(&client, installation_id)?
-                            .send(DeliverEvents {
-                                source: self.source.clone(),
-                                events: matching,
-                            })
-                            .await?;
-                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .instrument(delivery_span)
+                .await?;
+                if let Some(at_ms) = oldest_at_ms {
+                    let lag_ms = now_ms().saturating_sub(at_ms).max(0) as u64;
+                    tartan_telemetry::metrics().record_outbox_delivery_lag(
+                        self.source_kind(),
+                        recipient_kind,
+                        Duration::from_millis(lag_ms),
+                    );
                 }
             }
             self.set_cursor(ctx, &key, last).await?;
@@ -385,6 +432,7 @@ impl Outbox {
             );
             return;
         };
+        tartan_telemetry::metrics().record_outbox_retry(self.source_kind());
         let scheduled = match rivetkit::action::encode_positional(&Flush {}) {
             Ok(args) => ctx.schedule().after(delay, Flush::NAME, &args).await,
             Err(error) => Err(error),
