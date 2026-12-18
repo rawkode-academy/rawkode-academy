@@ -10,7 +10,8 @@ if [[ $mode == qemu ]]; then
   [[ $(talosctl version --client --short | tail -1) == 'Talos v1.13.14' ]]
   [[ -z $(ip route show match 10.5.0.0/24 | grep -v '^default' || true) ]]
 fi
-cp "$src"/ops/{resource,gateway,addons}.sh ops/
+cp "$src"/ops/{resource,gateway,addons,flux,pin}.sh ops/
+cp -r "$src/third_party" .
 mkdir render
 cp "$src"/render/cilium.cue render/
 (cd "$src" && cue export ./model -e production.versions) >versions
@@ -26,6 +27,14 @@ if [[ $mode == qemu ]]; then
   talosctl cluster create qemu --name "$vm" --state "$work/vms" --cidr 10.5.0.0/24 \
     --presets iso,maintenance --controlplanes 3 --workers 0 --talosconfig-destination "$TALOSCONFIG" \
     --talos-version v1.13.14 --kubernetes-version 1.36.8 --config-patch "$patch"
+  source "$src/tests/console.sh"
+  sed -i '/enrollment:verified:/d' env.cue
+  for i in 1 2 3; do
+    log="$work/vms/$vm/$vm-controlplane-$i.log"
+    pin=$(console_pin "$log" "10.5.0.$((i+1)):50000")
+    printf '_graph:admission:enrollment:verified:cp0%d:"%s"\n' "$i" "$pin" >>env.cue
+    echo "Verified VM $i maintenance key against its own serial console"
+  done
 else
   talosctl gen config lab https://10.5.0.2:6443 --talos-version v1.13.14 \
     --kubernetes-version 1.36.8 --install-disk /dev/vda --config-patch "$patch"
@@ -72,7 +81,8 @@ case $action in
       --patch '{"apiVersion":"v1alpha1","kind":"HostnameConfig","$patch":"delete"}' \
       --patch "{\"apiVersion\":\"v1alpha1\",\"kind\":\"HostnameConfig\",\"hostname\":\"$name\"}" \
       --output "$tmp/config.yaml"
-    talosctl apply-config --insecure -n "$ip" -e "$ip" --file "$tmp/config.yaml"
+    source ops/pin.sh
+    apply_pinned "$tmp/config.yaml"
     status applied ;;
 esac
 exit 1

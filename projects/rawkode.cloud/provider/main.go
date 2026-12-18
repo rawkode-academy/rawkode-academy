@@ -25,7 +25,11 @@ type attributes map[string]string
 
 const digest = "^[0-9a-f]{64}$"
 
+const uuid = "[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+
 var constraints = attributes{
+	"name": "^production-control-plane-0[123]$", "zone": "^fr-par-1$", "project_id": "^6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436$",
+	"offer_id": "^" + uuid + "$", "option_id": "^(included|" + uuid + ")$", "network_id": "^" + uuid + "$", "ipam_id": "^" + uuid + "$",
 	"cluster_ca": digest, "revision": digest, "image_sha256": digest,
 	"slot": "^cp0[123]$", "server_id": "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
 	"write_approval": "^install-[0-9a-f-]{36}-[A-Za-z0-9._-]+$",
@@ -33,7 +37,7 @@ var constraints = attributes{
 	"vlan":      "^[1-9][0-9]{0,3}$",
 	"isolation": "^external-acl-confirmed$", "approval": "^initialize-empty-quorum$",
 	"source_digest": digest,
-	"schematic":     digest,
+	"schematic":     digest, "fingerprint": "^[a-zA-Z0-9+/]{43}=$",
 }
 
 type resource struct {
@@ -44,7 +48,7 @@ type resource struct {
 
 var kinds = []resource{
 	{"install", []string{"slot", "server_id", "private_ip", "write_approval", "disk_serial", "vlan", "schematic", "image_sha256", "isolation"}, false},
-	{"machine", []string{"slot", "server_id", "private_ip", "vlan", "schematic", "isolation"}, false},
+	{"machine", []string{"slot", "server_id", "private_ip", "vlan", "schematic", "isolation", "fingerprint", "disk_serial", "image_sha256", "write_approval"}, false},
 	{"etcd", []string{"approval"}, false},
 	{"gateway", nil, true},
 	{"cilium", nil, true},
@@ -57,6 +61,7 @@ func provider() *schema.Provider {
 		r.fields = append(r.fields, "cluster_ca", "revision")
 		p.ResourcesMap["cloud_"+r.kind] = r.definition()
 	}
+	p.ResourcesMap["cloud_order"] = orderResource()
 	return p
 }
 
@@ -119,16 +124,23 @@ func (r resource) adopt(ctx context.Context, d *schema.ResourceData, _ any) ([]*
 // Only the adjacent reviewed adapter can be invoked. Run it with a per-action
 // allowlist. Never relay subprocess output into a plugin diagnostic or a log.
 func (r resource) invoke(ctx context.Context, a attributes, op string) string {
-	if r.kind == "install" && a["write_approval"] != "install-"+a["server_id"]+"-"+a["disk_serial"] {
+	if (r.kind == "install" || r.kind == "machine") && a["write_approval"] != "install-"+a["server_id"]+"-"+a["disk_serial"] {
 		return ""
 	}
 	bin, err := os.Executable()
 	if err != nil {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, "bash", "ops/resource.sh", r.kind, op)
+	adapter := "ops/resource.sh"
+	if r.kind == "order" {
+		adapter = "ops/order.sh"
+	}
+	cmd := exec.CommandContext(ctx, "bash", adapter, r.kind, op)
 	cmd.Dir = filepath.Dir(filepath.Dir(bin))
-	allow := []string{"HOME", "PATH", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "TALOS_SECRETS_YAML"}
+	allow := []string{"HOME", "PATH", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"}
+	if r.kind != "order" {
+		allow = append(allow, "TALOS_SECRETS_YAML")
+	}
 	if a["slot"] != "" {
 		allow = append(allow, "SCW_ACCESS_KEY", "SCW_SECRET_KEY")
 	}

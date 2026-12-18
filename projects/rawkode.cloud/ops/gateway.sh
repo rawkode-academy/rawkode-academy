@@ -1,12 +1,10 @@
 # Gateway API CRDs are reconciled against the authenticated API server.
-manifest=".tmp/gateway-$REVIEWED_REVISION.yaml"
-if [[ ! -f $manifest ]]; then
-  gateway=$(jq -er .versions.gatewayAPI <<<"$fleet")
-  curl --max-time 90 -fsSL "https://github.com/kubernetes-sigs/gateway-api/releases/download/$gateway/experimental-install.yaml" -o "$tmp/gateway"
-  printf '%s  %s\n' "$REVIEWED_REVISION" "$tmp/gateway" | sha256sum -c -
-  mv "$tmp/gateway" "$manifest"
-fi
+gateway=$(jq -er .versions.gatewayAPI <<<"$fleet")
+manifest="$tmp/gateway.yaml"
+gzip -dc "third_party/gateway-api/$gateway.yaml.gz" >"$manifest"
 printf '%s  %s\n' "$REVIEWED_REVISION" "$manifest" | sha256sum -c -
+# Every bundled CRD must report the selected release.
+awk -v v="$gateway" '/gateway.networking.k8s.io\/bundle-version:/ {if ($2 != v) exit 1; n++} END {if (n != 12) exit 1}' "$manifest"
 if [[ $action == apply ]]; then
   kubectl apply --server-side --field-manager=rawkode-cloud -f "$manifest"
   status applied

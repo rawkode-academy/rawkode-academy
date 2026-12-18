@@ -21,6 +21,9 @@ remote=$(ssh "${ssh_opts[@]}" "$target" 'umask 077; mktemp /run/rawkode.XXXXXXXX
 ssh "${ssh_opts[@]}" "$target" "cat > $remote" <"$artifact.zst"
 hash=$(sha256sum "$artifact.zst" | cut -d' ' -f1)
 [[ $hash == "$REVIEWED_IMAGE_SHA256" ]]
+[[ $DISK_SERIAL == "$REVIEWED_DISK_SERIAL" && $REVIEWED_WRITE_APPROVAL == "install-$id-$DISK_SERIAL" ]]
+# Persist outside both the install disk and Cuenv state before any disk I/O.
+python3 -I ops/journal.py disk claim >/dev/null
 ssh "${ssh_opts[@]}" "$target" bash -s -- "$disk" "$DISK_SERIAL" "$nic" "$remote" "$hash" <<'RESCUE'
 set -euo pipefail
 disk=$1
@@ -36,5 +39,9 @@ echo "$5  $4" | sha256sum --check
 zstd -t "$4"
 zstd -dc "$4" | dd of="$disk" bs=4M conv=fsync status=progress
 sync
+bytes=$(zstd -dc "$4" | wc -c)
+expected=$(zstd -dc "$4" | sha256sum)
+[[ $bytes -gt 0 && $(head -c "$bytes" "$disk" | sha256sum) == "$expected" ]]
 RESCUE
+python3 -I ops/journal.py disk complete
 scw baremetal server reboot "$id" zone="$zone" boot-type=normal

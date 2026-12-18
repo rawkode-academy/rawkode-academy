@@ -2,13 +2,13 @@ package cuenv
 
 import (
 	"encoding/json"
+	"list"
 	cloud "github.com/rawkode-academy/rawkode-academy/projects/rawkode.cloud/model:cloud"
 
 	scaleway_provider "registry.terraform.io/scaleway/scaleway:scaleway_provider"
 	"registry.terraform.io/scaleway/scaleway/resources/scaleway_vpc"
 	"registry.terraform.io/scaleway/scaleway/resources/scaleway_vpc_private_network"
 	"registry.terraform.io/scaleway/scaleway/resources/scaleway_ipam_ip"
-	"registry.terraform.io/scaleway/scaleway/resources/scaleway_baremetal_server"
 	infisical_provider "registry.terraform.io/infisical/infisical:infisical_provider"
 	"registry.terraform.io/infisical/infisical/resources/infisical_project_role"
 	"registry.terraform.io/infisical/infisical/resources/infisical_project_scoped_identity"
@@ -36,6 +36,9 @@ infrastructure: {
 
 	providerEnvironment: "isolated"
 	providers: {
+		for _, _ in _orders {
+			cloud: {source: "rawkode/cloud", path: "../../projects/rawkode.cloud/.tmp/terraform-provider-cloud"}
+		}
 		scaleway: scaleway_provider.#Provider & {
 			configuration: {project_id: fleet.project, region: fleet.region, zone: fleet.zone}
 		}
@@ -65,21 +68,22 @@ infrastructure: {
 			}
 		}
 
-		// Scaleway models options and private_network as sets. Pin reviewed
-		// IDs instead of placing cuenv output references inside set elements.
+		// An exclusive, durable claim must precede every paid POST.
 		for slot, order in _orders {
-			(slot): scaleway_baremetal_server.#Resource & {
+			let key = slot
+			(slot): {
+				type:      "cloud_order"
 				dependsOn: ["address_\(slot)", "private"]
 				configuration: {
-					name:                     inventory[slot].name
-					project_id:               fleet.project
-					zone:                     fleet.zone
-					offer:                    order.offerID
-					protected:                true
-					install_config_afterward: true
-					options:                  order.options
-					private_network:          [{id: order.networkID, ipam_ip_ids: [order.ipamID]}]
-					tags:                     ["rawkode-cloud", slot]
+					slot:       key
+					name:       inventory[slot].name
+					private_ip: inventory[slot].ip
+					project_id: fleet.project
+					zone:       fleet.zone
+					offer_id:   order.offerID
+					option_id:  list.Concat([[for opt in order.options {opt.id}], ["included"]])[0]
+					network_id: order.networkID
+					ipam_id:    order.ipamID
 				}
 			}
 		}

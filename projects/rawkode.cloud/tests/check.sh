@@ -17,7 +17,7 @@ cue export . -e env | jq -e 'has("NETBIRD_SETUP_KEY") | not' >/dev/null
 cue export "$infra" -e infrastructure | jq -e '
   .providerEnvironment=="isolated" and .resources.private.configuration.vpc_id.cuenvOutput.name=="vpc" and
   ([.resources[]|select(.type=="scaleway_ipam_ip")]|length)==3 and
-  all(.resources[]|select(.type=="scaleway_baremetal_server"); .configuration.protected==true)' >/dev/null
+  all(.resources[]; .type!="scaleway_baremetal_server")' >/dev/null
 cue export "$infra" -e env >/dev/null
 cue export "$infra" -e tasks >/dev/null
 cue export ./render -e cilium | jq -e '.kubeProxyReplacement and .k8sServicePort==7445' >/dev/null
@@ -38,7 +38,7 @@ export PATH="$lab/bin:$PATH"
 (
   cd "$sandbox"
   printf 'package cuenv\n_orders: {}\n' > orders.cue
-  cue export . -e infrastructure.resources | jq -e 'length==8 and all(.[]; .type!="scaleway_baremetal_server")' >/dev/null
+  cue export . -e infrastructure.resources | jq -e 'length==8 and all(.[]; .type!="cloud_order")' >/dev/null
   reject env MOCK_NETWORK=ambiguous bash quote.sh cp01
   reject env MOCK_STOCK=empty bash quote.sh cp01
   reject env MOCK_ORDERED=yes bash quote.sh cp01
@@ -51,9 +51,9 @@ export PATH="$lab/bin:$PATH"
     rm invalid.cue
   done
   cat "$lab/row" >>orders.cue
-  cue export . -e infrastructure.resources | jq -e 'length==9 and .cp01.configuration.protected and
-    .cp01.configuration.install_config_afterward and (.cp01.configuration.options|length)==1 and
-    (.cp01.configuration.private_network[0].ipam_ip_ids[0]|startswith("2222"))' >/dev/null
+  cue export . -e infrastructure.resources | jq -e 'length==9 and .cp01.type=="cloud_order" and
+    .cp01.configuration.slot=="cp01" and .cp01.configuration.option_id!="included" and
+    (.cp01.configuration.ipam_id|startswith("2222"))' >/dev/null
   reject bash quote.sh cp01
 )
 (
@@ -93,6 +93,8 @@ export PATH="$lab/bin:$PATH"
 source tests/graph.sh
 echo 'Checked zero servers, one explicit order and rejected unsafe inputs.'
 talosctl gen secrets -o "$lab/bundle"
+source tests/flux.sh
+source tests/hardware.sh
 for node in cp01 cp02 cp03; do
   (
     cd "$project"

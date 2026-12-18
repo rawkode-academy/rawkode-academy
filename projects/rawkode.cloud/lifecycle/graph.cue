@@ -16,7 +16,9 @@ import (
 	schematic:     #Hash
 	approveWrite!: "install-\(serverID)-\(serial)"
 }
+#Pin: string & =~"^[A-Za-z0-9+/]{43}=$"
 #Admission: {
+	enrollment:           close({verified?: {cp01: #Pin, cp02: #Pin & !=cp01, cp03: #Pin & !=cp01 & !=cp02}})
 	clusterCA:            #Hash
 	isolation!:           "external-acl-confirmed"
 	bootstrap!:           "initialize-empty-quorum"
@@ -35,6 +37,8 @@ import (
 	machineIntent:  _
 	ciliumIntent:   _
 	platformIntent: _
+	gatewayVersion: "v1.4.1"
+	let gatewayChecksums = {"v1.4.1": "553327e0ff32a1a2be446bf93823c8413cf9253ac6a6d5407eebd1e8d269f69e"}
 	let gate = admission
 	let cluster = {cluster_ca: gate.clusterCA}
 	let members = nodes
@@ -49,43 +53,50 @@ import (
 		for k, node in members {
 			let row = gate[k]
 			let identity = cluster & {
-				slot:       k
-				server_id:  row.serverID
-				private_ip: node.ip
-				vlan:       "\(row.vlan)"
-				schematic:  row.schematic
-				isolation:  gate.isolation
-				revision:   machineRevision
+				slot:           k
+				server_id:      row.serverID
+				private_ip:     node.ip
+				vlan:           "\(row.vlan)"
+				schematic:      row.schematic
+				isolation:      gate.isolation
+				revision:       machineRevision
+				write_approval: row.approveWrite
+				disk_serial:    row.serial
+				image_sha256:   row.imageSHA256
 			}
 			"install_\(k)": {
 				type:          "cloud_install"
-				configuration: identity & {write_approval: row.approveWrite, disk_serial: row.serial, image_sha256: row.imageSHA256}
-			}
-			"machine_\(k)": {
-				type:          "cloud_machine"
-				dependsOn:     ["install_\(k)"]
 				configuration: identity
 			}
+			for _, pins in gate.enrollment {
+				"machine_\(k)": {
+					type:          "cloud_machine"
+					dependsOn:     ["install_\(k)"]
+					configuration: identity & {fingerprint: pins[k]}
+				}
+			}
 		}
-		quorum: {
-			type:          "cloud_etcd"
-			dependsOn:     [for k, _ in members {"machine_\(k)"}]
-			configuration: cluster & {approval: gate.bootstrap, revision: machineRevision}
-		}
-		gateway: {
-			type:          "cloud_gateway"
-			dependsOn:     ["quorum"]
-			configuration: cluster & {revision: "553327e0ff32a1a2be446bf93823c8413cf9253ac6a6d5407eebd1e8d269f69e"}
-		}
-		cilium: {
-			type:          "cloud_cilium"
-			dependsOn:     ["gateway"]
-			configuration: cluster & {revision: networkRevision}
-		}
-		platform: {
-			type:          "cloud_platform"
-			dependsOn:     ["cilium"]
-			configuration: cluster & {revision: platformRevision, source_digest: gate.platformDigest}
+		for _, _ in gate.enrollment {
+			quorum: {
+				type:          "cloud_etcd"
+				dependsOn:     [for k, _ in members {"machine_\(k)"}]
+				configuration: cluster & {approval: gate.bootstrap, revision: machineRevision}
+			}
+			gateway: {
+				type:          "cloud_gateway"
+				dependsOn:     ["quorum"]
+				configuration: cluster & {revision: gatewayChecksums[gatewayVersion]}
+			}
+			cilium: {
+				type:          "cloud_cilium"
+				dependsOn:     ["gateway"]
+				configuration: cluster & {revision: networkRevision}
+			}
+			platform: {
+				type:          "cloud_platform"
+				dependsOn:     ["cilium"]
+				configuration: cluster & {revision: platformRevision, source_digest: gate.platformDigest}
+			}
 		}
 	}
 }

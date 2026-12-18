@@ -12,8 +12,8 @@ func TestProviderContract(t *testing.T) {
 	if err := p.InternalValidate(); err != nil {
 		t.Fatal(err)
 	}
-	if len(p.ResourcesMap) != 6 {
-		t.Fatal("expected six resource types")
+	if len(p.ResourcesMap) != 7 {
+		t.Fatal("expected seven resource types")
 	}
 	for name, res := range p.ResourcesMap {
 		t.Run(name, func(t *testing.T) {

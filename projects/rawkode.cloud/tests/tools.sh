@@ -9,7 +9,7 @@ tmp=$(mktemp -d .tmp/download.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 fetch() {
   echo "Checking $1"
-  curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 "$2" -o "$tmp/$1"
+  curl --connect-timeout 10 --max-time 120 --retry-max-time 180 --proto '=https' --proto-redir '=https' -fsSL --retry 2 "$2" -o "$tmp/$1"
   printf '%s  %s\n' "$3" "$tmp/$1" | sha256sum -c -
 }
 gh=https://github.com

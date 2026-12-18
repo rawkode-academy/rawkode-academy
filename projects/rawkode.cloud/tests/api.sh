@@ -38,9 +38,9 @@ echo
 # Just the production CRD resource and adapter. Replace the Talos credential
 # acquisition boundary with the generated loopback kubeconfig.
 cp "$src/ops/gateway.sh" ops/
-cue export "$src/model" -e production.versions.gatewayAPI --out text >version 2>/dev/null || (cd "$src" && cue export ./model -e production.versions.gatewayAPI --out text) >version
-hash=$(cue export . -e _graph.resources.gateway.configuration.revision --out text)
-curl -fsSL "https://github.com/kubernetes-sigs/gateway-api/releases/download/$(cat version)/experimental-install.yaml" -o ".tmp/gateway-$hash.yaml"
+cp -r "$src/third_party" .
+(cd "$src" && cue export ./model -e production.versions.gatewayAPI --out text) >version
+echo "Checking bundled Gateway API $(cat version) against isolated Kubernetes"
 sed -i 's/resources:_graph.resources/resources:gateway:{type:_graph.resources.gateway.type,configuration:_graph.resources.gateway.configuration}/' env.cue
 cat >ops/resource.sh <<'ADAPTER'
 set -euo pipefail
@@ -57,6 +57,7 @@ source ops/gateway.sh
 ADAPTER
 api_test() {
   jq -e '.data.summary.create==1' result >/dev/null
+  echo "Applying 12 bundled CRDs"
   apply
   kubectl wait crd --all --for=condition=Established --timeout=60s
   [[ $(kubectl get crd -o name | wc -l) == 12 ]]
@@ -65,6 +66,7 @@ api_test() {
   apply
   # Only the ephemeral API server started here can be selected.
   [[ $(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}') == "https://127.0.0.1:$secure" ]]
+  echo "Checking drift detection and repair"
   kubectl delete crd gateways.gateway.networking.k8s.io --timeout=30s
   plan
   jq -e '.data.summary.update==1' result >/dev/null

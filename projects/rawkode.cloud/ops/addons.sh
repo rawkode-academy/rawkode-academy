@@ -28,16 +28,7 @@ cilium_health() {
       jq -e --argjson desired "$(cue export ./render -e cilium)" '.==$desired' &&
     ready_nodes
 }
-platform_health() {
-  local obj
-  for obj in ocirepository/bootstrap kustomization.kustomize.toolkit.fluxcd.io/bootstrap helmrelease/external-secrets clustersecretstore/infisical; do
-    kubectl -n flux-system get "$obj" -o json |
-      jq -e --arg digest "sha256:$REVIEWED_SOURCE_DIGEST" '
-        any(.status.conditions[]; .type=="Ready" and .status=="True") and
-        (.kind!="OCIRepository" or (.spec.ref.digest==$digest and (.status.artifact.revision|endswith($digest))))' || return 1
-  done
-  flux check
-}
+source ops/flux.sh
 cilium=$(jq -er .versions.cilium <<<"$fleet")
 flux_version=$(jq -er .versions.flux <<<"$fleet")
 current=$(get_record)
@@ -83,6 +74,11 @@ case $kind in
       kubectl apply --server-side -f -
     kubectl -n flux-system wait --for=condition=Ready kustomization.kustomize.toolkit.fluxcd.io/bootstrap --timeout=12m
     kubectl -n flux-system wait --for=condition=Ready helmrelease/external-secrets --timeout=10m
+    for ((attempt=0;attempt<120;attempt++)); do
+      if flux_health; then break; fi
+      sleep 5
+    done
+    flux_health
     printf '%s' "$ESO_CLIENT_ID" >"$tmp/clientId"
     printf '%s' "$ESO_CLIENT_SECRET" >"$tmp/clientSecret"
     kubectl -n external-secrets create secret generic infisical-universal-auth \

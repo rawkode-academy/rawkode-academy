@@ -3,6 +3,21 @@ scw version | grep -Eq '(^|[[:space:]])v?2[.]69[.]0([[:space:]]|$)'
 inventory
 image_path
 boot=$(jq -er .boot_type <<<"$server")
+source ops/verify-machine.sh
+schematic=$REVIEWED_SCHEMATIC
+disk=$(jq -er .disk <<<"$fleet")
+export REVIEWED_DISK_PATH="$disk"
+verify_disk() {
+  timeout 15 talosctl get disks "${disk##*/}" "$@" -o json |
+    jq -e --arg serial "$REVIEWED_DISK_SERIAL" '.spec.serial==$serial'
+}
+verify_running() {
+  verify_disk
+  timeout 15 talosctl get extensions -o json |
+    jq -se --arg id "$schematic" '[.[] | .spec.metadata | select(.name=="schematic") | .version]==[$id]'
+  machine
+  verify_machine
+}
 case "$kind/$action" in
   install/apply)
     [[ $boot == rescue ]]
@@ -14,28 +29,35 @@ case "$kind/$action" in
       bash ops/install.sh "$slot"
     status applied ;;
   install/preflight|install/read)
-    if [[ $boot == rescue && $action == preflight ]]; then status absent; fi
-    [[ $boot == normal ]]
-    auth=()
-    if ! authenticated; then
-      maintenance
-      auth=(--insecure -n "$ip" -e "$ip")
+    if [[ $boot == rescue && $action == preflight ]]; then
+      python3 -I ops/journal.py disk available
+      status absent
     fi
-    disk=$(jq -er .disk <<<"$fleet")
-    timeout 15 talosctl get disks "${disk##*/}" "${auth[@]}" -o json |
-      jq -e --arg serial "$REVIEWED_DISK_SERIAL" '.spec.serial==$serial'
+    [[ $boot == normal ]]
+    python3 -I ops/journal.py disk verify
+    if authenticated; then
+      verify_running
+    else
+      maintenance
+      verify_disk --insecure -n "$ip" -e "$ip"
+    fi
     status ready ;;
   machine/preflight|machine/read)
     [[ $boot == normal ]]
-    if authenticated; then status ready; fi
+    python3 -I ops/journal.py disk verify
+    if authenticated; then
+      verify_running
+      status ready
+    fi
     if [[ $action == preflight ]] && maintenance; then status absent; fi ;;
   machine/apply)
-    [[ $boot == normal ]]
+    [[ $boot == normal && $REVIEWED_FINGERPRINT =~ ^[A-Za-z0-9+/]{43}=$ ]]
+    python3 -I ops/journal.py disk verify
     maintenance
-    schematic=$REVIEWED_SCHEMATIC
-    [[ $schematic =~ ^[0-9a-f]{64}$ ]]
+    verify_disk --insecure -n "$ip" -e "$ip"
     machine
-    talosctl apply-config --insecure -n "$ip" -e "$ip" --file "$tmp/node.yaml"
+    source ops/pin.sh
+    apply_pinned "$tmp/node.yaml"
     status applied ;;
 esac
 exit 1

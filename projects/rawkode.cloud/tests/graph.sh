@@ -14,6 +14,7 @@ _commission:production:{
   platformDigest:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   clusterCA:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   credentialGeneration:1
+  enrollment:verified:{cp01:"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",cp02:"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=",cp03:"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="}
   for k in ["1","2","3"] {
     "cp0\(k)":{
       serverID:"00000000-0000-0000-0000-00000000000\(k)"
@@ -37,7 +38,17 @@ CUE
     (.resources.quorum.dependsOn|sort)==["machine_cp01","machine_cp02","machine_cp03"] and
     .resources.platform.dependsOn==["cilium"] and .resources.cilium.dependsOn==["gateway"] and
     .resources.gateway.dependsOn==["quorum"]' >/dev/null
-  for change in '/isolation:/d' '/bootstrap:/d' '/approveWrite:/d' 's/install-/wrong-/' \
+  echo '_commission:production:enrollment:verified:cp03:"wrong"' >>commission.cue
+  reject cue export . -e infrastructure
+  sed 's/gatewayVersion: fleet.versions.gatewayAPI/gatewayVersion: "v1.0.0"/' infrastructure.cue >"$lab/bad-version"
+  cp infrastructure.cue "$lab/original"
+  cp "$lab/bad-version" infrastructure.cue
+  cp "$lab/admitted" commission.cue
+  reject cue export . -e infrastructure
+  cp "$lab/original" infrastructure.cue
+  sed '/enrollment:/d'  "$lab/admitted" >commission.cue
+  cue export . -e infrastructure | jq -e '(.resources|length)==3 and all(.resources[];.type=="cloud_install")' >/dev/null
+  for change in 's/B/A/g' 's/AAAA/%/' '/isolation:/d' '/bootstrap:/d' '/approveWrite:/d' 's/install-/wrong-/' \
     's/vlan:123/vlan:0/' 's/,"3"//' 's/credentialGeneration:1/credentialGeneration:0/'; do
     sed "$change" "$lab/admitted" >commission.cue
     reject cue export . -e infrastructure

@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 src=$PWD
 mode=${1:-fixture}
-case $mode in fixture|qemu|qemu-plan|api|order|metal-plan) ;; *) exit 2;; esac
+case $mode in fixture|qemu|qemu-plan|api|order|order-ok|metal-plan) ;; *) exit 2;; esac
 [[ $(cuenv --version) == "cuenv 0.92.1" ]] || { echo "Use cuenv 0.92.1" >&2; exit 1; }
 [[ -x .tmp/terraform-provider-cloud ]] || { echo "Run cuenv task build-provider first" >&2; exit 1; }
 work=$(mktemp -d)
@@ -15,19 +15,17 @@ cleanup() {
   done
   if [[ -n ${sql:-} ]]; then kill "$sql" 2>/dev/null || true; wait "$sql" || true; fi
   if [[ -n ${vm:-} ]]; then
-    talosctl cluster destroy --state "$work/vms" --name "$vm" || { echo "Inspect $work/vms" >&2; return 1; }
+    timeout 90 talosctl cluster destroy --state "$work/vms" --name "$vm" || { echo "Inspect $work/vms" >&2; return 1; }
   fi
   rm -rf -- "$work"
 }
 trap cleanup EXIT
+trap "exit 130" INT TERM
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 mkdir -p "$work"/{cue.mod,ops,.tmp,home,observed}
 cp ../../cue.mod/module.cue "$work/cue.mod/"
 cp -r lifecycle "$work/"
 cp .tmp/terraform-provider-cloud "$work/.tmp/"
-if [[ $mode == order ]]; then
-  go -C provider build -mod=readonly -o "$work/.tmp/orderfixture" ./internal/orderfixture
-fi
 cp tests/fixture.sh "$work/ops/resource.sh"
 cache=${CUE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cue}
 cd "$work"
@@ -58,6 +56,7 @@ _graph:lifecycle.#Rollout & {
     bootstrap:"initialize-empty-quorum"
     platformDigest:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     credentialGeneration:1
+  enrollment:verified:{cp01:"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",cp02:"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=",cp03:"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="}
     for k in ["1","2","3"] {
       "cp0\(k)":{
         serverID:"00000000-0000-0000-0000-00000000000\(k)"
@@ -105,7 +104,7 @@ talos_access() { [[ -s controller ]]; }
 COMMON
 fi
 if [[ $mode == api ]]; then source "$src/tests/api.sh"; fi
-if [[ $mode == order ]]; then source "$src/tests/order.sh"; fi
+if [[ $mode == order* ]]; then source "$src/tests/order.sh"; fi
 if [[ $mode == metal-plan ]]; then
   # Reuse the real composition with only the backend and inventory replaced.
   mkdir -p projects/rawkode.cloud
@@ -136,7 +135,7 @@ plan() {
 }
 apply() { infra apply --yes --expect-plan "$digest"; }
 plan
-if [[ $mode == order ]]; then order_test; exit; fi
+if [[ $mode == order* ]]; then order_test; exit; fi
 if [[ $mode == api ]]; then
   api_test
   exit
@@ -201,7 +200,7 @@ if [[ $mode == fixture ]]; then
   unlink observed/unreachable
   sed -i 's/DISPOSABLE-/CHANGED-/g' env.cue
   plan
-  jq -e '.data.summary.replace==3' result >/dev/null
+  jq -e '.data.summary.replace==6' result >/dev/null
   refuse apply
   [[ $(wc -l <observed/events) == 11 ]]
 fi

@@ -2,34 +2,29 @@
 
 ## Run the disposable lab
 
-Use a fresh checkout on **Linux amd64** with Bash, Git, curl, GNU coreutils and tar, gzip, xz, jq, Python 3, OpenSSL, Go 1.27 and Nix with flakes enabled. Allow outbound HTTPS to fetch public tools, modules, provider schemas and the pinned Gateway API release. No provider account, credentials, existing cluster, Academy login or Warpgate host is needed. Run the following from the repository root. The optional tool installer verifies SHA-256 hashes and writes binaries only under the ignored project `.tmp/bin`.
+From a fresh **Linux amd64** checkout, run this one command at the repository root. It uses no Scaleway, Academy, Warpgate or state credentials. It installs hash-verified tools under the ignored `projects/rawkode.cloud/.tmp/bin`, runs `cuenv sync -A` and builds the local provider.
 
 ```sh
-set -e
-bash projects/rawkode.cloud/tests/tools.sh
-export PATH="$PWD/projects/rawkode.cloud/.tmp/bin:$PATH"
-cuenv sync -A
-cd projects/rawkode.cloud
-cuenv task build-provider
-cuenv task check
-bash tests/lab.sh metal-plan
-bash tests/lab.sh order
-bash tests/lab.sh fixture
-bash tests/lab.sh api
-bash tests/lab.sh qemu-plan
+bash projects/rawkode.cloud/tests/run.sh
 ```
 
-The repository pins Cuenv CLI 0.92.1 with schema 0.92.0, so a version warning is expected. The checks use throwaway state. `metal-plan` expects ten creates with synthetic inventory. `order` and `fixture` simulate lost provider responses, adoption and reruns. Expect one simulated order, a ten-resource no-op and a final refused replacement test. `api` starts real loopback etcd and a TLS Kubernetes API server, installs 12 Gateway API CRDs, repairs one deleted lab CRD and returns to a no-op. `qemu-plan` expects six creates without booting VMs. The Kubernetes Gateway API resource manages CRDs. Warpgate is a separate external service.
+Prerequisites include Bash, Git, curl, GNU coreutils and tar, gzip, xz, jq, Python 3, OpenSSL, Go 1.27 and Nix with flakes enabled. Allow outbound HTTPS for public tools, modules and schemas. Cuenv CLI 0.92.1 with schema 0.92.0 emits a version warning. The lab uses temporary local state and a 75-minute overall timeout. Run it from a clean checkout. Check the log for skips.
+
+- Expect ten planned lifecycle creates with synthetic inventory, one mock paid POST across a lost reply, refusal and verified import, a ten-resource no-op, drift repair and destructive replacement refusal.
+- A real loopback etcd and TLS Kubernetes API server establish 12 [bundled, hash-verified Gateway API CRDs](third_party/gateway-api/README.md), detect a deletion, repair it and return to a no-op. The six-create QEMU plan does not start VMs.
+- If `qemu-system-x86_64` with SLIRP is available, the default run also boots one diskless Talos v1.13.14 kernel with software emulation. It checks the maintenance API, verifies that a wrong key fails TLS, and runs a dry run with the serial-console key. Only a random loopback port is forwarded. This guest cannot reach external networks and exits without creating a cluster.
 
 ### Boot three disposable Talos VMs
 
-Continue in the same directory and shell on a **dedicated, isolated host** with `qemu-system-x86_64`, firmware, `iproute2`, network administration privileges and read/write access to `/dev/kvm` and `/dev/net/tun`. Allow capacity for three VMs at two vCPUs, 2 GiB RAM and 10 GiB disk each, plus host overhead. Verify that `10.5.0.0/24` is unused, the lab network cannot be reached from outside the test host during unauthenticated maintenance, and the VMs can reach the image registries. The environment variable confirms these conditions. It does not enforce isolation.
+Use the following command **instead** on a dedicated, externally isolated host with the dependencies above, QEMU, OVMF, iproute2, iptables, KVM, TUN and root or non-interactive sudo for the QEMU stage. Only run trusted, reviewed code on that host. Allow at least 8 GiB available memory, three 10 GiB sparse disks with room to grow, two vCPUs per VM, image registry egress and access to Talos CNI downloads. Check both IP families, prevent outside access to the maintenance network and verify that `10.5.0.0/24` is unused. The variable confirms you have verified that isolation.
 
 ```sh
-ISOLATED_QEMU_LAB=10.5.0.0/24 bash tests/lab.sh qemu
+ISOLATED_QEMU_LAB=10.5.0.0/24 bash projects/rawkode.cloud/tests/run.sh
 ```
 
-The test creates blank VMs in maintenance mode. Cuenv configures them, bootstraps etcd, reconciles Gateway API and Cilium, and checks the next plan. Expect three voting members, three named Ready nodes, Cilium ready on all three, and six unchanged resources. The lab removes its VMs and state on exit. A plan alone cannot verify any of these runtime outcomes. No hardware orders, production state, live gateway, Flux or Infisical are involved in this lab.
+The probe fails before VM creation when dependencies are missing. The 45-minute VM stage boots three blank maintenance guests and checks each guest’s latest key against its own serial console. Cuenv applies the machine configs, bootstraps etcd once and reconciles Gateway API and Cilium. Require three voting peers, three named Ready nodes, Cilium ready on all three and six unchanged resources on replan. Cleanup targets only the temporary VM state and prints the state path if destruction fails. Inspect that path and retire the disposable host after an interrupted test. The lab never orders hardware or installs Flux, Infisical or Warpgate.
+
+For a hosted attempt, a maintainer can add the `run-talos-lab` label to a **reviewed, same-repository PR targeting main**. The job uses a standard disposable public-repository GitHub-hosted Ubuntu runner, the labeled head SHA, read-only checkout and no persisted credentials. It checks devices before setup and blocks external ingress to the subnet before boot. Remove and re-add the label for a new revision. A skipped job, unsupported host or six-create plan is not VM evidence.
 
 See [lifecycle coverage, migration gaps and recovery](LIFECYCLE.md). The existing Go CLI stays available pending parity. Do not use both controllers on one fleet.
 
@@ -77,7 +72,9 @@ Every rule uses individual /32 addresses. Keep both management APIs off the publ
 
 ## Review and order hardware
 
-Use a trusted Linux workstation with scw 2.69, OpenSSH, curl, OpenSSL, zstd, GNU coreutils, Helm, Flux 2.10.2 and age. Set the operator's `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` through your secret manager. Use the production Infisical environment and no cuenv `--env` flag. State lives under this project's identity in the existing cuenv-state R2 bucket. Planning uses the read-only state credentials. Apply uses the write credentials. CI has no cloud apply step.
+Use a single trusted provisioning host with scw 2.69.0, OpenSSH, curl, OpenSSL, zstd, GNU coreutils, Helm, Flux 2.10.2 and age. Set the operator's `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` through your secret manager. Use the production Infisical environment and no cuenv `--env` flag. State lives under this project's identity in the existing cuenv-state R2 bucket. Planning uses the read-only state credentials. Apply uses the write credentials. CI has no cloud apply step.
+
+Before any paid operation, build the reviewed local provider with `cuenv task build-provider` in `projects/rawkode.cloud`. Authorize exactly one durable provisioning account for the project. On that host provision a protected, persistent `~/.local/state/rawkode-cloud` directory (0700) with an `authority` file (0600) containing only the project UUID from `model/production.cue`. Initialize it **once**, only after reconciling any existing orders, disks and prior journals. Use storage with exclusive creation, fsync and protected backups. Restrict order and disk access to that authority. A fresh home, stale restore, lost ledger or second host invalidates the fence. Stop and recover the original ledger before further operations.
 
 1. Check the Scaleway account and billing status, available machines and private networks. Account for any previous infrastructure before the first apply. Import existing objects or stop on duplicates. Confirm `10.77.0.0/24` is free and reachable over an isolated provisioning route. The three reservations are `.11` to `.13`.
 2. Store `SCW_ACCESS_KEY` and `SCW_SECRET_KEY` in `/projects/rawkode-cloud`. In `infrastructure/rawkode-cloud` review the initial eight resources. There should be a VPC, a private network, three reserved addresses and three Infisical objects. Review the state identity, potential costs and every replacement. cuenv infrastructure is experimental and replaces by deleting first.
@@ -89,8 +86,8 @@ cuenv i apply --expect-plan 'sha256:<reviewed-digest>'
 cuenv task quote-cp01
 ```
 
-4. Check availability, monthly commitment, installation fee and Private Network price in Scaleway. The quote prints provider prices and a proposed `_orders: cp01: {...}` row. Review it against the reservation and append just that row to `orders.cue`. Keep previous rows. Scaleway represents network attachments and options as sets, where cuenv 0.92 cannot resolve nested output references. Recheck the IDs if the network, address or offer changes.
-5. Plan again. Proceed only if the sole addition is the intended protected server. Applying the new digest **orders billable hardware**. An installation failure leaves the server billable. Repeat the quote and review per additional slot. Removing a row requests deletion. Review and disable protection separately only for an approved decommission.
+4. Check availability, monthly commitment, installation fee and Private Network price in Scaleway. The quote prints provider prices and a proposed `_orders: cp01: {...}` row. Review it against the reservation and append just that row to `orders.cue`. Keep previous rows. The local `cloud_order` provider binds these reviewed IDs to a single durable claim and tags the paid request with a unique correlation ID. Recheck the IDs if the network, address or offer changes.
+5. Plan again. Proceed only if the sole addition is the intended protected server. Applying the new digest **orders billable hardware**. An installation failure leaves the server billable. Repeat the quote and review per additional slot. Removing a row plans deletion, which the local provider refuses. Decommission separately under explicit approval.
 
 ## Commission the cluster through Cuenv
 
@@ -134,9 +131,19 @@ cuenv i apply --expect-plan 'sha256:<reviewed-digest>'
 cuenv i plan
 ```
 
-Installation writes the approved image to the blank OS disk, then reboots. Partitions, mounts and signatures block writing, but unlabelled data cannot be detected. The second disk is untouched. Cuenv applies each machine configuration over the isolated maintenance route, then uses authenticated APIs for bootstrap and convergence.
+The first plan should contain exactly **three installation resources**. A durable intent precedes each disk write. Installation verifies the compressed digest and exact decompressed bytes read back from the approved blank disk, records a receipt on the provisioning host, then reboots. Partitions, mounts and signatures block writing, but unlabelled data cannot be detected. The second disk is untouched. Keep the external ACL in place. On each independently authenticated provider console confirm the slot, serial, private address and most recent Talos `server certificate issued` fingerprint. A certificate can rotate after the initial command hint. Use SHA-256 SPKI in standard base64 with its trailing `=`. Never learn the trusted key from the unauthenticated network. Record the three distinct public pins inside the same `_commission.production` object, for example
 
-The lifecycle uses its own `rawkode-cloud` state identity in the existing private R2 bucket. No lifecycle infrastructure is enabled while `_commission` is empty. Expect ten creates on a genuinely empty fleet and ten unchanged resources after convergence. Check every difference, including refreshes. An empty order list, an empty admission or a successful render proves nothing about a running cluster. On interruption, [recover or import before retrying](LIFECYCLE.md#interruption-and-adoption). Never run a second controller against the same fleet.
+```cue
+enrollment: verified: {
+    cp01: "<verified cp01 SPKI>"
+    cp02: "<verified cp02 SPKI>"
+    cp03: "<verified cp03 SPKI>"
+}
+```
+
+Review the next plan for seven additional resources, then apply only that reviewed digest. Cuenv passes the verified key to `talosctl apply-config --cert-fingerprint`. A changed pin requires a new independent review. Retain the pins for subsequent plans. Authenticated reads check the running schematic, disk and the active and persisted machine configuration before bootstrap and convergence. Before enabling Warpgate, require `cuenv task health` to verify Flux applied the exact reviewed source revision at the current generation.
+
+The lifecycle uses its own `rawkode-cloud` state identity in the existing private R2 bucket. No lifecycle infrastructure is enabled while `_commission` is empty. Expect ten unchanged resources after both commissioning phases converge. Check every difference, including refreshes. An empty order list, an empty admission or a successful render proves nothing about a running cluster. On interruption, [recover or import before retrying](LIFECYCLE.md#interruption-and-adoption). Never run a second controller against the same fleet.
 
 
 ## Everyday access from a fresh laptop

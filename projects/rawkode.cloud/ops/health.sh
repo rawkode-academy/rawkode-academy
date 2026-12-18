@@ -10,6 +10,6 @@ kubectl get nodes -o json | jq -e --argjson expected "$(jq .nodes <<<"$fleet")" 
   (.items|length)==($expected|length) and
   ($ready|sort) == ([$expected[] | {name,ip}]|sort)' >/dev/null || die "Expected all three named nodes Ready on their reserved IPs"
 kubectl -n kube-system rollout status daemonset/cilium --timeout=2m
-flux check
-kubectl -n flux-system wait --for=condition=Ready ocirepository/bootstrap kustomization.kustomize.toolkit.fluxcd.io/bootstrap helmrelease/external-secrets --timeout=2m
-kubectl wait --for=condition=Ready clustersecretstore/infisical --timeout=2m
+source ops/flux.sh
+REVIEWED_SOURCE_DIGEST=$(cue export . -e infrastructure.resources.platform.configuration.source_digest --out text)
+platform_health || die "The reviewed Flux revision is not healthy. Do not commission Warpgate."

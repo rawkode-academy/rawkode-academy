@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Only list operations are legal in the fixture.
 set -euo pipefail
+if [[ $1 == version ]]; then echo 2.69.0; exit; fi
 case "$1 $2 $3" in
   'baremetal server list')
     if [[ ${MOCK_ORDERED:-} == yes ]]; then
-      echo '[{"name":"production-control-plane-01","project_id":"6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436","offer_id":"33333333-3333-3333-3333-333333333333","id":"55555555-5555-5555-5555-555555555555","protected":true,"boot_type":"normal"}]'
+      echo '[{"name":"production-control-plane-01","project_id":"6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436","offer_id":"33333333-3333-3333-3333-333333333333","id":"55555555-5555-5555-5555-555555555555","protected":true,"boot_type":"normal","ips":[{"address":"192.0.2.1"}]}]' |
+        jq 'if env.MOCK_RESCUE=="yes" then .[0].boot_type="rescue" else . end'
     else
       echo '[]'
     fi ;;

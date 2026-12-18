@@ -1,6 +1,7 @@
 name: Rawkode Cloud
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths: &paths
       - '.github/workflows/rawkode-cloud.yml'
       - 'projects/rawkode.cloud/**'
@@ -19,17 +20,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: rawkode-cloud-${{ github.ref }}
+  group: rawkode-cloud-${{ github.ref }}-${{ github.event.action == 'labeled' }}
   cancel-in-progress: true
 
 jobs:
   validate:
+    if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Report host capabilities without creating VMs
+        run: bash projects/rawkode.cloud/tests/probe.sh
       - name: Install pinned disposable lab tools
         run: |
           bash projects/rawkode.cloud/tests/tools.sh
@@ -42,7 +46,7 @@ jobs:
       - name: Check bootstrap, access and GitOps
         working-directory: projects/rawkode.cloud
         run: |
-          curl -fsSL https://github.com/warp-tech/warpgate/releases/download/v0.32.0/warpgate-v0.32.0-x86_64-linux -o "$RUNNER_TEMP/warpgate"
+          curl --connect-timeout 10 --max-time 120 --retry 2 -fsSL https://github.com/warp-tech/warpgate/releases/download/v0.32.0/warpgate-v0.32.0-x86_64-linux -o "$RUNNER_TEMP/warpgate"
           echo "a38edbd7f4a60fb64d2924992cc575190ef918b76601997f6b6dc84e9200e257  $RUNNER_TEMP/warpgate" | sha256sum --check
           chmod +x "$RUNNER_TEMP/warpgate"
           export PATH="$RUNNER_TEMP:$PATH"
@@ -55,9 +59,43 @@ jobs:
           cuenv task build-provider
           go -C provider test -mod=readonly ./...
           go -C provider vet -mod=readonly ./...
-          for mode in metal-plan order fixture api qemu-plan; do
-            bash tests/lab.sh "$mode"
+          for mode in metal-plan order-ok order fixture api qemu-plan; do
+            echo "::group::$mode"
+            timeout --kill-after=90s 10m bash tests/lab.sh "$mode"
+            echo "::endgroup::"
           done
+  # Only a maintainer adding the label for the reviewed revision can request
+  # the privileged VM test. Never use pull_request_target, a self-hosted or
+  # larger runner, cloud credentials, caches from PRs or deployment state.
+  talos-lab:
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      github.event.label.name == 'run-talos-lab' && !github.event.repository.private &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Probe Linux VM support on a disposable hosted runner
+        run: |
+          echo "Testing $(git rev-parse HEAD)"
+          bash projects/rawkode.cloud/tests/probe.sh
+          test -c /dev/kvm && test -c /dev/net/tun || exit 1
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf swtpm iptables
+          # Block new externally routed ingress before any maintenance guest.
+          iface=$(ip -4 route show default | awk 'NR==1 {print $5}')
+          test -n "$iface"
+          sudo iptables -t mangle -I PREROUTING -i "$iface" -d 10.5.0.0/24 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+      - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+      - name: Verify three real Talos nodes through Cuenv
+        run: ISOLATED_QEMU_LAB=10.5.0.0/24 bash projects/rawkode.cloud/tests/run.sh
   publish:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: validate
