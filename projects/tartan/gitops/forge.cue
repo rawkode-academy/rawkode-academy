@@ -57,7 +57,7 @@ ci: {
 	backend: namespace: {
 		region_endpoint: "https://eu.compute.namespaceapis.com"
 		iam_endpoint:    "https://iam.namespaceapis.com"
-		tenant_id:       "dbjdlqg1sjeoq"
+		tenant_id:       "tenant_dbjdlqg1sjeoq"
 		egress_allowlist: ["code.rawkode.academy:443"]
 		auth: {
 			kind:     "oidc"

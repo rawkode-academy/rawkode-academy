@@ -46,10 +46,13 @@ const DEFAULT_PROJECT_ROOT: &str = ".";
 /// Default pipeline name for push-triggered CI runs.
 const DEFAULT_PIPELINE_NAME: &str = "default";
 
-/// The pipelines a push runs for a project: `default`, then the pipelines only the forge
-/// runs (cuenv `providers: ["tartan"]`), found by project discovery.
+/// The pipelines a push runs for a discovered cuenv project: only those whose cuenv
+/// `providers` include `tartan`, each once. The rest (`default` included) belong to the
+/// providers cuenv assigns them, such as GitHub, and a monorepo push must not fan out to
+/// every project on the runner backend. A repository without discovered projects runs
+/// `default` (see [`FALLBACK_PIPELINES`]).
 fn pipelines_to_run(native: Vec<String>) -> Vec<String> {
-    let mut pipelines = vec![DEFAULT_PIPELINE_NAME.to_owned()];
+    let mut pipelines = Vec::new();
     for name in native {
         if !pipelines.contains(&name) {
             pipelines.push(name);
@@ -57,6 +60,10 @@ fn pipelines_to_run(native: Vec<String>) -> Vec<String> {
     }
     pipelines
 }
+
+/// The pipelines a push runs in a repository without discovered cuenv projects.
+const FALLBACK_PIPELINES: &[&str] = &[DEFAULT_PIPELINE_NAME];
+
 /// Default policy revision stored on runs.
 const DEFAULT_POLICY_REVISION: &str = "v1";
 /// Default trust tier stored on runs.
@@ -1189,7 +1196,7 @@ impl CiLedger {
                     _ => vec![(
                         DEFAULT_PROJECT_NAME.to_owned(),
                         DEFAULT_PROJECT_ROOT.to_owned(),
-                        pipelines_to_run(Vec::new()),
+                        FALLBACK_PIPELINES.iter().map(|p| (*p).to_owned()).collect(),
                     )],
                 }
             } else {
@@ -1547,8 +1554,36 @@ impl CiLedger {
         let control = ci_control_handle(&client)?;
         let attempts = self.load_attempts_by_state(ctx, "queued").await?;
         let mut dispatched = 0_u32;
+        let native = if attempts.iter().any(|a| a.trigger_kind == "push") {
+            self.native_pipelines(&client).await
+        } else {
+            None
+        };
 
         for attempt in attempts {
+            if attempt.trigger_kind == "push"
+                && let Some(native) = &native
+                && !native
+                    .get(&attempt.project_name)
+                    .is_some_and(|pipelines| pipelines.contains(&attempt.pipeline_name))
+            {
+                // Queued before pushes ran only the `tartan` pipelines: never start it.
+                self.commit_attempt_outcome(
+                    ctx,
+                    &attempt,
+                    AttemptOutcome::Cancelled {
+                        reason: format!(
+                            "{}/{} is not a Tartan pipeline (its cuenv providers do not include tartan)",
+                            attempt.project_name, attempt.pipeline_name
+                        ),
+                    },
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+                continue;
+            }
             let slot = control
                 .send(AcquireCiSlot {
                     repo_id: self.repo_id.clone(),
@@ -1627,6 +1662,22 @@ impl CiLedger {
         }
 
         Ok(dispatched)
+    }
+
+    /// Each discovered project's Tartan pipelines, or `None` when the repository has no
+    /// discovered projects (pushes then run [`FALLBACK_PIPELINES`]) or they can't be read.
+    async fn native_pipelines(
+        &self,
+        client: &rivetkit::client::Client,
+    ) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
+        let repo = repo_handle(client, &self.repo_id, None).ok()?;
+        let projects = repo.send(ListProjects {}).await.ok()?;
+        (!projects.is_empty()).then(|| {
+            projects
+                .into_iter()
+                .map(|p| (p.name, pipelines_to_run(p.ci_pipelines)))
+                .collect()
+        })
     }
 
     async fn resolve_clone_url(&self, ctx: &Ctx<Self>) -> String {
@@ -3112,11 +3163,11 @@ mod tests {
     use super::pipelines_to_run;
 
     #[test]
-    fn a_push_runs_default_then_the_native_pipelines_once() {
-        assert_eq!(pipelines_to_run(Vec::new()), vec!["default"]);
+    fn a_push_runs_only_the_native_pipelines_once() {
+        assert!(pipelines_to_run(Vec::new()).is_empty());
         assert_eq!(
-            pipelines_to_run(vec!["default".into(), "image".into(), "image".into()]),
-            vec!["default", "image"]
+            pipelines_to_run(vec!["image".into(), "image".into()]),
+            vec!["image"]
         );
     }
 }
