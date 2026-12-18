@@ -687,13 +687,11 @@ pub(crate) fn walk_tree_entries(
             self.path = self.path_deque.pop_front().unwrap_or_default();
         }
 
+        // The traversal pops a component after this, as after `push_path_component`, so the
+        // component is pushed onto the current path too, as gix's own `Recorder` does.
         fn push_back_tracked_path_component(&mut self, component: &BStr) {
-            let mut next = self.path.clone();
-            if !next.is_empty() && !component.is_empty() {
-                next.push(b'/');
-            }
-            next.extend_from_slice(component);
-            self.path_deque.push_back(next);
+            self.push_path_component(component);
+            self.path_deque.push_back(self.path.clone());
         }
 
         fn push_path_component(&mut self, component: &BStr) {

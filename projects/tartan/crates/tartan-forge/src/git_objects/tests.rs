@@ -667,3 +667,72 @@ fn dotted_repo_names_do_not_collide_and_evicted_reads_refetch() {
     assert_eq!(raw.len(), 1);
     assert_eq!(raw[0].oid, chain[0]);
 }
+
+#[test]
+fn files_keep_their_full_paths_in_nested_directories() {
+    let source = Source::new();
+    let work = source.path.join("work");
+    for (path, contents) in [
+        ("env.cue", "root"),
+        ("projects/a/api/env.cue", "api"),
+        ("projects/a/codegen/gen.cue", "codegen"),
+        ("projects/a/env.cue", "a"),
+        ("projects/a/service.cue", "service"),
+        ("projects/b/env.cue", "b"),
+        ("zz/env.cue", "zz"),
+    ] {
+        let file = work.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, contents).expect("write");
+    }
+    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-q", "-m", "files"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        &["push", "-q", &source.url(), "main:refs/keep/files"],
+    );
+    let (_dir, cache) = cache();
+
+    let found = cache
+        .files(
+            "acme/mono",
+            &source.url(),
+            None,
+            &commit,
+            |path| path.ends_with(".cue"),
+            100,
+            1 << 20,
+        )
+        .expect("files");
+    let found: Vec<(&str, &str)> = found
+        .iter()
+        .map(|(path, contents)| (path.as_str(), contents.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("env.cue", "root"),
+            ("projects/a/api/env.cue", "api"),
+            ("projects/a/codegen/gen.cue", "codegen"),
+            ("projects/a/env.cue", "a"),
+            ("projects/a/service.cue", "service"),
+            ("projects/b/env.cue", "b"),
+            ("zz/env.cue", "zz"),
+        ]
+    );
+
+    let all = cache
+        .search(
+            "acme/mono",
+            &source.url(),
+            None,
+            &commit,
+            "",
+            &SearchLimits::default(),
+        )
+        .expect("search");
+    assert!(all.paths.contains(&"projects/a/codegen/gen.cue".to_owned()));
+    assert!(all.paths.contains(&"projects/b/env.cue".to_owned()));
+}
