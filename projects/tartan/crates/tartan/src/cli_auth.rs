@@ -2,9 +2,7 @@
 //! login hand-off*): `tt`'s OAuth client metadata, and the two steps that hand a CLI session to
 //! `tt login`.
 
-use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, Extension, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,8 +15,8 @@ use tartan_identity_api::{
 };
 
 use crate::ApiError;
-use crate::access::Access;
-use crate::client_ip::{bucket, client_ip};
+use crate::access::{Access, CsrfOriginLayer};
+use crate::client_ip::ClientIp;
 use crate::gateway::GatewayState;
 
 /// The scope `tt`'s client declares: `atproto` and both signature-record permissions,
@@ -27,11 +25,15 @@ pub const TT_SCOPE: &str = "atproto repo:academy.rawkode.tartan.signature?action
                             repo:academy.rawkode.tartan.signature?action=delete";
 
 /// The routes, at the root.
-pub(crate) fn routes() -> Router<GatewayState> {
+pub(crate) fn routes(state: GatewayState) -> Router<GatewayState> {
+    let approve_route = CsrfOriginLayer::apply(
+        Router::new().route("/-/auth/cli/approve", post(approve)),
+        state,
+    );
     Router::new()
         .route("/-/auth/tt/client-metadata.json", get(tt_client_metadata))
-        .route("/-/auth/cli/approve", post(approve))
         .route("/-/auth/cli/token", post(token))
+        .merge(approve_route)
 }
 
 /// `tt`'s public native client metadata (design D7, *tt's OAuth client*). It is written by
@@ -83,14 +85,11 @@ struct ApproveBody {
 /// redirect for `tt`, always on `127.0.0.1` with the requested port.
 async fn approve(
     State(state): State<GatewayState>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ClientIp(client): ClientIp,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let access = &state.access;
-    if let Some(refused) = access.check_origin(&headers) {
-        return refused;
-    }
     let Some(secret) = access.session_secret(&headers) else {
         return ApiError::Unauthorized.into_response();
     };
@@ -131,11 +130,6 @@ async fn approve(
         ))
         .into_response();
     }
-    let client = bucket(client_ip(
-        peer.map(|info| info.0.0.ip()),
-        &headers,
-        &access.config.trusted_proxies,
-    ));
     let issued = match identity_handle(&state.client) {
         Ok(identity) => {
             identity
@@ -183,15 +177,9 @@ struct TokenBody {
 /// session, answered once. Unauthenticated and rate-limited per client address.
 async fn token(
     State(state): State<GatewayState>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    ClientIp(client): ClientIp,
     body: axum::body::Bytes,
 ) -> Response {
-    let client = bucket(client_ip(
-        peer.map(|info| info.0.0.ip()),
-        &headers,
-        &state.access.config.trusted_proxies,
-    ));
     if let Err(retry_after) = state.access.cli_tokens.take(&client) {
         return ApiError::TooManyRequests {
             message: "too many CLI code exchanges; try again shortly".to_owned(),

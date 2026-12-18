@@ -52,8 +52,8 @@ use tartan_identity_api::{
     status_is_inactive,
 };
 
-use crate::access::{Access, cookie_value};
-use crate::client_ip::client_address;
+use crate::access::{Access, CsrfOriginLayer, cookie_value};
+use crate::client_ip::ClientIp;
 use crate::gateway::GatewayState;
 use crate::settings::WebClient;
 
@@ -76,14 +76,19 @@ const KNOWN_STATUSES: [&str; 6] = [
 ];
 
 /// The `/-/auth` routes.
-pub(crate) fn routes() -> axum::Router<GatewayState> {
+pub(crate) fn routes(state: GatewayState) -> axum::Router<GatewayState> {
+    let browser_writes = CsrfOriginLayer::apply(
+        axum::Router::new()
+            .route("/-/auth/atproto/link", post(link))
+            .route("/-/auth/logout", post(logout))
+            .route("/-/auth/outcome", post(outcome)),
+        state,
+    );
     axum::Router::new()
         .route("/-/auth/client-metadata.json", get(client_metadata))
         .route("/-/auth/jwks.json", get(jwks))
-        .route("/-/auth/atproto/link", post(link))
         .route("/-/auth/callback", get(callback))
-        .route("/-/auth/logout", post(logout))
-        .route("/-/auth/outcome", post(outcome))
+        .merge(browser_writes)
 }
 
 // Client documents --------------------------------------------------------------------------
@@ -380,18 +385,22 @@ fn oauth_error(error: &RequestError) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Runs `future` in its own task with a deadline, so a panic or a hang in client code becomes
-/// an error rather than a dropped connection.
+/// Runs `future` in its own task with a deadline, aborting the task on timeout so a panic or
+/// hang in client code never leaks background work or drops the HTTP connection.
 pub(crate) async fn guarded<T: Send + 'static>(
     future: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Option<T> {
-    match tokio::time::timeout(STEP_TIMEOUT, tokio::spawn(future)).await {
+    let mut handle = tokio::spawn(future);
+    match tokio::time::timeout(STEP_TIMEOUT, &mut handle).await {
         Ok(Ok(value)) => Some(value),
         Ok(Err(error)) => {
             tracing::warn!(%error, "a sign-in step panicked");
             None
         }
-        Err(_) => None,
+        Err(_) => {
+            handle.abort();
+            None
+        }
     }
 }
 
@@ -439,12 +448,12 @@ fn check_server(metadata: &OAuthAuthorizationServerMetadata, development: bool) 
 }
 
 /// `POST /-/auth/atproto/link`: starts linking an ATProto identity to the signed-in account.
-async fn link(State(state): State<GatewayState>, request: Request) -> Response {
+async fn link(
+    State(state): State<GatewayState>,
+    ClientIp(client_ip): ClientIp,
+    request: Request,
+) -> Response {
     let access = state.access.clone();
-    if let Some(response) = access.check_origin(request.headers()) {
-        return response;
-    }
-    let client_ip = client_address(&request, &access.config.trusted_proxies);
     let account = match access.session_secret(request.headers()) {
         Some(secret) => match access
             .lookup(&state.client, secret, CredentialKind::BrowserSession)
@@ -765,12 +774,11 @@ enum Exchanged {
 
 async fn callback(
     State(state): State<GatewayState>,
+    ClientIp(client_ip): ClientIp,
     Query(query): Query<CallbackQuery>,
-    request: Request,
+    headers: HeaderMap,
 ) -> Response {
     let access = state.access.clone();
-    let client_ip = client_address(&request, &access.config.trusted_proxies);
-    let headers = request.headers().clone();
     // 1. The state is consumed, whatever happens next.
     let pending = match &query.state {
         Some(state_key) => match identity_handle(&state.client) {
@@ -1034,9 +1042,6 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn logout(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let access = state.access.clone();
-    if let Some(response) = access.check_origin(&headers) {
-        return response;
-    }
     if let Some(secret) = access.session_secret(&headers) {
         if let Ok(Some(found)) = access
             .lookup(&state.client, secret, CredentialKind::BrowserSession)
@@ -1075,9 +1080,6 @@ struct OutcomeRequest {
 
 async fn outcome(State(state): State<GatewayState>, headers: HeaderMap, body: Bytes) -> Response {
     let access = state.access.clone();
-    if let Some(response) = access.check_origin(&headers) {
-        return response;
-    }
     let not_found = || {
         (
             StatusCode::NOT_FOUND,

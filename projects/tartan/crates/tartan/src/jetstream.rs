@@ -20,7 +20,7 @@
 //! refused a full update by closing the connection, the task sends an empty `wantedDids` (every
 //! DID) and relies on its own filter, logging a warning.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,6 +46,14 @@ pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_WANTED_DIDS: usize = 10_000;
 /// How far the stored cursor is rewound on connect.
 const REWIND_US: i64 = 5_000_000;
+/// Maximum recorded `options_update` filter entries retained in [`JetstreamStats`].
+const MAX_RECORDED_FILTERS: usize = 256;
+/// Default WebSocket handshake timeout.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default interval between WebSocket keepalive pings while idle.
+const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(30);
+/// Default maximum time without any incoming WebSocket frame before reconnecting.
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How the task runs.
 #[derive(Clone, Debug)]
@@ -65,6 +73,12 @@ pub struct JetstreamOptions {
     /// A connection the server closes within this time of a full update counts as a refusal
     /// of that update.
     pub refusal_window: Duration,
+    /// Maximum duration for establishing the WebSocket connection.
+    pub connect_timeout: Duration,
+    /// Interval between WebSocket ping frames sent to detect half-open connections.
+    pub ping_interval: Duration,
+    /// Maximum duration without any frame from the server before reconnecting.
+    pub idle_timeout: Duration,
 }
 
 impl JetstreamOptions {
@@ -78,6 +92,9 @@ impl JetstreamOptions {
             max_wanted_dids: MAX_WANTED_DIDS,
             reconnect_after: Duration::from_secs(5),
             refusal_window: Duration::from_secs(5),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            ping_interval: DEFAULT_PING_INTERVAL,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
     }
 }
@@ -110,8 +127,8 @@ pub struct JetstreamStats {
     pub refreshes: AtomicU64,
     /// Connections that fell back to an empty `wantedDids`.
     pub fallbacks: AtomicU64,
-    /// Every `options_update` sent, in order.
-    pub filters: Mutex<Vec<SentFilter>>,
+    /// Most recent `options_update` messages sent, in order (bounded to [`MAX_RECORDED_FILTERS`]).
+    pub filters: Mutex<VecDeque<SentFilter>>,
 }
 
 impl JetstreamStats {
@@ -124,12 +141,23 @@ impl JetstreamStats {
         counter.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Records a sent filter, evicting the oldest entry if [`MAX_RECORDED_FILTERS`] is reached.
+    fn record_filter(&self, filter: SentFilter) {
+        let mut filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
+        while filters.len() >= MAX_RECORDED_FILTERS {
+            filters.pop_front();
+        }
+        filters.push_back(filter);
+    }
+
     /// The `options_update` messages sent so far.
     pub fn filters(&self) -> Vec<SentFilter> {
         self.filters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
@@ -139,14 +167,23 @@ pub fn spawn(
     options: JetstreamOptions,
     cancel: CancellationToken,
 ) -> Arc<JetstreamStats> {
+    spawn_with_handle(client, options, cancel).0
+}
+
+/// Starts the task and returns both its stats and join handle so callers can await clean shutdown.
+pub fn spawn_with_handle(
+    client: Client,
+    options: JetstreamOptions,
+    cancel: CancellationToken,
+) -> (Arc<JetstreamStats>, tokio::task::JoinHandle<()>) {
     let stats = Arc::new(JetstreamStats::default());
     let task = Jetstream {
         client,
         options,
         stats: stats.clone(),
     };
-    tokio::spawn(async move { task.run(cancel).await });
-    stats
+    let handle = tokio::spawn(async move { task.run(cancel).await });
+    (stats, handle)
 }
 
 /// The `options_update` message carrying `dids` (empty: every DID) with the signature
@@ -277,12 +314,19 @@ impl Jetstream {
             .await?
             .map(|cursor| (cursor - REWIND_US).max(0));
         let url = subscribe_url(&self.options.url, cursor).map_err(anyhow::Error::msg)?;
-        let (socket, _) = tokio_tungstenite::connect_async_with_config(
-            url.as_str(),
-            Some(socket_config()),
-            false,
-        )
-        .await?;
+        let (socket, _) = tokio::select! {
+            () = cancel.cancelled() => return Ok(Ended::Cancelled),
+            connected = tokio::time::timeout(
+                self.options.connect_timeout,
+                tokio_tungstenite::connect_async_with_config(
+                    url.as_str(),
+                    Some(socket_config()),
+                    false,
+                ),
+            ) => {
+                connected.map_err(|_| anyhow::anyhow!("Jetstream connect timed out"))??
+            }
+        };
         JetstreamStats::bump(&self.stats.connections);
         let (mut sink, mut stream) = socket.split();
 
@@ -296,13 +340,30 @@ impl Jetstream {
         watch.tick().await;
         let mut store = tokio::time::interval(self.options.cursor_every);
         store.tick().await;
+        let mut ping = tokio::time::interval(self.options.ping_interval);
+        ping.tick().await;
+        let mut last_activity = Instant::now();
         let mut latest: Option<i64> = None;
         let mut stored: Option<i64> = cursor;
         let mut since_stored = 0_u64;
 
         let ended = loop {
+            let idle_deadline = last_activity + self.options.idle_timeout;
             tokio::select! {
                 () = cancel.cancelled() => break Ended::Cancelled,
+                () = tokio::time::sleep_until(idle_deadline) => {
+                    tracing::warn!(
+                        idle_secs = self.options.idle_timeout.as_secs(),
+                        "Jetstream: connection idle timeout; reconnecting"
+                    );
+                    break Ended::Closed { refused: self.refused(full_sent_at) };
+                }
+                _ = ping.tick() => {
+                    if let Err(error) = sink.send(Message::Ping(Vec::new().into())).await {
+                        tracing::warn!(%error, "Jetstream: failed to send keepalive ping");
+                        break Ended::Closed { refused: self.refused(full_sent_at) };
+                    }
+                }
                 _ = watch.tick() => {
                     let now_watched = self.watched().await?;
                     if now_watched.is_empty() {
@@ -326,11 +387,26 @@ impl Jetstream {
                 }
                 message = stream.next() => {
                     let text = match message {
-                        Some(Ok(Message::Text(text))) => text,
+                        Some(Ok(Message::Text(text))) => {
+                            last_activity = Instant::now();
+                            text
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            last_activity = Instant::now();
+                            let _ = sink.send(Message::Pong(payload)).await;
+                            continue;
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            last_activity = Instant::now();
+                            continue;
+                        }
                         Some(Ok(Message::Close(_))) | None => {
                             break Ended::Closed { refused: self.refused(full_sent_at) };
                         }
-                        Some(Ok(_)) => continue,
+                        Some(Ok(_)) => {
+                            last_activity = Instant::now();
+                            continue;
+                        }
                         Some(Err(error)) => {
                             tracing::warn!(%error, "Jetstream: the connection failed");
                             break Ended::Closed { refused: self.refused(full_sent_at) };
@@ -394,14 +470,10 @@ impl Jetstream {
         }
         let dids: &[String] = if unfiltered { &[] } else { watched };
         sink.send(Message::text(options_update(dids))).await?;
-        self.stats
-            .filters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(SentFilter {
-                collections: vec![COLLECTION.to_owned()],
-                dids: dids.len(),
-            });
+        self.stats.record_filter(SentFilter {
+            collections: vec![COLLECTION.to_owned()],
+            dids: dids.len(),
+        });
         Ok((!dids.is_empty()).then(Instant::now))
     }
 
@@ -487,5 +559,23 @@ mod tests {
         assert!(url.contains("cursor=42"));
         assert!(!url.contains("wantedDids"));
         assert!(subscribe_url("https://jetstream.example/subscribe", None).is_err());
+    }
+
+    #[test]
+    fn filter_history_is_capped() {
+        let stats = JetstreamStats::default();
+        for i in 0..(MAX_RECORDED_FILTERS + 50) {
+            stats.record_filter(SentFilter {
+                collections: vec![COLLECTION.to_owned()],
+                dids: i,
+            });
+        }
+        let filters = stats.filters();
+        assert_eq!(filters.len(), MAX_RECORDED_FILTERS);
+        assert_eq!(filters.first().map(|f| f.dids), Some(50));
+        assert_eq!(
+            filters.last().map(|f| f.dids),
+            Some(MAX_RECORDED_FILTERS + 49)
+        );
     }
 }

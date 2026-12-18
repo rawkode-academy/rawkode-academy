@@ -25,7 +25,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -38,6 +39,8 @@ use tartan_forge::{
     git_host_url, group_handle, repo_handle,
 };
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::ApiError;
 use crate::gateway::GatewayState;
@@ -64,6 +67,10 @@ const FIRST_SWEEP: Duration = Duration::from_secs(30);
 const PARALLEL: usize = 2;
 /// The longest a fetch or a push may take.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Maximum refspecs passed to a single `git push` invocation to avoid `E2BIG`.
+const PUSH_BATCH_REFS: usize = 200;
+/// Maximum combined argument bytes for one `git push` batch.
+const PUSH_BATCH_BYTES: usize = 64 * 1024;
 
 /// The gateway's push mirrors.
 pub struct Mirrors {
@@ -74,6 +81,8 @@ pub struct Mirrors {
     interval: Duration,
     repos: Mutex<HashMap<String, Arc<RepoMirrors>>>,
     slots: Semaphore,
+    shutdown: CancellationToken,
+    alive: Arc<AtomicBool>,
 }
 
 impl Default for Mirrors {
@@ -95,6 +104,44 @@ struct RepoMirrors {
     target: Mutex<Option<GitLocation>>,
     work: Mutex<Work>,
     status: Mutex<BTreeMap<String, MirrorStatus>>,
+}
+
+impl RepoMirrors {
+    fn lock_target(&self) -> MutexGuard<'_, Option<GitLocation>> {
+        self.target.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_work(&self) -> MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_status(&self) -> MutexGuard<'_, BTreeMap<String, MirrorStatus>> {
+        self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Ensures `Work::running` is cleared even if a mirror task panics or is cancelled mid-flight.
+struct RunningGuard {
+    repo: Arc<RepoMirrors>,
+    active: bool,
+}
+
+impl RunningGuard {
+    fn new(repo: Arc<RepoMirrors>) -> Self {
+        Self { repo, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.repo.lock_work().running = false;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -202,7 +249,22 @@ impl Mirrors {
             interval,
             repos: Mutex::default(),
             slots: Semaphore::new(PARALLEL),
+            shutdown: CancellationToken::new(),
+            alive: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// Associates a shutdown token with this mirror manager so delayed kicks and sweeps stop on
+    /// graceful shutdown.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// Whether the background mirror supervisor is alive (or has not exited unexpectedly).
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     /// Runs `program` instead of `ssh`: tests stand in for an SSH server with it.
@@ -212,15 +274,17 @@ impl Mirrors {
         self
     }
 
+    fn lock_repos(&self) -> MutexGuard<'_, HashMap<String, Arc<RepoMirrors>>> {
+        self.repos.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn repo(&self, location: &GitLocation) -> Arc<RepoMirrors> {
         let repo = self
-            .repos
-            .lock()
-            .expect("mirrors lock")
+            .lock_repos()
             .entry(location.repo_id.clone())
             .or_default()
             .clone();
-        *repo.target.lock().expect("target lock") = Some(location.clone());
+        *repo.lock_target() = Some(location.clone());
         repo
     }
 
@@ -231,8 +295,8 @@ impl Mirrors {
             Some(private) => private,
             None => {
                 // One gateway makes keys, so there is no race to settle here.
-                let mut seed = [0u8; 32];
-                getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+                let mut seed = Zeroizing::new([0u8; 32]);
+                getrandom::fill(&mut *seed).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
                 let mut made = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&seed));
                 made.set_comment(format!("tartan mirror {name}"));
                 let pem = made.to_openssh(LineEnding::LF)?;
@@ -251,6 +315,20 @@ impl Mirrors {
         })
     }
 
+    /// Reads the existing public key for mirror `name` without creating a new secret in storage.
+    async fn existing_public_key(&self, repo_id: &str, name: &str) -> Result<Option<String>> {
+        let secret = format!("mirrors/{repo_id}/{name}");
+        let Some(private) = self.secrets.get(&secret).await? else {
+            return Ok(None);
+        };
+        let private = std::str::from_utf8(&private).context("the mirror key is not text")?;
+        let public = PrivateKey::from_openssh(private)
+            .context("the mirror key does not parse")?
+            .public_key()
+            .to_openssh()?;
+        Ok(Some(public))
+    }
+
     /// The `known_hosts` lines for the host of `url`; empty when the forge does not know it.
     fn hosts_for(&self, url: &str) -> Vec<&str> {
         let Some(host) = known_hosts_name(url) else {
@@ -267,17 +345,44 @@ impl Mirrors {
             .collect()
     }
 
-    /// Starts the sweeps: once shortly after startup, then every interval.
-    pub fn start(state: GatewayState) {
+    /// Starts the sweeps: once shortly after startup, then every interval, stopping cleanly
+    /// when `shutdown` fires.
+    pub fn start(state: GatewayState, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+        let alive = state.mirrors.alive.clone();
+        alive.store(true, Ordering::Release);
         tokio::spawn(async move {
-            tokio::time::sleep(FIRST_SWEEP).await;
+            struct AliveGuard {
+                alive: Arc<AtomicBool>,
+                shutdown: CancellationToken,
+            }
+            impl Drop for AliveGuard {
+                fn drop(&mut self) {
+                    if !self.shutdown.is_cancelled() {
+                        self.alive.store(false, Ordering::Release);
+                    }
+                }
+            }
+            let _guard = AliveGuard {
+                alive,
+                shutdown: shutdown.clone(),
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(FIRST_SWEEP) => {}
+            }
             loop {
-                if let Err(error) = sweep(&state).await {
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                if let Err(error) = sweep(&state, &shutdown).await {
                     tracing::warn!(error = format!("{error:#}"), "mirror sweep failed");
                 }
-                tokio::time::sleep(state.mirrors.interval).await;
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(state.mirrors.interval) => {}
+                }
             }
-        });
+        })
     }
 
     /// Records ref updates the Git host reported for `location` and mirrors it.
@@ -286,10 +391,13 @@ impl Mirrors {
         location: GitLocation,
         updates: impl IntoIterator<Item = (String, String)>,
     ) {
+        if state.mirrors.shutdown.is_cancelled() {
+            return;
+        }
         let repo = state.mirrors.repo(&location);
         let mut config = false;
         {
-            let mut work = repo.work.lock().expect("work lock");
+            let mut work = repo.lock_work();
             for (name, old) in updates {
                 config |= name == CONFIG_BRANCH;
                 if mirrored(&name) {
@@ -301,74 +409,104 @@ impl Mirrors {
         kick(state.clone(), repo.clone());
         if config {
             let state = state.clone();
+            let shutdown = state.mirrors.shutdown.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(AFTER_CONFIG).await;
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(AFTER_CONFIG) => {}
+                }
                 kick(state, repo);
             });
         }
     }
 
     fn statuses(&self, repo_id: &str) -> Option<BTreeMap<String, MirrorStatus>> {
-        let repo = self
-            .repos
-            .lock()
-            .expect("mirrors lock")
-            .get(repo_id)?
-            .clone();
-        let status = repo.status.lock().expect("status lock").clone();
+        let repo = self.lock_repos().get(repo_id)?.clone();
+        let status = repo.lock_status().clone();
         Some(status)
     }
 }
 
 /// Runs `repo`'s mirroring, or queues one more run if it is running.
 fn kick(state: GatewayState, repo: Arc<RepoMirrors>) {
+    if state.mirrors.shutdown.is_cancelled() {
+        return;
+    }
     {
-        let mut work = repo.work.lock().expect("work lock");
+        let mut work = repo.lock_work();
         if work.running {
             work.again = true;
             return;
         }
         work.running = true;
     }
-    tokio::spawn(async move {
-        loop {
-            let leases = std::mem::take(&mut repo.work.lock().expect("work lock").leases);
-            let retry = {
-                let _slot = state.mirrors.slots.acquire().await;
-                match sync(&state, &repo, &leases).await {
-                    Ok(retry) => retry,
-                    Err(error) => {
-                        tracing::warn!(error = format!("{error:#}"), "mirroring failed");
-                        true
-                    }
-                }
-            };
-            let mut work = repo.work.lock().expect("work lock");
-            if retry {
-                // Nothing reached the mirrors: keep the earlier leases.
-                for (name, old) in leases {
-                    work.leases.entry(name).or_insert(old);
-                }
-            }
-            if work.again {
-                work.again = false;
-                continue;
-            }
-            work.running = false;
-            break;
-        }
-    });
+    tokio::spawn(run_repo_loop(state, repo));
 }
 
-/// Looks at every repository in the tree.
-async fn sweep(state: &GatewayState) -> Result<()> {
+async fn run_repo_loop(state: GatewayState, repo: Arc<RepoMirrors>) {
+    let mut guard = RunningGuard::new(repo.clone());
+    loop {
+        if state.mirrors.shutdown.is_cancelled() {
+            let mut work = repo.lock_work();
+            work.running = false;
+            guard.disarm();
+            break;
+        }
+        let leases = std::mem::take(&mut repo.lock_work().leases);
+        let retry = {
+            let _slot = tokio::select! {
+                () = state.mirrors.shutdown.cancelled() => {
+                    let mut work = repo.lock_work();
+                    for (name, old) in leases {
+                        work.leases.entry(name).or_insert(old);
+                    }
+                    work.running = false;
+                    guard.disarm();
+                    break;
+                }
+                permit = state.mirrors.slots.acquire() => permit,
+            };
+            match sync(&state, &repo, &leases).await {
+                Ok(retry) => retry,
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "mirroring failed");
+                    true
+                }
+            }
+        };
+        let mut work = repo.lock_work();
+        if retry {
+            // Nothing reached the mirrors: keep the earlier leases.
+            for (name, old) in leases {
+                work.leases.entry(name).or_insert(old);
+            }
+        }
+        if work.again && !state.mirrors.shutdown.is_cancelled() {
+            work.again = false;
+            continue;
+        }
+        work.running = false;
+        guard.disarm();
+        break;
+    }
+}
+
+/// Looks at every repository in the tree with bounded task concurrency.
+async fn sweep(state: &GatewayState, shutdown: &CancellationToken) -> Result<()> {
     let root = state.tree.root_id(&state.client).await?;
     let mut groups = vec![(root, None)];
+    let mut in_flight: JoinSet<()> = JoinSet::new();
     while let Some((id, pool)) = groups.pop() {
+        if shutdown.is_cancelled() {
+            break;
+        }
         let children: Vec<NodeInfo> = group_handle(&state.client, &id, pool)?
             .send(ListChildren {})
             .await?;
         for child in children {
+            if shutdown.is_cancelled() {
+                break;
+            }
             match child.kind {
                 NodeKind::Group => groups.push((child.id, child.pool)),
                 NodeKind::Repo => {
@@ -380,11 +518,35 @@ async fn sweep(state: &GatewayState) -> Result<()> {
                         repo_id: child.id,
                         pool: child.pool,
                     };
-                    kick(state.clone(), state.mirrors.repo(&location));
+                    let repo = state.mirrors.repo(&location);
+                    let claimed = {
+                        let mut work = repo.lock_work();
+                        if work.running {
+                            work.again = true;
+                            false
+                        } else {
+                            work.running = true;
+                            true
+                        }
+                    };
+                    if !claimed {
+                        continue;
+                    }
+                    while in_flight.len() >= PARALLEL {
+                        tokio::select! {
+                            () = shutdown.cancelled() => {
+                                repo.lock_work().running = false;
+                                return Ok(());
+                            }
+                            _ = in_flight.join_next() => {}
+                        }
+                    }
+                    in_flight.spawn(run_repo_loop(state.clone(), repo));
                 }
             }
         }
     }
+    while in_flight.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -395,16 +557,14 @@ async fn sync(
     repo: &RepoMirrors,
     leases: &BTreeMap<String, String>,
 ) -> Result<bool> {
-    let Some(target) = repo.target.lock().expect("target lock").clone() else {
+    let Some(target) = repo.lock_target().clone() else {
         return Ok(false);
     };
     let mirrors = repo_handle(&state.client, &target.repo_id, target.pool.clone())?
         .send(RepoMirrorsQuery {})
         .await?;
     // Forget mirrors the configuration no longer lists.
-    repo.status
-        .lock()
-        .expect("status lock")
+    repo.lock_status()
         .retain(|name, _| mirrors.contains_key(name));
     if mirrors.is_empty() {
         return Ok(false);
@@ -446,7 +606,7 @@ async fn sync(
             continue;
         }
         {
-            let mut status = repo.status.lock().expect("status lock");
+            let mut status = repo.lock_status();
             status
                 .entry(name.clone())
                 .or_insert_with(|| status_of(name, mirror, &key.public, MirrorState::Pending));
@@ -547,8 +707,10 @@ fn explain(error: &anyhow::Error) -> String {
 }
 
 /// The SSH command a push runs: the mirror's key, its host keys only, never a prompt.
+/// Overwrites the temporary key file before dropping so private key bytes are not left on disk.
 struct Ssh {
     dir: tempfile::TempDir,
+    key_len: usize,
     program: String,
 }
 
@@ -565,9 +727,11 @@ impl Ssh {
             .mode(0o600)
             .open(dir.path().join("key"))?;
         key.write_all(private.as_bytes())?;
+        key.flush()?;
         std::fs::write(dir.path().join("known_hosts"), format!("{known_hosts}\n"))?;
         Ok(Self {
             dir,
+            key_len: private.len(),
             program: program.to_owned(),
         })
     }
@@ -583,6 +747,20 @@ impl Ssh {
             quote(&self.dir.path().join("key")),
             quote(&self.dir.path().join("known_hosts")),
         )
+    }
+}
+
+impl Drop for Ssh {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let key_path = self.dir.path().join("key");
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&key_path) {
+            let zeros = vec![0u8; self.key_len];
+            let _ = file.write_all(&zeros);
+            let _ = file.flush();
+            let _ = file.set_len(0);
+        }
+        let _ = std::fs::remove_file(&key_path);
     }
 }
 
@@ -624,10 +802,7 @@ fn record(
     status.updated = pushed.updated;
     status.rejected = pushed.rejected;
     status.detail = detail;
-    repo.status
-        .lock()
-        .expect("status lock")
-        .insert(name.to_owned(), status);
+    repo.lock_status().insert(name.to_owned(), status);
 }
 
 /// What to push to one mirror: `--force-with-lease` options and refspecs.
@@ -635,6 +810,75 @@ fn record(
 struct Plan {
     options: Vec<String>,
     refspecs: Vec<String>,
+}
+
+impl Plan {
+    /// Splits a plan into bounded `git push` batches so large ref lists never hit `E2BIG`,
+    /// preserving each ref's matching `--force-with-lease` option in its batch.
+    fn batches(&self) -> Vec<Plan> {
+        if self.refspecs.is_empty() {
+            return Vec::new();
+        }
+        if self.options.iter().any(|opt| opt == "--prune")
+            || (self.refspecs.len() <= PUSH_BATCH_REFS
+                && self
+                    .options
+                    .iter()
+                    .chain(&self.refspecs)
+                    .map(|s| s.len() + 1)
+                    .sum::<usize>()
+                    <= PUSH_BATCH_BYTES)
+        {
+            return vec![Plan {
+                options: self.options.clone(),
+                refspecs: self.refspecs.clone(),
+            }];
+        }
+        let mut lease_by_ref: HashMap<&str, &str> = HashMap::new();
+        let mut global_options = Vec::new();
+        for opt in &self.options {
+            if let Some(rest) = opt.strip_prefix("--force-with-lease=")
+                && let Some((ref_name, _)) = rest.rsplit_once(':')
+            {
+                lease_by_ref.insert(ref_name, opt.as_str());
+            } else {
+                global_options.push(opt.clone());
+            }
+        }
+        let mut batches = Vec::new();
+        let mut current = Plan {
+            options: global_options.clone(),
+            refspecs: Vec::new(),
+        };
+        let mut current_bytes: usize = global_options.iter().map(|s| s.len() + 1).sum();
+        for refspec in &self.refspecs {
+            let target_ref = refspec
+                .split_once(':')
+                .map_or(refspec.as_str(), |(_, to)| to);
+            let lease_opt = lease_by_ref.get(target_ref).copied();
+            let add_bytes = refspec.len() + 1 + lease_opt.map_or(0, |o| o.len() + 1);
+            if !current.refspecs.is_empty()
+                && (current.refspecs.len() >= PUSH_BATCH_REFS
+                    || current_bytes + add_bytes > PUSH_BATCH_BYTES)
+            {
+                batches.push(current);
+                current = Plan {
+                    options: global_options.clone(),
+                    refspecs: Vec::new(),
+                };
+                current_bytes = global_options.iter().map(|s| s.len() + 1).sum();
+            }
+            if let Some(opt) = lease_opt {
+                current.options.push(opt.to_owned());
+            }
+            current.refspecs.push(refspec.clone());
+            current_bytes += add_bytes;
+        }
+        if !current.refspecs.is_empty() {
+            batches.push(current);
+        }
+        batches
+    }
 }
 
 /// Plans the push of `refs` (name to commit) to `mirror`. `remote` is the mirror's refs, read
@@ -763,6 +1007,9 @@ impl Copy {
             .into_iter()
             .collect();
         let mut fetch = self.git(&headers);
+        if url.starts_with("http://") {
+            fetch.env("GIT_ALLOW_PROTOCOL", "http");
+        }
         fetch.args([
             "fetch",
             "--quiet",
@@ -822,31 +1069,38 @@ impl Copy {
     }
 
     async fn push(&self, url: &str, ssh: &Ssh, plan: &Plan) -> Result<Pushed> {
-        if plan.refspecs.is_empty() {
+        let batches = plan.batches();
+        if batches.is_empty() {
             return Ok(Pushed::default());
         }
-        let mut push = self.git_ssh(ssh);
-        push.args(["push", "--porcelain", "--no-verify"])
-            .args(&plan.options)
-            .args(["--", url])
-            .args(&plan.refspecs);
-        let output = tokio::time::timeout(TRANSFER_TIMEOUT, push.output())
-            .await
-            .context("the push took too long")?
-            .context("run git to push to the mirror")?;
-        let pushed = porcelain(&String::from_utf8_lossy(&output.stdout));
-        if !output.status.success() && pushed.rejected.is_empty() {
-            anyhow::bail!(
-                "git could not push to the mirror: {}",
-                reason(&output.stderr)
-            );
+        let mut total = Pushed::default();
+        for batch in batches {
+            let mut push = self.git_ssh(ssh);
+            push.args(["push", "--porcelain", "--no-verify"])
+                .args(&batch.options)
+                .args(["--", url])
+                .args(&batch.refspecs);
+            let output = tokio::time::timeout(TRANSFER_TIMEOUT, push.output())
+                .await
+                .context("the push took too long")?
+                .context("run git to push to the mirror")?;
+            let pushed = porcelain(&String::from_utf8_lossy(&output.stdout));
+            if !output.status.success() && pushed.rejected.is_empty() {
+                anyhow::bail!(
+                    "git could not push to the mirror: {}",
+                    reason(&output.stderr)
+                );
+            }
+            total.updated += pushed.updated;
+            total.rejected.extend(pushed.rejected);
         }
-        Ok(pushed)
+        Ok(total)
     }
 }
 
-/// `GET /-/api/tree/<repo>/-/mirrors`: the repository's mirrors, the deploy key to add to
-/// each, and how each fared last.
+/// `GET /-/api/tree/<repo>/-/mirrors`: the repository's mirrors, the deploy key (if already
+/// provisioned) to add to each, and how each fared last. Never creates SSH keys in storage on
+/// `GET`.
 pub(crate) async fn status(
     state: &GatewayState,
     repo: &NodeInfo,
@@ -857,15 +1111,19 @@ pub(crate) async fn status(
     let known = state.mirrors.statuses(&repo.id).unwrap_or_default();
     let mut listed = Vec::new();
     for (name, mirror) in &mirrors {
-        let key = state
+        if let Some(status) = known.get(name)
+            && status.url == mirror.url
+        {
+            listed.push(status.clone());
+            continue;
+        }
+        let public_key = state
             .mirrors
-            .key(&repo.id, name)
+            .existing_public_key(&repo.id, name)
             .await
-            .map_err(ApiError::Unavailable)?;
-        listed.push(match known.get(name) {
-            Some(status) if status.url == mirror.url => status.clone(),
-            _ => status_of(name, mirror, &key.public, MirrorState::Pending),
-        });
+            .map_err(ApiError::Unavailable)?
+            .unwrap_or_default();
+        listed.push(status_of(name, mirror, &public_key, MirrorState::Pending));
     }
     Ok(Json(listed))
 }
@@ -985,5 +1243,57 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn large_plans_batch_refspecs_with_matching_leases() {
+        let mut refs = BTreeMap::new();
+        let mut leases = BTreeMap::new();
+        for i in 0..550 {
+            let name = format!("refs/heads/branch-{i:04}");
+            refs.insert(name.clone(), B.to_owned());
+            if i % 2 == 0 {
+                leases.insert(name, A.to_owned());
+            }
+        }
+        let plan = plan(&mirror(false, false), &refs, &leases, None);
+        let batches = plan.batches();
+        assert!(
+            batches.len() >= 3,
+            "expected >=3 batches, got {}",
+            batches.len()
+        );
+        let mut seen_refs = BTreeSet::new();
+        for batch in &batches {
+            assert!(batch.refspecs.len() <= PUSH_BATCH_REFS);
+            let total_bytes: usize = batch
+                .options
+                .iter()
+                .chain(&batch.refspecs)
+                .map(|s| s.len() + 1)
+                .sum();
+            assert!(total_bytes <= PUSH_BATCH_BYTES);
+            for refspec in &batch.refspecs {
+                let target = refspec.split_once(':').expect("colon").1;
+                seen_refs.insert(target.to_owned());
+                let expected_opt = format!("--force-with-lease={target}:{A}");
+                assert_eq!(
+                    batch.options.contains(&expected_opt),
+                    leases.contains_key(target)
+                );
+            }
+        }
+        assert_eq!(seen_refs.len(), 550);
+    }
+
+    #[test]
+    fn running_guard_resets_running_flag_on_drop() {
+        let repo = Arc::new(RepoMirrors::default());
+        repo.lock_work().running = true;
+        {
+            let _guard = RunningGuard::new(repo.clone());
+            assert!(repo.lock_work().running);
+        }
+        assert!(!repo.lock_work().running);
     }
 }

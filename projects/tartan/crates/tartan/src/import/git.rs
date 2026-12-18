@@ -6,10 +6,16 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+/// Maximum time a single non-streaming `git` helper command may run.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum time a `git clone` / `git fetch` / `git push` import transfer may run.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// A bare clone in a directory of its own, removed when dropped.
 pub(crate) struct Clone {
@@ -23,8 +29,8 @@ pub(crate) fn git_bin() -> String {
     std::env::var("TARTAN_GIT_BIN").unwrap_or_else(|_| "git".to_owned())
 }
 
-/// A `git` command that never prompts, reads no global or system configuration, and sends
-/// `headers` with every HTTP request.
+/// A `git` command that never prompts, reads no global or system configuration, restricts
+/// protocols to `https` by default, and sends `headers` with every HTTP request.
 pub(crate) fn command(bin: &str, headers: &[String]) -> Command {
     let mut command = Command::new(bin);
     command
@@ -34,6 +40,7 @@ pub(crate) fn command(bin: &str, headers: &[String]) -> Command {
             "-c",
             "http.followRedirects=false",
         ])
+        .env("GIT_ALLOW_PROTOCOL", "https")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_OBJECT_DIRECTORY")
@@ -55,11 +62,35 @@ pub(crate) fn command(bin: &str, headers: &[String]) -> Command {
     command
 }
 
-/// Runs `command`, failing with its standard error (which never holds the headers).
+/// Restricts `GIT_ALLOW_PROTOCOL` for `url`: `https` for external remotes, `http` only for
+/// loopback test fixtures or operator-configured internal Git hosts, and `file` exclusively in
+/// unit tests.
+pub(crate) fn configure_protocol(command: &mut Command, url: &str, allow_internal_http: bool) {
+    let protocol = if url.starts_with("https://") {
+        "https"
+    } else if url.starts_with("http://") && (allow_internal_http || is_loopback_url(url)) {
+        "http"
+    } else if cfg!(test) && (url.starts_with("file://") || !url.contains("://")) {
+        "file"
+    } else {
+        "https"
+    };
+    command.env("GIT_ALLOW_PROTOCOL", protocol);
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == "http"
+            && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    })
+}
+
+/// Runs `command` with a bounded timeout, failing with its standard error (which never holds the
+/// headers).
 pub(crate) async fn run(mut command: Command, what: &str) -> Result<String> {
-    let output = command
-        .output()
+    let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
         .await
+        .with_context(|| format!("git timed out trying to {what}"))?
         .with_context(|| format!("run git to {what}"))?;
     if !output.status.success() {
         bail!("git could not {what}: {}", reason(&output.stderr));
@@ -89,42 +120,46 @@ fn progress(line: &[u8]) -> Option<String> {
 }
 
 async fn transfer(mut command: Command, what: &str, mut report: impl FnMut(String)) -> Result<()> {
-    let started = std::time::Instant::now();
-    let mut child = command
-        .env("LC_ALL", "C")
-        .stdout(Stdio::null())
-        .spawn()
-        .with_context(|| format!("run git to {what}"))?;
-    let mut stderr = child.stderr.take().context("read Git progress")?;
-    let mut buf = [0u8; 8192];
-    let mut line = Vec::new();
-    let mut errors = Vec::new();
-    loop {
-        let n = stderr.read(&mut buf).await?;
-        for &byte in &buf[..n] {
-            if matches!(byte, b'\r' | b'\n') {
-                if let Some(detail) = progress(&line) {
-                    report(detail);
-                } else if byte == b'\n' && errors.len() < 16384 {
-                    errors.extend_from_slice(&line);
-                    errors.push(b'\n');
+    tokio::time::timeout(TRANSFER_TIMEOUT, async {
+        let started = std::time::Instant::now();
+        let mut child = command
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .spawn()
+            .with_context(|| format!("run git to {what}"))?;
+        let mut stderr = child.stderr.take().context("read Git progress")?;
+        let mut buf = [0u8; 8192];
+        let mut line = Vec::new();
+        let mut errors = Vec::new();
+        loop {
+            let n = stderr.read(&mut buf).await?;
+            for &byte in &buf[..n] {
+                if matches!(byte, b'\r' | b'\n') {
+                    if let Some(detail) = progress(&line) {
+                        report(detail);
+                    } else if byte == b'\n' && errors.len() < 16384 {
+                        errors.extend_from_slice(&line);
+                        errors.push(b'\n');
+                    }
+                    line.clear();
+                } else if line.len() < buf.len() {
+                    line.push(byte);
                 }
-                line.clear();
-            } else if line.len() < buf.len() {
-                line.push(byte);
+            }
+            if n == 0 {
+                break;
             }
         }
-        if n == 0 {
-            break;
+        let status = child.wait().await?;
+        tracing::info!(phase = what, elapsed_ms = started.elapsed().as_millis() as u64, %status, "Git import transfer finished");
+        if !status.success() {
+            errors.extend_from_slice(&line);
+            bail!("git could not {what}: {}", reason(&errors));
         }
-    }
-    let status = child.wait().await?;
-    tracing::info!(phase = what, elapsed_ms = started.elapsed().as_millis() as u64, %status, "Git import transfer finished");
-    if !status.success() {
-        errors.extend_from_slice(&line);
-        bail!("git could not {what}: {}", reason(&errors));
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .with_context(|| format!("git timed out trying to {what}"))?
 }
 
 impl Clone {
@@ -147,6 +182,7 @@ impl Clone {
     ) -> Result<Self> {
         let made = Self::empty(parent)?;
         let mut clone = command(&made.bin, &source.headers);
+        configure_protocol(&mut clone, &source.url, false);
         clone
             .arg("clone")
             .arg("--bare")
@@ -195,6 +231,7 @@ impl Clone {
             return Ok(());
         }
         let mut push = self.git(headers);
+        configure_protocol(&mut push, url, true);
         // The initial push sends the whole freshly packed clone to an empty repository.
         // Reuse its deltas without another search for delta candidates.
         push.args([

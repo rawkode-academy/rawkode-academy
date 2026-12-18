@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -7,13 +8,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use rivetkit::client::Client;
 use serde::Deserialize;
 use tartan_forge::{
     CreateChild, CreateChildReply, EventPattern, MigrationPending, NodeInfo, NodeKind, Placement,
     Received, ReceivedEvent, RecordRefEvents, RefEvent, RegisterSubscriber, ResolveLocation,
-    SetPlacement, Slug, SubscriberSpec, forge_handle, group_handle, repo_handle, subscriber_handle,
-    valid_placement_target, verify_signature,
+    RootGroup, SetPlacement, Slug, SubscriberSpec, forge_handle, group_handle, repo_handle,
+    subscriber_handle, valid_placement_target, verify_signature,
 };
 
 use crate::access::{Access, authenticate, security_headers};
@@ -21,6 +23,78 @@ use crate::{ApiError, RegistryStore};
 
 /// The header carrying the Git host's webhook signature.
 const SIGNATURE_HEADER: &str = "x-walgit-signature";
+/// Maximum number of subscriber events returned in a single page.
+const MAX_SUBSCRIBER_LIMIT: u32 = 1_000;
+/// Maximum time `/-/health` and `/readyz` wait for the Rivet actor engine to answer.
+const READY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Centralized outbound HTTP client builder with consistent timeouts, redirect suppression, and
+/// bounded body reading across gateway modules.
+pub(crate) struct HttpClientFactory;
+
+impl HttpClientFactory {
+    /// Streaming reverse-proxy client (e.g. Git smart HTTP): connect timeout and no redirects,
+    /// without an overall request timeout so large pushes can complete.
+    pub(crate) fn proxy() -> reqwest::Client {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+
+    /// Client for OpenID Connect discovery and token exchanges: short connect and request
+    /// timeouts, and no redirects so authorization codes and client secrets never leave the
+    /// configured origin.
+    pub(crate) fn oidc(no_proxy: bool) -> Result<reqwest::Client, reqwest::Error> {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none());
+        if no_proxy {
+            builder = builder.no_proxy();
+        }
+        builder.build()
+    }
+
+    /// Client for external JSON APIs (e.g. GitHub imports): connect and request timeouts, custom
+    /// User-Agent, and no redirects so bearer tokens never leak cross-origin.
+    pub(crate) fn api(
+        user_agent: &str,
+        timeout: Duration,
+    ) -> Result<reqwest::Client, reqwest::Error> {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(user_agent)
+            .build()
+    }
+
+    /// Reads at most `max_bytes` from `response`, failing if the stream exceeds the cap.
+    pub(crate) async fn read_capped_bytes(
+        response: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(format!("response exceeded {max_bytes} bytes"));
+        }
+        let mut stream = response.bytes_stream();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| error.without_url().to_string())?;
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!("response exceeded {max_bytes} bytes"));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+}
 
 /// What the gateway's handlers share.
 #[derive(Clone)]
@@ -62,18 +136,23 @@ pub fn router(state: GatewayState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .layer(middleware::from_fn(security_headers));
     let registry = crate::registry::routes().layer(middleware::from_fn(security_headers));
+    let auth = Router::new()
+        .merge(crate::auth::routes(state.clone()))
+        .merge(crate::oidc::routes(state.clone()))
+        .merge(crate::ci_oidc::routes())
+        .merge(crate::cli_auth::routes(state.clone()))
+        .merge(crate::mcp_oauth::routes())
+        .layer(middleware::from_fn(security_headers));
     // Webhooks and the OCI registry stay outside `authenticate`: walgit signs its webhooks, and
     // the registry checks each resource itself, so `CUE_REGISTRY` evaluation and pulls of public
     // images need no credential while pushes take a Tartan token (`crate::registry_images`).
     Router::new()
         .nest("/-/api", api)
-        .merge(crate::auth::routes())
-        .merge(crate::oidc::routes())
-        .merge(crate::ci_oidc::routes().layer(middleware::from_fn(security_headers)))
-        .merge(crate::cli_auth::routes())
-        .merge(crate::mcp_oauth::routes())
+        .merge(auth)
         .route("/-/hooks/git-host", post(git_host_events))
-        .route("/-/health", get(|| async { "ok" }))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
+        .route("/-/health", get(ready))
         .merge(registry)
         // `<path>.git/…`: Git smart HTTP for the repository at `<path>` (design D3). axum cannot
         // match a wildcard before a suffix, so the fallback matches, then serves the web
@@ -81,6 +160,33 @@ pub fn router(state: GatewayState) -> Router {
         .fallback(fallback)
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
         .with_state(state)
+}
+
+/// Deep readiness check for `/-/health` and `/readyz`: verifies the background mirror supervisor
+/// has not died and that the Rivet actor engine responds within [`READY_TIMEOUT`].
+async fn ready(State(state): State<GatewayState>) -> (StatusCode, &'static str) {
+    if !state.mirrors.is_alive() {
+        tracing::error!("readiness check failed: mirror supervisor is not running");
+        return (StatusCode::SERVICE_UNAVAILABLE, "mirror supervisor stopped");
+    }
+    let handle = match forge_handle(&state.client) {
+        Ok(handle) => handle,
+        Err(error) => {
+            tracing::warn!(%error, "readiness check failed: forge actor client unavailable");
+            return (StatusCode::SERVICE_UNAVAILABLE, "actor client unavailable");
+        }
+    };
+    match tokio::time::timeout(READY_TIMEOUT, handle.send(RootGroup {})).await {
+        Ok(Ok(_)) => (StatusCode::OK, "ok"),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "readiness check failed: Rivet actor engine error");
+            (StatusCode::SERVICE_UNAVAILABLE, "actor engine unavailable")
+        }
+        Err(_) => {
+            tracing::warn!("readiness check failed: Rivet actor engine timed out");
+            (StatusCode::SERVICE_UNAVAILABLE, "actor engine timed out")
+        }
+    }
 }
 
 /// Git smart HTTP for a repository path; else the web interface, when served here; else 404.
@@ -199,10 +305,11 @@ async fn received(
     Query(page): Query<Page>,
 ) -> Result<Json<Vec<ReceivedEvent>>, ApiError> {
     let name = parse_slug(&name)?;
+    let limit = page.limit.clamp(1, MAX_SUBSCRIBER_LIMIT);
     let events = subscriber_handle(&state.client, name.as_str())?
         .send(Received {
             after: page.after,
-            limit: page.limit,
+            limit,
         })
         .await?;
     Ok(Json(events))

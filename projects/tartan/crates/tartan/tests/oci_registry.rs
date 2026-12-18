@@ -120,6 +120,27 @@ async fn repositories_hold_the_images_pushed_under_their_path() {
     )
     .await;
     assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    for forged in [
+        "tartan_oauth_api_forged_secret",
+        "tartan_oauth_git_forged_secret",
+        &format!(
+            "tartan_ci_att_01jfz8k2n3p4q5r6s7t8v9w0xy_{}",
+            "a".repeat(64)
+        ),
+    ] {
+        let resp = send(
+            forge
+                .http
+                .get(format!("{}/v2/", forge.base))
+                .basic_auth("tartan", Some(forged)),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "forged token {forged} must be rejected at GET /v2/"
+        );
+    }
 
     // Pushing needs a credential.
     let anonymous = send(request(

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-use super::{Clone, command, git_bin, run, transfer};
+use super::{Clone, command, configure_protocol, git_bin, run, transfer};
 
 const MAIN: &str = "refs/heads/main";
 const SOURCE: &str = "refs/tartan/source";
@@ -21,8 +21,9 @@ pub(crate) struct Remote {
 
 impl Remote {
     /// Only advertise heads. Never send a GitHub token to the forge or follow a redirect.
-    async fn main(&self, remote: &str) -> Result<String> {
+    async fn main(&self, remote: &str, allow_internal_http: bool) -> Result<String> {
         let mut ls = command(&git_bin(), &self.headers);
+        configure_protocol(&mut ls, &self.url, allow_internal_http);
         ls.args(["ls-remote", "--refs", "--", &self.url, MAIN]);
         let output = timeout(Duration::from_secs(45), ls.output())
             .await
@@ -66,7 +67,8 @@ impl Preview {
         source: &Remote,
         target: &Remote,
     ) -> Result<Self> {
-        let (from, to) = tokio::try_join!(target.main("Tartan"), source.main("GitHub"))?;
+        let (from, to) =
+            tokio::try_join!(target.main("Tartan", true), source.main("GitHub", false))?;
         Ok(Self {
             repository,
             path,
@@ -120,6 +122,7 @@ impl Clone {
         mut report: impl FnMut(String),
     ) -> Result<()> {
         let mut fetch = self.git(&source.headers);
+        configure_protocol(&mut fetch, &source.url, false);
         fetch.args([
             "fetch",
             "--no-tags",
@@ -164,6 +167,7 @@ impl Clone {
         );
         report("Fast-forwarding Tartan main".into());
         let mut push = self.git(&target.headers);
+        configure_protocol(&mut push, &target.url, true);
         push.args([
             "push",
             "--progress",
@@ -193,7 +197,7 @@ pub(crate) async fn refresh_main(
         "Invalid refresh tips"
     );
     ensure!(
-        target.main("Tartan").await? == preview.from,
+        target.main("Tartan", true).await? == preview.from,
         "Tartan main changed after the preview. Compare again."
     );
     let repo = Clone::for_refresh(&std::env::temp_dir(), objects, &preview.from).await?;
@@ -294,7 +298,7 @@ mod tests {
         let mut repo = Clone::for_refresh(pair.dir.path(), Some(&objects), &preview.from).await?;
         assert!(repo.alternate.is_some());
         repo.fetch_main(&pair.source, &preview.to, |_| {}).await?;
-        assert_eq!(pair.target.main("Tartan").await?, preview.from);
+        assert_eq!(pair.target.main("Tartan", true).await?, preview.from);
         assert_eq!(
             git(&pair.dst, &["for-each-ref", "--format=%(refname)"]),
             "refs/heads/local-only\nrefs/heads/main\nrefs/tags/stable"
