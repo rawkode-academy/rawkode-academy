@@ -360,7 +360,14 @@ jobs:
           done
       - name: Deploy the forge
         working-directory: projects/tartan/deploy/fly
-        run: flyctl deploy --app "$FLY_APP" --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --ha=false --wait-timeout 10m
+        run: |
+          set -euo pipefail
+          flyctl deploy --app "$FLY_APP" --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --ha=false --wait-timeout 10m
+          # A deploy updates a stopped Machine without starting it, and auto_start_machines is off.
+          for machine in $(flyctl machines list --app "$FLY_APP" --json | jq -r '.[] | select(.state != "started") | .id'); do
+            echo "starting $machine, which the deploy left stopped"
+            flyctl machine start "$machine" --app "$FLY_APP"
+          done
       - name: Certificate for code.rawkode.academy
         run: flyctl certs show code.rawkode.academy --app "$FLY_APP" >/dev/null 2>&1 || flyctl certs add code.rawkode.academy --app "$FLY_APP"
       # The immediate strategy reports success once the Machine is updated, before the forge has
