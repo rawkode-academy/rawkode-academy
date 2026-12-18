@@ -67,6 +67,7 @@ export const routes: RouteRecordRaw[] = [
 			{ path: "search", name: "code-search", component: () => import("./views/SearchView.vue") },
 			{ path: "activity", name: "activity", component: () => import("./views/ActivityView.vue") },
 			{ path: "changes", name: "changes", component: () => import("./views/ChangesView.vue") },
+			{ path: "settings", name: "repo-settings", component: () => import("./views/RepoSettingsView.vue") },
 			{
 				path: "change/:sha([0-9a-f]{7,64})",
 				name: "change",

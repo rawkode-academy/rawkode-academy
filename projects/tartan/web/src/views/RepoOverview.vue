@@ -10,7 +10,6 @@ import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { button, card, stepNumber } from "styled-system/recipes";
 import BranchSignatures, { type SignatureSources } from "../components/BranchSignatures.vue";
-import RepoMirrors from "../components/RepoMirrors.vue";
 import { Badge, IconButton } from "../components/ds/index.ts";
 import CodeBlock from "../components/ui/CodeBlock.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -233,8 +232,6 @@ const styles = {
 			</section>
 
 			<BranchSignatures :org="org" :repo="repo" part="branches" :sources="signatures" />
-
-			<RepoMirrors :org="org" :repo="repo" />
 
 			<section :class="styles.section" aria-labelledby="ext-title">
 				<div :class="styles.sectionHead">
