@@ -24,6 +24,13 @@ pub(crate) const EVENT_LOG_SCHEMA: &str = "
 /// The most events returned by one read.
 pub(crate) const READ_LIMIT: u32 = 500;
 
+/// The most event bytes one read returns, counted as the stored JSON of each event. A read
+/// stops before the event that would pass it, but always returns at least one. Reads travel as
+/// actor messages (`ReadEvents` replies, outbox `Deliver` calls), and Rivet refuses a message
+/// over its size limit (64 KiB incoming by default), which wedges the reader or delivery for
+/// good: a repository with a long import history has far more than that in 500 events.
+pub(crate) const READ_BYTES: usize = 48 * 1024;
+
 /// Reads a source's events after `after`, at most `limit` of them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadEvents {
@@ -133,16 +140,61 @@ pub(crate) async fn read(
 }
 
 fn envelopes(rows: &[Vec<ColumnValue>], source: &str) -> Result<Vec<Envelope>> {
-    rows.iter()
-        .map(|row| {
-            Ok(Envelope {
-                seq: u64::try_from(integer(row, 0)?)?,
-                id: text(row, 1)?,
-                kind: text(row, 2)?,
-                at_ms: integer(row, 3)?,
-                data: serde_json::from_str(&text(row, 4)?)?,
-                source: source.to_owned(),
-            })
-        })
-        .collect()
+    let mut envelopes = Vec::new();
+    let mut bytes = 0_usize;
+    for row in rows {
+        let id = text(row, 1)?;
+        let kind = text(row, 2)?;
+        let data = text(row, 4)?;
+        bytes += id.len() + kind.len() + source.len() + data.len();
+        if bytes > READ_BYTES && !envelopes.is_empty() {
+            break;
+        }
+        envelopes.push(Envelope {
+            seq: u64::try_from(integer(row, 0)?)?,
+            id,
+            kind,
+            at_ms: integer(row, 3)?,
+            data: serde_json::from_str(&data)?,
+            source: source.to_owned(),
+        });
+    }
+    Ok(envelopes)
+}
+
+#[cfg(test)]
+mod tests {
+    use rivetkit::ColumnValue;
+
+    use super::{READ_BYTES, envelopes};
+
+    fn row(seq: i64, data_bytes: usize) -> Vec<ColumnValue> {
+        vec![
+            ColumnValue::Integer(seq),
+            ColumnValue::Text(format!("e{seq}")),
+            ColumnValue::Text("ref.updated".to_owned()),
+            ColumnValue::Integer(0),
+            ColumnValue::Text(serde_json::json!({ "pad": "x".repeat(data_bytes) }).to_string()),
+        ]
+    }
+
+    #[test]
+    fn a_read_stops_at_its_byte_budget() {
+        let rows: Vec<_> = (1..=10).map(|seq| row(seq, READ_BYTES / 4)).collect();
+        let read = envelopes(&rows, "repo:r").expect("envelopes");
+        assert_eq!(read.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_read_returns_one_event_larger_than_its_budget() {
+        let rows = vec![row(1, READ_BYTES * 2), row(2, 10)];
+        let read = envelopes(&rows, "repo:r").expect("envelopes");
+        assert_eq!(read.iter().map(|e| e.seq).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn small_events_all_fit() {
+        let rows: Vec<_> = (1..=500).map(|seq| row(seq, 20)).collect();
+        assert_eq!(envelopes(&rows, "repo:r").expect("envelopes").len(), 500);
+    }
 }

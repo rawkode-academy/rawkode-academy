@@ -1260,10 +1260,6 @@ impl CiLedger {
                     Some(vec![param_integer(cursor_i64), param_integer(now)]),
                 )
                 .await?;
-
-            if events.len() < 500 {
-                break;
-            }
         }
 
         Ok((scanned, ingested))
