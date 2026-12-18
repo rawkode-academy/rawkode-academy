@@ -172,6 +172,7 @@ jobs:
             projects/tartan/extensions/openspec
             projects/tartan/extensions/reviews
             projects/tartan/extensions/delivery
+            projects/tartan/extensions/cuenv-build
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

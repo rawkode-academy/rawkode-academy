@@ -70,7 +70,8 @@ export type IconName =
 	| "text"
 	| "toggle"
 	| "money"
-	| "circle-dashed";
+	| "circle-dashed"
+	| "play";
 
 const props = defineProps<{ name: IconName; size?: number; label?: string }>();
 
@@ -162,6 +163,7 @@ const paths: Record<IconName, string[]> = {
 	text: ["M5 6h14", "M5 12h14", "M5 18h9"],
 	toggle: ["M8 7h8a5 5 0 0 1 0 10H8A5 5 0 0 1 8 7z", "M16 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"],
 	money: ["M12 3v18", "M16.5 7.5C16 6 14.3 5 12 5c-2.8 0-4.5 1.4-4.5 3.3 0 4.2 9 2.3 9 6.6 0 1.9-1.8 3.1-4.5 3.1-2.5 0-4.3-1.1-4.8-2.8"],
+	play: ["M7 4.5v15l12-7.5z"],
 	"circle-dashed": ["M12 3a9 9 0 0 1 3.4.7", "M19.4 6.6a9 9 0 0 1 1.6 4", "M20.3 15.5a9 9 0 0 1-2.4 3.3", "M14.5 20.7a9 9 0 0 1-5 0", "M6.1 18.8a9 9 0 0 1-2.4-3.3", "M3 10.6a9 9 0 0 1 1.6-4", "M8.6 3.7A9 9 0 0 1 12 3"],
 };
 

@@ -69,3 +69,10 @@ extensions: "adr.tartan.rawkode.academy": {
 	version: "0.1.0"
 	settings: path: "docs/decisions"
 }
+
+// Cuenv Build shows every CI run of this repository's Tartan pipelines: queued, running,
+// failed and passed, with each attempt and why it failed.
+extensions: "cuenv-build.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: {}
+}

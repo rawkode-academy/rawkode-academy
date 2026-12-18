@@ -96,6 +96,7 @@ hook in walgit. Group and repository membership are still pending.
 | `extensions/adr` (`adr.tartan.rawkode.academy`) | a repository or project | [Browse architecture decision records](docs/src/content/docs/decisions.mdx) with each record's status, owners and date |
 | `extensions/reviews` (`reviews.tartan.rawkode.academy`) | a repository or project | assign a branch tip to a reviewer, discuss it and record a decision that expires on a push |
 | `extensions/delivery` (`delivery.tartan.rawkode.academy`) | a repository or project with Issues | [plan and claim work](docs/src/content/docs/delivery.mdx), follow linked reviews and report checks, deployments and rollbacks |
+| `extensions/cuenv-build` (`cuenv-build.tartan.rawkode.academy`) | a repository or project running [Tartan CI](docs/src/content/docs/ci.mdx) | [every CI run](docs/src/content/docs/cuenv-build.mdx), queued, running, failed or passed, with each attempt and why it failed |
 | `extensions/fixture` (`tartan.fixture`) | a repository | test extension for event delivery |
 
 ### Goal 3: the web frontend

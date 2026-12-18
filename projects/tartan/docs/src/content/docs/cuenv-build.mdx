@@ -1,0 +1,44 @@
+---
+title: Cuenv Build
+description: See every CI run of a repository, queued, running, failed or passed, with each attempt and why it failed.
+sidebar:
+  order: 9.6
+---
+
+Cuenv Build (`cuenv-build.tartan.rawkode.academy`) shows the runs of a repository's [Tartan CI](/ci/) pipelines. It adds a **Builds** tab, a page for each run and a **Builds** panel on each change.
+
+## Install it
+
+Add it to the repository's `tartan.cue`. The operator must publish the module and list it in the forge's `modules`.
+
+```cue
+package tartan
+
+extensions: "cuenv-build.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: {}
+}
+```
+
+Installed on a [project](/projects/), it shows only that project's runs.
+
+## What it shows
+
+The extension subscribes to `ci.run.updated`. The CI ledger appends that event, with the run and all of its attempts, whenever either changes, and replays its history when the extension is installed. The tab therefore shows runs from before the installation too.
+
+- **Builds** lists runs newest first. Filter by **In progress** (queued, starting, running, cancelling), **Failed** (failed, invalid report, timed out, infrastructure error) or **Passed**. Each row shows the project and pipeline, the outcome, the ref, the commit, how long the run took and the first line of the latest attempt's failure. The tab's badge counts runs in progress.
+- **A run** shows its ref, commit, trigger, project root, runner image, cuenv pin and deadline. Its attempts appear as a timeline: queued, started on which runner instance, and how each ended, with its exit code, summary and full failure reason.
+- **A change** lists the builds of that commit.
+
+The page refreshes when a new `ci.run.updated` arrives.
+
+## Tools
+
+Agents can use two read tools through [MCP](/agents/):
+
+| Tool | Input | Output |
+| --- | --- | --- |
+| `list` | optional `outcome` (`all`, `active`, `failed`, `passed`), `project`, `ref`, `sha`, `limit` (1 to 100), `before` | `builds`, newest first, and `nextBefore` for the next page |
+| `get` | `run_id` | `build`: the run and its attempts, newest first |
+
+Rerunning or cancelling a run still uses the [CI HTTP API](/ci/#http-api).
