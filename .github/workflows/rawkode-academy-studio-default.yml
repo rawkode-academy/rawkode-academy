@@ -7,14 +7,13 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-academy-studio-default.yml
     - bun.lock
     - bun.lock/**
     - cue.mod/**
-    - projects/*.cue
+    - env.cue
+    - projects/env.cue
     - projects/rawkode.academy/platform/notifications/**
-    - projects/rawkode.studio/*.cue
     - projects/rawkode.studio/astro.config.mts
     - projects/rawkode.studio/astro.config.mts/**
     - projects/rawkode.studio/data-model/**
@@ -80,7 +79,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

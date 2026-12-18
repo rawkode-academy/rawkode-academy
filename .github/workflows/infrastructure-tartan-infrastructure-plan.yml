@@ -5,30 +5,21 @@ name: infrastructure-tartan-infrastructure-plan
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/infrastructure-tartan-infrastructure-plan.yml
     - cue.mod/**
-    - cue.mod/*.cue
-    - cue.mod/gen/*.cue
-    - cue.mod/gen/registry.terraform.io/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/data/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/data/cloudflare_account_api_token_permission_groups_list/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_account_token/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_managed_domain/*.cue
-    - cue.mod/gen/registry.terraform.io/infisical/*.cue
-    - cue.mod/gen/registry.terraform.io/infisical/infisical/*.cue
-    - cue.mod/gen/registry.terraform.io/infisical/infisical/resources/*.cue
-    - cue.mod/gen/registry.terraform.io/infisical/infisical/resources/infisical_secret/*.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/data/cloudflare_account_api_token_permission_groups_list/data_source.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/provider.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_account_token/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_managed_domain/resource.cue
+    - cue.mod/gen/registry.terraform.io/infisical/infisical/provider.cue
+    - cue.mod/gen/registry.terraform.io/infisical/infisical/resources/infisical_secret/resource.cue
     - cuenv.lock
     - env.cue
-    - infrastructure/*.cue
     - infrastructure/env.cue
     - infrastructure/tartan/**
-    - infrastructure/tartan/*.cue
+    - infrastructure/tartan/env.cue
+    - infrastructure/tartan/infrastructure.cue
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
@@ -81,7 +72,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

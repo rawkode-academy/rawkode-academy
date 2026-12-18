@@ -5,17 +5,14 @@ name: rawkode-academy-game-sok-leaderboard-pullRequest
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-academy-game-sok-leaderboard-pullrequest.yml
     - cue.mod/**
-    - projects/*.cue
-    - projects/rawkode.academy/*.cue
-    - projects/rawkode.academy/codegen/*.cue
+    - env.cue
+    - projects/env.cue
     - projects/rawkode.academy/codegen/platform-service.cue
     - projects/rawkode.academy/codegen/platform-service.cue/**
-    - projects/rawkode.academy/games/*.cue
-    - projects/rawkode.academy/games/secrets-of-kubernetes/*.cue
-    - projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard/*.cue
+    - projects/rawkode.academy/env.cue
+    - projects/rawkode.academy/games/secrets-of-kubernetes/env.cue
     - projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard/data-model/**
     - projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard/env.cue
     - projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard/env.cue/**
@@ -76,7 +73,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

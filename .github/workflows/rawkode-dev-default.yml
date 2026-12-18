@@ -7,22 +7,14 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-dev-default.yml
     - cue.mod/**
-    - cue.mod/*.cue
-    - cue.mod/gen/*.cue
-    - cue.mod/gen/registry.terraform.io/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/*.cue
-    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_secrets_store_secret/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/random/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/random/resources/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/random/resources/random_id/*.cue
-    - projects/*.cue
-    - projects/rawkode.dev/*.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/provider.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_secrets_store_secret/resource.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/random/provider.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/random/resources/random_id/resource.cue
+    - env.cue
+    - projects/env.cue
     - projects/rawkode.dev/astro.config.mjs
     - projects/rawkode.dev/astro.config.mjs/**
     - projects/rawkode.dev/env.cue
@@ -33,6 +25,7 @@ on:
     - projects/rawkode.dev/flake.nix/**
     - projects/rawkode.dev/ids.cue
     - projects/rawkode.dev/ids.cue/**
+    - projects/rawkode.dev/infrastructure.cue
     - projects/rawkode.dev/package.json
     - projects/rawkode.dev/package.json/**
     - projects/rawkode.dev/panda.config.ts
@@ -102,7 +95,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi
