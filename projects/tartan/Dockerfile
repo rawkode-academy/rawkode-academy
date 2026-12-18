@@ -127,7 +127,7 @@ RUN npm test
 # trixie's git is 2.47, which walgit needs on the server.
 FROM docker.io/library/debian:${DEBIAN_RELEASE}-slim AS runtime-base
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends ca-certificates curl git tini libstdc++6 \
+	&& apt-get install -y --no-install-recommends ca-certificates curl git openssh-client tini libstdc++6 \
 	&& rm -rf /var/lib/apt/lists/*
 
 FROM runtime-base

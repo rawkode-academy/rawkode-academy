@@ -1,0 +1,989 @@
+//! Push mirrors: the forge copies a repository's branches and tags to the Git hosts its
+//! `tartan.cue` lists under `mirrors` (see [`tartan_config::mirrors`]), and keeps them in step.
+//!
+//! - **Access**: the forge makes an Ed25519 SSH key for each mirror (one per repository and
+//!   mirror name), keeps its private half in the forge's [`SecretStore`], and shows the public
+//!   half at `GET /-/api/tree/<repo>/-/mirrors`. The mirror's admins add it to the remote as a
+//!   deploy key with write access. Nobody configures a token or a secret.
+//! - **When**: after every push the Git host reports, and for every repository once shortly
+//!   after the gateway starts and then every `TARTAN_MIRROR_INTERVAL_SECS` (default 600), so a
+//!   push missed while the gateway was down, a mirror newly configured or newly granted access,
+//!   or a mirror changed behind the forge's back is caught up. Runs of one repository never
+//!   overlap: a push during a run queues one more run.
+//! - **How**: the gateway keeps a bare copy of each mirrored repository under
+//!   `<state dir>/mirrors`, fetches the branches and tags from the Git host into it, and pushes
+//!   them to each mirror with `git push --porcelain` over SSH, one refspec per ref, never
+//!   atomically, so one diverged branch does not hold the others back. SSH checks the remote's
+//!   host key against GitHub's published keys and those the deployment adds
+//!   (`mirrors: known_hosts`); a host it does not know is never pushed to.
+//! - **Safety**: without `force`, a branch moves only forward, or from the commit the
+//!   repository had before the push that rewrote or deleted it (`--force-with-lease`), so
+//!   commits pushed to the mirror directly are reported, not lost. Leases live in memory: a
+//!   rewrite the gateway did not see is reported as diverged until the branch moves again.
+//!
+//! What happened last is kept in memory per mirror and served with the public keys.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use axum::Json;
+use serde::Serialize;
+use ssh_key::{LineEnding, PrivateKey};
+use tartan_config::mirrors::{Mirror, known_hosts_name};
+use tartan_forge::{
+    GitLocation, ListChildren, NodeInfo, NodeKind, RepoMirrorsQuery, git_host_forwarding_token,
+    git_host_url, group_handle, repo_handle,
+};
+use tokio::sync::Semaphore;
+
+use crate::ApiError;
+use crate::gateway::GatewayState;
+use crate::import::git::{command, git_bin, reason, run};
+use crate::secrets::SecretStore;
+use zeroize::Zeroizing;
+
+/// GitHub's SSH host keys, as GitHub publishes them
+/// (<https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints>).
+pub const GITHUB_KNOWN_HOSTS: [&str; 3] = [
+    "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    "github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=",
+    "github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=",
+];
+
+/// The branch whose pushes can change a repository's mirrors.
+const CONFIG_BRANCH: &str = "refs/heads/main";
+/// How long after a push to the configuration branch the repository is mirrored again, so a
+/// mirror the push configures starts without waiting for the next sweep.
+const AFTER_CONFIG: Duration = Duration::from_secs(20);
+/// How long after the gateway starts every repository is first looked at.
+const FIRST_SWEEP: Duration = Duration::from_secs(30);
+/// Repositories mirrored at once.
+const PARALLEL: usize = 2;
+/// The longest a fetch or a push may take.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The gateway's push mirrors.
+pub struct Mirrors {
+    secrets: Arc<dyn SecretStore>,
+    known_hosts: Vec<String>,
+    ssh: String,
+    dir: PathBuf,
+    interval: Duration,
+    repos: Mutex<HashMap<String, Arc<RepoMirrors>>>,
+    slots: Semaphore,
+}
+
+impl Default for Mirrors {
+    /// Keys in memory, copies in the temporary directory: for tests that do not mirror.
+    fn default() -> Self {
+        let objects: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        Self::new(
+            Arc::new(crate::secrets::ObjectSecrets::new(objects, None).expect("no key")),
+            Vec::new(),
+            std::env::temp_dir().join("tartan-mirrors"),
+        )
+    }
+}
+
+/// One repository's mirroring.
+#[derive(Default)]
+struct RepoMirrors {
+    target: Mutex<Option<GitLocation>>,
+    work: Mutex<Work>,
+    status: Mutex<BTreeMap<String, MirrorStatus>>,
+}
+
+#[derive(Default)]
+struct Work {
+    running: bool,
+    again: bool,
+    /// Per ref, the commit it pointed at before the pushes not yet mirrored; all zeros when it
+    /// did not exist.
+    leases: BTreeMap<String, String>,
+}
+
+/// How a mirror fared last.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MirrorState {
+    /// Not mirrored yet.
+    Pending,
+    /// Every branch and tag is the repository's.
+    Synced,
+    /// Some branches or tags were refused; the others are the repository's.
+    Diverged,
+    /// The push failed, for example because the deploy key is not added yet.
+    Failed,
+    /// The forge cannot push to this mirror as configured, such as to a host it has no host
+    /// key for.
+    Unconfigured,
+}
+
+/// A mirror, as `GET /-/api/tree/<repo>/-/mirrors` shows it.
+#[derive(Clone, Debug, Serialize)]
+pub struct MirrorStatus {
+    /// The mirror's name in `mirrors`.
+    pub name: String,
+    /// The Git remote.
+    pub url: String,
+    /// The deploy key to add to the mirror with write access, as an `authorized_keys` line.
+    pub public_key: String,
+    /// Whether it overwrites the mirror's refs.
+    pub force: bool,
+    /// Whether it deletes refs the repository lacks.
+    pub prune: bool,
+    /// How it fared last.
+    pub state: MirrorState,
+    /// When the last run finished, in milliseconds since the epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    /// Refs the last run changed on the mirror.
+    pub updated: usize,
+    /// Refs the mirror refused, with Git's reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<Rejected>,
+    /// Why it failed or is unconfigured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// A ref a mirror refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Rejected {
+    /// The ref's full name.
+    #[serde(rename = "ref")]
+    pub name: String,
+    /// Git's reason, such as `non-fast-forward` or `stale info`.
+    pub reason: String,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn is_zero(sha: &str) -> bool {
+    sha.bytes().all(|b| b == b'0')
+}
+
+fn mirrored(name: &str) -> bool {
+    name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
+}
+
+/// A mirror's SSH key pair.
+struct Key {
+    public: String,
+    private: Zeroizing<String>,
+}
+
+impl Mirrors {
+    /// Mirrors keeping their keys in `secrets`, trusting GitHub's host keys and the
+    /// deployment's `known_hosts` lines, keeping copies of repositories in `dir`.
+    pub fn new(secrets: Arc<dyn SecretStore>, known_hosts: Vec<String>, dir: PathBuf) -> Self {
+        let interval = std::env::var("TARTAN_MIRROR_INTERVAL_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|s| *s > 0)
+            .map_or(Duration::from_secs(600), Duration::from_secs);
+        Self {
+            secrets,
+            known_hosts: GITHUB_KNOWN_HOSTS
+                .iter()
+                .map(|line| (*line).to_owned())
+                .chain(known_hosts)
+                .collect(),
+            ssh: "ssh".to_owned(),
+            dir,
+            interval,
+            repos: Mutex::default(),
+            slots: Semaphore::new(PARALLEL),
+        }
+    }
+
+    /// Runs `program` instead of `ssh`: tests stand in for an SSH server with it.
+    #[must_use]
+    pub fn with_ssh(mut self, program: impl Into<String>) -> Self {
+        self.ssh = program.into();
+        self
+    }
+
+    fn repo(&self, location: &GitLocation) -> Arc<RepoMirrors> {
+        let repo = self
+            .repos
+            .lock()
+            .expect("mirrors lock")
+            .entry(location.repo_id.clone())
+            .or_default()
+            .clone();
+        *repo.target.lock().expect("target lock") = Some(location.clone());
+        repo
+    }
+
+    /// The SSH key of mirror `name` of repository `repo_id`, made the first time it is asked for.
+    async fn key(&self, repo_id: &str, name: &str) -> Result<Key> {
+        let secret = format!("mirrors/{repo_id}/{name}");
+        let private = match self.secrets.get(&secret).await? {
+            Some(private) => private,
+            None => {
+                // One gateway makes keys, so there is no race to settle here.
+                let mut seed = [0u8; 32];
+                getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+                let mut made = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&seed));
+                made.set_comment(format!("tartan mirror {name}"));
+                let pem = made.to_openssh(LineEnding::LF)?;
+                self.secrets.put(&secret, pem.as_bytes()).await?;
+                Zeroizing::new(pem.as_bytes().to_vec())
+            }
+        };
+        let private = std::str::from_utf8(&private).context("the mirror key is not text")?;
+        let public = PrivateKey::from_openssh(private)
+            .context("the mirror key does not parse")?
+            .public_key()
+            .to_openssh()?;
+        Ok(Key {
+            public,
+            private: Zeroizing::new(private.to_owned()),
+        })
+    }
+
+    /// The `known_hosts` lines for the host of `url`; empty when the forge does not know it.
+    fn hosts_for(&self, url: &str) -> Vec<&str> {
+        let Some(host) = known_hosts_name(url) else {
+            return Vec::new();
+        };
+        self.known_hosts
+            .iter()
+            .filter(|line| {
+                line.split_whitespace()
+                    .next()
+                    .is_some_and(|hosts| hosts.split(',').any(|h| h == host))
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Starts the sweeps: once shortly after startup, then every interval.
+    pub fn start(state: GatewayState) {
+        tokio::spawn(async move {
+            tokio::time::sleep(FIRST_SWEEP).await;
+            loop {
+                if let Err(error) = sweep(&state).await {
+                    tracing::warn!(error = format!("{error:#}"), "mirror sweep failed");
+                }
+                tokio::time::sleep(state.mirrors.interval).await;
+            }
+        });
+    }
+
+    /// Records ref updates the Git host reported for `location` and mirrors it.
+    pub(crate) fn pushed(
+        state: &GatewayState,
+        location: GitLocation,
+        updates: impl IntoIterator<Item = (String, String)>,
+    ) {
+        let repo = state.mirrors.repo(&location);
+        let mut config = false;
+        {
+            let mut work = repo.work.lock().expect("work lock");
+            for (name, old) in updates {
+                config |= name == CONFIG_BRANCH;
+                if mirrored(&name) {
+                    // The earliest old value since the last run is what the mirror has.
+                    work.leases.entry(name).or_insert(old);
+                }
+            }
+        }
+        kick(state.clone(), repo.clone());
+        if config {
+            let state = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(AFTER_CONFIG).await;
+                kick(state, repo);
+            });
+        }
+    }
+
+    fn statuses(&self, repo_id: &str) -> Option<BTreeMap<String, MirrorStatus>> {
+        let repo = self
+            .repos
+            .lock()
+            .expect("mirrors lock")
+            .get(repo_id)?
+            .clone();
+        let status = repo.status.lock().expect("status lock").clone();
+        Some(status)
+    }
+}
+
+/// Runs `repo`'s mirroring, or queues one more run if it is running.
+fn kick(state: GatewayState, repo: Arc<RepoMirrors>) {
+    {
+        let mut work = repo.work.lock().expect("work lock");
+        if work.running {
+            work.again = true;
+            return;
+        }
+        work.running = true;
+    }
+    tokio::spawn(async move {
+        loop {
+            let leases = std::mem::take(&mut repo.work.lock().expect("work lock").leases);
+            let retry = {
+                let _slot = state.mirrors.slots.acquire().await;
+                match sync(&state, &repo, &leases).await {
+                    Ok(retry) => retry,
+                    Err(error) => {
+                        tracing::warn!(error = format!("{error:#}"), "mirroring failed");
+                        true
+                    }
+                }
+            };
+            let mut work = repo.work.lock().expect("work lock");
+            if retry {
+                // Nothing reached the mirrors: keep the earlier leases.
+                for (name, old) in leases {
+                    work.leases.entry(name).or_insert(old);
+                }
+            }
+            if work.again {
+                work.again = false;
+                continue;
+            }
+            work.running = false;
+            break;
+        }
+    });
+}
+
+/// Looks at every repository in the tree.
+async fn sweep(state: &GatewayState) -> Result<()> {
+    let root = state.tree.root_id(&state.client).await?;
+    let mut groups = vec![(root, None)];
+    while let Some((id, pool)) = groups.pop() {
+        let children: Vec<NodeInfo> = group_handle(&state.client, &id, pool)?
+            .send(ListChildren {})
+            .await?;
+        for child in children {
+            match child.kind {
+                NodeKind::Group => groups.push((child.id, child.pool)),
+                NodeKind::Repo => {
+                    let Some(location) = child.git_location else {
+                        continue;
+                    };
+                    let location = GitLocation {
+                        location,
+                        repo_id: child.id,
+                        pool: child.pool,
+                    };
+                    kick(state.clone(), state.mirrors.repo(&location));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One run: fetch from the Git host, push to every mirror. Answers whether the leases should
+/// be kept for another run because no mirror was reached.
+async fn sync(
+    state: &GatewayState,
+    repo: &RepoMirrors,
+    leases: &BTreeMap<String, String>,
+) -> Result<bool> {
+    let Some(target) = repo.target.lock().expect("target lock").clone() else {
+        return Ok(false);
+    };
+    let mirrors = repo_handle(&state.client, &target.repo_id, target.pool.clone())?
+        .send(RepoMirrorsQuery {})
+        .await?;
+    // Forget mirrors the configuration no longer lists.
+    repo.status
+        .lock()
+        .expect("status lock")
+        .retain(|name, _| mirrors.contains_key(name));
+    if mirrors.is_empty() {
+        return Ok(false);
+    }
+    let mut usable = Vec::new();
+    for (name, mirror) in &mirrors {
+        let key = match state.mirrors.key(&target.repo_id, name).await {
+            Ok(key) => key,
+            Err(error) => {
+                let detail =
+                    format!("The forge could not make or read this mirror's key: {error:#}");
+                record(
+                    repo,
+                    name,
+                    mirror,
+                    "",
+                    MirrorState::Failed,
+                    Pushed::default(),
+                    Some(detail),
+                );
+                continue;
+            }
+        };
+        let hosts = state.mirrors.hosts_for(&mirror.url);
+        if hosts.is_empty() {
+            let detail = format!(
+                "The forge has no SSH host key for {}: the deployment can add one under mirrors: known_hosts.",
+                known_hosts_name(&mirror.url).unwrap_or_default()
+            );
+            record(
+                repo,
+                name,
+                mirror,
+                &key.public,
+                MirrorState::Unconfigured,
+                Pushed::default(),
+                Some(detail),
+            );
+            continue;
+        }
+        {
+            let mut status = repo.status.lock().expect("status lock");
+            status
+                .entry(name.clone())
+                .or_insert_with(|| status_of(name, mirror, &key.public, MirrorState::Pending));
+        }
+        let hosts = hosts.join("\n");
+        usable.push((name, mirror, key, hosts));
+    }
+    if usable.is_empty() {
+        return Ok(false);
+    }
+
+    let copy = Copy::open(&state.mirrors.dir, &target.repo_id).await?;
+    if let Err(error) = copy.fetch(&target.location).await {
+        let detail = format!("Could not read the repository: {error:#}");
+        for (name, mirror, key, _) in &usable {
+            record(
+                repo,
+                name,
+                mirror,
+                &key.public,
+                MirrorState::Failed,
+                Pushed::default(),
+                Some(detail.clone()),
+            );
+        }
+        return Ok(true);
+    }
+    let refs = copy.refs().await?;
+    let mut reached = false;
+    for (name, mirror, key, hosts) in usable {
+        let ssh = match Ssh::new(&state.mirrors.ssh, &key.private, &hosts) {
+            Ok(ssh) => ssh,
+            Err(error) => {
+                record(
+                    repo,
+                    name,
+                    mirror,
+                    &key.public,
+                    MirrorState::Failed,
+                    Pushed::default(),
+                    Some(format!("{error:#}")),
+                );
+                continue;
+            }
+        };
+        let remote = if mirror.prune && !mirror.force {
+            match copy.remote_refs(&mirror.url, &ssh).await {
+                Ok(remote) => Some(remote),
+                Err(error) => {
+                    record(
+                        repo,
+                        name,
+                        mirror,
+                        &key.public,
+                        MirrorState::Failed,
+                        Pushed::default(),
+                        Some(explain(&error)),
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let plan = plan(mirror, &refs, leases, remote.as_ref());
+        match copy.push(&mirror.url, &ssh, &plan).await {
+            Ok(pushed) => {
+                reached = true;
+                let state = if pushed.rejected.is_empty() {
+                    MirrorState::Synced
+                } else {
+                    MirrorState::Diverged
+                };
+                record(repo, name, mirror, &key.public, state, pushed, None);
+            }
+            Err(error) => record(
+                repo,
+                name,
+                mirror,
+                &key.public,
+                MirrorState::Failed,
+                Pushed::default(),
+                Some(explain(&error)),
+            ),
+        }
+    }
+    Ok(!reached)
+}
+
+/// A failed push's reason, with what to do when the deploy key is missing.
+fn explain(error: &anyhow::Error) -> String {
+    let message = format!("{error:#}");
+    if message.contains("Permission denied") || message.contains("publickey") {
+        format!("{message}. Add the public key to the mirror as a deploy key with write access.")
+    } else {
+        message
+    }
+}
+
+/// The SSH command a push runs: the mirror's key, its host keys only, never a prompt.
+struct Ssh {
+    dir: tempfile::TempDir,
+    program: String,
+}
+
+impl Ssh {
+    fn new(program: &str, private: &str, known_hosts: &str) -> Result<Self> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = tempfile::Builder::new()
+            .prefix("tartan-mirror-ssh-")
+            .tempdir()?;
+        let mut key = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.path().join("key"))?;
+        key.write_all(private.as_bytes())?;
+        std::fs::write(dir.path().join("known_hosts"), format!("{known_hosts}\n"))?;
+        Ok(Self {
+            dir,
+            program: program.to_owned(),
+        })
+    }
+
+    /// `GIT_SSH_COMMAND`: Git runs it with the shell, so every path is quoted.
+    fn command(&self) -> String {
+        let quote = |path: &std::path::Path| {
+            format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+        };
+        format!(
+            "{} -F /dev/null -i {} -o IdentitiesOnly=yes -o IdentityAgent=none -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=30",
+            quote(std::path::Path::new(&self.program)),
+            quote(&self.dir.path().join("key")),
+            quote(&self.dir.path().join("known_hosts")),
+        )
+    }
+}
+
+fn status_of(name: &str, mirror: &Mirror, public_key: &str, state: MirrorState) -> MirrorStatus {
+    MirrorStatus {
+        name: name.to_owned(),
+        url: mirror.url.clone(),
+        public_key: public_key.to_owned(),
+        force: mirror.force,
+        prune: mirror.prune,
+        state,
+        at_ms: None,
+        updated: 0,
+        rejected: Vec::new(),
+        detail: None,
+    }
+}
+
+fn record(
+    repo: &RepoMirrors,
+    name: &str,
+    mirror: &Mirror,
+    public_key: &str,
+    state: MirrorState,
+    pushed: Pushed,
+    detail: Option<String>,
+) {
+    if matches!(state, MirrorState::Failed | MirrorState::Diverged) {
+        tracing::warn!(
+            mirror = name,
+            ?state,
+            ?detail,
+            rejected = pushed.rejected.len(),
+            "mirror not in step"
+        );
+    }
+    let mut status = status_of(name, mirror, public_key, state);
+    status.at_ms = Some(now_ms());
+    status.updated = pushed.updated;
+    status.rejected = pushed.rejected;
+    status.detail = detail;
+    repo.status
+        .lock()
+        .expect("status lock")
+        .insert(name.to_owned(), status);
+}
+
+/// What to push to one mirror: `--force-with-lease` options and refspecs.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    options: Vec<String>,
+    refspecs: Vec<String>,
+}
+
+/// Plans the push of `refs` (name to commit) to `mirror`. `remote` is the mirror's refs, read
+/// only when it prunes without forcing.
+fn plan(
+    mirror: &Mirror,
+    refs: &BTreeMap<String, String>,
+    leases: &BTreeMap<String, String>,
+    remote: Option<&BTreeSet<String>>,
+) -> Plan {
+    let mut plan = Plan::default();
+    if mirror.force {
+        if mirror.prune {
+            plan.options.push("--prune".into());
+        }
+        plan.refspecs.extend([
+            "+refs/heads/*:refs/heads/*".into(),
+            "+refs/tags/*:refs/tags/*".into(),
+        ]);
+        return plan;
+    }
+    for name in refs.keys() {
+        if let Some(old) = leases.get(name).filter(|old| !is_zero(old)) {
+            plan.options
+                .push(format!("--force-with-lease={name}:{old}"));
+        }
+        plan.refspecs.push(format!("{name}:{name}"));
+    }
+    // Refs deleted here go only if the mirror still has what was deleted.
+    for (name, old) in leases {
+        if !refs.contains_key(name) && !is_zero(old) {
+            plan.options
+                .push(format!("--force-with-lease={name}:{old}"));
+            plan.refspecs.push(format!(":{name}"));
+        }
+    }
+    if let Some(remote) = remote {
+        for name in remote {
+            let leased = leases.get(name).is_some_and(|old| !is_zero(old));
+            if !refs.contains_key(name) && !leased {
+                plan.refspecs.push(format!(":{name}"));
+            }
+        }
+    }
+    plan
+}
+
+/// What a push did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pushed {
+    updated: usize,
+    rejected: Vec<Rejected>,
+}
+
+/// Reads `git push --porcelain`'s report: `<flag>\t<from>:<to>\t<summary>` per ref.
+fn porcelain(stdout: &str) -> Pushed {
+    let mut pushed = Pushed::default();
+    for line in stdout.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(flag), Some(refs), summary) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some((_, to)) = refs.split_once(':') else {
+            continue;
+        };
+        match flag {
+            " " | "+" | "-" | "*" => pushed.updated += 1,
+            "!" => pushed.rejected.push(Rejected {
+                name: to.to_owned(),
+                reason: summary
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_start_matches("[rejected]")
+                    .trim_start_matches("[remote rejected]")
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')')
+                    .to_owned(),
+            }),
+            _ => {}
+        }
+    }
+    pushed
+}
+
+/// The gateway's bare copy of one repository.
+struct Copy {
+    dir: PathBuf,
+}
+
+impl Copy {
+    async fn open(parent: &std::path::Path, repo_id: &str) -> Result<Self> {
+        let dir = parent.join(format!("{repo_id}.git"));
+        if !dir.join("HEAD").exists() {
+            tokio::fs::create_dir_all(&dir).await?;
+            let mut init = command(&git_bin(), &[]);
+            init.args(["init", "--quiet", "--bare"]).arg(&dir);
+            run(init, "make a copy of the repository").await?;
+        }
+        Ok(Self { dir })
+    }
+
+    fn git(&self, headers: &[String]) -> tokio::process::Command {
+        let mut git = command(&git_bin(), headers);
+        git.env("GIT_DIR", &self.dir).env("LC_ALL", "C");
+        git
+    }
+
+    /// A Git command that talks to a mirror over `ssh`, and only over SSH.
+    fn git_ssh(&self, ssh: &Ssh) -> tokio::process::Command {
+        let mut git = self.git(&[]);
+        git.env("GIT_SSH_COMMAND", ssh.command())
+            .env("GIT_SSH_VARIANT", "ssh")
+            .env("GIT_ALLOW_PROTOCOL", "ssh");
+        git
+    }
+
+    /// Makes the copy's branches and tags the Git host's.
+    async fn fetch(&self, location: &str) -> Result<()> {
+        let (owner, name) = location
+            .split_once('/')
+            .context("the repository has no Git host location")?;
+        let url = git_host_url(owner, name)?;
+        let headers: Vec<String> = git_host_forwarding_token()?
+            .map(|token| format!("Authorization: Bearer {token}"))
+            .into_iter()
+            .collect();
+        let mut fetch = self.git(&headers);
+        fetch.args([
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-tags",
+            "--",
+            &url,
+            "+refs/heads/*:refs/heads/*",
+            "+refs/tags/*:refs/tags/*",
+        ]);
+        tokio::time::timeout(TRANSFER_TIMEOUT, run(fetch, "fetch from the Git host"))
+            .await
+            .context("the fetch took too long")??;
+        Ok(())
+    }
+
+    /// The copy's branches and tags, with their commits.
+    async fn refs(&self) -> Result<BTreeMap<String, String>> {
+        let mut list = self.git(&[]);
+        list.args([
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads/",
+            "refs/tags/",
+        ]);
+        Ok(run(list, "list the branches and tags")
+            .await?
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, sha)| (name.to_owned(), sha.to_owned()))
+            .collect())
+    }
+
+    /// The mirror's branches and tags.
+    async fn remote_refs(&self, url: &str, ssh: &Ssh) -> Result<BTreeSet<String>> {
+        let mut list = self.git_ssh(ssh);
+        list.args([
+            "ls-remote",
+            "--refs",
+            "--",
+            url,
+            "refs/heads/*",
+            "refs/tags/*",
+        ]);
+        let listed = tokio::time::timeout(
+            Duration::from_secs(120),
+            run(list, "list the mirror's refs"),
+        )
+        .await
+        .context("the mirror did not answer in time")??;
+        Ok(listed
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(_, name)| name.to_owned())
+            .filter(|name| mirrored(name))
+            .collect())
+    }
+
+    async fn push(&self, url: &str, ssh: &Ssh, plan: &Plan) -> Result<Pushed> {
+        if plan.refspecs.is_empty() {
+            return Ok(Pushed::default());
+        }
+        let mut push = self.git_ssh(ssh);
+        push.args(["push", "--porcelain", "--no-verify"])
+            .args(&plan.options)
+            .args(["--", url])
+            .args(&plan.refspecs);
+        let output = tokio::time::timeout(TRANSFER_TIMEOUT, push.output())
+            .await
+            .context("the push took too long")?
+            .context("run git to push to the mirror")?;
+        let pushed = porcelain(&String::from_utf8_lossy(&output.stdout));
+        if !output.status.success() && pushed.rejected.is_empty() {
+            anyhow::bail!(
+                "git could not push to the mirror: {}",
+                reason(&output.stderr)
+            );
+        }
+        Ok(pushed)
+    }
+}
+
+/// `GET /-/api/tree/<repo>/-/mirrors`: the repository's mirrors, the deploy key to add to
+/// each, and how each fared last.
+pub(crate) async fn status(
+    state: &GatewayState,
+    repo: &NodeInfo,
+) -> Result<Json<Vec<MirrorStatus>>, ApiError> {
+    let mirrors = repo_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(RepoMirrorsQuery {})
+        .await?;
+    let known = state.mirrors.statuses(&repo.id).unwrap_or_default();
+    let mut listed = Vec::new();
+    for (name, mirror) in &mirrors {
+        let key = state
+            .mirrors
+            .key(&repo.id, name)
+            .await
+            .map_err(ApiError::Unavailable)?;
+        listed.push(match known.get(name) {
+            Some(status) if status.url == mirror.url => status.clone(),
+            _ => status_of(name, mirror, &key.public, MirrorState::Pending),
+        });
+    }
+    Ok(Json(listed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "1111111111111111111111111111111111111111";
+    const B: &str = "2222222222222222222222222222222222222222";
+    const ZERO: &str = "0000000000000000000000000000000000000000";
+
+    fn mirror(force: bool, prune: bool) -> Mirror {
+        Mirror {
+            url: "git@github.com:acme/web.git".into(),
+            force,
+            prune,
+        }
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn forced_mirrors_take_everything() {
+        let plan = plan(
+            &mirror(true, true),
+            &map(&[("refs/heads/main", A)]),
+            &BTreeMap::new(),
+            None,
+        );
+        assert_eq!(plan.options, ["--prune"]);
+        assert_eq!(
+            plan.refspecs,
+            ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]
+        );
+    }
+
+    #[test]
+    fn unforced_mirrors_move_forward_or_from_the_lease() {
+        let refs = map(&[
+            ("refs/heads/main", B),
+            ("refs/heads/new", A),
+            ("refs/tags/v1", A),
+        ]);
+        let leases = map(&[
+            ("refs/heads/main", A),
+            ("refs/heads/new", ZERO),
+            ("refs/heads/gone", A),
+            ("refs/heads/never", ZERO),
+        ]);
+        let plan = plan(&mirror(false, false), &refs, &leases, None);
+        assert_eq!(
+            plan.options,
+            [
+                format!("--force-with-lease=refs/heads/main:{A}"),
+                format!("--force-with-lease=refs/heads/gone:{A}"),
+            ]
+        );
+        assert_eq!(
+            plan.refspecs,
+            [
+                "refs/heads/main:refs/heads/main",
+                "refs/heads/new:refs/heads/new",
+                "refs/tags/v1:refs/tags/v1",
+                ":refs/heads/gone",
+            ]
+        );
+    }
+
+    #[test]
+    fn unforced_pruning_deletes_what_the_repository_lacks() {
+        let refs = map(&[("refs/heads/main", A)]);
+        let leases = map(&[("refs/heads/gone", A)]);
+        let remote: BTreeSet<String> = ["refs/heads/main", "refs/heads/gone", "refs/heads/extra"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let plan = plan(&mirror(false, true), &refs, &leases, Some(&remote));
+        assert_eq!(
+            plan.refspecs,
+            [
+                "refs/heads/main:refs/heads/main",
+                ":refs/heads/gone",
+                ":refs/heads/extra"
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_porcelain_report() {
+        let pushed = porcelain(concat!(
+            "To https://github.com/acme/web.git\n",
+            " \trefs/heads/main:refs/heads/main\t1111111..2222222\n",
+            "=\trefs/heads/same:refs/heads/same\t[up to date]\n",
+            "*\trefs/heads/new:refs/heads/new\t[new branch]\n",
+            "-\t:refs/heads/gone\t[deleted]\n",
+            "!\trefs/heads/dev:refs/heads/dev\t[rejected] (non-fast-forward)\n",
+            "!\trefs/heads/x:refs/heads/x\t[rejected] (stale info)\n",
+            "Done\n",
+        ));
+        assert_eq!(pushed.updated, 3);
+        assert_eq!(
+            pushed.rejected,
+            [
+                Rejected {
+                    name: "refs/heads/dev".into(),
+                    reason: "non-fast-forward".into()
+                },
+                Rejected {
+                    name: "refs/heads/x".into(),
+                    reason: "stale info".into()
+                },
+            ]
+        );
+    }
+}

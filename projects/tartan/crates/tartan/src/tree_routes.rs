@@ -71,6 +71,8 @@ pub enum Resource {
     Signatures,
     /// `-/config/status`.
     ConfigStatus,
+    /// `-/mirrors`: the repository's push mirrors and how each fared last.
+    Mirrors,
     /// Read a numbered draft.
     Pull(i64),
     /// `-/activity`: the repository's event log, newest first.
@@ -222,6 +224,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["proofs", sha256] => Resource::Proof((*sha256).to_owned()),
         ["signatures"] => Resource::Signatures,
         ["config", "status"] => Resource::ConfigStatus,
+        ["mirrors"] => Resource::Mirrors,
         ["pulls", number] => Resource::Pull(number.parse().ok().filter(|n| *n > 0)?),
         ["activity"] => Resource::Activity,
         ["issues", number, "move"] => Resource::MoveIssue(number.parse().ok().filter(|n| *n > 0)?),
@@ -580,6 +583,9 @@ async fn handle(
                 .map(IntoResponse::into_response)
         }
         (Resource::ConfigStatus, true) => crate::signature_routes::config_status(state, &repo)
+            .await
+            .map(IntoResponse::into_response),
+        (Resource::Mirrors, true) => crate::mirror::status(state, &repo)
             .await
             .map(IntoResponse::into_response),
         (Resource::Pull(number), true) => crate::pull_routes::read(state, &repo, *number).await,

@@ -34,13 +34,15 @@
 //! an extension id to an entry with a semver `version`, optional object `settings`, and
 //! optionally `id` repeating the key. Any other key in an entry is refused, which keeps typos
 //! from being silently ignored. An optional top-level `signing` is the repository's signing rule
-//! ([`signing`]); it is checked whether or not `extensions` is present.
+//! ([`signing`]); it is checked whether or not `extensions` is present. An optional top-level
+//! `mirrors` lists the Git hosts the forge keeps a copy of the repository on ([`mirrors`]).
 
 mod ci_deployment;
 pub mod deployment;
 pub mod did;
 mod files;
 pub mod identity_ref;
+pub mod mirrors;
 mod projects;
 mod providers;
 pub mod signing;
@@ -111,6 +113,9 @@ pub struct Config {
     /// The signing rule, when the configuration sets `signing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<signing::SigningRule>,
+    /// The Git hosts the forge pushes the repository's branches and tags to, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mirrors: BTreeMap<String, mirrors::Mirror>,
     /// The `projects` field: what every project of the repository is configured with before
     /// its own package (see [`evaluate_project`]). It is not part of the repository's own
     /// configuration.
@@ -355,6 +360,9 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
         if defaults.projects.is_some() {
             return invalid("projects.projects: projects do not nest".into());
         }
+        if !defaults.mirrors.is_empty() {
+            return invalid("projects.mirrors: mirrors are the repository's".into());
+        }
         config.projects = Some(projects);
     }
     if let Some(image) = root.remove("image") {
@@ -371,6 +379,9 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
     }
     if let Some(signing) = root.remove("signing") {
         config.signing = Some(signing::check(signing)?);
+    }
+    if let Some(value) = root.remove("mirrors") {
+        config.mirrors = mirrors::check(value)?;
     }
     let extensions = match root.remove("extensions") {
         None => return Ok(config),
@@ -501,6 +512,23 @@ mod tests {
         assert!(newer("v0.19.0", LANGUAGE_VERSION));
         assert!(!newer("v0.18.0", LANGUAGE_VERSION));
         assert!(!newer("v0.18.0-rc.1", LANGUAGE_VERSION));
+    }
+
+    #[tokio::test]
+    async fn reads_mirrors_and_keeps_them_out_of_projects() {
+        let config = evaluate(one(r#"package tartan
+mirrors: github: url: "git@github.com:acme/web.git"
+"#))
+        .await
+        .expect("valid mirror");
+        assert_eq!(config.mirrors["github"].url, "git@github.com:acme/web.git");
+        let error = evaluate(one(r#"package tartan
+projects: mirrors: github: url: "git@github.com:acme/web.git"
+"#))
+        .await
+        .expect_err("projects have no mirrors")
+        .to_string();
+        assert!(error.contains("projects.mirrors"), "{error}");
     }
 
     #[tokio::test]

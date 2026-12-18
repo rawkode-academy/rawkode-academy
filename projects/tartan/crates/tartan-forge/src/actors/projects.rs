@@ -506,6 +506,7 @@ impl Repo {
                 None,
                 false,
                 None,
+                &BTreeMap::new(),
             )
             .await?;
             if !installed {
@@ -538,6 +539,7 @@ impl Repo {
                 None,
                 false,
                 None,
+                &BTreeMap::new(),
             )
             .await?;
         }

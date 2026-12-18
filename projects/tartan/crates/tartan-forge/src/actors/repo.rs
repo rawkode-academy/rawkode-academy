@@ -88,6 +88,10 @@ const SCHEMA: &str = "
         id INTEGER PRIMARY KEY CHECK (id = 1),
         url TEXT
     );
+    CREATE TABLE IF NOT EXISTS repo_mirrors (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        mirrors TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS config_head (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         sha TEXT NOT NULL,
@@ -228,6 +232,16 @@ impl Action for RepoStatusQuery {
     const NAME: &'static str = "status";
 }
 
+/// The push mirrors of the latest applied repository configuration, by name.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RepoMirrorsQuery {}
+
+impl Action for RepoMirrorsQuery {
+    type Output = std::collections::BTreeMap<String, tartan_config::mirrors::Mirror>;
+
+    const NAME: &'static str = "mirrors";
+}
+
 /// The image file the latest applied repository configuration names, if any.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RepoImageQuery {}
@@ -247,6 +261,7 @@ crate::actors::action_set!(
         ReadDraft,
         RepoStatusQuery,
         RepoImageQuery,
+        RepoMirrorsQuery,
         RecordOciBlob,
         OciBlobQuery,
         ResolveOciManifest,
@@ -794,6 +809,23 @@ impl Repo {
     }
 }
 
+impl Handler<RepoMirrorsQuery> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: RepoMirrorsQuery,
+    ) -> Result<std::collections::BTreeMap<String, tartan_config::mirrors::Mirror>> {
+        let stored = ctx
+            .sql()
+            .query("SELECT mirrors FROM repo_mirrors WHERE id = 1", None)
+            .await?;
+        match stored.rows.first() {
+            Some(row) => Ok(serde_json::from_str(&text(row, 0)?)?),
+            None => Ok(Default::default()),
+        }
+    }
+}
+
 impl Handler<RepoImageQuery> for Repo {
     async fn handle(
         self: Arc<Self>,
@@ -1002,6 +1034,7 @@ impl Repo {
                 config.signing.as_ref(),
                 config.private,
                 config.image.as_deref(),
+                &config.mirrors,
             )
             .await?;
             if applied && !signers.is_empty() {

@@ -1234,6 +1234,7 @@ impl Forge {
             tree: Arc::default(),
             web_dir: None,
             imports: Default::default(),
+            mirrors: Default::default(),
             ci_self_issuer: None,
         };
         serve(listener, router(state));
@@ -1314,6 +1315,7 @@ impl Forge {
             tree: Arc::default(),
             web_dir: None,
             imports: Default::default(),
+            mirrors: Default::default(),
             ci_self_issuer: None,
         };
         serve(listener, router(state));

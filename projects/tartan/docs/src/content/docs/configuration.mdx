@@ -146,6 +146,28 @@ The forge reads the file at the commit whose configuration it accepted, through 
 
 The file must end in `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp` or `.avif`, and the path may not start with `/`, hold a `.` or `..` segment, or be a URL; anything else refuses the configuration.
 
+## Push mirrors
+
+A repository can keep copies of itself on other Git hosts, such as GitHub, so their CI runs and their users see every change. List each copy under `mirrors` by its SSH remote:
+
+```cue
+package tartan
+
+mirrors: github: url: "git@github.com:rawkode-academy/rawkode-academy.git"
+```
+
+The forge makes an SSH key for each mirror and shows its public half, an `ssh-ed25519 …` line, in the repository's overview under **Mirrors** and in `GET /-/api/tree/<repo>/-/mirrors`. Add it to the mirror as a deploy key with write access: on GitHub, the repository's **Settings → Deploy keys → Add deploy key**, with **Allow write access** ticked. No token, account or operator setup is needed, and the key can push to that one repository only. Until the key is added, the mirror reports `failed` with a reminder to add it.
+
+After every push, and for every repository every ten minutes, the forge pushes the repository's branches (`refs/heads/*`) and tags (`refs/tags/*`) to each mirror. Nothing else is copied, and nothing comes back: the repository is the source of truth.
+
+| Field | Meaning |
+| --- | --- |
+| `url` | the mirror's SSH remote: `user@host:path` or `ssh://[user@]host[:port]/path` |
+| `force` | `true` overwrites the mirror's branches and tags. Default `false`: a branch only moves forward, or from the commit the repository had before a rewrite, so a commit pushed to the mirror directly is never lost and the branch is reported as diverged instead |
+| `prune` | `true` deletes branches and tags the repository does not have. Default `false`: only those deleted in the repository while the forge mirrors it are deleted |
+
+The forge checks the mirror's host key and knows GitHub's; a deployment trusts other hosts by [listing their keys](/deploying/#push-mirrors), and a mirror on a host it does not know reports `unconfigured`. The mirrors API shows each mirror and how its last push went: `pending`, `synced`, `diverged` (with the refused refs and Git's reasons), `failed` or `unconfigured`. Renaming a mirror makes a new key. Mirrors belong to the repository: a cuenv project's `tartan.cue` that sets `mirrors` is refused.
+
 ## Events
 
 | Event | Source | When |

@@ -8,6 +8,8 @@
 mod common;
 #[path = "git/imports.rs"]
 mod imports;
+#[path = "git/mirrors.rs"]
+mod mirrors;
 
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
@@ -348,6 +350,21 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tree: Arc::default(),
         web_dir: None,
         imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
+        // The mirror test pushes over a stand-in for ssh to a repository on this machine.
+        mirrors: Arc::new(
+            tartan::mirror::Mirrors::new(
+                Arc::new(
+                    tartan::secrets::ObjectSecrets::new(
+                        Arc::new(object_store::memory::InMemory::new()),
+                        Some(mirrors::SECRETS_KEY),
+                    )
+                    .expect("secrets key"),
+                ),
+                vec![mirrors::KNOWN_HOST.to_owned()],
+                dir.join("mirrors-state"),
+            )
+            .with_ssh(mirrors::fake_ssh(dir).display().to_string()),
+        ),
         ci_self_issuer: None,
     };
     common::serve(listener, imports::github(router(state), &base));
@@ -1185,5 +1202,6 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     );
 
     imports::refresh(&http, &base, dir).await;
+    mirrors::mirrors(&http, &base, dir).await;
     actors.shutdown().await;
 }

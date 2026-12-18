@@ -34,13 +34,17 @@
 //! `participate`, such as opening an issue or commenting (default `"owners"`: nobody else). All
 //! three change only when the forge restarts with a new configuration.
 //!
+//! `mirrors: known_hosts` lists SSH host keys, as `known_hosts` lines, that repositories' push
+//! mirrors may push to besides GitHub's, which the forge knows.
+//!
 //! The package is evaluated natively, with no registry: it is the operator's file, not a
 //! repository's, and imports nothing but CUE's standard library. CUE's evaluator in the forge
 //! evaluates only inside a module, so a file or a directory without `cue.mod/module.cue` is
 //! evaluated in an otherwise empty module made for it (see [`OUTSIDE_MODULE`]); unlike a
 //! repository's configuration, the deployment's is never resolved through a registry, so that
 //! module changes nothing `cue export` of the file gives. A configuration that does not evaluate,
-//! has a key other than `modules`, `sources`, `auth`, `owners`, `readers` and `participants`,
+//! has a key other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants` and
+//! `mirrors`,
 //! lists a module that
 //! is not fully qualified or names no source for it, lists no owner, or lists an invalid or
 //! repeated identity reference, or one naming a provider it does not configure, is refused, and
@@ -83,6 +87,8 @@ pub struct Deployment {
     pub participants: Readers,
     /// Optional native CI deployment settings (`ci:` block).
     pub ci: Option<CiDeploymentConfig>,
+    /// SSH host keys, as `known_hosts` lines, push mirrors may push to besides GitHub's.
+    pub mirror_known_hosts: Vec<String>,
 }
 
 /// An OpenID Connect provider people sign in with (`auth: oidc: <id>: {…}`).
@@ -465,16 +471,59 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
             ));
         }
     };
+    match root.remove("mirrors") {
+        None => {}
+        Some(Value::Object(mut mirrors)) => {
+            match mirrors.remove("known_hosts") {
+                None => {}
+                Some(Value::Array(lines)) => {
+                    for line in lines {
+                        match line {
+                            Value::String(line) if valid_known_host(&line) => {
+                                deployment.mirror_known_hosts.push(line);
+                            }
+                            other => {
+                                return invalid(format!(
+                                    "mirrors.known_hosts: {other} is not a known_hosts line such as \"git.example.com ssh-ed25519 AAAA…\""
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some(other) => {
+                    return invalid(format!("mirrors.known_hosts is {other}, not a list"));
+                }
+            }
+            if let Some(key) = mirrors.keys().next() {
+                return invalid(format!(
+                    "mirrors.{key} is not a setting: mirrors has known_hosts"
+                ));
+            }
+        }
+        Some(other) => return invalid(format!("mirrors is {other}, not a struct")),
+    }
     deployment.ci = match root.remove("ci") {
         None => None,
         Some(ci) => Some(crate::ci_deployment::parse_ci(ci)?),
     };
     if let Some(key) = root.keys().next() {
         return invalid(format!(
-            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants and ci"
+            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants, mirrors and ci"
         ));
     }
     Ok(deployment)
+}
+
+/// Whether `line` is a `known_hosts` line: hosts, a key type and a base64 key, on one line.
+fn valid_known_host(line: &str) -> bool {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    !line.contains(['\n', '\r'])
+        && parts.len() >= 3
+        && !parts[0].starts_with('#')
+        && (parts[1].starts_with("ssh-") || parts[1].starts_with("ecdsa-"))
+        && parts[2]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 fn no_owners() -> String {
@@ -887,7 +936,9 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
         let unknown = refused(json!({"owners": [OWNER], "registry": "ghcr.io"}));
         assert!(
             unknown.contains("\"registry\" is not a setting")
-                && unknown.contains("modules, sources, auth, owners, readers, participants and ci"),
+                && unknown.contains(
+                    "modules, sources, auth, owners, readers, participants, mirrors and ci"
+                ),
             "{unknown}"
         );
         let sources = json!({"github.com/rawkode": "ghcr.io/rawkode"});
@@ -925,6 +976,26 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
             json!([]),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_mirror_known_hosts() {
+        let refused = |value: Value| parse(value).expect_err("refused").to_string();
+        let line = "git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+        let deployment =
+            parse(json!({"owners": [OWNER], "mirrors": {"known_hosts": [line]}})).expect("valid");
+        assert_eq!(deployment.mirror_known_hosts, [line]);
+        for (mirrors, expected) in [
+            (json!({"known_hosts": "x"}), "not a list"),
+            (
+                json!({"known_hosts": ["git.example.com"]}),
+                "not a known_hosts line",
+            ),
+            (json!({"github": {}}), "mirrors has known_hosts"),
+        ] {
+            let error = refused(json!({"owners": [OWNER], "mirrors": mirrors}));
+            assert!(error.contains(expected), "{mirrors}: {error}");
         }
     }
 

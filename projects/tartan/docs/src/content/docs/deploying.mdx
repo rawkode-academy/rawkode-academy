@@ -100,7 +100,19 @@ Until group and repository membership exist, only owners may make other changes.
 
 A module comes from the source whose prefix matches the most whole elements of its path, and its repository there is the source's prefix followed by the module path. A registry on `localhost` or `127.0.0.1` is reached over plain HTTP unless it says `+secure`.
 
-The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants` and `ci`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` or `participants` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
+The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants`, `mirrors` and `ci`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` or `participants` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
+
+### Push mirrors
+
+[Push mirrors](/configuration/#push-mirrors) push over SSH with a key the forge makes for each mirror, so a deployment needs no credentials for them. The forge trusts GitHub's published host keys; list the `known_hosts` lines of any other host repositories may mirror to:
+
+```cue
+mirrors: known_hosts: [
+	"git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…",
+]
+```
+
+The private keys are kept by the forge's secret store, behind the `SecretStore` trait (`crates/tartan/src/secrets.rs`). Its built-in store keeps them as objects under `secrets/` in the forge's object store; set `TARTAN_SECRETS_KEY` to 32 random bytes in base64 (`openssl rand -base64 32`) to seal them with XChaCha20-Poly1305, so a copy of the bucket alone does not reveal them. Without it they are stored unsealed and the forge warns when it starts. Keep the key safe: sealed secrets do not open without it, and losing it means adding new deploy keys. The gateway keeps a bare copy of each mirrored repository in `$TARTAN_STATE_DIR/mirrors`; `TARTAN_MIRROR_INTERVAL_SECS` (default 600) sets how often every repository is caught up. The runtime image needs `ssh` (`openssh-client`).
 
 ## Identity and sign-in
 
