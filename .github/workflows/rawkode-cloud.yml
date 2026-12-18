@@ -1,7 +1,7 @@
 name: Rawkode Cloud
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, edited]
     paths: &paths
       - '.github/workflows/rawkode-cloud.yml'
       - 'projects/rawkode.cloud/**'
@@ -20,12 +20,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: rawkode-cloud-${{ github.ref }}-${{ github.event.action == 'labeled' }}
+  group: rawkode-cloud-${{ github.ref }}-${{ github.event.action == 'edited' }}
   cancel-in-progress: true
 
 jobs:
   validate:
-    if: github.event.action != 'labeled'
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -64,13 +64,14 @@ jobs:
             timeout --kill-after=90s 10m bash tests/lab.sh "$mode"
             echo "::endgroup::"
           done
-  # Only a maintainer adding the label for the reviewed revision can request
-  # the privileged VM test. Never use pull_request_target, a self-hosted or
-  # larger runner, cloud credentials, caches from PRs or deployment state.
+  # A new opt-in in the PR body applies to exactly one same-repository
+  # revision. Do not persist the checkout token or use a self-hosted runner.
   talos-lab:
     if: >-
-      github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      github.event.label.name == 'run-talos-lab' && !github.event.repository.private &&
+      github.event_name == 'pull_request' && github.event.action == 'edited' &&
+      github.event.changes.body != null && !github.event.repository.private &&
+      contains(github.event.pull_request.body, format('Run disposable Talos lab at {0}', github.event.pull_request.head.sha)) &&
+      !contains(github.event.changes.body.from, format('Run disposable Talos lab at {0}', github.event.pull_request.head.sha)) &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-24.04
@@ -85,7 +86,7 @@ jobs:
       - name: Probe Linux VM support on a disposable hosted runner
         run: |
           echo "Testing $(git rev-parse HEAD)"
-          bash projects/rawkode.cloud/tests/probe.sh
+          sudo -n bash projects/rawkode.cloud/tests/probe.sh
           test -c /dev/kvm && test -c /dev/net/tun || exit 1
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf swtpm iptables

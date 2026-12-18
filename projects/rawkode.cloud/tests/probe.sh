@@ -9,7 +9,7 @@ for d in /dev/kvm /dev/net/tun; do
   if [[ -c $d && -w $d && -r $d ]]; then echo "$d readable and writable"
   else missing "$d (character device with read/write access)"; fi
 done
-if [[ -c /dev/kvm && -c /dev/net/tun ]]; then
+if [[ -c /dev/kvm && -w /dev/kvm && -r /dev/kvm && -c /dev/net/tun && -w /dev/net/tun && -r /dev/net/tun ]]; then
   python3 - <<'PY' || missing 'KVM API or TUN open'
 import fcntl, os
 with open("/dev/kvm","r+b",buffering=0) as kvm:

@@ -125,6 +125,14 @@ infra() {
   if ! env -i PATH="$PATH" HOME="$HOME" CUE_CACHE_DIR="$CUE_CACHE_DIR" cuenv i "$@" --json --show-diagnostics >result 2>err; then
     jq -r '.error // .message // .status' result >&2 || true
     if [[ -f adapter.err ]]; then tail -6 adapter.err; fi
+    if [[ $mode == qemu && -f observations ]]; then
+      tail -15 observations >&2
+      # Only the isolated VM addresses. Exclude event text and serial logs.
+      for guest in 10.5.0.{2,3,4}; do
+        timeout 5 talosctl -e "$guest" -n "$guest" service 2>/dev/null |
+          awk 'NR>1 && $2~/^(etcd|kubelet|apid|cri)$/ {print $1,$2,$3,$4}' >&2 || true
+      done
+    fi
     return 1
   fi
 }

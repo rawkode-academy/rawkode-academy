@@ -59,6 +59,7 @@ name=$(jq -er --arg s "$slot" '.nodes[$s].name' <<<"$fleet")
 ip=$(jq -er --arg s "$slot" '.nodes[$s].ip' <<<"$fleet")
 version=$(jq -er .versions.talos <<<"$fleet")
 talos_access() {
+  printf '%s %s %s %s\n' "$(date -u +%T)" "$kind" "$action" "$slot" >>"$PWD/observations"
   export TALOSCONFIG="$tmp/talosconfig"
   cp controller "$TALOSCONFIG"
   talosctl config endpoint "$ip"
