@@ -5,13 +5,11 @@ name: rawkode-academy-platform-email-service-pullRequest
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-academy-platform-email-service-pullrequest.yml
     - cue.mod/**
-    - projects/*.cue
-    - projects/rawkode.academy/*.cue
-    - projects/rawkode.academy/platform/*.cue
-    - projects/rawkode.academy/platform/email-service/*.cue
+    - env.cue
+    - projects/env.cue
+    - projects/rawkode.academy/env.cue
     - projects/rawkode.academy/platform/email-service/cloudflare.config.ts
     - projects/rawkode.academy/platform/email-service/cloudflare.config.ts/**
     - projects/rawkode.academy/platform/email-service/env.cue
@@ -19,6 +17,7 @@ on:
     - projects/rawkode.academy/platform/email-service/package.json
     - projects/rawkode.academy/platform/email-service/package.json/**
     - projects/rawkode.academy/platform/email-service/rpc/**
+    - projects/rawkode.academy/platform/env.cue
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
@@ -70,7 +69,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

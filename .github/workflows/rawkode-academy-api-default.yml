@@ -7,14 +7,12 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-academy-api-default.yml
     - bun.lock
     - bun.lock/**
     - cue.mod/**
-    - projects/*.cue
-    - projects/rawkode.academy/*.cue
-    - projects/rawkode.academy/api/*.cue
+    - env.cue
+    - projects/env.cue
     - projects/rawkode.academy/api/env.cue
     - projects/rawkode.academy/api/env.cue/**
     - projects/rawkode.academy/api/package.json
@@ -26,6 +24,7 @@ on:
     - projects/rawkode.academy/api/src/**
     - projects/rawkode.academy/api/wrangler.jsonc
     - projects/rawkode.academy/api/wrangler.jsonc/**
+    - projects/rawkode.academy/env.cue
     - projects/rawkode.academy/platform/**
   workflow_dispatch: {}
 concurrency:
@@ -79,7 +78,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

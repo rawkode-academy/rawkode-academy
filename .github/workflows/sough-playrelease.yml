@@ -7,20 +7,14 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/sough-playrelease.yml
     - cue.mod/**
-    - cue.mod/*.cue
-    - cue.mod/gen/*.cue
-    - cue.mod/gen/registry.terraform.io/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/google/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_iam_member/*.cue
-    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_service/*.cue
-    - projects/*.cue
-    - projects/sough/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/provider.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project/resource.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_iam_member/resource.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_service/resource.cue
+    - env.cue
+    - projects/env.cue
     - projects/sough/Cargo.lock
     - projects/sough/Cargo.lock/**
     - projects/sough/Cargo.toml
@@ -119,7 +113,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

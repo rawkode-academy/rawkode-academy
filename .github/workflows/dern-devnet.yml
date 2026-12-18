@@ -7,11 +7,9 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/dern-devnet.yml
     - cue.mod/**
-    - projects/*.cue
-    - projects/dern/*.cue
+    - env.cue
     - projects/dern/Cargo.lock
     - projects/dern/Cargo.lock/**
     - projects/dern/Cargo.toml
@@ -37,15 +35,14 @@ on:
     - projects/dern/scripts/e2e.sh/**
     - projects/dern/scripts/oauth-e2e.mjs
     - projects/dern/scripts/oauth-e2e.mjs/**
+    - projects/env.cue
   pull_request:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/dern-devnet.yml
     - cue.mod/**
-    - projects/*.cue
-    - projects/dern/*.cue
+    - env.cue
     - projects/dern/Cargo.lock
     - projects/dern/Cargo.lock/**
     - projects/dern/Cargo.toml
@@ -71,6 +68,7 @@ on:
     - projects/dern/scripts/e2e.sh/**
     - projects/dern/scripts/oauth-e2e.mjs
     - projects/dern/scripts/oauth-e2e.mjs/**
+    - projects/env.cue
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
@@ -123,7 +121,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

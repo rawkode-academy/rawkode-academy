@@ -5,13 +5,13 @@ name: klustered-dev-pullRequest
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/klustered-dev-pullrequest.yml
     - cue.mod/**
-    - projects/*.cue
-    - projects/klustered.dev/*.cue
+    - env.cue
+    - projects/env.cue
     - projects/klustered.dev/astro.config.mjs
     - projects/klustered.dev/astro.config.mjs/**
+    - projects/klustered.dev/env.cue
     - projects/klustered.dev/package.json
     - projects/klustered.dev/package.json/**
     - projects/klustered.dev/public/**
@@ -71,7 +71,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

@@ -7,14 +7,14 @@ on:
     branches:
     - main
     paths:
-    - '*.cue'
     - .github/workflows/rawkode-tools-star-catcher-default.yml
     - cue.mod/**
+    - env.cue
     - packages/worker-telemetry/**
-    - projects/*.cue
-    - projects/rawkode.tools/*.cue
+    - projects/env.cue
+    - projects/rawkode.tools/env.cue
     - projects/rawkode.tools/star-catcher/**
-    - projects/rawkode.tools/star-catcher/*.cue
+    - projects/rawkode.tools/star-catcher/env.cue
     - projects/rawkode.tools/star-catcher/wrangler.jsonc
     - projects/rawkode.tools/star-catcher/wrangler.jsonc/**
   workflow_dispatch: {}
@@ -69,7 +69,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

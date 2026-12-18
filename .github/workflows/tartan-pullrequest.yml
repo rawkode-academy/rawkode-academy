@@ -5,11 +5,10 @@ name: tartan-pullRequest
 on:
   pull_request:
     paths:
-    - '*.cue'
     - .github/workflows/tartan-pullrequest.yml
     - cue.mod/**
-    - projects/*.cue
-    - projects/tartan/*.cue
+    - env.cue
+    - projects/env.cue
     - projects/tartan/Cargo.lock
     - projects/tartan/Cargo.lock/**
     - projects/tartan/Cargo.toml
@@ -17,6 +16,7 @@ on:
     - projects/tartan/crates/**
     - projects/tartan/cue/**
     - projects/tartan/docs/**
+    - projects/tartan/env.cue
     - projects/tartan/extensions/**
     - projects/tartan/flake.lock
     - projects/tartan/flake.lock/**
@@ -80,7 +80,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.92.0"
+        cuenv_version="0.92.1"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi
