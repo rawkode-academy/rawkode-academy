@@ -21,6 +21,8 @@ warpgate: {
 		enable:        true
 		listen:        "0.0.0.0:\(wg.port)"
 		external_port: wg.port
+		// Limit reuse of a prior authorization for correlated kubectl requests.
+		session_max_age: "5m"
 	}
 	sso_providers: [{
 		name:              "academy"

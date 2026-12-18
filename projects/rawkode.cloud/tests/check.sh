@@ -131,7 +131,10 @@ if command -v warpgate >/dev/null; then
   cue export "$lab/daemon-fragment.yaml" |
     jq '.sso_providers[0].provider.client_secret="offline-fixture"' >"$lab/daemon.yaml"
   warpgate -c "$lab/daemon.yaml" check
-  echo 'Warpgate offline resources and daemon fixture passed.'
+  # Confirm the pinned parser actually consumes this field at this location.
+  jq '.kubernetes.session_max_age="invalid"' "$lab/daemon.yaml" >"$lab/invalid-age.yaml"
+  reject warpgate -c "$lab/invalid-age.yaml" check
+  echo 'Warpgate offline checks passed with a 5m Kubernetes session and refused an invalid duration.'
 else
   echo 'Warpgate binary absent. Skipped offline config validation.' >&2
 fi
