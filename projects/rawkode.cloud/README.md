@@ -75,14 +75,30 @@ Issue a client secret for the new `rawkode-cloud-external-secrets` identity out 
 ```sh
 CONFIRM_SERVER=production-control-plane-01 cuenv task platform
 cuenv task health
+```
+
+## Get access: NetBird and Academy sign-in
+
+This is the day-to-day read-only path. NetBird provides the private route, Academy signs you in, and Kubernetes RBAC decides what you can do. There is no Warpgate or Teleport dependency for Rawkode Cloud.
+
+1. Enrol your workstation in the approved NetBird group, connect, and confirm that `production-control-plane-01.rka.internal` resolves over the mesh. The observer group should reach Kubernetes on TCP 6443, not the Talos API on TCP 50000.
+2. Get the **public Kubernetes CA** from the cluster operator over a trusted channel. Install `kubectl` and the `kubectl oidc-login` plugin. You need an Academy account explicitly granted access; an Academy login alone does not grant a role.
+3. From `projects/rawkode.cloud`, generate your profile and make the first API request. When the browser opens, sign in to Academy and finish the local callback.
+
+```sh
 KUBE_CA_FILE=/secure/public-kubernetes-ca.pem cuenv task login-cp01
 export KUBECONFIG="$HOME/.kube/rawkode-cloud-cp01"
 kubectl auth whoami
 kubectl auth can-i get pods -A
 kubectl auth can-i get secrets -A  # expect no
+kubectl get pods -A
 ```
 
-The operator supplies a trusted public Kubernetes CA. Login uses kubelogin (`kubectl oidc-login`), the loopback callback on port 18000, S256 and the OS keyring. It refuses to overwrite an existing profile. Academy grants the named subject read-only Kubernetes access. Talos and emergency administrator access still require the protected cluster bundle. `cuenv task admin` starts a shell with temporary configs. Exit to remove them. Use `CONTROL_PLANE=cp02` or `cp03` to select a surviving endpoint.
+The profile uses the loopback callback on port 18000, PKCE S256 and the OS keyring. The task refuses to overwrite an existing profile. If cp01 is unavailable, use `login-cp02` or `login-cp03` and select the matching `rawkode-cloud-cp02` or `rawkode-cloud-cp03` kubeconfig. That is manual endpoint selection, not automatic failover.
+
+Before enabling this for operators, verify from a fresh NetBird peer that the named Academy subject can read pods but cannot read secrets, mutate workloads or exec into pods, and that an unassigned Academy account cannot list pods. Check that the audit event identifies the Academy subject, and measure how long an already-issued credential remains usable after removing its RBAC grant. Do not call the login flow live until these checks run against the actual cluster.
+
+Talos maintenance and emergency Kubernetes administration are separate. Use the protected cluster bundle on the isolated provisioning route; rehearse recovery without Academy OIDC or NetBird before relying on it. `cuenv task admin` starts a shell with temporary configs. Exit to remove them. Use `CONTROL_PLANE=cp02` or `cp03` to select a surviving endpoint.
 
 ## Maintenance and recovery
 
