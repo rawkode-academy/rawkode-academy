@@ -631,6 +631,7 @@ impl Actor for CiLedger {
         // The repository's installations receive the ledger's events, a build extension's
         // `ci.run.updated` among them.
         outbox.set_repo(repo_id.clone());
+        outbox.set_event_project(&["/run/project_name", "/project_name"]);
         Ok(Self {
             repo_id,
             outbox,
