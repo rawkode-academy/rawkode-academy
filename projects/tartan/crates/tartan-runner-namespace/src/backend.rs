@@ -46,6 +46,13 @@ const MAX_REPORT_B64_LEN: usize = MAX_REPORT_BYTES.div_ceil(3) * 4 + 16;
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default timeout for `WaitInstanceSync` and `RunCommandSync`.
 const COMMAND_RPC_TIMEOUT: Duration = Duration::from_secs(3600);
+/// How long `RunCommandSync` keeps retrying while Namespace cannot yet dial the instance's
+/// command agent. `WaitInstanceSync` can return before the agent is reachable.
+const COMMAND_CONNECT_GRACE: Duration = Duration::from_secs(120);
+/// First delay between `RunCommandSync` connect retries (capped at a tenth of the grace);
+/// doubles up to [`MAX_CONNECT_BACKOFF`].
+const FIRST_CONNECT_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_CONNECT_BACKOFF: Duration = Duration::from_secs(15);
 
 /// Additional tuning options for [`NamespaceRunnerBackend`].
 #[derive(Clone, Debug)]
@@ -62,6 +69,8 @@ pub struct NamespaceBackendOptions {
     pub control_timeout: Duration,
     /// Timeout for `WaitInstanceSync` / `RunCommandSync` calls.
     pub command_timeout: Duration,
+    /// How long to retry `RunCommandSync` while Namespace cannot reach the instance's agent.
+    pub command_connect_grace: Duration,
 }
 
 impl Default for NamespaceBackendOptions {
@@ -73,6 +82,7 @@ impl Default for NamespaceBackendOptions {
             npm_cache_dir: Some("/opt/tartan-cache/npm".to_owned()),
             control_timeout: CONTROL_RPC_TIMEOUT,
             command_timeout: COMMAND_RPC_TIMEOUT,
+            command_connect_grace: COMMAND_CONNECT_GRACE,
         }
     }
 }
@@ -344,6 +354,7 @@ impl NamespaceRunnerBackend {
         let auth = self.auth.clone();
         let tracker = self.tracker.clone();
         let bootstrap_bin = self.options.bootstrap_bin.clone();
+        let connect_grace = self.options.command_connect_grace;
 
         tokio::spawn(async move {
             // Wait until the VM is ready before invoking CommandService/RunCommandSync.
@@ -368,14 +379,28 @@ impl NamespaceRunnerBackend {
                         target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
                         command: CommandPayload { command },
                     };
-                    Self::call_rpc::<_, RunCommandSyncResponse>(
-                        &client,
-                        &region_endpoint,
-                        &auth,
-                        RPC_RUN_COMMAND_SYNC,
-                        &run_payload,
-                    )
-                    .await
+                    let give_up_at = tokio::time::Instant::now() + connect_grace;
+                    let mut backoff = FIRST_CONNECT_BACKOFF.min(connect_grace / 10);
+                    loop {
+                        let result = Self::call_rpc::<_, RunCommandSyncResponse>(
+                            &client,
+                            &region_endpoint,
+                            &auth,
+                            RPC_RUN_COMMAND_SYNC,
+                            &run_payload,
+                        )
+                        .await;
+                        match result {
+                            Err(BackendError::Transient(ref msg))
+                                if agent_not_reachable(msg)
+                                    && tokio::time::Instant::now() + backoff < give_up_at =>
+                            {
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(MAX_CONNECT_BACKOFF);
+                            }
+                            other => break other,
+                        }
+                    }
                 }
                 Err(err) => Err(err),
             };
@@ -876,6 +901,13 @@ fn is_digest_pinned(image: &str) -> bool {
         && digest
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// True when Namespace's command service could not open a connection to the instance's agent,
+/// so the command was never delivered and retrying cannot run it twice.
+fn agent_not_reachable(msg: &str) -> bool {
+    msg.contains("RunCommandSync")
+        && (msg.contains("Error while dialing") || msg.contains("connection refused"))
 }
 
 fn classify_rpc_error(

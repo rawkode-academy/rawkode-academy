@@ -840,6 +840,8 @@ JSON
 
     let exec_root = tmp.path().join("vm-fs");
     let stub_for_srv = stub_cuenv.clone();
+    let run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let run_calls_srv = run_calls.clone();
     let app = Router::new()
         .route(
             "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance",
@@ -887,7 +889,18 @@ JSON
             post(move |Json(body): Json<Value>| {
                 let exec_root = exec_root.clone();
                 let stub = stub_for_srv.clone();
+                let run_calls = run_calls_srv.clone();
                 async move {
+                    // Namespace can answer before the instance's agent is reachable.
+                    if run_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "code": "unavailable",
+                                "message": "connection error: desc = \"transport: Error while dialing: dial tcp 10.0.0.2:2000: connect: network is unreachable\""
+                            })),
+                        );
+                    }
                     let cmd: Vec<String> =
                         serde_json::from_value(body["command"]["command"].clone()).expect("cmd");
                     let spec: BootstrapLaunchSpec = cmd
@@ -958,7 +971,10 @@ JSON
         &cfg,
         auth,
         clock,
-        NamespaceBackendOptions::default(),
+        NamespaceBackendOptions {
+            command_connect_grace: std::time::Duration::from_secs(1),
+            ..NamespaceBackendOptions::default()
+        },
     )
     .expect("backend");
 
@@ -990,7 +1006,7 @@ JSON
         .expect("start cmd");
 
     let mut exited = None;
-    for _ in 0..80 {
+    for _ in 0..200 {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         let obs = backend.observe(&handle.instance_id).await.expect("obs");
         if matches!(obs.phase, InstancePhase::Exited { .. }) {
@@ -998,6 +1014,11 @@ JSON
             break;
         }
     }
+    assert_eq!(
+        run_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "RunCommandSync is retried once Namespace can reach the agent"
+    );
     let Some(InstancePhase::Exited {
         exit_code,
         report_bytes,
