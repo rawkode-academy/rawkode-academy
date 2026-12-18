@@ -595,7 +595,6 @@ export interface CiAttemptView {
 	repo_id: string;
 	attempt_number: number;
 	state: string;
-	lease_token: string;
 	lease_expires_at_ms: number;
 	instance_id?: string;
 	exit_code?: number;
