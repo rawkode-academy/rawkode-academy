@@ -361,6 +361,15 @@ const styles = {
 						<Icon :name="iconFor(tab.icon)" :size="15" :class="styles.tabIcon" /> {{ tab.title ?? tab.extensionName }}
 						<span v-if="tab.badge !== undefined && tab.badge !== null" :class="styles.count" data-numeric>{{ tab.badge }}</span>
 					</RouterLink>
+					<template v-if="!(focused && project)">
+					<RouterLink
+						:to="{ name: 'repo-settings', params: { ...repoParams(props.org, props.repo) } }"
+						:class="tabStyles.tab"
+						:aria-current="route.name === 'repo-settings' ? 'page' : undefined"
+					>
+						<Icon name="settings" :size="15" :class="styles.tabIcon" /> Settings
+					</RouterLink>
+					</template>
 				</nav>
 				<div :class="styles.commands"><CommandMenu :org="props.org" :repo="scope" /></div>
 			</div>

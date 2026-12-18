@@ -2,12 +2,15 @@
 /**
  * The repository's push mirrors, from its `tartan.cue`: where each goes, how its last push went,
  * and the deploy key the forge made for it, which an admin of the mirror adds there with write
- * access. Hidden when the repository has none.
+ * access. Lives in the repository's Settings; read-only, since mirrors are configured in CUE.
  */
 import { css } from "styled-system/css";
 import { Badge } from "./ds/index.ts";
 import type { Tone } from "./ds/types.ts";
+import { panel } from "./settings/panel.ts";
 import CopyButton from "./ui/CopyButton.vue";
+import ProblemAlert from "./ui/ProblemAlert.vue";
+import Skeleton from "./ui/Skeleton.vue";
 import { client } from "../lib/client.ts";
 import { useResource } from "../lib/resource.ts";
 import type { MirrorStatus } from "../lib/types.ts";
@@ -28,12 +31,11 @@ const tones: Record<MirrorStatus["state"], Tone> = {
 };
 
 const styles = {
-	section: css({ display: "grid", gap: "3" }),
-	title: css({ fontSize: "md", fontWeight: "semibold", color: "fg.default" }),
-	mirror: css({ display: "grid", gap: "1.5", "& + &": { pt: "3", borderTopWidth: "1px", borderColor: "border.subtle" } }),
 	head: css({ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "2" }),
-	name: css({ fontWeight: "medium" }),
+	name: css({ fontWeight: "semibold", color: "fg.default" }),
 	url: css({ fontFamily: "mono", fontSize: "xs", color: "fg.muted", overflowWrap: "anywhere" }),
+	field: css({ display: "grid", gap: "1.5" }),
+	label: css({ fontSize: "sm", fontWeight: "medium", color: "fg.default" }),
 	key: css({
 		display: "flex",
 		alignItems: "center",
@@ -44,30 +46,42 @@ const styles = {
 		borderWidth: "1px",
 		borderColor: "border.subtle",
 		borderRadius: "md",
-		"& code": { fontFamily: "mono", fontSize: "xs", minW: 0, flex: "1", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+		"& code": { fontFamily: "mono", fontSize: "xs", minW: 0, flex: "1", overflowWrap: "anywhere" },
 	}),
-	note: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty", overflowWrap: "anywhere" }),
+	note: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty", overflowWrap: "anywhere", "& code": { fontSize: "xs" } }),
 };
 </script>
 
 <template>
-	<section v-if="mirrors.data.value?.length" :class="styles.section" aria-labelledby="mirrors-title">
-		<h2 id="mirrors-title" :class="styles.title">Mirrors</h2>
-		<div v-for="mirror in mirrors.data.value" :key="mirror.name" :class="styles.mirror">
+	<ProblemAlert v-if="mirrors.error.value" :error="mirrors.error.value" compact @retry="mirrors.reload()" />
+	<Skeleton v-else-if="!mirrors.data.value" :rows="2" />
+	<div v-else-if="mirrors.data.value.length === 0" :class="panel.root">
+		<div :class="panel.body">
+			<p :class="styles.note">
+				This repository isn’t mirrored. Add one under <code>mirrors</code> in its <code>tartan.cue</code>, and its deploy key
+				shows here.
+			</p>
+		</div>
+	</div>
+	<div v-for="mirror in mirrors.data.value" v-else :key="mirror.name" :class="panel.root" data-testid="mirror">
+		<div :class="panel.body">
 			<div :class="styles.head">
 				<span :class="styles.name">{{ mirror.name }}</span>
 				<Badge :tone="tones[mirror.state]" dot>{{ mirror.state }}</Badge>
 			</div>
 			<span :class="styles.url">{{ mirror.url }}</span>
-			<div :class="styles.key">
-				<code :title="mirror.public_key">{{ mirror.public_key }}</code>
-				<CopyButton :text="mirror.public_key" :label="`Copy the deploy key of ${mirror.name}`" icon-only size="xs" />
+			<div :class="styles.field">
+				<span :class="styles.label">Deploy key</span>
+				<div :class="styles.key">
+					<code>{{ mirror.public_key }}</code>
+					<CopyButton :text="mirror.public_key" :label="`Copy the deploy key of ${mirror.name}`" icon-only size="xs" />
+				</div>
+				<p :class="styles.note">Add this key to the mirror as a deploy key with write access.</p>
 			</div>
-			<p :class="styles.note">Add this key to the mirror as a deploy key with write access.</p>
 			<p v-if="mirror.detail" :class="styles.note">{{ mirror.detail }}</p>
 			<p v-for="refused in mirror.rejected ?? []" :key="refused.ref" :class="styles.note">
 				{{ refused.ref }}: {{ refused.reason }}
 			</p>
 		</div>
-	</section>
+	</div>
 </template>
