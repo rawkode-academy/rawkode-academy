@@ -4,14 +4,15 @@ use crate::{
     Access, ApiError, GatewayState, Principal,
     access::PrincipalKind,
     auth::{percent_encode, random_secret, sha256_hex},
+    client_ip::{RateLimiter, bucket, client_ip},
 };
 use axum::{
     Form, Json, Router,
     body::Bytes,
-    extract::{OriginalUri, Query, State},
+    extract::{ConnectInfo, Extension, OriginalUri, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
@@ -19,7 +20,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard},
+    net::SocketAddr,
+    sync::{Arc, Mutex},
 };
 use tartan_forge::{NodeInfo, NodePath, identity_handle};
 use tartan_identity_api::{Authenticate, CredentialKind};
@@ -29,14 +31,200 @@ const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
 const READ: &str = "repo:read";
 const WRITE: &str = "repo:write";
-/// The prefix of the short-lived API tokens the MCP adapter exchanges its grant for.
+/// The prefix of the short-lived API tokens the MCP OAuth token exchange issues.
 pub(crate) const API_PREFIX: &str = "tartan_oauth_api_";
+/// The prefix of the MCP access tokens clients present to `/mcp`.
+pub(crate) const MCP_PREFIX: &str = "tartan_oauth_mcp_";
+
+/// Maximum concurrent live grants per browser session subject before the subject's oldest
+/// grant is evicted, preventing one caller from exhausting the store.
+const MAX_GRANTS_PER_SUBJECT: usize = 64;
+/// Global ceiling on live grants in memory; oldest entries of the heaviest subject are evicted
+/// once reached so memory stays strictly bounded without denying other users.
+const MAX_TOTAL_GRANTS: usize = 8_192;
+
+/// Backing store for ephemeral OAuth authorization codes and derived access tokens.
+pub(crate) trait OAuthGrantStore: Send + Sync {
+    /// Stores `grant` keyed by its SHA-256 hex digest, scoped to `subject` (session hash).
+    fn insert(
+        &self,
+        key_hash: String,
+        subject: String,
+        grant: Grant,
+        expires: i64,
+        now: i64,
+    ) -> Result<(), ApiError>;
+
+    /// Looks up a live access grant matching `aud`.
+    fn get_access(&self, key_hash: &str, aud: Audience, now: i64) -> Option<User>;
+
+    /// Atomically consumes a live authorization code.
+    fn take_code(&self, key_hash: &str, now: i64) -> Option<(User, String, String)>;
+}
+
+struct GrantTable {
+    next_seq: u64,
+    entries: HashMap<String, Entry>,
+}
+
+/// In-memory grant store with per-subject caps and bounded global eviction.
+pub(crate) struct InMemoryGrantStore {
+    max_per_subject: usize,
+    max_total: usize,
+    table: Mutex<GrantTable>,
+}
+
+impl InMemoryGrantStore {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(MAX_GRANTS_PER_SUBJECT, MAX_TOTAL_GRANTS)
+    }
+
+    pub(crate) fn with_limits(max_per_subject: usize, max_total: usize) -> Self {
+        Self {
+            max_per_subject: max_per_subject.max(1),
+            max_total: max_total.max(1),
+            table: Mutex::new(GrantTable {
+                next_seq: 0,
+                entries: HashMap::new(),
+            }),
+        }
+    }
+
+    fn evict_oldest_for_subject(entries: &mut HashMap<String, Entry>, subject: &str) -> bool {
+        let oldest = entries
+            .iter()
+            .filter(|(_, entry)| entry.subject == subject)
+            .min_by_key(|(_, entry)| entry.seq)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = oldest {
+            entries.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn evict_global(entries: &mut HashMap<String, Entry>) {
+        // Evict the oldest entry of the subject holding the most grants so heavy issuers bear
+        // eviction pressure before lighter callers.
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for entry in entries.values() {
+            *counts.entry(entry.subject.as_str()).or_insert(0) += 1;
+        }
+        let heaviest = counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(subject, _)| subject.to_owned());
+        if let Some(subject) = heaviest
+            && Self::evict_oldest_for_subject(entries, &subject)
+        {
+            return;
+        }
+        if let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.seq)
+            .map(|(k, _)| k.clone())
+        {
+            entries.remove(&oldest);
+        }
+    }
+}
+
+impl OAuthGrantStore for InMemoryGrantStore {
+    fn insert(
+        &self,
+        key_hash: String,
+        subject: String,
+        grant: Grant,
+        expires: i64,
+        now: i64,
+    ) -> Result<(), ApiError> {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        table.entries.retain(|_, entry| entry.expires > now);
+
+        let mut subject_count = table
+            .entries
+            .values()
+            .filter(|entry| entry.subject == subject)
+            .count();
+        while subject_count >= self.max_per_subject {
+            if !Self::evict_oldest_for_subject(&mut table.entries, &subject) {
+                break;
+            }
+            subject_count -= 1;
+        }
+        while table.entries.len() >= self.max_total {
+            Self::evict_global(&mut table.entries);
+        }
+
+        let seq = table.next_seq;
+        table.next_seq = table.next_seq.wrapping_add(1);
+        table.entries.insert(
+            key_hash,
+            Entry {
+                subject,
+                grant,
+                expires,
+                seq,
+            },
+        );
+        Ok(())
+    }
+
+    fn get_access(&self, key_hash: &str, aud: Audience, now: i64) -> Option<User> {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = table
+            .entries
+            .get(key_hash)
+            .is_some_and(|entry| entry.expires <= now);
+        if expired {
+            table.entries.remove(key_hash);
+            return None;
+        }
+        match table.entries.get(key_hash).map(|e| &e.grant) {
+            Some(Grant::Access(user, actual)) if *actual == aud => Some(user.clone()),
+            _ => None,
+        }
+    }
+
+    fn take_code(&self, key_hash: &str, now: i64) -> Option<(User, String, String)> {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let valid_code = matches!(
+            table.entries.get(key_hash),
+            Some(Entry {
+                grant: Grant::Code(..),
+                expires,
+                ..
+            }) if *expires > now
+        );
+        if !valid_code {
+            if table
+                .entries
+                .get(key_hash)
+                .is_some_and(|entry| entry.expires <= now)
+            {
+                table.entries.remove(key_hash);
+            }
+            return None;
+        }
+        match table.entries.remove(key_hash) {
+            Some(Entry {
+                grant: Grant::Code(user, challenge, redirect),
+                ..
+            }) => Some((user, challenge, redirect)),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) struct Server {
-    repo: Option<NodePath>,
-    adapter: reqwest::Client,
+    pub(crate) repo: Option<NodePath>,
     redirects: Vec<reqwest::Url>,
-    grants: Mutex<HashMap<String, Entry>>,
+    grants: Arc<dyn OAuthGrantStore>,
+    register_limit: RateLimiter,
+    authorize_limit: RateLimiter,
+    token_limit: RateLimiter,
+    mcp_limit: RateLimiter,
 }
 
 impl Access {
@@ -69,51 +257,69 @@ impl Access {
             !urls.is_empty(),
             "at least one MCP redirect URI is required"
         );
+        let clock = self.config.clock.clone();
         self.mcp = Some(Server {
             repo: path,
-            adapter: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(40))
-                .build()?,
             redirects: urls,
-            grants: Mutex::default(),
+            grants: Arc::new(InMemoryGrantStore::new()),
+            register_limit: RateLimiter::new(20, 3_000, clock.clone()),
+            authorize_limit: RateLimiter::new(30, 2_000, clock.clone()),
+            token_limit: RateLimiter::new(60, 1_000, clock.clone()),
+            mcp_limit: RateLimiter::new(120, 500, clock),
         });
         Ok(())
     }
 }
 
 #[derive(Clone)]
-struct User {
+pub(crate) struct User {
     session: String, // only the SHA-256 of the authenticated browser session
-    restriction: Option<(NodePath, String)>,
-    write: bool,
+    pub(crate) restriction: Option<(NodePath, String)>,
+    pub(crate) write: bool,
     until: i64,
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Audience {
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Audience {
     Mcp,
     Api,
     Git,
 }
 
 #[derive(Clone)]
-enum Grant {
+pub(crate) enum Grant {
     Code(User, String, String),
     Access(User, Audience),
 }
+
 struct Entry {
+    subject: String,
     grant: Grant,
     expires: i64,
+    seq: u64,
+}
+
+/// Authenticated MCP caller resolved directly in-process from an MCP OAuth bearer token.
+#[derive(Clone)]
+pub(crate) struct McpSession {
+    pub(crate) user: User,
+    pub(crate) principal: Principal,
+}
+
+/// A short-lived Git-only bearer grant minted for `get_git_credentials`.
+pub(crate) struct GitCredentialGrant {
+    pub(crate) access_token: String,
+    pub(crate) expires_in: i64,
+    pub(crate) scope: &'static str,
 }
 
 fn now(state: &GatewayState) -> i64 {
     state.access.config.clock.now_ms()
 }
-fn origin(state: &GatewayState) -> &str {
+pub(crate) fn origin(state: &GatewayState) -> &str {
     state.access.config.public_url.origin()
 }
-fn server(state: &GatewayState) -> Result<&Server, ApiError> {
+pub(crate) fn server(state: &GatewayState) -> Result<&Server, ApiError> {
     state
         .access
         .mcp
@@ -121,8 +327,10 @@ fn server(state: &GatewayState) -> Result<&Server, ApiError> {
         .ok_or_else(|| ApiError::NotFound("MCP OAuth".into()))
 }
 fn random() -> Result<String, ApiError> {
-    random_secret()
-        .ok_or_else(|| ApiError::Unavailable(anyhow::anyhow!("random source unavailable")))
+    random_secret().ok_or_else(|| {
+        tracing::error!("random source unavailable while minting OAuth secret");
+        ApiError::Unavailable(anyhow::anyhow!("random source unavailable"))
+    })
 }
 fn invalid() -> ApiError {
     ApiError::BadRequest("invalid OAuth request".into())
@@ -134,37 +342,79 @@ fn error(code: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error":code}))).into_response()
 }
 
+fn client_key(
+    state: &GatewayState,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> String {
+    let ip = client_ip(
+        peer.map(|Extension(ConnectInfo(addr))| addr.ip()),
+        headers,
+        &state.access.config.trusted_proxies,
+    );
+    bucket(ip)
+}
+
+fn check_limit(limiter: &RateLimiter, key: &str, message: &str) -> Result<(), ApiError> {
+    limiter.take(key).map_err(|retry_after| {
+        tracing::warn!(%key, retry_after, "{message}");
+        ApiError::TooManyRequests {
+            message: message.to_owned(),
+            retry_after,
+        }
+    })
+}
+
+pub(crate) fn check_mcp_rate_limit(
+    state: &GatewayState,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    let auth = server(state)?;
+    let key = client_key(state, peer, headers);
+    check_limit(&auth.mcp_limit, &key, "too many MCP requests; retry later")
+}
+
+/// Validates that `secret` has `prefix` followed by 43 URL-safe base64 characters.
+pub(crate) fn is_valid_oauth_token(secret: &str, prefix: &str) -> bool {
+    let Some(suffix) = secret.strip_prefix(prefix) else {
+        return false;
+    };
+    suffix.len() == 43
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 impl Server {
     fn allows(&self, redirect: &str) -> bool {
         self.redirects.iter().any(|r| r.as_str() == redirect)
     }
 
-    fn live(&self, now: i64) -> MutexGuard<'_, HashMap<String, Entry>> {
-        let mut map = self.grants.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| entry.expires > now);
-        map
-    }
-
-    fn insert(&self, key: &str, grant: Grant, expires: i64, now: i64) -> Result<(), ApiError> {
-        let mut map = self.live(now);
-        if map.len() >= 4096 {
-            return Err(ApiError::TooManyRequests {
-                message: "OAuth busy".into(),
-                retry_after: 60,
-            });
-        }
-        map.insert(sha256_hex(key), Entry { grant, expires });
-        Ok(())
+    fn insert(
+        &self,
+        key: &str,
+        subject: &str,
+        grant: Grant,
+        expires: i64,
+        now: i64,
+    ) -> Result<(), ApiError> {
+        self.grants
+            .insert(sha256_hex(key), subject.to_owned(), grant, expires, now)
     }
 
     fn access(&self, secret: &str, aud: Audience, now: i64) -> Result<User, ApiError> {
-        match self.live(now).get(&sha256_hex(secret)).map(|e| &e.grant) {
-            Some(Grant::Access(user, actual)) if *actual == aud => Ok(user.clone()),
-            _ => Err(ApiError::Unauthorized),
-        }
+        self.grants
+            .get_access(&sha256_hex(secret), aud, now)
+            .ok_or(ApiError::Unauthorized)
     }
 
-    fn issue(&self, user: User, aud: Audience, now: i64) -> Result<Response, ApiError> {
+    fn mint_grant(
+        &self,
+        user: User,
+        aud: Audience,
+        now: i64,
+    ) -> Result<Option<GitCredentialGrant>, ApiError> {
         let (prefix, lifetime) = match aud {
             Audience::Mcp => ("mcp", 1800),
             Audience::Api => ("api", 60),
@@ -174,15 +424,32 @@ impl Server {
         debug_assert!(aud != Audience::Api || secret.starts_with(API_PREFIX));
         let expires = user.until.min(now + lifetime * 1000);
         if expires <= now {
-            return Ok(error("invalid_grant"));
+            return Ok(None);
         }
         let scope = if user.write {
             "repo:read repo:write"
         } else {
             READ
         };
-        self.insert(&secret, Grant::Access(user, aud), expires, now)?;
-        let mut response = json!({"access_token":secret,"token_type":"Bearer","expires_in":(expires-now)/1000,"scope":scope});
+        let subject = user.session.clone();
+        self.insert(&secret, &subject, Grant::Access(user, aud), expires, now)?;
+        Ok(Some(GitCredentialGrant {
+            access_token: secret,
+            expires_in: (expires - now) / 1000,
+            scope,
+        }))
+    }
+
+    fn issue(&self, user: User, aud: Audience, now: i64) -> Result<Response, ApiError> {
+        let Some(grant) = self.mint_grant(user, aud, now)? else {
+            return Ok(error("invalid_grant"));
+        };
+        let mut response = json!({
+            "access_token": grant.access_token,
+            "token_type": "Bearer",
+            "expires_in": grant.expires_in,
+            "scope": grant.scope,
+        });
         if aud == Audience::Api {
             response["issued_token_type"] = ACCESS.into();
         }
@@ -205,6 +472,96 @@ async fn current(state: &GatewayState, session: &str) -> Result<Principal, ApiEr
         return Err(forbidden());
     }
     Ok(principal)
+}
+
+fn narrow_mcp_principal(mut principal: Principal, user: &User) -> Principal {
+    principal.rights.write &= user.write;
+    principal.rights.participate &= user.write;
+    principal.rights.admin = false;
+    principal.kind = PrincipalKind::Token {
+        id: CLIENT.to_owned(),
+        repos: user
+            .restriction
+            .as_ref()
+            .map(|(path, _)| vec![path.to_string()]),
+        tool_grant: None,
+    };
+    principal
+}
+
+/// Resolves an MCP bearer token directly in-process without an intermediate token exchange.
+pub(crate) async fn authenticate_mcp(
+    state: &GatewayState,
+    secret: &str,
+) -> Result<McpSession, ApiError> {
+    if !is_valid_oauth_token(secret, MCP_PREFIX) {
+        return Err(ApiError::Unauthorized);
+    }
+    let user = server(state)?.access(secret, Audience::Mcp, now(state))?;
+    let principal = narrow_mcp_principal(current(state, &user.session).await?, &user);
+    Ok(McpSession { user, principal })
+}
+
+/// Resolves `path` to a repository node while enforcing any fixed-repository installation
+/// restriction pinned on `session` or the server.
+pub(crate) async fn resolve_mcp_repo(
+    state: &GatewayState,
+    session: &McpSession,
+    path: &NodePath,
+) -> Result<NodeInfo, ApiError> {
+    if server(state)?
+        .repo
+        .as_ref()
+        .is_some_and(|allowed| allowed != path)
+    {
+        return Err(forbidden());
+    }
+    if session
+        .user
+        .restriction
+        .as_ref()
+        .is_some_and(|(allowed, _)| allowed != path)
+    {
+        return Err(forbidden());
+    }
+    let repo = state.tree.repo(&state.client, path).await?;
+    if session
+        .user
+        .restriction
+        .as_ref()
+        .is_some_and(|(_, id)| id != &repo.id)
+    {
+        return Err(forbidden());
+    }
+    Ok(repo)
+}
+
+/// Mints a short-lived Git-only bearer token directly in-process for `repo`.
+pub(crate) fn issue_git_credentials(
+    state: &GatewayState,
+    user: &User,
+    principal: &Principal,
+    repo: &NodeInfo,
+    push: bool,
+) -> Result<GitCredentialGrant, ApiError> {
+    if push && !(user.write && principal.rights.write) {
+        return Err(forbidden());
+    }
+    let at = now(state);
+    let ttl = if push { 120_000 } else { 300_000 };
+    tracing::info!(
+        repository = %repo.path,
+        account = %principal.account,
+        push,
+        "minted Git credentials"
+    );
+    let mut git_user = user.clone();
+    git_user.restriction = Some((repo.path.clone(), repo.id.clone()));
+    git_user.write = push;
+    git_user.until = git_user.until.min(at + ttl);
+    server(state)?
+        .mint_grant(git_user, Audience::Git, at)?
+        .ok_or(ApiError::Unauthorized)
 }
 
 // Session rights are forge-wide in Tartan. A fixed-repository installation
@@ -259,23 +616,15 @@ pub(crate) async fn git(
 /// renders and extension tool calls.
 pub(crate) async fn principal(state: &GatewayState, secret: &str) -> Result<Principal, ApiError> {
     let user = server(state)?.access(secret, Audience::Api, now(state))?;
-    let mut principal = current(state, &user.session).await?;
-    principal.rights.write &= user.write;
-    principal.rights.participate &= user.write;
-    principal.rights.admin = false;
-    principal.kind = PrincipalKind::Token {
-        id: CLIENT.to_owned(),
-        repos: user.restriction.map(|(path, _)| vec![path.to_string()]),
-        tool_grant: None,
-    };
-    Ok(principal)
+    let principal = current(state, &user.session).await?;
+    Ok(narrow_mcp_principal(principal, &user))
 }
 
 pub(crate) fn routes() -> Router<GatewayState> {
     Router::new()
         .route("/.well-known/oauth-authorization-server", get(metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(protected))
-        .route("/mcp", get(adapter).post(adapter))
+        .route("/mcp", any(crate::mcp_server::handle))
         .route("/-/oauth/register", post(register))
         .route("/-/oauth/authorize", get(consent).post(approve))
         .route("/-/oauth/token", post(token))
@@ -284,46 +633,6 @@ pub(crate) fn routes() -> Router<GatewayState> {
         .route("/-/oauth/api/git-credentials", post(git_credentials))
         .layer(axum::extract::DefaultBodyLimit::max(65536))
         .layer(axum::middleware::map_response(oauth_headers))
-}
-
-// The stateless SDK adapter speaks JSON on loopback. Do not forward cookies,
-// Host, proxy headers, arbitrary destinations or browser-originated requests.
-async fn adapter(
-    State(state): State<GatewayState>,
-    method: axum::http::Method,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, ApiError> {
-    let auth = server(&state)?;
-    if headers.contains_key(header::ORIGIN)
-        || headers.get_all(header::AUTHORIZATION).iter().count() > 1
-    {
-        return Err(forbidden());
-    }
-    let mut request = auth.adapter.request(method, "http://127.0.0.1:8787/mcp");
-    for name in [
-        "authorization",
-        "content-type",
-        "accept",
-        "mcp-protocol-version",
-    ] {
-        if let Some(value) = headers.get(name) {
-            request = request.header(name, value);
-        }
-    }
-    let unavailable = |_: reqwest::Error| ApiError::Upstream("MCP adapter unavailable".into());
-    let response = request.body(body).send().await.map_err(unavailable)?;
-    let mut result = Response::builder().status(response.status());
-    for name in ["content-type", "www-authenticate", "allow"] {
-        if let Some(value) = response.headers().get(name) {
-            result = result.header(name, value);
-        }
-    }
-    result
-        .body(axum::body::Body::from(
-            response.bytes().await.map_err(unavailable)?,
-        ))
-        .map_err(|_| ApiError::Upstream("invalid adapter response".into()))
 }
 
 async fn oauth_headers(mut response: Response) -> Response {
@@ -378,9 +687,17 @@ struct Registration {
 // Never fetch supplied metadata URLs or render caller-supplied branding.
 async fn register(
     State(state): State<GatewayState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Json(req): Json<Registration>,
 ) -> Result<Response, ApiError> {
-    let allowed = &server(&state)?.redirects;
+    let auth = server(&state)?;
+    check_limit(
+        &auth.register_limit,
+        &client_key(&state, peer, &headers),
+        "too many OAuth registration requests; retry later",
+    )?;
+    let allowed = &auth.redirects;
     if req.redirect_uris.is_empty()
         || req.redirect_uris.len() > 8
         || !req
@@ -451,10 +768,17 @@ impl Authorization {
 
 async fn consent(
     State(state): State<GatewayState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Query(q): Query<Authorization>,
 ) -> Result<Response, ApiError> {
+    let auth = server(&state)?;
+    check_limit(
+        &auth.authorize_limit,
+        &client_key(&state, peer, &headers),
+        "too many OAuth authorization requests; retry later",
+    )?;
     let write = q.validate(&state)?;
     let sign_in = || {
         Ok(Redirect::to(&format!(
@@ -473,7 +797,6 @@ async fn consent(
     if write && !principal.rights.write {
         return Err(forbidden());
     }
-    let auth = server(&state)?;
     let rights = if write {
         "read, call extension tools, push Git branches and open drafts"
     } else {
@@ -510,15 +833,21 @@ struct Decision {
 }
 async fn approve(
     State(state): State<GatewayState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Query(q): Query<Authorization>,
     Form(form): Form<Decision>,
 ) -> Result<Response, ApiError> {
+    let auth = server(&state)?;
+    check_limit(
+        &auth.authorize_limit,
+        &client_key(&state, peer, &headers),
+        "too many OAuth authorization requests; retry later",
+    )?;
     let write = q.validate(&state)?;
     if let Some(response) = state.access.check_origin(&headers) {
         return Ok(response);
     }
-    let auth = server(&state)?;
     let mut target = reqwest::Url::parse(&q.redirect_uri).map_err(|_| invalid())?;
     target
         .query_pairs_mut()
@@ -547,13 +876,14 @@ async fn approve(
     let code = random()?;
     let at = now(&state);
     let user = User {
-        session,
+        session: session.clone(),
         restriction,
         write,
         until: at + 1800000,
     };
     auth.insert(
         &code,
+        &session,
         Grant::Code(user, q.code_challenge, q.redirect_uri.clone()),
         at + 60000,
         at,
@@ -575,9 +905,16 @@ struct Token {
 }
 async fn token(
     State(state): State<GatewayState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Form(req): Form<Token>,
 ) -> Result<Response, ApiError> {
     let auth = server(&state)?;
+    check_limit(
+        &auth.token_limit,
+        &client_key(&state, peer, &headers),
+        "too many OAuth token requests; retry later",
+    )?;
     let at = now(&state);
     let (user, aud) = match req.grant_type.as_str() {
         "authorization_code" => {
@@ -588,18 +925,7 @@ async fn token(
                 return Ok(error("invalid_grant"));
             }
             let key = sha256_hex(&req.code.unwrap_or_default());
-            let taken = {
-                let mut grants = auth.live(at);
-                if !matches!(grants.get(&key).map(|e| &e.grant), Some(Grant::Code(..))) {
-                    return Ok(error("invalid_grant"));
-                }
-                grants.remove(&key)
-            };
-            let Some(Entry {
-                grant: Grant::Code(user, challenge, redirect),
-                ..
-            }) = taken
-            else {
+            let Some((user, challenge, redirect)) = auth.grants.take_code(&key, at) else {
                 return Ok(error("invalid_grant"));
             };
             let verifier = req.code_verifier.unwrap_or_default();
@@ -633,7 +959,10 @@ async fn token(
         Err(ApiError::Unauthorized | ApiError::Forbidden(_) | ApiError::NotFound(_)) => {
             return Ok(error("invalid_grant"));
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to verify browser session during OAuth token issuance");
+            return Err(e);
+        }
     }
     auth.issue(user, aud, now(&state))
 }
@@ -690,20 +1019,326 @@ async fn git_credentials(
     headers: HeaderMap,
     Json(request): Json<Credentials>,
 ) -> Result<Response, ApiError> {
-    let (mut user, principal, repo) = api(&state, &headers).await?;
-    if request.push && !principal.rights.write {
-        return Err(forbidden());
+    let (user, principal, repo) = api(&state, &headers).await?;
+    let grant = match issue_git_credentials(&state, &user, &principal, &repo, request.push) {
+        Ok(grant) => grant,
+        Err(ApiError::Unauthorized) => return Ok(error("invalid_grant")),
+        Err(err) => return Err(err),
+    };
+    Ok(Json(json!({
+        "access_token": grant.access_token,
+        "token_type": "Bearer",
+        "expires_in": grant.expires_in,
+        "scope": grant.scope,
+    }))
+    .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_user(session: &str) -> User {
+        User {
+            session: session.to_owned(),
+            restriction: None,
+            write: true,
+            until: 100_000,
+        }
     }
-    let at = now(&state);
-    let ttl = if request.push { 120_000 } else { 300_000 };
-    tracing::info!(
-        repository = %repo.path,
-        account = %principal.account,
-        push = request.push,
-        "minted Git credentials"
-    );
-    user.restriction = Some((repo.path, repo.id));
-    user.write = request.push;
-    user.until = user.until.min(at + ttl);
-    server(&state)?.issue(user, Audience::Git, at)
+
+    #[test]
+    fn grant_store_enforces_per_subject_cap_without_starving_others() {
+        let store = InMemoryGrantStore::with_limits(2, 10);
+        for i in 0..4 {
+            store
+                .insert(
+                    format!("k-a-{i}"),
+                    "subj-a".to_owned(),
+                    Grant::Access(sample_user("subj-a"), Audience::Mcp),
+                    50_000,
+                    1_000,
+                )
+                .expect("insert for subj-a");
+        }
+        // Only the newest 2 grants for subj-a survive; oldest 2 were evicted.
+        assert!(store.get_access("k-a-0", Audience::Mcp, 1_000).is_none());
+        assert!(store.get_access("k-a-1", Audience::Mcp, 1_000).is_none());
+        assert!(store.get_access("k-a-2", Audience::Mcp, 1_000).is_some());
+        assert!(store.get_access("k-a-3", Audience::Mcp, 1_000).is_some());
+
+        // Another subject is completely unaffected by subj-a's churn.
+        store
+            .insert(
+                "k-b-0".to_owned(),
+                "subj-b".to_owned(),
+                Grant::Access(sample_user("subj-b"), Audience::Mcp),
+                50_000,
+                1_000,
+            )
+            .expect("insert for subj-b");
+        assert!(store.get_access("k-b-0", Audience::Mcp, 1_000).is_some());
+    }
+
+    #[test]
+    fn grant_store_evicts_heaviest_subject_at_global_limit() {
+        let store = InMemoryGrantStore::with_limits(3, 4);
+        for i in 0..3 {
+            store
+                .insert(
+                    format!("heavy-{i}"),
+                    "heavy".to_owned(),
+                    Grant::Access(sample_user("heavy"), Audience::Mcp),
+                    50_000,
+                    1_000,
+                )
+                .expect("heavy insert");
+        }
+        store
+            .insert(
+                "light-0".to_owned(),
+                "light".to_owned(),
+                Grant::Access(sample_user("light"), Audience::Mcp),
+                50_000,
+                1_000,
+            )
+            .expect("light insert");
+        // Table is at capacity (4). Adding a new subject evicts heavy's oldest, not light's.
+        store
+            .insert(
+                "new-0".to_owned(),
+                "new".to_owned(),
+                Grant::Access(sample_user("new"), Audience::Mcp),
+                50_000,
+                1_000,
+            )
+            .expect("new insert");
+        assert!(store.get_access("heavy-0", Audience::Mcp, 1_000).is_none());
+        assert!(store.get_access("light-0", Audience::Mcp, 1_000).is_some());
+        assert!(store.get_access("new-0", Audience::Mcp, 1_000).is_some());
+    }
+
+    #[test]
+    fn grant_store_enforces_expiry_audience_and_one_time_codes() {
+        let store = InMemoryGrantStore::new();
+        store
+            .insert(
+                "code-1".to_owned(),
+                "s1".to_owned(),
+                Grant::Code(sample_user("s1"), "chal".into(), "https://cb".into()),
+                2_000,
+                1_000,
+            )
+            .expect("insert code");
+        // Code cannot be used as an access token.
+        assert!(store.get_access("code-1", Audience::Mcp, 1_500).is_none());
+        // Consumed exactly once.
+        assert!(store.take_code("code-1", 1_500).is_some());
+        assert!(store.take_code("code-1", 1_500).is_none());
+
+        store
+            .insert(
+                "tok-1".to_owned(),
+                "s1".to_owned(),
+                Grant::Access(sample_user("s1"), Audience::Mcp),
+                2_000,
+                1_000,
+            )
+            .expect("insert token");
+        assert!(store.get_access("tok-1", Audience::Api, 1_500).is_none());
+        assert!(store.get_access("tok-1", Audience::Mcp, 1_500).is_some());
+        assert!(store.get_access("tok-1", Audience::Mcp, 2_000).is_none());
+    }
+
+    #[test]
+    fn oauth_token_format_validation() {
+        let good = format!("{MCP_PREFIX}{}", "a".repeat(43));
+        assert!(is_valid_oauth_token(&good, MCP_PREFIX));
+        assert!(!is_valid_oauth_token(&good, API_PREFIX));
+        assert!(!is_valid_oauth_token("tartan_pat_fixture", MCP_PREFIX));
+        assert!(!is_valid_oauth_token(
+            &format!("{MCP_PREFIX}{}", "a".repeat(42)),
+            MCP_PREFIX
+        ));
+        assert!(!is_valid_oauth_token(
+            &format!("{MCP_PREFIX}{}!", "a".repeat(42)),
+            MCP_PREFIX
+        ));
+    }
+
+    #[derive(Debug)]
+    struct FixedClock(i64);
+    impl tartan_forge::Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            self.0
+        }
+        fn offset_ms(&self) -> i64 {
+            0
+        }
+    }
+
+    fn test_gateway_state() -> GatewayState {
+        use crate::settings::{PublicUrl, PublicUrlRules};
+        use rivetkit::client::{Client, ClientConfig};
+        use std::sync::Arc;
+        use tartan_atproto::{
+            Mode,
+            fetch::{FetchClient, FetchConfig},
+            resolver::{ResolverConfig, VerifyingResolver},
+        };
+        use tartan_config::deployment::Readers;
+
+        let clock: Arc<dyn tartan_forge::Clock> = Arc::new(FixedClock(1_700_000_000_000));
+        let fetch = FetchClient::new(FetchConfig::new(Mode::Production)).expect("fetch");
+        let resolver =
+            VerifyingResolver::new(fetch, ResolverConfig::production().expect("resolver"));
+        let mut access = Access::new(crate::AccessConfig {
+            public_url: PublicUrl::parse("https://forge.example", PublicUrlRules::Production)
+                .expect("public url"),
+            client: None,
+            oidc: Arc::new(crate::oidc::OidcProviders::none()),
+            resolver,
+            owners: vec![],
+            readers: Readers::default(),
+            participants: Readers::default(),
+            trusted_proxies: vec![],
+            clock,
+        });
+        access
+            .enable_mcp(Some("acme/api"), "https://client.example/callback")
+            .expect("enable mcp");
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let secrets: Arc<dyn crate::secrets::SecretStore> =
+            Arc::new(crate::secrets::ObjectSecrets::new(store.clone(), None).expect("secrets"));
+        GatewayState {
+            client: Client::new(ClientConfig::new("http://127.0.0.1:1")),
+            access: Arc::new(access),
+            webhook_secret: Arc::from(b"secret".as_slice()),
+            registry: crate::RegistryStore::new(store),
+            tree: Arc::default(),
+            web_dir: None,
+            imports: Arc::default(),
+            mirrors: Arc::new(crate::mirror::Mirrors::new(
+                secrets,
+                vec![],
+                std::env::temp_dir(),
+            )),
+            ci_self_issuer: None,
+        }
+    }
+
+    async fn spawn_mcp_http() -> (String, tokio::task::JoinHandle<()>) {
+        let state = test_gateway_state();
+        let app = routes().with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn mcp_http_enforces_origin_bearer_www_authenticate_and_rate_limits() {
+        let (base, server_handle) = spawn_mcp_http().await;
+        let http = reqwest::Client::new();
+
+        // Discovery metadata sets Cache-Control: no-store.
+        let meta = http
+            .get(format!("{base}/.well-known/oauth-protected-resource/mcp"))
+            .send()
+            .await
+            .expect("protected resource");
+        assert_eq!(meta.status(), 200);
+        assert_eq!(meta.headers()["cache-control"], "no-store");
+        let meta_json: serde_json::Value = meta.json().await.expect("json");
+        assert_eq!(meta_json["resource"], "https://forge.example/mcp");
+
+        // Missing or non-MCP bearer returns 401 + WWW-Authenticate pointing at resource metadata.
+        for req in [
+            http.get(format!("{base}/mcp")),
+            http.post(format!("{base}/mcp")),
+            http.post(format!("{base}/mcp"))
+                .bearer_auth("tartan_pat_fixture"),
+        ] {
+            let res = req.send().await.expect("mcp unauth");
+            assert_eq!(res.status(), 401);
+            assert!(
+                res.headers()["www-authenticate"]
+                    .to_str()
+                    .expect("header")
+                    .contains("https://forge.example/.well-known/oauth-protected-resource/mcp")
+            );
+        }
+
+        // Browser Origin header is refused with 403.
+        let origin_res = http
+            .post(format!("{base}/mcp"))
+            .header("Origin", "https://evil.example")
+            .bearer_auth(format!("{MCP_PREFIX}{}", "a".repeat(43)))
+            .send()
+            .await
+            .expect("origin check");
+        assert_eq!(origin_res.status(), 403);
+
+        // Duplicate Authorization headers are refused with 403.
+        let dup_res = http
+            .post(format!("{base}/mcp"))
+            .header("Authorization", "Bearer one")
+            .header("Authorization", "Bearer two")
+            .send()
+            .await
+            .expect("dup auth check");
+        assert_eq!(dup_res.status(), 403);
+
+        // Rate limiting triggers 429 + Retry-After on /-/oauth/register after burst (20).
+        let mut saw_429 = false;
+        for _ in 0..25 {
+            let res = http
+                .post(format!("{base}/-/oauth/register"))
+                .json(&json!({
+                    "redirect_uris": ["https://client.example/callback"],
+                    "token_endpoint_auth_method": "none"
+                }))
+                .send()
+                .await
+                .expect("register");
+            if res.status() == 429 {
+                assert!(res.headers().contains_key("retry-after"));
+                saw_429 = true;
+                break;
+            }
+            assert_eq!(res.status(), 201);
+        }
+        assert!(saw_429, "expected rate limit 429 on /-/oauth/register");
+
+        // Rate limiting triggers 429 + Retry-After on /-/oauth/token after burst (60).
+        let mut token_429 = false;
+        for _ in 0..65 {
+            let res = http
+                .post(format!("{base}/-/oauth/token"))
+                .form(&[
+                    ("grant_type", "unsupported"),
+                    ("resource", "https://forge.example/mcp"),
+                ])
+                .send()
+                .await
+                .expect("token");
+            if res.status() == 429 {
+                assert!(res.headers().contains_key("retry-after"));
+                token_429 = true;
+                break;
+            }
+        }
+        assert!(token_429, "expected rate limit 429 on /-/oauth/token");
+
+        server_handle.abort();
+    }
 }

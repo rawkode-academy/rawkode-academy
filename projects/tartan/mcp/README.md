@@ -1,5 +1,10 @@
 # Tartan MCP with OAuth
 
+> **Deprecated (Node.js adapter):** The `/mcp` Streamable HTTP endpoint is now served natively in
+> Rust inside `crates/tartan/src/mcp_server.rs` and `crates/tartan/src/mcp_oauth.rs` with zero
+> loopback hops and no Node.js runtime dependency in the container image. This directory is kept
+> only as a deprecated historical reference and legacy test harness until all callers migrate.
+
 Connect your MCP client to Tartan once and name the repository in each tool call. This is
 Tartan's only MCP server. Sign in to Tartan in
 the browser and approve the requested permissions. The workspace's plain `git`

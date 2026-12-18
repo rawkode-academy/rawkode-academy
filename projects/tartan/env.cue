@@ -149,7 +149,7 @@ tasks: {
 			  --opt build-arg:SOURCE_URL=https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/tartan \\
 			  --output "type=image,name=$TARTAN_CI_IMAGE_PREFIX/tartan:$TARTAN_CI_REVISION,push=true,annotation-manifest.org.opencontainers.image.revision=$TARTAN_CI_REVISION"
 			"""]
-		inputs: list.Concat([_rust, ["Dockerfile", ".dockerignore", "web/**", "extensions/**", "sdk/**", "wit/**", "mcp/**", "dev/**"]])
+		inputs: list.Concat([_rust, ["Dockerfile", ".dockerignore", "web/**", "extensions/**", "sdk/**", "wit/**", "dev/**"]])
 	}
 
 	docs: schema.#Task & {

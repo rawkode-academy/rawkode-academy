@@ -115,14 +115,6 @@ RUN set -eu; \
 	tar xzf engine.tgz package/rivet-engine; \
 	install -D -m 0755 package/rivet-engine /out/rivet-engine
 
-# ---- Private loopback MCP adapter -------------------------------------------------------------
-FROM docker.io/library/node:24-${DEBIAN_RELEASE}-slim AS mcp
-WORKDIR /app
-COPY mcp/package*.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --omit=dev --no-audit --no-fund
-COPY mcp/server.js mcp/harness.js mcp/server.test.js ./
-RUN npm test
-
 # ---- The runtime -------------------------------------------------------------------------------
 # trixie's git is 2.47, which walgit needs on the server.
 FROM docker.io/library/debian:${DEBIAN_RELEASE}-slim AS runtime-base
@@ -141,9 +133,6 @@ RUN useradd --system --uid 10001 --user-group --home-dir /var/lib/tartan --creat
 	&& mkdir -p /etc/tartan \
 	&& chown tartan:tartan /var/lib/tartan
 
-COPY --from=mcp /usr/local/bin/node /usr/local/bin/node
-COPY --from=mcp /app/node_modules /usr/share/tartan/mcp/node_modules
-COPY --from=mcp --chmod=0644 /app/package.json /app/server.js /usr/share/tartan/mcp/
 COPY --from=tartan /out/ /usr/local/bin/
 COPY --from=walgit /out/ /usr/local/bin/
 COPY --from=rivet /out/ /usr/local/bin/
@@ -168,8 +157,6 @@ ENV HOME=/var/lib/tartan \
 	RUST_LOG=info
 
 USER tartan
-# Verify that the runtime user can load the adapter and its dependencies.
-RUN node --input-type=module -e 'import "/usr/share/tartan/mcp/server.js"'
 WORKDIR /var/lib/tartan
 VOLUME ["/var/lib/tartan"]
 EXPOSE 8080
