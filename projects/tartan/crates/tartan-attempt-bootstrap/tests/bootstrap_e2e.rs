@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES,
-    UnresolvableBasePolicy,
+    REGISTRY_GRANT_ENV_VAR, RegistryLogin, UnresolvableBasePolicy,
 };
 use tempfile::TempDir;
 
@@ -173,6 +173,7 @@ echo "cuenv stub completed"
         ref_name: "refs/heads/main".to_owned(),
         event: "push".to_owned(),
         registry: None,
+        deadline_secs: None,
     };
     let spec_b64 = STANDARD.encode(serde_json::to_vec(&spec).expect("json"));
 
@@ -193,6 +194,7 @@ echo "cuenv stub completed"
             "--npm-cache-dir",
             npm_cache.to_str().expect("utf8"),
             "--no-drop-privs",
+            "--allow-local-clone-url",
         ])
         // Inject sensitive ambient env vars that MUST be stripped.
         .env("GITHUB_TOKEN", "ghp_secret_leak")
@@ -310,6 +312,7 @@ fn rejects_missing_or_mismatched_head_sha_without_invoking_cuenv() {
         ref_name: "refs/heads/main".to_owned(),
         event: "manual".to_owned(),
         registry: None,
+        deadline_secs: None,
     };
 
     let out = Command::new(BOOTSTRAP_BIN)
@@ -325,6 +328,7 @@ fn rejects_missing_or_mismatched_head_sha_without_invoking_cuenv() {
             "--cuenv-bin",
             fake_cuenv.to_str().expect("utf8"),
             "--no-drop-privs",
+            "--allow-local-clone-url",
         ])
         .output()
         .expect("run bootstrap");
@@ -378,6 +382,7 @@ exit 0
         ref_name: "refs/heads/main".to_owned(),
         event: "push".to_owned(),
         registry: None,
+        deadline_secs: None,
     };
 
     let out = Command::new(BOOTSTRAP_BIN)
@@ -393,6 +398,7 @@ exit 0
             "--cuenv-bin",
             oversized_cuenv.to_str().expect("utf8"),
             "--no-drop-privs",
+            "--allow-local-clone-url",
         ])
         .output()
         .expect("run oversized");
@@ -429,6 +435,7 @@ exit 0
             "--cuenv-bin",
             failing_cuenv.to_str().expect("utf8"),
             "--no-drop-privs",
+            "--allow-local-clone-url",
         ])
         .output()
         .expect("run failing");
@@ -455,6 +462,7 @@ exit 0
             "--cuenv-bin",
             sig_cuenv.to_str().expect("utf8"),
             "--no-drop-privs",
+            "--allow-local-clone-url",
         ])
         .output()
         .expect("run sig");
@@ -481,8 +489,38 @@ fn rejects_unsafe_launch_spec_inputs() {
         ref_name: "refs/heads/main".to_owned(),
         event: "push".to_owned(),
         registry: None,
+        deadline_secs: None,
     };
     assert!(valid.validate().is_ok());
+
+    // Loopback http:// is permitted for local tests.
+    for ok_url in [
+        "http://127.0.0.1:8080/org/repo.git",
+        "http://localhost:8080/org/repo.git",
+        "http://[::1]:8080/org/repo.git",
+    ] {
+        let mut loopback = valid.clone();
+        loopback.clone_url = ok_url.to_owned();
+        assert!(
+            loopback.validate().is_ok(),
+            "expected loopback {ok_url} to be allowed"
+        );
+    }
+
+    // Non-HTTPS, non-loopback HTTP, file://, ssh://, git://, ext::, and bare paths are rejected.
+    for bad_url in [
+        "http://code.rawkode.academy/org/repo.git",
+        "file:///etc/passwd",
+        "ssh://git@github.com/org/repo.git",
+        "git://github.com/org/repo.git",
+        "ext::sh -c id",
+        "/tmp/local-repo.git",
+        "git@github.com:org/repo.git",
+    ] {
+        let mut bad = valid.clone();
+        bad.clone_url = bad_url.to_owned();
+        assert!(bad.validate().is_err(), "expected {bad_url} to be rejected");
+    }
 
     let mut with_creds = valid.clone();
     with_creds.clone_url = "https://user:secret@code.rawkode.academy/org/repo.git".to_owned();
@@ -560,6 +598,7 @@ printf '{"ok":true}' >&"$RFD"
         ref_name: "refs/heads/main".to_owned(),
         event: "manual".to_owned(),
         registry: None,
+        deadline_secs: None,
     };
 
     let out = Command::new(BOOTSTRAP_BIN)
@@ -577,6 +616,7 @@ printf '{"ok":true}' >&"$RFD"
             "--prebaked-cue-gen",
             prebaked_gen.to_str().expect("utf8"),
             "--no-drop-privs",
+            "--allow-local-clone-url",
         ])
         .output()
         .expect("run bootstrap");
@@ -590,4 +630,466 @@ printf '{"ok":true}' >&"$RFD"
     let envelope: BootstrapEnvelope = serde_json::from_slice(&out.stdout).expect("envelope");
     assert_eq!(envelope.exit_code, 0);
     assert!(envelope.head_sha_verified);
+}
+
+#[test]
+fn rejects_symlinks_in_intermediate_cue_gen_directories() {
+    use std::os::unix::fs::symlink;
+
+    for (case_name, link_rel) in [
+        ("cue_mod_symlink", "cue.mod"),
+        ("cue_mod_gen_symlink", "cue.mod/gen"),
+        (
+            "intermediate_dir_symlink",
+            "cue.mod/gen/registry.terraform.io",
+        ),
+    ] {
+        let tmp = TempDir::new().expect("tempdir");
+        let escape_target = tmp.path().join("outside-target");
+        fs::create_dir_all(&escape_target).expect("escape target");
+
+        let work = tmp.path().join("seed-work");
+        let bare = tmp.path().join("origin.git");
+        fs::create_dir_all(&work).expect("work");
+        fs::create_dir_all(&bare).expect("bare");
+        run_git(&bare, &["init", "--bare", "-q"]);
+        run_git(&work, &["init", "-q", "-b", "main"]);
+        fs::write(
+            work.join(".gitignore"),
+            "/cue.mod/gen/registry.terraform.io/hashicorp/random/\n",
+        )
+        .expect("gitignore");
+
+        let link_path = work.join(link_rel);
+        if let Some(parent) = link_path.parent() {
+            fs::create_dir_all(parent).expect("parent");
+        }
+        symlink(&escape_target, &link_path).expect("create malicious symlink");
+
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-q", "-m", "malicious symlink"]);
+        let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+        run_git(
+            &work,
+            &["remote", "add", "origin", bare.to_str().expect("utf8")],
+        );
+        run_git(&work, &["push", "-q", "origin", "main"]);
+
+        let prebaked_gen = tmp.path().join("prebaked-cue-gen");
+        fs::create_dir_all(prebaked_gen.join("registry.terraform.io/hashicorp/random"))
+            .expect("dir");
+        fs::write(
+            prebaked_gen.join("registry.terraform.io/hashicorp/random/schema.cue"),
+            "package random\n",
+        )
+        .expect("schema");
+
+        let fake_cuenv = tmp.path().join("fake-cuenv.sh");
+        write_executable_script(&fake_cuenv, "#!/usr/bin/env bash\nexit 0\n");
+
+        let spec = BootstrapLaunchSpec {
+            clone_url: bare.display().to_string(),
+            head_sha,
+            base_sha: None,
+            no_base_reason: Some("initial".to_owned()),
+            base_mode: BaseCompareMode::Revision,
+            on_unresolvable: UnresolvableBasePolicy::Fail,
+            project_root: ".".to_owned(),
+            pipeline_name: "default".to_owned(),
+            run_id: "run_sym".to_owned(),
+            attempt_id: "att_sym".to_owned(),
+            ref_name: "refs/heads/main".to_owned(),
+            event: "push".to_owned(),
+            registry: None,
+            deadline_secs: None,
+        };
+
+        let out = Command::new(BOOTSTRAP_BIN)
+            .args([
+                "--spec-json",
+                &serde_json::to_string(&spec).expect("json"),
+                "--work-dir",
+                tmp.path().join("work").to_str().expect("utf8"),
+                "--control-dir",
+                tmp.path().join("control").to_str().expect("utf8"),
+                "--runtime-dir",
+                tmp.path().join("runtime").to_str().expect("utf8"),
+                "--cuenv-bin",
+                fake_cuenv.to_str().expect("utf8"),
+                "--prebaked-cue-gen",
+                prebaked_gen.to_str().expect("utf8"),
+                "--no-drop-privs",
+                "--allow-local-clone-url",
+            ])
+            .output()
+            .expect("run bootstrap");
+
+        assert!(
+            !out.status.success(),
+            "case {case_name} must fail when symlink is present"
+        );
+        // Verify NOTHING was written outside work_dir into escape_target.
+        let escaped_entries: Vec<_> = fs::read_dir(&escape_target)
+            .expect("read escape target")
+            .collect();
+        assert!(
+            escaped_entries.is_empty(),
+            "case {case_name} wrote through symlink into escape_target!"
+        );
+    }
+}
+
+#[test]
+fn enforces_privilege_drop_validation_and_root_control_dir_fail_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_cuenv = tmp.path().join("fake-cuenv.sh");
+    write_executable_script(&fake_cuenv, "#!/usr/bin/env bash\nexit 0\n");
+
+    let spec = BootstrapLaunchSpec {
+        clone_url: "https://code.rawkode.academy/org/repo.git".to_owned(),
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        base_sha: None,
+        no_base_reason: Some("manual".to_owned()),
+        base_mode: BaseCompareMode::Revision,
+        on_unresolvable: UnresolvableBasePolicy::Fail,
+        project_root: ".".to_owned(),
+        pipeline_name: "default".to_owned(),
+        run_id: "run_priv".to_owned(),
+        attempt_id: "att_priv".to_owned(),
+        ref_name: "refs/heads/main".to_owned(),
+        event: "manual".to_owned(),
+        registry: None,
+        deadline_secs: None,
+    };
+
+    // runner_uid == 0 must be rejected.
+    let out = Command::new(BOOTSTRAP_BIN)
+        .args([
+            "--spec-json",
+            &serde_json::to_string(&spec).expect("json"),
+            "--work-dir",
+            tmp.path().join("work").to_str().expect("utf8"),
+            "--control-dir",
+            tmp.path().join("control").to_str().expect("utf8"),
+            "--runtime-dir",
+            tmp.path().join("runtime").to_str().expect("utf8"),
+            "--cuenv-bin",
+            fake_cuenv.to_str().expect("utf8"),
+            "--runner-uid",
+            "0",
+            "--runner-gid",
+            "1000",
+        ])
+        .output()
+        .expect("run bootstrap");
+    assert!(!out.status.success());
+    let env: BootstrapEnvelope = serde_json::from_slice(&out.stdout).expect("envelope");
+    assert!(
+        env.report_error
+            .as_deref()
+            .is_some_and(|e| e.contains("root")),
+        "expected root rejection error, got {:?}",
+        env.report_error
+    );
+
+    // Unprivileged run against root-owned /run (or /) control_dir must fail closed.
+    let out_root_ctrl = Command::new(BOOTSTRAP_BIN)
+        .args([
+            "--spec-json",
+            &serde_json::to_string(&spec).expect("json"),
+            "--work-dir",
+            tmp.path().join("work2").to_str().expect("utf8"),
+            "--control-dir",
+            "/run/tartan-control-nonexistent-test",
+            "--runtime-dir",
+            tmp.path().join("runtime2").to_str().expect("utf8"),
+            "--cuenv-bin",
+            fake_cuenv.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run bootstrap");
+    assert!(!out_root_ctrl.status.success());
+    let env: BootstrapEnvelope = serde_json::from_slice(&out_root_ctrl.stdout).expect("envelope");
+    assert!(env.report_error.is_some());
+}
+
+#[test]
+fn enforces_cuenv_execution_timeout_and_bounds_infinite_pipe_output() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (bare, base_sha, head_sha) = create_test_bare_repo(tmp.path());
+
+    // 1. Execution timeout kills hanging cuenv child cleanly with timed_out=true and exit_code=124.
+    let slow_cuenv = tmp.path().join("slow-cuenv.sh");
+    write_executable_script(&slow_cuenv, "#!/usr/bin/env bash\nsleep 30\n");
+
+    let spec = BootstrapLaunchSpec {
+        clone_url: bare.display().to_string(),
+        head_sha: head_sha.clone(),
+        base_sha: Some(base_sha.clone()),
+        no_base_reason: None,
+        base_mode: BaseCompareMode::Revision,
+        on_unresolvable: UnresolvableBasePolicy::Fail,
+        project_root: ".".to_owned(),
+        pipeline_name: "default".to_owned(),
+        run_id: "run_to".to_owned(),
+        attempt_id: "att_to".to_owned(),
+        ref_name: "refs/heads/main".to_owned(),
+        event: "push".to_owned(),
+        registry: None,
+        deadline_secs: Some(1),
+    };
+
+    let started = std::time::Instant::now();
+    let out = Command::new(BOOTSTRAP_BIN)
+        .args([
+            "--spec-json",
+            &serde_json::to_string(&spec).expect("json"),
+            "--work-dir",
+            tmp.path().join("work_to").to_str().expect("utf8"),
+            "--control-dir",
+            tmp.path().join("control_to").to_str().expect("utf8"),
+            "--runtime-dir",
+            tmp.path().join("runtime_to").to_str().expect("utf8"),
+            "--cuenv-bin",
+            slow_cuenv.to_str().expect("utf8"),
+            "--no-drop-privs",
+            "--allow-local-clone-url",
+        ])
+        .output()
+        .expect("run timeout");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "timeout should terminate child promptly"
+    );
+    assert_eq!(out.status.code(), Some(124));
+    let env: BootstrapEnvelope = serde_json::from_slice(&out.stdout).expect("envelope");
+    assert!(env.timed_out);
+    assert_eq!(env.exit_code, 124);
+
+    // 2. Flooded stdout stops draining after cap instead of spinning CPU indefinitely.
+    let flood_cuenv = tmp.path().join("flood-cuenv.sh");
+    write_executable_script(
+        &flood_cuenv,
+        "#!/usr/bin/env bash\nhead -c 12000000 /dev/zero | tr '\\0' 'x' || true\nexit 1\n",
+    );
+    let mut flood_spec = spec;
+    flood_spec.deadline_secs = Some(15);
+    let out = Command::new(BOOTSTRAP_BIN)
+        .args([
+            "--spec-json",
+            &serde_json::to_string(&flood_spec).expect("json"),
+            "--work-dir",
+            tmp.path().join("work_flood").to_str().expect("utf8"),
+            "--control-dir",
+            tmp.path().join("control_flood").to_str().expect("utf8"),
+            "--runtime-dir",
+            tmp.path().join("runtime_flood").to_str().expect("utf8"),
+            "--cuenv-bin",
+            flood_cuenv.to_str().expect("utf8"),
+            "--no-drop-privs",
+            "--allow-local-clone-url",
+        ])
+        .output()
+        .expect("run flood");
+    let env: BootstrapEnvelope = serde_json::from_slice(&out.stdout).expect("envelope");
+    assert!(
+        env.log_tail
+            .as_deref()
+            .is_some_and(|t| t.contains("[output truncated]")),
+        "expected truncated log marker, got {:?}",
+        env.log_tail.as_deref().map(str::len)
+    );
+}
+
+#[test]
+fn hydrates_registry_grant_from_env_without_leaking_to_child() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (bare, base_sha, head_sha) = create_test_bare_repo(tmp.path());
+
+    let docker_cfg_copy = tmp.path().join("docker-config-seen.json");
+    let env_dump = tmp.path().join("child-env.txt");
+    let fake_cuenv = tmp.path().join("fake-cuenv.sh");
+    write_executable_script(
+        &fake_cuenv,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+RFD=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --report-fd) RFD="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp "$DOCKER_CONFIG/config.json" "{cfg_copy}"
+env | sort > "{env_dump}"
+printf '{{"ok":true}}' >&"$RFD"
+"#,
+            cfg_copy = docker_cfg_copy.display(),
+            env_dump = env_dump.display(),
+        ),
+    );
+
+    let grant_secret = format!("tartan_ci_att_reg_{}", "a".repeat(64));
+    // Omit grant from --spec-b64; pass it ONLY via TARTAN_BOOTSTRAP_REGISTRY_GRANT env var.
+    let spec = BootstrapLaunchSpec {
+        clone_url: bare.display().to_string(),
+        head_sha,
+        base_sha: Some(base_sha),
+        no_base_reason: None,
+        base_mode: BaseCompareMode::Revision,
+        on_unresolvable: UnresolvableBasePolicy::Fail,
+        project_root: ".".to_owned(),
+        pipeline_name: "default".to_owned(),
+        run_id: "run_reg".to_owned(),
+        attempt_id: "att_reg".to_owned(),
+        ref_name: "refs/heads/main".to_owned(),
+        event: "push".to_owned(),
+        registry: Some(RegistryLogin {
+            host: "code.example.com".to_owned(),
+            image_prefix: "code.example.com/acme/api/ci/att_reg".to_owned(),
+            grant: String::new(),
+        }),
+        deadline_secs: None,
+    };
+    let spec_b64 = STANDARD.encode(serde_json::to_vec(&spec).expect("json"));
+    assert!(!spec_b64.contains("tartan_ci_"));
+
+    let out = Command::new(BOOTSTRAP_BIN)
+        .args([
+            "--spec-b64",
+            &spec_b64,
+            "--work-dir",
+            tmp.path().join("work").to_str().expect("utf8"),
+            "--control-dir",
+            tmp.path().join("control").to_str().expect("utf8"),
+            "--runtime-dir",
+            tmp.path().join("runtime").to_str().expect("utf8"),
+            "--cuenv-bin",
+            fake_cuenv.to_str().expect("utf8"),
+            "--no-drop-privs",
+            "--allow-local-clone-url",
+        ])
+        .env(REGISTRY_GRANT_ENV_VAR, &grant_secret)
+        .output()
+        .expect("run bootstrap");
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let docker_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(&docker_cfg_copy).expect("cfg")).expect("json");
+    let auth_b64 = docker_cfg["auths"]["code.example.com"]["auth"]
+        .as_str()
+        .expect("auth");
+    let decoded = String::from_utf8(STANDARD.decode(auth_b64).expect("b64")).expect("utf8");
+    assert_eq!(decoded, format!("tartan:{grant_secret}"));
+
+    let dumped = fs::read_to_string(&env_dump).expect("env dump");
+    assert!(!dumped.contains(REGISTRY_GRANT_ENV_VAR));
+    assert!(!dumped.contains(&grant_secret));
+}
+
+#[test]
+fn standby_mode_exits_cleanly_on_sigterm() {
+    let mut child = Command::new(BOOTSTRAP_BIN)
+        .args(["--standby", "--standby-max-secs", "60"])
+        .spawn()
+        .expect("spawn standby");
+
+    // Give the process a moment to install signal handlers.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let pid = child.id();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+
+    let started = std::time::Instant::now();
+    let status = child.wait().expect("wait standby");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "standby should exit promptly on SIGTERM"
+    );
+    assert!(
+        status.success(),
+        "standby should exit cleanly (code 0) on SIGTERM, got {status:?}"
+    );
+}
+
+#[test]
+fn enforces_git_fetch_timeout() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_git = tmp.path().join("slow-git.sh");
+    // Simulate a hanging `git fetch` after `git init`.
+    write_executable_script(
+        &fake_git,
+        r#"#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == "fetch" ]]; then
+    sleep 30
+  fi
+done
+exit 0
+"#,
+    );
+    let fake_cuenv = tmp.path().join("fake-cuenv.sh");
+    write_executable_script(&fake_cuenv, "#!/usr/bin/env bash\nexit 0\n");
+
+    let spec = BootstrapLaunchSpec {
+        clone_url: "https://code.rawkode.academy/org/repo.git".to_owned(),
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        base_sha: None,
+        no_base_reason: Some("manual".to_owned()),
+        base_mode: BaseCompareMode::Revision,
+        on_unresolvable: UnresolvableBasePolicy::Fail,
+        project_root: ".".to_owned(),
+        pipeline_name: "default".to_owned(),
+        run_id: "run_git_to".to_owned(),
+        attempt_id: "att_git_to".to_owned(),
+        ref_name: "refs/heads/main".to_owned(),
+        event: "manual".to_owned(),
+        registry: None,
+        deadline_secs: None,
+    };
+
+    let started = std::time::Instant::now();
+    let out = Command::new(BOOTSTRAP_BIN)
+        .args([
+            "--spec-json",
+            &serde_json::to_string(&spec).expect("json"),
+            "--work-dir",
+            tmp.path().join("work").to_str().expect("utf8"),
+            "--control-dir",
+            tmp.path().join("control").to_str().expect("utf8"),
+            "--runtime-dir",
+            tmp.path().join("runtime").to_str().expect("utf8"),
+            "--cuenv-bin",
+            fake_cuenv.to_str().expect("utf8"),
+            "--git-bin",
+            fake_git.to_str().expect("utf8"),
+            "--git-timeout-secs",
+            "1",
+            "--no-drop-privs",
+        ])
+        .output()
+        .expect("run bootstrap");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "git fetch timeout should trigger promptly"
+    );
+    assert!(!out.status.success());
+    let env: BootstrapEnvelope = serde_json::from_slice(&out.stdout).expect("envelope");
+    assert!(
+        env.report_error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out")),
+        "expected git timeout error, got {:?}",
+        env.report_error
+    );
 }
