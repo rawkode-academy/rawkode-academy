@@ -4,8 +4,8 @@ umask 077
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 die() { echo "$*" >&2; exit 1; }
-# Never pass cluster PKI or enrolment keys through to unrelated CLIs.
-export -n TALOS_SECRETS_YAML NETBIRD_SETUP_KEY ESO_CLIENT_ID ESO_CLIENT_SECRET
+# Never pass cluster PKI or workload credentials through to unrelated CLIs.
+export -n TALOS_SECRETS_YAML ESO_CLIENT_ID ESO_CLIENT_SECRET
 fleet=$(cue export ./model -e production)
 slot=${1:-cp01}
 read -r name ip dns < <(jq -er --arg k "$slot" '.nodes[$k] | select(.) | [.name,.ip,.dns] | @tsv' <<<"$fleet") || die "Unknown slot"
@@ -42,12 +42,16 @@ generate() {
     --with-secrets "$tmp/secrets.yaml" --with-docs=false --with-examples=false "$@"
 }
 
+# Never reuse installer images from the previous extension set. Bind each
+# cached image to the actual schematic inputs, including the private VLAN.
+image_path() {
+  cue export ./render -e '#ApprovedSources' >/dev/null || die "Review gateway and recovery sources first"
+  cue export ./render -t slot="$slot" -t vlan="$vlan" -e schematic --out yaml >"$tmp/schematic.yaml"
+  artifact=".tmp/$id-$vlan-$version-$(sha256sum "$tmp/schematic.yaml" | cut -d' ' -f1)"
+}
+
 machine() {
   cue export ./render -t slot="$slot" -t vlan="$vlan" -e patch --out text >"$tmp/patch.yaml"
-  # Passing a JSON document after a YAML separator preserves special characters.
-  printf '\n---\n' >>"$tmp/patch.yaml"
-  printf '%s' "${NETBIRD_SETUP_KEY:?Missing enrolment key}" | jq -Rs \
-    '{apiVersion:"v1alpha1",kind:"ExtensionServiceConfig",name:"netbird",environment:[("NB_SETUP_KEY="+.)]}' >>"$tmp/patch.yaml"
   generate -t controlplane -o "$tmp/node.yaml" \
     --install-image "factory.talos.dev/metal-installer/$schematic:$version" \
     --config-patch '{"apiVersion":"v1alpha1","kind":"HostnameConfig","$patch":"delete"}' \

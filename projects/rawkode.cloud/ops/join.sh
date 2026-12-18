@@ -3,7 +3,8 @@ source ops/common.sh "$1"
 confirm
 inventory
 [[ $(jq -r .boot_type <<<"$server") == normal ]] || die "Expected a normal boot"
-schematic=$(cat ".tmp/$id-$vlan-$version.id")
+image_path
+schematic=$(cat "$artifact.id")
 [[ $schematic =~ ^[0-9a-f]{64}$ ]] || die "Invalid image ID"
 machine
 # The maintenance API is unauthenticated. Require an isolated private route.

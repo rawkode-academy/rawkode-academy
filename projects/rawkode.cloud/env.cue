@@ -26,10 +26,6 @@ env: {
 		value:    secret & {secretName: "TALOS_SECRETS_YAML"}
 		policies: [{allowTasks: recovery}, {allowTasks: [for k, _ in slots for verb in ["join", "upgrade"] {"\(verb)-\(k)"}]}]
 	}
-	NETBIRD_SETUP_KEY: {
-		value:    secret & {secretName: "NETBIRD_SETUP_KEY"}
-		policies: [{allowTasks: [for k, _ in slots {"join-\(k)"}]}]
-	}
 	for key in ["ESO_CLIENT_ID", "ESO_CLIENT_SECRET"] {
 		(key): {value: secret & {secretName: key}, policies: [{allowTasks: ["platform"]}]}
 	}
@@ -38,10 +34,12 @@ env: {
 tasks: {
 	// Read the shared CUE module and use the operator’s local tools and files.
 	[string]: hermetic: false
-	preview: {command: "cue", args: ["export", "./model", "-e", "production", "--out", "yaml"]}
-	check:   {command: "bash", args: ["tests/check.sh"]}
+	preview:  {command: "cue", args: ["export", "./model", "-e", "production", "--out", "yaml"]}
+	login:    {command: "bash", args: ["ops/login.sh"]}
+	warpgate: {command: "bash", args: ["ops/warpgate.sh"]}
+	check:    {command: "bash", args: ["tests/check.sh"]}
 	for k, _ in slots {
-		for action in ["inspect", "image", "install", "join", "upgrade", "login"] {
+		for action in ["inspect", "image", "install", "join", "upgrade"] {
 			"\(action)-\(k)": {command: "bash", args: ["ops/\(action).sh", k]}
 		}
 	}

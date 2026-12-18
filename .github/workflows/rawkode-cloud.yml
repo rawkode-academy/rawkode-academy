@@ -9,6 +9,7 @@ on:
       - 'projects/rawkode.academy/identity/src/pages/auth/**'
       - 'projects/rawkode.academy/identity/src/lib/native-pkce*.ts'
       - 'projects/rawkode.academy/identity/migrations/0031_add_rawkode_cloud_kubectl.sql'
+      - 'projects/rawkode.academy/identity/migrations/0032_add_rawkode_cloud_warpgate.sql'
   push:
     branches: [main]
     paths: *paths
@@ -47,6 +48,9 @@ jobs:
           curl -fsSL https://github.com/cue-lang/cue/releases/download/v0.18.0/cue_v0.18.0_linux_amd64.tar.gz -o "$RUNNER_TEMP/cue.tar.gz"
           echo "6f763cc20c42174344fbead70737714d63a50c3fa7ec71179e67974c4f9c5f81  $RUNNER_TEMP/cue.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/cue.tar.gz" -C "$RUNNER_TEMP" cue
+          curl -fsSL https://github.com/warp-tech/warpgate/releases/download/v0.32.0/warpgate-v0.32.0-x86_64-linux -o "$RUNNER_TEMP/warpgate"
+          echo "a38edbd7f4a60fb64d2924992cc575190ef918b76601997f6b6dc84e9200e257  $RUNNER_TEMP/warpgate" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/warpgate"
           export PATH="$RUNNER_TEMP:$PATH"
           cuenv task preview >/dev/null
           (cd ../../infrastructure/rawkode-cloud && cuenv task preview >/dev/null)

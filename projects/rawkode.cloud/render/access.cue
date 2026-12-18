@@ -2,10 +2,10 @@ package render
 
 import cloud "github.com/rawkode-academy/rawkode-academy/projects/rawkode.cloud/model:cloud"
 
-ca: string & !="" @tag(ca)
 let site = cloud.production
 let auth = site.academy
-let contextName = "rawkode-cloud-\(site.name)"
+let gateway = site.warpgate
+let contextName = gateway.target
 
 kubeconfig: {
 	apiVersion:        "v1"
@@ -14,10 +14,8 @@ kubeconfig: {
 	contexts:          [{name: contextName, context: {cluster: contextName, user: "academy"}}]
 	clusters: [{
 		name: contextName
-		cluster: {
-			server:                       "https://\(cloud.production.nodes[slot].dns):6443"
-			"certificate-authority-data": ca
-		}
+		// Use the operating system trust store for the gateway's public certificate.
+		cluster: server: "https://\(gateway.host):\(gateway.port)/\(gateway.target)"
 	}]
 	users: [{
 		name: "academy"

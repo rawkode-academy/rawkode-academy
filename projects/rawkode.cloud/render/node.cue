@@ -2,6 +2,7 @@ package render
 
 import (
 	"encoding/yaml"
+	"list"
 	cloud "github.com/rawkode-academy/rawkode-academy/projects/rawkode.cloud/model:cloud"
 )
 
@@ -11,6 +12,7 @@ vlan: int & >=1 & <=4094 @tag(vlan,type=int)
 let host = p.nodes[slot]
 let link = "\(p.uplink).\(vlan)"
 let lan = "\(host.ip)/32"
+let members = [for _, node in p.nodes {subnet: "\(node.ip)/32"}]
 let names = [host.dns, host.name, host.ip]
 
 // Image Factory receives no secrets. Only bring up DHCP on the VLAN before
@@ -33,17 +35,8 @@ patch: yaml.MarshalStream([
 			network: cni: name: "none"
 			proxy: disabled:         true
 			etcd: advertisedSubnets: [lan]
-			apiServer: {
-				certSANs: names
-				extraArgs: {
-					"oidc-issuer-url":      p.academy.issuer
-					"oidc-client-id":       p.academy.client
-					"oidc-username-claim":  "sub"
-					"oidc-username-prefix": "academy:"
-					"oidc-required-claim":  "sub=\(p.academy.subject)"
-					"oidc-signing-algs":    "RS256"
-				}
-			}
+			// Academy authenticates at Warpgate only.
+			apiServer: certSANs: names
 		}
 	},
 	{apiVersion: "v1alpha1", kind: "HostnameConfig", hostname: host.name},
@@ -54,15 +47,26 @@ patch: yaml.MarshalStream([
 	{
 		apiVersion:   "v1alpha1"
 		kind:         "NetworkRuleConfig"
-		name:         "management"
-		portSelector: {ports: [50000, 6443], protocol: "tcp"}
-		ingress:      [{subnet: p.subnet}, {subnet: "100.64.0.0/10"}]
+		name:         "kubernetes"
+		portSelector: {ports: [6443], protocol: "tcp"}
+		// The control planes and isolated bootstrap/admin host also use 6443.
+		ingress: list.Concat([members, [
+			{subnet: "\(#ApprovedSources.gateway)/32"},
+			{subnet: "\(#ApprovedSources.recovery)/32"},
+		]])
+	},
+	{
+		apiVersion:   "v1alpha1"
+		kind:         "NetworkRuleConfig"
+		name:         "talos-recovery"
+		portSelector: {ports: [50000], protocol: "tcp"}
+		ingress:      [{subnet: "\(#ApprovedSources.recovery)/32"}]
 	},
 	{
 		apiVersion:   "v1alpha1"
 		kind:         "NetworkRuleConfig"
 		name:         "members"
 		portSelector: {ports: [50001, 2379, 2380, 10250], protocol: "tcp"}
-		ingress:      [{subnet: p.subnet}]
+		ingress:      members
 	},
 ])

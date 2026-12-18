@@ -7,7 +7,7 @@ confirm
 inventory
 [[ $(jq -r .boot_type <<<"$server") == rescue ]] || die "Boot the selected machine into rescue first"
 public=$(jq -er '[.ips[].address | select(test("^[0-9.]+$"))] | select(length==1) | .[0]' <<<"$server")
-artifact=".tmp/$id-$vlan-$version"
+image_path
 sha256sum -c "$artifact.sha256"
 disk=$(jq -er '.disk|select(test("^/dev/nvme[0-9]+n[0-9]+$"))' <<<"$fleet")
 nic=$(jq -er '.uplink|select(test("^[a-z][a-z0-9]+$"))' <<<"$fleet")

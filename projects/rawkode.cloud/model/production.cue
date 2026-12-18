@@ -23,17 +23,24 @@ production: {
 		gatewayAPI: "v1.4.1"
 	}
 	academy: {
-		issuer:   "https://id.rawkode.academy"
-		client:   "rawkode-cloud-kubectl"
-		redirect: "http://127.0.0.1:18000/"
-		subject:  "HmYDQjc3JVFo7visJIL5FneGFzNAJjDT"
+		issuer:      "https://id.rawkode.academy"
+		client:      "rawkode-cloud-kubectl"
+		redirect:    "http://127.0.0.1:18000/"
+		webClient:   "rawkode-cloud-warpgate"
+		webRedirect: "https://\(warpgate.host)/@warpgate/api/sso/return"
 	}
-	// Schematic 81efb8… without per-machine network kernel arguments.
+	warpgate: {
+		version: "v0.32.0"
+		host:    "access.rawkode.cloud"
+		port:    8443
+		target:  "rawkode-cloud-production"
+		role:    "rawkode-cloud-observer"
+	}
 	schematic: customization: {
 		bootloader: "sd-boot"
 		systemExtensions: officialExtensions: [
 			"siderolabs/amd-ucode", "siderolabs/btrfs",
-			"siderolabs/netbird", "siderolabs/nvme-cli",
+			"siderolabs/nvme-cli",
 		]
 	}
 	let prefix = name
