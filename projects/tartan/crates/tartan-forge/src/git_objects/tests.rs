@@ -632,3 +632,38 @@ fn impact_tracks_both_sides_of_a_move_and_skips_unchanged_files() {
     assert_eq!(changed(&moved), ["mobile/file", "site/src/file"]);
     assert!(changed(&empty).is_empty());
 }
+
+#[test]
+fn dotted_repo_names_do_not_collide_and_evicted_reads_refetch() {
+    let source = Source::new();
+    let chain = source.chain(1, None);
+    let (dir, cache) = cache();
+
+    let p1 = cache.path("acme/app.v1").expect("path 1");
+    let p2 = cache.path("acme/app.v2").expect("path 2");
+    assert_ne!(p1, p2);
+    assert!(p1.ends_with("app.v1.git"), "{}", p1.display());
+    assert!(p2.ends_with("app.v2.git"), "{}", p2.display());
+
+    // Fetch, then remove (simulating eviction between list_new_objects and read_objects).
+    let walk = cache
+        .list_new_objects(
+            "acme/app.v1",
+            &source.url(),
+            None,
+            &chain[0],
+            &[],
+            WALK_LIMIT,
+        )
+        .expect("list");
+    assert_eq!(walk.listed.len(), 1);
+    cache.remove_repo("acme/app.v1");
+    assert!(!dir.path().join("git/acme/app.v1.git").exists());
+
+    // `read_objects_or_fetch` recovers seamlessly from eviction.
+    let raw = cache
+        .read_objects_or_fetch("acme/app.v1", &source.url(), None, &[chain[0].clone()])
+        .expect("read after eviction");
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0].oid, chain[0]);
+}

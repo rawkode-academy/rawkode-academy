@@ -22,14 +22,16 @@ impl GitCache {
     ) -> Result<Vec<String>> {
         let path = self.path(key)?;
         let lock = repository_lock(&path);
-        let result = {
+        let (result, fetched) = {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut repo = self.open(&path)?;
             let id = parse_oid(commit)?;
-            self.ensure(&mut repo, url, token, &[id])?;
-            changed_paths(&repo, id)
+            let fetched = self.ensure(&mut repo, url, token, &[id])?;
+            (changed_paths(&repo, id), fetched)
         };
-        self.prune(&path);
+        if fetched {
+            self.maybe_prune(&path);
+        }
         result
     }
 }

@@ -96,6 +96,8 @@ const SCHEMA: &str = "
         last_used_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account);
+    CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires_at);
+    CREATE INDEX IF NOT EXISTS sessions_last_used ON sessions (last_used_at);
     CREATE TABLE IF NOT EXISTS tokens (
         id TEXT PRIMARY KEY,
         secret_sha256 BLOB NOT NULL UNIQUE,
@@ -110,6 +112,7 @@ const SCHEMA: &str = "
         revoked_by TEXT
     );
     CREATE INDEX IF NOT EXISTS tokens_account ON tokens (account);
+    CREATE INDEX IF NOT EXISTS tokens_expires ON tokens (expires_at);
     CREATE TABLE IF NOT EXISTS oauth_requests (
         state TEXT PRIMARY KEY,
         did TEXT NOT NULL,
@@ -122,6 +125,8 @@ const SCHEMA: &str = "
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS oauth_requests_expires ON oauth_requests (expires_at);
+    CREATE INDEX IF NOT EXISTS oauth_requests_ip_expires ON oauth_requests (client_ip, expires_at);
     CREATE TABLE IF NOT EXISTS auth_outcomes (
         id TEXT PRIMARY KEY,
         code TEXT NOT NULL,
@@ -131,6 +136,9 @@ const SCHEMA: &str = "
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS auth_outcomes_expires ON auth_outcomes (expires_at);
+    CREATE INDEX IF NOT EXISTS auth_outcomes_created ON auth_outcomes (created_at);
+    CREATE INDEX IF NOT EXISTS auth_outcomes_ip_created ON auth_outcomes (client_ip, created_at);
     CREATE TABLE IF NOT EXISTS cli_codes (
         code_sha256 BLOB PRIMARY KEY,
         account TEXT NOT NULL,
@@ -140,6 +148,8 @@ const SCHEMA: &str = "
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS cli_codes_account_expires ON cli_codes (account, expires_at);
+    CREATE INDEX IF NOT EXISTS cli_codes_expires ON cli_codes (expires_at);
     CREATE TABLE IF NOT EXISTS signature_records (
         did TEXT NOT NULL,
         rkey TEXT NOT NULL,
@@ -151,6 +161,8 @@ const SCHEMA: &str = "
         pre_withdrawn INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (did, rkey)
     );
+    CREATE INDEX IF NOT EXISTS signature_records_pre_withdrawn
+        ON signature_records (pre_withdrawn, did) WHERE pre_withdrawn = 1;
     CREATE TABLE IF NOT EXISTS jetstream (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         cursor_us INTEGER
@@ -161,6 +173,8 @@ const SCHEMA: &str = "
 #[derive(Debug)]
 pub struct Identity {
     outbox: Arc<Outbox>,
+    // Prevents overlapping scheduled/manual sweeps from running concurrent refreshes.
+    sweeping: tokio::sync::Mutex<()>,
 }
 
 #[async_trait]
@@ -214,6 +228,7 @@ impl Actor for Identity {
         crate::actors::add_column(ctx.sql(), "tokens", "tool_grant", "TEXT").await?;
         Ok(Self {
             outbox: Outbox::new(SOURCE.to_owned()),
+            sweeping: tokio::sync::Mutex::new(()),
         })
     }
 

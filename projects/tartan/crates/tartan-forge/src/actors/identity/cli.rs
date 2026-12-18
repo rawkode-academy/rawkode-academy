@@ -96,39 +96,32 @@ impl Handler<RedeemCliCode> for Identity {
         action: RedeemCliCode,
     ) -> Result<Result<NewSession, CliRefusal>> {
         let now = now_ms();
-        // The code is deleted before anything is checked, in its own statement, so a wrong
-        // verifier still consumes it.
-        let taken = ctx
-            .sql()
-            .execute(
-                "DELETE FROM cli_codes WHERE code_sha256 = ?
-                 RETURNING account, challenge, device, expires_at",
-                Some(vec![param_blob(sha256(&action.code))]),
-            )
-            .await?;
-        let Some(row) = taken.rows.first() else {
-            return Ok(Err(CliRefusal::Refused));
-        };
-        let (account, challenge, device) = (text(row, 0)?, text(row, 1)?, text(row, 2)?);
-        if integer(row, 3)? <= now
-            || !is_verifier(&action.verifier)
-            || !constant_time_eq(s256(&action.verifier).as_bytes(), challenge.as_bytes())
-        {
-            return Ok(Err(CliRefusal::Refused));
-        }
-        let session = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    insert_session(&tx, &account, SessionKind::Cli, Some(device), now).await
-                },
-                SqliteTransactionOptions {
-                    name: Some("redeem_cli_code"),
-                    timeout: None,
-                },
-            )
-            .await?;
-        Ok(Ok(session))
+        // Atomic single transaction: the code is always consumed on lookup (returning `Ok(Err)`
+        // commits the DELETE even on wrong verifier) and session creation commits in the same
+        // transaction so a crash or SQL failure cannot drop the code without issuing the session.
+        crate::sql::run_tx(ctx.sql(), "redeem_cli_code", move |tx| async move {
+            let taken = tx
+                .execute(
+                    "DELETE FROM cli_codes WHERE code_sha256 = ?
+                     RETURNING account, challenge, device, expires_at",
+                    Some(vec![param_blob(sha256(&action.code))]),
+                )
+                .await?;
+            let Some(row) = taken.rows.first() else {
+                return Ok(Err(CliRefusal::Refused));
+            };
+            let (account, challenge, device) = (text(row, 0)?, text(row, 1)?, text(row, 2)?);
+            if integer(row, 3)? <= now
+                || !is_verifier(&action.verifier)
+                || !constant_time_eq(s256(&action.verifier).as_bytes(), challenge.as_bytes())
+            {
+                return Ok(Err(CliRefusal::Refused));
+            }
+            let session =
+                insert_session(&tx, &account, SessionKind::Cli, Some(device), now).await?;
+            Ok(Ok(session))
+        })
+        .await
     }
 }
 

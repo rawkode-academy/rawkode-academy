@@ -49,15 +49,18 @@ pub mod secret_backends;
 pub mod signing;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::files::{
-    ConfigFiles, ConfigSource, DirEntry, LIMITS, Limits, TREE_LIMITS, load, load_tree, tree_wants,
+    ConfigFiles, ConfigSource, DirEntry, DirProviderSchemaCache, EnvProviderSchemaCache, LIMITS,
+    Limits, NoopProviderSchemaCache, ProviderSchemaCache, TREE_LIMITS, load, load_tree,
+    load_tree_with_cache, tree_wants,
 };
 pub use crate::projects::{Discovered, Project, discover, evaluate_project, valid_project_name};
 
@@ -229,25 +232,59 @@ pub(crate) fn evaluate_module_package(dir: &Path, package: &str) -> Result<Value
     serde_json::from_str(&json).map_err(|e| e.to_string())
 }
 
+/// Wall-clock timeout for a single CUE package evaluation so pathological or untrusted CUE
+/// cannot pin worker threads indefinitely.
+pub const EVAL_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn evaluate_dir(dir: &Path, package: &str) -> Result<rscue_evaluator::EvalOutput, String> {
-    let options = rscue_evaluator::EvalOptions::new().with_package(package);
-    let result = rscue_evaluator::CueEvaluator::new()
-        .eval_dir(dir, &[&format!(".:{package}")], &options)
-        .map_err(|e| e.to_string())?;
-    if result.has_errors() {
-        let problems = result
-            .diagnostics
-            .iter()
-            .chain(result.value.diagnostics())
-            .map(|d| d.message.as_str())
-            .take(5)
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(format!(
-            "the package {package} did not evaluate: {problems}"
-        ));
+    evaluate_dir_with_timeout(dir, package, EVAL_TIMEOUT)
+}
+
+fn evaluate_dir_with_timeout(
+    dir: &Path,
+    package: &str,
+    timeout: Duration,
+) -> Result<rscue_evaluator::EvalOutput, String> {
+    let dir = dir.to_path_buf();
+    let package_owned = package.to_owned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("tartan-cue-eval".to_owned())
+        .spawn(move || {
+            let options = rscue_evaluator::EvalOptions::new().with_package(&package_owned);
+            let outcome = rscue_evaluator::CueEvaluator::new()
+                .eval_dir(&dir, &[&format!(".:{package_owned}")], &options)
+                .map_err(|e| e.to_string())
+                .and_then(|result| {
+                    if result.has_errors() {
+                        let problems = result
+                            .diagnostics
+                            .iter()
+                            .chain(result.value.diagnostics())
+                            .map(|d| d.message.as_str())
+                            .take(5)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        return Err(format!(
+                            "the package {package_owned} did not evaluate: {problems}"
+                        ));
+                    }
+                    Ok(result)
+                });
+            let _ = tx.send(outcome);
+        })
+        .map_err(|e| format!("could not spawn CUE evaluation thread: {e}"))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(outcome) => outcome,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "the package {package} evaluation timed out after {}ms",
+            timeout.as_millis()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+            "the package {package} evaluation thread terminated unexpectedly"
+        )),
     }
-    Ok(result)
 }
 
 /// The path of the first `null` in `value`, written as CUE writes a path (`a.b[0]."c.d"`), if
@@ -385,9 +422,18 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
         config.mirrors = mirrors::check(value)?;
     }
     let extensions = match root.remove("extensions") {
-        None => return Ok(config),
-        Some(Value::Object(extensions)) => extensions,
+        None => None,
+        Some(Value::Object(extensions)) => Some(extensions),
         Some(_) => return invalid("extensions is not a struct".into()),
+    };
+    if let Some(key) = root.keys().next() {
+        return invalid(format!(
+            "{key:?} is not a setting: the package {PACKAGE} has private, image, extensions, \
+             signing, mirrors and projects"
+        ));
+    }
+    let Some(extensions) = extensions else {
+        return Ok(config);
     };
     for (id, entry) in extensions {
         if !EXTENSION_ID.is_match(&id) {
@@ -436,7 +482,22 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
 }
 
 pub(crate) fn write(dir: &Path, name: &str, contents: &str) -> Result<(), ConfigError> {
-    let path = dir.join(name);
+    if name.is_empty() || name.contains('\0') || name.contains('\\') {
+        return Err(ConfigError::Invalid(format!(
+            "invalid relative path {name:?}"
+        )));
+    }
+    let rel = Path::new(name);
+    if rel.is_absolute()
+        || !rel
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(ConfigError::Invalid(format!(
+            "path {name:?} must be strictly relative without '.' or '..' segments"
+        )));
+    }
+    let path = dir.join(rel);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ConfigError::Evaluator(e.to_string()))?;
     }
@@ -779,17 +840,56 @@ extensions: "kanban.tartan.rawkode.academy": version: "0.2.0"
     fn checks_the_exported_shape() {
         let config = check(json!({
             "extensions": {"issues.tartan.rawkode.academy": {"id": "issues.tartan.rawkode.academy", "version": "0.6.0"}},
-            "helpers": {"anything": true},
         }))
         .expect("valid");
         assert_eq!(
             config.extensions["issues.tartan.rawkode.academy"].settings,
             json!({})
         );
+        // Closed top-level schema rejects unknown keys / typos with or without `extensions`.
+        let typo = check(json!({"extensons": {}})).expect_err("unknown top-level key");
+        assert!(typo.to_string().contains("extensons"), "{typo}");
+        let extra = check(json!({
+            "extensions": {"issues.tartan.rawkode.academy": {"version": "0.6.0"}},
+            "helpers": {"anything": true},
+        }))
+        .expect_err("closed schema rejects top-level helpers");
+        assert!(extra.to_string().contains("helpers"), "{extra}");
         assert!(check(json!([])).is_err());
         assert!(check(json!({"extensions": {"a": {"version": null}}})).is_err());
         assert!(check(json!({"helpers": [1, null]})).is_err());
         assert!(check(json!({"extensions": {"a": {"version": "1.0.0+build.1"}}})).is_ok());
+    }
+
+    #[test]
+    fn write_rejects_traversal_and_absolute_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../escape.cue",
+            "a/../b.cue",
+            "./a.cue",
+            "a\\b.cue",
+        ] {
+            assert!(
+                write(dir.path(), bad, "package tartan\n").is_err(),
+                "{bad:?}"
+            );
+        }
+        write(dir.path(), "sub/tartan.cue", "package tartan\n").expect("valid relative path");
+        assert!(dir.path().join("sub/tartan.cue").is_file());
+    }
+
+    #[test]
+    fn evaluate_dir_enforces_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "cue.mod/module.cue", MODULE).expect("module");
+        write(dir.path(), "tartan.cue", "package tartan\nprivate: true\n").expect("cue");
+        // A zero timeout reliably triggers the timeout guard.
+        let err = evaluate_dir_with_timeout(dir.path(), PACKAGE, Duration::ZERO)
+            .expect_err("zero timeout must fail");
+        assert!(err.contains("timed out"), "{err}");
     }
 
     #[test]

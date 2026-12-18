@@ -10,12 +10,15 @@
 //! `sha1` feature, gix-hash's `sha1dc` backend), and an object whose bytes do not hash to its id,
 //! or whose hashing detects a collision attempt, is refused.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use gix::bstr::{BStr, BString};
 use serde::{Deserialize, Serialize};
 
 /// The most commits one update lists for judging.
@@ -90,19 +93,44 @@ pub struct ObjectNotServed {
 pub struct GitCache {
     root: PathBuf,
     max_bytes: u64,
+    // Serializes and throttles full-tree LRU pruning so reads never stampede disk walks.
+    prune_state: Mutex<Option<Instant>>,
 }
 
 /// The default bound on the cache's size before least-recently-used repositories are removed.
 pub const GIT_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Minimum interval between full-tree cache prunes when `max_bytes` is at production scale.
+const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(30);
+/// Small-cache threshold below which pruning runs eagerly on every fetch (e.g. unit tests).
+const PRUNE_EAGER_MAX_BYTES: u64 = 1024 * 1024;
+/// Maximum wall-clock duration for a single `gix` fetch before cancellation.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum commits inspected by `is_ancestor` before bailing out.
+const MAX_ANCESTOR_WALK: usize = 50_000;
+/// Maximum tree entries visited in a single tree traversal (`files`, `search`, `conflicts`).
+pub(crate) const MAX_TREE_ENTRIES: usize = 100_000;
+
+fn lock_table() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(Default::default)
+}
+
 /// One lock per cache repository, so two fetches into one repository never interleave.
 fn repository_lock(path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut locks = lock_table().lock().unwrap_or_else(|e| e.into_inner());
     locks.entry(path.to_owned()).or_default().clone()
+}
+
+/// Removes `path` from the global lock map when no other caller holds a reference to its lock.
+fn remove_repository_lock(path: &Path, held: &Arc<Mutex<()>>) {
+    let mut locks = lock_table().lock().unwrap_or_else(|e| e.into_inner());
+    if locks
+        .get(path)
+        .is_some_and(|entry| Arc::ptr_eq(entry, held) && Arc::strong_count(entry) <= 2)
+    {
+        locks.remove(path);
+    }
 }
 
 fn parse_oid(hex: &str) -> Result<gix::ObjectId> {
@@ -136,10 +164,13 @@ impl GitCache {
         Self {
             root: root.into(),
             max_bytes,
+            prune_state: Mutex::new(None),
         }
     }
 
-    /// The cache repository for `key` (such as `owner/name`).
+    /// The cache repository for `key` (such as `owner/name`). Appends `.git` without replacing
+    /// any existing extension in the repository name (so `acme/foo.bar` and `acme/foo.baz` never
+    /// collide at `acme/foo.git`).
     fn path(&self, key: &str) -> Result<PathBuf> {
         let mut path = self.root.clone();
         for part in key.split('/') {
@@ -148,8 +179,20 @@ impl GitCache {
             }
             path.push(part);
         }
-        path.set_extension("git");
-        Ok(path)
+        let mut os = path.into_os_string();
+        os.push(".git");
+        Ok(PathBuf::from(os))
+    }
+
+    /// Deletes the cached bare repository for `key` and removes its lock entry.
+    pub fn remove_repo(&self, key: &str) {
+        let Ok(path) = self.path(key) else {
+            return;
+        };
+        let lock = repository_lock(&path);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_dir_all(&path);
+        remove_repository_lock(&path, &lock);
     }
 
     /// Local objects for a disposable import to borrow read-only. A cache miss or
@@ -170,21 +213,22 @@ impl GitCache {
         Ok(repo)
     }
 
-    /// Fetches `oids` from `url` unless every one of them is present already.
+    /// Fetches `oids` from `url` unless every one of them is present already. Returns `true` if
+    /// a remote fetch was performed, `false` on a pure cache hit.
     fn ensure(
         &self,
         repo: &mut gix::Repository,
         url: &str,
         token: Option<&str>,
         oids: &[gix::ObjectId],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let missing: Vec<gix::ObjectId> = oids
             .iter()
             .filter(|oid| !repo.has_object(**oid))
             .copied()
             .collect();
         if missing.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(token) = token {
             // In memory only: the snapshot is committed to this handle, never to disk.
@@ -203,6 +247,24 @@ impl GitCache {
             .iter()
             .map(|oid| format!("{oid}:refs/tartan/fetched/{oid}"))
             .collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let watchdog_cancel = Arc::clone(&cancel);
+        let watchdog_done = Arc::clone(&done);
+        let watchdog = std::thread::Builder::new()
+            .name("tartan-gix-timeout".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*watchdog_done;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, FETCH_TIMEOUT, |finished| !*finished)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !*guard {
+                    watchdog_cancel.store(true, Ordering::Relaxed);
+                }
+            })
+            .ok();
+
         let fetched = (|| -> Result<()> {
             let remote = repo
                 .remote_at(url)
@@ -219,11 +281,28 @@ impl GitCache {
             connection
                 .prepare_fetch(gix::progress::Discard, Default::default())
                 .map_err(chain)?
-                .receive(gix::progress::Discard, &AtomicBool::new(false))
+                .receive(gix::progress::Discard, &cancel)
                 .map_err(chain)?;
             Ok(())
         })();
+
+        {
+            let (lock, cvar) = &*done;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = watchdog {
+            let _ = handle.join();
+        }
+
         if let Err(error) = fetched {
+            if cancel.load(Ordering::Relaxed) {
+                bail!(
+                    "fetch from {} timed out after {}s",
+                    redact(url),
+                    FETCH_TIMEOUT.as_secs()
+                );
+            }
             let text = format!("{error:#}");
             if not_served(&text)
                 && let Some(oid) = missing.first()
@@ -243,12 +322,13 @@ impl GitCache {
                 .into());
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Lists what the update `hidden..new` of the repository at `url` introduced (design D8,
-    /// *Two sets per update*), leaving [`Walk::raw`] empty: [`Self::read_objects`] reads the
-    /// listed objects wanted. Blocking: call it from a blocking task.
+    /// *Two sets per update*), leaving [`Walk::raw`] empty: [`Self::read_objects`] or
+    /// [`Self::read_objects_or_fetch`] reads the listed objects wanted. Blocking: call it from a
+    /// blocking task.
     pub fn list_new_objects(
         &self,
         key: &str,
@@ -260,11 +340,11 @@ impl GitCache {
     ) -> Result<Walk> {
         let path = self.path(key)?;
         let lock = repository_lock(&path);
-        let walk = {
+        let (walk, fetched) = {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut repo = self.open(&path)?;
             let new_id = parse_oid(new)?;
-            self.ensure(&mut repo, url, token, &[new_id])?;
+            let mut fetched = self.ensure(&mut repo, url, token, &[new_id])?;
             // The hidden tips are fetched when they can be; one the host no longer serves hides
             // nothing, so the walk only lists more.
             let mut hide = Vec::new();
@@ -274,14 +354,19 @@ impl GitCache {
                     continue;
                 }
                 match self.ensure(&mut repo, url, token, &[old_id]) {
-                    Ok(()) => hide.push(old_id),
+                    Ok(did_fetch) => {
+                        fetched |= did_fetch;
+                        hide.push(old_id);
+                    }
                     Err(error) if error.downcast_ref::<ObjectNotServed>().is_some() => {}
                     Err(error) => return Err(error),
                 }
             }
-            list(&repo, new_id, &hide, limit)?
+            (list(&repo, new_id, &hide, limit)?, fetched)
         };
-        self.prune(&path);
+        if fetched {
+            self.maybe_prune(&path);
+        }
         Ok(walk)
     }
 
@@ -292,21 +377,34 @@ impl GitCache {
         let lock = repository_lock(&path);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let repo = gix::open(&path).with_context(|| format!("open {}", path.display()))?;
-        oids.iter()
-            .map(|oid| {
-                let (kind, bytes) = read_checked(&repo, parse_oid(oid)?)?;
-                let kind = match kind {
-                    gix::object::Kind::Commit => ObjectKind::Commit,
-                    gix::object::Kind::Tag => ObjectKind::Tag,
-                    other => bail!("object {oid} is a {other}, not a commit or tag"),
-                };
-                Ok(RawObject {
-                    oid: oid.clone(),
-                    kind,
-                    bytes,
-                })
-            })
-            .collect()
+        read_raw_objects(&repo, oids)
+    }
+
+    /// Reads `oids` from the cache repository for `key`, transparently re-fetching from `url` if
+    /// the cache entry was evicted between [`Self::list_new_objects`] and reading.
+    pub fn read_objects_or_fetch(
+        &self,
+        key: &str,
+        url: &str,
+        token: Option<&str>,
+        oids: &[String],
+    ) -> Result<Vec<RawObject>> {
+        let path = self.path(key)?;
+        let lock = repository_lock(&path);
+        let (objects, fetched) = {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut repo = self.open(&path)?;
+            let parsed = oids
+                .iter()
+                .map(|oid| parse_oid(oid))
+                .collect::<Result<Vec<_>>>()?;
+            let fetched = self.ensure(&mut repo, url, token, &parsed)?;
+            (read_raw_objects(&repo, oids)?, fetched)
+        };
+        if fetched {
+            self.maybe_prune(&path);
+        }
+        Ok(objects)
     }
 
     /// Whether `ancestor` is `head` or one of its ancestors in the repository at `url`.
@@ -321,14 +419,21 @@ impl GitCache {
     ) -> Result<bool> {
         let path = self.path(key)?;
         let lock = repository_lock(&path);
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut repo = self.open(&path)?;
-        let (ancestor, head) = (parse_oid(ancestor)?, parse_oid(head)?);
-        self.ensure(&mut repo, url, token, &[head])?;
-        if ancestor == head {
-            return Ok(true);
+        let (result, fetched) = {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut repo = self.open(&path)?;
+            let (ancestor, head) = (parse_oid(ancestor)?, parse_oid(head)?);
+            let fetched = self.ensure(&mut repo, url, token, &[head])?;
+            if ancestor == head {
+                (true, fetched)
+            } else {
+                (walk_contains(&repo, head, ancestor)?, fetched)
+            }
+        };
+        if fetched {
+            self.maybe_prune(&path);
         }
-        walk_contains(&repo, head, ancestor)
+        Ok(result)
     }
 
     /// Searches the files of `commit` in the repository at `url`: paths containing `query`,
@@ -346,14 +451,16 @@ impl GitCache {
     ) -> Result<SearchResult> {
         let path = self.path(key)?;
         let lock = repository_lock(&path);
-        let result = {
+        let (result, fetched) = {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut repo = self.open(&path)?;
             let id = parse_oid(commit)?;
-            self.ensure(&mut repo, url, token, &[id])?;
-            search_commit(&repo, id, query, limits)?
+            let fetched = self.ensure(&mut repo, url, token, &[id])?;
+            (search_commit(&repo, id, query, limits)?, fetched)
         };
-        self.prune(&path);
+        if fetched {
+            self.maybe_prune(&path);
+        }
         Ok(result)
     }
 
@@ -373,33 +480,37 @@ impl GitCache {
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let path = self.path(key)?;
         let lock = repository_lock(&path);
-        let result = {
+        let (result, fetched) = {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut repo = self.open(&path)?;
             let id = parse_oid(commit)?;
-            self.ensure(&mut repo, url, token, &[id])?;
+            let fetched = self.ensure(&mut repo, url, token, &[id])?;
             let tree = repo.find_commit(id).map_err(chain)?.tree().map_err(chain)?;
-            let entries = tree.traverse().breadthfirst.files().map_err(chain)?;
+            let (entries, truncated) = walk_tree_entries(&repo, &tree, MAX_TREE_ENTRIES, true)?;
+            if truncated {
+                bail!("repository tree exceeds {MAX_TREE_ENTRIES} entries");
+            }
             let mut found = std::collections::BTreeMap::new();
             let mut bytes = 0_u64;
-            for entry in entries {
-                let file = entry.filepath.to_string();
-                if !entry.mode.is_blob() || !wanted(&file) {
+            for (file, _mode, oid) in entries {
+                if !wanted(&file) {
                     continue;
                 }
-                let header = repo.find_header(entry.oid).map_err(chain)?;
-                bytes += header.size();
+                let header = repo.find_header(oid).map_err(chain)?;
+                bytes = bytes.saturating_add(header.size());
                 if found.len() >= max_files || bytes > max_bytes as u64 {
                     bail!("more than {max_files} files or {max_bytes} bytes");
                 }
-                let blob = repo.find_object(entry.oid).map_err(chain)?;
+                let blob = repo.find_object(oid).map_err(chain)?;
                 let text = String::from_utf8(blob.data.clone())
                     .map_err(|_| anyhow!("{file} is not UTF-8"))?;
                 found.insert(file, text);
             }
-            found
+            (found, fetched)
         };
-        self.prune(&path);
+        if fetched {
+            self.maybe_prune(&path);
+        }
         Ok(result)
     }
 
@@ -415,14 +526,14 @@ impl GitCache {
     ) -> Result<HashMap<String, JjCommit>> {
         let path = self.path(key)?;
         let lock = repository_lock(&path);
-        let found = {
+        let (found, fetched) = {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut repo = self.open(&path)?;
             let ids = commits
                 .iter()
                 .map(|oid| parse_oid(oid))
                 .collect::<Result<Vec<_>>>()?;
-            self.ensure(&mut repo, url, token, &ids)?;
+            let fetched = self.ensure(&mut repo, url, token, &ids)?;
             let mut found = HashMap::new();
             for id in ids {
                 let (kind, bytes) = read_checked(&repo, id)?;
@@ -434,9 +545,11 @@ impl GitCache {
                     found.insert(id.to_string(), info);
                 }
             }
-            found
+            (found, fetched)
         };
-        self.prune(&path);
+        if fetched {
+            self.maybe_prune(&path);
+        }
         Ok(found)
     }
 
@@ -451,20 +564,40 @@ impl GitCache {
     ) -> Result<Conflicts> {
         let path = self.path(key)?;
         let lock = repository_lock(&path);
-        let result = {
+        let (result, fetched) = {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut repo = self.open(&path)?;
             let id = parse_oid(commit)?;
-            self.ensure(&mut repo, url, token, &[id])?;
-            jj::conflicts_of(&repo, id)?
+            let fetched = self.ensure(&mut repo, url, token, &[id])?;
+            (jj::conflicts_of(&repo, id)?, fetched)
         };
-        self.prune(&path);
+        if fetched {
+            self.maybe_prune(&path);
+        }
         Ok(result)
+    }
+
+    /// Serialized, throttled LRU prune: runs at most once per [`PRUNE_MIN_INTERVAL`] (or eagerly
+    /// when `max_bytes <= PRUNE_EAGER_MAX_BYTES`) and skips immediately if another prune is
+    /// already running.
+    pub(crate) fn maybe_prune(&self, keep: &Path) {
+        let Ok(mut last_prune) = self.prune_state.try_lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if self.max_bytes > PRUNE_EAGER_MAX_BYTES
+            && let Some(prev) = *last_prune
+            && now.duration_since(prev) < PRUNE_MIN_INTERVAL
+        {
+            return;
+        }
+        *last_prune = Some(now);
+        self.prune_unlocked(keep);
     }
 
     /// Removes least-recently-used cache repositories, other than `keep`, while the cache is
     /// larger than its bound.
-    fn prune(&self, keep: &Path) {
+    fn prune_unlocked(&self, keep: &Path) {
         let mut repos = Vec::new();
         collect_repositories(&self.root, &mut repos);
         let mut sized: Vec<(PathBuf, u64, std::time::SystemTime)> = repos
@@ -490,12 +623,144 @@ impl GitCache {
                 continue;
             }
             let lock = repository_lock(&path);
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(_held) = lock.try_lock() else {
+                // Skip repositories actively in use by another task.
+                continue;
+            };
+            if Arc::strong_count(&lock) > 2 {
+                continue;
+            }
             if std::fs::remove_dir_all(&path).is_ok() {
                 total = total.saturating_sub(size);
+                drop(_held);
+                remove_repository_lock(&path, &lock);
             }
         }
     }
+}
+
+fn read_raw_objects(repo: &gix::Repository, oids: &[String]) -> Result<Vec<RawObject>> {
+    oids.iter()
+        .map(|oid| {
+            let (kind, bytes) = read_checked(repo, parse_oid(oid)?)?;
+            let kind = match kind {
+                gix::object::Kind::Commit => ObjectKind::Commit,
+                gix::object::Kind::Tag => ObjectKind::Tag,
+                other => bail!("object {oid} is a {other}, not a commit or tag"),
+            };
+            Ok(RawObject {
+                oid: oid.clone(),
+                kind,
+                bytes,
+            })
+        })
+        .collect()
+}
+
+/// One tree entry collected by [`walk_tree_entries`]: `(path, mode, oid)`.
+pub(crate) type TreeWalkEntry = (String, gix::objs::tree::EntryMode, gix::ObjectId);
+
+/// Walks a Git tree breadth-first with a strict cap of `max_entries` entries, avoiding unbounded
+/// in-memory materialization on huge trees. Returns `(entries, truncated)`.
+pub(crate) fn walk_tree_entries(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+    max_entries: usize,
+    blobs_only: bool,
+) -> Result<(Vec<TreeWalkEntry>, bool)> {
+    struct CappedVisitor {
+        path_deque: VecDeque<BString>,
+        path: BString,
+        visited: usize,
+        max_entries: usize,
+        blobs_only: bool,
+        truncated: bool,
+        entries: Vec<TreeWalkEntry>,
+    }
+
+    impl gix::traverse::tree::Visit for CappedVisitor {
+        fn pop_back_tracked_path_and_set_current(&mut self) {
+            self.path = self.path_deque.pop_back().unwrap_or_default();
+        }
+
+        fn pop_front_tracked_path_and_set_current(&mut self) {
+            self.path = self.path_deque.pop_front().unwrap_or_default();
+        }
+
+        fn push_back_tracked_path_component(&mut self, component: &BStr) {
+            let mut next = self.path.clone();
+            if !next.is_empty() && !component.is_empty() {
+                next.push(b'/');
+            }
+            next.extend_from_slice(component);
+            self.path_deque.push_back(next);
+        }
+
+        fn push_path_component(&mut self, component: &BStr) {
+            if !self.path.is_empty() && !component.is_empty() {
+                self.path.push(b'/');
+            }
+            self.path.extend_from_slice(component);
+        }
+
+        fn pop_path_component(&mut self) {
+            if let Some(pos) = self.path.iter().rposition(|&b| b == b'/') {
+                self.path.truncate(pos);
+            } else {
+                self.path.clear();
+            }
+        }
+
+        fn visit_tree(
+            &mut self,
+            _entry: &gix::objs::tree::EntryRef<'_>,
+        ) -> gix::traverse::tree::visit::Action {
+            self.visited += 1;
+            if self.visited > self.max_entries {
+                self.truncated = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(true)
+        }
+
+        fn visit_nontree(
+            &mut self,
+            entry: &gix::objs::tree::EntryRef<'_>,
+        ) -> gix::traverse::tree::visit::Action {
+            self.visited += 1;
+            if self.visited > self.max_entries {
+                self.truncated = true;
+                return ControlFlow::Break(());
+            }
+            if !self.blobs_only || entry.mode.is_blob() {
+                self.entries
+                    .push((self.path.to_string(), entry.mode, entry.oid.to_owned()));
+            }
+            ControlFlow::Continue(true)
+        }
+    }
+
+    let mut visitor = CappedVisitor {
+        path_deque: VecDeque::new(),
+        path: BString::default(),
+        visited: 0,
+        max_entries,
+        blobs_only,
+        truncated: false,
+        entries: Vec::new(),
+    };
+    let mut state = gix::traverse::tree::breadthfirst::State::default();
+    let res = gix::traverse::tree::breadthfirst(
+        gix::objs::TreeRefIter::from_bytes(&tree.data, tree.id.kind()),
+        &mut state,
+        &repo.objects,
+        &mut visitor,
+    );
+    if visitor.truncated {
+        return Ok((visitor.entries, true));
+    }
+    res.map_err(chain)?;
+    Ok((visitor.entries, false))
 }
 
 /// The URL without credentials, for error messages.
@@ -656,7 +921,7 @@ fn list(
     Ok(walk)
 }
 
-/// Whether `target` is reachable from `head`.
+/// Whether `target` is reachable from `head`, bounded by [`MAX_ANCESTOR_WALK`] commits.
 fn walk_contains(
     repo: &gix::Repository,
     head: gix::ObjectId,
@@ -666,7 +931,10 @@ fn walk_contains(
         .rev_walk([head])
         .all()
         .map_err(|error| anyhow!("walk from {head}: {error}"))?;
-    for info in commits {
+    for (seen, info) in commits.enumerate() {
+        if seen >= MAX_ANCESTOR_WALK {
+            bail!("ancestor walk from {head} exceeded {MAX_ANCESTOR_WALK} commits");
+        }
         let info = info.map_err(|error| anyhow!("walk from {head}: {error}"))?;
         if info.id == target {
             return Ok(true);
@@ -852,6 +1120,9 @@ impl MemoryObjects {
             if oid == ancestor {
                 return Ok(true);
             }
+            if seen.len() >= MAX_ANCESTOR_WALK {
+                bail!("ancestor walk from {head} exceeded {MAX_ANCESTOR_WALK} commits");
+            }
             if seen.insert(oid.clone()) {
                 stack.extend(self.parents(&oid));
             }
@@ -927,19 +1198,16 @@ fn search_commit(
     limits: &SearchLimits,
 ) -> Result<SearchResult> {
     let tree = repo.find_commit(id).map_err(chain)?.tree().map_err(chain)?;
-    let mut entries: Vec<(String, gix::ObjectId)> = tree
-        .traverse()
-        .breadthfirst
-        .files()
-        .map_err(chain)?
+    let (raw_entries, tree_truncated) = walk_tree_entries(repo, &tree, MAX_TREE_ENTRIES, true)?;
+    let mut entries: Vec<(String, gix::ObjectId)> = raw_entries
         .into_iter()
-        .filter(|entry| entry.mode.is_blob())
-        .map(|entry| (entry.filepath.to_string(), entry.oid))
+        .map(|(path, _mode, oid)| (path, oid))
         .collect();
     entries.sort();
     let mut result = SearchResult {
         sha: id.to_string(),
         files: entries.len(),
+        truncated: tree_truncated,
         ..SearchResult::default()
     };
     let fold = !query.chars().any(char::is_uppercase);

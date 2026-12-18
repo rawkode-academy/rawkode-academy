@@ -230,7 +230,8 @@ where
     let scope = target.scope().to_owned();
 
     let pool = ctx.inner().client_pool_name().map(str::to_owned);
-    let mut changes = Vec::new();
+    let project_name = target.project.as_ref().map(|p| p.name.clone());
+    let mut summary = Vec::new();
     let mut wanted = wanted;
     for extension_id in install_order(&packages) {
         let Some(want) = wanted.remove(&extension_id) else {
@@ -274,29 +275,50 @@ where
                 project: scope.clone(),
             })
             .await?;
-        ctx.sql()
-            .execute(
+        // Persist the installation row and its `extension.<change>` event atomically in one
+        // transaction so a failure on a subsequent extension never loses this event.
+        let (scope_tx, ext_tx, inst_tx, ver_tx, dig_tx, cfg_tx, src_tx, sha_tx, proj_tx) = (
+            scope.clone(),
+            extension_id.clone(),
+            installation_id.clone(),
+            package.version.clone(),
+            package.digest.clone(),
+            config,
+            source.to_owned(),
+            sha.to_owned(),
+            project_name.clone(),
+        );
+        crate::sql::run_tx(ctx.sql(), "install_extension", move |tx| async move {
+            tx.execute(
                 "INSERT INTO installations
                  (project, extension_id, installation_id, version, digest, config, enabled)
                  VALUES (?, ?, ?, ?, ?, ?, 1)
                  ON CONFLICT (project, extension_id) DO UPDATE SET version = excluded.version,
                    digest = excluded.digest, config = excluded.config, enabled = 1",
                 Some(vec![
-                    param_text(scope.as_str()),
-                    param_text(extension_id.as_str()),
-                    param_text(installation_id.as_str()),
-                    param_text(package.version.as_str()),
-                    param_text(package.digest.as_str()),
-                    param_text(config.as_str()),
+                    param_text(scope_tx.as_str()),
+                    param_text(ext_tx.as_str()),
+                    param_text(inst_tx.as_str()),
+                    param_text(ver_tx.as_str()),
+                    param_text(dig_tx.as_str()),
+                    param_text(cfg_tx.as_str()),
                 ]),
             )
             .await?;
-        changes.push((
-            change,
-            extension_id,
-            installation_id,
-            package.version.clone(),
-        ));
+            let mut data = json!({
+                "extension_id": ext_tx,
+                "installation_id": inst_tx,
+                "version": ver_tx,
+                "sha": sha_tx,
+            });
+            if let Some(project) = &proj_tx {
+                data["project"] = json!(project);
+            }
+            append(&tx, &src_tx, &format!("extension.{change}"), data).await?;
+            Ok(())
+        })
+        .await?;
+        summary.push(json!({ "extension_id": extension_id, "change": change }));
     }
 
     for row in enabled_rows(ctx, Some(&scope)).await? {
@@ -320,21 +342,38 @@ where
                 project: scope.clone(),
             })
             .await?;
-        ctx.sql()
-            .execute(
+        let (scope_tx, ext_tx, inst_tx, ver_tx, src_tx, sha_tx, proj_tx) = (
+            scope.clone(),
+            row.info.extension_id.clone(),
+            row.info.installation_id.clone(),
+            row.info.version.clone(),
+            source.to_owned(),
+            sha.to_owned(),
+            project_name.clone(),
+        );
+        crate::sql::run_tx(ctx.sql(), "uninstall_extension", move |tx| async move {
+            tx.execute(
                 "UPDATE installations SET enabled = 0 WHERE project = ? AND extension_id = ?",
                 Some(vec![
-                    param_text(scope.as_str()),
-                    param_text(row.info.extension_id.as_str()),
+                    param_text(scope_tx.as_str()),
+                    param_text(ext_tx.as_str()),
                 ]),
             )
             .await?;
-        changes.push((
-            "uninstalled",
-            row.info.extension_id,
-            row.info.installation_id,
-            row.info.version,
-        ));
+            let mut data = json!({
+                "extension_id": ext_tx,
+                "installation_id": inst_tx,
+                "version": ver_tx,
+                "sha": sha_tx,
+            });
+            if let Some(project) = &proj_tx {
+                data["project"] = json!(project);
+            }
+            append(&tx, &src_tx, "extension.uninstalled", data).await?;
+            Ok(())
+        })
+        .await?;
+        summary.push(json!({ "extension_id": row.info.extension_id, "change": "uninstalled" }));
     }
 
     let source = source.to_owned();
@@ -344,7 +383,7 @@ where
     let mirrors = serde_json::to_string(mirrors)?;
     // A project's configuration has no signing rule and is not the repository's applied one.
     let repository = target.project.is_none();
-    let project = target.project.as_ref().map(|p| p.name.clone());
+    let project = project_name;
     ctx.sql()
         .transaction(
             move |tx| async move {
@@ -388,20 +427,6 @@ where
                         Some(vec![param_text(sha.as_str())]),
                     )
                     .await?;
-                }
-                let mut summary = Vec::new();
-                for (change, extension_id, installation_id, version) in changes {
-                    let mut data = json!({
-                        "extension_id": extension_id,
-                        "installation_id": installation_id,
-                        "version": version,
-                        "sha": sha,
-                    });
-                    if let Some(project) = &project {
-                        data["project"] = json!(project);
-                    }
-                    append(&tx, &source, &format!("extension.{change}"), data).await?;
-                    summary.push(json!({ "extension_id": extension_id, "change": change }));
                 }
                 let mut data = json!({ "sha": sha, "changes": summary });
                 if let Some(project) = &project {

@@ -116,11 +116,9 @@ pub struct NodeInfo {
 }
 
 impl NodeInfo {
-    /// The node's own slug.
-    pub fn slug(&self) -> &Slug {
-        self.path
-            .slug()
-            .expect("a child's path has at least one segment")
+    /// The node's own slug, or `None` if `path` is empty (root).
+    pub fn slug(&self) -> Option<&Slug> {
+        self.path.slug()
     }
 }
 
@@ -592,10 +590,13 @@ impl Group {
         ctx.sql()
             .transaction(
                 move |tx| async move {
+                    let slug = event
+                        .slug()
+                        .ok_or_else(|| anyhow::anyhow!("child path {} has no slug", event.path))?;
                     let marked = tx
                         .execute(
                             "UPDATE children SET ready = 1 WHERE slug = ? AND ready = 0",
-                            Some(vec![param_text(event.slug().as_str())]),
+                            Some(vec![param_text(slug.as_str())]),
                         )
                         .await?;
                     if marked.changes == 1 {
@@ -1046,9 +1047,11 @@ impl Handler<DeleteChild> for Group {
         let (info, ready) = (row.info, row.ready);
         let client = ctx.client()?;
         // What the child holds goes first, so a failure leaves it listed and a retry resumes.
+        // Use `get_typed` rather than `get_or_create_typed` so deleting a stale or already
+        // destroyed child never resurrects its actor.
         match info.kind {
             NodeKind::Group => {
-                let closed = group_handle(&client, &info.id, info.pool.clone())?
+                let closed = crate::clients::existing_group_handle(&client, &info.id)?
                     .send(CloseGroup {})
                     .await?;
                 if !closed {
@@ -1056,7 +1059,7 @@ impl Handler<DeleteChild> for Group {
                 }
             }
             NodeKind::Repo => {
-                repo_handle(&client, &info.id, info.pool.clone())?
+                crate::clients::existing_repo_handle(&client, &info.id)?
                     .send(DeleteRepo {
                         git_location: info.git_location.clone(),
                     })
@@ -1082,11 +1085,14 @@ impl Handler<DeleteChild> for Group {
             .sql()
             .transaction(
                 move |tx| async move {
+                    let slug = event
+                        .slug()
+                        .ok_or_else(|| anyhow::anyhow!("child path {} has no slug", event.path))?;
                     let removed = tx
                         .execute(
                             "DELETE FROM children WHERE slug = ? AND id = ?",
                             Some(vec![
-                                param_text(event.slug().as_str()),
+                                param_text(slug.as_str()),
                                 param_text(event.id.as_str()),
                             ]),
                         )

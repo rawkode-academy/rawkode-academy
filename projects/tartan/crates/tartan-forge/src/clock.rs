@@ -9,6 +9,123 @@
 //! [`Services::clock`]: crate::Services::clock
 
 use std::fmt::Debug;
+use std::time::Duration;
+
+/// Parameters for exponential backoff with jitter and a circuit-breaker cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetryPolicy {
+    /// Delay after the first consecutive failure.
+    pub(crate) initial: Duration,
+    /// Upper bound on the base delay before jitter.
+    pub(crate) max_interval: Duration,
+    /// Maximum consecutive failures before the circuit breaker trips and stops retrying.
+    /// `None` means retry indefinitely (still capped at `max_interval`).
+    pub(crate) max_consecutive_failures: Option<u32>,
+    /// Symmetric jitter percentage in `0..=50` (e.g., `25` means ±25%).
+    pub(crate) jitter_pct: u32,
+}
+
+impl RetryPolicy {
+    /// Policy shared by event outbox delivery and open-issue rollup retries.
+    pub(crate) const fn delivery() -> Self {
+        Self {
+            initial: Duration::from_secs(5),
+            max_interval: Duration::from_secs(300),
+            max_consecutive_failures: Some(12),
+            jitter_pct: 25,
+        }
+    }
+
+    /// Policy used by repository configuration reconciliation retries (~2 minutes total).
+    pub(crate) const fn reconcile() -> Self {
+        Self {
+            initial: Duration::from_secs(1),
+            max_interval: Duration::from_secs(64),
+            max_consecutive_failures: Some(7),
+            jitter_pct: 25,
+        }
+    }
+
+    /// Computes the retry delay for a 1-indexed consecutive failure count (`1` = first failure).
+    /// Returns `None` once the circuit breaker threshold is exceeded.
+    pub(crate) fn delay_for_failure(&self, consecutive_failures: u32) -> Option<Duration> {
+        self.delay_for_failure_with_unit(consecutive_failures, random_unit_f64())
+    }
+
+    /// Deterministic variant of [`Self::delay_for_failure`] where `unit` is in `[0.0, 1.0)`.
+    pub(crate) fn delay_for_failure_with_unit(
+        &self,
+        consecutive_failures: u32,
+        unit: f64,
+    ) -> Option<Duration> {
+        if consecutive_failures == 0 {
+            return Some(self.initial);
+        }
+        if let Some(max) = self.max_consecutive_failures
+            && consecutive_failures > max
+        {
+            return None;
+        }
+        let shift = consecutive_failures.saturating_sub(1).min(30);
+        let multiplier = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let base = self
+            .initial
+            .saturating_mul(multiplier)
+            .min(self.max_interval);
+        let pct = self.jitter_pct.min(50) as f64 / 100.0;
+        if pct <= 0.0 {
+            return Some(base);
+        }
+        let clamped_unit = unit.clamp(0.0, 1.0);
+        // Map [0.0, 1.0] -> [1.0 - pct, 1.0 + pct].
+        let factor = (1.0 - pct) + (2.0 * pct * clamped_unit);
+        let jittered_ms = ((base.as_millis() as f64) * factor).round().max(1.0) as u64;
+        Some(Duration::from_millis(jittered_ms))
+    }
+}
+
+/// Per-source stateful exponential backoff tracker with circuit breaker.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RetryBackoff {
+    policy: RetryPolicy,
+    consecutive_failures: u32,
+}
+
+impl RetryBackoff {
+    /// Creates a new tracker governed by `policy`.
+    pub(crate) const fn new(policy: RetryPolicy) -> Self {
+        Self {
+            policy,
+            consecutive_failures: 0,
+        }
+    }
+
+    /// Records a failure and returns the next retry delay, or `None` if the circuit breaker
+    /// tripped.
+    pub(crate) fn record_failure(&mut self) -> Option<Duration> {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.policy.delay_for_failure(self.consecutive_failures)
+    }
+
+    /// Resets the consecutive failure count after a successful attempt.
+    pub(crate) fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    /// How many consecutive failures have been recorded since the last success.
+    pub(crate) const fn failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
+fn random_unit_f64() -> f64 {
+    let mut buf = [0_u8; 8];
+    if getrandom::fill(&mut buf).is_err() {
+        return 0.5;
+    }
+    let val = u64::from_le_bytes(buf) >> 11;
+    (val as f64) / ((1_u64 << 53) as f64)
+}
 
 /// A source of the current time.
 pub trait Clock: Send + Sync + Debug {
@@ -101,5 +218,65 @@ mod tests {
         let at = real_time_ms(&clock, due);
         let expected = system_now_ms() + HOUR_MS;
         assert!((at - expected).abs() < 1000, "{at} is not an hour from now");
+    }
+
+    #[test]
+    fn retry_policy_grows_exponentially_caps_and_trips_circuit_breaker() {
+        let policy = RetryPolicy {
+            initial: Duration::from_secs(1),
+            max_interval: Duration::from_secs(16),
+            max_consecutive_failures: Some(6),
+            jitter_pct: 25,
+        };
+        // Midpoint unit=0.5 produces exact base delay.
+        assert_eq!(
+            policy.delay_for_failure_with_unit(1, 0.5),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            policy.delay_for_failure_with_unit(2, 0.5),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            policy.delay_for_failure_with_unit(3, 0.5),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            policy.delay_for_failure_with_unit(5, 0.5),
+            Some(Duration::from_secs(16))
+        );
+        // Capped at max_interval.
+        assert_eq!(
+            policy.delay_for_failure_with_unit(6, 0.5),
+            Some(Duration::from_secs(16))
+        );
+        // Circuit breaker trips past max_consecutive_failures.
+        assert_eq!(policy.delay_for_failure_with_unit(7, 0.5), None);
+        // Jitter bounds: ±25% around 4s = [3s, 5s].
+        assert_eq!(
+            policy.delay_for_failure_with_unit(3, 0.0),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            policy.delay_for_failure_with_unit(3, 1.0),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn retry_backoff_resets_on_success() {
+        let mut backoff = RetryBackoff::new(RetryPolicy {
+            initial: Duration::from_secs(2),
+            max_interval: Duration::from_secs(8),
+            max_consecutive_failures: Some(2),
+            jitter_pct: 0,
+        });
+        assert_eq!(backoff.record_failure(), Some(Duration::from_secs(2)));
+        assert_eq!(backoff.record_failure(), Some(Duration::from_secs(4)));
+        assert_eq!(backoff.record_failure(), None);
+        assert_eq!(backoff.failures(), 3);
+        backoff.record_success();
+        assert_eq!(backoff.failures(), 0);
+        assert_eq!(backoff.record_failure(), Some(Duration::from_secs(2)));
     }
 }

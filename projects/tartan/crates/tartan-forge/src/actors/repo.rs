@@ -288,6 +288,7 @@ crate::actors::action_set!(
         ProofReferenced,
         VerifySchedules,
         ChangeRevisions,
+        ReconcileConfig,
         DeleteRepo,
         Destroy,
     ]
@@ -654,10 +655,11 @@ impl Handler<RecordRefEvents> for Repo {
                 .is_some_and(|s| s.ci_config.is_some() || s.ci_runner.name() != "disabled")
             {
                 let repo_id = self.id.clone();
+                let pool = ctx.inner().client_pool_name().map(str::to_owned);
                 let wake_ctx = ctx.clone();
                 ctx.wait_until(async move {
                     if let Ok(client) = wake_ctx.client()
-                        && let Ok(handle) = crate::ci_ledger_handle(&client, &repo_id, None)
+                        && let Ok(handle) = crate::ci_ledger_handle(&client, &repo_id, pool)
                         && let Err(error) = handle.send(crate::WakeFromRepo {}).await
                     {
                         tracing::warn!(
@@ -737,6 +739,13 @@ impl Handler<DeleteRepo> for Repo {
             )
             .await;
         }
+        // Destroy any existing CiLedger actor for this repository without resurrecting one.
+        destroy_quietly(
+            crate::clients::existing_ci_ledger_handle(&client, &self.id),
+            "ci_ledger",
+            &self.id,
+        )
+        .await;
         let location = match action.git_location {
             Some(location) => Some(location),
             None => self.node(&ctx).await.ok().map(|node| node.git_location()),
@@ -805,7 +814,10 @@ impl Repo {
             .sql()
             .query("SELECT private FROM repo_visibility", None)
             .await?;
-        Ok(crate::sql::integer(&current.rows[0], 0)? != 0)
+        match current.rows.first() {
+            Some(row) => Ok(crate::sql::integer(row, 0)? != 0),
+            None => Ok(private),
+        }
     }
 }
 
@@ -865,38 +877,74 @@ pub(crate) enum Reconciled {
     Later(String),
 }
 
-/// The wait before trying a configuration again; it doubles up to [`RETRY_LAST_DELAY`], about
-/// two minutes in all. After that the configuration stays unapplied until the actor starts
-/// again or `main` moves.
-const RETRY_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-const RETRY_LAST_DELAY: std::time::Duration = std::time::Duration::from_secs(64);
+/// Scheduled action to retry repository configuration reconciliation with exponential backoff
+/// instead of pinning a background `tokio::time::sleep` loop in memory.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ReconcileConfig {
+    /// 1-indexed retry attempt number (0 for an initial run).
+    #[serde(default)]
+    pub attempt: u32,
+}
+
+impl Action for ReconcileConfig {
+    type Output = ();
+
+    const NAME: &'static str = "reconcileConfig";
+}
 
 impl Repo {
-    /// Applies the latest recorded `main` in the background, trying again with a growing delay
-    /// while it fails for a reason that may pass.
+    /// Applies the latest recorded `main` in the background, scheduling retries via Rivet's
+    /// durable scheduler with exponential backoff and jitter when transient failures occur.
     pub(crate) fn reconcile_later(self: &Arc<Self>, ctx: &Ctx<Self>) {
         let repo = Arc::clone(self);
         let ctx = ctx.clone();
         ctx.clone().wait_until(async move {
-            let mut delay = RETRY_FIRST_DELAY;
-            loop {
-                let last = delay > RETRY_LAST_DELAY;
-                let reason = match repo.reconcile(&ctx, last).await {
-                    Ok(Reconciled::Done) => return,
-                    Ok(Reconciled::Later(reason)) => reason,
-                    Err(error) => format!("{error:#}"),
-                };
-                if delay > RETRY_LAST_DELAY {
-                    tracing::warn!(repo = %repo.id, %reason,
-                        "could not apply the repository's configuration; it stays unapplied");
-                    return;
-                }
-                tracing::info!(repo = %repo.id, %reason, ?delay,
-                    "could not apply the repository's configuration yet; trying again");
-                tokio::time::sleep(delay).await;
-                delay *= 2;
-            }
+            repo.run_reconcile_attempt(&ctx, 0).await;
         });
+    }
+
+    async fn run_reconcile_attempt(&self, ctx: &Ctx<Self>, attempt: u32) {
+        let next_attempt = attempt.saturating_add(1);
+        let next_delay = crate::clock::RetryPolicy::reconcile().delay_for_failure(next_attempt);
+        let last = next_delay.is_none();
+        let reason = match self.reconcile(ctx, last).await {
+            Ok(Reconciled::Done) => return,
+            Ok(Reconciled::Later(reason)) => reason,
+            Err(error) => format!("{error:#}"),
+        };
+        let Some(delay) = next_delay else {
+            tracing::warn!(
+                repo = %self.id,
+                %reason,
+                attempt,
+                "could not apply the repository's configuration; circuit breaker reached, it stays unapplied"
+            );
+            return;
+        };
+        tracing::info!(
+            repo = %self.id,
+            %reason,
+            attempt = next_attempt,
+            ?delay,
+            "could not apply the repository's configuration yet; scheduling retry"
+        );
+        let scheduled = match rivetkit::action::encode_positional(&ReconcileConfig {
+            attempt: next_attempt,
+        }) {
+            Ok(args) => {
+                ctx.schedule()
+                    .after(delay, ReconcileConfig::NAME, &args)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = scheduled {
+            tracing::error!(
+                repo = %self.id,
+                %error,
+                "could not schedule repository configuration reconciliation retry"
+            );
+        }
     }
 
     /// Applies the configuration at the latest recorded `main`, unless it is applied already.
@@ -1085,6 +1133,13 @@ impl Repo {
                 }
             }
         });
+    }
+}
+
+impl Handler<ReconcileConfig> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReconcileConfig) -> Result<()> {
+        self.run_reconcile_attempt(&ctx, action.attempt).await;
+        Ok(())
     }
 }
 

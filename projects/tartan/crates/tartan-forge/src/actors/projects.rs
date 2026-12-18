@@ -544,6 +544,13 @@ impl Repo {
             .await?;
         }
         let summary = report(&problems);
+        // Never cache the input digest when problems occurred, so retries or subsequent pushes
+        // re-evaluate instead of short-circuiting on a partial/failed discovery result.
+        let cached_digest = if problems.is_empty() {
+            digest
+        } else {
+            String::new()
+        };
         let source = self.source();
         let checked = sha.to_owned();
         // Emit a completion event even if a display name was the only change.
@@ -562,7 +569,7 @@ impl Repo {
                  ON CONFLICT (id) DO UPDATE SET digest = excluded.digest, sha = excluded.sha,
                     checked_sha = excluded.checked_sha, report = excluded.report",
                         Some(vec![
-                            param_text(digest.as_str()),
+                            param_text(cached_digest.as_str()),
                             param_text(checked.as_str()),
                             param_text(checked.as_str()),
                             param_text(summary.to_string()),

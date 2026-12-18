@@ -27,6 +27,8 @@ use crate::sql::{
 
 /// The most repository entries one token may list.
 const MAX_REPOS: usize = 100;
+/// Maximum tokens returned by [`ListTokens`] / [`AdminListTokens`].
+const LIST_TOKENS_LIMIT: i64 = 500;
 
 /// Who revoked a token through the operator path.
 const OPERATOR: &str = "operator";
@@ -274,9 +276,9 @@ impl Identity {
             .query(
                 &format!(
                     "SELECT {TOKEN_COLUMNS} FROM tokens WHERE account = ?
-                     ORDER BY created_at DESC, id DESC"
+                     ORDER BY created_at DESC, id DESC LIMIT ?"
                 ),
-                Some(vec![param_text(account)]),
+                Some(vec![param_text(account), param_integer(LIST_TOKENS_LIMIT)]),
             )
             .await?;
         result.rows.iter().map(|row| token_from_row(row)).collect()

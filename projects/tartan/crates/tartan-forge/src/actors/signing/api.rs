@@ -608,29 +608,46 @@ impl Handler<RecheckSignature> for Repo {
                 return Ok(RecheckOutcome::NotFound);
             }
         }
-        // The closure over `update_objects`: every object those updates list, and every update
-        // that lists one of them.
+        // Frontier BFS closure over `update_objects`: each update and each object is queried at
+        // most once, avoiding quadratic re-scanning of previously visited nodes.
         let mut objects: BTreeSet<String> = BTreeSet::new();
-        loop {
-            let mut added = false;
-            for (seq, ref_name) in updates.clone() {
+        let mut pending_updates: Vec<(i64, String)> = updates.iter().cloned().collect();
+        while !pending_updates.is_empty() {
+            let mut new_objects: BTreeSet<String> = BTreeSet::new();
+            let batch = std::mem::take(&mut pending_updates);
+            for chunk in batch.chunks(200) {
+                let tuple_marks = (0..chunk.len())
+                    .map(|_| "(?, ?)")
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut params = Vec::with_capacity(chunk.len() * 2);
+                for (seq, ref_name) in chunk {
+                    params.push(param_integer(*seq));
+                    params.push(param_text(ref_name.as_str()));
+                }
                 let listed = ctx
                     .sql()
                     .query(
-                        "SELECT oid FROM update_objects WHERE seq = ? AND ref_name = ?",
-                        Some(vec![param_integer(seq), param_text(ref_name.as_str())]),
+                        &format!(
+                            "SELECT oid FROM update_objects
+                             WHERE (seq, ref_name) IN (VALUES {tuple_marks})"
+                        ),
+                        Some(params),
                     )
                     .await?;
                 for row in &listed.rows {
-                    added |= objects.insert(text(row, 0)?);
+                    let oid = text(row, 0)?;
+                    if objects.insert(oid.clone()) {
+                        new_objects.insert(oid);
+                    }
                 }
             }
-            let more = updates_listing(&ctx, &objects).await?;
-            for update in more {
-                added |= updates.insert(update);
-            }
-            if !added {
-                break;
+            if !new_objects.is_empty() {
+                for update in updates_listing(&ctx, &new_objects).await? {
+                    if updates.insert(update.clone()) {
+                        pending_updates.push(update);
+                    }
+                }
             }
         }
         let head = self.head_update(&ctx).await?;

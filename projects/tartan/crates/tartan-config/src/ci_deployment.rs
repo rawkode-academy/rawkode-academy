@@ -353,7 +353,7 @@ fn parse_namespace_backend(
     )?;
     let egress_allowlist = match fields.remove("egress_allowlist") {
         None => Vec::new(),
-        Some(value) => parse_string_list(&format!("{prefix}.egress_allowlist"), value)?,
+        Some(value) => parse_egress_allowlist(&format!("{prefix}.egress_allowlist"), value)?,
     };
     let auth = parse_namespace_auth(
         &format!("{prefix}.auth"),
@@ -518,6 +518,12 @@ pub(crate) fn parse_oidc_provider(
                     value,
                 )?),
             };
+            if method == OidcHttpMethod::Get && audience_field.is_some() {
+                return Err(DeploymentError::Invalid(format!(
+                    "{prefix}.audience_field is only valid when method is \"POST\" \
+                     (use audience_param for GET requests)"
+                )));
+            }
             let response_field = match fields.remove("response_field") {
                 None => None,
                 Some(value) => Some(parse_non_empty_token(
@@ -674,6 +680,83 @@ fn parse_path(path: &str, value: Value, require_absolute: bool) -> Result<String
     Ok(text)
 }
 
+fn parse_egress_allowlist(path: &str, value: Value) -> Result<Vec<String>, DeploymentError> {
+    let entries = parse_string_list(path, value)?;
+    for (index, entry) in entries.iter().enumerate() {
+        if !valid_egress_target(entry) {
+            return Err(DeploymentError::Invalid(format!(
+                "{path}[{index}]: {entry:?} is not a valid egress host[:port] \
+                 (expected hostname, *.domain, IPv4 or [IPv6] with optional port 1..=65535)"
+            )));
+        }
+    }
+    Ok(entries)
+}
+
+fn valid_egress_target(entry: &str) -> bool {
+    if entry.is_empty()
+        || entry.contains("://")
+        || entry.contains(['/', '?', '#', '@', '\\'])
+        || entry.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = entry.strip_prefix('[') {
+        let Some((ip, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let port = match after {
+            "" => None,
+            p if p.starts_with(':') => Some(&p[1..]),
+            _ => return false,
+        };
+        return port.is_none_or(valid_port_str);
+    } else if let Some((host, port)) = entry.rsplit_once(':') {
+        // Reject bare unbracketed IPv6 or extra colons.
+        if host.contains(':') {
+            return false;
+        }
+        (host, Some(port))
+    } else {
+        (entry, None)
+    };
+    if let Some(port) = port
+        && !valid_port_str(port)
+    {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let host = host.strip_prefix("*.").unwrap_or(host);
+    valid_hostname(host)
+}
+
+fn valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+pub(crate) fn valid_port_str(port: &str) -> bool {
+    !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
 fn parse_string_list(path: &str, value: Value) -> Result<Vec<String>, DeploymentError> {
     let Value::Array(items) = value else {
         return Err(DeploymentError::Invalid(format!(
@@ -725,7 +808,14 @@ pub(crate) fn parse_https_url(
         )));
     }
     let host = match authority.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host,
+        Some((host, port)) if !host.is_empty() && !authority.ends_with(']') => {
+            if !valid_port_str(port) {
+                return Err(DeploymentError::Invalid(format!(
+                    "{path} {url:?} has an invalid port (must be 1..=65535)"
+                )));
+            }
+            host
+        }
         _ => authority,
     };
     let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");

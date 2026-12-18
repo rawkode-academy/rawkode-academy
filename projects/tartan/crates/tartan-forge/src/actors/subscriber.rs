@@ -11,8 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::Envelope;
 use crate::actors::apply_schema;
-use crate::event_log::READ_LIMIT;
+use crate::event_log::{READ_BYTES, READ_LIMIT};
 use crate::sql::{integer, param_integer, param_text, text};
+
+/// Maximum retained received event rows per subscriber before oldest rows are pruned.
+const MAX_RECEIVED: i64 = 100_000;
 
 /// The subscriber actor.
 #[derive(Debug)]
@@ -131,6 +134,7 @@ impl Handler<Deliver> for Subscriber {
                         tracing::warn!(source = %action.source, cursor, after = action.after,
                             "events between the subscriber's cursor and this delivery are missing");
                     }
+                    let mut inserted_any = false;
                     for event in action.events.iter().filter(|event| event.seq > cursor) {
                         tx.execute(
                             "INSERT OR IGNORE INTO received (source, seq, id, type, at_ms, data)
@@ -145,6 +149,7 @@ impl Handler<Deliver> for Subscriber {
                             ]),
                         )
                         .await?;
+                        inserted_any = true;
                     }
                     tx.execute(
                         "INSERT INTO cursors (source, seq) VALUES (?, ?)
@@ -155,6 +160,15 @@ impl Handler<Deliver> for Subscriber {
                         ]),
                     )
                     .await?;
+                    if inserted_any {
+                        tx.execute(
+                            "DELETE FROM received WHERE n <= (
+                                 SELECT n FROM received ORDER BY n DESC LIMIT 1 OFFSET ?
+                             )",
+                            Some(vec![param_integer(MAX_RECEIVED)]),
+                        )
+                        .await?;
+                    }
                     Ok(())
                 },
                 SqliteTransactionOptions {
@@ -215,22 +229,66 @@ impl Handler<Received> for Subscriber {
                 ]),
             )
             .await?;
-        result
-            .rows
-            .iter()
-            .map(|row| {
-                Ok(ReceivedEvent {
-                    position: u64::try_from(integer(row, 0)?)?,
-                    event: Envelope {
-                        source: text(row, 1)?,
-                        seq: u64::try_from(integer(row, 2)?)?,
-                        id: text(row, 3)?,
-                        kind: text(row, 4)?,
-                        at_ms: integer(row, 5)?,
-                        data: serde_json::from_str(&text(row, 6)?)?,
-                    },
-                })
-            })
-            .collect()
+        decode_received_capped(&result.rows)
+    }
+}
+
+fn decode_received_capped(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ReceivedEvent>> {
+    let mut events = Vec::new();
+    let mut bytes = 0_usize;
+    for row in rows {
+        let source = text(row, 1)?;
+        let id = text(row, 3)?;
+        let kind = text(row, 4)?;
+        let data = text(row, 6)?;
+        bytes = bytes.saturating_add(source.len() + id.len() + kind.len() + data.len());
+        if bytes > READ_BYTES && !events.is_empty() {
+            break;
+        }
+        events.push(ReceivedEvent {
+            position: u64::try_from(integer(row, 0)?)?,
+            event: Envelope {
+                source,
+                seq: u64::try_from(integer(row, 2)?)?,
+                id,
+                kind,
+                at_ms: integer(row, 5)?,
+                data: serde_json::from_str(&data)?,
+            },
+        });
+    }
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use rivetkit::ColumnValue;
+
+    use super::{READ_BYTES, decode_received_capped};
+
+    fn row(n: i64, pad_bytes: usize) -> Vec<ColumnValue> {
+        vec![
+            ColumnValue::Integer(n),
+            ColumnValue::Text("repo:r".to_owned()),
+            ColumnValue::Integer(n),
+            ColumnValue::Text(format!("e{n}")),
+            ColumnValue::Text("ref.updated".to_owned()),
+            ColumnValue::Integer(0),
+            ColumnValue::Text(serde_json::json!({ "pad": "x".repeat(pad_bytes) }).to_string()),
+        ]
+    }
+
+    #[test]
+    fn received_enforces_read_bytes_budget_while_returning_at_least_one() {
+        let rows: Vec<_> = (1..=10).map(|n| row(n, READ_BYTES / 4)).collect();
+        let read = decode_received_capped(&rows).expect("decode");
+        assert_eq!(
+            read.iter().map(|e| e.position).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+
+        let huge = vec![row(1, READ_BYTES * 2), row(2, 10)];
+        let one = decode_received_capped(&huge).expect("decode huge");
+        assert_eq!(one.iter().map(|e| e.position).collect::<Vec<_>>(), [1]);
     }
 }
