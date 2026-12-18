@@ -1,0 +1,1070 @@
+//! Images in the forge's OCI registry: content pushed under a repository's path, so a
+//! repository's CI can push the images it builds to the forge that hosts its code.
+//!
+//! An image's name is a repository's path, optionally followed by sub-names: `acme/api` and
+//! `acme/api/worker` both belong to the repository `acme/api`. Pulling needs the rights a Git
+//! fetch of the repository needs, pushing the rights a Git push needs, checked with the same
+//! credentials ([`crate::git_proxy::tartan_person`]): a Tartan access token, CLI session or
+//! MCP Git token, sent as the Basic password (`docker login -u <anything> --password-stdin`) or
+//! as a bearer. A public repository's images can be pulled with no credential.
+//!
+//! Blobs are stored once by digest in the object store, whichever image they were pushed to;
+//! the repository's actor records which blobs, manifests and tags each of its images holds,
+//! and an image serves only what it holds. A blob another image holds is mounted with
+//! `POST …/blobs/uploads/?mount=<digest>&from=<name>` when the caller may pull `<name>`.
+//!
+//! Upload sessions live in this gateway's memory: a restart forgets them and clients start the
+//! upload again. A small upload is buffered; past [`BUFFER_MAX`] it streams to the object store
+//! as a multipart upload under `registry/uploads/<id>` and is copied to its digest's path when
+//! it completes. Either way the gateway hashes as it goes and never holds a large blob.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
+use sha2::{Digest, Sha256};
+use tartan_forge::{
+    ListOciTags, NodeInfo, NodeKind, NodePath, OciBlobQuery, PutOciManifest, PutOciManifestReply,
+    RecordOciBlob, ResolveOciManifest, repo_handle,
+};
+
+use crate::gateway::GatewayState;
+use crate::git_proxy::Refusal;
+use crate::registry::{
+    DIGEST, DIGEST_HEADER, MANIFEST_TYPES, RegistryError, RegistryStore, Route, TagPage,
+    blob_response, check_name, digest_of, insert, manifest_response, tag_list, valid_tag,
+};
+
+/// Uploads up to this size are buffered in memory and stored with one put.
+const BUFFER_MAX: usize = 8 * 1024 * 1024;
+/// The largest blob the registry accepts.
+const BLOB_MAX: u64 = 10 * 1024 * 1024 * 1024;
+/// The largest manifest the registry accepts, as other registries do.
+const MANIFEST_MAX: usize = 4 * 1024 * 1024;
+/// An upload session left this long is dropped.
+const UPLOAD_TTL: Duration = Duration::from_secs(60 * 60);
+/// Multipart parts uploaded at once per session.
+const PART_CONCURRENCY: usize = 4;
+
+/// One request to an image resource.
+pub(crate) struct Request {
+    pub(crate) method: Method,
+    pub(crate) query: BTreeMap<String, String>,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Body,
+}
+
+/// An image: the repository that holds it and its name below the repository's path.
+struct Image {
+    repo: NodeInfo,
+    /// The full name, `<repository path>[/<sub-name>]`.
+    full: String,
+    /// The part after the repository's path, `""` for the repository's own image.
+    name: String,
+}
+
+/// The image `full` names: the shortest prefix of it that is a repository, and the rest.
+async fn image(state: &GatewayState, full: &str) -> Result<Image, RegistryError> {
+    let segments: Vec<&str> = full.split('/').collect();
+    for len in 1..=segments.len() {
+        let Ok(path) = segments[..len].join("/").parse::<NodePath>() else {
+            break;
+        };
+        match state.tree.resolve(&state.client, &path).await? {
+            Some(node) if node.kind == NodeKind::Repo => {
+                return Ok(Image {
+                    repo: node,
+                    full: full.to_owned(),
+                    name: segments[len..].join("/"),
+                });
+            }
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    Err(RegistryError::name_unknown(full))
+}
+
+/// The account a request acts as on `image`, once its rights admit it (`write` to push).
+/// `None` for an anonymous pull of a public repository's image.
+async fn authorize(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    image: &Image,
+    write: bool,
+) -> Result<Option<String>, RegistryError> {
+    if let Some(secret) = crate::git_proxy::presented_secret(headers)
+        && let Some((attempt_id, grant)) = tartan_forge::ci::registry::parse_grant(&secret)
+    {
+        if write || tartan_forge::ci::registry::grant_covers(attempt_id, &image.name) {
+            return authorize_grant(state, image, attempt_id, grant).await;
+        }
+        // Reading anything else, such as a base image from the same forge, is anonymous.
+        return if crate::tree_routes::is_private(state, &image.repo).await? {
+            Err(RegistryError::denied(
+                "a CI grant may not read this private repository",
+            ))
+        } else {
+            Ok(None)
+        };
+    }
+    if write && tartan_forge::ci::registry::is_quarantine(&image.name) {
+        return Err(RegistryError::denied(
+            "only a CI attempt's grant may push to a ci/ image",
+        ));
+    }
+    let person =
+        crate::git_proxy::tartan_person(state, headers, &image.repo.path, &image.repo.id, write)
+            .await;
+    match person {
+        Ok(Some(account)) => Ok(Some(account)),
+        Ok(None) if write => Err(RegistryError::unauthorized(
+            "sign in with a Tartan access token to push",
+        )),
+        Ok(None) => {
+            if crate::tree_routes::is_private(state, &image.repo).await? {
+                Err(RegistryError::unauthorized(
+                    "sign in to pull from this repository",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(Refusal::Challenge(message)) => Err(RegistryError::unauthorized(message)),
+        Err(Refusal::Forbidden(message)) => Err(RegistryError::denied(message)),
+        Err(Refusal::Failed(response)) => {
+            let status = response.status();
+            if status == StatusCode::FORBIDDEN {
+                Err(RegistryError::denied("this credential may not do that"))
+            } else if status == StatusCode::UNAUTHORIZED {
+                Err(RegistryError::unauthorized("this credential is not valid"))
+            } else {
+                Err(RegistryError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "UNAVAILABLE",
+                    "temporarily unavailable",
+                ))
+            }
+        }
+    }
+}
+
+/// A CI attempt's registry grant: good only for the attempt's quarantine image in its own
+/// repository, while the attempt is dispatching or running.
+async fn authorize_grant(
+    state: &GatewayState,
+    image: &Image,
+    attempt_id: &str,
+    grant: &str,
+) -> Result<Option<String>, RegistryError> {
+    if !tartan_forge::ci::registry::grant_covers(attempt_id, &image.name) {
+        return Err(RegistryError::denied(
+            "a CI grant may only use its attempt's ci/<attempt> image",
+        ));
+    }
+    let unavailable = |_| {
+        RegistryError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "temporarily unavailable",
+        )
+    };
+    let live =
+        tartan_forge::ci_ledger_handle(&state.client, &image.repo.id, image.repo.pool.clone())
+            .map_err(unavailable)?
+            .send(tartan_forge::CheckRegistryGrant {
+                attempt_id: attempt_id.to_owned(),
+                secret: grant.to_owned(),
+            })
+            .await
+            .map_err(unavailable)?;
+    if live {
+        Ok(Some(format!("ci:{attempt_id}")))
+    } else {
+        Err(RegistryError::unauthorized(
+            "this CI grant is not valid or its attempt has ended",
+        ))
+    }
+}
+
+/// `GET /v2/`: 401 with a challenge when no credential is presented, so clients log in; 200
+/// for a valid Tartan credential; 401 for any other.
+pub(crate) async fn check_login(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<(), RegistryError> {
+    let Some(secret) = crate::git_proxy::presented_secret(headers) else {
+        return Err(RegistryError::unauthorized("sign in to use the registry"));
+    };
+    if secret.starts_with("tartan_oauth_")
+        || tartan_forge::ci::registry::parse_grant(&secret).is_some()
+    {
+        // An MCP Git token and a CI grant are each bound to one repository, which `/v2/` does
+        // not name; each request that names one checks them.
+        return Ok(());
+    }
+    match state.access.bearer_principal(&state.client, &secret).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(RegistryError::unauthorized(
+            "this Tartan credential is not valid",
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Serves an image resource.
+pub(crate) async fn serve(
+    state: &GatewayState,
+    route: Route<'_>,
+    request: Request,
+) -> Result<Response, RegistryError> {
+    check_name(route.name())?;
+    let image = image(state, route.name()).await?;
+    let method = request.method.clone();
+    let pull = method == Method::GET || method == Method::HEAD;
+    match route {
+        Route::Tags(_) if method == Method::GET => {
+            authorize(state, &request.headers, &image, false).await?;
+            let tags = repo_handle(&state.client, &image.repo.id, image.repo.pool.clone())?
+                .send(ListOciTags {
+                    name: image.name.clone(),
+                })
+                .await?;
+            let page = TagPage {
+                n: request.query.get("n").and_then(|n| n.parse().ok()),
+                last: request.query.get("last").cloned(),
+            };
+            tag_list(&image.full, tags, page)
+        }
+        Route::Manifest(_, reference) if pull => {
+            authorize(state, &request.headers, &image, false).await?;
+            get_manifest(state, &image, reference, method == Method::HEAD).await
+        }
+        Route::Manifest(_, reference) if method == Method::PUT => {
+            let pusher = authorize(state, &request.headers, &image, true)
+                .await?
+                .context("a push has an account")?;
+            put_manifest(state, &image, reference, &pusher, request).await
+        }
+        Route::Blob(_, digest) if pull => {
+            authorize(state, &request.headers, &image, false).await?;
+            check_digest(digest)?;
+            if !holds(state, &image, digest).await? {
+                return Err(blob_unknown(digest));
+            }
+            blob_response(&state.registry, digest, method == Method::HEAD).await
+        }
+        Route::Upload(_, None) if method == Method::POST => {
+            let pusher = authorize(state, &request.headers, &image, true)
+                .await?
+                .context("a push has an account")?;
+            start_upload(state, image, pusher, request).await
+        }
+        Route::Upload(_, Some(id)) => {
+            let pusher = authorize(state, &request.headers, &image, true)
+                .await?
+                .context("a push has an account")?;
+            continue_upload(state, &image, &pusher, id, request).await
+        }
+        _ => Err(RegistryError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "UNSUPPORTED",
+            format!("{method} is not supported here"),
+        )),
+    }
+}
+
+fn blob_unknown(digest: &str) -> RegistryError {
+    RegistryError::new(
+        StatusCode::NOT_FOUND,
+        "BLOB_UNKNOWN",
+        format!("blob {digest} is not known"),
+    )
+}
+
+fn check_digest(digest: &str) -> Result<(), RegistryError> {
+    if DIGEST.is_match(digest) {
+        Ok(())
+    } else {
+        Err(RegistryError::new(
+            StatusCode::BAD_REQUEST,
+            "DIGEST_INVALID",
+            format!("{digest:?} is not a sha256 digest"),
+        ))
+    }
+}
+
+/// Whether `image` holds `digest` as a blob or a manifest.
+async fn holds(state: &GatewayState, image: &Image, digest: &str) -> Result<bool, RegistryError> {
+    Ok(
+        repo_handle(&state.client, &image.repo.id, image.repo.pool.clone())?
+            .send(OciBlobQuery {
+                name: image.name.clone(),
+                digest: digest.to_owned(),
+            })
+            .await?,
+    )
+}
+
+/// Records that `image` holds blob `digest`.
+async fn record_blob(
+    state: &GatewayState,
+    image: &Image,
+    digest: &str,
+) -> Result<(), RegistryError> {
+    repo_handle(&state.client, &image.repo.id, image.repo.pool.clone())?
+        .send(RecordOciBlob {
+            name: image.name.clone(),
+            digest: digest.to_owned(),
+        })
+        .await?;
+    Ok(())
+}
+
+async fn get_manifest(
+    state: &GatewayState,
+    image: &Image,
+    reference: &str,
+    head: bool,
+) -> Result<Response, RegistryError> {
+    let unknown = || {
+        RegistryError::new(
+            StatusCode::NOT_FOUND,
+            "MANIFEST_UNKNOWN",
+            format!("{}:{reference} is not known", image.full),
+        )
+    };
+    if !reference.starts_with("sha256:") && !valid_tag(reference) {
+        return Err(RegistryError::new(
+            StatusCode::BAD_REQUEST,
+            "MANIFEST_INVALID",
+            format!("{reference:?} is neither a tag nor a digest"),
+        ));
+    }
+    let digest = repo_handle(&state.client, &image.repo.id, image.repo.pool.clone())?
+        .send(ResolveOciManifest {
+            name: image.name.clone(),
+            reference: reference.to_owned(),
+        })
+        .await?
+        .ok_or_else(unknown)?;
+    let bytes = state.registry.blob(&digest).await?.ok_or_else(unknown)?;
+    manifest_response(bytes, &digest, head)
+}
+
+/// What a pushed manifest is and names.
+#[derive(Debug, PartialEq, Eq)]
+struct ManifestFacts {
+    media_type: String,
+    artifact_type: Option<String>,
+    subject: Option<String>,
+    blobs: Vec<String>,
+    manifests: Vec<String>,
+    annotations: BTreeMap<String, String>,
+}
+
+fn manifest_invalid(message: impl Into<String>) -> RegistryError {
+    RegistryError::new(StatusCode::BAD_REQUEST, "MANIFEST_INVALID", message)
+}
+
+/// Reads a pushed manifest: its media type (from its `mediaType`, else `content_type`), the
+/// blobs or manifests it names, its subject, artifact type and annotations.
+fn manifest_facts(
+    bytes: &[u8],
+    content_type: Option<&str>,
+) -> Result<ManifestFacts, RegistryError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| manifest_invalid("the manifest is not JSON"))?;
+    let declared = value["mediaType"].as_str();
+    let content_type = content_type.map(|c| c.split(';').next().unwrap_or(c).trim());
+    if let (Some(declared), Some(content_type)) = (declared, content_type)
+        && declared != content_type
+    {
+        return Err(manifest_invalid(format!(
+            "the manifest's mediaType {declared} is not its Content-Type {content_type}"
+        )));
+    }
+    let media_type = declared
+        .or(content_type)
+        .ok_or_else(|| manifest_invalid("the manifest has no media type"))?;
+    if !MANIFEST_TYPES.contains(&media_type) {
+        return Err(manifest_invalid(format!(
+            "{media_type} is not a manifest type the registry accepts"
+        )));
+    }
+    let digest_at = |item: &serde_json::Value| -> Result<String, RegistryError> {
+        let digest = item["digest"]
+            .as_str()
+            .ok_or_else(|| manifest_invalid("a descriptor has no digest"))?;
+        check_digest(digest)
+            .map_err(|_| manifest_invalid(format!("{digest:?} is not a sha256 digest")))?;
+        Ok(digest.to_owned())
+    };
+    let index = media_type.ends_with("index.v1+json") || media_type.ends_with("list.v2+json");
+    let mut blobs = Vec::new();
+    let mut manifests = Vec::new();
+    if index {
+        for item in value["manifests"].as_array().into_iter().flatten() {
+            manifests.push(digest_at(item)?);
+        }
+    } else {
+        let config = &value["config"];
+        if !config.is_object() {
+            return Err(manifest_invalid("the manifest has no config"));
+        }
+        blobs.push(digest_at(config)?);
+        for layer in value["layers"].as_array().into_iter().flatten() {
+            blobs.push(digest_at(layer)?);
+        }
+    }
+    let subject = match &value["subject"] {
+        serde_json::Value::Null => None,
+        subject => Some(digest_at(subject)?),
+    };
+    let artifact_type = value["artifactType"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            value["config"]["mediaType"]
+                .as_str()
+                .filter(|t| {
+                    !matches!(
+                        *t,
+                        "application/vnd.oci.image.config.v1+json"
+                            | "application/vnd.docker.container.image.v1+json"
+                    )
+                })
+                .map(str::to_owned)
+        });
+    let annotations = value["annotations"]
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ManifestFacts {
+        media_type: media_type.to_owned(),
+        artifact_type,
+        subject,
+        blobs,
+        manifests,
+        annotations,
+    })
+}
+
+/// Reads at most `max` bytes of `body`, else `None`.
+async fn read_body(body: Body, max: usize) -> Result<Option<Bytes>, RegistryError> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            RegistryError::new(
+                StatusCode::BAD_REQUEST,
+                "BLOB_UPLOAD_INVALID",
+                error.to_string(),
+            )
+        })?;
+        if bytes.len() + chunk.len() > max {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(Bytes::from(bytes)))
+}
+
+async fn put_manifest(
+    state: &GatewayState,
+    image: &Image,
+    reference: &str,
+    pusher: &str,
+    request: Request,
+) -> Result<Response, RegistryError> {
+    let tag = if reference.starts_with("sha256:") {
+        check_digest(reference)?;
+        None
+    } else if valid_tag(reference) {
+        Some(reference.to_owned())
+    } else {
+        return Err(RegistryError::new(
+            StatusCode::BAD_REQUEST,
+            "TAG_INVALID",
+            format!("{reference:?} is not a tag"),
+        ));
+    };
+    let content_type = request
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = read_body(request.body, MANIFEST_MAX)
+        .await?
+        .ok_or_else(|| {
+            RegistryError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "SIZE_INVALID",
+                format!("a manifest may be at most {MANIFEST_MAX} bytes"),
+            )
+        })?;
+    let digest = digest_of(&bytes);
+    if tag.is_none() && digest != reference {
+        return Err(RegistryError::new(
+            StatusCode::BAD_REQUEST,
+            "DIGEST_INVALID",
+            format!("the manifest's digest is {digest}, not {reference}"),
+        ));
+    }
+    let facts = manifest_facts(&bytes, content_type.as_deref())?;
+    let size = bytes.len() as u64;
+    state.registry.put_blob(&digest, bytes).await?;
+    let reply = repo_handle(&state.client, &image.repo.id, image.repo.pool.clone())?
+        .send(PutOciManifest {
+            name: image.name.clone(),
+            digest: digest.clone(),
+            media_type: facts.media_type,
+            artifact_type: facts.artifact_type,
+            subject: facts.subject.clone(),
+            size,
+            blobs: facts.blobs,
+            manifests: facts.manifests,
+            annotations: facts.annotations,
+            tag,
+            pusher: pusher.to_owned(),
+        })
+        .await?;
+    if let PutOciManifestReply::Missing(missing) = reply {
+        return Err(RegistryError::new(
+            StatusCode::BAD_REQUEST,
+            "MANIFEST_BLOB_UNKNOWN",
+            format!(
+                "{} does not hold {}; push them first",
+                image.full,
+                missing.join(", ")
+            ),
+        ));
+    }
+    let mut headers = HeaderMap::new();
+    insert(
+        &mut headers,
+        header::LOCATION.as_str(),
+        &format!("/v2/{}/manifests/{digest}", image.full),
+    );
+    insert(&mut headers, DIGEST_HEADER, &digest);
+    if let Some(subject) = &facts.subject {
+        insert(&mut headers, "oci-subject", subject);
+    }
+    Ok((StatusCode::CREATED, headers, Body::empty()).into_response())
+}
+
+/// Where an upload's bytes go until it completes.
+enum Sink {
+    /// Buffered in memory.
+    Buffer(Vec<u8>),
+    /// Streaming to `registry/uploads/<id>`.
+    Multipart(WriteMultipart),
+}
+
+/// A blob upload in progress.
+pub(crate) struct Upload {
+    /// The full image name it was started for.
+    image: String,
+    /// The account that started it.
+    pusher: String,
+    started: Instant,
+    path: Path,
+    hasher: Sha256,
+    size: u64,
+    sink: Sink,
+}
+
+impl Upload {
+    /// Adds `chunk` to the upload.
+    async fn write(&mut self, store: &Arc<dyn ObjectStore>, chunk: Bytes) -> Result<()> {
+        anyhow::ensure!(
+            self.size + chunk.len() as u64 <= BLOB_MAX,
+            "a blob may be at most {BLOB_MAX} bytes"
+        );
+        self.hasher.update(&chunk);
+        self.size += chunk.len() as u64;
+        if let Sink::Buffer(buffer) = &mut self.sink {
+            if buffer.len() + chunk.len() <= BUFFER_MAX {
+                buffer.extend_from_slice(&chunk);
+                return Ok(());
+            }
+            let upload = store
+                .put_multipart(&self.path)
+                .await
+                .with_context(|| format!("start {}", self.path))?;
+            let mut writer = WriteMultipart::new(upload);
+            writer.write(buffer);
+            self.sink = Sink::Multipart(writer);
+        }
+        if let Sink::Multipart(writer) = &mut self.sink {
+            writer
+                .wait_for_capacity(PART_CONCURRENCY)
+                .await
+                .with_context(|| format!("write {}", self.path))?;
+            writer.write(&chunk);
+        }
+        Ok(())
+    }
+
+    /// The digest of what was written so far.
+    fn digest(&self) -> String {
+        format!("sha256:{}", hex::encode(self.hasher.clone().finalize()))
+    }
+
+    /// Stores the upload as blob `digest`, which it must have.
+    async fn complete(
+        self,
+        store: &Arc<dyn ObjectStore>,
+        digest: &str,
+    ) -> Result<(), RegistryError> {
+        if self.digest() != digest {
+            self.abort().await;
+            return Err(RegistryError::new(
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+                format!("the upload's digest is not {digest}"),
+            ));
+        }
+        let target = RegistryStore::blob_path(digest).context("a sha256 digest")?;
+        match self.sink {
+            Sink::Buffer(buffer) => {
+                store
+                    .put(&target, PutPayload::from(buffer))
+                    .await
+                    .with_context(|| format!("store {target}"))?;
+            }
+            Sink::Multipart(writer) => {
+                writer
+                    .finish()
+                    .await
+                    .with_context(|| format!("finish {}", self.path))?;
+                store
+                    .copy(&self.path, &target)
+                    .await
+                    .with_context(|| format!("copy {} to {target}", self.path))?;
+                if let Err(error) = store.delete(&self.path).await {
+                    tracing::warn!(path = %self.path, error = %error, "could not delete a finished upload");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops what the upload stored.
+    async fn abort(self) {
+        if let Sink::Multipart(writer) = self.sink
+            && let Err(error) = writer.abort().await
+        {
+            tracing::warn!(path = %self.path, error = %error, "could not abort an upload");
+        }
+    }
+}
+
+/// One upload session; `None` once it is completed or cancelled.
+type Session = Arc<tokio::sync::Mutex<Option<Upload>>>;
+
+/// The upload sessions of one gateway, by id.
+#[derive(Clone, Default)]
+pub(crate) struct Uploads(Arc<Mutex<HashMap<String, Session>>>);
+
+impl Uploads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Opens a session for `image`, dropping sessions older than [`UPLOAD_TTL`].
+    fn open(&self, image: &str, pusher: &str) -> (String, Session) {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).expect("the system has randomness");
+        let id = hex::encode(bytes);
+        let upload = Upload {
+            image: image.to_owned(),
+            pusher: pusher.to_owned(),
+            started: Instant::now(),
+            path: Path::from(format!("registry/uploads/{id}")),
+            hasher: Sha256::new(),
+            size: 0,
+            sink: Sink::Buffer(Vec::new()),
+        };
+        let session = Arc::new(tokio::sync::Mutex::new(Some(upload)));
+        let mut sessions = self.lock();
+        sessions.retain(|_, session| match session.try_lock() {
+            Ok(guard) => guard
+                .as_ref()
+                .is_some_and(|upload| upload.started.elapsed() < UPLOAD_TTL),
+            // In use, so not abandoned.
+            Err(_) => true,
+        });
+        sessions.insert(id.clone(), session.clone());
+        (id, session)
+    }
+
+    fn get(&self, id: &str) -> Option<Session> {
+        self.lock().get(id).cloned()
+    }
+
+    fn remove(&self, id: &str) {
+        self.lock().remove(id);
+    }
+}
+
+fn upload_unknown(id: &str) -> RegistryError {
+    RegistryError::new(
+        StatusCode::NOT_FOUND,
+        "BLOB_UPLOAD_UNKNOWN",
+        format!("upload {id} is not known; start it again"),
+    )
+}
+
+/// The `202 Accepted` for an open session.
+fn upload_accepted(image: &str, id: &str, size: u64) -> Response {
+    let mut headers = HeaderMap::new();
+    insert(
+        &mut headers,
+        header::LOCATION.as_str(),
+        &format!("/v2/{image}/blobs/uploads/{id}"),
+    );
+    insert(&mut headers, "docker-upload-uuid", id);
+    // `Range` is inclusive; an empty upload reports `0-0`, as other registries do.
+    insert(
+        &mut headers,
+        header::RANGE.as_str(),
+        &format!("0-{}", size.saturating_sub(1)),
+    );
+    insert(&mut headers, header::CONTENT_LENGTH.as_str(), "0");
+    (StatusCode::ACCEPTED, headers, Body::empty()).into_response()
+}
+
+/// The `201 Created` for a stored blob.
+fn blob_created(image: &str, digest: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    insert(
+        &mut headers,
+        header::LOCATION.as_str(),
+        &format!("/v2/{image}/blobs/{digest}"),
+    );
+    insert(&mut headers, DIGEST_HEADER, digest);
+    insert(&mut headers, header::CONTENT_LENGTH.as_str(), "0");
+    (StatusCode::CREATED, headers, Body::empty()).into_response()
+}
+
+/// Writes `body` to `upload`.
+async fn write_body(
+    store: &Arc<dyn ObjectStore>,
+    upload: &mut Upload,
+    body: Body,
+) -> Result<(), RegistryError> {
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            RegistryError::new(
+                StatusCode::BAD_REQUEST,
+                "BLOB_UPLOAD_INVALID",
+                error.to_string(),
+            )
+        })?;
+        upload.write(store, chunk).await.map_err(|error| {
+            if upload.size > BLOB_MAX {
+                RegistryError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "SIZE_INVALID",
+                    error.to_string(),
+                )
+            } else {
+                error.into()
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// `POST /v2/<name>/blobs/uploads/`: a mount, a whole upload with `?digest=`, or a session.
+async fn start_upload(
+    state: &GatewayState,
+    image: Image,
+    pusher: String,
+    request: Request,
+) -> Result<Response, RegistryError> {
+    if let Some(digest) = request.query.get("mount") {
+        check_digest(digest)?;
+        if let Some(from) = request.query.get("from")
+            && mount(state, &request.headers, from, digest).await?
+        {
+            record_blob(state, &image, digest).await?;
+            return Ok(blob_created(&image.full, digest));
+        }
+    }
+    let store = state.registry.objects();
+    let (id, session) = state.registry.uploads.open(&image.full, &pusher);
+    if let Some(digest) = request.query.get("digest").cloned() {
+        check_digest(&digest)?;
+        state.registry.uploads.remove(&id);
+        let mut upload = session
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| upload_unknown(&id))?;
+        write_body(&store, &mut upload, request.body).await?;
+        upload.complete(&store, &digest).await?;
+        record_blob(state, &image, &digest).await?;
+        return Ok(blob_created(&image.full, &digest));
+    }
+    Ok(upload_accepted(&image.full, &id, 0))
+}
+
+/// Whether blob `digest` can be mounted from image `from`: the caller may pull it and it holds
+/// the blob.
+async fn mount(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    from: &str,
+    digest: &str,
+) -> Result<bool, RegistryError> {
+    if check_name(from).is_err() || crate::registry::is_module_name(from) {
+        return Ok(false);
+    }
+    let Ok(source) = image(state, from).await else {
+        return Ok(false);
+    };
+    if authorize(state, headers, &source, false).await.is_err() {
+        return Ok(false);
+    }
+    holds(state, &source, digest).await
+}
+
+/// `GET`, `PATCH`, `PUT` and `DELETE` on an upload session.
+async fn continue_upload(
+    state: &GatewayState,
+    image: &Image,
+    pusher: &str,
+    id: &str,
+    request: Request,
+) -> Result<Response, RegistryError> {
+    let session = state
+        .registry
+        .uploads
+        .get(id)
+        .ok_or_else(|| upload_unknown(id))?;
+    let mut guard = session.lock().await;
+    let upload = guard.as_mut().ok_or_else(|| upload_unknown(id))?;
+    if upload.image != image.full || upload.pusher != pusher {
+        return Err(upload_unknown(id));
+    }
+    let store = state.registry.objects();
+    match request.method {
+        Method::GET => {
+            let mut response = upload_accepted(&image.full, id, upload.size);
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            Ok(response)
+        }
+        Method::PATCH => {
+            if let Some(range) = request.headers.get(header::CONTENT_RANGE) {
+                let start = range
+                    .to_str()
+                    .ok()
+                    .and_then(|r| r.split('-').next())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                if start != Some(upload.size) {
+                    let mut response = upload_accepted(&image.full, id, upload.size);
+                    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                    return Ok(response);
+                }
+            }
+            if let Err(error) = write_body(&store, upload, request.body).await {
+                state.registry.uploads.remove(id);
+                if let Some(upload) = guard.take() {
+                    upload.abort().await;
+                }
+                return Err(error);
+            }
+            Ok(upload_accepted(&image.full, id, upload.size))
+        }
+        Method::PUT => {
+            let digest = request.query.get("digest").cloned().ok_or_else(|| {
+                RegistryError::new(
+                    StatusCode::BAD_REQUEST,
+                    "DIGEST_INVALID",
+                    "completing an upload needs ?digest=",
+                )
+            })?;
+            check_digest(&digest)?;
+            state.registry.uploads.remove(id);
+            let mut upload = guard.take().ok_or_else(|| upload_unknown(id))?;
+            write_body(&store, &mut upload, request.body).await?;
+            upload.complete(&store, &digest).await?;
+            record_blob(state, image, &digest).await?;
+            Ok(blob_created(&image.full, &digest))
+        }
+        Method::DELETE => {
+            state.registry.uploads.remove(id);
+            if let Some(upload) = guard.take() {
+                upload.abort().await;
+            }
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        method => Err(RegistryError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "UNSUPPORTED",
+            format!("{method} is not supported on an upload"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::memory::InMemory;
+
+    use super::*;
+
+    fn upload(id: &str) -> Upload {
+        Upload {
+            image: "acme/api".into(),
+            pusher: "acct_a".into(),
+            started: Instant::now(),
+            path: Path::from(format!("registry/uploads/{id}")),
+            hasher: Sha256::new(),
+            size: 0,
+            sink: Sink::Buffer(Vec::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn small_uploads_are_buffered_and_stored_by_digest() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut up = upload("a");
+        up.write(&store, Bytes::from_static(b"hello "))
+            .await
+            .expect("write");
+        up.write(&store, Bytes::from_static(b"world"))
+            .await
+            .expect("write");
+        let digest = digest_of(b"hello world");
+        assert_eq!(up.digest(), digest);
+        up.complete(&store, &digest).await.expect("complete");
+        let path = RegistryStore::blob_path(&digest).expect("path");
+        let stored = store
+            .get(&path)
+            .await
+            .expect("stored")
+            .bytes()
+            .await
+            .expect("bytes");
+        assert_eq!(&stored[..], b"hello world");
+    }
+
+    #[tokio::test]
+    async fn large_uploads_stream_through_a_multipart_upload() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut up = upload("b");
+        let chunk = Bytes::from(vec![7_u8; 3 * 1024 * 1024]);
+        let mut whole = Vec::new();
+        for _ in 0..4 {
+            up.write(&store, chunk.clone()).await.expect("write");
+            whole.extend_from_slice(&chunk);
+        }
+        assert!(matches!(up.sink, Sink::Multipart(_)));
+        let digest = digest_of(&whole);
+        up.complete(&store, &digest).await.expect("complete");
+        let path = RegistryStore::blob_path(&digest).expect("path");
+        let stored = store
+            .get(&path)
+            .await
+            .expect("stored")
+            .bytes()
+            .await
+            .expect("bytes");
+        assert_eq!(stored.len(), whole.len());
+        assert!(
+            store.head(&Path::from("registry/uploads/b")).await.is_err(),
+            "the upload's own object is removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_with_another_digest_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut up = upload("c");
+        up.write(&store, Bytes::from_static(b"x"))
+            .await
+            .expect("write");
+        let wrong = digest_of(b"y");
+        assert!(up.complete(&store, &wrong).await.is_err());
+        let path = RegistryStore::blob_path(&wrong).expect("path");
+        assert!(store.head(&path).await.is_err());
+    }
+
+    #[test]
+    fn image_manifests_name_their_config_and_layers() {
+        let config = digest_of(b"{}");
+        let layer = digest_of(b"layer");
+        let subject = digest_of(b"subject");
+        let body = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.cncf.helm.config.v1+json", "digest": config, "size": 2},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer, "size": 5}],
+            "subject": {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": subject, "size": 1},
+            "annotations": {"org.opencontainers.image.revision": "abc123"}
+        });
+        let facts = manifest_facts(&serde_json::to_vec(&body).expect("json"), None).expect("valid");
+        assert_eq!(facts.blobs, vec![config, layer]);
+        assert!(facts.manifests.is_empty());
+        assert_eq!(facts.subject, Some(subject));
+        assert_eq!(
+            facts.artifact_type.as_deref(),
+            Some("application/vnd.cncf.helm.config.v1+json")
+        );
+        assert_eq!(
+            facts.annotations["org.opencontainers.image.revision"],
+            "abc123"
+        );
+    }
+
+    #[test]
+    fn indexes_name_their_manifests() {
+        let child = digest_of(b"child");
+        let body = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": child, "size": 1}]
+        });
+        let facts = manifest_facts(
+            &serde_json::to_vec(&body).expect("json"),
+            Some("application/vnd.oci.image.index.v1+json"),
+        )
+        .expect("valid");
+        assert_eq!(facts.manifests, vec![child]);
+        assert!(facts.blobs.is_empty());
+        assert_eq!(facts.artifact_type, None);
+    }
+
+    #[test]
+    fn manifests_must_be_a_known_type_and_agree_with_their_content_type() {
+        let body = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+        assert!(manifest_facts(body, Some("application/vnd.oci.image.manifest.v1+json")).is_err());
+        assert!(manifest_facts(br#"{"schemaVersion":2}"#, Some("text/html")).is_err());
+        assert!(manifest_facts(br#"{"schemaVersion":2}"#, None).is_err());
+        assert!(manifest_facts(b"not json", None).is_err());
+        let bad_digest = br#"{"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"digest":"md5:00"},"layers":[]}"#;
+        assert!(manifest_facts(bad_digest, None).is_err());
+    }
+
+    #[test]
+    fn sessions_are_kept_until_they_expire() {
+        let uploads = Uploads::default();
+        let (id, _) = uploads.open("acme/api", "acct_a");
+        assert!(uploads.get(&id).is_some());
+        uploads.remove(&id);
+        assert!(uploads.get(&id).is_none());
+    }
+}

@@ -1,0 +1,168 @@
+# syntax=docker/dockerfile:1
+#
+# Digest-pinnable Linux amd64 pilot CI runner image for Tartan on Namespace Compute.
+#
+# Build from the monorepo root so `projects/tartan/flake.nix`, `projects/tartan/docs/package*.json`,
+# and root `cuenv.lock` (for pre-baked `cue.mod/gen` provider schemas) are in context:
+#
+#   docker build --platform linux/amd64 \
+#     -f projects/tartan/container/ci-pilot/Dockerfile \
+#     -t nscr.io/<tenant>/tartan-ci-pilot:0.92.0 \
+#     .
+#
+# Push and pin the immutable digest (`@sha256:...`) into `ci.runner_image` in `TARTAN_CONFIG`.
+# Never pass tags without `@sha256:` digests; Tartan refuses unpinned runner images.
+
+ARG DEBIAN_RELEASE=trixie
+# Matches projects/tartan/rust-toolchain.toml.
+ARG RUST_VERSION=1.100.1
+ARG NODE_VERSION=22
+ARG NIX_VERSION=2.28.3
+ARG CUENV_VERSION=0.92.0
+# SHA-256 of the release asset cuenv-linux-x64 (matches GitHub's asset digest). Change both together.
+ARG CUENV_SHA256_AMD64=75ec7bdedb33ca2cb76cc03f33f5ed8a68dd7b7cd5797a505d8fd3346a35f961
+ARG CUENV_DOWNLOAD_URL=""
+# Rootless BuildKit for image tasks (see "Images from CI" in docs/ci.mdx). Change both together.
+ARG BUILDKIT_IMAGE=docker.io/moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
+
+# ---- Stage 1: Build tartan-attempt-bootstrap (zero unsafe) -------------------------------------
+FROM --platform=linux/amd64 docker.io/library/rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS bootstrap-builder
+WORKDIR /src/projects/tartan
+COPY projects/tartan/Cargo.toml projects/tartan/Cargo.lock projects/tartan/rust-toolchain.toml ./
+COPY projects/tartan/crates/ ./crates/
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+	--mount=type=cache,target=/src/projects/tartan/target \
+	CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+		cargo build --release --locked -p tartan-attempt-bootstrap \
+	&& install -D -o root -g root -m 0755 \
+		target/release/tartan-attempt-bootstrap /out/tartan-attempt-bootstrap
+
+# ---- Stage 2: Download and SHA-256-verify pinned cuenv binary ----------------------------------
+FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS cuenv-fetch
+ARG CUENV_VERSION
+ARG CUENV_SHA256_AMD64
+ARG CUENV_DOWNLOAD_URL
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends ca-certificates curl tar gzip \
+	&& rm -rf /var/lib/apt/lists/*
+WORKDIR /tmp/cuenv
+RUN set -eu; \
+	test -n "$CUENV_VERSION" || { echo "CUENV_VERSION build-arg is required" >&2; exit 1; }; \
+	test -n "$CUENV_SHA256_AMD64" || { echo "CUENV_SHA256_AMD64 build-arg is required (refusing unverified binary)" >&2; exit 1; }; \
+	url="${CUENV_DOWNLOAD_URL:-https://github.com/cuenv/cuenv/releases/download/${CUENV_VERSION}/cuenv-linux-x64}"; \
+	curl -fsSL -o cuenv.archive "$url"; \
+	printf '%s  cuenv.archive\n' "$CUENV_SHA256_AMD64" | sha256sum -c -; \
+	if tar -tzf cuenv.archive >/dev/null 2>&1; then \
+		tar -xzf cuenv.archive; \
+		bin="$(find . -maxdepth 3 -type f -name cuenv | head -n 1)"; \
+		test -n "$bin" || { echo "cuenv binary not found inside archive" >&2; exit 1; }; \
+	else \
+		bin="cuenv.archive"; \
+	fi; \
+	install -D -o root -g root -m 0755 "$bin" /out/cuenv; \
+	/out/cuenv --version
+
+# ---- Stage 3: Pre-bake read-only offline npm cache for projects/tartan/docs --------------------
+FROM --platform=linux/amd64 docker.io/library/node:${NODE_VERSION}-${DEBIAN_RELEASE}-slim AS npm-cache
+WORKDIR /tmp/docs
+COPY projects/tartan/docs/package.json projects/tartan/docs/package-lock.json ./
+RUN mkdir -p /opt/tartan-cache/npm \
+	&& npm ci --no-audit --no-fund --ignore-scripts --cache /opt/tartan-cache/npm \
+	&& rm -rf node_modules \
+	&& chmod -R a-w,a+rX /opt/tartan-cache/npm
+
+# ---- Stage 4: Pre-bake Nix closure for projects/tartan/flake.nix ---------------------------------
+FROM --platform=linux/amd64 docker.io/nixos/nix:${NIX_VERSION} AS nix-closure
+WORKDIR /tmp/flake
+COPY projects/tartan/flake.nix projects/tartan/flake.lock ./
+RUN nix --extra-experimental-features "nix-command flakes" \
+		print-dev-env --no-write-lock-file . >/dev/null \
+	&& nix --extra-experimental-features "nix-command flakes" \
+		develop --no-write-lock-file . --command sh -c 'node --version && npm --version && git --version && cue version'
+
+# ---- Stage 5: Pre-bake locked cue.mod/gen ------------------------------------------------------
+# Gitignored Terraform provider CUE schemas from root cuenv.lock (M0 finding), so pristine
+# restricted-egress checkouts pass `cuenv ci` with `checkout.require_clean: true`. This runs on
+# Debian, not the nixos/nix image: the cuenv release binary links the system glibc loader
+# (/lib64/ld-linux-x86-64.so.2), which nixos/nix does not have (exit 127).
+FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS cue-gen
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends ca-certificates git \
+	&& rm -rf /var/lib/apt/lists/*
+COPY --from=cuenv-fetch /out/cuenv /usr/local/bin/cuenv
+WORKDIR /tmp/monorepo
+COPY cue.mod/ ./cue.mod/
+COPY cuenv.lock env.cue ./
+RUN mkdir -p /opt/tartan-cache/cue-gen \
+	&& cuenv sync infrastructure \
+	&& if [ -d cue.mod/gen ]; then cp -a cue.mod/gen/. /opt/tartan-cache/cue-gen/; fi \
+	&& chmod -R a-w,a+rX /opt/tartan-cache/cue-gen
+
+# ---- Stage 6: Rootless BuildKit binaries (static) ---------------------------------------------
+FROM --platform=linux/amd64 ${BUILDKIT_IMAGE} AS buildkit
+
+# ---- Stage 7: Ephemeral pilot runner runtime ---------------------------------------------------
+FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS runtime
+ARG CUENV_VERSION
+LABEL org.opencontainers.image.title="Tartan CI Pilot Runner" \
+	org.opencontainers.image.description="Digest-pinnable ephemeral CI runner image for Tartan on Namespace Compute" \
+	org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+	academy.rawkode.tartan.cuenv_version="${CUENV_VERSION}"
+
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends \
+		bash \
+		ca-certificates \
+		curl \
+		git \
+		libstdc++6 \
+		uidmap \
+		xz-utils \
+	&& rm -rf /var/lib/apt/lists/* \
+	&& groupadd --gid 1000 runner \
+	&& useradd --uid 1000 --gid 1000 --home-dir /workspace/runtime/home --shell /bin/bash runner \
+	&& echo 'runner:100000:65536' > /etc/subuid \
+	&& echo 'runner:100000:65536' > /etc/subgid \
+	&& mkdir -p /workspace /run/tartan-control /opt/tartan-cache \
+	&& chown root:root /run/tartan-control \
+	&& chmod 0755 /workspace /run/tartan-control /opt/tartan-cache
+
+# Pinned binaries owned by root:root (0755); unprivileged runner UID 1000 cannot modify them.
+COPY --from=bootstrap-builder --chown=root:root --chmod=0755 /out/tartan-attempt-bootstrap /usr/local/bin/tartan-attempt-bootstrap
+COPY --from=cuenv-fetch --chown=root:root --chmod=0755 /out/cuenv /usr/local/bin/cuenv
+
+# Rootless, daemonless BuildKit: an image task runs `buildctl-daemonless.sh build ...` as UID 1000,
+# which starts buildkitd under rootlesskit for the one build and pushes with $DOCKER_CONFIG.
+COPY --from=buildkit --chown=root:root --chmod=0755 \
+	/usr/bin/buildctl /usr/bin/buildctl-daemonless.sh /usr/bin/buildkitd \
+	/usr/bin/buildkit-runc /usr/bin/rootlesskit /usr/local/bin/
+
+# Pre-baked read-only caches (strictly separate from /workspace/src and never shared across VMs).
+COPY --from=nix-closure --chown=root:root /nix /nix
+COPY --from=npm-cache --chown=root:root /opt/tartan-cache/npm /opt/tartan-cache/npm
+COPY --from=cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cache/cue-gen
+
+# Configure Nix for unprivileged read-only local store evaluation (`hooks.onEnter.nix` as UID 1000)
+# without requiring a running `nix-daemon`.
+RUN mkdir -p /etc/nix \
+	&& printf 'experimental-features = nix-command flakes\naccept-flake-config = true\nsandbox = false\nbuild-users-group =\n' > /etc/nix/nix.conf \
+	&& chmod 0644 /etc/nix/nix.conf \
+	&& chmod -R a+rX /nix/var/nix/db /nix/var/nix/profiles \
+	&& chmod -R a-w /opt/tartan-cache/npm /opt/tartan-cache/cue-gen
+
+ENV PATH="/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin" \
+	NIX_REMOTE="local?read-only=true" \
+	NIX_SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt" \
+	SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+
+# Verify unprivileged runner (UID 1000) can invoke Nix against the pre-baked read-only store.
+RUN su -s /bin/bash runner -c 'nix --version'
+
+# Container PID 1 starts in `--standby` mode so `CommandService/RunCommandSync` invokes the actual
+# attempt (`tartan-attempt-bootstrap --spec-b64 ...`) strictly once; bootstrap runs as UID 0 to
+# keep /run/tartan-control/context.json root-owned (0444) and drops privileges (UID/GID 1000,
+# supplementary groups cleared) before spawning `cuenv ci`.
+USER root
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/tartan-attempt-bootstrap"]
+CMD ["--standby"]

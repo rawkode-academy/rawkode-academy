@@ -167,6 +167,9 @@ pub struct ProjectInfo {
     /// read at `sha`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The cuenv pipelines only the forge runs (providers include `tartan`), found at `sha`.
+    #[serde(default, rename = "ciPipelines", skip_serializing_if = "Vec::is_empty")]
+    pub ci_pipelines: Vec<String>,
     /// The commit it was found at.
     pub sha: String,
     /// Open issues reported by enabled installations of this project.
@@ -224,7 +227,7 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 /// disabling the last installation never removes a project from the switcher.
 const PROJECTS: &str =
     "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name,
-        COALESCE(c.count, 0), p.image
+        COALESCE(c.count, 0), p.image, p.ci_pipelines
     FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
     LEFT JOIN _tartan_open_issues AS c ON c.child = i.installation_id
     WHERE p.present = 1";
@@ -244,6 +247,9 @@ fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>>
                     display_name: optional_text(row, 7)?,
                     group: optional_text(row, 8)?,
                     image: optional_text(row, 10)?,
+                    ci_pipelines: optional_text(row, 11)?
+                        .and_then(|list| serde_json::from_str(&list).ok())
+                        .unwrap_or_default(),
                     open_issues: 0,
                     installations: Vec::new(),
                 });
@@ -607,16 +613,22 @@ impl Repo {
                     tx.execute("UPDATE projects SET present = 0", None).await?;
                     for project in &after {
                         tx.execute(
-                            "INSERT INTO projects (name, root, sha, present, display_name, group_name) VALUES (?, ?, ?, 1, ?, ?)
+                            "INSERT INTO projects (name, root, sha, present, display_name, group_name, ci_pipelines)
+                             VALUES (?, ?, ?, 1, ?, ?, ?)
                              ON CONFLICT (name) DO UPDATE SET root = excluded.root,
                                sha = excluded.sha, present = 1,
-                               display_name = excluded.display_name, group_name = excluded.group_name",
+                               display_name = excluded.display_name, group_name = excluded.group_name,
+                               ci_pipelines = excluded.ci_pipelines",
                             Some(vec![
                                 param_text(project.name.as_str()),
                                 param_text(project.root.as_str()),
                                 param_text(sha.as_str()),
                                 param_optional_text(project.display_name.clone()),
                                 param_optional_text(project.group.clone()),
+                                param_optional_text(
+                                    (!project.ci_pipelines.is_empty())
+                                        .then(|| json!(project.ci_pipelines).to_string()),
+                                ),
                             ]),
                         )
                         .await?;
@@ -693,6 +705,7 @@ mod tests {
                 Text("Services".into()),
                 rivetkit::ColumnValue::Integer(if extension == "issues" { 5 } else { 0 }),
                 Text(format!("apps/{name}/logo.svg")),
+                Text(r#"["image"]"#.into()),
             ]
         };
         let mut empty = row("site", "");
@@ -704,6 +717,8 @@ mod tests {
         assert_eq!(projects[0].group.as_deref(), Some("Services"));
         assert!(projects[1].group.is_none());
         assert_eq!(projects[0].image.as_deref(), Some("apps/api/logo.svg"));
+        assert_eq!(projects[0].ci_pipelines, vec!["image".to_owned()]);
+        assert!(projects[1].ci_pipelines.is_empty());
         assert!(projects[1].image.is_none());
         assert_eq!(projects[0].open_issues, 5);
         assert_eq!(projects[1].open_issues, 0);

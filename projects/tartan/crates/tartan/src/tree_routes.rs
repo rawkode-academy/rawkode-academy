@@ -85,6 +85,18 @@ pub enum Resource {
     Project(String),
     /// `-/issues/<number>/move`: moves an issue to another Issues installation.
     MoveIssue(u32),
+    /// `-/ci/dispatch`: manually dispatches a CI run.
+    CiDispatch,
+    /// `-/ci/runs`: lists CI runs for the repository.
+    CiRuns,
+    /// `-/ci/runs/<run_id>`: reads a CI run and its attempts.
+    CiRun(String),
+    /// `-/ci/runs/<run_id>/rerun`: creates a new attempt on a CI run.
+    CiRerun(String),
+    /// `-/ci/runs/<run_id>/cancel`: cancels an active CI run.
+    CiCancel(String),
+    /// `-/ci/checks`: lists advisory CI checks for the repository.
+    CiChecks,
 }
 
 impl Resource {
@@ -216,6 +228,12 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["pulls", number] => Resource::Pull(number.parse().ok().filter(|n| *n > 0)?),
         ["activity"] => Resource::Activity,
         ["issues", number, "move"] => Resource::MoveIssue(number.parse().ok().filter(|n| *n > 0)?),
+        ["ci", "dispatch"] => Resource::CiDispatch,
+        ["ci", "runs"] => Resource::CiRuns,
+        ["ci", "runs", run_id] => Resource::CiRun((*run_id).to_owned()),
+        ["ci", "runs", run_id, "rerun"] => Resource::CiRerun((*run_id).to_owned()),
+        ["ci", "runs", run_id, "cancel"] => Resource::CiCancel((*run_id).to_owned()),
+        ["ci", "checks"] => Resource::CiChecks,
         // Code browsing keeps its own path (refs and file paths have their own grammar).
         ["code", rest @ ..] => Resource::Code(rest.join("/")),
         _ => return None,
@@ -586,6 +604,37 @@ async fn handle(
             }
             crate::code_routes::browse_node(state, &repo, rest, raw_query, headers).await
         }
+        (Resource::CiDispatch, false) => {
+            if *method != Method::POST {
+                return Err(method_not_allowed());
+            }
+            crate::ci_routes::dispatch(state, principal, &repo, &body).await
+        }
+        (Resource::CiRerun(run_id), false) => {
+            if *method != Method::POST {
+                return Err(method_not_allowed());
+            }
+            crate::ci_routes::rerun(state, principal, &repo, run_id)
+                .await
+                .map(IntoResponse::into_response)
+        }
+        (Resource::CiCancel(run_id), false) => {
+            if *method != Method::POST {
+                return Err(method_not_allowed());
+            }
+            crate::ci_routes::cancel(state, principal, &repo, run_id, &body)
+                .await
+                .map(IntoResponse::into_response)
+        }
+        (Resource::CiRuns, true) => crate::ci_routes::list_runs(state, &repo, raw_query)
+            .await
+            .map(IntoResponse::into_response),
+        (Resource::CiRun(run_id), true) => crate::ci_routes::get_run(state, &repo, run_id)
+            .await
+            .map(IntoResponse::into_response),
+        (Resource::CiChecks, true) => crate::ci_routes::list_checks(state, &repo, raw_query)
+            .await
+            .map(IntoResponse::into_response),
         _ => Err(method_not_allowed()),
     }
 }

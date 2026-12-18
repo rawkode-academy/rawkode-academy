@@ -142,12 +142,29 @@ async fn main() -> Result<()> {
             .map(|m| (m.path.as_str(), m.version.as_str())),
     );
     let extensions = Arc::new(Extensions::new(ExtensionRuntime::new()?, store.clone()));
+    let forge_id = env_or("TARTAN_FORGE_ID", "forge");
+    let clock: Arc<dyn tartan_forge::Clock> = Arc::new(SystemClock);
+    let ci_runtime = tartan::ci_runtime::build_ci_runtime(
+        &forge_id,
+        deployment.ci.as_ref(),
+        &|name| std::env::var(name).ok(),
+        clock.clone(),
+    )
+    .map_err(|error| refuse(format!("CI backend configuration error: {error:#}")))?;
+    if ci_runtime.enabled {
+        tracing::info!(
+            backend = ci_runtime.runner.name(),
+            self_issuer = ci_runtime.self_issuer_public.is_some(),
+            default_deadline_secs = ci_runtime.default_deadline_secs,
+            "native CI runner backend enabled"
+        );
+    }
     install_services(Services {
-        forge_id: env_or("TARTAN_FORGE_ID", "forge"),
+        forge_id,
         git_host: Arc::new(git_host),
         public_url: settings.public_url.origin().to_owned(),
         extensions: extensions.clone(),
-        clock: Arc::new(SystemClock),
+        clock: clock.clone(),
         owners: deployment.owners.clone(),
         readers: deployment.readers.clone(),
         participants: deployment.participants.clone(),
@@ -155,6 +172,8 @@ async fn main() -> Result<()> {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,
         state_dir: settings.state_dir.clone(),
+        ci_runner: ci_runtime.runner.clone(),
+        ci_config: deployment.ci.clone(),
     })?;
 
     let serve_config = ServeConfig::from_env()?;
@@ -217,6 +236,19 @@ async fn main() -> Result<()> {
             settings.state_dir.join("mirrors"),
             |name| std::env::var(name).ok(),
         )),
+        ci_self_issuer: ci_runtime.self_issuer_public.clone(),
+    };
+    let orphan_sweeper = if ci_runtime.enabled {
+        Some(tartan::ci_sweeper::spawn_orphan_sweeper(
+            ci_runtime.runner.clone(),
+            client.clone(),
+            clock,
+            ci_runtime.default_deadline_secs,
+            tartan::ci_sweeper::DEFAULT_ORPHAN_SWEEP_INTERVAL,
+            shutdown.clone(),
+        ))
+    } else {
+        None
     };
     tartan::mirror::Mirrors::start(state.clone());
     // Jetstream turns identity, account and signature-record events into re-checks (design
@@ -283,6 +315,9 @@ async fn main() -> Result<()> {
     });
 
     gateway.await.context("gateway")?;
+    if let Some(sweeper) = orphan_sweeper {
+        let _ = sweeper.await;
+    }
     actors.await.context("actor host task")??;
     Ok(())
 }

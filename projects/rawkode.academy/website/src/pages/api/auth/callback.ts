@@ -9,6 +9,7 @@ import {
 	SESSION_DURATION_SECONDS,
 	type StoredSession,
 } from "@/lib/auth/server";
+import { botReason, clientAsn } from "@/lib/analytics/automation";
 import {
 	analyticsFor,
 	captureServerEvent,
@@ -26,12 +27,25 @@ export const GET: APIRoute = async (context) => {
 
 	const analytics = analyticsFor(context);
 
+	// Failures carry the same request evidence as sign_in_initiated, so a burst
+	// of failed callbacks can be told apart from people (bots hit the callback
+	// with forged codes or no cookie).
+	const failure = (reason: string, extra: Record<string, unknown> = {}) => ({
+		reason,
+		...extra,
+		has_code: Boolean(code),
+		has_pkce_cookie: Boolean(codeVerifier),
+		user_agent: context.request.headers.get("user-agent") ?? "",
+		asn: clientAsn(context.request),
+		bot_reason: botReason(context.request),
+	});
+
 	if (error) {
 		console.error("[callback] OAuth error from provider:", error);
 		await captureServerEvent(
 			{
 				event: "sign_in_failed",
-				properties: { error, reason: "oauth_error" },
+				properties: failure("oauth_error", { error }),
 				distinctId: getDistinctId(context),
 			},
 			analytics,
@@ -44,7 +58,7 @@ export const GET: APIRoute = async (context) => {
 		await captureServerEvent(
 			{
 				event: "sign_in_failed",
-				properties: { reason: "missing_code" },
+				properties: failure("missing_code"),
 				distinctId: getDistinctId(context),
 			},
 			analytics,
@@ -57,7 +71,7 @@ export const GET: APIRoute = async (context) => {
 		await captureServerEvent(
 			{
 				event: "sign_in_failed",
-				properties: { reason: "missing_pkce_verifier" },
+				properties: failure("missing_pkce_verifier"),
 				distinctId: getDistinctId(context),
 			},
 			analytics,
@@ -81,7 +95,7 @@ export const GET: APIRoute = async (context) => {
 		await captureServerEvent(
 			{
 				event: "sign_in_failed",
-				properties: { reason: "token_exchange_failed" },
+				properties: failure("token_exchange_failed"),
 				distinctId: getDistinctId(context),
 			},
 			analytics,
@@ -96,7 +110,7 @@ export const GET: APIRoute = async (context) => {
 		await captureServerEvent(
 			{
 				event: "sign_in_failed",
-				properties: { reason: "userinfo_failed" },
+				properties: failure("userinfo_failed"),
 				distinctId: getDistinctId(context),
 			},
 			analytics,

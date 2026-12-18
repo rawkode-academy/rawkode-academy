@@ -37,6 +37,7 @@
 //! ([`signing`]); it is checked whether or not `extensions` is present. An optional top-level
 //! `mirrors` lists the Git hosts the forge keeps a copy of the repository on ([`mirrors`]).
 
+mod ci_deployment;
 pub mod deployment;
 pub mod did;
 mod files;

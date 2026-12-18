@@ -236,6 +236,8 @@ async fn forge_end_to_end() {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store.clone(),
         state_dir: std::env::temp_dir().join(format!("tartan-forge-test-{nanos}")),
+        ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
+        ci_config: None,
     })
     .expect("installed once");
     // The deployment lists no modules until a test syncs some.
@@ -273,6 +275,7 @@ async fn forge_end_to_end() {
         web_dir: None,
         imports: Default::default(),
         mirrors: Default::default(),
+        ci_self_issuer: None,
     };
     common::serve(listener, router(state));
     let minted = common::admin_token(actors.client(), &identity.owner, common::all_scopes()).await;

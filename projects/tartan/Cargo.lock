@@ -7372,6 +7372,7 @@ dependencies = [
  "async-trait",
  "axum 0.8.9",
  "base64 0.22.1",
+ "chrono",
  "futures-util",
  "getrandom 0.3.4",
  "hex",
@@ -7394,11 +7395,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tartan-atproto",
+ "tartan-attempt-bootstrap",
  "tartan-config",
  "tartan-devnet",
  "tartan-extensions",
  "tartan-forge",
  "tartan-identity-api",
+ "tartan-runner-namespace",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7439,6 +7442,19 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "tartan-attempt-bootstrap"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -7529,7 +7545,9 @@ dependencies = [
  "hmac 0.12.1",
  "ipnet",
  "jacquard-common",
+ "jose-jwk",
  "object_store",
+ "p256 0.13.2",
  "reqwest 0.12.28",
  "rivetkit",
  "serde",
@@ -7555,6 +7573,29 @@ dependencies = [
  "rivetkit",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "tartan-runner-namespace"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum 0.8.9",
+ "base64 0.22.1",
+ "chrono",
+ "jose-jwk",
+ "p256 0.13.2",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tartan-attempt-bootstrap",
+ "tartan-config",
+ "tartan-forge",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

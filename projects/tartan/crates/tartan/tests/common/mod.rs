@@ -1205,6 +1205,8 @@ impl Forge {
             identity_limits,
             objects: store.clone(),
             state_dir: std::env::temp_dir().join(format!("tartan-test-{name}-{nanos}")),
+            ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
+            ci_config: None,
         })
         .expect("installed once");
         let mut actor_registry = Registry::new();
@@ -1233,6 +1235,7 @@ impl Forge {
             web_dir: None,
             imports: Default::default(),
             mirrors: Default::default(),
+            ci_self_issuer: None,
         };
         serve(listener, router(state));
         let token = admin_token(&client, &identity.owner, all_scopes()).await;
@@ -1313,6 +1316,7 @@ impl Forge {
             web_dir: None,
             imports: Default::default(),
             mirrors: Default::default(),
+            ci_self_issuer: None,
         };
         serve(listener, router(state));
         base

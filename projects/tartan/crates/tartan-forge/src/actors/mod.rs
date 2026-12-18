@@ -1,5 +1,6 @@
 //! The actor types and what they share.
 
+pub(crate) mod ci;
 pub(crate) mod extension;
 pub(crate) mod forge;
 pub(crate) mod group;
@@ -8,6 +9,7 @@ pub(crate) mod inbox;
 pub(crate) mod installations;
 #[cfg(feature = "legacy-org-seed")]
 pub(crate) mod legacy;
+pub(crate) mod oci;
 pub(crate) mod projects;
 pub(crate) mod repo;
 pub(crate) mod revisions;
@@ -17,6 +19,10 @@ pub(crate) mod subscriber;
 use anyhow::Result;
 use rivetkit::SqliteDb;
 
+/// The registered name of the [`ci::CiControl`] actor type.
+pub(crate) const CI_CONTROL: &str = "ci_control";
+/// The registered name of the [`ci::CiLedger`] actor type.
+pub(crate) const CI_LEDGER: &str = "ci_ledger";
 /// The registered name of the [`extension::Extension`] actor type.
 pub(crate) const EXTENSION: &str = "extension";
 /// The registered name of the [`forge::Forge`] actor type.

@@ -19,6 +19,10 @@ use crate::actors::installations::{
     self, INSTALLATIONS_SCHEMA, InstallTarget, InstallationInfo, InstallationQuery,
     ListInstallations, Wanted,
 };
+use crate::actors::oci::{
+    ListOciTagged, ListOciTags, OCI_SCHEMA, OciBlobQuery, PromoteOciImage, PutOciManifest,
+    RecordOciBlob, ResolveOciManifest,
+};
 use crate::actors::projects::{self, ListProjects, PROJECTS_SCHEMA, ProjectInfo, ProjectQuery};
 use crate::actors::revisions::{ChangeRevisions, REVISIONS_SCHEMA};
 use crate::actors::signing::{
@@ -258,6 +262,13 @@ crate::actors::action_set!(
         RepoStatusQuery,
         RepoImageQuery,
         RepoMirrorsQuery,
+        RecordOciBlob,
+        OciBlobQuery,
+        ResolveOciManifest,
+        ListOciTags,
+        PutOciManifest,
+        ListOciTagged,
+        PromoteOciImage,
         InstallationQuery,
         ListInstallations,
         ListProjects,
@@ -296,7 +307,7 @@ impl Actor for Repo {
         installations::migrate(ctx.sql()).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), PROJECTS_SCHEMA).await?;
-        for column in ["display_name", "group_name", "image"] {
+        for column in ["display_name", "group_name", "image", "ci_pipelines"] {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
         }
         crate::actors::add_column(ctx.sql(), "repo_image", "sha", "TEXT").await?;
@@ -306,6 +317,7 @@ impl Actor for Repo {
         apply_schema(ctx.sql(), SIGNING_SCHEMA).await?;
         apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
+        apply_schema(ctx.sql(), OCI_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("repo:{id}"));
         outbox.set_repo(id.clone());
@@ -637,6 +649,25 @@ impl Handler<RecordRefEvents> for Repo {
             .await?;
         if appended > 0 {
             self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            if services()
+                .ok()
+                .is_some_and(|s| s.ci_config.is_some() || s.ci_runner.name() != "disabled")
+            {
+                let repo_id = self.id.clone();
+                let wake_ctx = ctx.clone();
+                ctx.wait_until(async move {
+                    if let Ok(client) = wake_ctx.client()
+                        && let Ok(handle) = crate::ci_ledger_handle(&client, &repo_id, None)
+                        && let Err(error) = handle.send(crate::WakeFromRepo {}).await
+                    {
+                        tracing::warn!(
+                            repo = %repo_id,
+                            %error,
+                            "could not wake ci_ledger after push; cursor reconciliation will recover"
+                        );
+                    }
+                });
+            }
         }
         if config_moved {
             self.reconcile_later(&ctx);

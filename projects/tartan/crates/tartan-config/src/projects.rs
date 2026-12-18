@@ -60,6 +60,53 @@ pub struct Project {
     /// Optional group inherited from the cuenv package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The cuenv pipelines only the forge runs: those whose providers include `tartan`.
+    #[serde(default, rename = "ciPipelines", skip_serializing_if = "Vec::is_empty")]
+    pub ci_pipelines: Vec<String>,
+}
+
+/// The cuenv CI provider that marks a pipeline the forge runs itself.
+const NATIVE_PROVIDER: &str = "tartan";
+
+/// The pipelines of a cuenv project whose providers include [`NATIVE_PROVIDER`]. A pipeline's
+/// own `providers` replaces `ci.providers`, as in cuenv; an empty list falls back to it.
+/// Names that could not name a project are left out, as they reach URLs and event data.
+fn native_pipelines(project: &dyn rscue_core::ValueView) -> Vec<String> {
+    use rscue_core::{ValueView, ValueViewExt};
+    fn concrete(value: &dyn ValueView) -> &dyn ValueView {
+        value.default_view().unwrap_or(value)
+    }
+    fn providers(value: Option<&dyn ValueView>) -> Vec<String> {
+        value
+            .map(concrete)
+            .map(|list| {
+                list.iter_list()
+                    .filter_map(|item| concrete(item).as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let Some(ci) = project.lookup_field("ci").map(concrete) else {
+        return Vec::new();
+    };
+    let global = providers(ci.lookup_field("providers"));
+    let Some(pipelines) = ci.lookup_field("pipelines").map(concrete) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = pipelines
+        .iter_fields()
+        .filter(|(info, _)| !info.is_definition && !info.is_hidden)
+        .filter(|(info, _)| valid_project_name(&info.label))
+        .filter(|(_, pipeline)| {
+            let own = providers(concrete(*pipeline).lookup_field("providers"));
+            let effective = if own.is_empty() { &global } else { &own };
+            effective.iter().any(|provider| provider == NATIVE_PROVIDER)
+        })
+        .map(|(info, _)| info.label)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// What discovery found: the projects, by name, and what kept other directories from being
@@ -147,6 +194,7 @@ fn discover_blocking(
                         root: dir.clone(),
                         display_name: label("displayName"),
                         group: label("group"),
+                        ci_pipelines: native_pipelines(&output.value),
                     });
                 }
                 Some(name) => problems.push(format!(
@@ -296,11 +344,11 @@ mod tests {
             ),
             (
                 "apps/chat/env.cue",
-                "package cuenv\ndisplayName: \"Chat Room\"\nname: \"chat\"\n",
+                "package cuenv\ndisplayName: \"Chat Room\"\nname: \"chat\"\nci: {\n\tproviders: [\"github\"]\n\tpipelines: {\n\t\tdefault: tasks: []\n\t\timage: providers: [\"tartan\"]\n\t\t_hidden: providers: [\"tartan\"]\n\t}\n}\n",
             ),
             (
                 "apps/web/env.cue",
-                "package cuenv\n_suffix: \"site\"\nname: \"web-\\(_suffix)\"\n",
+                "package cuenv\n_suffix: \"site\"\nname: \"web-\\(_suffix)\"\nci: {\n\tproviders: [\"tartan\"]\n\tpipelines: {\n\t\tdefault: providers: []\n\t\tgh: providers: [\"github\"]\n\t\t\"Bad Name\": {}\n\t}\n}\n",
             ),
             ("apps/broken/env.cue", "package cuenv\nname: 1 & 2\n"),
             ("apps/BAD/env.cue", "package cuenv\nname: \"Not Valid\"\n"),
@@ -319,12 +367,14 @@ mod tests {
                     root: "apps/chat".into(),
                     display_name: Some("Chat Room".into()),
                     group: Some("Applications".into()),
+                    ci_pipelines: vec!["image".into()],
                 },
                 Project {
                     name: "web-site".into(),
                     root: "apps/web".into(),
                     display_name: None,
                     group: Some("Applications".into()),
+                    ci_pipelines: vec!["default".into()],
                 },
             ]
         );

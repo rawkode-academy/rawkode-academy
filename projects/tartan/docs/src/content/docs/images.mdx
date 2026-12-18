@@ -1,0 +1,46 @@
+---
+title: Images
+description: Push and pull OCI images and artifacts under a repository's path.
+sidebar:
+  order: 4.2
+---
+
+The forge is an OCI registry for its repositories. An image's name is a repository's path, optionally followed by sub-names: `forge.example.com/acme/api` and `forge.example.com/acme/api/worker` both belong to the repository `acme/api`. Anything that speaks the [OCI Distribution API](https://github.com/opencontainers/distribution-spec/blob/main/spec.md) works: `docker`, `podman`, `oras`, `crane`, `helm` and `flux`.
+
+## Logging in
+
+Log in with an access token (Settings, Access tokens) as the password. The user name is not checked:
+
+```sh
+echo "$TARTAN_TOKEN" | docker login forge.example.com -u tartan --password-stdin
+docker push forge.example.com/acme/api:v1
+```
+
+Pushing needs the rights a Git push needs, and pulling the rights a Git fetch needs, with the same tokens: a token limited to some repositories reaches only their images. Anyone may pull a public repository's images without logging in.
+
+`GET /v2/` with no credential answers 401 with a Basic challenge, so clients send the credential they were given at login. Pulls of CUE modules and public images need none.
+
+## What a repository holds
+
+Blobs are stored once in the object store, whichever image they were pushed to. Each repository's actor records which blobs, manifests and tags each of its images holds, and an image serves only those. A layer another image holds is mounted rather than uploaded again (`POST …/blobs/uploads/?mount=<digest>&from=<image>`) when you may pull that image.
+
+A manifest is accepted when the image holds every blob it names (an index: every manifest it names). Manifests may be at most 4 MiB and blobs at most 10 GiB. The registry accepts OCI and Docker v2 image manifests and indexes, including artifacts with an `artifactType` and a `subject`.
+
+Uploads may be sent in one request or in chunks. Upload sessions live in the gateway's memory, so a restart forgets them and clients start the upload again; a session left for an hour is dropped.
+
+Tags can be moved by pushing again. Deleting tags and manifests, the referrers API, retention and garbage collection are not available yet.
+
+Names under `ci/` (`acme/api/ci/...`) are CI quarantines: only a CI attempt's grant pushes there, and the forge promotes what a passing attempt pushed. See [Native CI](/ci/#images-from-ci).
+
+## Events
+
+Each push appends to the repository's event log (see [Events](/events/)):
+
+- `registry.manifest.pushed`, once per new manifest in an image, with `image`, `name` (the part after the repository's path), `digest`, `media_type`, `artifact_type`, `subject`, `size`, `annotations`, the `tag` it was pushed as and the `pusher`'s account;
+- `registry.tag.updated`, when a tag is created or moved, with `image`, `name`, `tag`, `digest`, the `previous` digest and the `pusher`.
+
+Set the `org.opencontainers.image.revision` annotation to the commit an image was built from, so subscribers can link the image to it.
+
+## Tested with Docker
+
+`crates/tartan/tests/oci_registry.rs` can push an image to a forge's registry with `docker push`, remove it, pull it back with `docker pull` and check the digest. Run it with a Docker daemon: `TARTAN_DOCKER_E2E=1` pushes a small image built from scratch, and `TARTAN_E2E_IMAGE=<image>` pushes one you have.

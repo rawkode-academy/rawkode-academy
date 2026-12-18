@@ -58,6 +58,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+pub use crate::ci_deployment::{
+    CiBackendConfig, CiDeploymentConfig, DEFAULT_CI_DEADLINE_SECS, DEFAULT_CI_MAX_CONCURRENT,
+    DEFAULT_FLY_OIDC_SOCKET, DEFAULT_NAMESPACE_OIDC_AUDIENCE, MAX_CI_DEADLINE_SECS,
+    MAX_SELF_ISSUER_TTL_SECS, MIN_CI_DEADLINE_SECS, NamespaceAuthConfig, NamespaceBackendConfig,
+    OidcHttpMethod, OidcTokenProviderConfig,
+};
 pub use crate::did::Did;
 pub use crate::identity_ref::IdentityRef;
 use crate::identity_ref::is_provider_id;
@@ -80,6 +86,8 @@ pub struct Deployment {
     pub readers: Readers,
     /// Who other than the owners may participate (and so also read).
     pub participants: Readers,
+    /// Optional native CI deployment settings (`ci:` block).
+    pub ci: Option<CiDeploymentConfig>,
     /// The credentials push mirrors use, by id.
     pub mirrors: BTreeMap<String, MirrorCredential>,
 }
@@ -501,9 +509,13 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
         }
         Some(other) => return invalid(format!("mirrors is {other}, not a struct")),
     }
+    deployment.ci = match root.remove("ci") {
+        None => None,
+        Some(ci) => Some(crate::ci_deployment::parse_ci(ci)?),
+    };
     if let Some(key) = root.keys().next() {
         return invalid(format!(
-            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants and mirrors"
+            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants, mirrors and ci"
         ));
     }
     Ok(deployment)
@@ -980,8 +992,9 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
         let unknown = refused(json!({"owners": [OWNER], "registry": "ghcr.io"}));
         assert!(
             unknown.contains("\"registry\" is not a setting")
-                && unknown
-                    .contains("modules, sources, auth, owners, readers, participants and mirrors"),
+                && unknown.contains(
+                    "modules, sources, auth, owners, readers, participants, mirrors and ci"
+                ),
             "{unknown}"
         );
         let sources = json!({"github.com/rawkode": "ghcr.io/rawkode"});
@@ -1157,5 +1170,264 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
             load(&dir.path().join("missing.cue")),
             Err(DeploymentError::Read { .. })
         ));
+    }
+
+    #[test]
+    fn parses_ci_configuration_and_all_oidc_providers() {
+        let digest_image = "ghcr.io/rawkode-academy/tartan-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // Disabled default when ci block is minimal.
+        let minimal = parse(json!({
+            "owners": [OWNER],
+            "ci": {},
+        }))
+        .expect("minimal ci");
+        let ci = minimal.ci.expect("ci present");
+        assert_eq!(ci.max_concurrent, DEFAULT_CI_MAX_CONCURRENT);
+        assert_eq!(ci.default_deadline_secs, DEFAULT_CI_DEADLINE_SECS);
+        assert_eq!(ci.backend, CiBackendConfig::Disabled);
+        assert!(ci.allowed_repos.is_empty());
+
+        // Namespace + Fly OIDC provider loaded from CUE.
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(
+            dir.path(),
+            "forge.cue",
+            &format!(
+                r#"package forge
+
+owners: [{OWNER:?}]
+ci: {{
+	max_concurrent: 4
+	default_deadline_secs: 600
+	allowed_repos: ["acme/app", "pilot/*"]
+	runner_image: {digest_image:?}
+	cuenv_pin: "v0.27.1"
+	backend: namespace: {{
+		region_endpoint: "https://eu.compute.namespaceapis.com"
+		iam_endpoint: "https://iam.namespaceapis.com"
+		tenant_id: "tenant_123"
+		egress_allowlist: ["code.rawkode.academy:443", "cache.example.com:443"]
+		auth: {{
+			kind: "oidc"
+			provider: {{
+				kind: "fly"
+			}}
+		}}
+	}}
+}}
+"#
+            ),
+        );
+        let loaded = load(dir.path()).expect("valid cue");
+        let ci = loaded.ci.expect("ci");
+        assert_eq!(ci.max_concurrent, 4);
+        assert_eq!(ci.default_deadline_secs, 600);
+        assert!(ci.is_repo_allowed("repo_1", "acme/app"));
+        assert!(ci.is_repo_allowed("repo_2", "pilot/service"));
+        assert!(!ci.is_repo_allowed("repo_3", "other/service"));
+        assert_eq!(
+            ci.backend,
+            CiBackendConfig::Namespace(Box::new(NamespaceBackendConfig {
+                region_endpoint: "https://eu.compute.namespaceapis.com".into(),
+                iam_endpoint: "https://iam.namespaceapis.com".into(),
+                tenant_id: "tenant_123".into(),
+                egress_allowlist: vec![
+                    "code.rawkode.academy:443".into(),
+                    "cache.example.com:443".into(),
+                ],
+                auth: NamespaceAuthConfig::Oidc {
+                    audience: DEFAULT_NAMESPACE_OIDC_AUDIENCE.into(),
+                    provider: OidcTokenProviderConfig::Fly {
+                        socket: DEFAULT_FLY_OIDC_SOCKET.into(),
+                    },
+                },
+            }))
+        );
+
+        // File, HTTP, self_issuer, and dev static_token providers.
+        for auth in [
+            json!({
+                "kind": "oidc",
+                "audience": "custom.aud",
+                "provider": {"kind": "file", "path": "/var/run/secrets/oidc/token"},
+            }),
+            json!({
+                "kind": "oidc",
+                "provider": {
+                    "kind": "http",
+                    "url": "https://metadata.internal/token",
+                    "method": "POST",
+                    "audience_param": "aud",
+                    "audience_field": "audience",
+                    "response_field": "access_token",
+                    "auth_env": "METADATA_AUTH_HEADER",
+                },
+            }),
+            json!({
+                "kind": "oidc",
+                "provider": {
+                    "kind": "self_issuer",
+                    "issuer": "https://code.rawkode.academy",
+                    "subject": "tartan:ci:prod",
+                    "key_file_env": "TARTAN_CI_OIDC_KEY_FILE",
+                    "ttl_secs": 180,
+                },
+            }),
+            json!({
+                "kind": "static_token",
+                "token_env": "TARTAN_NAMESPACE_DEV_TOKEN",
+            }),
+        ] {
+            let parsed = parse(json!({
+                "owners": [OWNER],
+                "ci": {
+                    "runner_image": digest_image,
+                    "cuenv_pin": "v0.27.1",
+                    "backend": {
+                        "kind": "namespace",
+                        "region_endpoint": "https://eu.compute.namespaceapis.com",
+                        "iam_endpoint": "https://iam.namespaceapis.com",
+                        "tenant_id": "tenant_123",
+                        "auth": auth,
+                    },
+                },
+            }));
+            assert!(parsed.is_ok(), "expected valid auth: {parsed:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_invalid_ci_configuration_and_literal_secrets() {
+        let digest_image = "ghcr.io/rawkode-academy/tartan-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let refused = |ci: Value| {
+            parse(json!({"owners": [OWNER], "ci": ci}))
+                .expect_err("must be refused")
+                .to_string()
+        };
+
+        // Zero concurrency / out-of-bounds deadline.
+        assert!(refused(json!({"max_concurrent": 0})).contains("must be between"));
+        assert!(refused(json!({"default_deadline_secs": 10})).contains("must be between"));
+        assert!(refused(json!({"default_deadline_secs": 7200})).contains("must be between"));
+
+        // Unknown field rejected (closed schema).
+        assert!(refused(json!({"extra_field": true})).contains("is not a setting"));
+
+        // Non-digest-pinned runner image rejected.
+        assert!(
+            refused(json!({"runner_image": "ghcr.io/rawkode-academy/tartan-runner:latest"}))
+                .contains("digest-pinned")
+        );
+
+        // Missing runner_image or cuenv_pin when namespace backend enabled.
+        let ns_auth = json!({"kind": "static_token", "token_env": "NSC_TOKEN"});
+        assert!(
+            refused(json!({
+                "cuenv_pin": "v0.27.1",
+                "backend": {
+                    "kind": "namespace",
+                    "region_endpoint": "https://eu.compute.namespaceapis.com",
+                    "iam_endpoint": "https://iam.namespaceapis.com",
+                    "tenant_id": "t1",
+                    "auth": ns_auth,
+                },
+            }))
+            .contains("ci.runner_image is required")
+        );
+        assert!(
+            refused(json!({
+                "runner_image": digest_image,
+                "backend": {
+                    "kind": "namespace",
+                    "region_endpoint": "https://eu.compute.namespaceapis.com",
+                    "iam_endpoint": "https://iam.namespaceapis.com",
+                    "tenant_id": "t1",
+                    "auth": ns_auth,
+                },
+            }))
+            .contains("ci.cuenv_pin is required")
+        );
+
+        // Literal secrets refused everywhere in ci!
+        for bad_secret in [
+            json!({"token": "super-secret"}),
+            json!({
+                "runner_image": digest_image,
+                "cuenv_pin": "v0.27.1",
+                "backend": {
+                    "kind": "namespace",
+                    "region_endpoint": "https://eu.compute.namespaceapis.com",
+                    "iam_endpoint": "https://iam.namespaceapis.com",
+                    "tenant_id": "t1",
+                    "auth": {
+                        "kind": "static_token",
+                        "token": "nsc_literal_secret_not_allowed",
+                    },
+                },
+            }),
+            json!({
+                "runner_image": digest_image,
+                "cuenv_pin": "v0.27.1",
+                "backend": {
+                    "kind": "namespace",
+                    "region_endpoint": "https://eu.compute.namespaceapis.com",
+                    "iam_endpoint": "https://iam.namespaceapis.com",
+                    "tenant_id": "t1",
+                    "auth": {
+                        "kind": "oidc",
+                        "provider": {
+                            "kind": "self_issuer",
+                            "issuer": "https://code.rawkode.academy",
+                            "subject": "tartan",
+                            "private_key": "-----BEGIN EC PRIVATE KEY-----",
+                        },
+                    },
+                },
+            }),
+        ] {
+            let err = refused(bad_secret);
+            assert!(err.contains("literal secrets are forbidden"), "{err}");
+        }
+
+        // Passing a literal secret string into *_env is refused by env var regex.
+        let bad_env = refused(json!({
+            "runner_image": digest_image,
+            "cuenv_pin": "v0.27.1",
+            "backend": {
+                "kind": "namespace",
+                "region_endpoint": "https://eu.compute.namespaceapis.com",
+                "iam_endpoint": "https://iam.namespaceapis.com",
+                "tenant_id": "t1",
+                "auth": {
+                    "kind": "static_token",
+                    "token_env": "nsc_live_secret_value",
+                },
+            },
+        }));
+        assert!(bad_env.contains("environment variable name"), "{bad_env}");
+
+        // Self-issuer ttl > 300 refused.
+        let bad_ttl = refused(json!({
+            "runner_image": digest_image,
+            "cuenv_pin": "v0.27.1",
+            "backend": {
+                "kind": "namespace",
+                "region_endpoint": "https://eu.compute.namespaceapis.com",
+                "iam_endpoint": "https://iam.namespaceapis.com",
+                "tenant_id": "t1",
+                "auth": {
+                    "kind": "oidc",
+                    "provider": {
+                        "kind": "self_issuer",
+                        "issuer": "https://code.rawkode.academy",
+                        "subject": "tartan",
+                        "key_file_env": "TARTAN_KEY_FILE",
+                        "ttl_secs": 301,
+                    },
+                },
+            },
+        }));
+        assert!(bad_ttl.contains("must be between 1 and 300"), "{bad_ttl}");
     }
 }

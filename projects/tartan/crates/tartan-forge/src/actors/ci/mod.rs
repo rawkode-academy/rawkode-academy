@@ -1,0 +1,15 @@
+//! Native CI actors: [`CiControl`] (forge-wide admissions & concurrency leases) and [`CiLedger`]
+//! (per-repository run/attempt/check ledger, dispatch, observation, and strict fencing).
+
+pub(crate) mod control;
+pub(crate) mod ledger;
+
+pub use control::{
+    AcquireCiSlot, CiAdmissionsStatus, CiControl, CiLeaseSlot, GetCiAdmissions, ListCiSlots,
+    ReleaseCiSlot, RenewCiSlot, SetCiAdmissions, SlotAcquireResult,
+};
+pub use ledger::{
+    CancelCiRun, CheckRegistryGrant, CiAttemptView, CiCheckView, CiLedger, CiRunDetail,
+    CiRunMutationReply, CiRunSummary, DispatchCiReply, GetCiRun, IngestRefUpdate, ListCiChecks,
+    ListCiRuns, ManualDispatchCi, ReconcileCi, ReconcileSummary, RerunCiRun, WakeFromRepo,
+};

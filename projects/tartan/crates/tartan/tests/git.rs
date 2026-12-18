@@ -332,6 +332,8 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,
         state_dir: dir.join("state"),
+        ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
+        ci_config: None,
     })
     .expect("installed once");
     // The deployment lists no modules until a test syncs some.
@@ -361,6 +363,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             dir.join("mirrors-state"),
             |name| (name == "TARTAN_MIRROR_TEST_TOKEN").then(|| token().to_owned()),
         )),
+        ci_self_issuer: None,
     };
     common::serve(listener, imports::github(router(state), &base));
     let minted = common::admin_token(&client, &identity.owner, common::all_scopes()).await;

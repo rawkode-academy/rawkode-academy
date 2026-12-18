@@ -409,6 +409,8 @@ async fn identity_actor() {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,
         state_dir: std::env::temp_dir().join(format!("tartan-identity-test-{nanos}")),
+        ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
+        ci_config: None,
     })
     .expect("installed once");
 

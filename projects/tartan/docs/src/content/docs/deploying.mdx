@@ -38,6 +38,7 @@ participants: ["did:plc:bcdefghijklmnopqrstuvwxy"]
 | `owners` | identity references of the forge's administrators: at least one, each listed once |
 | `readers` | who else may read private repositories: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
 | `participants` | who may also open issues, comment and decide reviews assigned to them: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
+| `ci` | optional native CI settings: concurrency cap, deadline, allowed repositories, digest-pinned runner image, `cuenv_pin`, and runner backend with pluggable OIDC workload identity (see [Native CI](/ci/)) |
 
 ### Sign-in providers
 
@@ -99,7 +100,7 @@ Until group and repository membership exist, only owners may make other changes.
 
 A module comes from the source whose prefix matches the most whole elements of its path, and its repository there is the source's prefix followed by the module path. A registry on `localhost` or `127.0.0.1` is reached over plain HTTP unless it says `+secure`.
 
-The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants` and `mirrors`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` or `participants` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
+The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants`, `mirrors` and `ci`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` or `participants` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
 
 ### Push mirrors
 
@@ -119,7 +120,7 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 
 | Variable | Meaning |
 | --- | --- |
-| `TARTAN_PUBLIC_URL` | the browser-facing origin, `https` with no port or path. In production it serves the web interface, answering every app route (any path but the gateway's, such as `/acme/api/-/issues` or `/-/settings`) with its `index.html`, and proxies `/-/api/`, `/-/auth/`, `/-/hooks/`, `/-/health`, `/v2` and Git's smart HTTP endpoints (`<path>.git/info/refs`, `<path>.git/git-upload-pack` and `<path>.git/git-receive-pack`, unbuffered, with no request size limit) to the gateway from that one origin, since clone URLs are `<TARTAN_PUBLIC_URL>/<path>.git`; it is not the gateway's own address. OpenID providers redirect to it, and ATProto authorization servers fetch the forge's client metadata from it, so it must be reachable over public HTTPS by the authorization server of everyone who links an account or signs with `tt` |
+| `TARTAN_PUBLIC_URL` | the browser-facing origin, `https` with no port or path. In production it serves the web interface, answering every app route (any path but the gateway's, such as `/acme/api/-/issues` or `/-/settings`) with its `index.html`, and proxies `/-/api/`, `/-/auth/`, `/-/oidc/jwks.json`, `/.well-known/openid-configuration`, `/-/hooks/`, `/-/health`, `/v2` and Git's smart HTTP endpoints (`<path>.git/info/refs`, `<path>.git/git-upload-pack` and `<path>.git/git-receive-pack`, unbuffered, with no request size limit) to the gateway from that one origin, since clone URLs are `<TARTAN_PUBLIC_URL>/<path>.git`; it is not the gateway's own address. OpenID providers redirect to it, ATProto authorization servers fetch the forge's client metadata from it, and (when CI `self_issuer` is enabled) Namespace IAM fetches `/.well-known/openid-configuration` and `/-/oidc/jwks.json` from it, so it must be reachable over public HTTPS |
 | `TARTAN_WEB_DIR` | optional: the built web interface (`npm --prefix web run build` writes `web/dist`) for the gateway to serve itself, so `TARTAN_PUBLIC_URL` can front the gateway alone. It serves the build's files and `index.html` for every app route. Unset, something else must serve the web interface |
 | `TARTAN_OAUTH_KEYS_FILE` | the forge's private ES256 JWKS (mode 0600 or narrower) for linking ATProto accounts, made with `tt admin oauth keygen > keys.json`; the first key signs. Optional: without it, accounts cannot link ATProto identities |
 | `TARTAN_TRUSTED_PROXIES` | comma-separated CIDRs of your reverse proxies, whose `X-Forwarded-For` gives the client's address for rate limits; list exactly the proxy's addresses (empty by default) |
@@ -148,7 +149,7 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 
 ## The forge's registry
 
-The gateway serves the read half of the OCI Distribution API at `/v2/`: manifests, blobs and tag lists, `GET` and `HEAD`. It is what `CUE_REGISTRY` points at, both for the forge and for people:
+The gateway serves the OCI Distribution API at `/v2/`. It holds two kinds of repository: CUE modules, whose name's first element has a dot (`tartan.rawkode.academy/issues`), and the images people push under a repository's path (see [Images](/images/)). For modules it serves the read half, manifests, blobs and tag lists, `GET` and `HEAD`. It is what `CUE_REGISTRY` points at, both for the forge and for people:
 
 ```sh
 export CUE_REGISTRY=forge.example.com
@@ -156,7 +157,7 @@ cue mod tidy
 cue export
 ```
 
-Every write answers 405: only the forge fills its registry. Modules hold schemas and extension packages, never repository data, so the registry needs no token.
+Every write to a module answers 405: only the forge fills them. Modules hold schemas and extension packages, never repository data, so reading them needs no token. `GET /v2/` itself answers 401 with a Basic challenge when no credential is sent, so that container clients log in; `cue` does not ask for it.
 
 The registry serves only the module versions `modules` lists: a version it holds but the deployment no longer lists answers 404, as an unknown one does. A blob, or a manifest asked for by digest, is served under a module's name only when a listed version of that module is or references it.
 
@@ -186,7 +187,7 @@ sources: "github.com/cuenv": "registry.cue.works"
 modules: [
 	// …
 	"github.com/cuenv/cuenv@v0.86.0",
-	"github.com/cuenv/cuenv@v0.91.1",
+	"github.com/cuenv/cuenv@v0.92.0",
 ]
 ```
 

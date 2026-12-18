@@ -160,6 +160,7 @@ mod tests {
             display_name: Some(name.to_uppercase()),
             group: Some("Academy".into()),
             image: None,
+            ci_pipelines: vec![],
             open_issues: 0,
             installations: vec![],
         }

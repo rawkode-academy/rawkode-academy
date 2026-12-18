@@ -315,6 +315,8 @@ async fn sign_in_sign_push_and_protect_main() {
         identity_limits: IdentityLimits::default(),
         objects: store,
         state_dir: dir.join("state"),
+        ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
+        ci_config: None,
     })
     .expect("installed once");
     extensions.set_available([]);
@@ -331,6 +333,7 @@ async fn sign_in_sign_push_and_protect_main() {
         web_dir: None,
         imports: Default::default(),
         mirrors: Default::default(),
+        ci_self_issuer: None,
     };
     common::serve(listener, router(state));
 

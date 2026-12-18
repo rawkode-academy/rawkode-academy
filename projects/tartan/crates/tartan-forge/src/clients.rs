@@ -5,9 +5,11 @@ use rivetkit::TypedActorHandle;
 use rivetkit::TypedClientExt;
 use rivetkit::client::{Client, GetOrCreateOptions};
 
-use crate::actors::{EXTENSION, FORGE, GROUP, IDENTITY, INBOX, REPO, SUBSCRIBER};
+use crate::actors::{
+    CI_CONTROL, CI_LEDGER, EXTENSION, FORGE, GROUP, IDENTITY, INBOX, REPO, SUBSCRIBER,
+};
 use crate::services::services;
-use crate::{Extension, Forge, Group, Identity, Inbox, Repo, Subscriber};
+use crate::{CiControl, CiLedger, Extension, Forge, Group, Identity, Inbox, Repo, Subscriber};
 
 /// The forge's single [`Forge`] actor.
 pub fn forge_handle(client: &Client) -> Result<TypedActorHandle<Forge>> {
@@ -64,6 +66,21 @@ pub fn subscriber_handle(client: &Client, name: &str) -> Result<TypedActorHandle
 pub fn inbox_handle(client: &Client) -> Result<TypedActorHandle<Inbox>> {
     let forge_id = services()?.forge_id.as_str();
     client.get_or_create_typed::<Inbox>(INBOX, [forge_id], GetOrCreateOptions::default())
+}
+
+/// The forge-wide [`CiControl`] actor of this forge.
+pub fn ci_control_handle(client: &Client) -> Result<TypedActorHandle<CiControl>> {
+    let forge_id = services()?.forge_id.as_str();
+    client.get_or_create_typed::<CiControl>(CI_CONTROL, [forge_id], GetOrCreateOptions::default())
+}
+
+/// The per-repository [`CiLedger`] actor keyed by immutable `repo_id`.
+pub fn ci_ledger_handle(
+    client: &Client,
+    repo_id: &str,
+    pool: Option<String>,
+) -> Result<TypedActorHandle<CiLedger>> {
+    client.get_or_create_typed::<CiLedger>(CI_LEDGER, [repo_id], in_pool(pool))
 }
 
 fn in_pool(pool: Option<String>) -> GetOrCreateOptions {
