@@ -30,8 +30,8 @@ async fn a_hosted_client_and_logout_without_a_forge() {
     let port = free_port();
     let url = format!("http://127.0.0.1:{port}/tt-client.json");
     let login = [
-        "sign",
-        "--login",
+        "login",
+        "--signing",
         "--client-metadata-url",
         url.as_str(),
         "--handle",

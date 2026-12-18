@@ -32,7 +32,7 @@ fn random_base64url(bytes: usize) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(buffer))
 }
 
-fn percent(text: &str) -> String {
+pub(crate) fn percent(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 3);
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
@@ -59,9 +59,22 @@ fn device_name() -> String {
     }
 }
 
-/// `tt login`.
+/// `tt login` (and `tt login --signing`).
 pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<i32> {
     let mut config = Config::load(&ctx.dirs.config)?;
+    if args.signing {
+        let opts = crate::signcmd::SigningLoginOpts {
+            handle: args.handle.as_deref(),
+            forge: args.forge.as_deref(),
+            client: args.client,
+            client_metadata_url: args.client_metadata_url.as_deref(),
+            no_open: args.no_open,
+            port: args.port,
+            set_default: args.set_default,
+        };
+        crate::signcmd::login_signing(ctx, &mut config, &opts).await?;
+        return Ok(0);
+    }
     let Some(origin) = forge::choose(ctx, args.forge.as_deref(), &config)? else {
         bail!(
             "no forge configured: pass `--forge <url>` (for example `tt login --forge https://forge.example`)"
@@ -84,7 +97,11 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<i32> {
     );
     loopback::present(&url, &format!("approve tt on {device}"), args.no_open);
     let query = listener
-        .wait("/forge", &loopback::page("tt is signed in to the forge."))
+        .wait(
+            "/forge",
+            &state_value,
+            &loopback::page("tt is signed in to the forge."),
+        )
         .await?;
     drop(listener);
     if query.get("state") != Some(&state_value) {
@@ -136,7 +153,8 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<i32> {
     }
     let Some(did) = me.did.clone() else {
         println!(
-            "No ATProto account is linked to this forge account, so signing is not set up. Link              one in the forge's settings ({origin}/-/settings), then run `tt sign --login`."
+            "No ATProto account is linked to this forge account, so signing is not set up. Link \
+             one in the forge's settings ({origin}/-/settings), then run `tt login --signing`."
         );
         return Ok(0);
     };
@@ -164,7 +182,7 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<i32> {
         Ok(()) => Ok(0),
         Err(error) => {
             eprintln!(
-                "tt: signing is not set up: run `tt sign --login` ({error:#}). The forge session \
+                "tt: signing is not set up: run `tt login --signing` ({error:#}). The forge session \
                  is kept."
             );
             Ok(1)
@@ -237,7 +255,7 @@ pub fn client_spec(
     })
 }
 
-/// `tt sign --login`'s work: signs in, stores the session, applies the default signing DID
+/// `tt login --signing`'s work: signs in, stores the session, applies the default signing DID
 /// rule and never touches the default forge.
 pub async fn signing_login(
     ctx: &Ctx,
@@ -363,7 +381,7 @@ pub async fn logout(ctx: &Ctx, args: LogoutArgs) -> Result<i32> {
         println!("No credentials were stored.");
     } else {
         println!(
-            "Local credentials are deleted. If a credential may be compromised, follow `tt sign revoke --help`."
+            "Local credentials are deleted. If a credential may be compromised, follow `tt signature revoke --help`."
         );
     }
     Ok(code)
@@ -442,7 +460,7 @@ pub async fn status(ctx: &Ctx, args: StatusArgs) -> Result<i32> {
 
     let mut signing_json = Vec::new();
     if index.signing.is_empty() {
-        lines.push("Signing: no signing session (`tt sign --login`)".to_owned());
+        lines.push("Signing: no signing session (`tt login --signing`)".to_owned());
     }
     for (did, entry) in &index.signing {
         let ends = entry.ends_at();
@@ -458,7 +476,7 @@ pub async fn status(ctx: &Ctx, args: StatusArgs) -> Result<i32> {
             format_time(ends)
         );
         if ends - now < 2 * 24 * 60 * 60 * 1000 {
-            line.push_str(" — fewer than two days remain: run `tt sign --login` soon");
+            line.push_str(" — fewer than two days remain: run `tt login --signing` soon");
         }
         lines.push(line);
         signing_json.push(json!({"did": did, "client_id": entry.client_id, "forge": entry.forge, "issuer": entry.issuer, "ends_at": ends, "default": config.file.default_signing_did.as_deref() == Some(did.as_str())}));

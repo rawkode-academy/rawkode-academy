@@ -1,9 +1,9 @@
 //! `tt`, the Tartan command-line interface (design D16).
 //!
 //! `tt` signs in to forges, manages access tokens, resolves identities, signs and verifies Git
-//! objects as Git's `gpg.x509.program`, and holds the operator commands. When Git runs it to
-//! sign or verify (`tt --status-fd=…`, or `tt sign --status-fd=…`), its argument list is
-//! recognised and parsed by hand before clap, because Git's argv is not a `tt` command line.
+//! and Jujutsu objects as a `gpgsm` / `gpg.x509.program` helper, and holds the operator commands.
+//! When Git or Jujutsu runs it to sign or verify (`tt --status-fd=…`), its argument list is
+//! recognised and parsed by hand before clap, because `gpgsm` argv is not a `tt` CLI subcommand.
 
 mod account;
 mod admin;
@@ -51,14 +51,9 @@ fn main() {
 }
 
 async fn run(args: Vec<String>) -> i32 {
-    // Git's signing program interface, with or without a leading `sign`.
-    let gpg_args = match args.first().map(String::as_str) {
-        Some("sign") if gpg::is_gpg_argv(&args[1..]) => Some(&args[1..]),
-        _ if gpg::is_gpg_argv(&args) => Some(&args[..]),
-        _ => None,
-    };
-    if let Some(gpg_args) = gpg_args {
-        return git_program(gpg_args).await;
+    // Git/Jujutsu gpgsm signing program interface.
+    if gpg::is_gpg_argv(&args) {
+        return git_program(&args).await;
     }
     let cli = Cli::parse_from(std::iter::once("tt".to_owned()).chain(args));
     if let Command::Admin(admin) = cli.command {
@@ -81,7 +76,8 @@ async fn run(args: Vec<String>) -> i32 {
         Command::Identity(identity) => match identity.command {
             IdentityCommand::Resolve { who } => account::resolve(&ctx, &who).await,
         },
-        Command::Sign(sign) => signcmd::run(&ctx, *sign).await,
+        Command::Git(git) => signcmd::run_git(&ctx, git).await,
+        Command::Signature(signature) => signcmd::run_signature(&ctx, signature).await,
         Command::Admin(_) => Ok(0),
     };
     report(result)

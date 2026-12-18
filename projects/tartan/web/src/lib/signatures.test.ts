@@ -80,7 +80,7 @@ describe("the label table", () => {
 		[pending({ last_error: "PDS unreachable" }), "Retrying: PDS unreachable", "neutral", undefined],
 		[
 			pending({ record_missing: true }),
-			"Waiting for @alice.test to publish the signature record (`tt sign --flush`); checked again hourly for up to seven days",
+			"Waiting for @alice.test to publish the signature record (`tt git flush`); checked again hourly for up to seven days",
 			"neutral",
 			undefined,
 		],
@@ -98,7 +98,7 @@ describe("the label table", () => {
 		expect(
 			signatureLabel(stored({ status: "unverifiable", record_missing: true }), person).detail,
 		).toBe(
-			"Signature record was not published within seven days; @alice.test can publish it and run `tt sign recheck`",
+			"Signature record was not published within seven days; @alice.test can publish it and run `tt signature recheck`",
 		);
 	});
 

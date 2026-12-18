@@ -3,7 +3,7 @@
 //!
 //! A default that changes unasked would silently redirect later commands, so only two places
 //! write them, each only when the default is unset or `--set-default` is given:
-//! [`Config::offer_forge`] (`tt login`) and [`Config::offer_signing_did`] (`tt sign --login`,
+//! [`Config::offer_forge`] (`tt login`) and [`Config::offer_signing_did`] (`tt login --signing`,
 //! and `tt login`'s first-run signing login).
 
 use std::path::{Path, PathBuf};
@@ -94,7 +94,7 @@ impl Config {
         Ok(offered)
     }
 
-    /// `tt sign --login`'s rule: `did` becomes the default signing DID when none is set or
+    /// `tt login --signing`'s rule: `did` becomes the default signing DID when none is set or
     /// `set_default`.
     pub fn offer_signing_did(&mut self, did: &str, set_default: bool) -> Result<Offered> {
         let offered = decide(self.file.default_signing_did.as_deref(), did, set_default);

@@ -43,12 +43,19 @@ pub fn positional(value: Value) -> Vec<Value> {
     }
 }
 
+fn is_local_endpoint(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(crate::ctx::is_loopback_host))
+        .unwrap_or(false)
+}
+
 fn client() -> Client {
     let endpoint = std::env::var("RIVET_ENDPOINT")
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "http://127.0.0.1:6420".to_owned());
-    let local = endpoint.contains("127.0.0.1") || endpoint.contains("localhost");
+    let local = is_local_endpoint(&endpoint);
     let token = std::env::var("RIVET_TOKEN")
         .ok()
         .filter(|value| !value.is_empty())
@@ -191,5 +198,18 @@ mod tests {
         assert_eq!(key["d"].as_str().map(str::len), Some(43));
         assert_eq!(key["x"].as_str().map(str::len), Some(43));
         assert!(key["kid"].as_str().is_some_and(|kid| !kid.is_empty()));
+    }
+
+    #[test]
+    fn local_endpoint_checks_parsed_url_host() {
+        assert!(is_local_endpoint("http://127.0.0.1:6420"));
+        assert!(is_local_endpoint("http://localhost:6420"));
+        assert!(is_local_endpoint("http://[::1]:6420"));
+        assert!(!is_local_endpoint("https://localhost.attacker.example"));
+        assert!(!is_local_endpoint("https://attacker.example/127.0.0.1"));
+        assert!(!is_local_endpoint(
+            "https://attacker.example/?host=localhost"
+        ));
+        assert!(!is_local_endpoint("not a url with localhost"));
     }
 }

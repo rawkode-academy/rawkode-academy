@@ -41,7 +41,7 @@ export const signatureLabel = (
 		case "pending":
 			if (result.record_missing) {
 				return {
-					label: `Waiting for ${signer} to publish the signature record (\`tt sign --flush\`); ` +
+					label: `Waiting for ${signer} to publish the signature record (\`tt git flush\`); ` +
 						"checked again hourly for up to seven days",
 					tone: "neutral",
 				};
@@ -87,7 +87,7 @@ export const signatureLabel = (
 					label: "Could not verify",
 					tone: "warning",
 					detail: `Signature record was not published within seven days; ${signer} can publish it ` +
-						"and run `tt sign recheck`",
+						"and run `tt signature recheck`",
 				};
 			}
 			return { label: "Could not verify", tone: "warning", ...(detail ? { detail } : {}) };

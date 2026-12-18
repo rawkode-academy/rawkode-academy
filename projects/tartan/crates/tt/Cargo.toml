@@ -35,6 +35,7 @@ keyring.workspace = true
 p256.workspace = true
 reqwest.workspace = true
 rivetkit-client.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_ipld_dagcbor.workspace = true
 serde_json.workspace = true

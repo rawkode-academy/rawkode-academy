@@ -115,6 +115,22 @@ pub struct Status {
     pub reported: Vec<Reported>,
 }
 
+/// Wall-clock source for timestamps, expiry checks, and cache TTLs.
+pub trait Clock: Send + Sync {
+    /// Current time in Unix milliseconds.
+    fn now_ms(&self) -> i64;
+}
+
+/// System wall clock backed by [`std::time::SystemTime`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        now_ms()
+    }
+}
+
 /// The current time in Unix milliseconds.
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()

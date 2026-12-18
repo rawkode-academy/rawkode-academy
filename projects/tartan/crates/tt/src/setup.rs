@@ -1,4 +1,4 @@
-//! `tt sign --setup`, `--setup --hook` and `--setup --undo` (design D7, *`tt sign` as Git's
+//! `tt git setup`, `tt git setup --hook`, and `tt git undo` (design D7, *`tt` as Git's
 //! signing program* and *Publishing the queue*).
 //!
 //! Setup writes, with `git config` in the repository (or the user's configuration with
@@ -92,8 +92,8 @@ fn setup_did(ctx: &Ctx, explicit: Option<&str>) -> Result<Option<String>> {
         (Some(only), None) => Ok(Some(only.clone())),
         (None, _) => Ok(None),
         (Some(_), Some(_)) => bail!(
-            "several signing sessions and no default signing DID; choose one with `tt sign \
-             --setup --did <DID>`"
+            "several signing sessions and no default signing DID; choose one with `tt git setup \
+             --did <DID>`"
         ),
     }
 }
@@ -106,7 +106,7 @@ where
 {
     if request.hook && request.global {
         bail!(
-            "hooks are per repository and tt never sets core.hooksPath; run `tt sign --setup \
+            "hooks are per repository and tt never sets core.hooksPath; run `tt git setup \
              --hook` in each repository where offline work is pushed (nothing was changed)"
         );
     }
@@ -131,6 +131,7 @@ where
     if request.verify_only {
         warn_replacing(scope, "gpg.x509.program", &program)?;
         scope.set("gpg.x509.program", &program)?;
+        record_custom_program(scope, &program)?;
         println!("gpg.x509.program = {program}");
         println!("Git now verifies Tartan signatures with tt; nothing else changed.");
         if let Some(hook) = hook {
@@ -145,7 +146,7 @@ where
     };
     if request.did.is_some() && SigningSession::load(ctx, &did)?.is_none() {
         eprintln!(
-            "tt: warning: no signing session is stored for {did}; run `tt sign --login --handle \
+            "tt: warning: no signing session is stored for {did}; run `tt login --signing --handle \
              {did}` before signing"
         );
     }
@@ -167,6 +168,7 @@ where
         scope.set(key, value)?;
         println!("{key} = {value}");
     }
+    record_custom_program(scope, &program)?;
     if !scope.get_all("tt.trustedSigner")?.contains(&did) {
         scope.add("tt.trustedSigner", &did)?;
     }
@@ -174,11 +176,11 @@ where
     match (&hook, request.global) {
         (Some(hook), _) => install_hook(hook, &program)?,
         (None, true) => println!(
-            "The pre-push hook is per repository: run `tt sign --setup --hook` in each \
-             repository where offline work is pushed, or `tt sign --flush` before pushing."
+            "The pre-push hook is per repository: run `tt git setup --hook` in each \
+             repository where offline work is pushed, or `tt git flush` before pushing."
         ),
         (None, false) => println!(
-            "Hint: `tt sign --setup --hook` publishes signatures queued offline before each push."
+            "Hint: `tt git setup --hook` publishes signatures queued offline before each push."
         ),
     }
     Ok(())
@@ -244,12 +246,12 @@ pub fn hook_script(program: &str) -> String {
     format!(
         "#!/bin/sh\n\
          {HOOK_MARKER}\n\
-         # Written by `tt sign --setup --hook`: publishes queued Tartan signature records, then\n\
+         # Written by `tt git setup --hook`: publishes queued Tartan signature records, then\n\
          # runs the hook that was here before (pre-push.tt-chained) with Git's arguments and\n\
-         # input. `tt sign --setup --undo` removes it and restores that hook.\n\
+         # input. `tt git undo` removes it and restores that hook.\n\
          tt_program={program}\n\
          if command -v \"$tt_program\" >/dev/null 2>&1; then\n\
-         \t\"$tt_program\" sign --flush --hook </dev/null\n\
+         \t\"$tt_program\" git flush --hook </dev/null\n\
          else\n\
          \techo \"tt-sign-hook: $tt_program was not found; queued signature records were not published\" >&2\n\
          fi\n\
@@ -284,9 +286,25 @@ fn install_hook(plan: &HookPlan, program: &str) -> Result<()> {
     Ok(())
 }
 
-/// `tt sign --setup --undo`.
+const CUSTOM_PROGRAM_KEY: &str = "tt.setupProgram";
+
+fn record_custom_program(scope: Scope, program: &str) -> Result<()> {
+    if is_tt_program(program) {
+        scope.unset(CUSTOM_PROGRAM_KEY)?;
+    } else {
+        scope.set(CUSTOM_PROGRAM_KEY, program)?;
+    }
+    Ok(())
+}
+
+/// `tt git undo`.
 pub fn undo(global: bool) -> Result<()> {
     let scope = if global { Scope::Global } else { Scope::Local };
+    if scope == Scope::Local {
+        git::run(&["rev-parse", "--git-dir"]).map_err(|_| {
+            anyhow!("not in a Git repository; run this inside one, or use --global")
+        })?;
+    }
     let in_force = scope.get("gpg.format")?.as_deref() == Some("x509");
     let signing_key = scope.get("user.signingKey")?;
     let tt_did = signing_key.filter(|key| key.starts_with("did:"));
@@ -294,11 +312,15 @@ pub fn undo(global: bool) -> Result<()> {
         scope.unset("gpg.format")?;
         println!("unset gpg.format");
     }
+    let recorded_custom = scope.get(CUSTOM_PROGRAM_KEY)?;
     if let Some(program) = scope.get("gpg.x509.program")?
-        && is_tt_program(&program)
+        && (is_tt_program(&program) || recorded_custom.as_deref() == Some(program.as_str()))
     {
         scope.unset("gpg.x509.program")?;
         println!("unset gpg.x509.program");
+    }
+    if recorded_custom.is_some() {
+        scope.unset(CUSTOM_PROGRAM_KEY)?;
     }
     if let Some(did) = &tt_did {
         scope.unset("user.signingKey")?;
@@ -314,7 +336,7 @@ pub fn undo(global: bool) -> Result<()> {
             }
         }
     }
-    if !global && git::run(&["rev-parse", "--git-dir"]).is_ok() {
+    if !global {
         let path = git::hook_path()?;
         if path.exists() && is_marked(&path) {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
@@ -331,11 +353,27 @@ pub fn undo(global: bool) -> Result<()> {
 }
 
 fn is_tt_program(program: &str) -> bool {
+    if let Ok(current) = std::env::current_exe().and_then(|p| p.canonicalize())
+        && let Ok(candidate) = Path::new(program).canonicalize()
+        && candidate == current
+    {
+        return true;
+    }
     let name = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    name == "tt" || name == "tt.exe"
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".sh"))
+        .or_else(|| name.strip_suffix(".cmd"))
+        .or_else(|| name.strip_suffix(".bat"))
+        .unwrap_or(name);
+    stem == "tt"
+        || stem.starts_with("tt-")
+        || stem.starts_with("tt_")
+        || stem.ends_with("-tt")
+        || stem.ends_with("_tt")
 }
 
 #[cfg(test)]
@@ -347,16 +385,21 @@ mod tests {
         let script = hook_script("/opt/my tools/tt");
         assert!(script.lines().any(|line| line == HOOK_MARKER));
         assert!(script.contains("tt_program='/opt/my tools/tt'"));
-        assert!(script.contains("sign --flush --hook </dev/null"));
+        assert!(script.contains("git flush --hook </dev/null"));
         assert!(script.contains("exec \"$chained\" \"$@\""));
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 
     #[test]
-    fn tt_programs_are_recognised() {
+    fn tt_programs_and_wrappers_are_recognised() {
         assert!(is_tt_program("tt"));
         assert!(is_tt_program("/usr/local/bin/tt"));
+        assert!(is_tt_program("/usr/local/bin/tt.exe"));
+        assert!(is_tt_program("/opt/wrappers/tt-wrapper.sh"));
+        assert!(is_tt_program("/opt/wrappers/tt_sign"));
+        assert!(is_tt_program("/opt/wrappers/my-tt"));
         assert!(!is_tt_program("gitsign"));
         assert!(!is_tt_program("/usr/bin/gpgsm"));
+        assert!(!is_tt_program("gpg"));
     }
 }
