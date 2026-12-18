@@ -12,6 +12,8 @@ dev-identity = ["tartan-atproto/dev-identity"]
 # Test support: actions that seed an org-based forge, and a fault-injection point in the
 # migration. Never enabled in release builds.
 legacy-org-seed = []
+# Test doubles for CI runner backends (`FakeRunnerBackend`). Never enabled in release builds.
+test-utils = []
 
 [dependencies]
 anyhow.workspace = true

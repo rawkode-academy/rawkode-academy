@@ -58,8 +58,8 @@ tracing-subscriber.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-# The migration tests seed an org-based forge.
-tartan-forge = { workspace = true, features = ["legacy-org-seed"] }
+# The migration tests seed an org-based forge; CI ledger tests use `FakeRunnerBackend`.
+tartan-forge = { workspace = true, features = ["legacy-org-seed", "test-utils"] }
 # The identity tests serve did:web documents from loopback hosts, which only the development
 # identity rules accept.
 tartan-atproto = { workspace = true, features = ["dev-identity"] }

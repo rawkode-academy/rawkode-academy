@@ -12,24 +12,27 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tartan_attempt_bootstrap::{
-    BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES, RegistryLogin,
-    UnresolvableBasePolicy,
+    BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES,
+    REGISTRY_GRANT_ENV_VAR, RegistryLogin, UnresolvableBasePolicy,
 };
 use tartan_config::deployment::NamespaceBackendConfig;
 use tartan_forge::Clock;
 use tartan_forge::ci::{
-    BackendError, CreateInstanceRequest, InstanceHandle, InstanceObservation, InstancePhase,
-    RunnerBackend,
+    BackendError, CreateInstanceRequest, ExitDiagnostics, InstanceHandle, InstanceObservation,
+    InstancePhase, RunnerBackend,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::auth::NamespaceAuth;
+use crate::auth::{
+    HTTP_CONNECT_TIMEOUT, HTTP2_KEEPALIVE_INTERVAL, HTTP2_KEEPALIVE_TIMEOUT, NamespaceAuth,
+    read_response_bounded, validate_endpoint_https,
+};
 use crate::wire::{
     CommandPayload, ConnectErrorBody, ContainerSpecPayload, CreateInstancePayload,
     DOCUMENTED_PURPOSE, EgressMatcherPayload, EgressPolicyPayload, EgressRulePayload,
     InstanceIdPayload, InstanceMetadata, InstanceResponse, InstanceShape, LABEL_ATTEMPT_ID,
-    LABEL_FORGE_ID, LABEL_MANAGED, LABEL_REPO_ID, LABEL_RUN_ID, ListInstancesPayload,
+    LABEL_FORGE_ID, LABEL_MANAGED, LABEL_POOL, LABEL_REPO_ID, LABEL_RUN_ID, ListInstancesPayload,
     ListInstancesResponse, NetworkPolicyPayload, RPC_CREATE_INSTANCE, RPC_DESCRIBE_INSTANCE,
     RPC_DESTROY_INSTANCE, RPC_LIST_INSTANCES, RPC_RUN_COMMAND_SYNC, RPC_WAIT_INSTANCE_SYNC,
     RunCommandSyncPayload, RunCommandSyncResponse, format_rfc3339_ms, parse_rfc3339_ms,
@@ -52,7 +55,12 @@ const COMMAND_CONNECT_GRACE: Duration = Duration::from_secs(120);
 /// First delay between `RunCommandSync` connect retries (capped at a tenth of the grace);
 /// doubles up to [`MAX_CONNECT_BACKOFF`].
 const FIRST_CONNECT_BACKOFF: Duration = Duration::from_secs(2);
+/// Lower bound on connect retry backoff so tiny `command_connect_grace` values never spin at
+/// `Duration::ZERO`.
+const MIN_CONNECT_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONNECT_BACKOFF: Duration = Duration::from_secs(15);
+/// Maximum pages fetched in a single `ListInstances` pagination loop (guards against cursor cycles).
+const MAX_LIST_PAGES: usize = 100;
 
 /// Additional tuning options for [`NamespaceRunnerBackend`].
 #[derive(Clone, Debug)]
@@ -138,15 +146,33 @@ impl NamespaceRunnerBackend {
         clock: Arc<dyn Clock>,
         options: NamespaceBackendOptions,
     ) -> Result<Self, BackendError> {
+        let https_only = validate_endpoint_https(&config.region_endpoint, "Namespace compute")?;
+        let mut validated_egress = Vec::with_capacity(config.egress_allowlist.len());
+        for target in &config.egress_allowlist {
+            validated_egress.push(validate_egress_target(target)?);
+        }
+
         let control_client = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(options.control_timeout)
+            .http2_keep_alive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
+            .tcp_keepalive(Some(HTTP2_KEEPALIVE_INTERVAL))
+            .https_only(https_only)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
                 BackendError::Permanent(format!("build Namespace HTTP client: {err}"))
             })?;
         let command_client = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(options.command_timeout)
+            .http2_keep_alive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
+            .tcp_keepalive(Some(HTTP2_KEEPALIVE_INTERVAL))
+            .https_only(https_only)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
@@ -156,7 +182,7 @@ impl NamespaceRunnerBackend {
         Ok(Self {
             forge_id: forge_id.into(),
             region_endpoint: config.region_endpoint.trim_end_matches('/').to_owned(),
-            egress_allowlist: config.egress_allowlist.clone(),
+            egress_allowlist: validated_egress,
             auth,
             control_client,
             command_client,
@@ -207,14 +233,28 @@ impl NamespaceRunnerBackend {
                     &req.lease_token,
                 ),
             }),
+            deadline_secs: Some(req.deadline_secs),
         }
     }
 
-    fn build_bootstrap_args(
+    /// Builds bootstrap CLI arguments and per-command environment variables.
+    ///
+    /// Keeps [`RegistryLogin::grant`] strictly out of `--spec-b64` CLI argv so the secret never
+    /// appears in `/proc/<pid>/cmdline`; `tartan-attempt-bootstrap` hydrates it from
+    /// [`REGISTRY_GRANT_ENV_VAR`].
+    fn build_bootstrap_invocation(
         &self,
         spec: &BootstrapLaunchSpec,
-    ) -> Result<Vec<String>, BackendError> {
-        let json = serde_json::to_vec(spec)
+    ) -> Result<(Vec<String>, BTreeMap<String, String>), BackendError> {
+        let mut cli_spec = spec.clone();
+        let mut env = BTreeMap::new();
+        if let Some(registry) = cli_spec.registry.as_mut()
+            && !registry.grant.is_empty()
+        {
+            let grant = std::mem::take(&mut registry.grant);
+            env.insert(REGISTRY_GRANT_ENV_VAR.to_owned(), grant);
+        }
+        let json = serde_json::to_vec(&cli_spec)
             .map_err(|err| BackendError::Permanent(format!("serialize bootstrap spec: {err}")))?;
         let mut args = vec!["--spec-b64".to_owned(), STANDARD.encode(json)];
         if let Some(cue_gen) = &self.options.prebaked_cue_gen {
@@ -225,7 +265,7 @@ impl NamespaceRunnerBackend {
             args.push("--npm-cache-dir".to_owned());
             args.push(npm_cache.clone());
         }
-        Ok(args)
+        Ok((args, env))
     }
 
     fn build_network_policy(&self) -> NetworkPolicyPayload {
@@ -235,17 +275,10 @@ impl NamespaceRunnerBackend {
                 rules: self
                     .egress_allowlist
                     .iter()
-                    .map(|target| EgressRulePayload {
+                    .map(|domain| EgressRulePayload {
                         op: "ALLOW".to_owned(),
-                        // Namespace matches exact domain names; the allowlist may carry a port.
                         matcher: EgressMatcherPayload {
-                            match_domains: vec![
-                                target
-                                    .rsplit_once(':')
-                                    .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
-                                    .map_or(target.as_str(), |(host, _)| host)
-                                    .to_owned(),
-                            ],
+                            match_domains: vec![domain.clone()],
                         },
                     })
                     .collect(),
@@ -260,6 +293,12 @@ impl NamespaceRunnerBackend {
             .and_then(parse_rfc3339_ms)
             .unwrap_or_else(|| self.clock.now_ms());
         let deadline_at_ms = meta.deadline.as_deref().and_then(parse_rfc3339_ms);
+        let pool = meta
+            .labels
+            .get(LABEL_POOL)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         InstanceHandle {
             instance_id: meta.instance_id.clone(),
             attempt_id: meta
@@ -271,6 +310,7 @@ impl NamespaceRunnerBackend {
             repo_id: meta.labels.get(LABEL_REPO_ID).cloned().unwrap_or_default(),
             created_at_ms,
             deadline_at_ms,
+            pool,
         }
     }
 
@@ -305,15 +345,12 @@ impl NamespaceRunnerBackend {
                 })?;
 
             let status = response.status();
-            let bytes = response.bytes().await.map_err(|err| {
-                BackendError::Transient(format!("Namespace RPC {rpc_path} body read error: {err}"))
-            })?;
-
-            if bytes.len() > MAX_CONTROL_RESPONSE_BYTES {
-                return Err(BackendError::Permanent(format!(
-                    "Namespace RPC {rpc_path} response exceeded {MAX_CONTROL_RESPONSE_BYTES} bytes"
-                )));
-            }
+            let bytes = read_response_bounded(
+                response,
+                MAX_CONTROL_RESPONSE_BYTES,
+                &format!("Namespace RPC {rpc_path}"),
+            )
+            .await?;
 
             if status.is_success() {
                 return serde_json::from_slice::<Resp>(&bytes).map_err(|err| {
@@ -349,6 +386,7 @@ impl NamespaceRunnerBackend {
         instance_id: String,
         bootstrap_args: Vec<String>,
         command_endpoint: Option<String>,
+        bootstrap_env: BTreeMap<String, String>,
     ) -> JoinHandle<()> {
         let client = self.command_client.clone();
         let region_endpoint = self.region_endpoint.clone();
@@ -379,10 +417,15 @@ impl NamespaceRunnerBackend {
                     let run_payload = RunCommandSyncPayload {
                         instance_id: instance_id.clone(),
                         target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
-                        command: CommandPayload { command },
+                        command: CommandPayload {
+                            command,
+                            environment: bootstrap_env,
+                        },
                     };
                     let give_up_at = tokio::time::Instant::now() + connect_grace;
-                    let mut backoff = FIRST_CONNECT_BACKOFF.min(connect_grace / 10);
+                    let mut backoff = FIRST_CONNECT_BACKOFF
+                        .min(connect_grace / 10)
+                        .max(MIN_CONNECT_BACKOFF);
                     loop {
                         let result = Self::call_rpc::<_, RunCommandSyncResponse>(
                             &client,
@@ -412,6 +455,43 @@ impl NamespaceRunnerBackend {
                 .commands
                 .insert(instance_id, CommandExecutionState::Completed(result));
         })
+    }
+
+    async fn list_instances_paginated(
+        &self,
+        labels: &[(&str, &str)],
+    ) -> Result<Vec<InstanceMetadata>, BackendError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..MAX_LIST_PAGES {
+            let mut filter = ListInstancesPayload::equal(labels);
+            filter.pagination_cursor = cursor.clone();
+
+            let resp: ListInstancesResponse = Self::call_rpc(
+                &self.control_client,
+                &self.region_endpoint,
+                &self.auth,
+                RPC_LIST_INSTANCES,
+                &filter,
+            )
+            .await?;
+
+            all.extend(resp.instances);
+
+            let next_cursor = resp
+                .pagination_cursor
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty());
+            match next_cursor {
+                Some(next) if Some(next.as_str()) != cursor.as_deref() => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+
+        Ok(all)
     }
 
     async fn abort_and_forget(&self, instance_id: &str) {
@@ -462,6 +542,9 @@ impl RunnerBackend for NamespaceRunnerBackend {
         labels.insert(LABEL_REPO_ID.to_owned(), req.repo_id.clone());
         labels.insert(LABEL_RUN_ID.to_owned(), req.run_id.clone());
         labels.insert(LABEL_ATTEMPT_ID.to_owned(), req.attempt_id.clone());
+        if let Some(pool) = req.pool.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            labels.insert(LABEL_POOL.to_owned(), pool.to_owned());
+        }
 
         // Keep container PID 1 in idle standby mode so it never races with `CommandService/RunCommandSync`,
         // which executes `tartan-attempt-bootstrap --spec-b64 ...` strictly once and captures the
@@ -488,16 +571,28 @@ impl RunnerBackend for NamespaceRunnerBackend {
             }],
         };
 
-        let response: InstanceResponse = Self::call_rpc(
+        let response: InstanceResponse = match Self::call_rpc(
             &self.control_client,
             &self.region_endpoint,
             &self.auth,
             RPC_CREATE_INSTANCE,
             &payload,
         )
-        .await?;
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                // Never leak launch specs (and their RegistryLogin.grant) in RAM when CreateInstance fails.
+                // Crash / ambiguous-create recovery supplies `launch_req` on `observe()`.
+                let mut guard = self.tracker.lock().await;
+                guard.specs_by_attempt.remove(&req.attempt_id);
+                return Err(err);
+            }
+        };
         let meta = response.into_metadata();
         if meta.instance_id.trim().is_empty() {
+            let mut guard = self.tracker.lock().await;
+            guard.specs_by_attempt.remove(&req.attempt_id);
             return Err(BackendError::Permanent(
                 "Namespace CreateInstance returned empty instance_id".to_owned(),
             ));
@@ -528,6 +623,12 @@ impl RunnerBackend for NamespaceRunnerBackend {
             repo_id: req.repo_id.clone(),
             created_at_ms,
             deadline_at_ms: effective_deadline,
+            pool: req
+                .pool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 
@@ -535,23 +636,15 @@ impl RunnerBackend for NamespaceRunnerBackend {
         &self,
         attempt_id: &str,
     ) -> Result<Option<InstanceHandle>, BackendError> {
-        let filter = ListInstancesPayload::equal(&[
-            (LABEL_MANAGED, "true"),
-            (LABEL_FORGE_ID, &self.forge_id),
-            (LABEL_ATTEMPT_ID, attempt_id),
-        ]);
+        let instances = self
+            .list_instances_paginated(&[
+                (LABEL_MANAGED, "true"),
+                (LABEL_FORGE_ID, &self.forge_id),
+                (LABEL_ATTEMPT_ID, attempt_id),
+            ])
+            .await?;
 
-        let resp: ListInstancesResponse = Self::call_rpc(
-            &self.control_client,
-            &self.region_endpoint,
-            &self.auth,
-            RPC_LIST_INSTANCES,
-            &filter,
-        )
-        .await?;
-
-        let found = resp
-            .instances
+        let found = instances
             .into_iter()
             .find(|inst| {
                 inst.labels.get(LABEL_ATTEMPT_ID).map(String::as_str) == Some(attempt_id)
@@ -564,23 +657,24 @@ impl RunnerBackend for NamespaceRunnerBackend {
         Ok(found)
     }
 
-    async fn observe(&self, instance_id: &str) -> Result<InstanceObservation, BackendError> {
+    async fn observe(
+        &self,
+        instance_id: &str,
+        launch_req: Option<&CreateInstanceRequest>,
+    ) -> Result<InstanceObservation, BackendError> {
         // 1. Check if an in-flight `RunCommandSync` task has already completed.
+        //    CRITICAL: Peek/clone WITHOUT popping or destroying the result! The ledger must
+        //    persist the report to object storage and commit SQLite BEFORE calling `ack_result`
+        //    / `reap`, so transient persistence errors never lose a completed build result.
         let finished_cmd = {
-            let mut guard = self.tracker.lock().await;
+            let guard = self.tracker.lock().await;
             match guard.commands.get(instance_id) {
-                Some(CommandExecutionState::Completed(_)) => {
-                    match guard.commands.remove(instance_id) {
-                        Some(CommandExecutionState::Completed(res)) => Some(res),
-                        _ => None,
-                    }
-                }
+                Some(CommandExecutionState::Completed(res)) => Some(res.clone()),
                 _ => None,
             }
         };
 
         if let Some(cmd_result) = finished_cmd {
-            self.abort_and_forget(instance_id).await;
             let phase = match cmd_result {
                 Ok(resp) => decode_command_response(&resp),
                 Err(BackendError::NotFound(reason)) => InstancePhase::Lost { reason },
@@ -590,6 +684,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
                     timed_out: false,
                     cancelled: false,
                     infra_error: Some(err.to_string()),
+                    diagnostics: ExitDiagnostics::default(),
                 },
             };
             return Ok(InstanceObservation {
@@ -639,93 +734,93 @@ impl RunnerBackend for NamespaceRunnerBackend {
                 instance_id: instance_id.to_owned(),
                 phase: InstancePhase::Pending,
             }),
-            "EXPIRED" | "TIMED_OUT" | "DEADLINE_EXCEEDED" => {
-                self.abort_and_forget(instance_id).await;
-                Ok(InstanceObservation {
-                    instance_id: instance_id.to_owned(),
-                    phase: InstancePhase::Exited {
-                        exit_code: 124,
-                        report_bytes: None,
-                        timed_out: true,
-                        cancelled: false,
-                        infra_error: None,
-                    },
-                })
-            }
-            "CANCELLED" | "CANCELED" => {
-                self.abort_and_forget(instance_id).await;
-                Ok(InstanceObservation {
-                    instance_id: instance_id.to_owned(),
-                    phase: InstancePhase::Exited {
-                        exit_code: 137,
-                        report_bytes: None,
-                        timed_out: false,
-                        cancelled: true,
-                        infra_error: None,
-                    },
-                })
-            }
-            "DESTROYED" | "DELETED" | "GONE" | "LOST" => {
-                self.abort_and_forget(instance_id).await;
-                Ok(InstanceObservation {
-                    instance_id: instance_id.to_owned(),
-                    phase: InstancePhase::Lost {
-                        reason: meta
-                            .termination_reason
-                            .unwrap_or_else(|| format!("instance entered status {status_upper}")),
-                    },
-                })
-            }
-            "FAILED" | "ERROR" => {
-                self.abort_and_forget(instance_id).await;
-                Ok(InstanceObservation {
-                    instance_id: instance_id.to_owned(),
-                    phase: InstancePhase::Exited {
-                        exit_code: meta.exit_code.unwrap_or(1),
-                        report_bytes: None,
-                        timed_out: false,
-                        cancelled: false,
-                        infra_error: Some(
-                            meta.termination_reason
-                                .unwrap_or_else(|| "Namespace compute instance failed".to_owned()),
-                        ),
-                    },
-                })
-            }
-            "COMPLETED" | "EXITED" | "STOPPED" => {
-                self.abort_and_forget(instance_id).await;
-                Ok(InstanceObservation {
-                    instance_id: instance_id.to_owned(),
-                    phase: InstancePhase::Exited {
-                        exit_code: meta.exit_code.unwrap_or(0),
-                        report_bytes: None,
-                        timed_out: false,
-                        cancelled: false,
-                        infra_error: meta.termination_reason,
-                    },
-                })
-            }
+            "EXPIRED" | "TIMED_OUT" | "DEADLINE_EXCEEDED" => Ok(InstanceObservation {
+                instance_id: instance_id.to_owned(),
+                phase: InstancePhase::Exited {
+                    exit_code: 124,
+                    report_bytes: None,
+                    timed_out: true,
+                    cancelled: false,
+                    infra_error: None,
+                    diagnostics: ExitDiagnostics::default(),
+                },
+            }),
+            "CANCELLED" | "CANCELED" => Ok(InstanceObservation {
+                instance_id: instance_id.to_owned(),
+                phase: InstancePhase::Exited {
+                    exit_code: 137,
+                    report_bytes: None,
+                    timed_out: false,
+                    cancelled: true,
+                    infra_error: None,
+                    diagnostics: ExitDiagnostics::default(),
+                },
+            }),
+            "DESTROYED" | "DELETED" | "GONE" | "LOST" => Ok(InstanceObservation {
+                instance_id: instance_id.to_owned(),
+                phase: InstancePhase::Lost {
+                    reason: meta
+                        .termination_reason
+                        .unwrap_or_else(|| format!("instance entered status {status_upper}")),
+                },
+            }),
+            "FAILED" | "ERROR" => Ok(InstanceObservation {
+                instance_id: instance_id.to_owned(),
+                phase: InstancePhase::Exited {
+                    exit_code: meta.exit_code.unwrap_or(1),
+                    report_bytes: None,
+                    timed_out: false,
+                    cancelled: false,
+                    infra_error: Some(
+                        meta.termination_reason
+                            .unwrap_or_else(|| "Namespace compute instance failed".to_owned()),
+                    ),
+                    diagnostics: ExitDiagnostics::default(),
+                },
+            }),
+            "COMPLETED" | "EXITED" | "STOPPED" => Ok(InstanceObservation {
+                instance_id: instance_id.to_owned(),
+                phase: InstancePhase::Exited {
+                    exit_code: meta.exit_code.unwrap_or(0),
+                    report_bytes: None,
+                    timed_out: false,
+                    cancelled: false,
+                    infra_error: meta.termination_reason,
+                    diagnostics: ExitDiagnostics::default(),
+                },
+            }),
             // "RUNNING" | "READY" | other active states: kick off `RunCommandSync` once if we
-            // have the launch spec and haven't already started it.
+            // have the launch spec (either cached in-memory or reconstructed from `launch_req`
+            // after a control-plane restart) and haven't already started it.
             _ => {
                 let maybe_spec = {
                     let guard = self.tracker.lock().await;
                     if guard.commands.contains_key(instance_id) {
                         None
                     } else {
-                        meta.labels.get(LABEL_ATTEMPT_ID).and_then(|att_id| {
-                            guard
-                                .specs_by_attempt
-                                .get(att_id)
-                                .cloned()
-                                .map(|spec| (att_id.clone(), spec))
-                        })
+                        meta.labels
+                            .get(LABEL_ATTEMPT_ID)
+                            .and_then(|att_id| {
+                                guard
+                                    .specs_by_attempt
+                                    .get(att_id)
+                                    .cloned()
+                                    .map(|spec| (att_id.clone(), spec))
+                            })
+                            .or_else(|| {
+                                launch_req.map(|req| {
+                                    (req.attempt_id.clone(), self.build_launch_spec(req))
+                                })
+                            })
                     }
                 };
                 if let Some((att_id, spec)) = maybe_spec {
-                    let args = self.build_bootstrap_args(&spec)?;
+                    let (args, env) = self.build_bootstrap_invocation(&spec)?;
                     let mut guard = self.tracker.lock().await;
                     if !guard.commands.contains_key(instance_id) {
+                        // Drop the in-memory spec once the command task holds its invocation
+                        // payload so `RegistryLogin.grant` does not linger in `specs_by_attempt`.
+                        guard.specs_by_attempt.remove(&att_id);
                         guard
                             .attempt_by_instance
                             .insert(instance_id.to_owned(), att_id);
@@ -733,6 +828,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
                             instance_id.to_owned(),
                             args,
                             command_endpoint.clone(),
+                            env,
                         );
                         guard.commands.insert(
                             instance_id.to_owned(),
@@ -745,6 +841,19 @@ impl RunnerBackend for NamespaceRunnerBackend {
                     phase: InstancePhase::Running,
                 })
             }
+        }
+    }
+
+    async fn ack_result(&self, instance_id: &str) {
+        let mut guard = self.tracker.lock().await;
+        if matches!(
+            guard.commands.get(instance_id),
+            Some(CommandExecutionState::Completed(_))
+        ) {
+            guard.commands.remove(instance_id);
+        }
+        if let Some(attempt_id) = guard.attempt_by_instance.remove(instance_id) {
+            guard.specs_by_attempt.remove(&attempt_id);
         }
     }
 
@@ -771,22 +880,11 @@ impl RunnerBackend for NamespaceRunnerBackend {
     }
 
     async fn list_managed(&self) -> Result<Vec<InstanceHandle>, BackendError> {
-        let filter = ListInstancesPayload::equal(&[
-            (LABEL_MANAGED, "true"),
-            (LABEL_FORGE_ID, &self.forge_id),
-        ]);
+        let instances = self
+            .list_instances_paginated(&[(LABEL_MANAGED, "true"), (LABEL_FORGE_ID, &self.forge_id)])
+            .await?;
 
-        let resp: ListInstancesResponse = Self::call_rpc(
-            &self.control_client,
-            &self.region_endpoint,
-            &self.auth,
-            RPC_LIST_INSTANCES,
-            &filter,
-        )
-        .await?;
-
-        Ok(resp
-            .instances
+        Ok(instances
             .into_iter()
             .filter(|inst| {
                 inst.labels.get(LABEL_MANAGED).map(String::as_str) == Some("true")
@@ -799,10 +897,46 @@ impl RunnerBackend for NamespaceRunnerBackend {
     }
 }
 
+fn validate_egress_target(target: &str) -> Result<String, BackendError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(BackendError::Permanent(format!(
+            "invalid egress_allowlist entry {target:?}: expected host or host:port"
+        )));
+    }
+    let host = if let Some((host, port)) = trimmed.rsplit_once(':') {
+        let parsed_port = port.parse::<u16>().map_err(|_| {
+            BackendError::Permanent(format!("invalid port in egress_allowlist entry {target:?}"))
+        })?;
+        if parsed_port == 0 {
+            return Err(BackendError::Permanent(format!(
+                "egress_allowlist entry {target:?} must specify a non-zero port"
+            )));
+        }
+        host
+    } else {
+        trimmed
+    };
+    if host.is_empty() || host.contains(':') {
+        return Err(BackendError::Permanent(format!(
+            "invalid host in egress_allowlist entry {target:?}"
+        )));
+    }
+    Ok(host.to_owned())
+}
+
 fn decode_command_response(resp: &RunCommandSyncResponse) -> InstancePhase {
     if let Some(envelope) = parse_bootstrap_envelope(&resp.stdout) {
         return envelope_to_phase(&envelope);
     }
+    let log_tail = (!resp.stderr.trim().is_empty()).then(|| resp.stderr.trim().to_owned());
     if resp.exit_code != 0 {
         return InstancePhase::Exited {
             exit_code: resp.exit_code,
@@ -810,6 +944,10 @@ fn decode_command_response(resp: &RunCommandSyncResponse) -> InstancePhase {
             timed_out: false,
             cancelled: false,
             infra_error: None,
+            diagnostics: ExitDiagnostics {
+                log_tail,
+                ..ExitDiagnostics::default()
+            },
         };
     }
     // Exit 0 without a valid BootstrapEnvelope -> report_bytes: None causes CiLedger to mark report_invalid.
@@ -819,6 +957,11 @@ fn decode_command_response(resp: &RunCommandSyncResponse) -> InstancePhase {
         timed_out: false,
         cancelled: false,
         infra_error: None,
+        diagnostics: ExitDiagnostics {
+            log_tail,
+            report_error: Some("missing BootstrapEnvelope on command stdout".to_owned()),
+            ..ExitDiagnostics::default()
+        },
     }
 }
 
@@ -844,37 +987,82 @@ fn parse_bootstrap_envelope(stdout: &str) -> Option<BootstrapEnvelope> {
 }
 
 fn envelope_to_phase(envelope: &BootstrapEnvelope) -> InstancePhase {
+    let mut diagnostics = ExitDiagnostics {
+        log_tail: envelope.log_tail.clone(),
+        report_error: envelope.report_error.clone(),
+        signal: envelope.signal,
+        elapsed_ms: Some(envelope.elapsed_ms),
+        report_oversized: envelope.report_oversized,
+    };
+
+    if envelope.timed_out {
+        return InstancePhase::Exited {
+            exit_code: envelope.exit_code,
+            report_bytes: None,
+            timed_out: true,
+            cancelled: false,
+            infra_error: None,
+            diagnostics,
+        };
+    }
+
     // Reject exit 0 if head_sha was not verified by bootstrap.
     if envelope.exit_code == 0 && !envelope.head_sha_verified {
+        if diagnostics.report_error.is_none() {
+            diagnostics.report_error =
+                Some("bootstrap exited 0 without verifying head_sha".to_owned());
+        }
         return InstancePhase::Exited {
             exit_code: 0,
             report_bytes: None,
             timed_out: false,
             cancelled: false,
             infra_error: None,
+            diagnostics,
         };
     }
 
     if envelope.report_oversized {
-        // Trigger CiLedger's exact oversized-report `report_invalid` rejection without storing in S3.
+        // Signal oversized report via `ExitDiagnostics::report_oversized` without allocating a
+        // dummy 1 MiB Vec in RAM.
+        if diagnostics.report_error.is_none() {
+            diagnostics.report_error = Some(format!(
+                "CI report exceeded maximum {MAX_REPORT_BYTES} bytes"
+            ));
+        }
         return InstancePhase::Exited {
             exit_code: envelope.exit_code,
-            report_bytes: Some(vec![b' '; MAX_REPORT_BYTES + 1]),
+            report_bytes: None,
             timed_out: false,
             cancelled: false,
             infra_error: None,
+            diagnostics,
         };
     }
 
     let report_bytes = match envelope.report_bytes_b64.as_deref() {
         Some(b64) => {
             if b64.len() > MAX_REPORT_B64_LEN {
-                Some(vec![b' '; MAX_REPORT_BYTES + 1])
+                diagnostics.report_oversized = true;
+                diagnostics.report_error = Some(format!(
+                    "CI report base64 exceeded maximum {MAX_REPORT_BYTES} bytes"
+                ));
+                None
             } else {
                 match STANDARD.decode(b64.trim()) {
                     Ok(bytes) if bytes.len() <= MAX_REPORT_BYTES => Some(bytes),
-                    Ok(_) => Some(vec![b' '; MAX_REPORT_BYTES + 1]),
-                    Err(_) => Some(b"{invalid-base64-report".to_vec()),
+                    Ok(_) => {
+                        diagnostics.report_oversized = true;
+                        diagnostics.report_error = Some(format!(
+                            "CI report exceeded maximum {MAX_REPORT_BYTES} bytes"
+                        ));
+                        None
+                    }
+                    Err(_) => {
+                        diagnostics.report_error =
+                            Some("corrupt base64 report payload in BootstrapEnvelope".to_owned());
+                        Some(b"{invalid-base64-report".to_vec())
+                    }
                 }
             }
         }
@@ -887,6 +1075,7 @@ fn envelope_to_phase(envelope: &BootstrapEnvelope) -> InstancePhase {
         timed_out: false,
         cancelled: false,
         infra_error: None,
+        diagnostics,
     }
 }
 
@@ -959,4 +1148,103 @@ fn classify_rpc_error(
         return BackendError::Transient(summary);
     }
     BackendError::Permanent(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tartan_config::deployment::NamespaceAuthConfig;
+    use tartan_forge::oidc_source::WorkloadAuth;
+
+    #[derive(Debug)]
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            1_760_000_000_000
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_create_cleans_up_specs_by_attempt_without_leaking_grant() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = axum::Router::new().route(
+            RPC_CREATE_INSTANCE,
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(serde_json::json!({
+                        "code": "resource_exhausted",
+                        "message": "quota full"
+                    })),
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("http://{addr}");
+        let cfg = NamespaceBackendConfig {
+            region_endpoint: url.clone(),
+            iam_endpoint: url,
+            tenant_id: "t1".to_owned(),
+            egress_allowlist: vec!["code.rawkode.academy:443".to_owned()],
+            auth: NamespaceAuthConfig::StaticToken {
+                token_env: "UNUSED".to_owned(),
+            },
+        };
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+        let auth = Arc::new(
+            NamespaceAuth::new(
+                &cfg.iam_endpoint,
+                &cfg.tenant_id,
+                WorkloadAuth::StaticToken {
+                    token: "tok".to_owned(),
+                },
+                clock.clone(),
+            )
+            .expect("auth"),
+        );
+        let backend = NamespaceRunnerBackend::new(
+            "forge-leak-test",
+            &cfg,
+            auth,
+            clock,
+            NamespaceBackendOptions::default(),
+        )
+        .expect("backend");
+
+        let req = CreateInstanceRequest {
+            repo_id: "repo_1".to_owned(),
+            run_id: "run_1".to_owned(),
+            attempt_id: "att_leak".to_owned(),
+            attempt_number: 1,
+            project_name: "tartan".to_owned(),
+            project_root: ".".to_owned(),
+            pipeline_name: "default".to_owned(),
+            clone_url: "https://code.rawkode.academy/org/repo.git".to_owned(),
+            ref_name: "refs/heads/main".to_owned(),
+            event: "push".to_owned(),
+            head_sha: "a".repeat(40),
+            base_sha: None,
+            no_base_reason: Some("manual".to_owned()),
+            runner_image: format!("nscr.io/t1/img@sha256:{}", "0".repeat(64)),
+            cuenv_pin: "0.92.0".to_owned(),
+            trust_tier: "standard".to_owned(),
+            deadline_secs: 600,
+            lease_token: "lease_secret_token".to_owned(),
+            pool: None,
+        };
+
+        let err = backend.create(&req).await.expect_err("quota failure");
+        assert!(matches!(err, BackendError::QuotaExceeded(_)));
+        let tracker = backend.tracker.lock().await;
+        assert!(
+            tracker.specs_by_attempt.is_empty(),
+            "specs_by_attempt must not leak RegistryLogin.grant on failed CreateInstance"
+        );
+    }
 }

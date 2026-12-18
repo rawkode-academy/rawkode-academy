@@ -17,6 +17,8 @@ pub const LABEL_REPO_ID: &str = "tartan.repo-id";
 pub const LABEL_RUN_ID: &str = "tartan.run-id";
 /// Label identifying the CI attempt id (used for idempotent `find_by_attempt` recovery).
 pub const LABEL_ATTEMPT_ID: &str = "tartan.attempt-id";
+/// Label identifying the Rivet placement pool owning the repository's `CiLedger` actor.
+pub const LABEL_POOL: &str = "tartan.pool";
 
 /// `documented_purpose` of every instance Tartan creates.
 pub const DOCUMENTED_PURPOSE: &str = "Tartan CI attempt";
@@ -323,6 +325,9 @@ pub struct InstanceExtendedMetadata {
 pub struct ListInstancesPayload {
     /// Label filters (`tartan.managed`, `tartan.forge-id`, optional `tartan.attempt-id`).
     pub label_filter: Vec<LabelFilterEntry>,
+    /// Opaque pagination cursor returned by a previous `ListInstances` call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagination_cursor: Option<String>,
 }
 
 /// One `namespace.stdlib.LabelFilterEntry`. Namespace ignores an entry without `op`.
@@ -349,6 +354,7 @@ impl ListInstancesPayload {
                     op: "EQUAL".to_owned(),
                 })
                 .collect(),
+            pagination_cursor: None,
         }
     }
 }
@@ -359,6 +365,9 @@ pub struct ListInstancesResponse {
     /// Matching instances.
     #[serde(default)]
     pub instances: Vec<InstanceMetadata>,
+    /// Opaque pagination cursor for fetching the next page, if any.
+    #[serde(alias = "paginationCursor", default)]
+    pub pagination_cursor: Option<String>,
 }
 
 /// Request payload for `ComputeService/DescribeInstance`, `WaitInstanceSync`, and `DestroyInstance`.
@@ -384,6 +393,9 @@ pub struct RunCommandSyncPayload {
 pub struct CommandPayload {
     /// Executable and arguments.
     pub command: Vec<String>,
+    /// Per-command environment variables (e.g. ephemeral registry grant, never passed in CLI argv).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
 }
 
 /// Response payload for `CommandService/RunCommandSync`.

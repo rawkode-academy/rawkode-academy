@@ -1,15 +1,20 @@
-//! Shared [`RunnerBackend`] trait, [`DisabledRunnerBackend`], and deterministic fault-injecting
-//! [`FakeRunnerBackend`].
+//! Shared [`RunnerBackend`] trait, [`DisabledRunnerBackend`], and (in tests / `test-utils`)
+//! deterministic fault-injecting [`FakeRunnerBackend`].
 
+#[cfg(any(test, feature = "test-utils"))]
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "test-utils"))]
 use serde_json::{Value, json};
 
+#[cfg(any(test, feature = "test-utils"))]
 use crate::ci::report::{MAX_REPORT_BYTES, REPORT_SCHEMA_VERSION};
+#[cfg(any(test, feature = "test-utils"))]
 use crate::clock::now_ms;
 
 /// Request passed to [`RunnerBackend::create`] to launch an ephemeral runner for one CI attempt.
@@ -54,6 +59,9 @@ pub struct CreateInstanceRequest {
     pub deadline_secs: u64,
     /// Lease token fencing this attempt.
     pub lease_token: String,
+    /// Optional Rivet placement pool owning the repository's `CiLedger` actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 /// Handle identifying an ephemeral runner instance managed by a [`RunnerBackend`].
@@ -72,6 +80,29 @@ pub struct InstanceHandle {
     /// Optional backend-enforced instance deadline (milliseconds since Unix epoch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_at_ms: Option<i64>,
+    /// Optional Rivet placement pool label tagged on the instance (`tartan.pool`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+}
+
+/// Structured diagnostics captured alongside a runner exit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitDiagnostics {
+    /// Bounded tail of runner stdout/stderr for operator diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tail: Option<String>,
+    /// Error describing why a valid report payload was not captured, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_error: Option<String>,
+    /// POSIX termination signal number, if the child was killed by a signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// Wall-clock execution duration in milliseconds, if reported by the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// True when the runner reported that the report exceeded the maximum byte limit.
+    #[serde(default)]
+    pub report_oversized: bool,
 }
 
 /// Observed lifecycle phase of a runner instance.
@@ -93,6 +124,8 @@ pub enum InstancePhase {
         cancelled: bool,
         /// Optional infrastructure error detail reported by the backend.
         infra_error: Option<String>,
+        /// Structured runner diagnostics (`log_tail`, `report_error`, `signal`, `elapsed_ms`).
+        diagnostics: ExitDiagnostics,
     },
     /// Instance disappeared unexpectedly on the backend.
     Lost {
@@ -146,7 +179,20 @@ pub trait RunnerBackend: Send + Sync + fmt::Debug {
     ) -> Result<Option<InstanceHandle>, BackendError>;
 
     /// Observes the current status of `instance_id`.
-    async fn observe(&self, instance_id: &str) -> Result<InstanceObservation, BackendError>;
+    ///
+    /// Callers may pass `launch_req` (reconstructed from durable ledger state) so backends can
+    /// re-attach command execution cleanly after a control-plane restart when in-memory state was
+    /// lost. Completed results MUST be retained across repeated `observe` calls until
+    /// [`RunnerBackend::ack_result`] or [`RunnerBackend::reap`] is invoked.
+    async fn observe(
+        &self,
+        instance_id: &str,
+        launch_req: Option<&CreateInstanceRequest>,
+    ) -> Result<InstanceObservation, BackendError>;
+
+    /// Acknowledges that the caller has durably persisted any terminal observation for
+    /// `instance_id`, allowing the backend to drop cached in-memory result buffers.
+    async fn ack_result(&self, _instance_id: &str) {}
 
     /// Requests cancellation of `instance_id`. Idempotent.
     async fn cancel(&self, instance_id: &str) -> Result<(), BackendError>;
@@ -179,7 +225,11 @@ impl RunnerBackend for DisabledRunnerBackend {
         Ok(None)
     }
 
-    async fn observe(&self, instance_id: &str) -> Result<InstanceObservation, BackendError> {
+    async fn observe(
+        &self,
+        instance_id: &str,
+        _launch_req: Option<&CreateInstanceRequest>,
+    ) -> Result<InstanceObservation, BackendError> {
         Err(BackendError::NotFound(instance_id.to_owned()))
     }
 
@@ -197,6 +247,7 @@ impl RunnerBackend for DisabledRunnerBackend {
 }
 
 /// One synthetic task entry used by [`FakeScript`].
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FakeTaskResult {
     /// Task name.
@@ -207,6 +258,7 @@ pub struct FakeTaskResult {
     pub duration_ms: Option<u64>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl FakeTaskResult {
     /// Convenience constructor for a passing task.
     pub fn passed(name: impl Into<String>) -> Self {
@@ -228,6 +280,7 @@ impl FakeTaskResult {
 }
 
 /// Scripted behavior for an attempt executed by [`FakeRunnerBackend`].
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Debug)]
 pub enum FakeScript {
     /// Exit 0 with a valid schema v1 report matching the request.
@@ -294,6 +347,8 @@ pub enum FakeScript {
     Hanging,
     /// Fails `create` with [`BackendError::QuotaExceeded`] without creating an instance.
     QuotaFailure(String),
+    /// Fails `create` with [`BackendError::Disabled`] without creating an instance.
+    Disabled,
     /// Instance exits with an infrastructure error.
     InfraError(String),
     /// Instance is lost unexpectedly on observation.
@@ -307,6 +362,7 @@ pub enum FakeScript {
     },
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for FakeScript {
     fn default() -> Self {
         Self::Pass {
@@ -315,6 +371,7 @@ impl Default for FakeScript {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Debug)]
 struct FakeInstance {
     handle: InstanceHandle,
@@ -326,6 +383,7 @@ struct FakeInstance {
     manual_exit: Option<InstancePhase>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Default)]
 struct FakeState {
     next_id: u64,
@@ -338,25 +396,30 @@ struct FakeState {
     find_by_attempt_calls: Vec<String>,
     cancelled_instances: Vec<String>,
     reaped_instances: Vec<String>,
+    reap_failures_remaining: usize,
 }
 
 /// Deterministic, fault-injecting [`RunnerBackend`] for testing every M1 invariant.
+#[cfg(any(test, feature = "test-utils"))]
 pub struct FakeRunnerBackend {
     state: Mutex<FakeState>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl fmt::Debug for FakeRunnerBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FakeRunnerBackend").finish()
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for FakeRunnerBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl FakeRunnerBackend {
     /// Creates a new fake backend whose default script is a valid passing run.
     pub fn new() -> Self {
@@ -420,6 +483,11 @@ impl FakeRunnerBackend {
         self.lock().create_calls.clone()
     }
 
+    /// Configures the next `count` calls to [`RunnerBackend::reap`] to return a transient error.
+    pub fn fail_next_reaps(&self, count: usize) {
+        self.lock().reap_failures_remaining = count;
+    }
+
     /// Returns all `attempt_id`s looked up via `find_by_attempt`.
     pub fn find_by_attempt_calls(&self) -> Vec<String> {
         self.lock().find_by_attempt_calls.clone()
@@ -430,6 +498,7 @@ impl FakeRunnerBackend {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl RunnerBackend for FakeRunnerBackend {
     fn name(&self) -> &'static str {
@@ -449,6 +518,9 @@ impl RunnerBackend for FakeRunnerBackend {
 
         if let FakeScript::QuotaFailure(msg) = script {
             return Err(BackendError::QuotaExceeded(msg));
+        }
+        if matches!(script, FakeScript::Disabled) {
+            return Err(BackendError::Disabled);
         }
 
         let (ambiguous, effective_script) = match script {
@@ -471,6 +543,7 @@ impl RunnerBackend for FakeRunnerBackend {
                         .saturating_mul(1000),
                 ),
             ),
+            pool: req.pool.clone(),
         };
         state
             .by_attempt
@@ -512,7 +585,11 @@ impl RunnerBackend for FakeRunnerBackend {
         Ok(found)
     }
 
-    async fn observe(&self, instance_id: &str) -> Result<InstanceObservation, BackendError> {
+    async fn observe(
+        &self,
+        instance_id: &str,
+        _launch_req: Option<&CreateInstanceRequest>,
+    ) -> Result<InstanceObservation, BackendError> {
         let mut state = self.lock();
         let inst = state
             .instances
@@ -529,6 +606,7 @@ impl RunnerBackend for FakeRunnerBackend {
                     timed_out: false,
                     cancelled: true,
                     infra_error: None,
+                    diagnostics: ExitDiagnostics::default(),
                 },
             });
         }
@@ -574,6 +652,12 @@ impl RunnerBackend for FakeRunnerBackend {
 
     async fn reap(&self, instance_id: &str) -> Result<(), BackendError> {
         let mut state = self.lock();
+        if state.reap_failures_remaining > 0 {
+            state.reap_failures_remaining -= 1;
+            return Err(BackendError::Transient(format!(
+                "simulated transient reap failure for {instance_id}"
+            )));
+        }
         if let Some(inst) = state.instances.get_mut(instance_id)
             && !inst.reaped
         {
@@ -588,6 +672,7 @@ impl RunnerBackend for FakeRunnerBackend {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> InstancePhase {
     match script {
         FakeScript::Pass { tasks } => {
@@ -603,6 +688,7 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
                 timed_out: false,
                 cancelled: false,
                 infra_error: None,
+                diagnostics: ExitDiagnostics::default(),
             }
         }
         FakeScript::PassedNoWork => {
@@ -613,6 +699,7 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
                 timed_out: false,
                 cancelled: false,
                 infra_error: None,
+                diagnostics: ExitDiagnostics::default(),
             }
         }
         FakeScript::TaskFailure {
@@ -624,6 +711,7 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
             timed_out: false,
             cancelled: false,
             infra_error: None,
+            diagnostics: ExitDiagnostics::default(),
         },
         FakeScript::MissingReport => InstancePhase::Exited {
             exit_code: 0,
@@ -631,6 +719,7 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
             timed_out: false,
             cancelled: false,
             infra_error: None,
+            diagnostics: ExitDiagnostics::default(),
         },
         FakeScript::CorruptReport(bytes) => InstancePhase::Exited {
             exit_code: 0,
@@ -638,6 +727,7 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
             timed_out: false,
             cancelled: false,
             infra_error: None,
+            diagnostics: ExitDiagnostics::default(),
         },
         FakeScript::OversizedReport => InstancePhase::Exited {
             exit_code: 0,
@@ -645,6 +735,13 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
             timed_out: false,
             cancelled: false,
             infra_error: None,
+            diagnostics: ExitDiagnostics {
+                report_oversized: true,
+                report_error: Some(format!(
+                    "CI report exceeded maximum {MAX_REPORT_BYTES} bytes"
+                )),
+                ..ExitDiagnostics::default()
+            },
         },
         FakeScript::MismatchedReport {
             schema_version,
@@ -676,6 +773,7 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
                 timed_out: false,
                 cancelled: false,
                 infra_error: None,
+                diagnostics: ExitDiagnostics::default(),
             }
         }
         FakeScript::ContradictoryReport {
@@ -697,6 +795,7 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
                 timed_out: false,
                 cancelled: false,
                 infra_error: None,
+                diagnostics: ExitDiagnostics::default(),
             }
         }
         FakeScript::InfraError(reason) => InstancePhase::Exited {
@@ -705,6 +804,7 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
             timed_out: false,
             cancelled: false,
             infra_error: Some(reason.clone()),
+            diagnostics: ExitDiagnostics::default(),
         },
         FakeScript::Lost(reason) => InstancePhase::Lost {
             reason: reason.clone(),
@@ -718,6 +818,7 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
             timed_out: false,
             cancelled: false,
             infra_error: None,
+            diagnostics: ExitDiagnostics::default(),
         },
         FakeScript::AmbiguousCreate { inner } | FakeScript::Slow { inner, .. } => {
             script_to_exit_phase(req, inner)
@@ -729,10 +830,20 @@ fn script_to_exit_phase(req: &CreateInstanceRequest, script: &FakeScript) -> Ins
             timed_out: false,
             cancelled: false,
             infra_error: Some(format!("quota_exceeded: {msg}")),
+            diagnostics: ExitDiagnostics::default(),
+        },
+        FakeScript::Disabled => InstancePhase::Exited {
+            exit_code: 1,
+            report_bytes: None,
+            timed_out: false,
+            cancelled: false,
+            infra_error: Some("CI runner backend is disabled".to_owned()),
+            diagnostics: ExitDiagnostics::default(),
         },
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn build_report_bytes(
     req: &CreateInstanceRequest,
     status: &str,
