@@ -7,13 +7,12 @@
 //! version and is reported to its parent; a report that fails is retried by a scheduled
 //! [`PushOpenIssues`], so every parent reaches the sum of its children.
 
-use std::time::Duration;
-
 use anyhow::Result;
 use rivetkit::prelude::*;
 use rivetkit::{SqliteDb, SqliteTransaction};
 use serde::{Deserialize, Serialize};
 
+use crate::clock::RetryPolicy;
 use crate::sql::{integer, param_integer, param_text};
 
 /// The rows of a node's children and its own total. `active` is 0 while an installation is
@@ -31,14 +30,15 @@ pub(crate) const ROLLUP_SCHEMA: &str = "
         reported INTEGER NOT NULL DEFAULT 0,
         active INTEGER NOT NULL DEFAULT 1
     );
+    CREATE TABLE IF NOT EXISTS _tartan_rollup_retry (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        attempts INTEGER NOT NULL DEFAULT 0
+    );
 ";
 
 /// The version of a deleted child's last row: no report from it is newer, so it never counts
 /// again.
 pub(crate) const FINAL_VERSION: u64 = i64::MAX as u64;
-
-/// How long a node waits before reporting its total again after a failure.
-const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// A child's open-issue count, sent to its parent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,22 +231,39 @@ pub(crate) async fn pending(db: &SqliteDb, child: &str) -> Result<Option<ReportO
     }))
 }
 
-/// Records that the parent has the total of `version`.
+/// Records that the parent has the total of `version`, and resets any consecutive retry backoff.
 pub(crate) async fn mark_reported(db: &SqliteDb, version: u64) -> Result<()> {
     db.execute(
         "UPDATE _tartan_open_total SET reported = MAX(reported, ?)",
         Some(vec![param_integer(to_i64(version)?)]),
     )
     .await?;
+    let _ = db.execute("DELETE FROM _tartan_rollup_retry", None).await;
     Ok(())
 }
 
-/// Schedules [`PushOpenIssues`] after a failed report.
+/// Schedules [`PushOpenIssues`] after a failed report using exponential backoff with jitter and a
+/// circuit breaker so a permanently unreachable parent never causes an infinite retry storm.
 pub(crate) async fn schedule_retry<A: Actor>(ctx: &Ctx<A>, node: &str) {
+    let attempts = match next_retry_attempt(ctx.sql()).await {
+        Ok(attempts) => attempts,
+        Err(error) => {
+            tracing::warn!(%node, %error, "could not record open-issue retry attempt");
+            1
+        }
+    };
+    let Some(delay) = RetryPolicy::delivery().delay_for_failure(attempts) else {
+        tracing::error!(
+            %node,
+            attempts,
+            "open-issue report circuit breaker tripped after repeated failures; waiting for next change or restart"
+        );
+        return;
+    };
     let scheduled = match rivetkit::action::encode_positional(&PushOpenIssues {}) {
         Ok(args) => {
             ctx.schedule()
-                .after(RETRY_AFTER, PushOpenIssues::NAME, &args)
+                .after(delay, PushOpenIssues::NAME, &args)
                 .await
         }
         Err(error) => Err(error),
@@ -254,4 +271,29 @@ pub(crate) async fn schedule_retry<A: Actor>(ctx: &Ctx<A>, node: &str) {
     if let Err(error) = scheduled {
         tracing::error!(%node, %error, "could not schedule an open-issue report retry");
     }
+}
+
+async fn next_retry_attempt(db: &SqliteDb) -> Result<u32> {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS _tartan_rollup_retry (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            attempts INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .await?;
+    let result = db
+        .execute(
+            "INSERT INTO _tartan_rollup_retry (id, attempts) VALUES (1, 1)
+             ON CONFLICT (id) DO UPDATE SET attempts = attempts + 1
+             RETURNING attempts",
+            None,
+        )
+        .await?;
+    let attempts = result
+        .rows
+        .first()
+        .map(|row| integer(row, 0))
+        .transpose()?
+        .unwrap_or(1);
+    Ok(u32::try_from(attempts.max(1)).unwrap_or(u32::MAX))
 }

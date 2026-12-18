@@ -6,26 +6,27 @@
 //! in order and at least once. A failed flush is retried by a scheduled `flush` action.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::actors::extension::DeliverEvents;
+use crate::actors::forge::{ListScopedRecipients, RECIPIENTS_PAGE_DEFAULT};
 use crate::actors::subscriber::Deliver;
+use crate::clients::{existing_extension_handle, existing_subscriber_handle};
+use crate::clock::{RetryBackoff, RetryPolicy};
 use crate::event_log::read;
 use crate::sql::{integer, param_integer, param_text};
-use crate::{
-    EventPattern, ListRecipients, Recipient, extension_handle, inbox_handle, subscriber_handle,
-};
+use crate::{EventPattern, Recipient, inbox_handle};
 
 /// The most events sent to a subscriber in one call.
 const BATCH: u32 = 100;
 
-/// How long a source waits before retrying a failed delivery.
-const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Maximum number of recipients delivered to concurrently during a single outbox flush.
+const DELIVERY_CONCURRENCY: usize = 8;
 
 /// Delivers any events not yet delivered. Every event source handles it; the source also
 /// schedules it to retry a failed delivery.
@@ -62,6 +63,8 @@ pub(crate) struct Outbox {
     project: std::sync::Mutex<String>,
     // One flush at a time per source, so a subscriber sees each source's events in order.
     flushing: Mutex<()>,
+    // Shared exponential backoff + jitter + circuit breaker across consecutive failed flushes.
+    backoff: std::sync::Mutex<RetryBackoff>,
 }
 
 impl Outbox {
@@ -72,6 +75,7 @@ impl Outbox {
             repo: std::sync::Mutex::new(None),
             project: std::sync::Mutex::new(String::new()),
             flushing: Mutex::new(()),
+            backoff: std::sync::Mutex::new(RetryBackoff::new(RetryPolicy::delivery())),
         })
     }
 
@@ -120,7 +124,7 @@ impl Outbox {
         }
     }
 
-    /// Flushes in the background, and schedules a retry if delivery fails.
+    /// Flushes in the background, and schedules a retry with exponential backoff if delivery fails.
     pub(crate) fn flush_later<A>(self: &Arc<Self>, ctx: &Ctx<A>, subscribers: SubscriberSource)
     where
         A: Actor + Handler<Flush>,
@@ -129,37 +133,111 @@ impl Outbox {
         let ctx = ctx.clone();
         ctx.clone().wait_until(async move {
             if let Err(error) = outbox.flush(&ctx, subscribers).await {
-                tracing::warn!(source = %outbox.source, %error, "event delivery failed; retrying");
-                outbox.schedule_retry(&ctx).await;
+                tracing::warn!(source = %outbox.source, %error, "event delivery failed");
             }
         });
     }
 
-    /// Delivers every undelivered event to every subscriber. An error means at least one
-    /// subscriber was not reached; the others were.
+    /// Delivers every undelivered event to every scoped subscriber with bounded concurrency.
+    /// Aggregates all recipient errors without overwriting earlier failures, and schedules an
+    /// exponential-backoff retry (with circuit breaker) when any delivery fails.
     pub(crate) async fn flush<A: Actor>(
-        &self,
+        self: &Arc<Self>,
         ctx: &Ctx<A>,
         subscribers: SubscriberSource,
     ) -> Result<()> {
         let _flushing = self.flushing.lock().await;
-        let recipients = match subscribers {
-            SubscriberSource::Known(list) => list,
-            SubscriberSource::Forge => {
-                crate::forge_handle(&ctx.client()?)?
-                    .send(ListRecipients {})
-                    .await?
+        let result = self.flush_all_recipients(ctx, subscribers).await;
+        match result {
+            Ok(()) => {
+                self.backoff
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_success();
+                Ok(())
             }
-        };
-        let mut failure = None;
-        for recipient in &recipients {
-            if let Err(error) = self.deliver_to(ctx, recipient).await {
-                tracing::warn!(source = %self.source, recipient = %recipient.delivery_key(),
-                    %error, "delivery failed");
-                failure = Some(error);
+            Err(error) => {
+                self.schedule_retry(ctx).await;
+                Err(error)
             }
         }
-        failure.map_or(Ok(()), Err)
+    }
+
+    async fn flush_all_recipients<A: Actor>(
+        self: &Arc<Self>,
+        ctx: &Ctx<A>,
+        subscribers: SubscriberSource,
+    ) -> Result<()> {
+        let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
+        match subscribers {
+            SubscriberSource::Known(list) => {
+                self.deliver_batch(ctx, list, &mut failures).await;
+            }
+            SubscriberSource::Forge => {
+                let forge = crate::forge_handle(&ctx.client()?)?;
+                let repo_id = self.repo();
+                let project = self.project();
+                let mut cursor = None;
+                loop {
+                    let page = forge
+                        .send(ListScopedRecipients {
+                            source: self.source.clone(),
+                            repo_id: repo_id.clone(),
+                            project: project.clone(),
+                            cursor,
+                            limit: RECIPIENTS_PAGE_DEFAULT,
+                        })
+                        .await?;
+                    self.deliver_batch(ctx, page.recipients, &mut failures)
+                        .await;
+                    match page.next_cursor {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+            }
+        }
+        aggregate_delivery_errors(&self.source, failures)
+    }
+
+    async fn deliver_batch<A: Actor>(
+        self: &Arc<Self>,
+        ctx: &Ctx<A>,
+        recipients: Vec<Recipient>,
+        failures: &mut Vec<(String, anyhow::Error)>,
+    ) {
+        let semaphore = Arc::new(Semaphore::new(DELIVERY_CONCURRENCY));
+        let mut tasks = JoinSet::new();
+        for recipient in recipients {
+            let permit = match Arc::clone(&semaphore).acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => break,
+            };
+            let outbox = Arc::clone(self);
+            let ctx = ctx.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                let key = recipient.delivery_key();
+                let outcome = outbox.deliver_to(&ctx, &recipient).await;
+                (key, outcome)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((key, Err(error))) => {
+                    tracing::warn!(source = %self.source, recipient = %key, %error, "delivery failed");
+                    failures.push((key, error));
+                }
+                Ok((_, Ok(()))) => {}
+                Err(join_error) => {
+                    tracing::error!(source = %self.source, %join_error, "delivery task panicked or cancelled");
+                    failures.push((
+                        "_task".to_owned(),
+                        anyhow!("delivery task failed: {join_error}"),
+                    ));
+                }
+            }
+        }
     }
 
     async fn deliver_to<A: Actor>(&self, ctx: &Ctx<A>, recipient: &Recipient) -> Result<()> {
@@ -205,7 +283,7 @@ impl Outbox {
                             .await?;
                     }
                     Recipient::Store { subscriber } => {
-                        subscriber_handle(&client, subscriber.name.as_str())?
+                        existing_subscriber_handle(&client, subscriber.name.as_str())?
                             .send(Deliver {
                                 source: self.source.clone(),
                                 after: cursor,
@@ -215,11 +293,9 @@ impl Outbox {
                             .await?;
                     }
                     Recipient::Installation {
-                        installation_id,
-                        pool,
-                        ..
+                        installation_id, ..
                     } => {
-                        extension_handle(&client, installation_id, pool.clone())?
+                        existing_extension_handle(&client, installation_id)?
                             .send(DeliverEvents {
                                 source: self.source.clone(),
                                 events: matching,
@@ -261,14 +337,52 @@ impl Outbox {
     }
 
     async fn schedule_retry<A: Actor>(&self, ctx: &Ctx<A>) {
+        let (delay, failures) = {
+            let mut backoff = self
+                .backoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let delay = backoff.record_failure();
+            (delay, backoff.failures())
+        };
+        let Some(delay) = delay else {
+            tracing::error!(
+                source = %self.source,
+                failures,
+                "outbox delivery circuit breaker tripped after repeated failures; waiting for next event or restart"
+            );
+            return;
+        };
         let scheduled = match rivetkit::action::encode_positional(&Flush {}) {
-            Ok(args) => ctx.schedule().after(RETRY_AFTER, Flush::NAME, &args).await,
+            Ok(args) => ctx.schedule().after(delay, Flush::NAME, &args).await,
             Err(error) => Err(error),
         };
         if let Err(error) = scheduled {
             tracing::error!(source = %self.source, %error, "could not schedule a delivery retry");
         }
     }
+}
+
+fn aggregate_delivery_errors(source: &str, failures: Vec<(String, anyhow::Error)>) -> Result<()> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    if failures.len() == 1 {
+        let (recipient, error) = failures
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("empty"))?;
+        return Err(error.context(format!("delivery from {source} to {recipient} failed")));
+    }
+    let summary: Vec<String> = failures
+        .into_iter()
+        .map(|(recipient, error)| format!("{recipient}: {error:#}"))
+        .collect();
+    Err(anyhow!(
+        "delivery from {source} failed for {} recipients: {}",
+        summary.len(),
+        summary.join("; ")
+    ))
 }
 
 /// Where a flush finds the subscribers.
@@ -282,7 +396,33 @@ pub(crate) enum SubscriberSource {
 
 #[cfg(test)]
 mod tests {
-    use super::Outbox;
+    use anyhow::anyhow;
+
+    use super::{Outbox, aggregate_delivery_errors};
+
+    #[test]
+    fn aggregate_delivery_errors_preserves_every_failure() {
+        assert!(aggregate_delivery_errors("repo:r1", Vec::new()).is_ok());
+
+        let single =
+            aggregate_delivery_errors("repo:r1", vec![("sub-a".into(), anyhow!("timeout"))])
+                .expect_err("single failure");
+        let single_msg = format!("{single:#}");
+        assert!(single_msg.contains("sub-a"));
+        assert!(single_msg.contains("timeout"));
+
+        let multi = aggregate_delivery_errors(
+            "repo:r1",
+            vec![
+                ("sub-a".into(), anyhow!("timeout")),
+                ("sub-b".into(), anyhow!("refused")),
+            ],
+        )
+        .expect_err("multiple failures");
+        let multi_msg = format!("{multi:#}");
+        assert!(multi_msg.contains("sub-a") && multi_msg.contains("timeout"));
+        assert!(multi_msg.contains("sub-b") && multi_msg.contains("refused"));
+    }
 
     #[test]
     fn forge_wide_sources_never_reach_an_installation() {

@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rivetkit::TypedActorHandle;
 use rivetkit::TypedClientExt;
-use rivetkit::client::{Client, GetOrCreateOptions};
+use rivetkit::client::{Client, GetOptions, GetOrCreateOptions};
 
 use crate::actors::{
     CI_CONTROL, CI_LEDGER, EXTENSION, FORGE, GROUP, IDENTITY, INBOX, REPO, SUBSCRIBER,
@@ -81,6 +81,47 @@ pub fn ci_ledger_handle(
     pool: Option<String>,
 ) -> Result<TypedActorHandle<CiLedger>> {
     client.get_or_create_typed::<CiLedger>(CI_LEDGER, [repo_id], in_pool(pool))
+}
+
+/// Looks up an existing [`Group`] actor without creating it (avoids resurrecting deleted actors).
+pub(crate) fn existing_group_handle(
+    client: &Client,
+    group_id: &str,
+) -> Result<TypedActorHandle<Group>> {
+    client.get_typed::<Group>(GROUP, [group_id], GetOptions::default())
+}
+
+/// Looks up an existing [`Repo`] actor without creating it (avoids resurrecting deleted actors).
+pub(crate) fn existing_repo_handle(
+    client: &Client,
+    repo_id: &str,
+) -> Result<TypedActorHandle<Repo>> {
+    client.get_typed::<Repo>(REPO, [repo_id], GetOptions::default())
+}
+
+/// Looks up an existing [`Extension`] actor without creating it.
+pub(crate) fn existing_extension_handle(
+    client: &Client,
+    installation_id: &str,
+) -> Result<TypedActorHandle<Extension>> {
+    client.get_typed::<Extension>(EXTENSION, [installation_id], GetOptions::default())
+}
+
+/// Looks up an existing [`Subscriber`] actor without creating it.
+pub(crate) fn existing_subscriber_handle(
+    client: &Client,
+    name: &str,
+) -> Result<TypedActorHandle<Subscriber>> {
+    let forge_id = services()?.forge_id.as_str();
+    client.get_typed::<Subscriber>(SUBSCRIBER, [forge_id, name], GetOptions::default())
+}
+
+/// Looks up an existing [`CiLedger`] actor without creating it.
+pub(crate) fn existing_ci_ledger_handle(
+    client: &Client,
+    repo_id: &str,
+) -> Result<TypedActorHandle<CiLedger>> {
+    client.get_typed::<CiLedger>(CI_LEDGER, [repo_id], GetOptions::default())
 }
 
 fn in_pool(pool: Option<String>) -> GetOrCreateOptions {
