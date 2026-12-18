@@ -43,9 +43,8 @@
 //! evaluated in an otherwise empty module made for it (see [`OUTSIDE_MODULE`]); unlike a
 //! repository's configuration, the deployment's is never resolved through a registry, so that
 //! module changes nothing `cue export` of the file gives. A configuration that does not evaluate,
-//! has a key other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants` and
-//! `mirrors`,
-//! lists a module that
+//! has a key other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants`,
+//! `mirrors`, `secrets` and `ci`, lists a module that
 //! is not fully qualified or names no source for it, lists no owner, or lists an invalid or
 //! repeated identity reference, or one naming a provider it does not configure, is refused, and
 //! the forge does not start.
@@ -66,6 +65,7 @@ pub use crate::ci_deployment::{
 pub use crate::did::Did;
 pub use crate::identity_ref::IdentityRef;
 use crate::identity_ref::is_provider_id;
+use crate::secret_backends::CloudSecretBackend;
 
 /// The CUE package a deployment's configuration is.
 pub const PACKAGE: &str = "forge";
@@ -89,6 +89,9 @@ pub struct Deployment {
     pub ci: Option<CiDeploymentConfig>,
     /// SSH host keys, as `known_hosts` lines, push mirrors may push to besides GitHub's.
     pub mirror_known_hosts: Vec<String>,
+    /// Where the forge keeps the secrets it makes (`secrets:`): a cloud backend, or `None` for
+    /// the forge's own object store (`kind: "local"`, the default).
+    pub secrets: Option<CloudSecretBackend>,
 }
 
 /// An OpenID Connect provider people sign in with (`auth: oidc: <id>: {…}`).
@@ -502,13 +505,17 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
         }
         Some(other) => return invalid(format!("mirrors is {other}, not a struct")),
     }
+    deployment.secrets = match root.remove("secrets") {
+        None => None,
+        Some(secrets) => crate::secret_backends::parse_secrets(secrets)?,
+    };
     deployment.ci = match root.remove("ci") {
         None => None,
         Some(ci) => Some(crate::ci_deployment::parse_ci(ci)?),
     };
     if let Some(key) = root.keys().next() {
         return invalid(format!(
-            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants, mirrors and ci"
+            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants, mirrors, secrets and ci"
         ));
     }
     Ok(deployment)
@@ -937,7 +944,7 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
         assert!(
             unknown.contains("\"registry\" is not a setting")
                 && unknown.contains(
-                    "modules, sources, auth, owners, readers, participants, mirrors and ci"
+                    "modules, sources, auth, owners, readers, participants, mirrors, secrets and ci"
                 ),
             "{unknown}"
         );

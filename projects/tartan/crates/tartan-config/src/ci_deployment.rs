@@ -47,6 +47,8 @@ const FORBIDDEN_SECRET_FIELDS: &[&str] = &[
     "key_pem",
     "jwks",
     "password",
+    "secret_access_key",
+    "service_account_key",
     "authorization",
     "auth_header",
     "credentials",
@@ -435,7 +437,7 @@ fn parse_namespace_auth(
     }
 }
 
-fn parse_oidc_provider(
+pub(crate) fn parse_oidc_provider(
     prefix: &str,
     value: Value,
 ) -> Result<OidcTokenProviderConfig, DeploymentError> {
@@ -584,7 +586,10 @@ fn parse_oidc_provider(
     }
 }
 
-fn refuse_secret_fields(prefix: &str, fields: &Map<String, Value>) -> Result<(), DeploymentError> {
+pub(crate) fn refuse_secret_fields(
+    prefix: &str,
+    fields: &Map<String, Value>,
+) -> Result<(), DeploymentError> {
     for key in fields.keys() {
         let lower = key.to_ascii_lowercase();
         if FORBIDDEN_SECRET_FIELDS.contains(&lower.as_str()) {
@@ -597,7 +602,7 @@ fn refuse_secret_fields(prefix: &str, fields: &Map<String, Value>) -> Result<(),
     Ok(())
 }
 
-fn required_field(
+pub(crate) fn required_field(
     fields: &mut Map<String, Value>,
     prefix: &str,
     name: &str,
@@ -627,7 +632,7 @@ fn parse_u64(path: &str, value: Value, min: u64, max: u64) -> Result<u64, Deploy
     Ok(n)
 }
 
-fn parse_non_empty_token(path: &str, value: Value) -> Result<String, DeploymentError> {
+pub(crate) fn parse_non_empty_token(path: &str, value: Value) -> Result<String, DeploymentError> {
     match value {
         Value::String(text)
             if !text.is_empty() && !text.chars().any(|c| c.is_whitespace() || c.is_control()) =>
@@ -688,7 +693,11 @@ fn parse_string_list(path: &str, value: Value) -> Result<Vec<String>, Deployment
     Ok(out)
 }
 
-fn parse_https_url(path: &str, value: Value, allow_query: bool) -> Result<String, DeploymentError> {
+pub(crate) fn parse_https_url(
+    path: &str,
+    value: Value,
+    allow_query: bool,
+) -> Result<String, DeploymentError> {
     let Value::String(url) = value else {
         return Err(DeploymentError::Invalid(format!(
             "{path} is {value}, expected an https URL"
