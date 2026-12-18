@@ -34,6 +34,11 @@ TARTAN_S3_BUCKET = "rawkode-academy-tartan"
 TARTAN_S3_REGION = "auto"
 # The Git caches are on the Machine's own disk and start empty after a deploy.
 WALGIT__CACHE__MAX_BYTES = "2GiB"
+# The forge refuses to start outside development without TARTAN_SECRETS_KEY. Infisical has no
+# sealing key yet and the push mirror keys already in the bucket are stored unsealed (a sealing
+# key would refuse them), so this deployment opts in to unsealed secrets until they are moved to
+# a sealed store.
+TARTAN_ALLOW_UNSEALED_SECRETS = "1"
 
 # The deployment configuration (package forge), shared with the cluster deployment.
 [[files]]
