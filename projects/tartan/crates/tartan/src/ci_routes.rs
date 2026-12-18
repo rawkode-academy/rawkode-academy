@@ -134,8 +134,12 @@ pub(crate) async fn dispatch(
         })
         .await?;
     match reply {
-        DispatchCiReply::Created(detail) => Ok((StatusCode::CREATED, Json(detail)).into_response()),
-        DispatchCiReply::Existing(detail) => Ok((StatusCode::OK, Json(detail)).into_response()),
+        DispatchCiReply::Created(detail) => {
+            Ok((StatusCode::CREATED, Json(detail.redacted())).into_response())
+        }
+        DispatchCiReply::Existing(detail) => {
+            Ok((StatusCode::OK, Json(detail.redacted())).into_response())
+        }
         DispatchCiReply::Invalid(message) => Err(ApiError::BadRequest(message)),
         DispatchCiReply::Forbidden(message) => Err(ApiError::Forbidden(message)),
     }
@@ -155,7 +159,7 @@ pub(crate) async fn rerun(
         })
         .await?;
     match reply {
-        CiRunMutationReply::Updated(detail) => Ok(Json(*detail)),
+        CiRunMutationReply::Updated(detail) => Ok(Json((*detail).redacted())),
         CiRunMutationReply::NotFound => Err(ApiError::NotFound(format!("ci run {run_id}"))),
     }
 }
@@ -182,7 +186,7 @@ pub(crate) async fn cancel(
         })
         .await?;
     match reply {
-        CiRunMutationReply::Updated(detail) => Ok(Json(*detail)),
+        CiRunMutationReply::Updated(detail) => Ok(Json((*detail).redacted())),
         CiRunMutationReply::NotFound => Err(ApiError::NotFound(format!("ci run {run_id}"))),
     }
 }
@@ -218,7 +222,7 @@ pub(crate) async fn get_run(
         })
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("ci run {run_id}")))?;
-    Ok(Json(run))
+    Ok(Json(run.redacted()))
 }
 
 /// `GET /-/api/tree/<repo>/-/ci/checks`
@@ -281,4 +285,34 @@ async fn set_admissions(
         })
         .await?;
     Ok((StatusCode::OK, Json(json!(status))).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use tartan_forge::CiRunDetail;
+
+    #[test]
+    fn readers_never_see_an_attempts_lease_token() {
+        let attempt = serde_json::json!({
+            "attempt_id": "att_1", "run_id": "run_1", "repo_id": "repo", "attempt_number": 1,
+            "state": "running", "lease_token": "secret", "lease_expires_at_ms": 1,
+            "created_at_ms": 1, "updated_at_ms": 1,
+        });
+        let detail: CiRunDetail = serde_json::from_value(serde_json::json!({
+            "run": {
+                "run_id": "run_1", "repo_id": "repo", "dedupe_key": "k", "trigger_kind": "push",
+                "ref_name": "refs/heads/main", "host_seq": 1, "head_sha": "a".repeat(40),
+                "project_name": "p", "project_root": "", "pipeline_name": "default",
+                "policy_revision": "r", "runner_image": "i", "cuenv_pin": "c",
+                "trust_tier": "t", "deadline_secs": 900, "state": "running",
+                "latest_attempt": 1, "created_at_ms": 1, "updated_at_ms": 1,
+            },
+            "attempts": [attempt],
+        }))
+        .expect("detail");
+        assert_eq!(detail.attempts[0].lease_token, "secret");
+        let shown = serde_json::to_value(detail.redacted()).expect("json");
+        assert!(shown["attempts"][0].get("lease_token").is_none());
+        assert_eq!(shown["attempts"][0]["state"], "running");
+    }
 }

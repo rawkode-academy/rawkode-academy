@@ -1,0 +1,155 @@
+{
+	"schema": 1,
+	"id": "cuenv-build.tartan.rawkode.academy",
+	"name": "Cuenv Build",
+	"description": "Every cuenv CI run of the repository, queued, running, failed or passed, with each attempt and why it failed.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"requires": [],
+	"storage": {
+		"scope": "repo",
+		"migrations": [
+			"migrations/0001_builds.sql"
+		]
+	},
+	"subscribe": [
+		{
+			"event": "ci.run.updated"
+		}
+	],
+	"permissions": {},
+	"contributes": {
+		"pages": [
+			{
+				"id": "builds",
+				"route": "",
+				"title": "Builds",
+				"render": "builds"
+			},
+			{
+				"id": "build",
+				"route": ":run",
+				"title": "Build",
+				"render": "builds"
+			}
+		],
+		"slots": [
+			{
+				"slot": "repo.tab",
+				"id": "builds-tab",
+				"page": "builds",
+				"icon": "workflow",
+				"badge": "active",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "build-page",
+				"page": "build",
+				"right": "read"
+			},
+			{
+				"slot": "change.panel",
+				"id": "change-builds",
+				"render": "change",
+				"title": "Builds",
+				"icon": "workflow",
+				"right": "read"
+			}
+		],
+		"tools": [
+			{
+				"name": "list",
+				"access": "read",
+				"description": "List CI runs newest first. Filter by outcome (all, active, failed, passed), cuenv project, ref or commit; use before with nextBefore for older runs.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"outcome": {
+							"type": "string",
+							"enum": [
+								"all",
+								"active",
+								"failed",
+								"passed"
+							]
+						},
+						"project": {
+							"type": "string",
+							"maxLength": 128
+						},
+						"ref": {
+							"type": "string",
+							"maxLength": 512
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+						},
+						"before": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"limit": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 100
+						}
+					}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"builds": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"nextBefore": {
+							"type": [
+								"integer",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"builds",
+						"nextBefore"
+					]
+				}
+			},
+			{
+				"name": "get",
+				"access": "read",
+				"description": "Get one CI run and its attempts, newest first, with each attempt's state, exit code, summary and failure reason.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"run_id": {
+							"type": "string",
+							"maxLength": 64
+						}
+					},
+					"required": [
+						"run_id"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"build": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"build"
+					]
+				}
+			}
+		]
+	}
+}

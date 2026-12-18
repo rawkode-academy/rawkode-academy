@@ -47,6 +47,10 @@ const KNOWN: Record<string, IconName> = {
 	copy: "copy",
 	comment: "comment",
 	"comment-discussion": "comment",
+	workflow: "play",
+	play: "play",
+	"circle-dashed": "circle-dashed",
+	skip: "minus",
 };
 
 export const iconFor = (name: string | null | undefined): IconName => (name && KNOWN[name]) || "puzzle";

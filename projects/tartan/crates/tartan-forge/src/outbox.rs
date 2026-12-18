@@ -302,6 +302,16 @@ mod tests {
     }
 
     #[test]
+    fn a_ci_ledger_reaches_its_repositorys_installations() {
+        let ledger = Outbox::new("ci_ledger:repo-1".to_owned());
+        assert!(!ledger.reaches("installation-1", "repo-1", ""));
+        ledger.set_repo("repo-1".to_owned());
+        assert!(ledger.reaches("installation-1", "repo-1", ""));
+        assert!(ledger.reaches("installation-1", "repo-1", "tartan"));
+        assert!(!ledger.reaches("installation-2", "repo-2", ""));
+    }
+
+    #[test]
     fn an_installation_reaches_its_own_project_only() {
         let issues = Outbox::new("extension:issues-chat".to_owned());
         issues.set_repo("repo-1".to_owned());

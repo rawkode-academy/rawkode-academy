@@ -348,9 +348,11 @@ impl NamespaceRunnerBackend {
         &self,
         instance_id: String,
         bootstrap_args: Vec<String>,
+        command_endpoint: Option<String>,
     ) -> JoinHandle<()> {
         let client = self.command_client.clone();
         let region_endpoint = self.region_endpoint.clone();
+        let command_endpoint = command_endpoint.unwrap_or_else(|| region_endpoint.clone());
         let auth = self.auth.clone();
         let tracker = self.tracker.clone();
         let bootstrap_bin = self.options.bootstrap_bin.clone();
@@ -384,7 +386,7 @@ impl NamespaceRunnerBackend {
                     loop {
                         let result = Self::call_rpc::<_, RunCommandSyncResponse>(
                             &client,
-                            &region_endpoint,
+                            &command_endpoint,
                             &auth,
                             RPC_RUN_COMMAND_SYNC,
                             &run_payload,
@@ -607,6 +609,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
             },
         )
         .await?;
+        let command_endpoint = response.command_service_endpoint();
         let meta = response.into_metadata();
 
         // If Namespace directly surfaced a bootstrap envelope on the instance metadata, use it.
@@ -726,7 +729,11 @@ impl RunnerBackend for NamespaceRunnerBackend {
                         guard
                             .attempt_by_instance
                             .insert(instance_id.to_owned(), att_id);
-                        let task = self.spawn_command_runner(instance_id.to_owned(), args);
+                        let task = self.spawn_command_runner(
+                            instance_id.to_owned(),
+                            args,
+                            command_endpoint.clone(),
+                        );
                         guard.commands.insert(
                             instance_id.to_owned(),
                             CommandExecutionState::Running { task },
