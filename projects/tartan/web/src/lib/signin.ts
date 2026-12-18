@@ -180,5 +180,5 @@ export const safeReturnTo = (value: unknown): string => {
 	}
 };
 
-/** The `return_to` for a page of this app: its path, query and hash. */
-export const returnToFor = (fullPath: string): string => fullPath;
+/** The `return_to` for a page of this app: its sanitized same-origin path, query and hash. */
+export const returnToFor = (fullPath: string): string => safeReturnTo(fullPath);

@@ -32,6 +32,7 @@ import type {
 	SessionInfo,
 	SignedInMe,
 	TokenInfo,
+	TokenScope,
 } from "./types.ts";
 
 /** The sample people, by handle: alice is the owner. */
@@ -255,6 +256,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		}
 		const session = path.match(/^\/-\/api\/sessions\/(.+)$/);
 		if (session && method === "DELETE") {
+			if (!signedIn()) throw new Refusal(401, "unauthorized");
 			const id = decodeURIComponent(session[1]!);
 			const index = state.sessions.findIndex((s) => s.id === id || (id === "current" && s.current));
 			if (index < 0) throw notFound(`session ${id}`);
@@ -266,7 +268,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			if (!me) throw new Refusal(401, "unauthorized");
 			if (me.rights.length === 0) throw new Refusal(403, "this forge is private");
 			if (method === "GET") return json(200, state.tokens.filter((t) => t.account === me.account));
-			const scopes = body.scopes as Right[];
+			const scopes = body.scopes as TokenScope[];
 			const now = Date.now();
 			const token: TokenInfo = {
 				id: newId("tok"),
@@ -281,17 +283,22 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 				revoked_by: null,
 			};
 			if (!token.name.trim()) throw invalid("a token needs a name");
-			if (!Array.isArray(scopes) || scopes.length === 0) throw invalid("a token needs a scope");
+			if (
+				!Array.isArray(scopes) || scopes.length === 0 ||
+				!scopes.every((s) => s === "read" || s === "write" || s === "admin")
+			) throw invalid("a token needs valid scopes (read, write, admin)");
 			state.tokens.push(token);
 			const secret = `tartan_pat_${"S".repeat(43)}`;
 			return json(201, { token, secret });
 		}
 		const token = path.match(/^\/-\/api\/tokens\/(.+)$/);
 		if (token && method === "DELETE") {
-			const found = state.tokens.find((t) => t.id === decodeURIComponent(token[1]!));
+			const me = signedIn();
+			if (!me) throw new Refusal(401, "unauthorized");
+			const found = state.tokens.find((t) => t.id === decodeURIComponent(token[1]!) && t.account === me.account);
 			if (!found) throw notFound("token");
 			found.revoked_at = Date.now();
-			found.revoked_by = signedIn()?.account ?? null;
+			found.revoked_by = me.account;
 			return json(204, undefined);
 		}
 		if (path === "/-/api/people" && method === "GET") {
@@ -510,6 +517,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			if (!result) throw notFound(`commit ${extension}`);
 			if (name === "recheck") {
 				repoEntry.commits.set(extension, {
+					oid: extension,
 					status: "pending",
 					attempts: 0,
 					next_at: null,
@@ -517,7 +525,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 					did: "did" in result ? result.did : null,
 					record_missing: false,
 				});
-				return json(204, undefined);
+				return json(200, { oid: extension, status: "pending", updates: 1 });
 			}
 			return json(200, result);
 		}

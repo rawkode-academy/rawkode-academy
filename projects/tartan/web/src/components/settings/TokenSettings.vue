@@ -15,7 +15,7 @@ import { useResource } from "../../lib/resource.ts";
 import { settings } from "../../lib/settings.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import { notify } from "../../lib/toast.ts";
-import type { NewToken, Right } from "../../lib/types.ts";
+import type { NewToken, TokenScope } from "../../lib/types.ts";
 import CopyButton from "../ui/CopyButton.vue";
 import Icon from "../ui/Icon.vue";
 import { panel } from "./panel.ts";
@@ -27,9 +27,9 @@ const id = useId();
 const tokens = useResource((signal) => client.tokens(signal), [() => settings.sandbox]);
 
 /** The scopes this person may usefully give a token. */
-const offered = computed<Right[]>(() => (["read", "write", "admin"] as const).filter((r) => hasRight(r)));
+const offered = computed<TokenScope[]>(() => (["read", "write", "admin"] as const).filter((r) => hasRight(r)));
 
-const draft = reactive({ name: "", scopes: ["read"] as Right[], repos: "", days: 30 });
+const draft = reactive({ name: "", scopes: ["read"] as TokenScope[], repos: "", days: 30 });
 const creating = ref(false);
 const createError = ref<unknown>();
 /** The secret of the token just created, until its dialog closes. */
@@ -73,10 +73,10 @@ const revoke = async (tokenId: string, name: string) => {
 
 const live = computed(() => (tokens.data.value ?? []).filter((t) => t.revoked_at === null));
 
-const toggleScope = (scope: Right, on: boolean | "indeterminate") => {
+const toggleScope = (scope: TokenScope, on: boolean | "indeterminate") => {
 	draft.scopes = on === true ? [...new Set([...draft.scopes, scope])] : draft.scopes.filter((s) => s !== scope);
 };
-const scopeHelp: Partial<Record<Right, string>> = {
+const scopeHelp: Record<TokenScope, string> = {
 	read: "Clone and read",
 	write: "Push, file and edit",
 	admin: "Create and configure",

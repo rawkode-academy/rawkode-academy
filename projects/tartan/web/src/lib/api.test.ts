@@ -1,5 +1,13 @@
 import { describe, expect, test, vi } from "vitest";
-import { ApiError, createClient, isNotFound, isUnreachable, READ_ONLY_MESSAGE } from "./api.ts";
+import {
+	ApiError,
+	createClient,
+	isNotFound,
+	isUnreachable,
+	parseRetryAfter,
+	PARTICIPANT_MESSAGE,
+	READ_ONLY_MESSAGE,
+} from "./api.ts";
 import { createSandboxFetch, SAMPLE_ACCOUNTS, sampleReader, sampleState } from "./sandbox.ts";
 
 /** A fetch stub that records requests and answers with the given response. */
@@ -255,6 +263,125 @@ describe("errors", () => {
 			throw new DOMException("aborted", "AbortError");
 		}) as unknown as typeof globalThis.fetch;
 		await expect(createClient({ fetch }).listOrgs()).rejects.toMatchObject({ name: "AbortError" });
+	});
+
+	test("applies default request timeout to all API calls", async () => {
+		const deadline = new AbortController();
+		const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+		const fetch = vi.fn<typeof globalThis.fetch>().mockImplementationOnce((_url, init) =>
+			new Promise((_resolve, reject) => {
+				init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+			})
+		);
+		try {
+			const pending = createClient({ fetch, maxRetries: 0 }).listOrgs();
+			deadline.abort(new DOMException("Timed out", "TimeoutError"));
+			const error = (await pending.catch((e: unknown) => e)) as ApiError;
+			expect(error).toBeInstanceOf(ApiError);
+			expect(error.status).toBe(0);
+			expect(error.message).toMatch(/timed out/i);
+		} finally {
+			timeout.mockRestore();
+		}
+	});
+
+	test("uses production-safe unreachable messages with no dev proxy text", async () => {
+		const fetch = vi.fn(async () => {
+			throw new TypeError("fetch failed");
+		}) as unknown as typeof globalThis.fetch;
+		const error = (await createClient({ fetch, maxRetries: 0 }).listOrgs().catch((e: unknown) => e)) as ApiError;
+		expect(error.message).not.toMatch(/dev server/i);
+		expect(error.message).not.toMatch(/proxy/i);
+	});
+
+	test("retries transient GET 503 and short 429 Retry-After, but never retries POST or long Retry-After", async () => {
+		expect(parseRetryAfter("3")).toBe(3);
+		expect(parseRetryAfter("Thu, 01 Jan 1970 00:00:10 GMT", 0)).toBe(10);
+		expect(parseRetryAfter("not-a-date")).toBeUndefined();
+
+		const getFetch = vi.fn<typeof globalThis.fetch>()
+			.mockResolvedValueOnce(new Response("", { status: 503 }))
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ error: "slow down" }), {
+					status: 429,
+					headers: { "content-type": "application/json", "retry-after": "0" },
+				}),
+			)
+			.mockResolvedValueOnce(Response.json({ children: [{ kind: "group", slug: "acme", path: "acme" }] }));
+		const orgs = await createClient({ fetch: getFetch, retryBaseMs: 0 }).listOrgs();
+		expect(orgs).toEqual([{ slug: "acme" }]);
+		expect(getFetch).toHaveBeenCalledTimes(3);
+
+		// Long Retry-After (> 5s) does not auto-retry and exposes retryAfter on ApiError.
+		const longFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+			new Response(JSON.stringify({ error: "rate limited" }), {
+				status: 429,
+				headers: { "content-type": "application/json", "retry-after": "60" },
+			}),
+		);
+		const limited = (await createClient({ fetch: longFetch, retryBaseMs: 0 }).listOrgs().catch((e: unknown) => e)) as ApiError;
+		expect(limited.status).toBe(429);
+		expect(limited.retryAfter).toBe(60);
+		expect(longFetch).toHaveBeenCalledTimes(1);
+
+		// POST is never retried even on 503.
+		const postFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response("", { status: 503 }));
+		await expect(createClient({ fetch: postFetch, retryBaseMs: 0 }).createOrg("acme")).rejects.toMatchObject({ status: 503 });
+		expect(postFetch).toHaveBeenCalledTimes(1);
+	});
+
+	test("rejects malformed non-JSON bodies on 200 OK instead of blind casting", async () => {
+		const { fetch } = stub(200, undefined, "{truncated json");
+		const error = (await createClient({ fetch }).me().catch((e: unknown) => e)) as ApiError;
+		expect(error).toBeInstanceOf(ApiError);
+		expect(error.status).toBe(0);
+		expect(error.message).toMatch(/invalid response/i);
+	});
+
+	test("does not clobber participant 403 or extension denied errors with READ_ONLY_MESSAGE", async () => {
+		// Extension-specific denied message is preserved verbatim even for participants.
+		const deniedStub = stub(403, { error: "participants cannot set properties", kind: "denied" });
+		const participantClient = createClient({ fetch: deniedStub.fetch, rights: () => ["read", "participate"] });
+		const extDenied = (await participantClient.act("acme", "api", "x.y", "create", {}, "participate").catch((e: unknown) => e)) as ApiError;
+		expect(extDenied.message).toBe("participants cannot set properties");
+
+		// Explicit participate need on a participant does not clobber server message.
+		const partStub = stub(403, { error: "custom server 403" });
+		const partErr = (await createClient({ fetch: partStub.fetch, rights: () => ["read", "participate"] })
+			.act("acme", "api", "x.y", "comment", {}, "participate")
+			.catch((e: unknown) => e)) as ApiError;
+		expect(partErr.message).toBe("custom server 403");
+
+		// Participant hitting a write-only route gets PARTICIPANT_MESSAGE rather than READ_ONLY_MESSAGE.
+		const writeStub = stub(403, { error: "forbidden: this route needs write" });
+		const writeErr = (await createClient({ fetch: writeStub.fetch, rights: () => ["read", "participate"] })
+			.act("acme", "api", "x.y", "close", {})
+			.catch((e: unknown) => e)) as ApiError;
+		expect(writeErr.message).toBe(PARTICIPANT_MESSAGE);
+	});
+
+	test("sandbox requires authentication for deleting sessions and tokens and isolates token ownership", async () => {
+		const state = sampleState();
+		state.me = { anonymous: true, dev_identity: true };
+		const anon = createClient({ fetch: createSandboxFetch({ state }) });
+		await expect(anon.endSession("current")).rejects.toMatchObject({ status: 401 });
+		await expect(anon.revokeToken("tok-1")).rejects.toMatchObject({ status: 401 });
+
+		const otherState = sampleState();
+		otherState.tokens.push({
+			id: "tok-bob",
+			account: SAMPLE_ACCOUNTS.bob,
+			name: "bob-token",
+			scopes: ["read"],
+			repos: null,
+			created_at: 0,
+			expires_at: Date.now() + 10_000,
+			last_used_at: null,
+			revoked_at: null,
+			revoked_by: null,
+		});
+		const alice = createClient({ fetch: createSandboxFetch({ state: otherState }) });
+		await expect(alice.revokeToken("tok-bob")).rejects.toMatchObject({ status: 404 });
 	});
 });
 

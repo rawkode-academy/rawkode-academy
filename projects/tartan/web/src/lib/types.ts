@@ -54,10 +54,16 @@ export interface OrgSummary {
 
 /** A top-level group and where its actor runs (`POST /-/api/tree`, `GET /-/api/tree/{org}`). */
 export interface OrgStatus {
+	kind?: "group";
 	id: string;
 	slug: string;
+	path?: string;
+	parent_id?: string | null;
 	/** The Rivet pool hosting the org actor; `null` is the default pool. */
 	pool: string | null;
+	hosted_in?: string | null;
+	open_issues?: number;
+	children?: TreeChild[];
 }
 
 /** A repository in its group's listing (`GET /-/api/tree/{org}`). */
@@ -97,6 +103,8 @@ export interface Installation {
 
 /** What moving an issue did: where it was, and where it is now. */
 export interface IssueMove {
+	/** The extension ID that performed the move, when returned by the gateway. */
+	extension?: string;
 	from: { project: string; number: number };
 	to: { project: string; number: number; path: string };
 	/** Properties the target does not define, left behind. */
@@ -127,7 +135,8 @@ export interface ProjectImpact {
 		group: string | null;
 		files: { count: number; paths: string[] };
 	}>;
-	unassigned: { count: number; paths: string[] };
+	/** Omitted when the query is scoped to a single project. */
+	unassigned?: { count: number; paths: string[] };
 }
 
 /** A cuenv project of a repository (spec monorepo-projects). */
@@ -138,6 +147,8 @@ export interface ProjectInfo {
 	group?: string;
 	/** The image URL its tartan.cue sets. */
 	image?: string;
+	/** The cuenv pipelines configured for Tartan CI, omitted when empty. */
+	ciPipelines?: string[];
 	/** Its cuenv name, which addresses it. */
 	name: string;
 	/** Its directory, relative to the repository root; empty for the root. */
@@ -219,6 +230,9 @@ export interface PropertyDef {
 /** A right on the forge (design D4): what a caller may do. */
 export type Right = "read" | "participate" | "write" | "admin";
 
+/** Access token scopes (`tartan_identity_api::TokenScope`); tokens cannot carry `participate`. */
+export type TokenScope = "read" | "write" | "admin";
+
 /** One identity of an account (`GET /-/api/me`'s `identities`). */
 export type AccountIdentity =
 	| { kind: "oidc"; provider: string; subject: string; email: string | null; linked_at: number }
@@ -240,8 +254,8 @@ export type Me =
 		handle: string | null;
 		identities: AccountIdentity[];
 		owner: boolean;
-		/** `browser` or `cli` for a session, `token` for an access token. */
-		kind: string;
+		/** `browser` or `cli` for a session, `token` for an access token, `guest` for anonymous guest reads. */
+		kind: "browser" | "cli" | "token" | "guest";
 		rights: Right[];
 		dev_identity: boolean;
 	};
@@ -294,7 +308,7 @@ export interface TokenInfo {
 	id: string;
 	account: string;
 	name: string;
-	scopes: Right[];
+	scopes: TokenScope[];
 	repos: string[] | null;
 	created_at: number;
 	expires_at: number;
@@ -306,7 +320,7 @@ export interface TokenInfo {
 export interface TokenRequest {
 	tool_grant?: ToolGrant;
 	name: string;
-	scopes: Right[];
+	scopes: TokenScope[];
 	repos: string[] | null;
 	expires_in_days: number;
 }
@@ -339,9 +353,13 @@ export interface GitPerson {
 export interface StoredSignature {
 	status: SignatureStatus;
 	oid: string;
+	/** Git object kind (`commit` or `tag`), or `null` for bare unchecked entries. */
+	kind?: "commit" | "tag" | null;
 	detail: string | null;
 	/** The signer's DID: verified for `verified`, as the signature names it otherwise. */
 	did: string | null;
+	/** The signer's verified ATProto handle, when resolved. */
+	handle?: string | null;
 	rkey: string | null;
 	record_cid: string | null;
 	/** The `at://` URI of the signature record. */
@@ -358,12 +376,19 @@ export interface StoredSignature {
 	record_missing: boolean;
 	author: GitPerson | null;
 	committer: GitPerson | null;
+	/** SHA-256 digest of the stored proof bundle, if any. */
+	proof_sha256?: string | null;
 	proof_url: string | null;
 	annotations: string[];
+	/** Commit timestamp in Unix seconds, when available. */
+	committed_at?: number | null;
+	/** Timestamp when the forge checked the signature (Unix milliseconds). */
+	checked_at?: number | null;
 }
 
 /** A check still queued. */
 export interface PendingSignature {
+	oid?: string;
 	status: "pending";
 	attempts: number;
 	next_at: number | null;
@@ -374,6 +399,13 @@ export interface PendingSignature {
 }
 
 export type CommitSignature = StoredSignature | PendingSignature;
+
+/** Answer of `POST …/commits/{sha}/signature/recheck`. */
+export interface RecheckResult {
+	oid: string;
+	status: "pending";
+	updates: number;
+}
 
 /** A commit of a ref update that keeps the ref from complying with the signing rule. */
 export interface SigningViolation {
@@ -388,10 +420,14 @@ export interface SigningViolation {
 export type RefSignature = CommitSignature & {
 	ref: string;
 	oid: string;
+	/** Host push sequence number for this ref update. */
+	host_seq?: number;
 	/** Whether the signing rule covers the ref. */
 	covered: boolean;
 	/** `null` while pending or when the rule does not cover the ref. */
 	compliant: boolean | null;
+	/** Summary problem string when non-compliant. */
+	problem?: string | null;
 	violations: SigningViolation[];
 };
 
@@ -405,11 +441,27 @@ export interface ProjectStatus {
 	problems: string[];
 }
 
+/** Signature-check progress attached to a pending configuration commit. */
+export interface PendingConfigCheck {
+	oid: string;
+	attempts: number;
+	next_at: number | null;
+	last_error: string | null;
+}
+
 /** `GET …/config/status`: the applied configuration commit and any pending one. */
 export interface ConfigStatus {
 	projects?: ProjectStatus | null;
 	applied: { commit: string } | null;
-	pending: { commit: string; waiting_on: "signature_check" | "signing_violation" | "evaluation" } | null;
+	pending: {
+		commit: string;
+		waiting_on: "signature_check" | "signing_violation" | "evaluation";
+		check?: PendingConfigCheck | null;
+	} | null;
+	/** Applied signing rule JSON, or `null` when none is configured. */
+	rule?: Record<string, unknown> | null;
+	/** Commit that last applied the signing rule. */
+	config_commit?: string | null;
 }
 
 /**
@@ -484,4 +536,109 @@ export interface ImportRequest {
 	issues: boolean;
 	/** A GitHub token, for a private repository or GitHub's higher rate limit. Used once, never stored. */
 	token?: string;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Packages, Draft Pulls and Native CI
+
+/** A published extension package (`GET /-/api/packages`). */
+export interface PackageInfo {
+	id: string;
+	version: string;
+	digest: string;
+	manifest: Record<string, unknown>;
+}
+
+/** A same-repository draft pull request (`GET …/-/pulls/{number}`). */
+export interface DraftPull {
+	number: number;
+	draft: true;
+	author: string;
+	title: string;
+	body: string;
+	base: string;
+	head: string;
+	base_sha: string;
+	head_sha: string;
+}
+
+/** Summary view of one CI run (`GET …/-/ci/runs`). */
+export interface CiRunSummary {
+	run_id: string;
+	repo_id: string;
+	dedupe_key: string;
+	trigger_kind: string;
+	ref_name: string;
+	host_seq: number;
+	head_sha: string;
+	base_sha?: string;
+	no_base_reason?: string;
+	project_name: string;
+	project_root: string;
+	pipeline_name: string;
+	policy_revision: string;
+	runner_image: string;
+	cuenv_pin: string;
+	trust_tier: string;
+	deadline_secs: number;
+	state: string;
+	latest_attempt: number;
+	created_at_ms: number;
+	updated_at_ms: number;
+	requested_by?: string;
+}
+
+/** View of one CI attempt row (`CiRunDetail.attempts`). */
+export interface CiAttemptView {
+	attempt_id: string;
+	run_id: string;
+	repo_id: string;
+	attempt_number: number;
+	state: string;
+	lease_token: string;
+	lease_expires_at_ms: number;
+	instance_id?: string;
+	exit_code?: number;
+	report_object_key?: string;
+	report_sha256?: string;
+	summary?: string;
+	failure_reason?: string;
+	dispatched_at_ms?: number;
+	completed_at_ms?: number;
+	created_at_ms: number;
+	updated_at_ms: number;
+}
+
+/** Detailed view of a CI run and its attempts (`GET …/-/ci/runs/{run_id}`). */
+export interface CiRunDetail {
+	run: CiRunSummary;
+	attempts: CiAttemptView[];
+}
+
+/** Advisory CI check view (`GET …/-/ci/checks`). */
+export interface CiCheckView {
+	ref_name: string;
+	project_name: string;
+	pipeline_name: string;
+	repo_id: string;
+	head_sha: string;
+	head_seq: number;
+	active_run_id: string;
+	active_attempt_id?: string;
+	active_attempt_number: number;
+	state: string;
+	advisory: boolean;
+	report_object_key?: string;
+	summary?: string;
+	updated_at_ms: number;
+}
+
+/** Forge-wide CI admissions and concurrency state (`GET /-/api/ci/admissions`). */
+export interface CiAdmissionsStatus {
+	admissions_enabled: boolean;
+	drain_cancel_inflight: boolean;
+	max_concurrent: number;
+	active_slots: number;
+	updated_at_ms: number;
+	updated_by?: string;
 }

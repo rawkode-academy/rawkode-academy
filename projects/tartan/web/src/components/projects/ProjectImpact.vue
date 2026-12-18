@@ -32,7 +32,7 @@ const styles = {
 			{{ project.displayName || project.name }}
 			<Badge tone="muted">{{ project.files.count }}</Badge>
 		</RouterLink>
-		<span v-if="data.unassigned.count" :title="data.unassigned.paths.join('\n')">
+		<span v-if="data.unassigned?.count" :title="data.unassigned.paths.join('\n')">
 			{{ data.unassigned.count }} outside projects
 		</span>
 		<span v-if="data.projectMapCommit && data.projectMapCommit !== sha">Using project map {{ shortSha(data.projectMapCommit) }}</span>
