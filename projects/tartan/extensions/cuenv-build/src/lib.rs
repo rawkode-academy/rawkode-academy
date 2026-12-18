@@ -1,0 +1,387 @@
+//! Cuenv Build: every cuenv CI run of a repository, as the forge's CI ledger reports it.
+//!
+//! The ledger appends `ci.run.updated` with the whole run and its attempts after every change,
+//! and delivers its history when the installation subscribes, so this keeps one row per run
+//! (the newest snapshot) and shows queued, running, failed and passed runs alike.
+
+mod run;
+
+use serde::Deserialize;
+use tartan_ext::serde_json::{self, Value, json};
+use tartan_ext::sql::{self, params};
+use tartan_ext::ui::{self, QueryColumn, Tone};
+use tartan_ext::{
+    Error, Event, Extension, Json, SlotContext, context, export, parse_json, route_param,
+};
+
+use run::{Outcome, Run, status};
+
+/// The ledger's source prefix: only the forge's own CI ledger reports runs.
+const LEDGER: &str = "ci_ledger:";
+const PAGE: i64 = 30;
+const OUTCOME_FILTER: &str = "outcome";
+
+struct CuenvBuild;
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
+    serde_json::from_value(value).map_err(|e| Error::invalid(e.to_string()))
+}
+
+/// The cuenv project an installation on a project is limited to.
+fn installed_project(ctx: &SlotContext) -> Option<String> {
+    let extra = parse_json(ctx.extra.as_deref()?).ok()?;
+    extra["project"]["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn on_run_updated(event: &Event) -> Result<(), Error> {
+    if !event.source.starts_with(LEDGER) {
+        return Ok(());
+    }
+    let snapshot: Run = decode(parse_json(&event.data)?)?;
+    let r = &snapshot.run;
+    sql::execute(
+        "INSERT INTO builds (run_id,seq,state,project_name,pipeline_name,ref_name,head_sha,snapshot)
+         VALUES (?,?,?,?,?,?,?,?)
+         ON CONFLICT (run_id) DO UPDATE SET seq=excluded.seq,state=excluded.state,
+           snapshot=excluded.snapshot
+         WHERE excluded.seq > builds.seq",
+        &params![
+            &r.run_id,
+            event.seq,
+            &r.state,
+            &r.project_name,
+            &r.pipeline_name,
+            &r.ref_name,
+            &r.head_sha,
+            serde_json::to_string(&snapshot).map_err(|e| Error::internal(e.to_string()))?
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ListArgs {
+    outcome: Option<Outcome>,
+    project: Option<String>,
+    #[serde(rename = "ref")]
+    ref_name: Option<String>,
+    sha: Option<String>,
+    before: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// The `WHERE` clause and its parameters for `args`, within `project` when the installation
+/// is a project's.
+fn filter(args: &ListArgs, project: Option<&str>) -> (String, Vec<sql::Value>) {
+    let mut clauses = vec!["1=1".to_owned()];
+    let mut values: Vec<sql::Value> = vec![];
+    if let Some(states) = args.outcome.and_then(Outcome::states) {
+        let marks = vec!["?"; states.len()].join(",");
+        clauses.push(format!("state IN ({marks})"));
+        values.extend(states.iter().map(|s| sql::Value::from(*s)));
+    }
+    if let Some(project) = project.or(args.project.as_deref()) {
+        clauses.push("project_name = ?".into());
+        values.push(project.into());
+    }
+    if let Some(name) = &args.ref_name {
+        clauses.push("ref_name = ?".into());
+        values.push(name.into());
+    }
+    if let Some(sha) = &args.sha {
+        clauses.push("head_sha = ?".into());
+        values.push(sha.to_ascii_lowercase().into());
+    }
+    (clauses.join(" AND "), values)
+}
+
+fn list(args: &ListArgs, project: Option<&str>) -> Result<(Vec<Value>, Option<i64>), Error> {
+    let (clause, mut values) = filter(args, project);
+    let limit = args.limit.unwrap_or(PAGE).clamp(1, 100);
+    values.push(args.before.unwrap_or(i64::MAX).into());
+    values.push((limit + 1).into());
+    let rows = sql::query(
+        &format!("SELECT n, snapshot FROM builds WHERE {clause} AND n < ? ORDER BY n DESC LIMIT ?"),
+        &values,
+    )?;
+    let mut builds = vec![];
+    for row in rows.iter().take(usize::try_from(limit).unwrap_or(0)) {
+        let snapshot: Run = serde_json::from_str(row.text("snapshot").unwrap_or_default())
+            .map_err(|e| Error::internal(e.to_string()))?;
+        builds.push(snapshot.row(row.int("n").unwrap_or_default()));
+    }
+    let next = (rows.len() > usize::try_from(limit).unwrap_or(0))
+        .then(|| builds.last().and_then(|b| b["n"].as_i64()))
+        .flatten();
+    Ok((builds, next))
+}
+
+fn count(outcome: Outcome, project: Option<&str>) -> Result<i64, Error> {
+    let args = ListArgs {
+        outcome: Some(outcome),
+        ..ListArgs::default()
+    };
+    let (clause, values) = filter(&args, project);
+    Ok(sql::first(
+        &format!("SELECT COUNT(*) AS c FROM builds WHERE {clause}"),
+        &values,
+    )?
+    .and_then(|row| row.int("c"))
+    .unwrap_or_default())
+}
+
+fn read(run_id: &str, project: Option<&str>) -> Result<Run, Error> {
+    let row = sql::first(
+        "SELECT snapshot FROM builds WHERE run_id = ? AND (? IS NULL OR project_name = ?)",
+        &params![run_id, project, project],
+    )?
+    .ok_or_else(|| Error::not_found("build"))?;
+    serde_json::from_str(row.text("snapshot").unwrap_or_default())
+        .map_err(|e| Error::internal(e.to_string()))
+}
+
+const OUTCOMES: [(&str, &str); 4] = [
+    ("all", "All"),
+    ("active", "In progress"),
+    ("failed", "Failed"),
+    ("passed", "Passed"),
+];
+
+fn columns() -> [QueryColumn<'static>; 5] {
+    [
+        QueryColumn {
+            key: "state",
+            title: "Status",
+            kind: Some("icon"),
+            tones: run::TONES,
+            icons: run::ICONS,
+            ..Default::default()
+        },
+        QueryColumn {
+            key: "title",
+            title: "Build",
+            ..Default::default()
+        },
+        QueryColumn {
+            key: "status",
+            title: "Outcome",
+            kind: Some("badge"),
+            tones: run::LABEL_TONES,
+            ..Default::default()
+        },
+        QueryColumn {
+            key: "created_at_ms",
+            title: "Queued",
+            kind: Some("date"),
+            ..Default::default()
+        },
+        QueryColumn {
+            key: "detail",
+            title: "Detail",
+            ..Default::default()
+        },
+    ]
+}
+
+/// The Builds tab: outcomes with counts, then the runs newest first, a page at a time.
+fn builds_doc(ctx: &SlotContext, props: &Value) -> Result<Value, Error> {
+    let project = installed_project(ctx);
+    let outcome = props[OUTCOME_FILTER]
+        .as_str()
+        .and_then(|s| decode::<Outcome>(json!(s)).ok())
+        .unwrap_or(Outcome::All);
+    let counts = [
+        count(Outcome::All, project.as_deref())?,
+        count(Outcome::Active, project.as_deref())?,
+        count(Outcome::Failed, project.as_deref())?,
+        count(Outcome::Passed, project.as_deref())?,
+    ];
+    if counts[0] == 0 {
+        return Ok(ui::empty(
+            "No builds yet",
+            Some(
+                "Runs of this repository's Tartan pipelines appear here once a push or a dispatch queues them.",
+            ),
+        ));
+    }
+    let bar = ui::filter_bar_with(
+        &[ui::Filter {
+            name: OUTCOME_FILTER,
+            label: Some("Outcome"),
+            kind: "select",
+            options: &OUTCOMES,
+            counts: &counts,
+            value: Some(json!(outcome.as_str())),
+            variant: Some("segmented"),
+            ..Default::default()
+        }],
+        true,
+        Vec::new(),
+    );
+    let mut list = ui::query_list(
+        "list",
+        json!({ "outcome": outcome.as_str(), "limit": PAGE }),
+        "builds",
+        &columns(),
+        Some("{run_id}"),
+        Some(("before", "nextBefore")),
+    );
+    list["empty"] = json!("No builds with this outcome.");
+    Ok(ui::stack(vec![bar, list]))
+}
+
+/// One build: what ran, and its attempts as a timeline with why each failed.
+fn build_doc(ctx: &SlotContext, run_id: &str) -> Result<Value, Error> {
+    let snapshot = read(run_id, installed_project(ctx).as_deref())?;
+    let r = &snapshot.run;
+    let state = status(&r.state);
+    let mut back = ui::link("All builds", ".");
+    back["icon"] = json!("arrow-left");
+    let commit = match context::base_path(ctx, false) {
+        Some(base) => ui::link(
+            &r.head_sha[..r.head_sha.len().min(12)],
+            format!("{base}/change/{}", r.head_sha),
+        ),
+        None => ui::mono(&r.head_sha),
+    };
+    let trigger = match (r.trigger_kind.as_str(), &r.requested_by) {
+        ("manual", Some(who)) => ui::row(vec![ui::text("Dispatched by"), ui::person(who)]),
+        ("manual", None) => ui::text("Dispatched by hand"),
+        _ => ui::text("Push"),
+    };
+    let mut facts = vec![
+        ("Ref".to_owned(), ui::mono(run::short_ref(&r.ref_name))),
+        ("Commit".to_owned(), commit),
+        ("Trigger".to_owned(), trigger),
+        (
+            "Took".to_owned(),
+            ui::text(run::duration_ms(r.updated_at_ms - r.created_at_ms)),
+        ),
+        (
+            "Project root".to_owned(),
+            ui::mono(if r.project_root.is_empty() {
+                "/"
+            } else {
+                &r.project_root
+            }),
+        ),
+        ("Runner image".to_owned(), ui::mono(&r.runner_image)),
+        ("cuenv".to_owned(), ui::mono(&r.cuenv_pin)),
+        (
+            "Deadline".to_owned(),
+            ui::text(format!("{} minutes", r.deadline_secs / 60)),
+        ),
+        ("Run".to_owned(), ui::mono(&r.run_id)),
+    ];
+    if state.active {
+        facts.remove(3);
+    }
+    let mut nodes = vec![
+        ui::row(vec![back]),
+        ui::row(vec![
+            ui::heading(&format!("{} / {}", r.project_name, r.pipeline_name), 2),
+            ui::badge(state.label, state.tone),
+        ]),
+        ui::kv(facts),
+        ui::heading("Attempts", 3),
+    ];
+    if snapshot.attempts.is_empty() {
+        nodes.push(ui::text_toned("No attempt yet.", Tone::Muted));
+    } else {
+        nodes.push(ui::timeline(snapshot.moments()));
+    }
+    Ok(ui::stack(nodes))
+}
+
+/// The change page's panel: the builds of that commit.
+fn change_doc(ctx: &SlotContext) -> Result<Value, Error> {
+    let sha = ctx
+        .git_ref
+        .as_deref()
+        .ok_or_else(|| Error::invalid("commit required"))?;
+    let args = ListArgs {
+        sha: Some(sha.into()),
+        limit: Some(20),
+        ..ListArgs::default()
+    };
+    let (builds, _) = list(&args, installed_project(ctx).as_deref())?;
+    if builds.is_empty() {
+        return Ok(ui::text_toned("No builds of this commit.", Tone::Muted));
+    }
+    let base = context::base_path(ctx, true).map(|b| format!("{b}/x/{}", ID));
+    let rows = builds
+        .iter()
+        .map(|b| {
+            let title = b["title"].as_str().unwrap_or_default();
+            let state = status(b["state"].as_str().unwrap_or_default());
+            let run_id = b["run_id"].as_str().unwrap_or_default();
+            ui::row(vec![
+                ui::badge(state.label, state.tone),
+                match &base {
+                    Some(base) => ui::link(title, format!("{base}/{run_id}")),
+                    None => ui::text(title),
+                },
+                ui::text_toned(b["detail"].as_str().unwrap_or_default(), Tone::Muted),
+            ])
+        })
+        .collect();
+    Ok(ui::stack(rows))
+}
+
+const ID: &str = "cuenv-build.tartan.rawkode.academy";
+
+impl Extension for CuenvBuild {
+    fn on_event(event: Event) -> Result<(), Error> {
+        match event.kind.as_str() {
+            "ci.run.updated" => on_run_updated(&event),
+            _ => Ok(()),
+        }
+    }
+
+    fn call_tool(name: String, args: Json, ctx: SlotContext) -> Result<Json, Error> {
+        let input = parse_json(&args)?;
+        let project = installed_project(&ctx);
+        let response = match name.as_str() {
+            "list" => {
+                let (builds, next) = list(&decode(input)?, project.as_deref())?;
+                json!({ "builds": builds, "nextBefore": next })
+            }
+            "get" => {
+                let run_id = input["run_id"]
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("run_id required"))?;
+                json!({ "build": read(run_id, project.as_deref())? })
+            }
+            other => return Err(Error::not_found(format!("tool {other}"))),
+        };
+        Ok(response.to_string())
+    }
+
+    fn render(renderer: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
+        let props = props_of(&props);
+        let content = match renderer.as_str() {
+            "builds" => match route_param(&ctx, "run") {
+                Some(run_id) => build_doc(&ctx, run_id)?,
+                None => builds_doc(&ctx, &props)?,
+            },
+            "change" => change_doc(&ctx)?,
+            other => return Err(Error::not_found(format!("renderer {other}"))),
+        };
+        Ok(ui::doc_refreshing(content, &["ci.run.updated"]).to_string())
+    }
+
+    fn badges(ctx: SlotContext) -> Result<Json, Error> {
+        let active = count(Outcome::Active, installed_project(&ctx).as_deref())?;
+        Ok(json!({ "active": if active > 0 { json!(active) } else { Value::Null } }).to_string())
+    }
+}
+
+fn props_of(props: &str) -> Value {
+    parse_json(props).unwrap_or(Value::Null)
+}
+
+export!(CuenvBuild);

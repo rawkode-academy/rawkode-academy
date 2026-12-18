@@ -278,6 +278,10 @@ mod tests {
             ),
             ("adr", include_str!("../../../extensions/adr/tartan.json")),
             (
+                "cuenv-build",
+                include_str!("../../../extensions/cuenv-build/tartan.json"),
+            ),
+            (
                 "fixture",
                 include_str!("../../../extensions/fixture/tartan.json"),
             ),

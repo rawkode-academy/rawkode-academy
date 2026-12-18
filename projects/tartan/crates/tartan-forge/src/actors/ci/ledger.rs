@@ -79,6 +79,9 @@ pub struct CiLedger {
 }
 
 const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS ci_run_snapshots_backfilled (
+        id INTEGER PRIMARY KEY CHECK (id = 1)
+    );
     CREATE TABLE IF NOT EXISTS ci_ingest_cursor (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         last_repo_event_seq INTEGER NOT NULL DEFAULT 0,
@@ -222,7 +225,9 @@ pub struct CiAttemptView {
     pub attempt_number: u32,
     /// Current attempt state.
     pub state: String,
-    /// Fencing lease token.
+    /// Fencing lease token. The registry grant derives from it, so the HTTP API blanks it and
+    /// it is then left out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lease_token: String,
     /// Lease expiration time in milliseconds since Unix epoch.
     pub lease_expires_at_ms: i64,
@@ -263,6 +268,19 @@ pub struct CiRunDetail {
     pub run: CiRunSummary,
     /// Attempts belonging to `run`, ordered newest first.
     pub attempts: Vec<CiAttemptView>,
+}
+
+impl CiRunDetail {
+    /// The run as anyone who can read the repository sees it, in the API and in
+    /// `ci.run.updated`: every attempt without its lease token, from which the attempt's
+    /// registry grant derives.
+    #[must_use]
+    pub fn redacted(mut self) -> Self {
+        for attempt in &mut self.attempts {
+            attempt.lease_token.clear();
+        }
+        self
+    }
 }
 
 /// Advisory CI check view for `(ref_name, project_name, pipeline_name)`.
@@ -610,6 +628,9 @@ impl Actor for CiLedger {
         apply_schema(ctx.sql(), SCHEMA).await?;
         let repo_id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("ci_ledger:{repo_id}"));
+        // The repository's installations receive the ledger's events, a build extension's
+        // `ci.run.updated` among them.
+        outbox.set_repo(repo_id.clone());
         Ok(Self {
             repo_id,
             outbox,
@@ -619,6 +640,9 @@ impl Actor for CiLedger {
     }
 
     async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
+        if let Err(error) = self.backfill_run_snapshots(&ctx).await {
+            tracing::warn!(repo_id = %self.repo_id, %error, "could not backfill CI run snapshots");
+        }
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
         if self.has_active_attempts(&ctx).await.unwrap_or(false) {
             let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
@@ -809,6 +833,60 @@ impl CiLedger {
         Ok(Some(CiRunDetail { run, attempts }))
     }
 
+    /// Once per ledger, appends `ci.run.updated` for every run recorded before the ledger
+    /// emitted them, oldest first, so a build extension also shows the runs from before.
+    async fn backfill_run_snapshots(&self, ctx: &Ctx<Self>) -> Result<()> {
+        apply_schema(ctx.sql(), SCHEMA).await?;
+        let source = self.source();
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    let done = tx
+                        .execute("SELECT 1 FROM ci_run_snapshots_backfilled", None)
+                        .await?;
+                    if !done.rows.is_empty() {
+                        return Ok(());
+                    }
+                    let runs = tx
+                        .execute(
+                            "SELECT run_id FROM ci_runs ORDER BY created_at_ms ASC, run_id ASC",
+                            None,
+                        )
+                        .await?;
+                    for row in &runs.rows {
+                        Self::append_run_snapshot(&tx, &source, &text(row, 0)?).await?;
+                    }
+                    tx.execute(
+                        "INSERT INTO ci_run_snapshots_backfilled (id) VALUES (1)",
+                        None,
+                    )
+                    .await?;
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("backfill_ci_run_snapshots"),
+                    timeout: None,
+                },
+            )
+            .await
+    }
+
+    /// Appends `ci.run.updated` in `tx`: the run and its attempts as readers see them
+    /// ([`CiRunDetail::redacted`]), after every change to either, so a subscriber such as a
+    /// build extension can keep its own copy of every run.
+    async fn append_run_snapshot(tx: &SqliteTransaction, source: &str, run_id: &str) -> Result<()> {
+        if let Some(detail) = Self::load_run_detail_tx(tx, run_id).await? {
+            append(
+                tx,
+                source,
+                "ci.run.updated",
+                serde_json::to_value(detail.redacted())?,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn load_run_detail(&self, ctx: &Ctx<Self>, run_id: &str) -> Result<Option<CiRunDetail>> {
         let run_id = run_id.to_owned();
         ctx.sql()
@@ -986,10 +1064,27 @@ impl CiLedger {
                             }),
                         )
                         .await?;
+                        Self::append_run_snapshot(&tx, &source, &run_id).await?;
                         return Ok((Self::load_run_detail_tx(&tx, &run_id).await?, true));
                     }
 
                     // Mark older queued runs/attempts for the same check key as superseded.
+                    let superseded = tx
+                        .execute(
+                            "SELECT run_id FROM ci_runs
+                             WHERE state = 'queued' AND ref_name = ? AND project_name = ?
+                               AND pipeline_name = ?",
+                            Some(vec![
+                                param_text(input.ref_name.as_str()),
+                                param_text(input.project_name.as_str()),
+                                param_text(input.pipeline_name.as_str()),
+                            ]),
+                        )
+                        .await?
+                        .rows
+                        .iter()
+                        .map(|row| text(row, 0))
+                        .collect::<Result<Vec<_>>>()?;
                     tx.execute(
                         "UPDATE ci_attempts SET state = 'superseded', updated_at_ms = ?
                          WHERE state = 'queued' AND run_id IN (
@@ -1137,6 +1232,10 @@ impl CiLedger {
                     )
                     .await?;
 
+                    for older in &superseded {
+                        Self::append_run_snapshot(&tx, &source, older).await?;
+                    }
+                    Self::append_run_snapshot(&tx, &source, &run_id).await?;
                     Ok((Self::load_run_detail_tx(&tx, &run_id).await?, true))
                 },
                 SqliteTransactionOptions {
@@ -1811,6 +1910,7 @@ impl CiLedger {
                         }),
                     )
                     .await?;
+                    Self::append_run_snapshot(&tx, &source, &attempt.run_id).await?;
 
                     if check_updated.changes == 1 {
                         append(
@@ -1900,6 +2000,7 @@ impl CiLedger {
                         ]),
                     )
                     .await?;
+                    Self::append_run_snapshot(&tx, &source, &attempt.run_id).await?;
 
                     let check_updated = tx
                         .execute(
@@ -2066,6 +2167,7 @@ impl CiLedger {
                         }),
                     )
                     .await?;
+                    Self::append_run_snapshot(&tx, &source, &attempt.run_id).await?;
 
                     // 4-way stale-success fence on ci_checks:
                     // - attempt.lease_token matched above (and verified inside EXISTS below)
@@ -2558,6 +2660,7 @@ impl Handler<ManualDispatchCi> for CiLedger {
                     )
                     .await?;
 
+                    Self::append_run_snapshot(&tx, &source, &run_id).await?;
                     let detail = Self::load_run_detail_tx(&tx, &run_id)
                         .await?
                         .ok_or_else(|| anyhow!("missing created run {run_id}"))?;
@@ -2728,6 +2831,7 @@ impl Handler<RerunCiRun> for CiLedger {
                         .await?;
                     }
 
+                    Self::append_run_snapshot(&tx, &source, &run_id).await?;
                     let detail = Self::load_run_detail_tx(&tx, &run_id).await?;
                     Ok((detail, active.changes > 0))
                 },
@@ -2887,6 +2991,7 @@ impl Handler<CancelCiRun> for CiLedger {
                         }
                     }
 
+                    Self::append_run_snapshot(&tx, &source, &run_id).await?;
                     Ok((true, cancelling_inflight.changes > 0))
                 },
                 SqliteTransactionOptions {

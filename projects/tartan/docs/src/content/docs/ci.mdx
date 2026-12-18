@@ -51,6 +51,12 @@ Repository routes live under `/-/api/tree/<repo>/-/ci/` and inherit repository t
 | `GET /-/api/ci/admissions` | owner | Read global admissions state, concurrency cap, and active slot count |
 | `PUT /-/api/ci/admissions` | owner | Toggle global `admissions_enabled`, optional `drain_cancel_inflight`, and optional `max_concurrent` |
 
+No route shows an attempt's lease token. The attempt's registry grant derives from it, so a reader who saw it could push into the attempt's quarantine.
+
+## Seeing runs
+
+The ledger appends `ci.run.updated` with the whole run after every change, and the repository's extensions receive it with the ledger's history. The [Cuenv Build](/cuenv-build/) extension uses it to show every run in a **Builds** tab.
+
 ### Global stop / drain switch
 
 Owners can pause new dispatches — and optionally cancel every in-flight attempt — without restarting the forge:

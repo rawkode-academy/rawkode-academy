@@ -47,7 +47,7 @@ if runs checks; then
 	cargo clippy --all-targets "${features[@]}" -- -D warnings
 
 	# The extensions' own checks and tests.
-	for extension in issues kanban openspec adr reviews delivery; do
+	for extension in issues kanban openspec adr reviews delivery cuenv-build; do
 		(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
 	done
 

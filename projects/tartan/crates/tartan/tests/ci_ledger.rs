@@ -503,6 +503,24 @@ async fn test_normal_pass_stored_report_and_events(env: &CiTestEnv) {
     assert!(kinds.contains(&"ci.attempt.dispatched"), "{kinds:?}");
     assert!(kinds.contains(&"ci.attempt.completed"), "{kinds:?}");
     assert!(kinds.contains(&"ci.check.updated"), "{kinds:?}");
+
+    // Every change to the run is reported whole, for a build extension, and never with a lease
+    // token: the last snapshot of this run is its passed outcome.
+    let snapshots: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "ci.run.updated" && e.data["run"]["run_id"] == done.run.run_id)
+        .collect();
+    let states: Vec<&str> = snapshots
+        .iter()
+        .filter_map(|e| e.data["run"]["state"].as_str())
+        .collect();
+    assert_eq!(states.first(), Some(&"queued"), "{states:?}");
+    assert_eq!(states.last(), Some(&"passed"), "{states:?}");
+    for snapshot in &snapshots {
+        for attempt in snapshot.data["attempts"].as_array().expect("attempts") {
+            assert!(attempt.get("lease_token").is_none(), "{attempt}");
+        }
+    }
 }
 
 async fn test_explicit_passed_no_work(env: &CiTestEnv) {
