@@ -237,6 +237,9 @@ pub struct InstanceResponse {
     /// Nested metadata object (`{ "metadata": { ... } }`).
     #[serde(default)]
     pub metadata: Option<InstanceMetadata>,
+    /// Extended metadata from `CreateInstance` / `DescribeInstance` (endpoints, credentials).
+    #[serde(alias = "extendedMetadata", default)]
+    pub extended_metadata: Option<InstanceExtendedMetadata>,
     /// Flat `instance_id` fallback if the endpoint returns top-level fields.
     #[serde(alias = "instanceId", default)]
     pub instance_id: Option<String>,
@@ -267,6 +270,27 @@ pub struct InstanceResponse {
 }
 
 impl InstanceResponse {
+    /// Base URL of the `CommandService` for this instance. Namespace places an instance in a
+    /// cluster (e.g. `ord4`) whose command service is not reachable through the regional
+    /// endpoint used for `ComputeService`.
+    pub fn command_service_endpoint(&self) -> Option<String> {
+        let raw = self
+            .extended_metadata
+            .as_ref()?
+            .command_service_endpoint
+            .as_deref()?
+            .trim()
+            .trim_end_matches('/');
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.starts_with("https://") || raw.starts_with("http://") {
+            Some(raw.to_owned())
+        } else {
+            Some(format!("https://{raw}"))
+        }
+    }
+
     /// Normalizes either nested `metadata` or top-level fields into [`InstanceMetadata`].
     pub fn into_metadata(self) -> InstanceMetadata {
         if let Some(meta) = self.metadata {
@@ -284,6 +308,14 @@ impl InstanceResponse {
             termination_reason: self.termination_reason,
         }
     }
+}
+
+/// `InstanceExtendedMetadata` (only the fields Tartan uses).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceExtendedMetadata {
+    /// Regional API endpoint for the `CommandService` that can reach this instance.
+    #[serde(alias = "commandServiceEndpoint", default)]
+    pub command_service_endpoint: Option<String>,
 }
 
 /// Request payload for `ComputeService/ListInstances`.
