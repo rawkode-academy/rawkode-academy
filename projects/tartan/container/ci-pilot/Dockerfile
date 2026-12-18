@@ -71,9 +71,8 @@ RUN mkdir -p /opt/tartan-cache/npm \
 	&& rm -rf node_modules \
 	&& chmod -R a-w,a+rX /opt/tartan-cache/npm
 
-# ---- Stage 4: Pre-bake Nix closure for projects/tartan/flake.nix & locked cue.mod/gen ----------
-FROM --platform=linux/amd64 docker.io/nixos/nix:${NIX_VERSION} AS nix-and-cue-gen
-COPY --from=cuenv-fetch /out/cuenv /usr/local/bin/cuenv
+# ---- Stage 4: Pre-bake Nix closure for projects/tartan/flake.nix ---------------------------------
+FROM --platform=linux/amd64 docker.io/nixos/nix:${NIX_VERSION} AS nix-closure
 WORKDIR /tmp/flake
 COPY projects/tartan/flake.nix projects/tartan/flake.lock ./
 RUN nix --extra-experimental-features "nix-command flakes" \
@@ -81,8 +80,16 @@ RUN nix --extra-experimental-features "nix-command flakes" \
 	&& nix --extra-experimental-features "nix-command flakes" \
 		develop --no-write-lock-file . --command sh -c 'node --version && npm --version && git --version && cue version'
 
-# Pre-bake gitignored Terraform provider CUE schemas from root cuenv.lock (M0 finding) so
-# pristine restricted-egress checkouts pass `cuenv ci` with `checkout.require_clean: true`.
+# ---- Stage 5: Pre-bake locked cue.mod/gen ------------------------------------------------------
+# Gitignored Terraform provider CUE schemas from root cuenv.lock (M0 finding), so pristine
+# restricted-egress checkouts pass `cuenv ci` with `checkout.require_clean: true`. This runs on
+# Debian, not the nixos/nix image: the cuenv release binary links the system glibc loader
+# (/lib64/ld-linux-x86-64.so.2), which nixos/nix does not have (exit 127).
+FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS cue-gen
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends ca-certificates git \
+	&& rm -rf /var/lib/apt/lists/*
+COPY --from=cuenv-fetch /out/cuenv /usr/local/bin/cuenv
 WORKDIR /tmp/monorepo
 COPY cue.mod/ ./cue.mod/
 COPY cuenv.lock env.cue ./
@@ -91,10 +98,10 @@ RUN mkdir -p /opt/tartan-cache/cue-gen \
 	&& if [ -d cue.mod/gen ]; then cp -a cue.mod/gen/. /opt/tartan-cache/cue-gen/; fi \
 	&& chmod -R a-w,a+rX /opt/tartan-cache/cue-gen
 
-# ---- Stage 5: Rootless BuildKit binaries (static) ---------------------------------------------
+# ---- Stage 6: Rootless BuildKit binaries (static) ---------------------------------------------
 FROM --platform=linux/amd64 ${BUILDKIT_IMAGE} AS buildkit
 
-# ---- Stage 6: Ephemeral pilot runner runtime ---------------------------------------------------
+# ---- Stage 7: Ephemeral pilot runner runtime ---------------------------------------------------
 FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS runtime
 ARG CUENV_VERSION
 LABEL org.opencontainers.image.title="Tartan CI Pilot Runner" \
@@ -131,9 +138,9 @@ COPY --from=buildkit --chown=root:root --chmod=0755 \
 	/usr/bin/buildkit-runc /usr/bin/rootlesskit /usr/local/bin/
 
 # Pre-baked read-only caches (strictly separate from /workspace/src and never shared across VMs).
-COPY --from=nix-and-cue-gen --chown=root:root /nix /nix
+COPY --from=nix-closure --chown=root:root /nix /nix
 COPY --from=npm-cache --chown=root:root /opt/tartan-cache/npm /opt/tartan-cache/npm
-COPY --from=nix-and-cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cache/cue-gen
+COPY --from=cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cache/cue-gen
 
 # Configure Nix for unprivileged read-only local store evaluation (`hooks.onEnter.nix` as UID 1000)
 # without requiring a running `nix-daemon`.
