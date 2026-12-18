@@ -18,6 +18,12 @@ flake = "."
 digest = "sha256:6b721d24de6292eedebc4cc8450837019db57cb10dd3998ab89decedc873094a"
 lockfile = "flake.lock"
 
+[runtimes."infrastructure/rawkode-cloud"]
+type = "nix"
+flake = "."
+digest = "sha256:6b721d24de6292eedebc4cc8450837019db57cb10dd3998ab89decedc873094a"
+lockfile = "flake.lock"
+
 [runtimes."infrastructure/review-drafts"]
 type = "nix"
 flake = "."

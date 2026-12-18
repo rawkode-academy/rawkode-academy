@@ -323,6 +323,17 @@ export const createAuth = async (env: AuthEnv) => {
 						metadata: null,
 					},
 					{
+						// kubelogin is a public native client. S256 is enforced at /authorize.
+						clientId: "rawkode-cloud-kubectl",
+						name: "Rawkode Cloud kubectl",
+						type: "public",
+						clientSecret: "pkce-public-client-placeholder",
+						redirectUrls: ["http://127.0.0.1:18000/"],
+						disabled: false,
+						skipConsent: true,
+						metadata: null,
+					},
+					{
 						clientId: "rawkode-cloud",
 						name: "Rawkode Cloud",
 						type: "public",

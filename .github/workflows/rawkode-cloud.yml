@@ -1,0 +1,84 @@
+name: Rawkode Cloud
+on:
+  pull_request:
+    paths: &paths
+      - '.github/workflows/rawkode-cloud.yml'
+      - 'projects/rawkode.cloud/**'
+      - 'infrastructure/rawkode-cloud/**'
+      - 'projects/rawkode.academy/identity/src/lib/auth.ts'
+      - 'projects/rawkode.academy/identity/src/pages/auth/**'
+      - 'projects/rawkode.academy/identity/src/lib/native-pkce*.ts'
+      - 'projects/rawkode.academy/identity/migrations/0031_add_rawkode_cloud_kubectl.sql'
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rawkode-cloud-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Sync repository configuration
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^\t\tversion: "\(.*\)"$/\1/p' env.cue | head -n 1)"
+          curl -fsSL "https://github.com/cuenv/cuenv/releases/download/$version/cuenv-linux-x64" -o "$RUNNER_TEMP/cuenv"
+          chmod +x "$RUNNER_TEMP/cuenv"
+          "$RUNNER_TEMP/cuenv" sync -A
+      - name: Verify the Scaleway provider schema
+        run: |
+          "$RUNNER_TEMP/cuenv" i provider add scaleway/scaleway@2.95.0
+          git diff -- cuenv.lock
+      - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+      - name: Check bootstrap, access and GitOps
+        working-directory: projects/rawkode.cloud
+        run: |
+          curl -fsSL https://github.com/siderolabs/talos/releases/download/v1.13.14/talosctl-linux-amd64 -o "$RUNNER_TEMP/talosctl"
+          echo "8efdba6ff7b39194dc146fed75fd14f0caa7699a150649b64986082f63ce9972  $RUNNER_TEMP/talosctl" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/talosctl"
+          curl -fsSL https://github.com/cue-lang/cue/releases/download/v0.18.0/cue_v0.18.0_linux_amd64.tar.gz -o "$RUNNER_TEMP/cue.tar.gz"
+          echo "6f763cc20c42174344fbead70737714d63a50c3fa7ec71179e67974c4f9c5f81  $RUNNER_TEMP/cue.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cue.tar.gz" -C "$RUNNER_TEMP" cue
+          export PATH="$RUNNER_TEMP:$PATH"
+          cuenv task check
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch pinned Flux
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/fluxcd/flux2/releases/download/v2.10.2/flux_2.10.2_linux_amd64.tar.gz -o flux.tar.gz
+          echo "bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544  flux.tar.gz" | sha256sum --check
+          tar -xzf flux.tar.gz flux
+      - name: Publish validated platform manifests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          "$RUNNER_TEMP/flux" push artifact "$REPOSITORY:$GITHUB_SHA" \
+            --path=projects/rawkode.cloud/gitops \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA"
+          "$RUNNER_TEMP/flux" tag artifact "$REPOSITORY:$GITHUB_SHA" --tag latest
