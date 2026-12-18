@@ -148,13 +148,16 @@ An attempt can build container images and push them to the forge's own [registry
 - **Quarantine.** The grant pushes and pulls only `<repository>/ci/<attempt_id>` and the names under it, and only while the attempt is dispatching or running and inside its deadline. Any other image it pulls is read anonymously. No other credential may push to a `ci/` name.
 - **Promotion.** When the attempt passes and its check moves, the ledger looks at every image under the attempt's quarantine tagged with the head commit. Each one whose manifest carries `org.opencontainers.image.revision` set to the head commit is copied to the same name without `ci/<attempt_id>` and tagged with the head commit. For example, `acme/api/ci/att_…/worker:<sha>` becomes `acme/api/worker:<sha>`. The `registry.manifest.pushed` and `registry.tag.updated` events carry `promoted_from`. An attempt that fails, or is superseded by a newer head, promotes nothing.
 
-An image task pushes like this:
+The pilot runner image ships rootless BuildKit, so an image task builds and pushes without a daemon or root:
 
 ```sh
-docker buildx build \
-  --annotation "manifest:org.opencontainers.image.revision=$TARTAN_CI_REVISION" \
-  --tag "$TARTAN_CI_IMAGE_PREFIX/worker:$TARTAN_CI_REVISION" --push .
+export XDG_RUNTIME_DIR="$HOME/.run" && mkdir -p "$XDG_RUNTIME_DIR"
+buildctl-daemonless.sh build \
+  --frontend dockerfile.v0 --local context=. --local dockerfile=. \
+  --output "type=image,name=$TARTAN_CI_IMAGE_PREFIX/worker:$TARTAN_CI_REVISION,push=true,annotation-manifest.org.opencontainers.image.revision=$TARTAN_CI_REVISION"
 ```
+
+`docker buildx build --annotation "manifest:org.opencontainers.image.revision=…" --push` does the same where a Docker daemon exists. The pilot VMs block outbound traffic, so a build that fetches base images or dependencies needs them allowed or pre-fetched.
 
 The grant reaches the runner VM inside the bootstrap's launch spec, so Namespace's command API sees it. It can only write a quarantine that dies with the attempt.
 

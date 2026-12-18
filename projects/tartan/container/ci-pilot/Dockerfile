@@ -22,6 +22,8 @@ ARG CUENV_VERSION=0.91.1
 # SHA-256 of the release asset cuenv-linux-x64 (matches GitHub's asset digest). Change both together.
 ARG CUENV_SHA256_AMD64=da1aaf3307f3e33e5692cab92ac4f35e0cfc7620f77a6f453df73d12dba688f4
 ARG CUENV_DOWNLOAD_URL=""
+# Rootless BuildKit for image tasks (see "Images from CI" in docs/ci.mdx). Change both together.
+ARG BUILDKIT_IMAGE=docker.io/moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
 
 # ---- Stage 1: Build tartan-attempt-bootstrap (zero unsafe) -------------------------------------
 FROM --platform=linux/amd64 docker.io/library/rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS bootstrap-builder
@@ -89,7 +91,10 @@ RUN mkdir -p /opt/tartan-cache/cue-gen \
 	&& if [ -d cue.mod/gen ]; then cp -a cue.mod/gen/. /opt/tartan-cache/cue-gen/; fi \
 	&& chmod -R a-w,a+rX /opt/tartan-cache/cue-gen
 
-# ---- Stage 5: Ephemeral pilot runner runtime ---------------------------------------------------
+# ---- Stage 5: Rootless BuildKit binaries (static) ---------------------------------------------
+FROM --platform=linux/amd64 ${BUILDKIT_IMAGE} AS buildkit
+
+# ---- Stage 6: Ephemeral pilot runner runtime ---------------------------------------------------
 FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS runtime
 ARG CUENV_VERSION
 LABEL org.opencontainers.image.title="Tartan CI Pilot Runner" \
@@ -104,10 +109,13 @@ RUN apt-get update \
 		curl \
 		git \
 		libstdc++6 \
+		uidmap \
 		xz-utils \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& groupadd --gid 1000 runner \
 	&& useradd --uid 1000 --gid 1000 --home-dir /workspace/runtime/home --shell /bin/bash runner \
+	&& echo 'runner:100000:65536' > /etc/subuid \
+	&& echo 'runner:100000:65536' > /etc/subgid \
 	&& mkdir -p /workspace /run/tartan-control /opt/tartan-cache \
 	&& chown root:root /run/tartan-control \
 	&& chmod 0755 /workspace /run/tartan-control /opt/tartan-cache
@@ -115,6 +123,12 @@ RUN apt-get update \
 # Pinned binaries owned by root:root (0755); unprivileged runner UID 1000 cannot modify them.
 COPY --from=bootstrap-builder --chown=root:root --chmod=0755 /out/tartan-attempt-bootstrap /usr/local/bin/tartan-attempt-bootstrap
 COPY --from=cuenv-fetch --chown=root:root --chmod=0755 /out/cuenv /usr/local/bin/cuenv
+
+# Rootless, daemonless BuildKit: an image task runs `buildctl-daemonless.sh build ...` as UID 1000,
+# which starts buildkitd under rootlesskit for the one build and pushes with $DOCKER_CONFIG.
+COPY --from=buildkit --chown=root:root --chmod=0755 \
+	/usr/bin/buildctl /usr/bin/buildctl-daemonless.sh /usr/bin/buildkitd \
+	/usr/bin/buildkit-runc /usr/bin/rootlesskit /usr/local/bin/
 
 # Pre-baked read-only caches (strictly separate from /workspace/src and never shared across VMs).
 COPY --from=nix-and-cue-gen --chown=root:root /nix /nix

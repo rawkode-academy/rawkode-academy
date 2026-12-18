@@ -14,7 +14,7 @@
 
 - [x] 3.1 Bootstrap `RegistryLogin` (redacted `Debug`), Docker config, environment for `cuenv ci`
 - [x] 3.2 Namespace backend derives the login from the clone URL and lease token
-- [ ] 3.3 BuildKit in the pilot runner image
+- [x] 3.3 Rootless BuildKit (v0.35.2, digest-pinned) in the pilot runner image
 - [x] 3.4a cuenv `tartan` provider; GitHub sync honours per-pipeline `providers` (cuenv/cuenv#855)
 - [x] 3.4b Discovery records each project's `tartan` pipelines; a push runs `default` and those
 - [ ] 3.4c `image` task and pipeline in `projects/tartan/env.cue` (needs the cuenv release with `tartan`)
