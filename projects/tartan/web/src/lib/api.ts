@@ -41,6 +41,7 @@ import type {
 	OrgSummary,
 	PersonInfo,
 	ProblemBody,
+	RecheckResult,
 	RefSignature,
 	RepoSummary,
 	TreeChild,
@@ -62,12 +63,20 @@ export const PARTICIPANT_MESSAGE =
 /** The most DIDs one `GET /-/api/people` asks about. */
 export const PEOPLE_BATCH = 100;
 
+/** Default per-request timeout in milliseconds. */
+export const DEFAULT_TIMEOUT_MS = 15_000;
+
+/** Maximum `Retry-After` delay (seconds) that automatic `GET` retries will wait for. */
+const MAX_AUTO_RETRY_AFTER_SECS = 5;
+
 /** A failed request: the HTTP status (0 when the gateway was unreachable) and its problem. */
 export class ApiError extends Error {
 	readonly status: number;
 	readonly problem: ProblemBody | null;
 	readonly method: string;
 	readonly path: string;
+	/** Suggested wait duration in seconds from a `Retry-After` response header, if present. */
+	readonly retryAfter?: number;
 
 	constructor(
 		status: number,
@@ -75,6 +84,7 @@ export class ApiError extends Error {
 		message: string,
 		method: string,
 		path: string,
+		retryAfter?: number,
 	) {
 		super(message);
 		this.name = "ApiError";
@@ -82,6 +92,7 @@ export class ApiError extends Error {
 		this.problem = problem;
 		this.method = method;
 		this.path = path;
+		if (retryAfter !== undefined) this.retryAfter = retryAfter;
 	}
 
 	/** The extension error kind, when an extension refused the call. */
@@ -96,26 +107,72 @@ export interface ClientOptions {
 	fetch?: typeof globalThis.fetch;
 	/**
 	 * The caller's rights from `GET /-/api/me`, or `null` while unknown. A 403 from a call that
-	 * needs a right missing here is explained as [`READ_ONLY_MESSAGE`].
+	 * needs a right missing here is explained as [`READ_ONLY_MESSAGE`] or [`PARTICIPANT_MESSAGE`].
 	 */
 	rights?: () => readonly Right[] | null;
 	/** Called on every 401, before the request fails. */
 	onUnauthorized?: () => void;
+	/** Default per-request timeout in milliseconds (default 15,000). */
+	timeoutMs?: number;
+	/** Maximum automatic retries for transient `GET` failures (default 2). */
+	maxRetries?: number;
+	/** Base backoff delay in milliseconds for transient `GET` retries (default 50). */
+	retryBaseMs?: number;
 }
 
 type Method = "GET" | "POST" | "DELETE";
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
 const isProblem = (value: unknown): value is ProblemBody =>
-	typeof value === "object" && value !== null &&
-	typeof (value as { error?: unknown }).error === "string";
+	isRecord(value) && typeof value.error === "string";
 
 const segment = (value: string): string => encodeURIComponent(value);
 
-const UNREACHABLE_MESSAGE =
-	"Could not reach the gateway. Is it running, and is the dev server's proxy pointing at it?";
+const UNREACHABLE_MESSAGE = "Could not reach the gateway. Check your connection and try again.";
+const TIMEOUT_MESSAGE = "The request timed out. Please try again.";
+const INVALID_RESPONSE_MESSAGE = "Received an invalid response from the gateway.";
 
 const looksLikeHtml = (response: Response, text: string): boolean =>
 	(response.headers.get("content-type") ?? "").includes("text/html") || /^\s*</.test(text);
+
+/** Parses an HTTP `Retry-After` header (delta seconds or HTTP-date) into non-negative seconds. */
+export const parseRetryAfter = (value: string | null, nowMs = Date.now()): number | undefined => {
+	if (!value) return undefined;
+	const trimmed = value.trim();
+	if (/^\d+$/.test(trimmed)) {
+		const seconds = Number.parseInt(trimmed, 10);
+		return Number.isFinite(seconds) ? Math.max(0, seconds) : undefined;
+	}
+	const parsedDate = Date.parse(trimmed);
+	if (Number.isNaN(parsedDate)) return undefined;
+	return Math.max(0, Math.ceil((parsedDate - nowMs) / 1000));
+};
+
+const sleep = (ms: number, signal?: AbortSignal): Promise<void> => {
+	if (ms <= 0) {
+		if (signal?.aborted) {
+			return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+		}
+		return Promise.resolve();
+	}
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+			return;
+		}
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+};
 
 /**
  * Whether a failure means the gateway did not answer at all: the network failed, a proxy
@@ -137,6 +194,9 @@ export const repoFromNode = (node: TreeRepo, org: string): RepoView =>
 export const createClient = (options: ClientOptions) => {
 	const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
 	const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+	const maxGetRetries = options.maxRetries ?? 2;
+	const retryBaseMs = options.retryBaseMs ?? (import.meta.env.MODE === "test" ? 0 : 250);
 
 	const request = async <T>(
 		method: Method,
@@ -144,48 +204,89 @@ export const createClient = (options: ClientOptions) => {
 		body?: unknown,
 		signal?: AbortSignal,
 		need?: Right,
+		timeoutMessage?: string,
 	): Promise<T> => {
-		const headers: Record<string, string> = { accept: "application/json" };
-		const init: RequestInit = { method, headers, credentials: "same-origin" };
-		if (body !== undefined) {
-			headers["content-type"] = "application/json";
-			init.body = JSON.stringify(body);
-		}
-		if (signal) init.signal = signal;
-		let response: Response;
-		try {
-			response = await doFetch(`${baseUrl}${path}`, init);
-		} catch (cause) {
-			if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
-			throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
-		}
-		const text = await response.text();
-		let parsed: unknown = undefined;
-		if (text.length > 0) {
-			try {
-				parsed = JSON.parse(text);
-			} catch {
-				parsed = undefined;
+		const maxAttempts = method === "GET" ? maxGetRetries + 1 : 1;
+		for (let attempt = 0; attempt < maxAttempts; attempt++) {
+			const headers: Record<string, string> = { accept: "application/json" };
+			const deadline = AbortSignal.timeout(timeoutMs);
+			const combinedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+			const init: RequestInit = {
+				method,
+				headers,
+				credentials: "same-origin",
+				signal: combinedSignal,
+			};
+			if (body !== undefined) {
+				headers["content-type"] = "application/json";
+				init.body = JSON.stringify(body);
 			}
+			let response: Response;
+			try {
+				response = await doFetch(`${baseUrl}${path}`, init);
+			} catch (cause) {
+				if (deadline.aborted && !signal?.aborted) {
+					if (timeoutMessage) throw new Error(timeoutMessage);
+					throw new ApiError(0, null, TIMEOUT_MESSAGE, method, path);
+				}
+				if (signal?.aborted || (cause instanceof DOMException && cause.name === "AbortError")) {
+					throw cause;
+				}
+				if (attempt + 1 < maxAttempts) {
+					await sleep(retryBaseMs * (2 ** attempt), signal);
+					continue;
+				}
+				throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
+			}
+			const text = await response.text();
+			let parsed: unknown = undefined;
+			if (text.length > 0) {
+				try {
+					parsed = JSON.parse(text);
+				} catch {
+					parsed = undefined;
+				}
+			}
+			// A page instead of JSON is not the gateway answering: a proxy's error page, or a static
+			// host's fallback when no gateway is behind it. Its markup is never shown.
+			const page = parsed === undefined && looksLikeHtml(response, text);
+			if (response.ok && page) throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
+			if (!response.ok) {
+				const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
+				const transientStatus = response.status === 502 || response.status === 503 || response.status === 504;
+				const retryable429 = response.status === 429 &&
+					(retryAfter === undefined || retryAfter <= MAX_AUTO_RETRY_AFTER_SECS);
+				if (attempt + 1 < maxAttempts && (transientStatus || retryable429)) {
+					const waitMs = retryable429 && retryAfter !== undefined
+						? retryAfter * 1000
+						: retryBaseMs * (2 ** attempt);
+					await sleep(waitMs, signal);
+					continue;
+				}
+				if (response.status === 401) options.onUnauthorized?.();
+				const problem = isProblem(parsed) ? parsed : null;
+				const rights = options.rights?.() ?? null;
+				const lacksRight = response.status === 403 && need !== undefined && rights !== null &&
+					!rights.includes(need) && problem?.kind !== "denied";
+				const silent = text.trim().length === 0 || page;
+				const rightMessage = rights?.includes("participate") && need === "write"
+					? PARTICIPANT_MESSAGE
+					: READ_ONLY_MESSAGE;
+				const message = lacksRight ? rightMessage : problem?.error ??
+					(response.status >= 500 && silent
+						? "The gateway did not answer. Please try again shortly."
+						: (!page && text.trim()) || response.statusText || `HTTP ${response.status}`);
+				throw new ApiError(response.status, problem, message, method, path, retryAfter);
+			}
+			if (response.status === 204 || text.trim().length === 0) {
+				return undefined as T;
+			}
+			if (parsed === undefined) {
+				throw new ApiError(0, null, INVALID_RESPONSE_MESSAGE, method, path);
+			}
+			return parsed as T;
 		}
-		// A page instead of JSON is not the gateway answering: a proxy's error page, or a static
-		// host's fallback when no gateway is behind it. Its markup is never shown.
-		const page = parsed === undefined && looksLikeHtml(response, text);
-		if (response.ok && page) throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
-		if (!response.ok) {
-			if (response.status === 401) options.onUnauthorized?.();
-			const problem = isProblem(parsed) ? parsed : null;
-			const rights = options.rights?.() ?? null;
-			const lacksRight = response.status === 403 && need !== undefined && rights !== null &&
-				!rights.includes(need);
-			const silent = text.trim().length === 0 || page;
-			const message = lacksRight ? READ_ONLY_MESSAGE : problem?.error ??
-				(response.status >= 500 && silent
-					? "The gateway did not answer (is it running?)"
-					: (!page && text.trim()) || response.statusText || `HTTP ${response.status}`);
-			throw new ApiError(response.status, problem, message, method, path);
-		}
-		return parsed as T;
+		throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
 	};
 
 	/** A node's path in the tree API, each segment encoded: `org` is the repository's parent
@@ -202,10 +303,12 @@ export const createClient = (options: ClientOptions) => {
 	};
 
 	/** A group's children (the top level's with an empty path), from the tree API. */
-	const children = async (org: string, signal?: AbortSignal) =>
-		(await request<{ children?: TreeChild[] }>("GET", treePath(org), undefined, signal)).children ?? [];
+	const children = async (org: string, signal?: AbortSignal) => {
+		const data = await request<unknown>("GET", treePath(org), undefined, signal);
+		return isRecord(data) && Array.isArray(data.children) ? (data.children as TreeChild[]) : [];
+	};
 
-	/** Calls an extension installed on a repository: tools and actions need `write`. */
+	/** Calls an extension installed on a repository: callers may specify the required right (e.g. `participate`). */
 	const call = <T>(
 		org: string,
 		repo: string,
@@ -214,13 +317,14 @@ export const createClient = (options: ClientOptions) => {
 		name: string,
 		input: unknown = {},
 		signal?: AbortSignal,
+		need: Right = kind === "render" ? "read" : "write",
 	): Promise<T> =>
 		request<T>(
 			"POST",
 			`${repoPath(org, repo)}/extensions/${segment(extension)}/${kind}/${segment(name)}`,
 			input,
 			signal,
-			kind === "render" ? "read" : "write",
+			need,
 		);
 
 	const commitPath = (org: string, repo: string, sha: string) =>
@@ -234,11 +338,17 @@ export const createClient = (options: ClientOptions) => {
 		name: string,
 		body: RenderBody,
 		signal?: AbortSignal,
-	) => call<UiDocument>(org, repo, extension, "render", name, body, signal);
+	) => call<UiDocument>(org, repo, extension, "render", name, body, signal, "read");
 
-	/** Runs a declared action. */
-	const act = (org: string, repo: string, extension: string, action: string, body: ActionBody) =>
-		call<ActionResult>(org, repo, extension, "actions", action, body);
+	/** Runs a declared action; pass `need = "participate"` for participate-level actions. */
+	const act = (
+		org: string,
+		repo: string,
+		extension: string,
+		action: string,
+		body: ActionBody,
+		need: Right = "write",
+	) => call<ActionResult>(org, repo, extension, "actions", action, body, undefined, need);
 
 	/** Calls a tool; reading ones need only `read`, as the forge runs them read-only for readers. */
 	const tool = <T = unknown>(
@@ -391,7 +501,7 @@ export const createClient = (options: ClientOptions) => {
 			request<CommitSignature>("GET", commitPath(org, repo, sha), undefined, signal),
 		/** Queues an `unverifiable` result again: an owner's or its signer's re-check. */
 		recheckSignature: (org: string, repo: string, sha: string) =>
-			request<void>("POST", `${commitPath(org, repo, sha)}/recheck`),
+			request<RecheckResult>("POST", `${commitPath(org, repo, sha)}/recheck`),
 		/** Every branch head with its signature result and compliance. */
 		branchSignatures: (org: string, repo: string, signal?: AbortSignal) =>
 			request<RefSignature[]>("GET", `${repoPath(org, repo)}/signatures`, undefined, signal),
@@ -401,24 +511,24 @@ export const createClient = (options: ClientOptions) => {
 		mirrors: (org: string, repo: string, signal?: AbortSignal) =>
 			request<MirrorStatus[]>("GET", `${repoPath(org, repo)}/mirrors`, undefined, signal),
 		/** A node by its path: a group with its children, or a repository. */
-		node: async (path: string, signal?: AbortSignal) => {
-			// A stuck node lookup otherwise leaves the whole page loading until a reload.
-			const deadline = AbortSignal.timeout(15_000);
-			try {
-				return await request<TreeNode>(
-					"GET", treePath(path), undefined, signal ? AbortSignal.any([signal, deadline]) : deadline,
-				);
-			} catch (error) {
-				if (deadline.aborted && !signal?.aborted) throw new Error("The repository or group took too long to load.");
-				throw error;
-			}
-		},
+		node: (path: string, signal?: AbortSignal) =>
+			request<TreeNode>(
+				"GET",
+				treePath(path),
+				undefined,
+				signal,
+				undefined,
+				"The repository or group took too long to load.",
+			),
 		/** A group's children; the empty path lists the top level. */
 		children,
 		/** Every group and repository's path and kind (`GET /-/api/tree?flat=1`). */
-		allNodes: async (signal?: AbortSignal) =>
-			(await request<{ nodes?: { kind: "group" | "repo"; path: string }[] }>("GET", "/-/api/tree?flat=1", undefined, signal))
-				.nodes ?? [],
+		allNodes: async (signal?: AbortSignal) => {
+			const data = await request<unknown>("GET", "/-/api/tree?flat=1", undefined, signal);
+			return isRecord(data) && Array.isArray(data.nodes)
+				? (data.nodes as { kind: "group" | "repo"; path: string }[])
+				: [];
+		},
 		/** Creates a group or repository in the group at `parent` (empty: the top level). */
 		createChild: (parent: string, kind: "group" | "repo", slug: string) =>
 			request<TreeNode>("POST", treePath(parent), { kind, slug }, undefined, "admin"),
@@ -434,13 +544,16 @@ export const createClient = (options: ClientOptions) => {
 		getImport: (id: string, signal?: AbortSignal) =>
 			request<ImportJob>("GET", `/-/api/imports/${segment(id)}`, undefined, signal),
 		/** The caller's imports since the gateway started, newest first. */
-		listImports: async (signal?: AbortSignal) =>
-			(await request<{ imports?: ImportJob[] }>("GET", "/-/api/imports", undefined, signal)).imports ?? [],
+		listImports: async (signal?: AbortSignal) => {
+			const data = await request<unknown>("GET", "/-/api/imports", undefined, signal);
+			return isRecord(data) && Array.isArray(data.imports) ? (data.imports as ImportJob[]) : [];
+		},
 		/** The top-level groups. */
-		listOrgs: async (signal?: AbortSignal): Promise<OrgSummary[]> =>
-			((await request<{ children?: TreeChild[] }>("GET", "/-/api/tree", undefined, signal)).children ?? [])
-				.filter((child) => child.kind === "group")
-				.map(({ slug }) => ({ slug })),
+		listOrgs: async (signal?: AbortSignal): Promise<OrgSummary[]> => {
+			const data = await request<unknown>("GET", "/-/api/tree", undefined, signal);
+			const items = isRecord(data) && Array.isArray(data.children) ? (data.children as TreeChild[]) : [];
+			return items.filter((child) => child.kind === "group").map(({ slug }) => ({ slug }));
+		},
 		createOrg: (slug: string) =>
 			request<OrgStatus>("POST", "/-/api/tree", { kind: "group", slug }, undefined, "admin"),
 		getOrg: (org: string, signal?: AbortSignal) =>
@@ -458,11 +571,17 @@ export const createClient = (options: ClientOptions) => {
 		getRepo: async (org: string, repo: string, signal?: AbortSignal) =>
 			repoFromNode(await request<TreeRepo>("GET", nodePath(org, repo), undefined, signal), org),
 		/**
-		 * Moves issue `number` from `scope` (a repository, or a project's scope) to the
-		 * repository's own Issues (`to` empty) or project `to`'s.
+		 * Moves item `number` from `scope` (a repository, or a project's scope) to the
+		 * repository's own installation (`to` empty) or project `to`'s.
 		 */
-		moveIssue: (org: string, scope: string, number: number, to: string) =>
-			request<IssueMove>("POST", `${repoPath(org, scope)}/issues/${number}/move`, { to }, undefined, "write"),
+		moveIssue: (org: string, scope: string, number: number, to: string, extension?: string) =>
+			request<IssueMove>(
+				"POST",
+				`${repoPath(org, scope)}/issues/${number}/move`,
+				extension ? { to, extension } : { to },
+				undefined,
+				"write",
+			),
 		/** The repository's cuenv projects, with their installations. */
 		listProjects: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ProjectInfo[]>("GET", `${repoPath(org, repo)}/projects`, undefined, signal),

@@ -31,8 +31,11 @@ export interface Settings {
 	pollSeconds: number;
 }
 
-/** The Git host token `scripts/dev.sh` configures for walgit. */
-export const DEV_GIT_TOKEN = "dev-git-host-token";
+/** The Git host token `scripts/dev.sh` configures for walgit (development builds only). */
+export const DEV_GIT_TOKEN = import.meta.env.DEV ? "dev-git-host-token" : "";
+
+/** Whether the in-browser WASM sandbox is available in this build (development only). */
+export const SANDBOX_AVAILABLE = import.meta.env.DEV;
 
 const KEY = "tartan.settings.v1";
 
@@ -52,7 +55,9 @@ const load = (): Settings => {
 		if (!raw) return defaults;
 		const stored = JSON.parse(raw) as Partial<Settings>;
 		return {
-			gitToken: typeof stored.gitToken === "string" ? stored.gitToken : defaults.gitToken,
+			gitToken: import.meta.env.DEV && typeof stored.gitToken === "string"
+				? stored.gitToken
+				: defaults.gitToken,
 			theme: stored.theme === "light" || stored.theme === "dark" || stored.theme === "system"
 				? stored.theme
 				: defaults.theme,
@@ -60,7 +65,7 @@ const load = (): Settings => {
 			gatewayAddress: typeof stored.gatewayAddress === "string"
 				? stored.gatewayAddress
 				: defaults.gatewayAddress,
-			sandbox: stored.sandbox === true,
+			sandbox: import.meta.env.DEV && stored.sandbox === true,
 			pollSeconds: typeof stored.pollSeconds === "number" && stored.pollSeconds >= 1 &&
 					stored.pollSeconds <= 60
 				? stored.pollSeconds
@@ -77,6 +82,14 @@ export const settings = reactive<Settings>(load());
 watch(
 	settings,
 	(value) => {
+		if (!import.meta.env.DEV && value.sandbox) {
+			value.sandbox = false;
+			return;
+		}
+		if (!import.meta.env.DEV && value.gitToken !== "") {
+			value.gitToken = "";
+			return;
+		}
 		try {
 			globalThis.localStorage?.setItem(KEY, JSON.stringify(value));
 		} catch {
@@ -87,11 +100,10 @@ watch(
 );
 
 /**
- * Whether this page offers the Git host token: only a development build, whose Git host is
- * the one `scripts/dev.sh` runs, or the sandbox. A production forge's Git host has its own
- * credentials, and this page never asks for them.
+ * Whether this page offers the Git host token: only in development builds, whose Git host is
+ * the one `scripts/dev.sh` runs. Production builds never offer or embed dev Git tokens.
  */
-export const gitTokenEnabled = (): boolean => import.meta.env.DEV || settings.sandbox;
+export const gitTokenEnabled = (): boolean => import.meta.env.DEV;
 
 /** The Git host token the setup steps push with, or empty when this page offers none. */
 export const gitHostToken = (): string => (gitTokenEnabled() ? settings.gitToken : "");

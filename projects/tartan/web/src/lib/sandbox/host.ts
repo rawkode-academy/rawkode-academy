@@ -8,6 +8,7 @@
  * comes from the packages' manifests.
  */
 
+import { matchRoute as matchRouteRecord } from "../contributions.ts";
 import { globMatches } from "../glob.ts";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 import type { Right } from "../types.ts";
@@ -280,38 +281,44 @@ const ORG_SLOTS = ["org.dashboard.widget", "org.nav"];
 const kindOfSlot = (slot: string): "page" | "render" | "command" =>
 	["repo.tab", "repo.page", "org.nav"].includes(slot) ? "page" : slot === "command" ? "command" : "render";
 
-/** Event patterns: dotted, `*` matching the rest of a segment or more. */
-const matchesEvent = (pattern: string, kind: string): boolean =>
-	new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`)
-		.test(kind);
-
-/** The parameters `path` gives a page route, or null; as the forge matches them. */
-export const matchRoute = (pattern: string, path: string): [string, string][] | null => {
-	const parts = pattern.split("/").filter(Boolean);
-	const segments = path.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
-	const params: [string, string][] = [];
-	let index = 0;
-	for (const part of parts) {
-		const value = segments[index];
-		if (part.startsWith(":")) {
-			const optional = part.endsWith("?");
-			const name = part.slice(1, optional ? -1 : undefined);
-			if (value === undefined && optional) {
-				index += 1;
-				continue;
-			}
-			if (value === undefined || value.length > 256) return null;
-			params.push([name, value]);
-		} else if (part !== value) {
-			return null;
+/**
+ * Linear-time wildcard matcher for event subscription patterns (`*` matches zero or more chars).
+ * Avoids `RegExp` construction so crafted patterns with repeated `*` cannot trigger ReDoS.
+ */
+export const matchesEvent = (pattern: string, kind: string): boolean => {
+	let pi = 0;
+	let ki = 0;
+	let star = -1;
+	let match = 0;
+	while (ki < kind.length) {
+		if (pi < pattern.length && pattern[pi] === kind[ki]) {
+			pi += 1;
+			ki += 1;
+		} else if (pi < pattern.length && pattern[pi] === "*") {
+			star = pi;
+			match = ki;
+			pi += 1;
+		} else if (star !== -1) {
+			pi = star + 1;
+			match += 1;
+			ki = match;
+		} else {
+			return false;
 		}
-		index += 1;
 	}
-	return segments.length <= index ? params : null;
+	while (pi < pattern.length && pattern[pi] === "*") pi += 1;
+	return pi === pattern.length;
 };
 
-const ulid = (): string => {
-	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/** The parameters `path` gives a page route, or null; delegates to `contributions.ts`'s `matchRoute`. */
+export const matchRoute = (pattern: string, path: string): [string, string][] | null => {
+	const matched = matchRouteRecord(pattern, path);
+	return matched ? Object.entries(matched) : null;
+};
+
+/** Lowercase Crockford Base32 ULID matching the Rust forge's lowercase ULID convention. */
+export const ulid = (): string => {
+	const alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
 	let out = "";
 	let time = Date.now();
 	for (let i = 0; i < 10; i++) {
@@ -321,6 +328,60 @@ const ulid = (): string => {
 	const random = crypto.getRandomValues(new Uint8Array(16));
 	for (const byte of random) out += alphabet[byte % 32];
 	return out;
+};
+
+/**
+ * Validates SQL statements run by sandboxed extensions: rejects multi-statement batches,
+ * forbidden administrative pragmas/commands, and non-read statements during read-only calls.
+ */
+export const validateSandboxSql = (query: string, readOnly: boolean): string | null => {
+	// Strip SQL comments and string literals to safely inspect statement boundaries and keywords.
+	let stripped = "";
+	let i = 0;
+	while (i < query.length) {
+		const ch = query[i]!;
+		const next = query[i + 1];
+		if (ch === "-" && next === "-") {
+			while (i < query.length && query[i] !== "\n") i += 1;
+			stripped += " ";
+		} else if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < query.length && !(query[i] === "*" && query[i + 1] === "/")) i += 1;
+			i += 2;
+			stripped += " ";
+		} else if (ch === "'" || ch === '"') {
+			const quote = ch;
+			i += 1;
+			while (i < query.length) {
+				if (query[i] === quote && query[i + 1] === quote) {
+					i += 2;
+				} else if (query[i] === quote) {
+					i += 1;
+					break;
+				} else {
+					i += 1;
+				}
+			}
+			stripped += " '' ";
+		} else {
+			stripped += ch;
+			i += 1;
+		}
+	}
+	const trimmed = stripped.trim().replace(/;+\s*$/, "");
+	if (trimmed.includes(";")) return "multi-statement SQL is not allowed";
+	const firstWord = trimmed.match(/^([A-Za-z_]+)/)?.[1]?.toUpperCase() ?? "";
+	if (!firstWord) return "empty SQL statement";
+	if (["PRAGMA", "ATTACH", "DETACH", "VACUUM", "REINDEX"].includes(firstWord)) {
+		return `SQL statement ${firstWord} is not allowed`;
+	}
+	if (/\bload_extension\s*\(/i.test(stripped)) {
+		return "load_extension is not allowed";
+	}
+	if (readOnly && !["SELECT", "WITH", "EXPLAIN"].includes(firstWord)) {
+		return "read-only";
+	}
+	return null;
 };
 
 /** The body of a render or action: where the view is shown. */
@@ -425,6 +486,10 @@ export class RepositoryHost {
 			"tartan:ext/sql": {
 				exec: (query: string, params: WitSqlValue[]) => {
 					const readOnly = current()?.readOnly ?? false;
+					const violation = validateSandboxSql(query, readOnly);
+					if (violation !== null) {
+						throw witError(violation === "read-only" ? "denied" : "invalid", violation);
+					}
 					try {
 						installation.db.exec(`PRAGMA query_only = ${readOnly ? "ON" : "OFF"}`);
 						const statement = installation.db.prepare(query);
@@ -441,13 +506,21 @@ export class RepositoryHost {
 					} catch (error) {
 						const message = error instanceof Error ? error.message : String(error);
 						throw witError(readOnly && /readonly|query_only/i.test(message) ? "denied" : "internal", message);
+					} finally {
+						if (readOnly) installation.db.exec("PRAGMA query_only = OFF");
 					}
 				},
 			},
 			"tartan:ext/kv": {
 				get: (key: string) => installation.kv.get(key),
-				put: (key: string, value: Uint8Array) => void installation.kv.set(key, value),
-				delete: (key: string) => installation.kv.delete(key),
+				put: (key: string, value: Uint8Array) => {
+					if (current()?.readOnly) throw witError("denied", "read-only");
+					installation.kv.set(key, value);
+				},
+				delete: (key: string) => {
+					if (current()?.readOnly) throw witError("denied", "read-only");
+					return installation.kv.delete(key);
+				},
 				listKeys: (prefix: string, limit: number) =>
 					[...installation.kv.keys()].filter((k) => k.startsWith(prefix)).sort().slice(0, limit),
 			},
@@ -472,7 +545,9 @@ export class RepositoryHost {
 				contributeNote: () => {
 					if (current()?.readOnly) throw witError("denied", "read-only");
 				},
-				setTimer: () => {},
+				setTimer: () => {
+					if (current()?.readOnly) throw witError("denied", "read-only");
+				},
 			},
 			"tartan:ext/calls": {
 				call: (extension: string, _repo: string | undefined, tool: string, args: string) => {

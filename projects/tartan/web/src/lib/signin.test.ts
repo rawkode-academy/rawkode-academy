@@ -74,7 +74,11 @@ describe("return_to", () => {
 		expect(safeReturnTo(value)).toBe(expected);
 	});
 
-	test("a page's return_to is its clean URL", () => {
+	test("a page's return_to is sanitized through safeReturnTo", () => {
 		expect(returnToFor("/acme/api/-/issues?x=1")).toBe("/acme/api/-/issues?x=1");
+		expect(returnToFor("//evil.example/steal")).toBe("/");
+		expect(returnToFor("/\\evil.example/steal")).toBe("/");
+		expect(returnToFor("https://evil.example/steal")).toBe("/");
+		expect(returnToFor("/safe\r\nSet-Cookie: bad")).toBe("/");
 	});
 });

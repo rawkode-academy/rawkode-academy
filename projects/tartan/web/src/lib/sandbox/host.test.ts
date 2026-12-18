@@ -6,6 +6,7 @@
 import { describe, expect, test } from "vitest";
 import { createClient } from "../api.ts";
 import { createSandboxFetch, sampleParticipant, sampleReader, sampleState } from "../sandbox.ts";
+import { matchesEvent, matchRoute, ulid, validateSandboxSql } from "./host.ts";
 
 const ISSUES = "issues.tartan.rawkode.academy";
 const KANBAN = "kanban.tartan.rawkode.academy";
@@ -99,5 +100,35 @@ describe("the extension host", () => {
 			payload: {},
 		});
 		expect(result.invalidate).toContain("home");
+	});
+
+	test("enforces SQL statement guards, linear event matching, lowercase ULIDs and deduplicated route matching", () => {
+		// SQL statement guards
+		expect(validateSandboxSql("SELECT * FROM issues WHERE id = ?", true)).toBeNull();
+		expect(validateSandboxSql("WITH cte AS (SELECT 1) SELECT * FROM cte;", true)).toBeNull();
+		expect(validateSandboxSql("SELECT 'a;b' FROM issues", true)).toBeNull();
+		expect(validateSandboxSql("INSERT INTO issues VALUES (1)", true)).toBe("read-only");
+		expect(validateSandboxSql("INSERT INTO issues VALUES (1)", false)).toBeNull();
+		expect(validateSandboxSql("SELECT 1; DROP TABLE issues", false)).toMatch(/multi-statement/);
+		expect(validateSandboxSql("PRAGMA query_only = OFF", true)).toMatch(/PRAGMA/);
+		expect(validateSandboxSql("ATTACH DATABASE ':memory:' AS x", false)).toMatch(/ATTACH/);
+		expect(validateSandboxSql("SELECT load_extension('evil')", true)).toMatch(/load_extension/);
+
+		// Linear-time wildcard matching without ReDoS
+		expect(matchesEvent("x.issues.*", "x.issues.issue.created")).toBe(true);
+		expect(matchesEvent("ref.updated", "ref.updated")).toBe(true);
+		expect(matchesEvent("ref.*", "issue.created")).toBe(false);
+		const start = performance.now();
+		expect(matchesEvent(`${"a*".repeat(25)}b`, `${"a".repeat(60)}c`)).toBe(false);
+		expect(performance.now() - start).toBeLessThan(100);
+
+		// Lowercase ULID matching Rust forge format
+		const id = ulid();
+		expect(id).toMatch(/^[0-9a-hjkmnp-tv-z]{26}$/);
+
+		// Deduplicated route matcher
+		expect(matchRoute("boards/:board?", "boards/triage")).toEqual([["board", "triage"]]);
+		expect(matchRoute("boards/:board?", "boards")).toEqual([]);
+		expect(matchRoute("boards/:board", "boards")).toBeNull();
 	});
 });
