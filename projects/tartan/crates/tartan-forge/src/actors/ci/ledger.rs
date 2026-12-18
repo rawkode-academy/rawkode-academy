@@ -45,6 +45,18 @@ const DEFAULT_PROJECT_NAME: &str = "default";
 const DEFAULT_PROJECT_ROOT: &str = ".";
 /// Default pipeline name for push-triggered CI runs.
 const DEFAULT_PIPELINE_NAME: &str = "default";
+
+/// The pipelines a push runs for a project: `default`, then the pipelines only the forge
+/// runs (cuenv `providers: ["tartan"]`), found by project discovery.
+fn pipelines_to_run(native: Vec<String>) -> Vec<String> {
+    let mut pipelines = vec![DEFAULT_PIPELINE_NAME.to_owned()];
+    for name in native {
+        if !pipelines.contains(&name) {
+            pipelines.push(name);
+        }
+    }
+    pipelines
+}
 /// Default policy revision stored on runs.
 const DEFAULT_POLICY_REVISION: &str = "v1";
 /// Default trust tier stored on runs.
@@ -1172,11 +1184,12 @@ impl CiLedger {
                 match repo.send(ListProjects {}).await {
                     Ok(list) if !list.is_empty() => list
                         .into_iter()
-                        .map(|p| (p.name, p.root))
+                        .map(|p| (p.name, p.root, pipelines_to_run(p.ci_pipelines)))
                         .collect::<Vec<_>>(),
                     _ => vec![(
                         DEFAULT_PROJECT_NAME.to_owned(),
                         DEFAULT_PROJECT_ROOT.to_owned(),
+                        pipelines_to_run(Vec::new()),
                     )],
                 }
             } else {
@@ -1212,23 +1225,25 @@ impl CiLedger {
                     .and_then(|v| v.as_i64())
                     .unwrap_or_else(|| i64::try_from(envelope.seq).unwrap_or(i64::MAX));
 
-                for (project_name, project_root) in &projects {
-                    let (_, created) = self
-                        .ingest_push_run(
-                            ctx,
-                            IngestRefUpdate {
-                                host_seq,
-                                ref_name: ref_name.to_owned(),
-                                old_sha: old_sha.to_owned(),
-                                new_sha: new_sha.to_owned(),
-                                project_name: project_name.clone(),
-                                project_root: project_root.clone(),
-                                pipeline_name: DEFAULT_PIPELINE_NAME.to_owned(),
-                            },
-                        )
-                        .await?;
-                    if created {
-                        ingested += 1;
+                for (project_name, project_root, pipelines) in &projects {
+                    for pipeline_name in pipelines {
+                        let (_, created) = self
+                            .ingest_push_run(
+                                ctx,
+                                IngestRefUpdate {
+                                    host_seq,
+                                    ref_name: ref_name.to_owned(),
+                                    old_sha: old_sha.to_owned(),
+                                    new_sha: new_sha.to_owned(),
+                                    project_name: project_name.clone(),
+                                    project_root: project_root.clone(),
+                                    pipeline_name: pipeline_name.clone(),
+                                },
+                            )
+                            .await?;
+                        if created {
+                            ingested += 1;
+                        }
                     }
                 }
             }
@@ -3094,4 +3109,18 @@ fn row_to_attempt_view(row: &[rivetkit::ColumnValue]) -> Result<CiAttemptView> {
         created_at_ms: integer(row, 15)?,
         updated_at_ms: integer(row, 16)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pipelines_to_run;
+
+    #[test]
+    fn a_push_runs_default_then_the_native_pipelines_once() {
+        assert_eq!(pipelines_to_run(Vec::new()), vec!["default"]);
+        assert_eq!(
+            pipelines_to_run(vec!["default".into(), "image".into(), "image".into()]),
+            vec!["default", "image"]
+        );
+    }
 }
