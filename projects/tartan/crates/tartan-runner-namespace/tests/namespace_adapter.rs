@@ -61,6 +61,15 @@ impl Clock for FakeClock {
     }
 }
 
+/// Value of a label in Namespace's `[{name, value}]` label list.
+fn label<'a>(labels: &'a Value, name: &str) -> Option<&'a str> {
+    labels
+        .as_array()?
+        .iter()
+        .find(|l| l["name"] == name)
+        .and_then(|l| l["value"].as_str())
+}
+
 fn make_jwt(sub: &str, aud: &str, exp_secs: i64) -> String {
     let h = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
     let p = URL_SAFE_NO_PAD.encode(
@@ -506,13 +515,13 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
                         "metadata": {
                             "instance_id": id,
                             "status": "RUNNING",
-                            "labels": {
-                                LABEL_MANAGED: "true",
-                                LABEL_FORGE_ID: "forge-test",
-                                LABEL_REPO_ID: "repo_1",
-                                LABEL_RUN_ID: "run_1",
-                                LABEL_ATTEMPT_ID: "att_1"
-                            }
+                            "labels": [
+                                {"name": LABEL_MANAGED, "value": "true"},
+                                {"name": LABEL_FORGE_ID, "value": "forge-test"},
+                                {"name": LABEL_REPO_ID, "value": "repo_1"},
+                                {"name": LABEL_RUN_ID, "value": "run_1"},
+                                {"name": LABEL_ATTEMPT_ID, "value": "att_1"}
+                            ]
                         }
                     })),
                 )
@@ -531,7 +540,7 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
                         StatusCode::OK,
                         Json(json!({
                             "exit_code": 0,
-                            "stdout": stdout,
+                            "stdout": STANDARD.encode(stdout),
                             "stderr": ""
                         })),
                     )
@@ -541,8 +550,14 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         .route(
             "/namespace.cloud.compute.v1beta.ComputeService/ListInstances",
             post(|Json(body): Json<Value>| async move {
-                assert_eq!(body["label_filter"][LABEL_MANAGED], "true");
-                assert_eq!(body["label_filter"][LABEL_FORGE_ID], "forge-test");
+                let filter = body["label_filter"].as_array().expect("label_filter list");
+                assert_eq!(
+                    filter[..2],
+                    [
+                        json!({"name": LABEL_MANAGED, "value": "true", "op": "EQUAL"}),
+                        json!({"name": LABEL_FORGE_ID, "value": "forge-test", "op": "EQUAL"})
+                    ]
+                );
                 (
                     StatusCode::OK,
                     Json(json!({
@@ -551,13 +566,13 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
                             "status": "RUNNING",
                             "created_at": "2025-10-09T08:53:20Z",
                             "deadline": "2025-10-09T09:08:20Z",
-                            "labels": {
-                                LABEL_MANAGED: "true",
-                                LABEL_FORGE_ID: "forge-test",
-                                LABEL_REPO_ID: "repo_1",
-                                LABEL_RUN_ID: "run_1",
-                                LABEL_ATTEMPT_ID: "att_1"
-                            }
+                            "labels": [
+                                {"name": LABEL_MANAGED, "value": "true"},
+                                {"name": LABEL_FORGE_ID, "value": "forge-test"},
+                                {"name": LABEL_REPO_ID, "value": "repo_1"},
+                                {"name": LABEL_RUN_ID, "value": "run_1"},
+                                {"name": LABEL_ATTEMPT_ID, "value": "att_1"}
+                            ]
                         }]
                     })),
                 )
@@ -646,17 +661,21 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     assert_eq!(payload["shape"]["machine_arch"], "amd64");
     assert_eq!(payload["shape"]["virtual_cpu"], 4);
     assert_eq!(payload["shape"]["memory_megabytes"], 8192);
-    assert_eq!(payload["labels"][LABEL_MANAGED], "true");
-    assert_eq!(payload["labels"][LABEL_FORGE_ID], "forge-test");
-    assert_eq!(payload["labels"][LABEL_REPO_ID], "repo_1");
-    assert_eq!(payload["labels"][LABEL_RUN_ID], "run_1");
-    assert_eq!(payload["labels"][LABEL_ATTEMPT_ID], "att_1");
+    assert_eq!(label(&payload["labels"], LABEL_MANAGED), Some("true"));
+    assert_eq!(
+        label(&payload["labels"], LABEL_FORGE_ID),
+        Some("forge-test")
+    );
+    assert_eq!(label(&payload["labels"], LABEL_REPO_ID), Some("repo_1"));
+    assert_eq!(label(&payload["labels"], LABEL_RUN_ID), Some("run_1"));
+    assert_eq!(label(&payload["labels"], LABEL_ATTEMPT_ID), Some("att_1"));
+    assert_eq!(payload["documented_purpose"], "Tartan CI attempt");
     assert_eq!(payload["network_policy"]["egress"]["mode"], "BLOCK");
     assert_eq!(
         payload["network_policy"]["egress"]["rules"],
         json!([
-            {"action": "ALLOW", "target": "code.rawkode.academy:443"},
-            {"action": "ALLOW", "target": "github.com:443"}
+            {"op": "ALLOW", "matcher": {"match_domains": ["code.rawkode.academy"]}},
+            {"op": "ALLOW", "matcher": {"match_domains": ["github.com"]}}
         ])
     );
     let container = &payload["containers"][0];
@@ -671,7 +690,10 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         "CreateInstance PID 1 must run in --standby mode so it never races with RunCommandSync"
     );
     assert_eq!(container["volumes"], json!([]));
-    assert_eq!(container["env"], json!(BTreeMap::<String, String>::new()));
+    assert_eq!(
+        container["environment"],
+        json!(BTreeMap::<String, String>::new())
+    );
     let payload_text = payload.to_string();
     assert!(!payload_text.contains("super-secret-ns-token"));
 
@@ -844,13 +866,13 @@ JSON
                         "metadata": {
                             "instance_id": "ns-vs-1",
                             "status": "RUNNING",
-                            "labels": {
-                                LABEL_MANAGED: "true",
-                                LABEL_FORGE_ID: "forge-vs",
-                                LABEL_REPO_ID: "repo_vs",
-                                LABEL_RUN_ID: "run_vs",
-                                LABEL_ATTEMPT_ID: "att_vs"
-                            }
+                            "labels": [
+                                {"name": LABEL_MANAGED, "value": "true"},
+                                {"name": LABEL_FORGE_ID, "value": "forge-vs"},
+                                {"name": LABEL_REPO_ID, "value": "repo_vs"},
+                                {"name": LABEL_RUN_ID, "value": "run_vs"},
+                                {"name": LABEL_ATTEMPT_ID, "value": "att_vs"}
+                            ]
                         }
                     })),
                 )
@@ -867,7 +889,7 @@ JSON
                 let stub = stub_for_srv.clone();
                 async move {
                     let cmd: Vec<String> =
-                        serde_json::from_value(body["command"].clone()).expect("cmd");
+                        serde_json::from_value(body["command"]["command"].clone()).expect("cmd");
                     let spec: BootstrapLaunchSpec = cmd
                         .windows(2)
                         .find(|w| w[0] == "--spec-b64")
@@ -892,7 +914,7 @@ JSON
                         StatusCode::OK,
                         Json(json!({
                             "exit_code": envelope.exit_code,
-                            "stdout": serde_json::to_string(&envelope).expect("json"),
+                            "stdout": STANDARD.encode(serde_json::to_string(&envelope).expect("json")),
                             "stderr": ""
                         })),
                     )
