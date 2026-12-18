@@ -28,7 +28,7 @@ modules: [
 	"tartan.rawkode.academy/reviews@v0.1.0",
 	"tartan.rawkode.academy/delivery@v0.1.0",
 	"github.com/cuenv/cuenv@v0.86.0",
-	"github.com/cuenv/cuenv@v0.91.1",
+	"github.com/cuenv/cuenv@v0.92.0",
 ]
 
 auth: oidc: "rawkode-academy": {

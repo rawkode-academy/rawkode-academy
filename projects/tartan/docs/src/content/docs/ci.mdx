@@ -178,9 +178,9 @@ Build, push, and pin by immutable digest:
 ```sh
 docker build --platform linux/amd64 \
   -f projects/tartan/container/ci-pilot/Dockerfile \
-  -t nscr.io/<tenant>/tartan-ci-pilot:0.91.1 \
+  -t nscr.io/<tenant>/tartan-ci-pilot:0.92.0 \
   .
-docker push nscr.io/<tenant>/tartan-ci-pilot:0.91.1
+docker push nscr.io/<tenant>/tartan-ci-pilot:0.92.0
 # Copy the printed @sha256:... digest into ci.runner_image in TARTAN_CONFIG.
 ```
 
