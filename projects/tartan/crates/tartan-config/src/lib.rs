@@ -45,6 +45,7 @@ pub mod identity_ref;
 pub mod mirrors;
 mod projects;
 mod providers;
+pub mod secret_backends;
 pub mod signing;
 
 use std::collections::BTreeMap;

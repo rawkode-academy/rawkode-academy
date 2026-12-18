@@ -6,9 +6,15 @@
 //! sealed with XChaCha20-Poly1305 under that key and its name, so a copy of the bucket alone
 //! does not reveal them; without it they are stored as they are, and the forge says so when it
 //! starts.
+//!
+//! The cloud stores, [`aws::AwsSecretsManager`], [`gcp::GcpSecretManager`] and
+//! [`infisical::Infisical`], keep them in AWS Secrets Manager, Google Cloud Secret Manager or
+//! Infisical, signing in with OIDC workload identity rather than a stored credential. The
+//! deployment's `forge.cue` chooses one with its `secrets` block ([`from_config`]).
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -17,7 +23,19 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use tartan_config::secret_backends::CloudSecretBackend;
+use tartan_forge::Clock;
+use tartan_forge::oidc_source::token_source_from_config;
 use zeroize::Zeroizing;
+
+pub mod aws;
+mod cache;
+#[cfg(test)]
+mod cloud_tests;
+pub mod gcp;
+pub mod infisical;
+mod names;
+pub mod sigv4;
 
 /// Where the forge keeps the secrets it makes.
 ///
@@ -46,6 +64,71 @@ pub fn valid_name(name: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         })
+}
+
+/// Refuses a name that is not [`valid_name`].
+fn check_name(name: &str) -> Result<()> {
+    if !valid_name(name) {
+        bail!("{name:?} is not a secret name");
+    }
+    Ok(())
+}
+
+/// The HTTP client the cloud stores call their APIs with.
+fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+/// Builds the cloud secret store `config` configures, signing in through its workload identity
+/// token source.
+pub fn cloud_store(
+    config: &CloudSecretBackend,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    clock: Arc<dyn Clock>,
+) -> Result<Arc<dyn SecretStore>> {
+    let identity = token_source_from_config(config.identity(), env_lookup, clock.clone())?;
+    Ok(match config {
+        CloudSecretBackend::Aws(aws) => Arc::new(aws::AwsSecretsManager::new(
+            aws::AwsSecretsManagerOptions {
+                region: aws.region.clone(),
+                role_arn: aws.role_arn.clone(),
+                prefix: aws.prefix.clone(),
+                audience: aws.audience.clone(),
+                endpoint: aws.endpoint.clone(),
+                sts_endpoint: aws.sts_endpoint.clone(),
+            },
+            identity,
+            clock,
+        )?),
+        CloudSecretBackend::Gcp(gcp) => Arc::new(gcp::GcpSecretManager::new(
+            gcp::GcpSecretManagerOptions {
+                project: gcp.project.clone(),
+                workload_identity_provider: gcp.workload_identity_provider.clone(),
+                service_account: gcp.service_account.clone(),
+                prefix: gcp.prefix.clone(),
+                audience: gcp.audience.clone(),
+                endpoints: gcp::GcpEndpoints::default(),
+            },
+            identity,
+        )?),
+        CloudSecretBackend::Infisical(infisical) => Arc::new(infisical::Infisical::new(
+            infisical::InfisicalOptions {
+                url: infisical.url.clone(),
+                identity_id: infisical.identity_id.clone(),
+                organization: infisical.organization.clone(),
+                project_id: infisical.project_id.clone(),
+                environment: infisical.environment.clone(),
+                path: infisical.path.clone(),
+                prefix: infisical.prefix.clone(),
+                audience: infisical.audience.clone(),
+            },
+            identity,
+        )?),
+    })
 }
 
 /// The variable holding the key [`ObjectSecrets`] seals secrets with.

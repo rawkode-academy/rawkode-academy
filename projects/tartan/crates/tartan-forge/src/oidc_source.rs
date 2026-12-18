@@ -115,67 +115,7 @@ impl WorkloadAuth {
                 Ok(Self::StaticToken { token })
             }
             NamespaceAuthConfig::Oidc { audience, provider } => {
-                let source: Arc<dyn OidcTokenSource> = match provider {
-                    OidcTokenProviderConfig::Fly { socket } => {
-                        Arc::new(FlyOidcSource::new(PathBuf::from(socket)))
-                    }
-                    OidcTokenProviderConfig::File { path } => {
-                        Arc::new(FileOidcSource::new(PathBuf::from(path)))
-                    }
-                    OidcTokenProviderConfig::Http {
-                        url,
-                        method,
-                        audience_param,
-                        audience_field,
-                        response_field,
-                        auth_env,
-                    } => {
-                        let auth_header = match auth_env {
-                            Some(var) => {
-                                let val = env_lookup(var)
-                                    .map(|v| v.trim().to_owned())
-                                    .filter(|v| !v.is_empty())
-                                    .ok_or_else(|| {
-                                        anyhow!(
-                                            "CI HTTP OIDC provider requires environment variable {var} to be set"
-                                        )
-                                    })?;
-                                Some(val)
-                            }
-                            None => None,
-                        };
-                        Arc::new(HttpOidcSource::new(HttpOidcConfig {
-                            url: url.clone(),
-                            method: *method,
-                            audience_param: audience_param.clone(),
-                            audience_field: audience_field.clone(),
-                            response_field: response_field.clone(),
-                            auth_header,
-                        })?)
-                    }
-                    OidcTokenProviderConfig::SelfIssuer {
-                        issuer,
-                        subject,
-                        key_file_env,
-                        ttl_secs,
-                    } => {
-                        let key_path = env_lookup(key_file_env)
-                            .map(|v| v.trim().to_owned())
-                            .filter(|v| !v.is_empty())
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "CI self_issuer OIDC provider requires environment variable {key_file_env} pointing to an ES256 JWKS file"
-                                )
-                            })?;
-                        Arc::new(SelfIssuerOidcSource::from_jwks_file(
-                            issuer.clone(),
-                            subject.clone(),
-                            Path::new(&key_path),
-                            *ttl_secs,
-                            clock,
-                        )?)
-                    }
-                };
+                let source = token_source_from_config(provider, env_lookup, clock)?;
                 Ok(Self::Oidc {
                     audience: audience.clone(),
                     source,
@@ -183,6 +123,77 @@ impl WorkloadAuth {
             }
         }
     }
+}
+
+/// Builds the workload OIDC token source `provider` configures, resolving any `*_env` variables
+/// through `env_lookup`.
+pub fn token_source_from_config(
+    provider: &OidcTokenProviderConfig,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    clock: Arc<dyn Clock>,
+) -> Result<Arc<dyn OidcTokenSource>> {
+    let source: Arc<dyn OidcTokenSource> = match provider {
+        OidcTokenProviderConfig::Fly { socket } => {
+            Arc::new(FlyOidcSource::new(PathBuf::from(socket)))
+        }
+        OidcTokenProviderConfig::File { path } => {
+            Arc::new(FileOidcSource::new(PathBuf::from(path)))
+        }
+        OidcTokenProviderConfig::Http {
+            url,
+            method,
+            audience_param,
+            audience_field,
+            response_field,
+            auth_env,
+        } => {
+            let auth_header = match auth_env {
+                Some(var) => {
+                    let val = env_lookup(var)
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "HTTP OIDC provider requires environment variable {var} to be set"
+                            )
+                        })?;
+                    Some(val)
+                }
+                None => None,
+            };
+            Arc::new(HttpOidcSource::new(HttpOidcConfig {
+                url: url.clone(),
+                method: *method,
+                audience_param: audience_param.clone(),
+                audience_field: audience_field.clone(),
+                response_field: response_field.clone(),
+                auth_header,
+            })?)
+        }
+        OidcTokenProviderConfig::SelfIssuer {
+            issuer,
+            subject,
+            key_file_env,
+            ttl_secs,
+        } => {
+            let key_path = env_lookup(key_file_env)
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "self_issuer OIDC provider requires environment variable {key_file_env} pointing to an ES256 JWKS file"
+                        )
+                    })?;
+            Arc::new(SelfIssuerOidcSource::from_jwks_file(
+                issuer.clone(),
+                subject.clone(),
+                Path::new(&key_path),
+                *ttl_secs,
+                clock,
+            )?)
+        }
+    };
+    Ok(source)
 }
 
 /// Fly.io Machine local API OIDC source over a Unix domain socket (default `/.fly/api`).

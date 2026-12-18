@@ -133,17 +133,28 @@ async fn main() -> Result<()> {
         .build()
         .context("the object store")?;
     let store: Arc<dyn ObjectStore> = Arc::new(PrefixStore::new(object_store, "tartan"));
-    let secrets = tartan::secrets::ObjectSecrets::new(
-        store.clone(),
-        std::env::var(tartan::secrets::KEY_VARIABLE).ok().as_deref(),
-    )?;
-    if !secrets.sealed() {
-        tracing::warn!(
-            "{} is not set, so the secrets the forge keeps (push mirror keys) are stored unsealed",
-            tartan::secrets::KEY_VARIABLE
-        );
-    }
-    let secrets: Arc<dyn tartan::secrets::SecretStore> = Arc::new(secrets);
+    let secrets: Arc<dyn tartan::secrets::SecretStore> = match &deployment.secrets {
+        Some(backend) => tartan::secrets::cloud_store(
+            backend,
+            &|name| std::env::var(name).ok(),
+            Arc::new(SystemClock),
+        )
+        .context("the secrets backend")?,
+        None => {
+            let secrets = tartan::secrets::ObjectSecrets::new(
+                store.clone(),
+                std::env::var(tartan::secrets::KEY_VARIABLE).ok().as_deref(),
+            )?;
+            if !secrets.sealed() {
+                tracing::warn!(
+                    "{} is not set, so the secrets the forge keeps (push mirror keys) are stored unsealed",
+                    tartan::secrets::KEY_VARIABLE
+                );
+            }
+            Arc::new(secrets)
+        }
+    };
+    tracing::info!(backend = secrets.kind(), "secrets backend");
     let registry = RegistryStore::new(store.clone());
     // The registry serves the listed modules it already holds from the moment it listens.
     registry.list(
