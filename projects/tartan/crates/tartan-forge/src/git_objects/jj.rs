@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{chain, change_id_header, parse_oid};
+use super::{MAX_TREE_ENTRIES, chain, change_id_header, parse_oid, walk_tree_entries};
 
 /// What Jujutsu recorded in one commit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,18 +110,23 @@ pub(crate) fn unresolved<T: PartialEq + Clone>(terms: &[T]) -> bool {
     sides.len() > 1 && sides.iter().any(|side| *side != sides[0])
 }
 
+/// Maximum trees allowed in a `jj:trees` header before refusing to expand conflicts.
+const MAX_CONFLICT_TREES: usize = 31;
+
 type Entry = (gix::objs::tree::EntryMode, gix::ObjectId);
 
 fn files(repo: &gix::Repository, tree: gix::ObjectId) -> Result<BTreeMap<String, Entry>> {
     let tree = repo.find_tree(tree).map_err(chain)?;
-    Ok(tree
-        .traverse()
-        .breadthfirst
-        .files()
-        .map_err(chain)?
+    let (entries, truncated) = walk_tree_entries(repo, &tree, MAX_TREE_ENTRIES, false)?;
+    if truncated {
+        bail!(
+            "conflict tree {} exceeds {MAX_TREE_ENTRIES} entries",
+            tree.id
+        );
+    }
+    Ok(entries
         .into_iter()
-        .filter(|entry| !entry.mode.is_tree())
-        .map(|entry| (entry.filepath.to_string(), (entry.mode, entry.oid)))
+        .map(|(path, mode, oid)| (path, (mode, oid)))
         .collect())
 }
 
@@ -156,6 +161,12 @@ pub(crate) fn conflicts_of(repo: &gix::Repository, id: gix::ObjectId) -> Result<
     let Some(trees) = conflict_trees(&commit.data) else {
         return Ok(out);
     };
+    if trees.len() > MAX_CONFLICT_TREES {
+        bail!(
+            "commit {id} has {} conflict trees (max {MAX_CONFLICT_TREES})",
+            trees.len()
+        );
+    }
     out.sides = trees.len().div_ceil(2);
     let terms: Vec<BTreeMap<String, Entry>> = trees
         .iter()

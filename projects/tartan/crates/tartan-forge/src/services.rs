@@ -12,6 +12,137 @@ use crate::Extensions;
 use crate::ci::RunnerBackend;
 use crate::clock::Clock;
 use crate::git_objects::{Conflicts, JjCommit, SearchResult};
+use crate::proof_cache::{ProofCache, installed_proof_cache};
+
+/// Repository lifecycle and addressing operations on a Git host.
+#[async_trait]
+pub trait GitRepoAdmin: Send + Sync {
+    /// Creates the repository `owner/name`; creating one that exists succeeds.
+    async fn create_repo(&self, owner: &str, name: &str) -> Result<()>;
+
+    /// Deletes the repository `owner/name` and everything stored for it.
+    async fn delete_repo(&self, owner: &str, name: &str) -> Result<()>;
+
+    /// The URL of `owner/name` on the Git host itself.
+    fn clone_url(&self, owner: &str, name: &str) -> String;
+
+    /// The credential the forge holds for forwarding pushes on a person's behalf.
+    fn forwarding_token(&self) -> Option<String> {
+        None
+    }
+
+    /// Optional local object cache directory for fetch negotiation.
+    fn local_objects(&self, _owner: &str, _name: &str) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// Tree and blob reads on a Git host.
+#[async_trait]
+pub trait GitTreeReader: Send + Sync {
+    /// The entries of directory `path` (`""` for root) in commit `rev` of `owner/name`.
+    async fn list_dir(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<Vec<tartan_config::DirEntry>>>;
+
+    /// The file at `path` in commit `rev` of `owner/name`.
+    async fn read_file(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>>;
+
+    /// The files of commit `rev` of `owner/name` selected by `wanted`.
+    #[allow(clippy::too_many_arguments)]
+    async fn files(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        wanted: for<'p> fn(&'p str) -> bool,
+        max_files: usize,
+        max_dirs: usize,
+        max_bytes: usize,
+    ) -> Result<std::collections::BTreeMap<String, String>>;
+}
+
+/// Object-graph walks and commit inspection on a Git host.
+#[async_trait]
+pub trait GitObjectReader: Send + Sync {
+    /// Lists and reads new objects introduced by `hidden..new`.
+    async fn read_new_objects(
+        &self,
+        owner: &str,
+        name: &str,
+        new: &str,
+        hidden: &[String],
+        limit: usize,
+        skip: &(dyn for<'s> Fn(&'s str) -> bool + Send + Sync),
+    ) -> Result<crate::Walk>;
+
+    /// Reads raw commit/tag objects by OID directly from the host's cache when supported.
+    /// Returns `Ok(None)` when the host prefers callers to fetch via `read_new_objects`.
+    async fn read_objects(
+        &self,
+        _owner: &str,
+        _name: &str,
+        _oids: &[String],
+    ) -> Result<Option<Vec<crate::RawObject>>> {
+        Ok(None)
+    }
+
+    /// Whether `ancestor` is `head` or one of its ancestors in `owner/name`.
+    async fn is_ancestor(
+        &self,
+        owner: &str,
+        name: &str,
+        ancestor: &str,
+        head: &str,
+    ) -> Result<bool>;
+
+    /// Paths changed since the first parent.
+    async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>>;
+}
+
+/// Interactive browsing, search, and Jujutsu metadata reads on a Git host.
+#[async_trait]
+pub trait GitBrowser: Send + Sync {
+    /// Reads the Git host's browsing API for `owner/name`.
+    async fn browse(
+        &self,
+        owner: &str,
+        name: &str,
+        rest: &str,
+        query: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<BrowseReply>;
+
+    /// Jujutsu commit metadata for `commits` in `owner/name`.
+    async fn jj_commits(
+        &self,
+        owner: &str,
+        name: &str,
+        commits: &[String],
+    ) -> Result<HashMap<String, JjCommit>>;
+
+    /// Unresolved Jujutsu conflicts for `commit` in `owner/name`.
+    async fn conflicts(&self, owner: &str, name: &str, commit: &str) -> Result<Conflicts>;
+
+    /// Searches `commit` in `owner/name` for `query`.
+    async fn search(
+        &self,
+        owner: &str,
+        name: &str,
+        commit: &str,
+        query: &str,
+    ) -> Result<SearchResult>;
+}
 
 /// The service that hosts Git repositories: storage, the wire protocol and ref events.
 #[async_trait]
@@ -72,6 +203,17 @@ pub trait GitHost: Send + Sync {
         limit: usize,
         skip: &(dyn for<'s> Fn(&'s str) -> bool + Send + Sync),
     ) -> Result<crate::Walk>;
+
+    /// Reads raw commit/tag objects by OID directly when supported (`Ok(None)` falls back to
+    /// [`Self::read_new_objects`]).
+    async fn read_objects(
+        &self,
+        _owner: &str,
+        _name: &str,
+        _oids: &[String],
+    ) -> Result<Option<Vec<crate::RawObject>>> {
+        Ok(None)
+    }
 
     /// Whether `ancestor` is `head` or one of its ancestors in `owner/name`.
     async fn is_ancestor(
@@ -168,10 +310,9 @@ pub trait GitHost: Send + Sync {
                     format!("{dir}/{}", entry.name)
                 };
                 if entry.is_dir {
-                    // A directory is walked when a file in it could be wanted.
-                    if wanted(&format!("{path}/x.cue")) {
-                        pending.push_back(path);
-                    }
+                    // Always descend into subdirectories (bounded by `max_dirs`): `wanted` is a
+                    // file predicate and may match any extension or exact filename inside `path`.
+                    pending.push_back(path);
                 } else if wanted(&path) {
                     let Some(contents) = self.read_file(owner, name, rev, &path).await? else {
                         continue;
@@ -190,10 +331,278 @@ pub trait GitHost: Send + Sync {
     }
 }
 
+#[async_trait]
+impl<T: GitHost + ?Sized> GitHost for Arc<T> {
+    async fn create_repo(&self, owner: &str, name: &str) -> Result<()> {
+        (**self).create_repo(owner, name).await
+    }
+
+    async fn delete_repo(&self, owner: &str, name: &str) -> Result<()> {
+        (**self).delete_repo(owner, name).await
+    }
+
+    fn clone_url(&self, owner: &str, name: &str) -> String {
+        (**self).clone_url(owner, name)
+    }
+
+    fn forwarding_token(&self) -> Option<String> {
+        (**self).forwarding_token()
+    }
+
+    fn local_objects(&self, owner: &str, name: &str) -> Option<PathBuf> {
+        (**self).local_objects(owner, name)
+    }
+
+    async fn list_dir(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<Vec<tartan_config::DirEntry>>> {
+        (**self).list_dir(owner, name, rev, path).await
+    }
+
+    async fn read_file(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        (**self).read_file(owner, name, rev, path).await
+    }
+
+    async fn read_new_objects(
+        &self,
+        owner: &str,
+        name: &str,
+        new: &str,
+        hidden: &[String],
+        limit: usize,
+        skip: &(dyn for<'s> Fn(&'s str) -> bool + Send + Sync),
+    ) -> Result<crate::Walk> {
+        (**self)
+            .read_new_objects(owner, name, new, hidden, limit, skip)
+            .await
+    }
+
+    async fn read_objects(
+        &self,
+        owner: &str,
+        name: &str,
+        oids: &[String],
+    ) -> Result<Option<Vec<crate::RawObject>>> {
+        (**self).read_objects(owner, name, oids).await
+    }
+
+    async fn is_ancestor(
+        &self,
+        owner: &str,
+        name: &str,
+        ancestor: &str,
+        head: &str,
+    ) -> Result<bool> {
+        (**self).is_ancestor(owner, name, ancestor, head).await
+    }
+
+    async fn browse(
+        &self,
+        owner: &str,
+        name: &str,
+        rest: &str,
+        query: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<BrowseReply> {
+        (**self)
+            .browse(owner, name, rest, query, if_none_match)
+            .await
+    }
+
+    async fn jj_commits(
+        &self,
+        owner: &str,
+        name: &str,
+        commits: &[String],
+    ) -> Result<HashMap<String, JjCommit>> {
+        (**self).jj_commits(owner, name, commits).await
+    }
+
+    async fn conflicts(&self, owner: &str, name: &str, commit: &str) -> Result<Conflicts> {
+        (**self).conflicts(owner, name, commit).await
+    }
+
+    async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
+        (**self).changed_paths(owner, name, commit).await
+    }
+
+    async fn search(
+        &self,
+        owner: &str,
+        name: &str,
+        commit: &str,
+        query: &str,
+    ) -> Result<SearchResult> {
+        (**self).search(owner, name, commit, query).await
+    }
+
+    async fn files(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        wanted: for<'p> fn(&'p str) -> bool,
+        max_files: usize,
+        max_dirs: usize,
+        max_bytes: usize,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        (**self)
+            .files(owner, name, rev, wanted, max_files, max_dirs, max_bytes)
+            .await
+    }
+}
+
+#[async_trait]
+impl<T: GitHost + ?Sized> GitRepoAdmin for T {
+    async fn create_repo(&self, owner: &str, name: &str) -> Result<()> {
+        GitHost::create_repo(self, owner, name).await
+    }
+
+    async fn delete_repo(&self, owner: &str, name: &str) -> Result<()> {
+        GitHost::delete_repo(self, owner, name).await
+    }
+
+    fn clone_url(&self, owner: &str, name: &str) -> String {
+        GitHost::clone_url(self, owner, name)
+    }
+
+    fn forwarding_token(&self) -> Option<String> {
+        GitHost::forwarding_token(self)
+    }
+
+    fn local_objects(&self, owner: &str, name: &str) -> Option<PathBuf> {
+        GitHost::local_objects(self, owner, name)
+    }
+}
+
+#[async_trait]
+impl<T: GitHost + ?Sized> GitTreeReader for T {
+    async fn list_dir(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<Vec<tartan_config::DirEntry>>> {
+        GitHost::list_dir(self, owner, name, rev, path).await
+    }
+
+    async fn read_file(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        GitHost::read_file(self, owner, name, rev, path).await
+    }
+
+    async fn files(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        wanted: for<'p> fn(&'p str) -> bool,
+        max_files: usize,
+        max_dirs: usize,
+        max_bytes: usize,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        GitHost::files(
+            self, owner, name, rev, wanted, max_files, max_dirs, max_bytes,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl<T: GitHost + ?Sized> GitObjectReader for T {
+    async fn read_new_objects(
+        &self,
+        owner: &str,
+        name: &str,
+        new: &str,
+        hidden: &[String],
+        limit: usize,
+        skip: &(dyn for<'s> Fn(&'s str) -> bool + Send + Sync),
+    ) -> Result<crate::Walk> {
+        GitHost::read_new_objects(self, owner, name, new, hidden, limit, skip).await
+    }
+
+    async fn read_objects(
+        &self,
+        owner: &str,
+        name: &str,
+        oids: &[String],
+    ) -> Result<Option<Vec<crate::RawObject>>> {
+        GitHost::read_objects(self, owner, name, oids).await
+    }
+
+    async fn is_ancestor(
+        &self,
+        owner: &str,
+        name: &str,
+        ancestor: &str,
+        head: &str,
+    ) -> Result<bool> {
+        GitHost::is_ancestor(self, owner, name, ancestor, head).await
+    }
+
+    async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
+        GitHost::changed_paths(self, owner, name, commit).await
+    }
+}
+
+#[async_trait]
+impl<T: GitHost + ?Sized> GitBrowser for T {
+    async fn browse(
+        &self,
+        owner: &str,
+        name: &str,
+        rest: &str,
+        query: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<BrowseReply> {
+        GitHost::browse(self, owner, name, rest, query, if_none_match).await
+    }
+
+    async fn jj_commits(
+        &self,
+        owner: &str,
+        name: &str,
+        commits: &[String],
+    ) -> Result<HashMap<String, JjCommit>> {
+        GitHost::jj_commits(self, owner, name, commits).await
+    }
+
+    async fn conflicts(&self, owner: &str, name: &str, commit: &str) -> Result<Conflicts> {
+        GitHost::conflicts(self, owner, name, commit).await
+    }
+
+    async fn search(
+        &self,
+        owner: &str,
+        name: &str,
+        commit: &str,
+        query: &str,
+    ) -> Result<SearchResult> {
+        GitHost::search(self, owner, name, commit, query).await
+    }
+}
+
 /// Changed files in a commit, without retrieving the patch.
 pub async fn git_host_changed_paths(owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
     services()?
-        .git_host
+        .git_objects()
         .changed_paths(owner, name, commit)
         .await
 }
@@ -206,7 +615,7 @@ pub async fn git_host_search(
     query: &str,
 ) -> Result<SearchResult> {
     services()?
-        .git_host
+        .git_browser()
         .search(owner, name, commit, query)
         .await
 }
@@ -316,6 +725,31 @@ impl Services {
             })
             .collect()
     }
+
+    /// The process's proof-reuse cache exposed via the [`ProofCache`] trait.
+    pub fn proof_cache(&self) -> Arc<dyn ProofCache> {
+        installed_proof_cache()
+    }
+
+    /// Narrow view of the Git host for repository lifecycle operations.
+    pub fn git_admin(&self) -> &dyn GitRepoAdmin {
+        &self.git_host
+    }
+
+    /// Narrow view of the Git host for tree/file reads.
+    pub fn git_tree(&self) -> &dyn GitTreeReader {
+        &self.git_host
+    }
+
+    /// Narrow view of the Git host for object-graph walks.
+    pub fn git_objects(&self) -> &dyn GitObjectReader {
+        &self.git_host
+    }
+
+    /// Narrow view of the Git host for browsing, search, and Jujutsu reads.
+    pub fn git_browser(&self) -> &dyn GitBrowser {
+        &self.git_host
+    }
 }
 
 // Actors are built by the Rivet runtime, which gives them no constructor arguments, so the
@@ -332,17 +766,17 @@ pub fn install_services(services: Services) -> Result<()> {
 /// The URL of the Git host location `owner/name` itself, which the gateway's Git proxy forwards
 /// to: `<TARTAN_GIT_HOST_URL>/<owner>/<name>.git`.
 pub fn git_host_url(owner: &str, name: &str) -> Result<String> {
-    Ok(services()?.git_host.clone_url(owner, name))
+    Ok(services()?.git_admin().clone_url(owner, name))
 }
 
 /// A read-only Git alternate, always derived from the target's internal Git location.
 pub fn git_host_local_objects(owner: &str, name: &str) -> Option<PathBuf> {
-    services().ok()?.git_host.local_objects(owner, name)
+    services().ok()?.git_admin().local_objects(owner, name)
 }
 
 /// The forge's own Git host credential (see [`GitHost::forwarding_token`]).
 pub fn git_host_forwarding_token() -> Result<Option<String>> {
-    Ok(services()?.git_host.forwarding_token())
+    Ok(services()?.git_admin().forwarding_token())
 }
 
 /// Reads the Git host's browsing API for the location `owner/name` (see [`GitHost::browse`]).
@@ -354,7 +788,7 @@ pub async fn git_host_browse(
     if_none_match: Option<&str>,
 ) -> Result<BrowseReply> {
     services()?
-        .git_host
+        .git_browser()
         .browse(owner, name, rest, query, if_none_match)
         .await
 }
@@ -366,13 +800,19 @@ pub async fn git_host_jj_commits(
     name: &str,
     commits: &[String],
 ) -> Result<HashMap<String, JjCommit>> {
-    services()?.git_host.jj_commits(owner, name, commits).await
+    services()?
+        .git_browser()
+        .jj_commits(owner, name, commits)
+        .await
 }
 
 /// The unresolved conflict of `commit` in the Git host location `owner/name` (see
 /// [`GitHost::conflicts`]).
 pub async fn git_host_conflicts(owner: &str, name: &str, commit: &str) -> Result<Conflicts> {
-    services()?.git_host.conflicts(owner, name, commit).await
+    services()?
+        .git_browser()
+        .conflicts(owner, name, commit)
+        .await
 }
 
 /// The installed services.

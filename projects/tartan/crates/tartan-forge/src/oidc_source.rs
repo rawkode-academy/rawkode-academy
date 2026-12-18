@@ -286,7 +286,13 @@ impl OidcTokenSource for FileOidcSource {
     }
 
     async fn fetch_token(&self, _audience: &str) -> Result<OidcToken> {
-        let raw = tokio::fs::read(&self.path)
+        let file = tokio::fs::File::open(&self.path)
+            .await
+            .with_context(|| format!("open OIDC token file {}", self.path.display()))?;
+        let mut raw = Vec::new();
+        let mut limited = file.take((MAX_TOKEN_RESPONSE_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut raw)
             .await
             .with_context(|| format!("read OIDC token file {}", self.path.display()))?;
         if raw.len() > MAX_TOKEN_RESPONSE_BYTES {
@@ -352,6 +358,7 @@ impl HttpOidcSource {
     /// Creates an HTTP OIDC source with bounded timeouts and no redirect following.
     pub fn new(config: HttpOidcConfig) -> Result<Self> {
         let client = reqwest::Client::builder()
+            .connect_timeout(TOKEN_IO_TIMEOUT)
             .timeout(TOKEN_IO_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -398,14 +405,23 @@ impl OidcTokenSource for HttpOidcSource {
             req = req.header(reqwest::header::AUTHORIZATION, header_val);
         }
 
-        let response = req.send().await.context("send HTTP OIDC token request")?;
+        let mut response = req.send().await.context("send HTTP OIDC token request")?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .context("read HTTP OIDC token response")?;
-        if bytes.len() > MAX_TOKEN_RESPONSE_BYTES {
+        if let Some(len) = response.content_length()
+            && len > MAX_TOKEN_RESPONSE_BYTES as u64
+        {
             bail!("HTTP OIDC response exceeded {MAX_TOKEN_RESPONSE_BYTES} bytes");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("read HTTP OIDC token response")?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_TOKEN_RESPONSE_BYTES {
+                bail!("HTTP OIDC response exceeded {MAX_TOKEN_RESPONSE_BYTES} bytes");
+            }
+            bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
             bail!(
@@ -454,8 +470,18 @@ impl SelfIssuerOidcSource {
         ttl_secs: u64,
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
-        let metadata = std::fs::metadata(path)
+        // Open the file once and check permissions on the opened descriptor to eliminate TOCTOU.
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("open self_issuer key file {}", path.display()))?;
+        let metadata = file
+            .metadata()
             .with_context(|| format!("stat self_issuer key file {}", path.display()))?;
+        if !metadata.is_file() {
+            bail!(
+                "self_issuer key path {} is not a regular file",
+                path.display()
+            );
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -468,8 +494,19 @@ impl SelfIssuerOidcSource {
                 );
             }
         }
-        let text = std::fs::read_to_string(path)
+        let mut raw = Vec::new();
+        use std::io::Read as _;
+        file.take((MAX_TOKEN_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
             .with_context(|| format!("read self_issuer key file {}", path.display()))?;
+        if raw.len() > MAX_TOKEN_RESPONSE_BYTES {
+            bail!(
+                "self_issuer key file {} exceeded {MAX_TOKEN_RESPONSE_BYTES} bytes",
+                path.display()
+            );
+        }
+        let text = String::from_utf8(raw)
+            .with_context(|| format!("self_issuer key file {} is not UTF-8", path.display()))?;
         Self::from_jwks_str(issuer, subject, &text, ttl_secs, clock)
     }
 
@@ -684,14 +721,24 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>> {
         if size == 0 {
             break;
         }
-        if data.len() < size + 2 {
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("chunked response chunk size overflow"))?;
+        if data.len() < needed {
             bail!("truncated chunked response body");
         }
+        if out
+            .len()
+            .checked_add(size)
+            .is_none_or(|total| total > MAX_TOKEN_RESPONSE_BYTES)
+        {
+            bail!("chunked response exceeded {MAX_TOKEN_RESPONSE_BYTES} bytes");
+        }
         out.extend_from_slice(&data[..size]);
-        if &data[size..size + 2] != b"\r\n" {
+        if &data[size..needed] != b"\r\n" {
             bail!("malformed chunked response: missing chunk data CRLF");
         }
-        data = &data[size + 2..];
+        data = &data[needed..];
     }
     Ok(out)
 }
@@ -1001,5 +1048,51 @@ mod tests {
         )
         .expect("resolved");
         assert!(!format!("{auth:?}").contains("super-secret-dev-token"));
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_size_overflow() {
+        let payload = format!("{:x}\r\nabcd\r\n0\r\n\r\n", usize::MAX);
+        let err = decode_chunked_body(payload.as_bytes()).expect_err("must reject overflow");
+        assert!(err.to_string().contains("overflow"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn file_and_http_oidc_sources_cap_oversized_responses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("big-token");
+        std::fs::write(&path, vec![b'a'; MAX_TOKEN_RESPONSE_BYTES + 128]).expect("write");
+        let file_src = FileOidcSource::new(path);
+        let err = file_src
+            .fetch_token("aud")
+            .await
+            .expect_err("must reject oversized file");
+        assert!(err.to_string().contains("exceeded"), "{err}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut req = [0_u8; 512];
+            let _ = socket.read(&mut req).await;
+            let body = "x".repeat(MAX_TOKEN_RESPONSE_BYTES + 128);
+            let resp = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        let http_src = HttpOidcSource::new(HttpOidcConfig {
+            url: format!("http://{addr}/token"),
+            method: OidcHttpMethod::Get,
+            audience_param: None,
+            audience_field: None,
+            response_field: None,
+            auth_header: None,
+        })
+        .expect("build");
+        let err = http_src
+            .fetch_token("aud")
+            .await
+            .expect_err("must reject oversized http response");
+        assert!(err.to_string().contains("exceeded"), "{err}");
+        server.await.expect("server");
     }
 }
