@@ -363,3 +363,16 @@ jobs:
         run: flyctl deploy --app "$FLY_APP" --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --ha=false --wait-timeout 10m
       - name: Certificate for code.rawkode.academy
         run: flyctl certs show code.rawkode.academy --app "$FLY_APP" >/dev/null 2>&1 || flyctl certs add code.rawkode.academy --app "$FLY_APP"
+      # The immediate strategy reports success once the Machine is updated, before the forge has
+      # started, so a forge that refuses to start still passed. Fail the deploy unless it answers.
+      - name: Check the forge answers
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -fsS -m 10 -o /dev/null https://code.rawkode.academy/-/health; then
+              echo "code.rawkode.academy is healthy"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::code.rawkode.academy/-/health did not answer 200 within 10 minutes of the deploy"
+          exit 1
