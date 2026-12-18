@@ -1,0 +1,29 @@
+package cuenv
+
+import (
+	scw "registry.terraform.io/scaleway/scaleway:scaleway_provider"
+	"registry.terraform.io/scaleway/scaleway/resources/scaleway_vpc"
+	"registry.terraform.io/scaleway/scaleway/resources/scaleway_vpc_private_network"
+	"registry.terraform.io/scaleway/scaleway/resources/scaleway_ipam_ip"
+	"registry.terraform.io/scaleway/scaleway/resources/scaleway_baremetal_server"
+	inf "registry.terraform.io/infisical/infisical:infisical_provider"
+	"registry.terraform.io/infisical/infisical/resources/infisical_project_role"
+	"registry.terraform.io/infisical/infisical/resources/infisical_project_scoped_identity"
+	"registry.terraform.io/infisical/infisical/resources/infisical_identity_universal_auth"
+)
+
+infrastructure: {
+	providers: {
+		scaleway: scw.#Provider
+		infisical: inf.#Provider
+	}
+	resources: {
+		vpc: scaleway_vpc.#Resource
+		private: scaleway_vpc_private_network.#Resource
+		[=~"^address_cp"]: scaleway_ipam_ip.#Resource
+		[=~"^cp0"]: scaleway_baremetal_server.#Resource
+		observer: infisical_project_role.#Resource
+		eso: infisical_project_scoped_identity.#Resource
+		eso_login: infisical_identity_universal_auth.#Resource
+	}
+}

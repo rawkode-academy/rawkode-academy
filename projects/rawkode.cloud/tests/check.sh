@@ -29,6 +29,7 @@ sandbox="$lab/infrastructure/rawkode-cloud"
 project="$lab/projects/rawkode.cloud"
 mkdir -p "$lab/bin" "$sandbox" "$project"
 cp "$infra"/{env.cue,infrastructure.cue,quote.sh} "$sandbox/"
+if [[ -d ../../cue.mod/gen/registry.terraform.io/scaleway ]]; then cp tests/providers.cue.txt "$sandbox/providers.cue"; fi
 cp -r model render ops "$project/"
 cp tests/scw.sh "$lab/bin/scw"
 chmod +x "$lab/bin/scw"
