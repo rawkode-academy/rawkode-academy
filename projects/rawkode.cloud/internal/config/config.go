@@ -29,6 +29,11 @@ type Config struct {
 
 // ClusterConfig holds Kubernetes/Talos version info.
 type ClusterConfig struct {
+	// PrivateManagement routes provisioning over the Scaleway private network.
+	PrivateManagement bool   `yaml:"privateManagement"`
+	PrivateUplink     string `yaml:"privateUplink"`
+	// AcademySubject is the only OIDC subject accepted by this control plane.
+	AcademySubject    string `yaml:"academySubject"`
 	TalosVersion      string `yaml:"talosVersion"`
 	KubernetesVersion string `yaml:"kubernetesVersion"`
 	TalosSchematic    string `yaml:"talosSchematic"`

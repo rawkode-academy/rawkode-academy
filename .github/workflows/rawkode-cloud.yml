@@ -1,0 +1,81 @@
+name: Rawkode Cloud
+on:
+  pull_request:
+    paths: &paths
+      - '.github/workflows/rawkode-cloud.yml'
+      - 'projects/rawkode.cloud/**'
+      - 'projects/rawkode.academy/identity/src/lib/auth.ts'
+      - 'projects/rawkode.academy/identity/src/pages/auth/**'
+      - 'projects/rawkode.academy/identity/src/lib/native-pkce*.ts'
+      - 'projects/rawkode.academy/identity/migrations/0031_add_rawkode_cloud_kubectl.sql'
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rawkode-cloud-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Sync repository configuration
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^\t\tversion: "\(.*\)"$/\1/p' env.cue | head -n 1)"
+          curl -fsSL "https://github.com/cuenv/cuenv/releases/download/$version/cuenv-linux-x64" -o "$RUNNER_TEMP/cuenv"
+          chmod +x "$RUNNER_TEMP/cuenv"
+          "$RUNNER_TEMP/cuenv" sync -A
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: projects/rawkode.cloud/go.mod
+          cache-dependency-path: projects/rawkode.cloud/go.sum
+      - name: Check bootstrap, access and GitOps
+        working-directory: projects/rawkode.cloud
+        run: |
+          curl -fsSL https://github.com/siderolabs/talos/releases/download/v1.13.14/talosctl-linux-amd64 -o "$RUNNER_TEMP/talosctl"
+          echo "8efdba6ff7b39194dc146fed75fd14f0caa7699a150649b64986082f63ce9972  $RUNNER_TEMP/talosctl" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/talosctl"
+          TALOSCTL_VALIDATE="$RUNNER_TEMP/talosctl" go test -mod=readonly ./...
+          go vet -mod=readonly ./...
+          kubectl kustomize gitops > "$RUNNER_TEMP/cluster.yaml"
+          python3 verify_identity.py
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch pinned Flux
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/fluxcd/flux2/releases/download/v2.10.2/flux_2.10.2_linux_amd64.tar.gz -o flux.tar.gz
+          echo "bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544  flux.tar.gz" | sha256sum --check
+          tar -xzf flux.tar.gz flux
+      - name: Publish validated platform manifests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          "$RUNNER_TEMP/flux" push artifact "$REPOSITORY:$GITHUB_SHA" \
+            --path=projects/rawkode.cloud/gitops \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA"
+          "$RUNNER_TEMP/flux" tag artifact "$REPOSITORY:$GITHUB_SHA" --tag latest

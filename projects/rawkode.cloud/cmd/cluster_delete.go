@@ -46,6 +46,9 @@ func runClusterDelete(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if err := confirmTarget(cmd, "confirm-delete", cfg.Environment); err != nil {
+		return err
+	}
 	state, err := clusterDeleteLoadNodeStateFn(ctx, cfg)
 	if err != nil {
 		return err
@@ -86,6 +89,9 @@ func runClusterDelete(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if len(errs) > 0 {
+		return fmt.Errorf("server cleanup incomplete, preserving Infisical recovery access: %w", errors.Join(errs...))
+	}
 	if err := clusterDeleteInfisicalCleanupFn(ctx, cfg); err != nil {
 		errs = append(errs, fmt.Errorf("cleanup infisical resources for cluster %q: %w", cfg.Environment, err))
 	}

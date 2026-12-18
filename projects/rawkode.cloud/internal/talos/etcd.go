@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -32,26 +33,51 @@ func (c *Client) EtcdSnapshot(ctx context.Context, outputPath string) error {
 		return fmt.Errorf("etcd snapshot failed: %w", err)
 	}
 
-	outputFile, err := os.Create(outputPath)
+	return writeSnapshot(outputPath, func(out io.Writer) error {
+		for {
+			chunk, err := stream.Recv()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("read etcd snapshot stream: %w", err)
+			}
+			if msg := chunk.GetMetadata().GetError(); msg != "" {
+				return fmt.Errorf("etcd snapshot: %s", msg)
+			}
+			if _, err := out.Write(chunk.GetBytes()); err != nil {
+				return fmt.Errorf("write snapshot: %w", err)
+			}
+		}
+	})
+}
+
+// A snapshot contains cluster secrets. Publish a complete, owner-only file
+// without replacing a previous backup, even when two jobs race.
+func writeSnapshot(path string, receive func(io.Writer) error) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".etcd-*")
 	if err != nil {
-		return fmt.Errorf("create snapshot output file: %w", err)
+		return err
 	}
-	defer outputFile.Close()
-
-	for {
-		chunk, err := stream.Recv()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("read etcd snapshot stream: %w", err)
-		}
-		if _, err := outputFile.Write(chunk.GetBytes()); err != nil {
-			return fmt.Errorf("write snapshot output file: %w", err)
-		}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if err := receive(tmp); err != nil {
+		return err
 	}
-
-	return nil
+	info, err := tmp.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("empty etcd snapshot")
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Link(tmp.Name(), path)
 }
 
 // EtcdRestore restores etcd from a snapshot on a control plane node.

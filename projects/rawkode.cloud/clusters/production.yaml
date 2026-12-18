@@ -1,11 +1,16 @@
 environment: production
 
 cluster:
-  talosVersion: v1.12.0
-  kubernetesVersion: v1.35.0
+  privateManagement: true
+  # Verify predictable NIC naming on the chosen offer. Pivot checks before wiping.
+  privateUplink: eno1
+  # David's immutable Academy ID, also used by the Tartan forge owner.
+  academySubject: HmYDQjc3JVFo7visJIL5FneGFzNAJjDT
+  talosVersion: v1.13.14
+  kubernetesVersion: v1.36.8
   talosSchematic: 81efb800f02421130d6f701caaae6f1cb182ef0e7631da1c801dfcb3699c86cd
-  ciliumVersion: v1.19.0
-  fluxVersion: latest
+  ciliumVersion: v1.20.6
+  fluxVersion: v2.10.2
   controlPlaneTaints: false
 
 scaleway:
@@ -15,24 +20,17 @@ scaleway:
 nodePools:
   - name: control-plane
     type: control-plane
+    size: 3
     zone: fr-par-1
     offer: EM-A610R-NVMe
-    billingCycle: hourly
-    disks:
-      os: /dev/nvme0n1
-      data: /dev/nvme1n1
-  - name: worker
-    type: worker
-    zone: fr-par-1
-    offer: EM-A610R-NVMe
-    billingCycle: hourly
+    billingCycle: monthly
     disks:
       os: /dev/nvme0n1
       data: /dev/nvme1n1
 
 storage:
   mayastor:
-    enabled: true
+    enabled: false
 
 infisical:
   siteUrl: https://app.infisical.com
@@ -43,4 +41,4 @@ infisical:
   netbirdSecretKey: NETBIRD_SETUP_KEY
 
 flux:
-  ociRepo: oci://ghcr.io/rawkode-academy/rawkode-academy/gitops
+  ociRepo: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform

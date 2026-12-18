@@ -215,7 +215,7 @@ func buildInstallerImage(talosVersion, talosSchematic string) string {
 	}
 
 	if talosSchematic != "" {
-		return fmt.Sprintf("factory.talos.dev/installer/%s/%s", talosSchematic, talosVersion)
+		return fmt.Sprintf("factory.talos.dev/metal-installer/%s:%s", talosSchematic, talosVersion)
 	}
 
 	return fmt.Sprintf("ghcr.io/siderolabs/installer:%s", talosVersion)

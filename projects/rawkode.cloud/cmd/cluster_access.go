@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	clusterstate "github.com/rawkode-academy/rawkode-cloud3/internal/cluster"
 	"github.com/rawkode-academy/rawkode-cloud3/internal/config"
@@ -109,6 +110,14 @@ func buildClusterAccessMaterials(ctx context.Context, clusterName, cfgFile strin
 	}
 
 	candidates := talosAccessEndpoints(controlPlane)
+	if cfg.Cluster.PrivateManagement {
+		candidates = nil
+		for _, n := range state.Nodes {
+			if n.Role == config.NodeTypeControlPlane && n.Status == clusterstate.NodeStatusReady {
+				candidates = append(candidates, managementDNS(n.Name))
+			}
+		}
+	}
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no control-plane endpoint available in state")
 	}
@@ -125,7 +134,9 @@ func buildClusterAccessMaterials(ctx context.Context, clusterName, cfgFile strin
 			continue
 		}
 
-		kubeconfig, err = talosClient.Kubeconfig(ctx)
+		attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
+		kubeconfig, err = talosClient.Kubeconfig(attempt)
+		cancel()
 		closeErr := talosClient.Close()
 		if err == nil && closeErr == nil {
 			selectedEndpoint = endpoint
@@ -382,9 +393,20 @@ func writeConfigFile(path string, data []byte, overwrite bool) error {
 		return err
 	}
 
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	file, err := os.CreateTemp(filepath.Dir(path), ".credentials-*")
+	if err != nil {
 		return err
 	}
-
-	return nil
+	defer os.Remove(file.Name())
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if overwrite {
+		return os.Rename(file.Name(), path)
+	}
+	return os.Link(file.Name(), path)
 }

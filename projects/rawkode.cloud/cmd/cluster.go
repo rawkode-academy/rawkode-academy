@@ -55,7 +55,7 @@ var clusterCreateCmd = &cobra.Command{
 
 var clusterStatusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "Show cluster health and drift detection",
+	Short: "Show desired configuration or check cluster health with --live",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfgPath, _ := cmd.Flags().GetString("config")
 		cfg, err := config.Load(cfgPath)
@@ -63,7 +63,10 @@ var clusterStatusCmd = &cobra.Command{
 			return fmt.Errorf("load config: %w", err)
 		}
 
-		fmt.Printf("Cluster: %s\n", cfg.Environment)
+		if live, _ := cmd.Flags().GetBool("live"); live {
+			return liveStatus(cmd.Context(), cfgPath)
+		}
+		fmt.Printf("Cluster: %s (configuration only)\n", cfg.Environment)
 		fmt.Printf("Talos:   %s\n", cfg.Cluster.TalosVersion)
 		fmt.Printf("K8s:     %s\n", cfg.Cluster.KubernetesVersion)
 		fmt.Printf("Cilium:  %s\n", cfg.Cluster.EffectiveCiliumVersion())
@@ -71,7 +74,7 @@ var clusterStatusCmd = &cobra.Command{
 		fmt.Printf("Pools:   %d\n", len(cfg.NodePools))
 
 		for _, pool := range cfg.NodePools {
-			fmt.Printf("  - %s (offer=%s, billing=%s)\n", pool.Name, pool.Offer, pool.BillingCycle)
+			fmt.Printf("  - %s (size=%d, zone=%s, offer=%s, billing=%s)\n", pool.Name, pool.DesiredSize(), pool.EffectiveZone(), pool.Offer, pool.BillingCycle)
 		}
 
 		return nil
@@ -94,6 +97,7 @@ func init() {
 	clusterDeleteCmd.Flags().StringP("environment", "e", "", "Cluster/environment name")
 	clusterDeleteCmd.Flags().StringP("file", "f", "", "Path to cluster config YAML")
 
+	clusterStatusCmd.Flags().Bool("live", false, "Read Scaleway inventory and check Kubernetes, Cilium and Flux")
 	clusterStatusCmd.Flags().String("config", "", "Path to cluster config YAML")
 }
 
@@ -164,6 +168,13 @@ func runClusterCreate(cmd *cobra.Command, args []string) error {
 	}
 
 	nodeName := controlPlaneNodeName(cfg.Environment, pool.Name, 1)
+	state, err := loadNodeState(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if err := validateOrder(cmd, cfg, pool, state, nodeName, true); err != nil {
+		return err
+	}
 	privateIP, err := controlPlaneReservedIPForSlot(pool, 1)
 	if err != nil {
 		return err
@@ -276,6 +287,15 @@ func phaseInit(ctx context.Context, op *operation.Operation, cfg *config.Config)
 	client, err := newInfisicalClient(ctx, cfg)
 	if err != nil {
 		return err
+	}
+	if cfg.Cluster.PrivateManagement {
+		key, err := loadOptionalNetbirdSetupKeyFromInfisicalWithOverrides(ctx, cfg, client, op.GetContextString(opContextNetbirdSecretPath), op.GetContextString(opContextNetbirdSecretKey))
+		if err != nil {
+			return err
+		}
+		if err := requireManagementKey(cfg, key); err != nil {
+			return err
+		}
 	}
 	if _, err := ensureTalosSecretsYAML(ctx, cfg, client); err != nil {
 		return err
@@ -395,6 +415,7 @@ func phaseOrderServer(
 
 	// Order the server
 	server, err := scaleway.OrderServer(ctx, scwClient, scaleway.ProvisionParams{
+		PrivateBootstrap:         privateBootstrap(cfg, pool, scwClient, zone),
 		OfferID:                  offerID,
 		Zone:                     zone,
 		OSID:                     osID,
@@ -459,6 +480,18 @@ func phaseWaitServer(
 	}
 
 	publicIP, discoveredPrivateIP := extractServerIPs(server)
+	if cfg.Cluster.PrivateManagement {
+		link, err := managementLink(ctx, cfg, scwClient, zone, serverID)
+		if err != nil {
+			return err
+		}
+		private := link.IP
+		op.SetContext("vlan", link.VLAN)
+		if expected := op.GetContextString("privateIP"); expected != "" && expected != private {
+			return fmt.Errorf("server %s private IP differs from reservation", serverID)
+		}
+		op.SetContext("privateIP", private)
+	}
 	if strings.TrimSpace(op.GetContextString("privateIP")) == "" && discoveredPrivateIP != "" {
 		op.SetContext("privateIP", discoveredPrivateIP)
 		slog.Info("server ready", "private_ip", discoveredPrivateIP)
@@ -477,8 +510,12 @@ func phaseWaitTalos(ctx context.Context, op *operation.Operation, cfg *config.Co
 		return fmt.Errorf("no public IP in operation context")
 	}
 
-	slog.Info("phase wait-talos: waiting for Talos maintenance mode", "ip", publicIP)
-	return talos.WaitForMaintenance(ctx, publicIP, 30*time.Minute)
+	address, err := managementEndpoint(cfg, publicIP, op.GetContextString("privateIP"))
+	if err != nil {
+		return err
+	}
+	slog.Info("phase wait-talos: waiting for Talos maintenance mode", "ip", address)
+	return talos.WaitForMaintenance(ctx, address, 30*time.Minute)
 }
 
 func phaseApplyConfig(ctx context.Context, op *operation.Operation, cfg *config.Config) error {
@@ -499,7 +536,8 @@ func phaseApplyConfig(ctx context.Context, op *operation.Operation, cfg *config.
 		return err
 	}
 	nodeName := nodeNameForOperation(op, cfg.Environment)
-	nodeConfig, err := renderNodeTalosConfig(cfg, assets.ControlPlane, nodeName, config.NodeTypeControlPlane)
+	vlan, _ := op.Context["vlan"].(uint32)
+	nodeConfig, err := renderNodeTalosConfig(cfg, assets.ControlPlane, nodeName, config.NodeTypeControlPlane, op.GetContextString("privateIP"), vlan)
 	if err != nil {
 		return fmt.Errorf("render node-specific Talos config for %q: %w", nodeName, err)
 	}
@@ -509,12 +547,16 @@ func phaseApplyConfig(ctx context.Context, op *operation.Operation, cfg *config.
 	if err != nil {
 		return fmt.Errorf("load netbird setup key: %w", err)
 	}
-	nodeConfig, err = appendNetbirdExtensionServiceConfig(nodeConfig, netbirdSetupKey)
+	nodeConfig, err = appendManagement(nodeConfig, cfg, netbirdSetupKey)
 	if err != nil {
 		return fmt.Errorf("append netbird extension service config: %w", err)
 	}
 
-	talosClient, err := talos.NewInsecureClient(publicIP)
+	address, err := managementEndpoint(cfg, publicIP, op.GetContextString("privateIP"))
+	if err != nil {
+		return err
+	}
+	talosClient, err := talos.NewInsecureClient(address)
 	if err != nil {
 		return fmt.Errorf("create talos client: %w", err)
 	}
@@ -549,7 +591,11 @@ func phaseBootstrap(ctx context.Context, op *operation.Operation, cfg *config.Co
 		return err
 	}
 
-	talosClient, err := talos.NewClient(publicIP, assets.Talosconfig)
+	address, err := managementEndpoint(cfg, publicIP, op.GetContextString("privateIP"))
+	if err != nil {
+		return err
+	}
+	talosClient, err := talos.NewClient(address, assets.Talosconfig)
 	if err != nil {
 		return fmt.Errorf("create talos mTLS client: %w", err)
 	}
@@ -846,6 +892,13 @@ func postBootstrapKubeconfigPath(ctx context.Context, op *operation.Operation, c
 	}
 
 	candidates := []string{publicIP, strings.TrimSpace(op.GetContextString("privateIP"))}
+	if cfg.Cluster.PrivateManagement {
+		address, err := managementEndpoint(cfg, publicIP, op.GetContextString("privateIP"))
+		if err != nil {
+			return "", nil, err
+		}
+		candidates = []string{address}
+	}
 	seen := map[string]struct{}{}
 	var (
 		kubeconfig       []byte
@@ -961,7 +1014,7 @@ func maybeRefreshOperationServerIPs(ctx context.Context, op *operation.Operation
 		op.SetContext("publicIP", publicIP)
 		updated = true
 	}
-	if privateIP != "" && privateIP != currentPrivate {
+	if !cfg.Cluster.PrivateManagement && privateIP != "" && privateIP != currentPrivate {
 		op.SetContext("privateIP", privateIP)
 		updated = true
 	}
@@ -1000,8 +1053,22 @@ func extractServerIPs(server *baremetal.Server) (publicIP, privateIP string) {
 }
 
 func phaseVerify(ctx context.Context, op *operation.Operation, cfg *config.Config) error {
-	_ = ctx
-	slog.Info("phase verify: running health checks")
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	path, cleanup, err := prepareBootstrapKubeconfigWithRetry(ctx, op, cfg)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if err := waitForKubernetesAPIWithRetry(ctx, path); err != nil {
+		return err
+	}
+	if err := cilium.Status(ctx, path); err != nil {
+		return err
+	}
+	if err := flux.Status(ctx, path, cfg.Flux.OCIRepo != ""); err != nil {
+		return err
+	}
 
 	nodeName := op.GetContextString("nodeName")
 	if nodeName == "" {
@@ -1012,7 +1079,7 @@ func phaseVerify(ctx context.Context, op *operation.Operation, cfg *config.Confi
 		nodeName = controlPlaneNodeName(cfg.Environment, poolName, 1)
 	}
 
-	fmt.Printf("\nCluster %q created successfully!\n", cfg.Environment)
+	fmt.Printf("\nCluster %q bootstrap components ready.\n", cfg.Environment)
 	fmt.Printf("  Node:       %s\n", nodeName)
 	fmt.Printf("  Public IP:  %s\n", op.GetContextString("publicIP"))
 	fmt.Printf("  Server ID:  %s\n", op.GetContextString("serverId"))
@@ -1021,6 +1088,29 @@ func phaseVerify(ctx context.Context, op *operation.Operation, cfg *config.Confi
 }
 
 func phaseRestrictTalosAPI(ctx context.Context, op *operation.Operation, cfg *config.Config) error {
+	if cfg.Cluster.PrivateManagement {
+		// Policy was included in the very first config. Prove the overlay
+		// works before declaring the operator path usable.
+		client, err := newInfisicalClient(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		tc, err := loadTalosconfigFromInfisical(ctx, cfg, client)
+		if err != nil {
+			return err
+		}
+		node := managementDNS(nodeNameForOperation(op, cfg.Environment))
+		api, err := talos.NewClient(node, tc)
+		if err != nil {
+			return err
+		}
+		defer api.Close()
+		if err := api.WaitForServiceRunning(ctx, "ext-netbird", 5*time.Minute); err != nil {
+			return fmt.Errorf("verify NetBird access to %s: %w", node, err)
+		}
+		op.SetContext("talosAPIRestricted", true)
+		return nil
+	}
 	publicIP := strings.TrimSpace(op.GetContextString("publicIP"))
 	if publicIP == "" {
 		return fmt.Errorf("no public IP in operation context")
@@ -1060,7 +1150,8 @@ func phaseRestrictTalosAPI(ctx context.Context, op *operation.Operation, cfg *co
 	}
 
 	nodeName := nodeNameForOperation(op, cfg.Environment)
-	nodeConfig, err := renderNodeTalosConfig(cfg, assets.ControlPlane, nodeName, config.NodeTypeControlPlane)
+	vlan, _ := op.Context["vlan"].(uint32)
+	nodeConfig, err := renderNodeTalosConfig(cfg, assets.ControlPlane, nodeName, config.NodeTypeControlPlane, op.GetContextString("privateIP"), vlan)
 	if err != nil {
 		return fmt.Errorf("render node-specific Talos config for %q: %w", nodeName, err)
 	}

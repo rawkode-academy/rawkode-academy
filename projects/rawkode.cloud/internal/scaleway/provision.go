@@ -28,6 +28,7 @@ var addServerPrivateNetworkWithIPAMIDs = func(ctx context.Context, client *Clien
 
 // ProvisionParams holds all parameters for creating a server with OS install.
 type ProvisionParams struct {
+	PrivateBootstrap         func(context.Context, string) (string, error)
 	OfferID                  string
 	Zone                     scw.Zone
 	OSID                     string
@@ -101,7 +102,7 @@ func OrderServer(ctx context.Context, client *Client, params ProvisionParams) (*
 		serverName = fmt.Sprintf("rawkode-%s-%05d", time.Now().Format("20060102-150405"), suffix)
 	}
 
-	server, err := client.Baremetal.CreateServer(&baremetal.CreateServerRequest{
+	req := &baremetal.CreateServerRequest{
 		Zone:        params.Zone,
 		OfferID:     effectiveOfferID,
 		Name:        serverName,
@@ -114,12 +115,21 @@ func OrderServer(ctx context.Context, client *Client, params ProvisionParams) (*
 		},
 		OptionIDs: privateNetworkOptionIDs,
 		UserData:  &cloudInitBytes,
-	})
+	}
+	if params.PrivateBootstrap != nil {
+		if privateNetworkID == "" {
+			return nil, fmt.Errorf("private bootstrap requires a network")
+		}
+		// The provider assigns the VLAN only after attachment, so delay OS install.
+		req.Install = nil
+		req.UserData = nil
+	}
+	server, err := client.Baremetal.CreateServer(req, scw.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("create server: %w", err)
 	}
 
-	slog.Info("server ordered with OS install",
+	slog.Info("server ordered",
 		"server_id", server.ID,
 		"offer", effectiveOfferID,
 		"billing_cycle", effectiveSubscriptionPeriod,
@@ -127,6 +137,11 @@ func OrderServer(ctx context.Context, client *Client, params ProvisionParams) (*
 		"zone", params.Zone,
 	)
 
+	if params.PrivateBootstrap != nil {
+		if _, err := WaitForReady(ctx, client, server.ID, params.Zone); err != nil {
+			return nil, fmt.Errorf("ordered %s, wait for delivery: %w", server.ID, err)
+		}
+	}
 	if privateNetworkID != "" {
 		if strings.TrimSpace(params.PrivateNetworkReservedIP) != "" {
 			err = addServerPrivateNetworkWithReservedIP(ctx, client, params.Zone, server.ID, privateNetworkID, params.PrivateNetworkReservedIP)
@@ -138,11 +153,26 @@ func OrderServer(ctx context.Context, client *Client, params ProvisionParams) (*
 			}, scw.WithContext(ctx))
 		}
 		if err != nil {
-			return nil, fmt.Errorf("attach server to private network: %w", err)
+			return nil, fmt.Errorf("attach ordered server %s to private network: %w", server.ID, err)
 		}
 		slog.Info("server attached to private network", "server_id", server.ID, "private_network_id", privateNetworkID)
 	}
 
+	if params.PrivateBootstrap != nil {
+		script, err := params.PrivateBootstrap(ctx, server.ID)
+		if err != nil {
+			return nil, fmt.Errorf("ordered %s, prepare private boot: %w", server.ID, err)
+		}
+		data := []byte(script)
+		_, err = client.Baremetal.UpdateServer(&baremetal.UpdateServerRequest{ServerID: server.ID, Zone: params.Zone, UserData: &data}, scw.WithContext(ctx))
+		if err != nil {
+			return nil, fmt.Errorf("ordered %s, set cloud-init: %w", server.ID, err)
+		}
+		_, err = client.Baremetal.InstallServer(&baremetal.InstallServerRequest{ServerID: server.ID, Zone: params.Zone, OsID: params.OSID, Hostname: "talos-pivot", SSHKeyIDs: sshKeyIDs, PartitioningSchema: partitioningSchema}, scw.WithContext(ctx))
+		if err != nil {
+			return nil, fmt.Errorf("ordered %s, start installation: %w", server.ID, err)
+		}
+	}
 	return server, nil
 }
 

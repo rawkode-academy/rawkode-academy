@@ -17,6 +17,7 @@ type NodeState struct {
 	Role      string     `json:"role" yaml:"role"`
 	PublicIP  string     `json:"public_ip,omitempty" yaml:"public_ip,omitempty"`
 	PrivateIP string     `json:"private_ip,omitempty" yaml:"private_ip,omitempty"`
+	VLAN      uint32     `json:"vlan,omitempty" yaml:"vlan,omitempty"`
 	ServerID  string     `json:"server_id,omitempty" yaml:"server_id,omitempty"`
 	Pool      string     `json:"pool,omitempty" yaml:"pool,omitempty"`
 	Status    NodeStatus `json:"status" yaml:"status"`

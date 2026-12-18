@@ -111,9 +111,32 @@ func loadNodeState(ctx context.Context, cfg *config.Config) (*clusterstate.Nodes
 			return nil, fmt.Errorf("list scaleway servers for pool %q in zone %q: %w", pool.Name, zoneValue, err)
 		}
 
+		var links map[string]scaleway.ManagementLink
+		if cfg.Cluster.PrivateManagement {
+			for _, server := range resp.Servers {
+				if server == nil || !serverBelongsToPool(cfg.Environment, pool, server.Name) {
+					continue
+				}
+				name, err := cfg.ScalewayPrivateNetworkName()
+				if err != nil {
+					return nil, err
+				}
+				links, err = scaleway.ManagementLinks(ctx, scwClient, scw.Zone(zoneValue), cfg.Scaleway.ProjectID, name)
+				if err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
 		for _, server := range resp.Servers {
 			if server == nil {
 				continue
+			}
+			if cfg.Cluster.PrivateManagement {
+				slot, ok := parsePooledNodeSlot(cfg.Environment, pool.Name, server.Name)
+				if !ok || server.Name != pooledNodeName(cfg.Environment, pool.Name, slot) {
+					continue
+				}
 			}
 			if !serverBelongsToPool(cfg.Environment, pool, server.Name) {
 				continue
@@ -127,6 +150,9 @@ func loadNodeState(ctx context.Context, cfg *config.Config) (*clusterstate.Nodes
 			seen[server.ID] = struct{}{}
 
 			publicIP, privateIP := extractServerIPs(server)
+			if cfg.Cluster.PrivateManagement {
+				privateIP = links[server.ID].IP
+			}
 			status := nodeStatusFromServerStatus(server.Status)
 			nodes = append(nodes, clusterstate.NodeState{
 				Name:      strings.TrimSpace(server.Name),
@@ -134,6 +160,7 @@ func loadNodeState(ctx context.Context, cfg *config.Config) (*clusterstate.Nodes
 				Pool:      pool.Name,
 				PublicIP:  publicIP,
 				PrivateIP: privateIP,
+				VLAN:      links[server.ID].VLAN,
 				ServerID:  strings.TrimSpace(server.ID),
 				Status:    status,
 				CreatedAt: now,
@@ -311,41 +338,21 @@ func infisicalSecretPathReadCandidates(cfg *config.Config) []string {
 	return candidates
 }
 
-func renderNodeTalosConfig(cfg *config.Config, machineConfig []byte, nodeName, nodeRole string) ([]byte, error) {
-	rendered, err := talos.WithNodeName(machineConfig, nodeName)
-	if err != nil {
+func renderNodeTalosConfig(cfg *config.Config, machineConfig []byte, nodeName, nodeRole, privateIP string, vlan uint32) ([]byte, error) {
+	subject := ""
+	if cfg != nil {
+		subject = cfg.Cluster.AcademySubject
+	}
+	if cfg == nil || !cfg.Cluster.PrivateManagement {
+		privateIP = ""
+	} else if _, err := managementEndpoint(cfg, "", privateIP); err != nil {
 		return nil, err
 	}
-
-	certSANs := nodeTalosCertSANs(nodeName)
-	if len(certSANs) == 0 {
-		return rendered, nil
+	out, err := talos.RenderNode(machineConfig, nodeName, nodeTalosCertSANs(nodeName), nodeRole == config.NodeTypeControlPlane, cfg != nil && cfg.MayastorEnabled(), subject, privateIP)
+	if err != nil || privateIP == "" {
+		return out, err
 	}
-
-	rendered, err = talos.WithCertSANs(rendered, certSANs...)
-	if err != nil {
-		return nil, err
-	}
-
-	if cfg == nil || !cfg.MayastorEnabled() {
-		return rendered, nil
-	}
-
-	rendered, err = talos.WithMayastorNode(rendered)
-	if err != nil {
-		return nil, err
-	}
-
-	if nodeRole != config.NodeTypeControlPlane {
-		return rendered, nil
-	}
-
-	rendered, err = talos.WithMayastorControlPlane(rendered)
-	if err != nil {
-		return nil, err
-	}
-
-	return rendered, nil
+	return talos.WithPrivateNetwork(out, cfg.Cluster.PrivateUplink, vlan)
 }
 
 func nodeTalosCertSANs(nodeName string) []string {
@@ -440,6 +447,10 @@ func appendNetbirdExtensionServiceConfig(machineConfig []byte, setupKey string) 
 }
 
 func appendTalosAPIIngressRestriction(machineConfig []byte, allowedSubnets []string) ([]byte, error) {
+	return appendIngressRule(machineConfig, allowedSubnets, []int{50000}, "ingress-apid")
+}
+
+func appendIngressRule(machineConfig []byte, allowedSubnets []string, ports []int, name string) ([]byte, error) {
 	allowedSubnets = normalizeNonEmptyStrings(allowedSubnets...)
 	if len(allowedSubnets) == 0 {
 		return machineConfig, nil
@@ -453,9 +464,9 @@ func appendTalosAPIIngressRestriction(machineConfig []byte, allowedSubnets []str
 	doc := map[string]any{
 		"apiVersion": "v1alpha1",
 		"kind":       "NetworkRuleConfig",
-		"name":       "ingress-apid",
+		"name":       name,
 		"portSelector": map[string]any{
-			"ports":    []int{50000},
+			"ports":    ports,
 			"protocol": "tcp",
 		},
 		"ingress": ingress,

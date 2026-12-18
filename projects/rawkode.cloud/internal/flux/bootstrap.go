@@ -147,7 +147,7 @@ func upsertOCIRepository(ctx context.Context, kubeClient ctrlclient.Client, ociR
 		},
 		Spec: sourcev1.OCIRepositorySpec{
 			URL: ociRepo,
-			Interval: metav1.Duration{
+			Interval: &metav1.Duration{
 				Duration: 5 * time.Minute,
 			},
 			Reference: &sourcev1.OCIRepositoryRef{
@@ -502,7 +502,7 @@ func newFluxScheme() *runtime.Scheme {
 }
 
 // Status checks FluxCD reconciliation status.
-func Status(ctx context.Context, kubeconfig string) error {
+func Status(ctx context.Context, kubeconfig string, requireBootstrap bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -532,9 +532,13 @@ func Status(ctx context.Context, kubeconfig string) error {
 	if err := kubeClient.List(ctx, &repositories, ctrlclient.InNamespace(fluxNamespace)); err != nil {
 		return fmt.Errorf("list OCIRepositories: %w", err)
 	}
+	sourceFound, syncFound := false, false
 	for _, repo := range repositories.Items {
-		if readyCondition := apimeta.FindStatusCondition(repo.Status.Conditions, readyConditionType); readyCondition != nil && readyCondition.Status == metav1.ConditionFalse {
-			return fmt.Errorf("OCIRepository %s/%s not ready: %s", repo.Namespace, repo.Name, readyCondition.Message)
+		if repo.Name == clusterConfigName && !repo.Spec.Suspend {
+			sourceFound = true
+		}
+		if readyCondition := apimeta.FindStatusCondition(repo.Status.Conditions, readyConditionType); readyCondition == nil || readyCondition.Status != metav1.ConditionTrue || readyCondition.ObservedGeneration != repo.Generation {
+			return fmt.Errorf("OCIRepository %s/%s is not ready at generation %d", repo.Namespace, repo.Name, repo.Generation)
 		}
 	}
 
@@ -543,11 +547,17 @@ func Status(ctx context.Context, kubeconfig string) error {
 		return fmt.Errorf("list Kustomizations: %w", err)
 	}
 	for _, ks := range kustomizations.Items {
-		if readyCondition := apimeta.FindStatusCondition(ks.Status.Conditions, readyConditionType); readyCondition != nil && readyCondition.Status == metav1.ConditionFalse {
-			return fmt.Errorf("Kustomization %s/%s not ready: %s", ks.Namespace, ks.Name, readyCondition.Message)
+		if ks.Name == clusterConfigName && !ks.Spec.Suspend && ks.Spec.SourceRef.Name == clusterConfigName && ks.Spec.SourceRef.Kind == "OCIRepository" {
+			syncFound = true
+		}
+		if readyCondition := apimeta.FindStatusCondition(ks.Status.Conditions, readyConditionType); readyCondition == nil || readyCondition.Status != metav1.ConditionTrue || readyCondition.ObservedGeneration != ks.Generation {
+			return fmt.Errorf("Kustomization %s/%s is not ready at generation %d", ks.Namespace, ks.Name, ks.Generation)
 		}
 	}
 
+	if requireBootstrap && (!sourceFound || !syncFound) {
+		return fmt.Errorf("bootstrap OCIRepository or Kustomization missing, suspended or disconnected")
+	}
 	slog.Info("fluxcd status healthy")
 	return nil
 }

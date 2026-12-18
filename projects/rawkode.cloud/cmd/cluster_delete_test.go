@@ -23,6 +23,7 @@ func newClusterDeleteTestCmd(clusterName, cfgFile string) *cobra.Command {
 	cmd := &cobra.Command{}
 	cmd.Flags().String("environment", "", "")
 	cmd.Flags().StringP("file", "f", "", "")
+	cmd.Flags().String("confirm-delete", clusterName, "")
 	_ = cmd.Flags().Set("environment", clusterName)
 	_ = cmd.Flags().Set("file", cfgFile)
 	return cmd
@@ -79,7 +80,7 @@ func TestRunClusterDeleteCleansUpInfisicalWhenNoNodesRemain(t *testing.T) {
 	}
 }
 
-func TestRunClusterDeleteStillCleansUpInfisicalWhenServerCleanupFails(t *testing.T) {
+func TestRunClusterDeletePreservesInfisicalWhenServerCleanupFails(t *testing.T) {
 	restoreClusterDeleteFns()
 	t.Cleanup(restoreClusterDeleteFns)
 
@@ -119,8 +120,8 @@ func TestRunClusterDeleteStillCleansUpInfisicalWhenServerCleanupFails(t *testing
 	if serverCleanupCalls != 1 {
 		t.Fatalf("server cleanup calls = %d, want 1", serverCleanupCalls)
 	}
-	if !cleaned {
-		t.Fatal("expected infisical cleanup to run even after server cleanup failure")
+	if cleaned {
+		t.Fatal("lost recovery access after server cleanup failure")
 	}
 }
 

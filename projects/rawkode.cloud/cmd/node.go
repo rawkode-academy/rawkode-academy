@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"net"
 	"strings"
 	"time"
 
@@ -28,7 +27,7 @@ var nodeAddCmd = &cobra.Command{
 
 var nodeRemoveCmd = &cobra.Command{
 	Use:   "remove",
-	Short: "Drain and remove a node",
+	Short: "Delete a server after manual drain and membership removal",
 	RunE:  runNodeRemove,
 }
 
@@ -61,9 +60,21 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	infClient, err := newInfisicalClient(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	netbirdSetupKey, err := loadOptionalNetbirdSetupKeyFromInfisical(ctx, cfg, infClient)
+	if err != nil {
+		return err
+	}
+	if err := requireManagementKey(cfg, netbirdSetupKey); err != nil {
+		return err
+	}
 	var (
 		name      string
 		privateIP string
+		vlan      uint32
 	)
 
 	if strings.TrimSpace(nameFlag) != "" {
@@ -75,6 +86,18 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("no available naming slot for pool %q", pool.Name)
 	}
 	name = pooledNodeName(cfg.Environment, pool.Name, slot)
+	if err := validateOrder(cmd, cfg, pool, state, name, false); err != nil {
+		return err
+	}
+	endpoint, err := controlPlaneEndpointFromState(state)
+	if err != nil {
+		return err
+	}
+	if cfg.Cluster.PrivateManagement {
+		if _, err := managementEndpoint(cfg, "", endpoint); err != nil {
+			return err
+		}
+	}
 
 	if role == config.NodeTypeControlPlane {
 		privateIP, err = controlPlaneReservedIPForSlot(pool, slot)
@@ -134,6 +157,7 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 	})
 
 	server, err := scaleway.OrderServer(ctx, scwClient, scaleway.ProvisionParams{
+		PrivateBootstrap:         privateBootstrap(cfg, pool, scwClient, zone),
 		OfferID:                  offerID,
 		Zone:                     zone,
 		OSID:                     osID,
@@ -154,35 +178,31 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("wait for server ready: %w", err)
 	}
 
-	var publicIP string
-	for _, ip := range serverReady.IPs {
-		address := ip.Address.String()
-		parsed := net.ParseIP(address)
-		if parsed != nil && parsed.IsPrivate() && strings.TrimSpace(privateIP) == "" {
-			privateIP = address
-			continue
+	publicIP, discoveredPrivate := extractServerIPs(serverReady)
+	if cfg.Cluster.PrivateManagement {
+		link, err := managementLink(ctx, cfg, scwClient, zone, server.ID)
+		discoveredPrivate, vlan = link.IP, link.VLAN
+		if err != nil {
+			return err
 		}
-		if ip.Version == "IPv4" {
-			publicIP = address
+		if privateIP != "" && privateIP != discoveredPrivate {
+			return fmt.Errorf("server %s private IP differs from reservation", server.ID)
 		}
 	}
-	if strings.TrimSpace(publicIP) == "" {
-		return fmt.Errorf("server %s has no public IPv4", server.ID)
+	if discoveredPrivate != "" {
+		privateIP = discoveredPrivate
 	}
-
-	if err := talos.WaitForMaintenance(ctx, publicIP, 30*time.Minute); err != nil {
-		return fmt.Errorf("wait for talos maintenance: %w", err)
-	}
-
-	infClient, err := newInfisicalClient(ctx, cfg)
+	address, err := managementEndpoint(cfg, publicIP, privateIP)
 	if err != nil {
 		return err
 	}
-
-	endpoint, err := controlPlaneEndpointFromState(state)
-	if err != nil {
-		return fmt.Errorf("resolve control-plane endpoint for join: %w", err)
+	if address == "" {
+		return fmt.Errorf("server %s has no management address", server.ID)
 	}
+	if err := talos.WaitForMaintenance(ctx, address, 30*time.Minute); err != nil {
+		return fmt.Errorf("wait for talos maintenance: %w", err)
+	}
+
 	assets, err := ensureTalosAssets(ctx, cfg, endpoint, infClient)
 	if err != nil {
 		return err
@@ -192,20 +212,16 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 	if role == config.NodeTypeControlPlane {
 		nodeConfig = assets.ControlPlane
 	}
-	nodeConfig, err = renderNodeTalosConfig(cfg, nodeConfig, name, role)
+	nodeConfig, err = renderNodeTalosConfig(cfg, nodeConfig, name, role, privateIP, vlan)
 	if err != nil {
 		return fmt.Errorf("render node-specific Talos config for %q: %w", name, err)
 	}
-	netbirdSetupKey, err := loadOptionalNetbirdSetupKeyFromInfisical(ctx, cfg, infClient)
-	if err != nil {
-		return fmt.Errorf("load netbird setup key: %w", err)
-	}
-	nodeConfig, err = appendNetbirdExtensionServiceConfig(nodeConfig, netbirdSetupKey)
+	nodeConfig, err = appendManagement(nodeConfig, cfg, netbirdSetupKey)
 	if err != nil {
 		return fmt.Errorf("append netbird extension service config: %w", err)
 	}
 
-	talosClient, err := talos.NewInsecureClient(publicIP)
+	talosClient, err := talos.NewInsecureClient(address)
 	if err != nil {
 		return fmt.Errorf("create talos client: %w", err)
 	}
@@ -240,6 +256,9 @@ func runNodeRemove(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if err := confirmTarget(cmd, "confirm-delete", name); err != nil {
+		return err
+	}
 	node, ok := findNodeByName(state, name)
 	if !ok {
 		return fmt.Errorf("node %q not found in Scaleway inventory", name)
@@ -249,6 +268,9 @@ func runNodeRemove(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	if cfg.Cluster.PrivateManagement && node.Role == config.NodeTypeControlPlane {
+		return fmt.Errorf("automatic control-plane removal disabled: drain the node and verify etcd membership and quorum before retiring the server")
+	}
 	if strings.TrimSpace(node.ServerID) != "" {
 		accessKey, secretKey := cfg.ScalewayCredentials()
 		scwClient, err := scaleway.NewClient(accessKey, secretKey, cfg.Scaleway.ProjectID, cfg.Scaleway.OrganizationID)
