@@ -3,6 +3,16 @@ package cuenv
 import (
 	"encoding/json"
 	cloud "github.com/rawkode-academy/rawkode-academy/projects/rawkode.cloud/model:cloud"
+
+	scaleway_provider "registry.terraform.io/scaleway/scaleway:scaleway_provider"
+	"registry.terraform.io/scaleway/scaleway/resources/scaleway_vpc"
+	"registry.terraform.io/scaleway/scaleway/resources/scaleway_vpc_private_network"
+	"registry.terraform.io/scaleway/scaleway/resources/scaleway_ipam_ip"
+	"registry.terraform.io/scaleway/scaleway/resources/scaleway_baremetal_server"
+	infisical_provider "registry.terraform.io/infisical/infisical:infisical_provider"
+	"registry.terraform.io/infisical/infisical/resources/infisical_project_role"
+	"registry.terraform.io/infisical/infisical/resources/infisical_project_scoped_identity"
+	"registry.terraform.io/infisical/infisical/resources/infisical_identity_universal_auth"
 )
 
 let fleet = cloud.production
@@ -26,36 +36,27 @@ infrastructure: {
 
 	providerEnvironment: "isolated"
 	providers: {
-		scaleway: {
-			source:        "scaleway/scaleway"
-			version:       "2.95.0"
+		scaleway: scaleway_provider.#Provider & {
 			configuration: {project_id: fleet.project, region: fleet.region, zone: fleet.zone}
 		}
-		infisical: {
-			source:        "infisical/infisical"
-			version:       "0.20.10"
+		infisical: infisical_provider.#Provider & {
 			configuration: {host: "https://app.infisical.com", auth: universal: {}}
 		}
 	}
 
 	resources: {
-		vpc: {
-			type:          "scaleway_vpc"
+		vpc: scaleway_vpc.#Resource & {
 			configuration: regional & {name: fleet.name}
-			outputs: id: type: "string"
 		}
-		private: {
-			type: "scaleway_vpc_private_network"
+		private: scaleway_vpc_private_network.#Resource & {
 			configuration: regional & {
 				name:        fleet.network
 				vpc_id:      infrastructure.resources.vpc.outputs.id
 				ipv4_subnet: [{subnet: fleet.subnet}]
 			}
-			outputs: id: type: "string"
 		}
 		for slot, node in inventory {
-			"address_\(slot)": {
-				type: "scaleway_ipam_ip"
+			"address_\(slot)": scaleway_ipam_ip.#Resource & {
 				configuration: regional & {
 					address: node.ip
 					source:  [{private_network_id: infrastructure.resources.private.outputs.id}]
@@ -67,8 +68,7 @@ infrastructure: {
 		// Scaleway models options and private_network as sets. Pin reviewed
 		// IDs instead of placing cuenv output references inside set elements.
 		for slot, order in _orders {
-			(slot): {
-				type:      "scaleway_baremetal_server"
+			(slot): scaleway_baremetal_server.#Resource & {
 				dependsOn: ["address_\(slot)", "private"]
 				configuration: {
 					name:                     inventory[slot].name
@@ -86,8 +86,7 @@ infrastructure: {
 
 		// Only Tartan's workload folder. Never grant the store access to
 		// /projects/rawkode-cloud, infrastructure state or Talos credentials.
-		observer: {
-			type: "infisical_project_role"
+		observer: infisical_project_role.#Resource & {
 			configuration: {
 				project_id: _infisicalSecret.projectId
 				name:       "Rawkode Cloud workload reader"
@@ -101,20 +100,16 @@ infrastructure: {
 					})
 				}]
 			}
-			outputs: slug: type: "string"
 		}
-		eso: {
-			type: "infisical_project_scoped_identity"
+		eso: infisical_project_scoped_identity.#Resource & {
 			configuration: {
 				project_id:            _infisicalSecret.projectId
 				name:                  "rawkode-cloud-external-secrets"
 				has_delete_protection: true
 				roles:                 [{role_slug: infrastructure.resources.observer.outputs.slug}]
 			}
-			outputs: id: type: "string"
 		}
-		eso_login: {
-			type: "infisical_identity_universal_auth"
+		eso_login: infisical_identity_universal_auth.#Resource & {
 			configuration: {
 				identity_id:          infrastructure.resources.eso.outputs.id
 				access_token_ttl:     3600

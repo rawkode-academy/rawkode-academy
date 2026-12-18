@@ -72,6 +72,7 @@ devenv.local.nix
 /cue.mod/gen/registry.terraform.io/hashicorp/random/
 /cue.mod/gen/registry.terraform.io/infisical/infisical/
 /cue.mod/gen/registry.terraform.io/integrations/github/
+/cue.mod/gen/registry.terraform.io/scaleway/scaleway/
 # END cuenv
 
 # cf CLI build output

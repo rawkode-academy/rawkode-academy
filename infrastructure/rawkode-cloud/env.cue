@@ -26,7 +26,9 @@ env: {
 }
 
 tasks: {
-	preview: {command: "cue", args: ["export", ".", "-e", "infrastructure.resources", "--out", "yaml"]}
+	// Read the shared CUE module and use the operator’s local tools and files.
+	[string]: hermetic: false
+	preview: {command: "cue", args: ["export", ".", "-e", "{for k, v in infrastructure.resources {(k): {type: v.type, configuration: v.configuration}}}", "--out", "yaml"]}
 	for k in ["cp01", "cp02", "cp03"] {
 		"quote-\(k)": {command: "bash", args: ["quote.sh", k]}
 	}

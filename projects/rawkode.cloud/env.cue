@@ -36,6 +36,8 @@ env: {
 }
 
 tasks: {
+	// Read the shared CUE module and use the operator’s local tools and files.
+	[string]: hermetic: false
 	preview: {command: "cue", args: ["export", "./model", "-e", "production", "--out", "yaml"]}
 	check:   {command: "bash", args: ["tests/check.sh"]}
 	for k, _ in slots {
