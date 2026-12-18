@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::EXTENSION_API;
-use crate::contributions::Contributes;
+use crate::contributions::{Contributes, valid_contribution_id};
+use crate::runtime::{CallEntry, CallLimits};
 
 /// The parts of an extension's `tartan.json` this host reads. Other fields are kept in
 /// [`Manifest::raw`] for the forge.
@@ -28,6 +30,13 @@ pub struct Manifest {
     /// The events the extension receives through `on-event`.
     #[serde(default)]
     pub subscribe: Vec<Subscription>,
+    /// Capabilities requested by the extension (checked against component imports at publish
+    /// time and enforced on calls).
+    #[serde(default)]
+    pub permissions: Permissions,
+    /// Optional per-call resource limits (clamped to host maxima).
+    #[serde(default)]
+    pub limits: ManifestLimits,
     /// The pages, slot contributions, actions and commands it contributes, checked against
     /// the slot catalogue.
     #[serde(skip)]
@@ -35,6 +44,53 @@ pub struct Manifest {
     /// The whole manifest as published.
     #[serde(skip)]
     pub raw: serde_json::Value,
+}
+
+/// Capabilities declared in a manifest's `permissions` object.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permissions {
+    /// Other extensions' tools this extension may call: target extension id to tool names.
+    #[serde(default)]
+    pub calls: BTreeMap<String, Vec<String>>,
+}
+
+impl Permissions {
+    /// Whether the manifest declares at least one callable tool on another extension.
+    pub fn has_calls(&self) -> bool {
+        self.calls.values().any(|tools| !tools.is_empty())
+    }
+}
+
+/// Optional resource limits declared in a manifest's `limits` object.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestLimits {
+    /// CPU budget in milliseconds for `render` and `badges`.
+    #[serde(default)]
+    pub render_cpu_ms: Option<u64>,
+    /// CPU budget in milliseconds for `on-action`.
+    #[serde(default)]
+    pub action_cpu_ms: Option<u64>,
+    /// CPU budget in milliseconds for `call-tool`.
+    #[serde(default)]
+    pub tool_cpu_ms: Option<u64>,
+    /// CPU budget in milliseconds for `on-event`.
+    #[serde(default)]
+    pub event_cpu_ms: Option<u64>,
+    /// CPU budget in milliseconds for `on-timer`.
+    #[serde(default)]
+    pub timer_cpu_ms: Option<u64>,
+    /// CPU budget in milliseconds for `init`.
+    #[serde(default)]
+    pub init_cpu_ms: Option<u64>,
+    /// Linear memory limit in MiB.
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    /// Linear memory limit in bytes.
+    #[serde(default)]
+    pub memory_bytes: Option<usize>,
+    /// Wall-clock timeout in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 /// An extension's storage declaration.
@@ -158,15 +214,16 @@ impl ExtensionPackage {
         })
     }
 
-    /// The SHA-256 of the manifest, the component and the migrations, hex-encoded. Each part is
-    /// length-prefixed, so no two packages share a digest by shifting bytes between parts.
+    /// The SHA-256 of the canonical manifest bytes, the component and the migrations, hex-encoded.
+    /// Each part is length-prefixed, so no two packages share a digest by shifting bytes between
+    /// parts.
     pub fn digest(&self) -> String {
         let mut hasher = Sha256::new();
         let mut part = |bytes: &[u8]| {
             hasher.update((bytes.len() as u64).to_be_bytes());
             hasher.update(bytes);
         };
-        part(self.manifest.raw.to_string().as_bytes());
+        part(&self.manifest.canonical_bytes());
         part(&self.component);
         for (path, script) in &self.migrations {
             part(path.as_bytes());
@@ -195,6 +252,12 @@ impl Manifest {
         if !valid_id(&manifest.id) {
             return Err(PackageError::Manifest(format!("id {:?}", manifest.id)));
         }
+        if !valid_semver(&manifest.version) {
+            return Err(PackageError::Manifest(format!(
+                "version {:?} is not valid semver",
+                manifest.version
+            )));
+        }
         for (index, required) in manifest.requires.iter().enumerate() {
             if !valid_id(required)
                 || *required == manifest.id
@@ -206,23 +269,243 @@ impl Manifest {
                 )));
             }
         }
+        let mut seen_migrations = BTreeSet::new();
         for path in &manifest.storage.migrations {
-            let safe = !path.starts_with('/') && !path.split('/').any(|part| part == "..");
+            let safe = !path.is_empty()
+                && !path.starts_with('/')
+                && !path.ends_with('/')
+                && !path.contains('\\')
+                && !path.contains('\0')
+                && path
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "." && part != "..");
             if !safe {
                 return Err(PackageError::Manifest(format!("migration path {path:?}")));
             }
+            if !seen_migrations.insert(path.as_str()) {
+                return Err(PackageError::Manifest(format!(
+                    "duplicate migration path {path:?}"
+                )));
+            }
         }
+        for (target, tools) in &manifest.permissions.calls {
+            if !valid_id(target) {
+                return Err(PackageError::Manifest(format!(
+                    "permissions.calls target {target:?} is not a valid extension id"
+                )));
+            }
+            let mut seen_tools = BTreeSet::new();
+            for tool in tools {
+                if !valid_contribution_id(tool) {
+                    return Err(PackageError::Manifest(format!(
+                        "permissions.calls[{target:?}]: invalid tool name {tool:?}"
+                    )));
+                }
+                if !seen_tools.insert(tool.as_str()) {
+                    return Err(PackageError::Manifest(format!(
+                        "permissions.calls[{target:?}]: duplicate tool {tool:?}"
+                    )));
+                }
+            }
+        }
+        check_limits(&manifest.limits)?;
         Ok(manifest)
+    }
+
+    /// Canonical UTF-8 JSON bytes of this manifest: every object's keys are sorted
+    /// lexicographically regardless of `serde_json` map ordering features.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_canonical_json(&self.raw, &mut out);
+        out
+    }
+
+    /// Computes the [`CallLimits`] for `entry`, honoring manifest-declared CPU/memory/timeout
+    /// limits clamped to host maxima.
+    pub fn limits_for(&self, entry: CallEntry) -> CallLimits {
+        let mut limits = CallLimits::default();
+        let cpu_ms = match entry {
+            CallEntry::Render | CallEntry::Badges => self.limits.render_cpu_ms,
+            CallEntry::Action => self.limits.action_cpu_ms,
+            CallEntry::Tool => self.limits.tool_cpu_ms,
+            CallEntry::Event => self.limits.event_cpu_ms,
+            CallEntry::Timer => self.limits.timer_cpu_ms,
+            CallEntry::Init => self.limits.init_cpu_ms,
+        };
+        if let Some(ms) = cpu_ms {
+            limits.fuel = ms.saturating_mul(CallLimits::FUEL_PER_CPU_MS);
+            if self.limits.timeout_ms.is_none() {
+                limits.timeout =
+                    Duration::from_millis(ms.saturating_mul(10)).max(Duration::from_millis(100));
+            }
+        }
+        if let Some(ms) = self.limits.timeout_ms {
+            limits.timeout = Duration::from_millis(ms);
+        }
+        if let Some(bytes) = self.limits.memory_bytes {
+            limits.memory_bytes = bytes;
+        } else if let Some(mb) = self.limits.memory_mb {
+            limits.memory_bytes =
+                usize::try_from(mb.saturating_mul(1 << 20)).unwrap_or(CallLimits::MAX_MEMORY_BYTES);
+        }
+        limits.clamped()
+    }
+
+    /// Checks the publish-time `import ⊆ permissions` invariant: every WIT interface imported by
+    /// the compiled component must be permitted by this manifest.
+    pub fn check_imports<I, S>(&self, imports: I) -> Result<(), PackageError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for import in imports {
+            let name = import.as_ref();
+            match name {
+                "tartan:ext/types@0.2.0"
+                | "tartan:ext/host@0.2.0"
+                | "tartan:ext/sql@0.2.0"
+                | "tartan:ext/kv@0.2.0"
+                | "tartan:ext/effects@0.2.0" => {}
+                "tartan:ext/calls@0.2.0" => {
+                    if !self.permissions.has_calls() {
+                        return Err(PackageError::Manifest(
+                            "component imports tartan:ext/calls@0.2.0 without declaring permissions.calls"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                other => {
+                    return Err(PackageError::Manifest(format!(
+                        "component imports interface {other:?} not permitted by manifest"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-/// Whether `id` is an extension id: 1 to 64 lowercase letters, digits, `.`, `-` and `_`.
-fn valid_id(id: &str) -> bool {
+fn check_limits(limits: &ManifestLimits) -> Result<(), PackageError> {
+    for (name, value) in [
+        ("render_cpu_ms", limits.render_cpu_ms),
+        ("action_cpu_ms", limits.action_cpu_ms),
+        ("tool_cpu_ms", limits.tool_cpu_ms),
+        ("event_cpu_ms", limits.event_cpu_ms),
+        ("timer_cpu_ms", limits.timer_cpu_ms),
+        ("init_cpu_ms", limits.init_cpu_ms),
+        ("memory_mb", limits.memory_mb),
+        ("timeout_ms", limits.timeout_ms),
+    ] {
+        if value == Some(0) {
+            return Err(PackageError::Manifest(format!(
+                "limits.{name} must be positive"
+            )));
+        }
+    }
+    if limits.memory_bytes == Some(0) {
+        return Err(PackageError::Manifest(
+            "limits.memory_bytes must be positive".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) {
+    match value {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {
+            let _ = serde_json::to_writer(&mut *out, value);
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push(b'{');
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+            for (index, (key, val)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                let _ = serde_json::to_writer(&mut *out, key);
+                out.push(b':');
+                write_canonical_json(val, out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// Whether `id` is an extension id: 1 to 64 lowercase letters, digits, `.`, `-` and `_`,
+/// with no leading/trailing `.` and no `..`.
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
         && id.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
         })
+}
+
+/// Whether `version` is a strict SemVer 2.0.0 version string (`MAJOR.MINOR.PATCH[-pre][+build]`).
+fn valid_semver(version: &str) -> bool {
+    if version.is_empty() || version.len() > 128 {
+        return false;
+    }
+    let (core_and_pre, build) = match version.split_once('+') {
+        Some((left, right)) => (left, Some(right)),
+        None => (version, None),
+    };
+    let (core, pre) = match core_and_pre.split_once('-') {
+        Some((left, right)) => (left, Some(right)),
+        None => (core_and_pre, None),
+    };
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if !valid_numeric_ident(major) || !valid_numeric_ident(minor) || !valid_numeric_ident(patch) {
+        return false;
+    }
+    if let Some(pre) = pre
+        && !pre.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (!ident.bytes().all(|b| b.is_ascii_digit()) || valid_numeric_ident(ident))
+        })
+    {
+        return false;
+    }
+    if let Some(build) = build
+        && !build.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return false;
+    }
+    true
+}
+
+fn valid_numeric_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
 }
 
 #[cfg(test)]
@@ -285,6 +568,14 @@ mod tests {
                 "fixture",
                 include_str!("../../../extensions/fixture/tartan.json"),
             ),
+            (
+                "reviews",
+                include_str!("../../../extensions/reviews/tartan.json"),
+            ),
+            (
+                "delivery",
+                include_str!("../../../extensions/delivery/tartan.json"),
+            ),
         ] {
             let parsed = Manifest::parse(manifest.as_bytes())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -300,9 +591,163 @@ mod tests {
         let other = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.1.0",
             "storage":{"scope":"repo"}}"#;
         assert!(Manifest::parse(other).is_err());
-        let escaping = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
-            "storage":{"scope":"repo","migrations":["../x.sql"]}}"#;
-        assert!(Manifest::parse(escaping).is_err());
+        for bad_path in [
+            "../x.sql",
+            "/abs.sql",
+            "",
+            "migrations\\0001.sql",
+            "migrations//0001.sql",
+            "./0001.sql",
+            "migrations/",
+        ] {
+            let m = serde_json::json!({
+                "id": "a", "name": "A", "version": "1.0.0", "api": "tartan:ext@0.2.0",
+                "storage": {"scope": "repo", "migrations": [bad_path]}
+            });
+            assert!(
+                Manifest::parse(&serde_json::to_vec(&m).expect("json")).is_err(),
+                "migration path {bad_path:?}"
+            );
+        }
+        let dup = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+            "storage":{"scope":"repo","migrations":["migrations/0001.sql","migrations/0001.sql"]}}"#;
+        assert!(Manifest::parse(dup).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_ids_and_semver_versions() {
+        for bad_id in ["", ".", "..", ".a", "a.", "a..b", "A", "a/b"] {
+            let m = serde_json::json!({
+                "id": bad_id, "name": "A", "version": "1.0.0", "api": "tartan:ext@0.2.0",
+                "storage": {"scope": "repo"}
+            });
+            assert!(
+                Manifest::parse(&serde_json::to_vec(&m).expect("json")).is_err(),
+                "id {bad_id:?}"
+            );
+        }
+        for bad_ver in [
+            "",
+            "1.0",
+            "v1.0.0",
+            "01.0.0",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0-01",
+            "../1.0.0",
+            "1.0.0/../../evil",
+        ] {
+            let m = serde_json::json!({
+                "id": "a.b", "name": "A", "version": bad_ver, "api": "tartan:ext@0.2.0",
+                "storage": {"scope": "repo"}
+            });
+            assert!(
+                Manifest::parse(&serde_json::to_vec(&m).expect("json")).is_err(),
+                "version {bad_ver:?}"
+            );
+        }
+        for good_ver in [
+            "0.1.0",
+            "1.2.3-alpha.1",
+            "1.2.3+build.45",
+            "1.0.0-rc.1+sha.abc",
+        ] {
+            let m = serde_json::json!({
+                "id": "a.b", "name": "A", "version": good_ver, "api": "tartan:ext@0.2.0",
+                "storage": {"scope": "repo"}
+            });
+            assert!(
+                Manifest::parse(&serde_json::to_vec(&m).expect("json")).is_ok(),
+                "version {good_ver:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_publish_time_imports_subset_of_permissions() {
+        let without_calls = Manifest::parse(
+            br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+                "storage":{"scope":"repo"},"permissions":{}}"#,
+        )
+        .expect("valid");
+        assert!(
+            without_calls
+                .check_imports(["tartan:ext/sql@0.2.0", "tartan:ext/host@0.2.0"])
+                .is_ok()
+        );
+        assert!(
+            without_calls
+                .check_imports(["tartan:ext/calls@0.2.0"])
+                .is_err()
+        );
+        assert!(
+            without_calls
+                .check_imports(["wasi:http/outgoing-handler@0.2.0"])
+                .is_err()
+        );
+
+        let with_calls = Manifest::parse(
+            br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+                "storage":{"scope":"repo"},"permissions":{"calls":{"b":["get"]}}}"#,
+        )
+        .expect("valid");
+        assert!(
+            with_calls
+                .check_imports(["tartan:ext/sql@0.2.0", "tartan:ext/calls@0.2.0"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn honors_manifest_limits_clamped_to_host_maxima() {
+        let m = Manifest::parse(
+            br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+                "storage":{"scope":"repo"},
+                "limits":{"render_cpu_ms":100,"tool_cpu_ms":200,"memory_mb":32}}"#,
+        )
+        .expect("valid");
+        let render = m.limits_for(CallEntry::Render);
+        assert_eq!(render.fuel, 100 * CallLimits::FUEL_PER_CPU_MS);
+        assert_eq!(render.memory_bytes, 32 << 20);
+        assert_eq!(render.timeout, Duration::from_millis(1000));
+
+        let tool = m.limits_for(CallEntry::Tool);
+        assert_eq!(tool.fuel, 200 * CallLimits::FUEL_PER_CPU_MS);
+
+        let excessive = Manifest::parse(
+            br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+                "storage":{"scope":"repo"},
+                "limits":{"render_cpu_ms":999999999,"memory_mb":4096,"timeout_ms":999999}}"#,
+        )
+        .expect("valid");
+        let clamped = excessive.limits_for(CallEntry::Render);
+        assert_eq!(clamped.fuel, CallLimits::MAX_FUEL);
+        assert_eq!(clamped.memory_bytes, CallLimits::MAX_MEMORY_BYTES);
+        assert_eq!(clamped.timeout, CallLimits::MAX_TIMEOUT);
+    }
+
+    #[test]
+    fn digest_hashes_canonical_manifest_bytes() {
+        let a = Manifest::parse(
+            br#"{"version":"1.0.0","id":"a","name":"A","api":"tartan:ext@0.2.0","storage":{"scope":"repo"}}"#,
+        )
+        .expect("a");
+        let b = Manifest::parse(
+            br#"{"id": "a", "name": "A", "version": "1.0.0", "api": "tartan:ext@0.2.0", "storage": {"scope": "repo"}}"#,
+        )
+        .expect("b");
+        assert_eq!(a.canonical_bytes(), b.canonical_bytes());
+        let pa = ExtensionPackage {
+            manifest: a,
+            component: b"\0asm".to_vec(),
+            migrations: Vec::new(),
+        };
+        let pb = ExtensionPackage {
+            manifest: b,
+            component: b"\0asm".to_vec(),
+            migrations: Vec::new(),
+        };
+        assert_eq!(pa.digest(), pb.digest());
     }
 
     #[test]

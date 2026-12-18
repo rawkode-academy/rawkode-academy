@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -10,11 +12,73 @@ use crate::bindings::{Extension, ExtensionPre, types};
 use crate::host_state::{CallKind, Effect, HostState};
 use crate::{ExtensionError, SqlBackend};
 
+/// Interval between WebAssembly epoch increments.
+const EPOCH_TICK: Duration = Duration::from_millis(10);
+
+/// Keeps the engine's epoch advancing while any runtime or compiled component exists.
+struct EpochTicker {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl EpochTicker {
+    fn start(engine: Engine) -> Result<Self> {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_stop = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("tartan-wasm-epoch".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_stop;
+                let mut stopped = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                while !*stopped {
+                    let (guard, _) = match cvar.wait_timeout(stopped, EPOCH_TICK) {
+                        Ok(result) => result,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    engine.increment_epoch();
+                }
+            })
+            .context("spawn wasm epoch ticker")?;
+        Ok(Self {
+            stop,
+            thread: Mutex::new(Some(handle)),
+        })
+    }
+}
+
+impl Drop for EpochTicker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        let mut stopped = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *stopped = true;
+        cvar.notify_all();
+        drop(stopped);
+        let handle = match self.thread.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Compiles extension components and runs their exports.
 #[derive(Clone)]
 pub struct ExtensionRuntime {
     engine: Engine,
     linker: Arc<Linker<HostState>>,
+    epoch_ticker: Arc<EpochTicker>,
 }
 
 /// A compiled component, ready to instantiate. Cloning is cheap.
@@ -22,10 +86,31 @@ pub struct ExtensionRuntime {
 pub struct ExtensionComponent {
     pre: ExtensionPre<HostState>,
     digest: String,
+    imports: Arc<BTreeSet<String>>,
+    _epoch_ticker: Arc<EpochTicker>,
+}
+
+/// Which extension export is being invoked, for selecting manifest-declared limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallEntry {
+    /// `init`.
+    Init,
+    /// `render`.
+    Render,
+    /// `badges`.
+    Badges,
+    /// `on-action`.
+    Action,
+    /// `call-tool`.
+    Tool,
+    /// `on-event`.
+    Event,
+    /// `on-timer`.
+    Timer,
 }
 
 /// The resources one call may use.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallLimits {
     /// Fuel, roughly one unit per WebAssembly instruction.
     pub fuel: u64,
@@ -35,12 +120,40 @@ pub struct CallLimits {
     pub timeout: Duration,
 }
 
+impl CallLimits {
+    /// Host ceiling on fuel per call.
+    pub const MAX_FUEL: u64 = 2_000_000_000;
+    /// Approximate fuel budget per millisecond of declared `*_cpu_ms`.
+    pub const FUEL_PER_CPU_MS: u64 = 200_000;
+    /// Host floor on linear memory per call (one WebAssembly page).
+    pub const MIN_MEMORY_BYTES: usize = 65_536;
+    /// Host ceiling on linear memory per call.
+    pub const MAX_MEMORY_BYTES: usize = 128 << 20;
+    /// Host ceiling on wall-clock duration per call.
+    pub const MAX_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Host ceiling on WebAssembly table elements per instance.
+    pub const MAX_TABLE_ELEMENTS: usize = 10_000;
+
+    /// Clamps `self` to the host's hard resource ceilings and non-zero minimums.
+    pub fn clamped(self) -> Self {
+        Self {
+            fuel: self.fuel.clamp(1, Self::MAX_FUEL),
+            memory_bytes: self
+                .memory_bytes
+                .clamp(Self::MIN_MEMORY_BYTES, Self::MAX_MEMORY_BYTES),
+            timeout: self
+                .timeout
+                .clamp(Duration::from_millis(1), Self::MAX_TIMEOUT),
+        }
+    }
+}
+
 impl Default for CallLimits {
     fn default() -> Self {
         Self {
-            fuel: 2_000_000_000,
-            memory_bytes: 128 << 20,
-            timeout: Duration::from_secs(10),
+            fuel: Self::MAX_FUEL,
+            memory_bytes: Self::MAX_MEMORY_BYTES,
+            timeout: Self::MAX_TIMEOUT,
         }
     }
 }
@@ -70,17 +183,20 @@ pub struct CallEnvironment {
 }
 
 impl ExtensionRuntime {
-    /// A runtime with fuel metering and asynchronous host calls.
+    /// A runtime with fuel metering, epoch interruption, and asynchronous host calls.
     pub fn new() -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.consume_fuel(true);
+        config.epoch_interruption(true);
         let engine = Engine::new(&config)?;
+        let epoch_ticker = Arc::new(EpochTicker::start(engine.clone())?);
         let mut linker = Linker::new(&engine);
         Extension::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)?;
         Ok(Self {
             engine,
             linker: Arc::new(linker),
+            epoch_ticker,
         })
     }
 
@@ -89,6 +205,11 @@ impl ExtensionRuntime {
         let component = Component::new(&self.engine, bytes)
             .map_err(anyhow::Error::from)
             .context("compile the component")?;
+        let imports: BTreeSet<String> = component
+            .component_type()
+            .imports(&self.engine)
+            .map(|(name, _)| name.to_owned())
+            .collect();
         let instance_pre = self
             .linker
             .instantiate_pre(&component)
@@ -97,6 +218,8 @@ impl ExtensionRuntime {
         Ok(ExtensionComponent {
             pre: ExtensionPre::new(instance_pre)?,
             digest: hex::encode(Sha256::digest(bytes)),
+            imports: Arc::new(imports),
+            _epoch_ticker: Arc::clone(&self.epoch_ticker),
         })
     }
 }
@@ -107,11 +230,21 @@ impl ExtensionComponent {
         &self.digest
     }
 
+    /// The component's top-level WIT import names (for the publish-time `import ⊆ permissions`
+    /// check).
+    pub fn imports(&self) -> &BTreeSet<String> {
+        &self.imports
+    }
+
     /// Calls `init`.
     pub async fn init(&self, env: CallEnvironment) -> Result<CallOutcome<()>> {
-        let timeout = env.limits.timeout;
-        let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
-        let result = with_timeout(timeout, extension.call_init(&mut store)).await?;
+        let timeout = env.limits.clamped().timeout;
+        let (store, result) = with_timeout(timeout, async {
+            let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
+            let result = extension.call_init(&mut store).await?;
+            Ok((store, result))
+        })
+        .await?;
         Ok(finish(store, result))
     }
 
@@ -148,11 +281,16 @@ impl ExtensionComponent {
         context: &types::SlotContext,
         kind: CallKind,
     ) -> Result<CallOutcome<String>> {
-        let timeout = env.limits.timeout;
-        let (mut store, extension) = self.instantiate(env, kind).await?;
+        let timeout = env.limits.clamped().timeout;
         let (name, args) = (name.to_owned(), args.to_owned());
-        let call = extension.call_call_tool(&mut store, &name, &args, context);
-        let result = with_timeout(timeout, call).await?;
+        let (store, result) = with_timeout(timeout, async {
+            let (mut store, extension) = self.instantiate(env, kind).await?;
+            let result = extension
+                .call_call_tool(&mut store, &name, &args, context)
+                .await?;
+            Ok((store, result))
+        })
+        .await?;
         Ok(finish(store, result))
     }
 
@@ -166,11 +304,16 @@ impl ExtensionComponent {
         context: &types::SlotContext,
         props: &str,
     ) -> Result<CallOutcome<String>> {
-        let timeout = env.limits.timeout;
-        let (mut store, extension) = self.instantiate(env, CallKind::ReadTool).await?;
+        let timeout = env.limits.clamped().timeout;
         let (renderer, props) = (renderer.to_owned(), props.to_owned());
-        let call = extension.call_render(&mut store, &renderer, context, &props);
-        let result = with_timeout(timeout, call).await?;
+        let (store, result) = with_timeout(timeout, async {
+            let (mut store, extension) = self.instantiate(env, CallKind::ReadTool).await?;
+            let result = extension
+                .call_render(&mut store, &renderer, context, &props)
+                .await?;
+            Ok((store, result))
+        })
+        .await?;
         Ok(finish(store, result))
     }
 
@@ -180,10 +323,13 @@ impl ExtensionComponent {
         env: CallEnvironment,
         context: &types::SlotContext,
     ) -> Result<CallOutcome<String>> {
-        let timeout = env.limits.timeout;
-        let (mut store, extension) = self.instantiate(env, CallKind::ReadTool).await?;
-        let call = extension.call_badges(&mut store, context);
-        let result = with_timeout(timeout, call).await?;
+        let timeout = env.limits.clamped().timeout;
+        let (store, result) = with_timeout(timeout, async {
+            let (mut store, extension) = self.instantiate(env, CallKind::ReadTool).await?;
+            let result = extension.call_badges(&mut store, context).await?;
+            Ok((store, result))
+        })
+        .await?;
         Ok(finish(store, result))
     }
 
@@ -195,11 +341,16 @@ impl ExtensionComponent {
         payload: &str,
         context: &types::SlotContext,
     ) -> Result<CallOutcome<String>> {
-        let timeout = env.limits.timeout;
-        let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
+        let timeout = env.limits.clamped().timeout;
         let (action, payload) = (action.to_owned(), payload.to_owned());
-        let call = extension.call_on_action(&mut store, &action, &payload, context);
-        let result = with_timeout(timeout, call).await?;
+        let (store, result) = with_timeout(timeout, async {
+            let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
+            let result = extension
+                .call_on_action(&mut store, &action, &payload, context)
+                .await?;
+            Ok((store, result))
+        })
+        .await?;
         Ok(finish(store, result))
     }
 
@@ -209,18 +360,26 @@ impl ExtensionComponent {
         env: CallEnvironment,
         event: &types::Event,
     ) -> Result<CallOutcome<()>> {
-        let timeout = env.limits.timeout;
-        let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
-        let result = with_timeout(timeout, extension.call_on_event(&mut store, event)).await?;
+        let timeout = env.limits.clamped().timeout;
+        let (store, result) = with_timeout(timeout, async {
+            let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
+            let result = extension.call_on_event(&mut store, event).await?;
+            Ok((store, result))
+        })
+        .await?;
         Ok(finish(store, result))
     }
 
     /// Calls `on-timer`.
     pub async fn on_timer(&self, env: CallEnvironment, key: &str) -> Result<CallOutcome<()>> {
-        let timeout = env.limits.timeout;
-        let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
+        let timeout = env.limits.clamped().timeout;
         let key = key.to_owned();
-        let result = with_timeout(timeout, extension.call_on_timer(&mut store, &key)).await?;
+        let (store, result) = with_timeout(timeout, async {
+            let (mut store, extension) = self.instantiate(env, CallKind::ReadWrite).await?;
+            let result = extension.call_on_timer(&mut store, &key).await?;
+            Ok((store, result))
+        })
+        .await?;
         Ok(finish(store, result))
     }
 
@@ -229,8 +388,10 @@ impl ExtensionComponent {
         env: CallEnvironment,
         kind: CallKind,
     ) -> Result<(Store<HostState>, Extension)> {
+        let clamped = env.limits.clamped();
         let limits = StoreLimitsBuilder::new()
-            .memory_size(env.limits.memory_bytes)
+            .memory_size(clamped.memory_bytes)
+            .table_elements(CallLimits::MAX_TABLE_ELEMENTS)
             .instances(16)
             .tables(16)
             .memories(4)
@@ -238,20 +399,20 @@ impl ExtensionComponent {
         let state = HostState::new(env.sql, env.config, kind, limits, env.label, env.caller);
         let mut store = Store::new(self.pre.engine(), state);
         store.limiter(|state| &mut state.limits);
-        store.set_fuel(env.limits.fuel)?;
-        // Yield to the executor regularly, so the call's timeout can fire.
+        store.set_fuel(clamped.fuel)?;
+        // Yield to the executor regularly on fuel and on wall-clock epochs so `with_timeout`
+        // can interrupt both instantiation and execution promptly.
         store.fuel_async_yield_interval(Some(100_000))?;
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_async_yield_and_update(1);
         let extension = self.pre.instantiate_async(&mut store).await?;
         Ok((store, extension))
     }
 }
 
-async fn with_timeout<T>(
-    timeout: Duration,
-    call: impl Future<Output = wasmtime::Result<T>>,
-) -> Result<T> {
+async fn with_timeout<T>(timeout: Duration, call: impl Future<Output = Result<T>>) -> Result<T> {
     match tokio::time::timeout(timeout, call).await {
-        Ok(result) => Ok(result?),
+        Ok(result) => result,
         Err(_) => anyhow::bail!("the extension call took longer than {timeout:?}"),
     }
 }
@@ -263,4 +424,40 @@ fn finish<T>(store: Store<HostState>, result: Result<T, ExtensionError>) -> Call
         Vec::new()
     };
     CallOutcome { result, effects }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{CallLimits, ExtensionRuntime};
+
+    #[test]
+    fn call_limits_clamp_to_host_bounds() {
+        let huge = CallLimits {
+            fuel: u64::MAX,
+            memory_bytes: usize::MAX,
+            timeout: Duration::from_secs(3600),
+        }
+        .clamped();
+        assert_eq!(huge.fuel, CallLimits::MAX_FUEL);
+        assert_eq!(huge.memory_bytes, CallLimits::MAX_MEMORY_BYTES);
+        assert_eq!(huge.timeout, CallLimits::MAX_TIMEOUT);
+
+        let zero = CallLimits {
+            fuel: 0,
+            memory_bytes: 0,
+            timeout: Duration::ZERO,
+        }
+        .clamped();
+        assert_eq!(zero.fuel, 1);
+        assert_eq!(zero.memory_bytes, CallLimits::MIN_MEMORY_BYTES);
+        assert_eq!(zero.timeout, Duration::from_millis(1));
+    }
+
+    #[test]
+    fn runtime_starts_and_stops_epoch_ticker_cleanly() {
+        let runtime = ExtensionRuntime::new().expect("runtime");
+        drop(runtime);
+    }
 }

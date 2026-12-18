@@ -33,12 +33,15 @@ pub use crate::contributions::{Contributes, Right, SLOT_CATALOGUE};
 pub use crate::host_state::{CallKind, Effect};
 pub use crate::migrations::apply_migrations;
 pub use crate::package::{
-    COMPONENT_FILE, ExtensionPackage, Manifest, PackageError, Storage, StorageScope, Subscription,
+    COMPONENT_FILE, ExtensionPackage, Manifest, ManifestLimits, PackageError, Permissions, Storage,
+    StorageScope, Subscription,
 };
 pub use crate::runtime::{
-    CallEnvironment, CallLimits, CallOutcome, ExtensionComponent, ExtensionRuntime,
+    CallEntry, CallEnvironment, CallLimits, CallOutcome, ExtensionComponent, ExtensionRuntime,
 };
-pub use crate::sql::{SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement};
+pub use crate::sql::{
+    SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement, validate_migration_script,
+};
 
 /// The extension API this host implements.
 pub const EXTENSION_API: &str = "tartan:ext@0.2.0";

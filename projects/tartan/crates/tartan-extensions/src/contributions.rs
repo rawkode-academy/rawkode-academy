@@ -468,9 +468,13 @@ impl Contributes {
         let tools = contributes.tools.clone();
         for action in &mut contributes.actions {
             if let Some(input) = &action.input {
-                action.input = Some(resolve_input(input, &tools).map_err(|error| {
+                let resolved = resolve_input(input, &tools).map_err(|error| {
                     format!("contributes.actions {}: input: {error}", action.id)
-                })?);
+                })?;
+                validate_schema(&resolved, 0).map_err(|error| {
+                    format!("contributes.actions {}: input: {error}", action.id)
+                })?;
+                action.input = Some(resolved);
             }
         }
         Ok(contributes)
@@ -491,17 +495,22 @@ impl Contributes {
             }
             Ok(())
         };
-        let mut routes = BTreeSet::new();
+        let mut seen_routes: Vec<&str> = Vec::new();
         for page in &self.pages {
             unique("pages", &page.id)?;
             check_route(&page.route)
                 .map_err(|error| format!("contributes.pages {}: route: {error}", page.id))?;
-            if !routes.insert(route_shape(&page.route)) {
+            if let Some(other) = seen_routes
+                .iter()
+                .copied()
+                .find(|existing| routes_conflict(existing, &page.route))
+            {
                 return Err(format!(
-                    "contributes.pages {}: route {:?} is another page's",
-                    page.id, page.route
+                    "contributes.pages {}: route {:?} overlaps with {:?}",
+                    page.id, page.route, other
                 ));
             }
+            seen_routes.push(&page.route);
             check_title(&page.title).map_err(|e| format!("contributes.pages {}: {e}", page.id))?;
             check_renderer(page.render.as_deref())
                 .map_err(|e| format!("contributes.pages {}: {e}", page.id))?;
@@ -612,6 +621,40 @@ impl Contributes {
                 )));
             }
         }
+        let mut tool_names = BTreeSet::new();
+        for (index, tool) in self.tools.iter().enumerate() {
+            let Some(obj) = tool.as_object() else {
+                return Err(format!(
+                    "contributes.tools[{index}]: expected a JSON object"
+                ));
+            };
+            let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                return Err(format!("contributes.tools[{index}]: missing string name"));
+            };
+            let at = |e: String| format!("contributes.tools {name}: {e}");
+            if !valid_contribution_id(name) {
+                return Err(at("a tool name matches [a-z0-9][a-z0-9_-]{0,63}".to_owned()));
+            }
+            if !tool_names.insert(name) {
+                return Err(at("declared twice".to_owned()));
+            }
+            if let Some(access) = obj.get("access") {
+                match access.as_str() {
+                    Some("read" | "participate" | "write") => {}
+                    _ => {
+                        return Err(at(format!(
+                            "access {access} must be \"read\", \"participate\" or \"write\""
+                        )));
+                    }
+                }
+            }
+            if let Some(input) = obj.get("input") {
+                validate_schema(input, 0).map_err(|e| at(format!("input: {e}")))?;
+            }
+            if let Some(output) = obj.get("output") {
+                validate_schema(output, 0).map_err(|e| at(format!("output: {e}")))?;
+            }
+        }
         Ok(())
     }
 
@@ -711,7 +754,7 @@ fn resolve_input(input: &Value, tools: &[Value]) -> Result<Value, String> {
         .ok_or_else(|| format!("$ref names tool {tool:?}, which declares no input"))
 }
 
-fn valid_contribution_id(id: &str) -> bool {
+pub(crate) fn valid_contribution_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 64
@@ -893,17 +936,55 @@ fn check_route(route: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A route with its parameter names erased, to find two pages answering the same paths.
-fn route_shape(route: &str) -> String {
-    segments(route)
-        .iter()
-        .map(|part| match part {
-            Segment::Literal(literal) => (*literal).to_owned(),
-            Segment::Param(_) => ":".to_owned(),
-            Segment::Optional(_) => ":?".to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+/// Expands a route into the concrete segment patterns it matches (two when the last segment
+/// is optional, otherwise one). `None` represents a parameter wildcard.
+fn route_patterns(route: &str) -> Vec<Vec<Option<&str>>> {
+    let parts = segments(route);
+    let mut base = Vec::with_capacity(parts.len());
+    let mut has_optional = false;
+    for part in parts {
+        match part {
+            Segment::Literal(literal) => base.push(Some(literal)),
+            Segment::Param(_) => base.push(None),
+            Segment::Optional(_) => has_optional = true,
+        }
+    }
+    if has_optional {
+        let mut with_param = base.clone();
+        with_param.push(None);
+        vec![base, with_param]
+    } else {
+        vec![base]
+    }
+}
+
+/// Whether two page routes can match the same path with equal literal specificity, making
+/// route dispatch ambiguous (e.g. `boards` vs `boards/:board?`, `""` vs `:board?`,
+/// `boards/:a` vs `boards/:b?`, or `a/:x` vs `:y/b`). A strictly more literal route such as
+/// `new` beside `:number` is allowed because literal segments take precedence when matching.
+fn routes_conflict(a: &str, b: &str) -> bool {
+    let left_patterns = route_patterns(a);
+    let right_patterns = route_patterns(b);
+    for left in &left_patterns {
+        for right in &right_patterns {
+            if left.len() != right.len() {
+                continue;
+            }
+            let overlaps = left
+                .iter()
+                .zip(right.iter())
+                .all(|(l, r)| l.is_none() || r.is_none() || l == r);
+            if !overlaps {
+                continue;
+            }
+            let left_literals = left.iter().filter(|seg| seg.is_some()).count();
+            let right_literals = right.iter().filter(|seg| seg.is_some()).count();
+            if left_literals == right_literals {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Matches `path` (below the extension's base, without leading `/`) against the route
@@ -934,10 +1015,145 @@ pub fn match_route(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
     (path.len() <= index).then_some(params)
 }
 
+/// Maximum compiled regex size (in bytes) for JSON Schema `pattern` validation.
+const SCHEMA_REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+fn is_known_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "object" | "array" | "string" | "boolean" | "null" | "number" | "integer"
+    )
+}
+
+fn compile_schema_pattern(pattern: &str) -> Result<regex::Regex, String> {
+    regex::RegexBuilder::new(pattern)
+        .size_limit(SCHEMA_REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|error| format!("invalid pattern {pattern:?}: {error}"))
+}
+
+/// Validates a JSON Schema object declared in a manifest (`tools[].input`, `tools[].output`,
+/// or `actions[].input`).
+fn validate_schema(schema: &Value, depth: usize) -> Result<(), String> {
+    if depth > 32 {
+        return Err("schema nested too deeply".to_owned());
+    }
+    let Some(obj) = schema.as_object() else {
+        return Err("a JSON Schema object".to_owned());
+    };
+    if let Some(types) = obj.get("type") {
+        match types {
+            Value::String(t) => {
+                if !is_known_type(t) {
+                    return Err(format!("unknown schema type {t:?}"));
+                }
+            }
+            Value::Array(ts) => {
+                if ts.is_empty() {
+                    return Err("schema type array must not be empty".to_owned());
+                }
+                for item in ts {
+                    let Some(t) = item.as_str() else {
+                        return Err("schema type entries must be strings".to_owned());
+                    };
+                    if !is_known_type(t) {
+                        return Err(format!("unknown schema type {t:?}"));
+                    }
+                }
+            }
+            _ => return Err("schema type must be a string or array of strings".to_owned()),
+        }
+    }
+    if let Some(pattern) = obj.get("pattern") {
+        let Some(pat) = pattern.as_str() else {
+            return Err("pattern must be a string".to_owned());
+        };
+        compile_schema_pattern(pat)?;
+    }
+    if let Some(options) = obj.get("enum") {
+        match options.as_array() {
+            Some(arr) if !arr.is_empty() => {}
+            _ => return Err("enum must be a non-empty array".to_owned()),
+        }
+    }
+    for (min_k, max_k) in [
+        ("minLength", "maxLength"),
+        ("minItems", "maxItems"),
+        ("minProperties", "maxProperties"),
+    ] {
+        let min_v = match obj.get(min_k) {
+            Some(v) => Some(
+                v.as_u64()
+                    .ok_or_else(|| format!("{min_k} must be a non-negative integer"))?,
+            ),
+            None => None,
+        };
+        let max_v = match obj.get(max_k) {
+            Some(v) => Some(
+                v.as_u64()
+                    .ok_or_else(|| format!("{max_k} must be a non-negative integer"))?,
+            ),
+            None => None,
+        };
+        if let (Some(min), Some(max)) = (min_v, max_v)
+            && min > max
+        {
+            return Err(format!("{min_k} ({min}) exceeds {max_k} ({max})"));
+        }
+    }
+    let min_num = match obj.get("minimum") {
+        Some(v) => Some(
+            v.as_f64()
+                .ok_or_else(|| "minimum must be a number".to_owned())?,
+        ),
+        None => None,
+    };
+    let max_num = match obj.get("maximum") {
+        Some(v) => Some(
+            v.as_f64()
+                .ok_or_else(|| "maximum must be a number".to_owned())?,
+        ),
+        None => None,
+    };
+    if let (Some(min), Some(max)) = (min_num, max_num)
+        && min > max
+    {
+        return Err(format!("minimum ({min}) exceeds maximum ({max})"));
+    }
+    if let Some(required) = obj.get("required") {
+        let Some(arr) = required.as_array() else {
+            return Err("required must be an array of strings".to_owned());
+        };
+        if !arr.iter().all(Value::is_string) {
+            return Err("required must be an array of strings".to_owned());
+        }
+    }
+    if let Some(properties) = obj.get("properties") {
+        let Some(map) = properties.as_object() else {
+            return Err("properties must be an object".to_owned());
+        };
+        for (key, prop) in map {
+            validate_schema(prop, depth + 1).map_err(|e| format!("properties.{key}: {e}"))?;
+        }
+    }
+    if let Some(additional) = obj.get("additionalProperties") {
+        match additional {
+            Value::Bool(_) => {}
+            Value::Object(_) => validate_schema(additional, depth + 1)
+                .map_err(|e| format!("additionalProperties: {e}"))?,
+            _ => return Err("additionalProperties must be a boolean or schema object".to_owned()),
+        }
+    }
+    if let Some(items) = obj.get("items") {
+        validate_schema(items, depth + 1).map_err(|e| format!("items: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Checks `payload` against the keywords of `schema` this host understands: `type`, `enum`,
-/// `const`, `required`, `properties`, `additionalProperties: false`, `items`, `minLength`,
-/// `maxLength`, `minimum` and `maximum`. Others are not checked (the extension checks its
-/// own input as well); the error names the first offending path.
+/// `const`, `required`, `properties`, `additionalProperties`, `minProperties`, `maxProperties`,
+/// `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `pattern`, `minimum` and `maximum`.
+/// Unknown `type` keywords are refused; the error names the first offending path.
 pub fn check_input(schema: &Value, payload: &Value) -> Result<(), String> {
     check_at(schema, payload, "payload", 0)
 }
@@ -952,10 +1168,27 @@ fn check_at(schema: &Value, value: &Value, at: &str, depth: usize) -> Result<(),
     if let Some(types) = schema.get("type") {
         let allowed: Vec<&str> = match types {
             Value::String(t) => vec![t.as_str()],
-            Value::Array(ts) => ts.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
+            Value::Array(ts) => {
+                if ts.is_empty() {
+                    return Err(format!("{at}: invalid empty schema type list"));
+                }
+                let mut out = Vec::with_capacity(ts.len());
+                for item in ts {
+                    let Some(t) = item.as_str() else {
+                        return Err(format!("{at}: invalid schema type entry"));
+                    };
+                    out.push(t);
+                }
+                out
+            }
+            _ => return Err(format!("{at}: invalid schema type")),
         };
-        if !allowed.is_empty() && !allowed.iter().any(|t| type_matches(t, value)) {
+        for t in &allowed {
+            if !is_known_type(t) {
+                return Err(format!("{at}: unknown schema type {t:?}"));
+            }
+        }
+        if !allowed.iter().any(|t| type_matches(t, value)) {
             return Err(format!("{at}: expected {}", allowed.join(" or ")));
         }
     }
@@ -985,6 +1218,12 @@ fn check_at(schema: &Value, value: &Value, at: &str, depth: usize) -> Result<(),
             {
                 return Err(format!("{at}: longer than {max}"));
             }
+            if let Some(pat) = schema.get("pattern").and_then(Value::as_str) {
+                let re = compile_schema_pattern(pat).map_err(|e| format!("{at}: {e}"))?;
+                if !re.is_match(text) {
+                    return Err(format!("{at}: does not match pattern {pat:?}"));
+                }
+            }
         }
         Value::Number(number) => {
             let number = number.as_f64().unwrap_or_default();
@@ -1000,6 +1239,17 @@ fn check_at(schema: &Value, value: &Value, at: &str, depth: usize) -> Result<(),
             }
         }
         Value::Object(map) => {
+            let count = map.len() as u64;
+            if let Some(min) = schema.get("minProperties").and_then(Value::as_u64)
+                && count < min
+            {
+                return Err(format!("{at}: fewer than {min} properties"));
+            }
+            if let Some(max) = schema.get("maxProperties").and_then(Value::as_u64)
+                && count > max
+            {
+                return Err(format!("{at}: more than {max} properties"));
+            }
             let properties = schema.get("properties").and_then(Value::as_object);
             for key in schema
                 .get("required")
@@ -1028,6 +1278,17 @@ fn check_at(schema: &Value, value: &Value, at: &str, depth: usize) -> Result<(),
             }
         }
         Value::Array(items) => {
+            let count = items.len() as u64;
+            if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
+                && count < min
+            {
+                return Err(format!("{at}: fewer than {min} items"));
+            }
+            if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
+                && count > max
+            {
+                return Err(format!("{at}: more than {max} items"));
+            }
             if let Some(item_schema) = schema.get("items") {
                 for (index, item) in items.iter().enumerate() {
                     check_at(item_schema, item, &format!("{at}[{index}]"), depth + 1)?;
@@ -1050,7 +1311,7 @@ fn type_matches(kind: &str, value: &Value) -> bool {
         "integer" => {
             value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|n| n.fract() == 0.0)
         }
-        _ => true,
+        _ => false,
     }
 }
 
@@ -1316,5 +1577,112 @@ mod tests {
             };
             assert!(Slot::parse(&name).is_ok(), "{name}");
         }
+    }
+
+    #[test]
+    fn check_input_enforces_pattern_items_properties_and_known_types() {
+        let schema = json!({
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 3,
+            "properties": {
+                "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+                "tags": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "string"}}
+            }
+        });
+        assert!(check_input(&schema, &json!({"sha": "a".repeat(40), "tags": ["one"]})).is_ok());
+        // Pattern mismatch
+        assert!(check_input(&schema, &json!({"sha": "not-a-sha"})).is_err());
+        // minItems / maxItems
+        assert!(check_input(&schema, &json!({"tags": []})).is_err());
+        assert!(check_input(&schema, &json!({"tags": ["a", "b", "c"]})).is_err());
+        // minProperties / maxProperties
+        assert!(check_input(&schema, &json!({})).is_err());
+        assert!(check_input(&schema, &json!({"a": 1, "b": 2, "c": 3, "d": 4})).is_err());
+        // Unknown type must be rejected, never silently accepted.
+        assert!(check_input(&json!({"type": "strng"}), &json!("hello")).is_err());
+        assert!(check_input(&json!({"type": ["string", "bogus"]}), &json!("hello")).is_err());
+    }
+
+    #[test]
+    fn validates_tools_and_overlapping_route_shapes() {
+        // Invalid tool name / access / schema
+        assert!(
+            Contributes::parse(Some(&with(
+                good(),
+                &["tools", "0", "name"],
+                json!("Bad Tool")
+            )))
+            .is_err()
+        );
+        assert!(
+            Contributes::parse(Some(&with(
+                good(),
+                &["tools", "0", "access"],
+                json!("admin")
+            )))
+            .is_err()
+        );
+        assert!(
+            Contributes::parse(Some(&with(
+                good(),
+                &["tools", "0", "input"],
+                json!({"type": "bogus"})
+            )))
+            .is_err()
+        );
+        assert!(
+            Contributes::parse(Some(&with(
+                good(),
+                &["tools", "0", "input"],
+                json!({"type": "string", "pattern": "[unclosed"})
+            )))
+            .is_err()
+        );
+        // Duplicate tool names
+        let dup_tools = json!({
+            "tools": [
+                {"name": "dup", "access": "read"},
+                {"name": "dup", "access": "write"}
+            ]
+        });
+        assert!(Contributes::parse(Some(&dup_tools)).is_err());
+
+        // Overlapping route shapes
+        for (r1, r2) in [
+            ("boards", "boards/:board?"),
+            ("", ":board?"),
+            ("boards/:a", "boards/:b?"),
+            (":a", ":b?"),
+            ("a/:x", ":y/b"),
+        ] {
+            let overlapping = json!({
+                "pages": [
+                    {"id": "p1", "route": r1, "title": "One"},
+                    {"id": "p2", "route": r2, "title": "Two"}
+                ],
+                "slots": [
+                    {"slot": "repo.tab", "id": "s1", "page": "p1"},
+                    {"slot": "repo.page", "id": "s2", "page": "p2"}
+                ]
+            });
+            assert!(
+                Contributes::parse(Some(&overlapping)).is_err(),
+                "{r1:?} vs {r2:?} should conflict"
+            );
+        }
+
+        // Literal route beside a single-parameter route is unambiguous (literal wins).
+        let literal_and_param = json!({
+            "pages": [
+                {"id": "new", "route": "new", "title": "New"},
+                {"id": "item", "route": ":number", "title": "Item"}
+            ],
+            "slots": [
+                {"slot": "repo.page", "id": "s1", "page": "new"},
+                {"slot": "repo.page", "id": "s2", "page": "item"}
+            ]
+        });
+        assert!(Contributes::parse(Some(&literal_and_param)).is_ok());
     }
 }
