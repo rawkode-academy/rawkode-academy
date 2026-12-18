@@ -43,7 +43,8 @@ pub fn cid_for_dag_cbor(block: &[u8]) -> Cid {
 pub fn cid_for(codec: u64, block: &[u8]) -> Cid {
     let digest = Sha256::digest(block);
     // A 32-byte digest always fits the 64-byte multihash.
-    let hash = Multihash::<64>::wrap(SHA2_256, &digest).unwrap_or_default();
+    let hash = Multihash::<64>::wrap(SHA2_256, &digest)
+        .expect("32-byte SHA-256 digest always fits 64-byte Multihash");
     Cid::new_v1(codec, hash)
 }
 

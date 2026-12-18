@@ -2,9 +2,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jacquard_common::CowStr;
+use jacquard_common::deps::bytes::Bytes;
+use jacquard_common::types::did::Did as JDid;
 use jacquard_common::types::tid::Tid as JTid;
 use jacquard_repo::BlockStore;
 use jacquard_repo::commit::SigningKey;
+use jacquard_repo::commit::proof::{RecordClaim, verify_proofs};
 
 use super::*;
 use crate::Mode;

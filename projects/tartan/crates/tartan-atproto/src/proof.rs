@@ -10,33 +10,27 @@
 //! 2. The root is a commit with `version` 3, the expected DID and a `rev` at most five minutes in
 //!    the future, signed by the DID's `#atproto` key. The signature is checked with atrium-crypto,
 //!    which refuses high-S (jacquard's `Commit::verify` with p256 0.13 accepts it).
-//! 3. The record's CID comes from the signed MST (`Mst::get`), and jacquard-repo's
-//!    `verify_proofs` must verify the same claim, for presence or, with `cid: None`, absence.
-//!    `verify_proofs` reads a missing MST block as "absent", so absence is accepted only when
-//!    `Mst::get` itself walked the whole path; a missing block makes the proof incomplete.
+//! 3. The record's CID comes from the signed MST (`Mst::get`), using only the verified blocks
+//!    from the CAR, for presence or absence. A missing MST block makes the proof incomplete
+//!    rather than falsely proving absence.
 //!
 //! The four outcomes stay distinct ([`ProofOutcome`]). The work runs in a spawned task, so a
 //! panic inside the CAR, MST or crypto code becomes an error rather than taking the caller down.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cid::Cid;
-use jacquard_common::CowStr;
-use jacquard_common::deps::bytes::Bytes;
 use jacquard_common::deps::smol_str::SmolStr;
-use jacquard_common::types::did::Did as JDid;
-use jacquard_repo::commit::proof::{RecordClaim, verify_proofs};
 use jacquard_repo::commit::{Commit, UnsignedCommit};
 use jacquard_repo::storage::MemoryBlockStore;
-use jacquard_repo::{Mst, RepoErrorKind};
+use jacquard_repo::{BlockStore as _, Mst, RepoErrorKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::did::Did;
-use crate::fetch::FetchClient;
+use crate::fetch::{AtprotoTransport, FetchClient};
 use crate::ipld::block_matches;
 use crate::keys::AtprotoKey;
 use crate::resolver::{Evidence, Resolved};
@@ -202,11 +196,11 @@ async fn prove(car: &[u8], record: &RecordRef, key: &AtprotoKey, now_ms: u64) ->
         rev: commit.rev.as_str().to_owned(),
     };
 
-    // 5.4: the record's CID from the signed MST, then verify_proofs with that claim.
-    let blocks: BTreeMap<Cid, Bytes> = parsed.blocks.clone();
-    let store = Arc::new(MemoryBlockStore::new_from_blocks(blocks));
+    // 5.4: walk the signed MST using only the verified blocks from this CAR (no second CAR parse
+    // or signature verification).
+    let store = Arc::new(MemoryBlockStore::new_from_blocks(parsed.blocks));
     let path = format!("{}/{}", record.collection, record.rkey);
-    let found = match Mst::load(store, commit.data, None).get(&path).await {
+    let found = match Mst::load(store.clone(), commit.data, None).get(&path).await {
         Ok(found) => found,
         Err(error) if matches!(error.kind(), RepoErrorKind::NotFound) => {
             return ProofOutcome::Incomplete(format!(
@@ -215,29 +209,17 @@ async fn prove(car: &[u8], record: &RecordRef, key: &AtprotoKey, now_ms: u64) ->
         }
         Err(error) => return invalid(MstFailure(error.to_string())),
     };
-    let claim = RecordClaim {
-        collection: CowStr::Owned(SmolStr::from(record.collection.as_str())),
-        rkey: CowStr::Owned(SmolStr::from(record.rkey.as_str())),
-        cid: found,
-    };
-    let Ok(did) = JDid::<SmolStr>::new_owned(record.did.as_str()) else {
-        return invalid(CommitFailure("the DID is not valid for jacquard".into()));
-    };
-    match verify_proofs(car, vec![claim.clone()], &did, &key.to_jacquard()).await {
-        Ok(output) if output.verified.contains(&claim) => {}
-        Ok(_) => return invalid(MstFailure("the claim is not verified".into())),
-        Err(error) => return invalid(MstFailure(error.to_string())),
-    }
 
     match found {
         None => ProofOutcome::Absent { commit: proved },
-        Some(record_cid) => match parsed.blocks.get(&record_cid) {
-            Some(block) => ProofOutcome::Present {
+        Some(record_cid) => match store.get(&record_cid).await {
+            Ok(Some(block)) => ProofOutcome::Present {
                 record_cid,
                 record: block.to_vec(),
                 commit: proved,
             },
-            None => ProofOutcome::Incomplete("the CAR does not hold the record block".into()),
+            Ok(None) => ProofOutcome::Incomplete("the CAR does not hold the record block".into()),
+            Err(error) => invalid(MstFailure(error.to_string())),
         },
     }
 }
@@ -261,6 +243,15 @@ pub enum RecordAnswer {
 
 /// Fetches the proof of `record` from `pds` (at most [`MAX_CAR_BYTES`]).
 pub async fn fetch_record(fetch: &FetchClient, pds: &str, record: &RecordRef) -> RecordAnswer {
+    fetch_record_with(fetch, pds, record).await
+}
+
+/// Fetches the proof of `record` from `pds` over any [`AtprotoTransport`].
+pub async fn fetch_record_with<T: AtprotoTransport>(
+    fetch: &T,
+    pds: &str,
+    record: &RecordRef,
+) -> RecordAnswer {
     let Ok(mut url) = reqwest::Url::parse(&format!("{pds}/xrpc/com.atproto.sync.getRecord")) else {
         return RecordAnswer::Failed(format!("invalid PDS endpoint {pds}"));
     };
@@ -505,9 +496,15 @@ impl ProofBundle {
         }
     }
 
+    /// Encodes the bundle as JSON bytes, returning any serialization error.
+    pub fn try_to_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+
     /// The bundle's JSON bytes, as stored.
     pub fn to_json(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_default()
+        self.try_to_json()
+            .expect("ProofBundle JSON encoding is infallible")
     }
 
     /// The hex SHA-256 of [`Self::to_json`], which addresses the stored bundle.
