@@ -8,14 +8,84 @@ use tartan_attempt_bootstrap::BootstrapEnvelope;
 
 /// Label marking every compute instance created and owned by Tartan.
 pub const LABEL_MANAGED: &str = "tartan.managed";
-/// Label identifying the Tartan forge id that owns the instance.
-pub const LABEL_FORGE_ID: &str = "tartan.forge_id";
+/// Label identifying the Tartan forge id that owns the instance. Namespace label names match
+/// `^[a-z]([a-z0-9-.]*[a-z0-9])?$`, so no underscores.
+pub const LABEL_FORGE_ID: &str = "tartan.forge-id";
 /// Label identifying the immutable repository actor id.
-pub const LABEL_REPO_ID: &str = "tartan.repo_id";
+pub const LABEL_REPO_ID: &str = "tartan.repo-id";
 /// Label identifying the CI run id.
-pub const LABEL_RUN_ID: &str = "tartan.run_id";
+pub const LABEL_RUN_ID: &str = "tartan.run-id";
 /// Label identifying the CI attempt id (used for idempotent `find_by_attempt` recovery).
-pub const LABEL_ATTEMPT_ID: &str = "tartan.attempt_id";
+pub const LABEL_ATTEMPT_ID: &str = "tartan.attempt-id";
+
+/// `documented_purpose` of every instance Tartan creates.
+pub const DOCUMENTED_PURPOSE: &str = "Tartan CI attempt";
+
+/// Labels (`namespace.stdlib.Label`) travel as a list of `{name, value}`; Tartan keeps them as a
+/// map. Reading also accepts a map, for older fakes.
+pub mod label_list {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Label {
+        name: String,
+        #[serde(default)]
+        value: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Labels {
+        List(Vec<Label>),
+        Map(BTreeMap<String, String>),
+    }
+
+    /// Writes `labels` as `[{name, value}]`.
+    pub fn serialize<S: Serializer>(
+        labels: &BTreeMap<String, String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        labels
+            .iter()
+            .map(|(name, value)| Label {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    /// Reads `[{name, value}]` (or a map) into a map.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, String>, D::Error> {
+        Ok(match Option::<Labels>::deserialize(deserializer)? {
+            None => BTreeMap::new(),
+            Some(Labels::Map(map)) => map,
+            Some(Labels::List(list)) => list.into_iter().map(|l| (l.name, l.value)).collect(),
+        })
+    }
+}
+
+/// Proto3 `bytes` fields travel as base64 in JSON; this reads them as UTF-8 text (lossily).
+mod bytes_text {
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(text))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw.trim())
+            .map_err(serde::de::Error::custom)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
 
 /// Connect/JSON RPC path for `ComputeService/CreateInstance`.
 pub const RPC_CREATE_INSTANCE: &str =
@@ -64,9 +134,12 @@ impl Default for InstanceShape {
 pub struct CreateInstancePayload {
     /// Requested VM shape.
     pub shape: InstanceShape,
+    /// What the instance is for, shown in Namespace's dashboard.
+    pub documented_purpose: String,
     /// Cloud-enforced hard TTL deadline (RFC3339).
     pub deadline: String,
     /// Key-value labels attached to the instance.
+    #[serde(with = "label_list")]
     pub labels: BTreeMap<String, String>,
     /// Outbound egress policy (`BLOCK` by default with explicit `ALLOW` rules).
     pub network_policy: NetworkPolicyPayload,
@@ -90,13 +163,20 @@ pub struct EgressPolicyPayload {
     pub rules: Vec<EgressRulePayload>,
 }
 
-/// Single egress allow rule.
+/// Single egress rule (`EgressPolicySpec.Rule`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressRulePayload {
-    /// Rule action (`"ALLOW"`).
-    pub action: String,
-    /// Allowed domain or `host:port` target.
-    pub target: String,
+    /// Rule operation (`"ALLOW"`).
+    pub op: String,
+    /// The domains the rule applies to.
+    pub matcher: EgressMatcherPayload,
+}
+
+/// Domains an egress rule matches (exact names, no ports).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressMatcherPayload {
+    /// Exact domain names.
+    pub match_domains: Vec<String>,
 }
 
 /// Ephemeral container definition inside `CreateInstancePayload`.
@@ -106,8 +186,8 @@ pub struct ContainerSpecPayload {
     pub name: String,
     /// Digest-pinned image reference (`@sha256:...`).
     pub image_ref: String,
-    /// Container command override, if any.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Container entrypoint override, if any.
+    #[serde(rename = "entrypoint", default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// Non-secret container arguments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -115,6 +195,7 @@ pub struct ContainerSpecPayload {
     /// Explicitly empty volume list (no writable shared cache volumes).
     pub volumes: Vec<String>,
     /// Explicitly empty environment map (no Namespace/OIDC/Tartan tokens or secrets).
+    #[serde(rename = "environment")]
     pub env: BTreeMap<String, String>,
 }
 
@@ -134,7 +215,7 @@ pub struct InstanceMetadata {
     #[serde(default)]
     pub status: Option<String>,
     /// Attached labels.
-    #[serde(default)]
+    #[serde(default, with = "label_list")]
     pub labels: BTreeMap<String, String>,
     /// Optional structured bootstrap envelope returned directly by the container runtime.
     #[serde(alias = "bootstrapEnvelope", default)]
@@ -169,7 +250,7 @@ pub struct InstanceResponse {
     #[serde(default)]
     pub deadline: Option<String>,
     /// Flat `labels` fallback.
-    #[serde(default)]
+    #[serde(default, with = "label_list")]
     pub labels: BTreeMap<String, String>,
     /// Flat `bootstrap_envelope` fallback.
     #[serde(alias = "bootstrapEnvelope", default)]
@@ -208,8 +289,36 @@ impl InstanceResponse {
 /// Request payload for `ComputeService/ListInstances`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListInstancesPayload {
-    /// Label equality filters (`tartan.managed`, `tartan.forge_id`, optional `tartan.attempt_id`).
-    pub label_filter: BTreeMap<String, String>,
+    /// Label filters (`tartan.managed`, `tartan.forge-id`, optional `tartan.attempt-id`).
+    pub label_filter: Vec<LabelFilterEntry>,
+}
+
+/// One `namespace.stdlib.LabelFilterEntry`. Namespace ignores an entry without `op`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelFilterEntry {
+    /// Label name.
+    pub name: String,
+    /// Label value.
+    #[serde(default)]
+    pub value: String,
+    /// `EQUAL`, `NOT_EQUAL` or `EXIST`.
+    pub op: String,
+}
+
+impl ListInstancesPayload {
+    /// Filters for instances whose labels equal every pair of `labels`.
+    pub fn equal(labels: &[(&str, &str)]) -> Self {
+        Self {
+            label_filter: labels
+                .iter()
+                .map(|(name, value)| LabelFilterEntry {
+                    name: (*name).to_owned(),
+                    value: (*value).to_owned(),
+                    op: "EQUAL".to_owned(),
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Response payload for `ComputeService/ListInstances`.
@@ -235,6 +344,13 @@ pub struct RunCommandSyncPayload {
     /// Target container name inside the instance.
     pub target_container_name: String,
     /// Command executable + arguments.
+    pub command: CommandPayload,
+}
+
+/// `namespace.cloud.compute.v1beta.Command`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandPayload {
+    /// Executable and arguments.
     pub command: Vec<String>,
 }
 
@@ -244,11 +360,12 @@ pub struct RunCommandSyncResponse {
     /// Command exit code.
     #[serde(alias = "exitCode", default)]
     pub exit_code: i32,
-    /// Captured command stdout (contains single-line JSON [`BootstrapEnvelope`]).
-    #[serde(default)]
+    /// Captured command stdout (contains single-line JSON [`BootstrapEnvelope`]); base64 on the
+    /// wire (proto `bytes`).
+    #[serde(default, with = "bytes_text")]
     pub stdout: String,
-    /// Captured command stderr.
-    #[serde(default)]
+    /// Captured command stderr; base64 on the wire.
+    #[serde(default, with = "bytes_text")]
     pub stderr: String,
 }
 

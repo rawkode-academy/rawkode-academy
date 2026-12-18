@@ -26,13 +26,13 @@ use tokio::task::JoinHandle;
 
 use crate::auth::NamespaceAuth;
 use crate::wire::{
-    ConnectErrorBody, ContainerSpecPayload, CreateInstancePayload, EgressPolicyPayload,
-    EgressRulePayload, InstanceIdPayload, InstanceMetadata, InstanceResponse, InstanceShape,
-    LABEL_ATTEMPT_ID, LABEL_FORGE_ID, LABEL_MANAGED, LABEL_REPO_ID, LABEL_RUN_ID,
-    ListInstancesPayload, ListInstancesResponse, NetworkPolicyPayload, RPC_CREATE_INSTANCE,
-    RPC_DESCRIBE_INSTANCE, RPC_DESTROY_INSTANCE, RPC_LIST_INSTANCES, RPC_RUN_COMMAND_SYNC,
-    RPC_WAIT_INSTANCE_SYNC, RunCommandSyncPayload, RunCommandSyncResponse, format_rfc3339_ms,
-    parse_rfc3339_ms,
+    CommandPayload, ConnectErrorBody, ContainerSpecPayload, CreateInstancePayload,
+    DOCUMENTED_PURPOSE, EgressMatcherPayload, EgressPolicyPayload, EgressRulePayload,
+    InstanceIdPayload, InstanceMetadata, InstanceResponse, InstanceShape, LABEL_ATTEMPT_ID,
+    LABEL_FORGE_ID, LABEL_MANAGED, LABEL_REPO_ID, LABEL_RUN_ID, ListInstancesPayload,
+    ListInstancesResponse, NetworkPolicyPayload, RPC_CREATE_INSTANCE, RPC_DESCRIBE_INSTANCE,
+    RPC_DESTROY_INSTANCE, RPC_LIST_INSTANCES, RPC_RUN_COMMAND_SYNC, RPC_WAIT_INSTANCE_SYNC,
+    RunCommandSyncPayload, RunCommandSyncResponse, format_rfc3339_ms, parse_rfc3339_ms,
 };
 
 /// Container name inside the ephemeral Namespace VM.
@@ -225,9 +225,18 @@ impl NamespaceRunnerBackend {
                 rules: self
                     .egress_allowlist
                     .iter()
-                    .map(|domain| EgressRulePayload {
-                        action: "ALLOW".to_owned(),
-                        target: domain.clone(),
+                    .map(|target| EgressRulePayload {
+                        op: "ALLOW".to_owned(),
+                        // Namespace matches exact domain names; the allowlist may carry a port.
+                        matcher: EgressMatcherPayload {
+                            match_domains: vec![
+                                target
+                                    .rsplit_once(':')
+                                    .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+                                    .map_or(target.as_str(), |(host, _)| host)
+                                    .to_owned(),
+                            ],
+                        },
                     })
                     .collect(),
             },
@@ -357,7 +366,7 @@ impl NamespaceRunnerBackend {
                     let run_payload = RunCommandSyncPayload {
                         instance_id: instance_id.clone(),
                         target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
-                        command,
+                        command: CommandPayload { command },
                     };
                     Self::call_rpc::<_, RunCommandSyncResponse>(
                         &client,
@@ -433,6 +442,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
         let standby_secs = req.deadline_secs.saturating_add(60);
         let payload = CreateInstancePayload {
             shape: self.options.shape.clone(),
+            documented_purpose: DOCUMENTED_PURPOSE.to_owned(),
             deadline: deadline_rfc3339,
             labels,
             network_policy: self.build_network_policy(),
@@ -498,17 +508,18 @@ impl RunnerBackend for NamespaceRunnerBackend {
         &self,
         attempt_id: &str,
     ) -> Result<Option<InstanceHandle>, BackendError> {
-        let mut label_filter = BTreeMap::new();
-        label_filter.insert(LABEL_MANAGED.to_owned(), "true".to_owned());
-        label_filter.insert(LABEL_FORGE_ID.to_owned(), self.forge_id.clone());
-        label_filter.insert(LABEL_ATTEMPT_ID.to_owned(), attempt_id.to_owned());
+        let filter = ListInstancesPayload::equal(&[
+            (LABEL_MANAGED, "true"),
+            (LABEL_FORGE_ID, &self.forge_id),
+            (LABEL_ATTEMPT_ID, attempt_id),
+        ]);
 
         let resp: ListInstancesResponse = Self::call_rpc(
             &self.control_client,
             &self.region_endpoint,
             &self.auth,
             RPC_LIST_INSTANCES,
-            &ListInstancesPayload { label_filter },
+            &filter,
         )
         .await?;
 
@@ -728,16 +739,17 @@ impl RunnerBackend for NamespaceRunnerBackend {
     }
 
     async fn list_managed(&self) -> Result<Vec<InstanceHandle>, BackendError> {
-        let mut label_filter = BTreeMap::new();
-        label_filter.insert(LABEL_MANAGED.to_owned(), "true".to_owned());
-        label_filter.insert(LABEL_FORGE_ID.to_owned(), self.forge_id.clone());
+        let filter = ListInstancesPayload::equal(&[
+            (LABEL_MANAGED, "true"),
+            (LABEL_FORGE_ID, &self.forge_id),
+        ]);
 
         let resp: ListInstancesResponse = Self::call_rpc(
             &self.control_client,
             &self.region_endpoint,
             &self.auth,
             RPC_LIST_INSTANCES,
-            &ListInstancesPayload { label_filter },
+            &filter,
         )
         .await?;
 

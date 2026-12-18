@@ -404,8 +404,7 @@ async fn handle_create_instance(
         .expect("ts")
         .to_rfc3339();
     let deadline = body["deadline"].as_str().unwrap_or(&created_at).to_owned();
-    let labels: BTreeMap<String, String> =
-        serde_json::from_value(body["labels"].clone()).unwrap_or_default();
+    let labels = labels_from_wire(&body["labels"]);
 
     let ambiguous = matches!(behavior, MockRunBehavior::AmbiguousCreatePass);
     let stored_behavior = if ambiguous {
@@ -444,7 +443,7 @@ async fn handle_create_instance(
                 "status": "RUNNING",
                 "created_at": created_at,
                 "deadline": deadline,
-                "labels": labels,
+                "labels": labels_to_wire(&labels),
             }
         })),
     )
@@ -490,7 +489,7 @@ async fn handle_describe_instance(
                 "status": status,
                 "created_at": inst.created_at,
                 "deadline": inst.deadline,
-                "labels": inst.labels,
+                "labels": labels_to_wire(&inst.labels),
             }
         })),
     )
@@ -504,8 +503,18 @@ async fn handle_list_instances(
     if let Err(resp) = st.check_bearer(&headers).await {
         return resp;
     }
-    let filters: BTreeMap<String, String> =
-        serde_json::from_value(body["label_filter"].clone()).unwrap_or_default();
+    let filters: Vec<(String, String)> = body["label_filter"]
+        .as_array()
+        .expect("label_filter is a list of {name, value, op}")
+        .iter()
+        .map(|f| {
+            assert_eq!(f["op"], "EQUAL", "only EQUAL filters are used");
+            (
+                f["name"].as_str().expect("name").to_owned(),
+                f["value"].as_str().expect("value").to_owned(),
+            )
+        })
+        .collect();
     let guard = st.instances.lock().await;
     let matching: Vec<Value> = guard
         .values()
@@ -517,7 +526,7 @@ async fn handle_list_instances(
                 "status": inst.status,
                 "created_at": inst.created_at,
                 "deadline": inst.deadline,
-                "labels": inst.labels,
+                "labels": labels_to_wire(&inst.labels),
             })
         })
         .collect();
@@ -561,7 +570,8 @@ async fn handle_run_command(
         return resp;
     }
     let id = body["instance_id"].as_str().unwrap_or_default();
-    let cmd: Vec<String> = serde_json::from_value(body["command"].clone()).unwrap_or_default();
+    let cmd: Vec<String> =
+        serde_json::from_value(body["command"]["command"].clone()).expect("command.command");
 
     // Parse `--spec-b64` from the bootstrap invocation args so our mock builds exact matching reports.
     let spec: BootstrapLaunchSpec = cmd
@@ -704,7 +714,7 @@ async fn handle_run_command(
         StatusCode::OK,
         Json(json!({
             "exit_code": envelope.exit_code,
-            "stdout": serde_json::to_string(&envelope).expect("json"),
+            "stdout": STANDARD.encode(serde_json::to_string(&envelope).expect("json")),
             "stderr": ""
         })),
     )
@@ -1203,4 +1213,27 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
     assert!(checks.iter().all(|c| c.advisory));
 
     actors.shutdown().await;
+}
+
+/// Namespace sends labels as a list of `{name, value}` messages, never a map.
+fn labels_from_wire(v: &Value) -> BTreeMap<String, String> {
+    v.as_array()
+        .expect("labels are a list of {name, value}")
+        .iter()
+        .map(|l| {
+            (
+                l["name"].as_str().expect("label name").to_owned(),
+                l["value"].as_str().expect("label value").to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn labels_to_wire(labels: &BTreeMap<String, String>) -> Value {
+    Value::Array(
+        labels
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect(),
+    )
 }
