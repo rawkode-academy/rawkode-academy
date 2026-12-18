@@ -71,13 +71,8 @@ extensions: "adr.tartan.rawkode.academy": {
 }
 
 // Cuenv Build shows every CI run of this repository's Tartan pipelines: queued, running,
-// failed and passed, with each attempt and why it failed. Installed on every cuenv project
-// too, so each project has Builds of its own; the repository's tab shows them all.
-let build = extensions."cuenv-build.tartan.rawkode.academy"
-
+// failed and passed, with each attempt and why it failed.
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.1.0"
 	settings: {}
 }
-
-projects: extensions: "cuenv-build.tartan.rawkode.academy": build
