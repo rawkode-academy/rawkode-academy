@@ -42,3 +42,29 @@ auth: oidc: "rawkode-academy": {
 owners: ["rawkode-academy:sub:HmYDQjc3JVFo7visJIL5FneGFzNAJjDT"]
 readers:      "signed_in"
 participants: "signed_in"
+
+// Native CI on Namespace Compute (docs/ci.mdx). Tartan signs in to Namespace with its Fly
+// workload identity; the trust relationship admits the audience "federation.namespaceapis.com".
+// Runner VMs block egress except for the forge itself.
+ci: {
+	max_concurrent:        1
+	default_deadline_secs: 1800
+	allowed_repos: ["rawkode-academy/*"]
+	// projects/tartan/container/ci-pilot/Dockerfile, built with `nsc build` on 2026-12-18.
+	runner_image: "nscr.io/dbjdlqg1sjeoq/tartan-ci-pilot:2026-12-18@sha256:0b0c30f6fa692b34df40a32c8d5b956bdcda38ac8d6a8a6535757aedd85f77d1"
+	cuenv_pin:    "0.92.0"
+	backend: namespace: {
+		region_endpoint: "https://eu.compute.namespaceapis.com"
+		iam_endpoint:    "https://iam.namespaceapis.com"
+		tenant_id:       "dbjdlqg1sjeoq"
+		egress_allowlist: ["code.rawkode.academy:443"]
+		auth: {
+			kind:     "oidc"
+			audience: "federation.namespaceapis.com"
+			provider: {
+				kind:   "fly"
+				socket: "/.fly/api"
+			}
+		}
+	}
+}
