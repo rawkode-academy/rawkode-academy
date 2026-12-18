@@ -381,10 +381,11 @@ fn body_limit(method: &Method, resource: &Resource) -> Option<usize> {
             Method::POST => Some(JSON_MUTATION_BODY_MAX),
             _ => None,
         },
-        Resource::Recheck(_) | Resource::CiRerun(_) => (*method == Method::POST).then_some(0),
-        Resource::MoveIssue(_) | Resource::CiDispatch | Resource::CiCancel(_) => {
-            (*method == Method::POST).then_some(JSON_MUTATION_BODY_MAX)
-        }
+        Resource::Recheck(_)
+        | Resource::CiRerun(_)
+        | Resource::MoveIssue(_)
+        | Resource::CiDispatch
+        | Resource::CiCancel(_) => (*method == Method::POST).then_some(JSON_MUTATION_BODY_MAX),
         Resource::ExtensionCall { .. } => {
             (*method == Method::POST).then_some(EXTENSION_CALL_BODY_MAX)
         }
@@ -1334,6 +1335,22 @@ mod tests {
         );
         assert_eq!(body_limit(&Method::GET, &Resource::Mirrors), Some(0));
         assert_eq!(body_limit(&Method::POST, &Resource::Mirrors), None);
+        assert_eq!(
+            body_limit(&Method::POST, &Resource::Recheck("abc".into())),
+            Some(JSON_MUTATION_BODY_MAX)
+        );
+        assert_eq!(
+            body_limit(&Method::GET, &Resource::Recheck("abc".into())),
+            None
+        );
+        assert_eq!(
+            body_limit(&Method::POST, &Resource::CiRerun("run_1".into())),
+            Some(JSON_MUTATION_BODY_MAX)
+        );
+        assert_eq!(
+            body_limit(&Method::GET, &Resource::CiRerun("run_1".into())),
+            None
+        );
     }
 
     #[test]
