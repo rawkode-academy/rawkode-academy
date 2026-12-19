@@ -32,7 +32,9 @@ var constraints = attributes{
 	"cp01_id": "^" + uuid + "$", "cp02_id": "^" + uuid + "$", "cp03_id": "^" + uuid + "$",
 	"gateway_ip": "^[0-9.]+$", "host_key": "^SHA256:[a-zA-Z0-9+/]{43}$",
 	"name": "^production-control-plane-0[123]$", "zone": "^fr-par-1$", "project_id": "^6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436$",
-	"offer_id": "^" + uuid + "$", "option_id": "^(included|" + uuid + ")$", "network_id": "^" + uuid + "$", "ipam_id": "^" + uuid + "$",
+	"offer_id": "^" + uuid + "$", "option_id": "^" + uuid + "$",
+	"option_mode": "^(paid|included)$", "commitment": "^one_month$",
+	"monthly_cents": "^[1-9][0-9]{0,7}$", "setup_cents": "^(0|[1-9][0-9]{0,7})$", "network_id": "^" + uuid + "$", "ipam_id": "^" + uuid + "$",
 	"cluster_ca": digest, "revision": digest, "image_sha256": digest,
 	"slot": "^cp0[123]$", "server_id": "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
 	"write_approval": "^install-[0-9a-f-]{36}-[A-Za-z0-9._-]+$",
@@ -152,7 +154,7 @@ func (r resource) invoke(ctx context.Context, a attributes, op string) string {
 	} else if r.kind != "order" {
 		allow = append(allow, "TALOS_SECRETS_YAML")
 	}
-	if a["slot"] != "" || r.kind == "disks" {
+	if a["slot"] != "" || r.kind == "disks" || r.kind == "preflight" {
 		allow = append(allow, "SCW_ACCESS_KEY", "SCW_SECRET_KEY", "SCW_DEFAULT_ORGANIZATION_ID", "SCW_DEFAULT_PROJECT_ID")
 	}
 	if op == "apply" && r.kind == "platform" {

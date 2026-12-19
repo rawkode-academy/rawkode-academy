@@ -1,7 +1,7 @@
 package cloud
 
-// The inventory describes the intended cluster. A slot becomes billable only
-// after it is explicitly listed in infrastructure/rawkode-cloud/orders.cue.
+// This inventory describes the intended cluster. The separate site approval
+// selects the combined production graph and the three billable orders.
 production: {
 	name:    "production"
 	project: "6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436"

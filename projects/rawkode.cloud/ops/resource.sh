@@ -65,6 +65,7 @@ case $kind in
     [[ $(kubectl version --client -o json | jq -r .clientVersion.gitVersion) == v1.36.0 ]]
     [[ $(helm version --template '{{.Version}}') == v3.19.0 && $(flux --version) == "flux version 2.10.2" ]]
     source ops/edge.sh
+    bash ops/fleet.sh
     edge_preflight
     case $action in
       preflight) status absent ;;

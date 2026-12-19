@@ -14,7 +14,7 @@ import (
 // The stock provider can retry a paid create after losing its reply. Own the
 // create boundary and hold a durable claim across failure and state loss.
 func orderResource() *schema.Resource {
-	r := resource{kind: "order", fields: []string{"slot", "name", "zone", "project_id", "offer_id", "option_id", "network_id", "ipam_id", "private_ip"}}
+	r := resource{kind: "order", fields: []string{"slot", "name", "zone", "project_id", "offer_id", "option_id", "option_mode", "commitment", "monthly_cents", "setup_cents", "network_id", "ipam_id", "private_ip"}}
 	s := r.definition()
 	// Scaleway Terraform IDs include the region. The v1 API takes bare UUIDs.
 	for _, key := range []string{"network_id", "ipam_id"} {

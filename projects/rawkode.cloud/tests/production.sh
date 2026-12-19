@@ -1,5 +1,6 @@
-# Exercise the actual production CUE with disposable state. Registry resources
-# are replaced by their scalar public outputs. The local provider stays real.
+# Exercise the actual production CUE with disposable state. The eight registry
+# resources use disposable provider operations with the same dependency edges.
+# Substitute the scalar public IDs those two registry provider types produce.
 mkdir -p projects/rawkode.cloud
 cp -r "$src"/{lifecycle,model,render} projects/rawkode.cloud/
 rm -f projects/rawkode.cloud/{model/site,render/approved}.cue
@@ -9,7 +10,11 @@ deployment:production:{
   buy:"three-EM-A610R-NVMe-fr-par-1-monthly"
   organizationID:"66666666-6666-6666-6666-666666666666"
   offerID:"33333333-3333-3333-3333-333333333333"
-  optionID:"included"
+  optionID:"44444444-4444-4444-4444-444444444444"
+  optionMode:"paid"
+  commitment:"one_month"
+  maxMonthlyCents:10100
+  maxSetupCents:1000
   clusterCA:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   platformDigest:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   credentialGeneration:1
@@ -21,21 +26,54 @@ deployment:production:{
 CUE
 sed -i '/rawkode-academy.*lifecycle/d; /^_graph:/,$d' env.cue
 echo "infrastructure:state:turso:url: \"http://127.0.0.1:$port\"" >>env.cue
+sed -i 's/disposable-cloud-test/infrastructure-rawkode-cloud/' env.cue
+legacy="$work/projects/rawkode.cloud"
+mkdir -p infrastructure/rawkode-cloud
+mv env.cue ops .tmp observed infrastructure/rawkode-cloud/
+cd infrastructure/rawkode-cloud
+cp "$src/../../infrastructure/rawkode-cloud/gate.cue" gate.cue
+mkdir "$legacy/ops"
+cp "$src"/ops/{guard.py,verify-bundle.sh} "$legacy/ops/"
+cp -r "$src/gitops" "$legacy/"
+cat >"$legacy/env.cue" <<CUE
+package cuenv
+import "github.com/cuenv/cuenv/schema"
+schema.#Base...
+schema.#Project
+name:"rawkode-cloud"
+infrastructure:{
+  state:turso:url:"http://127.0.0.1:$port"
+  providers:{}
+  resources:{}
+}
+CUE
 sed -e 's|../../projects/rawkode.cloud/.tmp/|.tmp/|' \
     -e 's/root.private.outputs.id/"fr-par\/11111111-1111-1111-1111-111111111111"/' \
     -e 's/root\["address_\\(k)"\].outputs.id/"fr-par\/22222222-2222-2222-2222-222222222222"/' \
-    -e 's/"preflight", "address_\\(k)", "private"/"preflight"/' \
-    -e 's/"cilium", "eso_login"/"cilium"/' \
     "$src/../../infrastructure/rawkode-cloud/production.cue" >production.cue
-cue export . -e infrastructure.resources | jq -e 'length==17 and
+cat >>env.cue <<'CUE'
+infrastructure:providers:cloud:{source:"rawkode/cloud",path:".tmp/terraform-provider-cloud"}
+infrastructure:resources: {
+  for i, name in ["vpc","private","address_cp01","address_cp02","address_cp03","observer","eso","eso_login"] {
+    (name): {
+      type:"cloud_gateway"
+      configuration:{
+        cluster_ca:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        revision:"fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\(i)"
+      }
+    }
+  }
+}
+CUE
+cue export . -e infrastructure.resources | jq -e 'length==25 and
   .machine_cp01.configuration.fingerprint.cuenvOutput.name=="peers" and
   .disks.configuration.cp01_id.cuenvOutput.name=="cp01" and
   .install_cp01.configuration.schematic.cuenvOutput.name=="disks" and
   .warpgate.dependsOn==["platform"]' >/dev/null
 ledger="$HOME/.local/state/rawkode-cloud"
 mkdir -p "$ledger"
-cp "$src"/ops/{common,image,evidence}.sh ops/
-cp -r projects/rawkode.cloud/{model,render} .
+cp "$src"/ops/{common,image,evidence,fleet}.sh ops/
+cp -r "$legacy"/{model,render} .
 mkdir bin
 cat >bin/scw <<'MOCK'
 #!/usr/bin/env bash
@@ -43,7 +81,16 @@ set -eu
 [[ $SCW_DEFAULT_ORGANIZATION_ID == 66666666-6666-6666-6666-666666666666 ]]
 [[ $SCW_DEFAULT_PROJECT_ID == 6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436 ]]
 case "$*" in
-  "baremetal server list "*)
+  "baremetal server list "*" -o json")
+    if [[ $6 == -o ]]; then
+      if [[ -e observed/unowned ]]; then echo '[{"id":"foreign"}]'; exit; fi
+      for n in 1 2 3; do
+        if [[ -e observed/00000000-0000-0000-0000-00000000000$n ]]; then
+          "$0" "$1" "$2" "$3" "$4" "$5" "name=production-control-plane-0$n" -o json
+        fi
+      done | jq -sc 'add // []'
+      exit
+    fi
     n=${6#name=production-control-plane-0}
     jq -cn --arg n "$n" '[{name:("production-control-plane-0"+$n),id:("00000000-0000-0000-0000-00000000000"+$n),
       offer_id:"33333333-3333-3333-3333-333333333333",project_id:"6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436",
@@ -54,6 +101,15 @@ case "$*" in
     jq -cn '[("1","2","3") as $n|{id:("ip-"+$n),address:("10.77.0.1"+$n+"/24")}]' ;;
   *) exit 1 ;;
 esac
+MOCK
+cat >bin/flux <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+if [[ $1 == --version ]]; then echo 'flux version 2.10.2'; exit; fi
+[[ "$1 $2" == 'pull artifact' && $3 == "oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform@sha256:$(printf 'b%.0s' {1..64})" ]]
+[[ -d $5 ]]
+cp -r gitops/. "$5"/
+if [[ -e bad-bundle ]]; then echo 'changed' >>"$5/academy.yaml"; fi
 MOCK
 cat >bin/ssh <<'MOCK'
 #!/usr/bin/env bash
@@ -86,6 +142,7 @@ case $2 in
     jq -cn --arg id "$id" --arg k "$REVIEWED_SLOT" --arg offer "$REVIEWED_OFFER_ID" '
       {server:$id,intent:{tag:"intent-test",attributes:{SLOT:$k,OFFER_ID:$offer,NETWORK_ID:"network",IPAM_ID:("ip-"+$k[-1:])}}}' \
       >"$HOME/.local/state/rawkode-cloud/order-$REVIEWED_SLOT.verified"
+    jq .intent "$HOME/.local/state/rawkode-cloud/order-$REVIEWED_SLOT.verified" >"$HOME/.local/state/rawkode-cloud/order-$REVIEWED_SLOT.intent"
     echo "$id" ;;
   inspect) [[ $id == "$REVIEWED_SERVER_ID" && -e observed/$id ]]; echo ready ;;
   *) exit 1 ;;
@@ -96,8 +153,48 @@ sed -i '/if \[\[ $1 == etcd \]\]/,/^fi$/d; /case $1 in/a\
       etcd) [[ -e observed/machine-cp03 ]] ;;\
       warpgate) [[ -e observed/platform-cluster ]] ;;
 ' ops/resource.sh
+mv ops/resource.sh ops/fixture.sh
+cat >ops/resource.sh <<'ADAPTER'
+set -euo pipefail
+if [[ $1 == preflight ]]; then bash ops/fleet.sh; fi
+if [[ $1 == gateway && $REVIEWED_REVISION == fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff? ]]; then
+  mark=observed/base-${REVIEWED_REVISION: -1}
+  case $2 in
+    apply)
+      echo "$mark" >>observed/base-events
+      [[ -e observed/preflight-cluster && ! -e $mark ]]
+      touch "$mark"; echo applied ;;
+    preflight|read) if [[ -e $mark ]]; then echo ready; else echo absent; fi ;;
+    *) exit 1 ;;
+  esac
+else
+  exec bash ops/fixture.sh "$@"
+fi
+ADAPTER
 production_test() {
-  jq -e '.data.summary.create==17' result >/dev/null
+  jq -e '.data.summary.create==25' result >/dev/null
+  mv "$legacy/model/site.cue" "$legacy/model/site.off"
+  plan
+  jq -e '.data.summary.create==8' result >/dev/null
+  if apply >refusal 2>&1; then exit 1; fi
+  grep -q RAWKODE_FLEET_GUARD refusal
+  [[ ! -e observed/base-events ]]
+  mv "$legacy/model/site.off" "$legacy/model/site.cue"
+  plan
+  for bad in "$legacy/bad-bundle" observed/unowned "$ledger/order-cp01.intent"; do
+    touch "$bad"
+    if apply >refusal 2>&1; then echo "Unexpected acceptance of $bad"; exit 1; fi
+    [[ ! -e observed/events && ! -e observed/preflight-cluster && ! -e observed/base-events ]]
+    case $bad in
+      observed/unowned) grep -q 'cloud_preflight' refusal ;;
+      *) grep -q RAWKODE_FLEET_GUARD refusal ;;
+    esac
+    infra state list
+    jq -e '.data.resources==[]' result >/dev/null
+    unlink "$bad"
+  done
+  echo 'Rejected a mismatched bundle, unmanaged fleet and orphan intent before writes.'
+  python3 -I "$legacy/ops/guard.py"
   # Simulate the operator accepting the disk proposal, then independently
   # matching the three console keys. Production never auto-approves these.
   (
@@ -119,9 +216,47 @@ production_test() {
   if ! apply; then kill "$approvals" 2>/dev/null || true; return 1; fi
   wait "$approvals"
   plan
-  jq -e '.data.summary.unchanged==17' result >/dev/null
+  jq -e '.data.summary.unchanged==25' result >/dev/null
   apply
   [[ $(wc -l <observed/events) == 12 && $(tail -1 observed/events) == warpgate-cluster ]]
+  [[ $(wc -l <observed/base-events) == 8 ]]
+  # Recheck ownership on refresh, even with a previously approved plan.
+  echo drift >observed/warpgate-cluster
+  unlink observed/base-1
+  plan
+  jq -e '.data.summary.update==2' result >/dev/null
+  touch observed/unowned
+  if apply >refusal 2>&1; then exit 1; fi
+  grep -q 'cloud_preflight' refusal
+  [[ $(wc -l <observed/base-events) == 8 && $(wc -l <observed/events) == 12 ]]
+  unlink observed/unowned
+  # Populate the *other* tenant on the same disposable backend. The production
+  # guard must now refuse even a plan that would only repair service drift.
+  cat >>"$legacy/env.cue" <<'CUE'
+infrastructure: {
+  providers:cloud:{source:"rawkode/cloud",path:".tmp/terraform-provider-cloud"}
+  resources:old:{
+    type:"cloud_gateway"
+    configuration:{
+      cluster_ca:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}
+CUE
+  mkdir "$legacy/.tmp"
+  cp .tmp/terraform-provider-cloud "$legacy/.tmp/"
+  cat >"$legacy/ops/resource.sh" <<'LEGACY'
+case $2 in preflight) echo absent ;; apply) echo applied ;; read) echo ready ;; esac
+LEGACY
+  (cd "$legacy"; plan; apply)
+  plan
+  jq -e '.data.summary.update==2' result >/dev/null
+  if apply >refusal 2>&1; then exit 1; fi
+  grep -q RAWKODE_FLEET_GUARD refusal
+  [[ $(wc -l <observed/events) == 12 && $(cat observed/warpgate-cluster) == drift ]]
+  [[ $(wc -l <observed/base-events) == 8 && ! -e observed/base-1 ]]
+  echo 'Legacy state in the other Cuenv tenant blocked all repair writes.'
   sed -i 's/LAB-1/LAB-9/g' "$ledger/disks.json"
   if infra plan >refusal 2>&1; then exit 1; fi
   grep -q 'immutable disks approval' refusal

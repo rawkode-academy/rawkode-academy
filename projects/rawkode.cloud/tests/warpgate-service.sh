@@ -19,6 +19,13 @@ openssl rand -base64 32 >credentials/admin-password
 openssl rand -base64 32 >credentials/encryption-key
 if bash warpgate-start.sh check-only >/dev/null 2>&1; then exit 1; fi
 openssl rand -base64 32 >credentials/academy-secret
+cp fragment.json closed
+for value in '.http.listen="0.0.0.0:443"' '.kubernetes.listen="[::]:8443"'; do
+  jq "$value" closed >fragment.json
+  if bash warpgate-start.sh check-only >/dev/null 2>&1; then exit 1; fi
+  [[ ! -e data/db ]]
+done
+mv closed fragment.json
 bash warpgate-start.sh check-only
 [[ -s data/db && $(stat -c %a run/daemon.yaml) == 600 ]]
 bash warpgate-start.sh check-only

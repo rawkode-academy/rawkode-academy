@@ -8,7 +8,11 @@ deployment: close({production?: #Production})
 	buy!:                 "three-EM-A610R-NVMe-fr-par-1-monthly"
 	organizationID!:      #ID
 	offerID:              #ID
-	optionID:             #ID | "included"
+	optionID:             #ID
+	optionMode!:          "paid" | "included"
+	commitment!:          "one_month"
+	maxMonthlyCents!:     int & >0 & <=99999999
+	maxSetupCents!:       int & >=0 & <=99999999
 	clusterCA:            string & =~"^[0-9a-f]{64}$"
 	platformDigest:       string & =~"^[0-9a-f]{64}$"
 	credentialGeneration: int & >=1

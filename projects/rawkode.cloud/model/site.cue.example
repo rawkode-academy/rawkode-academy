@@ -6,7 +6,12 @@ deployment: production: {
     buy:                  "three-EM-A610R-NVMe-fr-par-1-monthly"
     organizationID:       "<Scaleway organization UUID owning the project>"
     offerID:              "<approved Scaleway offer UUID>"
-    optionID:             "<private-network option UUID or included>"
+    optionID:             "<exact private-network option UUID>"
+    optionMode:           "<paid or included>"
+    commitment:           "one_month"
+    // Per server, EUR cents. Replace each bound with an approved integer.
+    maxMonthlyCents:      int & >0 // server plus option
+    maxSetupCents:        int & >=0 // one-time fee
     clusterCA:            "<Talos OS CA DER SHA-256, lowercase hex>"
     platformDigest:       "<published cloud-platform SHA-256, lowercase hex>"
     credentialGeneration: 1

@@ -2,14 +2,14 @@
 
 ## Scaleway production
 
-Use [production setup and approvals](PRODUCTION.md) first. The checked-in configuration buys no servers. With the production inventory enabled, the following command can order three monthly servers, write their boot disks and install the external Warpgate service on the supplied gateway host.
+Use [production setup and approvals](PRODUCTION.md) first. A matching, separately approved [platform release](PRODUCTION.md#release-the-platform-bundle) is required. No package has been published by this draft. The checked-in configuration buys no servers. With the production inventory enabled, the following command can order three monthly servers, write their boot disks and install the external Warpgate service on the supplied gateway host.
 
 ```sh
 cd infrastructure/rawkode-cloud
 cuenv infra apply
 ```
 
-The same apply waits for the disk and console identity approvals. No per-node installation, join or bootstrap commands are needed. The service remains externally isolated through the [identity and access gates](#gates-before-enabling-access).
+The same apply waits for the disk and console identity approvals. No per-node installation, join or bootstrap commands are needed. The service stays bound to loopback. External forwarding requires separate approval after the [identity and access gates](#gates-before-enabling-access).
 
 ## Run the disposable lab
 
@@ -21,6 +21,7 @@ bash projects/rawkode.cloud/tests/run.sh
 
 Prerequisites include Bash, Git, curl, GNU coreutils and tar, gzip, xz, jq, Python 3, OpenSSL, Go 1.27 and Nix with flakes enabled. Allow outbound HTTPS for public tools, modules and schemas. Cuenv CLI 0.92.1 with schema 0.92.0 emits a version warning. The lab uses temporary local state and a 75-minute overall timeout. Run it from a clean checkout. Check the log for skips.
 
+- The production simulation exercises 25 resources with fake registry and hardware operations. Expect 25 unchanged on replan and zero provider writes for unowned servers, a mismatched bundle, an unresolved order or conflicting legacy state.
 - Expect ten planned lifecycle creates with synthetic inventory, one mock paid POST across a lost reply, refusal and verified import, a ten-resource no-op, drift repair and destructive replacement refusal.
 - A real loopback etcd and TLS Kubernetes API server establish 12 [bundled, hash-verified Gateway API CRDs](third_party/gateway-api/README.md), detect a deletion, repair it and return to a no-op. The six-create QEMU plan does not start VMs.
 - If `qemu-system-x86_64` with SLIRP is available, the default run also boots one diskless Talos v1.13.14 kernel with software emulation. It checks the maintenance API, verifies that a wrong key fails TLS, and runs a dry run with the serial-console key. Only a random loopback port is forwarded. This guest cannot reach external networks and exits without creating a cluster.
@@ -103,7 +104,7 @@ kubectl auth can-i impersonate users
 
 The [combined production graph](PRODUCTION.md) installs Warpgate **v0.32.0 outside this cluster** on the supplied host. DNS, user links, credentials and routing remain separate commissioning inputs. Run `cuenv task warpgate` in this project for a new private review directory under `.tmp`. Keep both files out of the Flux bundle.
 
-1. Reserve `access.rawkode.cloud` for the gateway with a publicly trusted certificate. Route TCP 443 to the web listener and TCP 8443 directly to the native [Kubernetes listener](https://warpgate.null.page/targets/kubernetes/). Preserve the target path. Restrict administrative access and isolate gateway egress from recovery. Distribute only the public cluster CA to the gateway's OS trust store. Verify the server chain and IP SAN for `10.77.0.11` before enabling the private target. Stop on any mismatch.
+1. Reserve `access.rawkode.cloud` for the gateway with a publicly trusted certificate. Keep the managed service bound to loopback. After separate ingress approval route TCP 443 to its local web listener and TCP 8443 to the native [Kubernetes listener](https://warpgate.null.page/targets/kubernetes/) using the [commissioning procedure](PRODUCTION.md#during-the-same-apply). Preserve the target path. Restrict administrative access and isolate gateway egress from recovery. Distribute only the public cluster CA to the gateway's OS trust store. Verify the server chain and IP SAN for `10.77.0.11` before enabling the private target. Stop on any mismatch.
 2. Review `daemon-fragment.yaml` against the host configuration. The dedicated systemd service loads TLS files and credentials from the host secret manager. Create one high-entropy confidential web secret out of band. Bind it as the Academy Worker secret `RAWKODE_CLOUD_WARPGATE_SECRET`. Supply the same value through the gateway's `academy-secret` credential. The service places it in `sso_providers[0].provider.client_secret` only in protected runtime storage. Warpgate expects the actual field there. The review fragment alone fails `warpgate check`. Never pass a secret in a CUE tag, argument, task output, state, persistent render, debug log or shell history. Rotate both ends together.
 3. Deploy Academy migrations 0031 and 0032 and the matching Worker in a separately approved rollout. The web client `rawkode-cloud-warpgate` has exactly `https://access.rawkode.cloud/@warpgate/api/sso/return` as its callback. Its D1 row is disabled and secretless for foreign keys. Better Auth uses the trusted runtime entry, disabled when the binding is absent. The legacy Teleport registration is independent. Validate discovery at `https://id.rawkode.academy`, JWKS, RS256, timestamps, issuer, subjects and audiences. Only the public kubectl ID is in `additional_trusted_audiences`. [Warpgate's verifier](https://github.com/warp-tech/warpgate/blob/v0.32.0/warpgate-sso/src/sso.rs) also accepts its own web audience. Protect web tokens accordingly.
 4. Validate `resources.yaml` with `warpgate config validate <directory>/resources.yaml`. Check that the managed role and target are unchanged in the dedicated database. Configure the external Vault backend named `vault` with read access only to the designated path. A separate trusted issuer must rotate a short-lived Kubernetes TokenRequest for `warpgate-access/observer` into `secret://vault/kv/rawkode-cloud#observer`. Use the API server's audience. Keep issuance privileges away from the gateway. Verify renewal, cache refresh and expiry before use. No long-lived token Secret or privileged kubeconfig belongs on the gateway.

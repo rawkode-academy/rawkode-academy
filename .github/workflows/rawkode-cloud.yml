@@ -14,7 +14,12 @@ on:
   push:
     branches: [main]
     paths: *paths
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      release_commit:
+        description: Approved main commit SHA to publish as the platform bundle (blank runs validation only)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -98,7 +103,7 @@ jobs:
       - name: Verify three real Talos nodes through Cuenv
         run: ISOLATED_QEMU_LAB=10.5.0.0/24 bash projects/rawkode.cloud/tests/run.sh
   publish:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.release_commit == github.sha
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -112,7 +117,7 @@ jobs:
       - name: Fetch pinned Flux
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL https://github.com/fluxcd/flux2/releases/download/v2.10.2/flux_2.10.2_linux_amd64.tar.gz -o flux.tar.gz
+          curl --connect-timeout 10 --max-time 120 --retry 2 -fsSL https://github.com/fluxcd/flux2/releases/download/v2.10.2/flux_2.10.2_linux_amd64.tar.gz -o flux.tar.gz
           echo "bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544  flux.tar.gz" | sha256sum --check
           tar -xzf flux.tar.gz flux
       - name: Publish validated platform manifests
@@ -121,8 +126,11 @@ jobs:
           REPOSITORY: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform
         run: |
           echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          "$RUNNER_TEMP/flux" push artifact "$REPOSITORY:$GITHUB_SHA" \
+          digest=$("$RUNNER_TEMP/flux" push artifact "$REPOSITORY:$GITHUB_SHA" \
             --path=projects/rawkode.cloud/gitops \
             --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA"
-          "$RUNNER_TEMP/flux" tag artifact "$REPOSITORY:$GITHUB_SHA" --tag latest
+            --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA" --output json |
+            jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$"))')
+          printf 'Commit `%s` yielded `%s@%s`\n' "$GITHUB_SHA" "$REPOSITORY" "$digest" >>"$GITHUB_STEP_SUMMARY"
+          PATH="$RUNNER_TEMP:$PATH" bash projects/rawkode.cloud/ops/verify-bundle.sh "${digest#sha256:}"
+          echo 'Verified anonymous pull, exact files and observer RBAC.' >>"$GITHUB_STEP_SUMMARY"

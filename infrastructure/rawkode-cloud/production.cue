@@ -40,6 +40,10 @@ for _, site in cloud.deployment {
 	infrastructure: {
 		providers: cloud: {source: "rawkode/cloud", path: "../../projects/rawkode.cloud/.tmp/terraform-provider-cloud"}
 		resources: {
+			// Registry resources also wait for successful live fleet checks.
+			for name in ["vpc", "private", "address_cp01", "address_cp02", "address_cp03", "observer", "eso", "eso_login"] {
+				(name): dependsOn: ["preflight"]
+			}
 			preflight: {
 				type:          "cloud_preflight"
 				configuration: edge & {revision: services.machineRevision, billing: site.buy}
@@ -50,15 +54,19 @@ for _, site in cloud.deployment {
 					dependsOn: ["preflight", "address_\(k)", "private"]
 					outputs: id: type: "string"
 					configuration: {
-						slot:       k
-						name:       node.name
-						private_ip: node.ip
-						project_id: p.project
-						zone:       p.zone
-						offer_id:   site.offerID
-						option_id:  site.optionID
-						network_id: root.private.outputs.id
-						ipam_id:    root["address_\(k)"].outputs.id
+						slot:          k
+						name:          node.name
+						private_ip:    node.ip
+						project_id:    p.project
+						zone:          p.zone
+						offer_id:      site.offerID
+						option_id:     site.optionID
+						option_mode:   site.optionMode
+						commitment:    site.commitment
+						monthly_cents: "\(site.maxMonthlyCents)"
+						setup_cents:   "\(site.maxSetupCents)"
+						network_id:    root.private.outputs.id
+						ipam_id:       root["address_\(k)"].outputs.id
 					}
 				}
 			}

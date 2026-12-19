@@ -14,12 +14,12 @@ let serverTLS = {certificate: "tls.crt", key: "tls.key"}
 warpgate: {
 	external_host: wg.host
 	http: serverTLS & {
-		listen:        "0.0.0.0:443"
+		listen:        "127.0.0.1:443"
 		external_port: 443
 	}
 	kubernetes: serverTLS & {
 		enable:        true
-		listen:        "0.0.0.0:\(wg.port)"
+		listen:        "127.0.0.1:\(wg.port)"
 		external_port: wg.port
 		// Limit reuse of a prior authorization for correlated kubectl requests.
 		session_max_age: "5m"

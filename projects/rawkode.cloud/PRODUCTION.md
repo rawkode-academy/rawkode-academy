@@ -1,5 +1,7 @@
 # Run on Scaleway
 
+**Production is gated.** A separately approved release must supply the matching, anonymously readable [platform bundle](#release-the-platform-bundle). This draft has not published it. The live Scaleway, Infisical, R2, Talos, Vault and Academy paths still need commissioning. The disposable tests do not create real infrastructure.
+
 The production project is `infrastructure/rawkode-cloud`. From the repository root, after the one-time setup below, run
 
 ```sh
@@ -7,14 +9,26 @@ cd infrastructure/rawkode-cloud
 cuenv infra apply
 ```
 
-**This can buy three monthly Elastic Metal servers in fr-par-1 and write their boot disks.** Use the interactive confirmation. Check the plan for 25 resources on a brand-new deployment, including three `cloud_order` entries, six installation and machine resources and `cloud_warpgate.warpgate`. Stop on unexpected replacements or deletes. If there are only eight resources, the production inventory is missing. An unchanged plan should follow a successful apply.
+**This can buy three monthly Elastic Metal servers in fr-par-1 and write their boot disks.** Use the interactive confirmation. Check the plan for 25 resources on a brand-new deployment, including three `cloud_order` entries, six installation and machine resources and `cloud_warpgate.warpgate`. Stop on unexpected replacements or deletes. An eight-resource preview means the production inventory is missing. Apply is blocked in that case. An unchanged plan should follow a successful apply.
 
-One Cuenv graph owns networking, IPAM, protected orders, workload identity, Talos, etcd, Gateway API, Cilium, Flux, External Secrets and the external Warpgate service. The gateway runs on a **separately supplied Linux host**. This graph does not buy a fourth server, create DNS, issue public certificates, deploy Academy or grant anyone access. Keep the gateway externally closed until commissioning.
+One Cuenv graph owns networking, IPAM, protected orders, workload identity, Talos, etcd, Gateway API, Cilium, Flux, External Secrets and the external Warpgate service. The gateway runs on a **separately supplied Linux host**. This graph does not buy a fourth server, create DNS, issue public certificates, deploy Academy or grant anyone access. Both managed listeners stay on loopback even after a restart. External access requires a separate approved ingress change.
+
+## Release the platform bundle
+
+A release operator needs separate publication approval. A PR run and a push to main only validate the change. After review and merge, select **Rawkode Cloud → Run workflow** on main. Supply the approved full current main SHA as `release_commit`. A blank or nonmatching value skips publication. The job validates the commit, pushes only its SHA tag, records the OCI manifest digest and pulls it back anonymously. If GHCR is private, stop for a separate visibility decision. Never put a registry credential in the cluster to bypass this check.
+
+Use the exact release checkout. Check the workflow summary against the recorded commit and verify its lowercase 64-character digest locally. From the repository root, run
+
+```sh
+bash projects/rawkode.cloud/ops/verify-bundle.sh "$PLATFORM_DIGEST"
+```
+
+The same check runs before every apply. The Flux pull is by manifest digest and uses a fresh home. All files must match `gitops/` byte-for-byte and the built manifests must contain the observer RBAC. A different file, inaccessible registry or missing digest blocks provider writes. The release has no cluster credentials and runs no apply.
 
 ## One-time setup
 
 1. Use one isolated provisioning host with durable storage and an independent recovery route. Verify the private subnet `10.77.0.0/24`, external first-boot ACLs for both IP families, DHCP/VLAN delivery, SSH access to rescue and outbound registry access. Close the public Kubernetes and Talos APIs before boot. Allow Talos 50000 only from recovery. The gateway may reach the private API at `10.77.0.11:6443`. Review the [network and commissioning checks](README.md#approve-private-access-before-commissioning).
-2. Use the repository's Nix runtime and Cuenv 0.92.1 with CUE 0.18.0, Go 1.27, scw 2.69.0, talosctl v1.13.14, kubectl v1.36.0, Helm v3.19.0, Flux 2.10.2, OpenSSH, jq, Python 3, zstd, curl, gzip, tar, OpenSSL and GNU coreutils. [Talos 1.13 community support has ended](https://docs.siderolabs.com/talos/v1.14/getting-started/support-matrix). Verify support before production use. Use a trusted checkout and run
+2. Use the repository's Nix runtime and Cuenv 0.92.1 with CUE 0.18.0, Go 1.27, scw 2.69.0, talosctl v1.13.14, kubectl v1.36.0, Helm v3.19.0, Flux 2.10.2, OpenSSH, jq, Python 3, zstd, curl, gzip, tar, OpenSSL, GNU diffutils and GNU coreutils. [Talos 1.13 community support has ended](https://docs.siderolabs.com/talos/v1.14/getting-started/support-matrix). Verify support before production use. Use a trusted checkout and run
 
 ```sh
 cuenv sync -A
@@ -22,7 +36,7 @@ cuenv sync -A
 cp -n projects/rawkode.cloud/model/site.cue.example projects/rawkode.cloud/model/site.cue
 ```
 
-3. Fill in `model/site.cue` on that host. Use the Scaleway organization UUID that owns the project. Cuenv supplies both required CLI defaults, so no `scw init` credential file is needed. Confirm the monthly `EM-A610R-NVMe` offer UUID, private-network option, fees and stock with Scaleway. Use `included` only for an included option. Verify the exact published `ghcr.io/rawkode-academy/rawkode-academy/cloud-platform` manifest digest includes the observer RBAC. A branch commit is not an OCI digest. Both SHA-256 fields omit the prefix. Verify the gateway Ed25519 host key via the independent console. Keep `orders.cue` and `commission.cue` empty. The combined graph retains the existing `infrastructure-rawkode-cloud` R2 identity. Stop before applying if the older lifecycle project or another controller has managed this fleet. Never silently move or duplicate state.
+3. Fill in `model/site.cue` on that host. Use the Scaleway organization UUID that owns the project. Cuenv supplies both required CLI defaults, so no `scw init` credential file is needed. Confirm the monthly `EM-A610R-NVMe` offer UUID, private-network option, fees and stock with Scaleway. Set `optionID` to the exact network option UUID even if included. Select `optionMode` as `paid` or `included`. Set `maxMonthlyCents` to the combined monthly server and network ceiling **per machine** and `maxSetupCents` to the setup ceiling **per machine**, in integer EUR cents. Budget for three times both amounts plus applicable taxes and separately billed usage. Only a one-month commitment is supported. The adapter checks full catalog rates without discounts immediately before each order. Missing prices or fees, unknown currency or term, and a nonzero included-option price block the POST. These are client-side catalog checks. Scaleway does not provide this request with an atomic price lock. Verify the ongoing subscription and cancellation terms independently. Verify the exact published `ghcr.io/rawkode-academy/rawkode-academy/cloud-platform` manifest digest includes the observer RBAC. A branch commit is not an OCI digest. Both SHA-256 fields omit the prefix. Verify the gateway Ed25519 host key via the independent console. Keep `orders.cue` and `commission.cue` empty. The combined graph retains the existing `infrastructure-rawkode-cloud` R2 identity. Stop before applying if the older lifecycle project or another controller has managed this fleet. Never silently move or duplicate state.
 4. Supply `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` via your secret manager. Cuenv reads the existing R2 state credentials and `SCW_ACCESS_KEY` / `SCW_SECRET_KEY` in the production Infisical project. Under the home directory of the sole authorized account, provision `.local/state/rawkode-cloud` with mode 0700 and protected backups. Initialize it only after reconciling existing orders and state. Its `authority` file contains the public Scaleway project UUID `6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436`. Mount the original `talos-secrets.yaml` in this directory. Use regular 0600 files. For a new cluster generate the bundle once with `talosctl gen secrets` and protect an independent backup. Use that same bundle for recovery. Obtain only the public CA hash with
 
 ```sh
@@ -31,8 +45,14 @@ cue export yaml: "$ledger/talos-secrets.yaml" | jq -er .certs.os.crt |
   base64 -d | openssl x509 -outform DER | sha256sum
 ```
 
-5. Use a dedicated, externally isolated x86-64 Linux systemd gateway host with root SSH over the management route, Bash, curl, OpenSSL, jq, tar, CA certificates and useradd. Put the dedicated SSH private key at `~/.ssh/rawkode-warpgate` (0600) on the provisioning host. Reserve `access.rawkode.cloud` and provide a publicly trusted TLS chain. The host's secret manager must populate `/run/rawkode-cloud/` with root-owned regular 0600 files before setup and on every boot. Use `tls.crt`, `tls.key`, `academy-secret` (the confidential Academy web client binding), `admin-password` (initial break-glass password) and `encryption-key` (base64 of 32 random bytes). The web secret and admin password must each be at least 32 characters. Keep the database, credentials and encryption-key backups independently protected. The service uses a dedicated account, encrypted credential storage and runtime-only config.
+5. Use a dedicated, externally isolated x86-64 Linux systemd gateway host with root SSH over the management route, Bash, curl, OpenSSL, jq, tar, iproute2 (`ss`), CA certificates and useradd. Put the dedicated SSH private key at `~/.ssh/rawkode-warpgate` (0600) on the provisioning host. Reserve `access.rawkode.cloud` and provide a publicly trusted TLS chain. The host's secret manager must populate `/run/rawkode-cloud/` with root-owned regular 0600 files before setup and on every boot. Use `tls.crt`, `tls.key`, `academy-secret` (the confidential Academy web client binding), `admin-password` (initial break-glass password) and `encryption-key` (base64 of 32 random bytes). The web secret and admin password must each be at least 32 characters. Keep the database, credentials and encryption-key backups independently protected. The service uses a dedicated account, encrypted credential storage and runtime-only config.
 6. Before confirming, verify there are no outstanding recovery records. The operator may also run `cuenv infra plan`. Do not use `--env` or a separate state identity.
+
+## Before any provider writes
+
+From `infrastructure/rawkode-cloud` the apply-scoped `RAWKODE_FLEET_GUARD` reads both Cuenv tenants using `state list` and `state pull` without logging the payload. A missing inventory, legacy writer, other environment, unrecognized resource, unresolved operation, ownership mismatch or orphan order intent stops the apply. The previous split lifecycle controller is read-only. An older network-only deployment needs independent reconciliation before migration. Never clear state or the journal to force acceptance.
+
+Run `python3 -I ../../projects/rawkode.cloud/ops/guard.py` in that directory for a read-only diagnosis. Protect both tenants from concurrent writers. Cuenv locks the active tenant only. The network, IPAM, Infisical and order resources depend on a live check of the dedicated project and zone. Every server there must match a protected allocation receipt. A foreign machine, wrong host pin or non-loopback listener stops commissioning. Keep external ACLs in force. Checks of host sockets cannot detect upstream forwarding or NAT.
 
 ## During the same apply
 
@@ -42,7 +62,7 @@ Two approvals depend on facts available **only after allocation**. Monitor the c
 - After reboot, check each slot, address and **latest** `server certificate issued` fingerprint via the independently authenticated hardware console. Fill the blanks in `peers.review.json` with distinct standard base64 SHA-256 SPKI fingerprints including the final `=`. Confirm all three server IDs before renaming it to `peers.json`. A maintenance connection alone cannot establish identity. Cuenv pins each TLS peer before sending configuration. Keep both approvals and the journal for subsequent reads.
 - As soon as the restricted Infisical workload identity exists, have the secret manager deliver its `eso-client-id` and `eso-client-secret` as regular 0600 files in the same directory. They must be available for platform reconciliation. Never put these values in CUE or state. Increment `credentialGeneration` for a reviewed rotation.
 
-The final resource verifies the applied Flux revision, copies only public config and the public cluster CA over pinned SSH, installs checksum-pinned Warpgate v0.32.0 as `rawkode-warpgate.service` and reconciles its role and target. It checks both TLS listeners and the backend plan. Complete the [Academy and Vault commissioning gates](README.md#external-gateway-and-identity) before opening ingress or granting the observer role. A running service alone does not establish a successful human login.
+The final resource verifies the applied Flux revision, copies only public config and the public cluster CA over pinned SSH, installs checksum-pinned Warpgate v0.32.0 as `rawkode-warpgate.service` and reconciles its role and target. It checks both TLS listeners and the backend plan. Complete the [Academy and Vault commissioning gates](README.md#external-gateway-and-identity) before opening ingress or granting the observer role. The service listens only on `127.0.0.1:443` and `127.0.0.1:8443`. Commission through a controlled private test path and verify externally that ingress is closed on IPv4 and IPv6. Once all gates pass, separately approve a TLS-passthrough front end that forwards both ports through an isolated route to their loopback backends. Run forwarding on separate local ports, outside this graph. Never expose the admin console. Roll back by closing the front end. The managed sockets must stay on loopback.
 
 ## Recovery
 

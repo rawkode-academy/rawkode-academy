@@ -116,7 +116,7 @@ if [[ $mode == metal-plan ]]; then
   if [[ -f "$render/approved.cue" ]]; then mv "$render/approved.cue" ./unused; fi
   printf 'package render\n#ApprovedSources: {gateway: "10.77.0.21", recovery: "10.77.0.22"}\n' >"$render/fixture.cue"
   sed -n '/^_commission:production:{/,/^}$/p' "$src/tests/graph.sh" >admission
-  awk '/state: s3:/ {skip=1} /providerEnvironment:/ {skip=0} !skip' "$src/infrastructure.cue" >infrastructure.cue
+  awk '/state: s3:/ {skip=1; depth=0} skip {depth+=gsub(/{/,"{")-gsub(/}/,"}"); if(depth==0)skip=0; next} {print}' "$src/infrastructure.cue" >infrastructure.cue
   cat admission >>infrastructure.cue
   sed -i '/rawkode-academy.*lifecycle/d; /^_graph:/,$d' env.cue
   echo "infrastructure:state:turso:url: \"http://127.0.0.1:$port\"" >>env.cue

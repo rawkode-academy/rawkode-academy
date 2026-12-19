@@ -3,7 +3,7 @@
 (
   dst="$lab/live"
   mkdir -p "$dst/infrastructure/rawkode-cloud" "$dst/projects/rawkode.cloud"
-  cp "$infra"/{env,infrastructure,production}.cue "$dst/infrastructure/rawkode-cloud/"
+  cp "$infra"/{env,infrastructure,production,gate}.cue "$dst/infrastructure/rawkode-cloud/"
   cp -r model render lifecycle "$dst/projects/rawkode.cloud/"
   rm -f "$dst/projects/rawkode.cloud"/{model/site,render/approved}.cue
   cd "$dst"
@@ -21,7 +21,8 @@
   ' >/dev/null
   cue export . -e infrastructure | jq -e '
     .providerEnvironment=="isolated" and .state.s3.bucket=="cuenv-state" and
-    (.resources|length)==25 and .resources.warpgate.dependsOn==["platform"] and
+    (.resources|length)==25 and
+    ([.resources[]|select((.type|startswith("cloud_"))|not)] | length==8 and all(.[]; .dependsOn==["preflight"])) and .resources.warpgate.dependsOn==["platform"] and
     .resources.platform.dependsOn==["cilium","eso_login"] and
     ([.resources[]|select(.type=="cloud_order")]|length)==3 and
     .resources.cp01.configuration.network_id.cuenvOutput.name=="private" and
@@ -29,7 +30,7 @@
     .resources.install_cp01.configuration.server_id.cuenvOutput.name=="cp01" and
     .resources.warpgate.configuration.gateway_ip=="10.77.0.21"
   ' >/dev/null
-  for change in '/organizationID:/d' '/buy:/d' '/isolation:/d' '/gatewaySSHKey:/d' 's/10.77.0.21/10.77.0.11/' 's/10.77.0.22/10.77.0.21/'; do
+  for change in '/maxSetupCents:/d' '/maxMonthlyCents:/d' 's/one_month/one_year/' '/organizationID:/d' '/buy:/d' '/isolation:/d' '/gatewaySSHKey:/d' 's/10.77.0.21/10.77.0.11/' 's/10.77.0.22/10.77.0.21/'; do
     sed "$change" "$lab/site" >"$site"
     reject cue export . -e '[infrastructure,env]'
   done

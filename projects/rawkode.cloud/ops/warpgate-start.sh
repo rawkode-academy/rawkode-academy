@@ -4,6 +4,8 @@
 set -euo pipefail
 umask 077
 : "${CREDENTIALS_DIRECTORY:?}" "${STATE_DIRECTORY:?}" "${RUNTIME_DIRECTORY:?}"
+jq -e '.http.listen=="127.0.0.1:443" and .kubernetes.enable==true and
+  .kubernetes.listen=="127.0.0.1:8443"' fragment.json >/dev/null
 bin=$PWD/warpgate
 config=$RUNTIME_DIRECTORY/daemon.yaml
 export SSL_CERT_FILE="$RUNTIME_DIRECTORY/trust.pem"

@@ -12,7 +12,8 @@ edge_connect() {
 }
 edge_preflight() {
   edge_connect
-  timeout 30 "${edge_ssh[@]}" 'bash -se -- probe' <ops/warpgate-host.sh
+  [[ $ca =~ ^[0-9a-f]{64}$ ]]
+  cat ops/warpgate-install.sh ops/warpgate-host.sh | timeout 30 "${edge_ssh[@]}" "bash -se -- probe $ca"
 }
 edge_reconcile() {
   edge_connect
@@ -22,7 +23,7 @@ edge_reconcile() {
   cue export ./render -e warpgate >"$dir/fragment.json"
   kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' |
     base64 -d | openssl x509 -outform PEM >"$dir/kubernetes.crt"
-  cp ops/{warpgate-start.sh,rawkode-warpgate.service,warpgate-host.sh} "$dir/"
+  cp ops/{warpgate-start.sh,warpgate-install.sh,rawkode-warpgate.service,warpgate-host.sh} "$dir/"
   printf '%s\n' "$ca" >"$dir/owner"
   printf '%s\n' "$REVIEWED_REVISION" >"$dir/revision"
   [[ $action == read || $action == preflight || $action == apply ]]

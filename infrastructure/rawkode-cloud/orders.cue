@@ -1,5 +1,5 @@
 package cuenv
 
-// Add one reviewed row from "cuenv task quote-cp01" at a time.
-// Keep all previously commissioned rows. Removing one plans its deletion.
+// Historical split inventory is for inspection only. Keep this empty for
+// production. Reconcile previous controllers before using the combined graph.
 _orders: {}

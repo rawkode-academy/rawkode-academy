@@ -11,7 +11,8 @@ service=/etc/systemd/system/$unit
 user=rawkode-warpgate
 digest=a38edbd7f4a60fb64d2924992cc575190ef918b76601997f6b6dc84e9200e257
 [[ $EUID == 0 && $(uname -sm) == 'Linux x86_64' && -d /run/systemd/system ]]
-for tool in curl jq openssl tar sha256sum systemctl useradd; do command -v "$tool"; done
+if [[ $1 != probe ]]; then source ./warpgate-install.sh; fi
+for tool in curl jq openssl tar sha256sum systemctl useradd ss; do command -v "$tool"; done
 for name in tls.crt tls.key academy-secret admin-password encryption-key; do
   f="/run/rawkode-cloud/$name"
   [[ -f $f && ! -L $f && -O $f && -s $f && $(stat -c %a "$f") == 600 ]]
@@ -24,7 +25,12 @@ if [[ ! -e $dest ]]; then
 else
   [[ -O $dest && -f $dest/owner ]]
 fi
-if [[ $1 == probe ]]; then exit 0; fi
+check_listeners empty
+if [[ $1 == probe ]]; then
+  [[ ! -e $dest || $(cat "$dest/owner") == "$2" ]]
+  exit 0
+fi
+jq -e '.http.listen=="127.0.0.1:443" and .kubernetes.listen=="127.0.0.1:8443"' fragment.json
 [[ $(cat owner) =~ ^[0-9a-f]{64}$ && $(cat revision) =~ ^[0-9a-f]{64}$ ]]
 # A healthy TLS endpoint on the approved private route is mandatory.
 timeout 15 openssl s_client -verify_return_error -verify_ip 10.77.0.11 -CAfile kubernetes.crt \
@@ -38,7 +44,7 @@ files=(owner revision warpgate-start.sh fragment.json resources.yaml kubernetes.
 verified() {
   local file
   for file in "${files[@]}"; do cmp "$file" "$dest/$file" || return 1; done
-  cmp "$unit" "$service" &&
+  check_listeners running && cmp "$unit" "$service" &&
     echo "$digest  $dest/warpgate" | sha256sum -c - &&
     systemctl is-enabled --quiet "$unit" && systemctl is-active --quiet "$unit" &&
     curl -q -fsS --connect-timeout 5 --max-time 10 --resolve access.rawkode.cloud:443:127.0.0.1 \
@@ -63,15 +69,7 @@ if ! id "$user" >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /var/lib/rawkode-warpgate --shell /usr/sbin/nologin "$user"
 fi
 [[ $(id -u "$user") != 0 ]]
-if ! echo "$digest  $dest/warpgate" | sha256sum --check --status 2>/dev/null; then
-  curl -q --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 150 -fsSL \
-    https://github.com/warp-tech/warpgate/releases/download/v0.32.0/warpgate-v0.32.0-x86_64-linux -o warpgate
-  echo "$digest  warpgate" | sha256sum --check
-  install -d -o root -g "$user" -m 0750 "$dest"
-  install -o root -g "$user" -m 0750 warpgate "$dest/warpgate.new"
-  mv "$dest/warpgate.new" "$dest/warpgate"
-fi
-install -o root -g "$user" -m 0640 "${files[@]}" "$dest/"
+stage_gateway "$dest" "$user" "$digest" "${files[@]}"
 install -o root -g root -m 0644 "$unit" "$service"
 systemctl daemon-reload
 systemctl enable "$unit"

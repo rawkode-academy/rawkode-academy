@@ -52,9 +52,10 @@ assert f'clientId === "{client}"' in guard and '"code_challenge_method") === "S2
 
 daemon = export(lab / "daemon-fragment.yaml")
 assert daemon["external_host"] == wg["host"] and daemon["http"]["external_port"] == 443
+assert daemon["http"]["listen"] == "127.0.0.1:443"
 listener = daemon["kubernetes"]
 assert listener["session_max_age"] == "5m", "Bound reuse of Kubernetes authorization to five minutes"
-assert listener["enable"] and listener["listen"] == "0.0.0.0:8443" and listener["external_port"] == wg["port"] == 8443
+assert listener["enable"] and listener["listen"] == "127.0.0.1:8443" and listener["external_port"] == wg["port"] == 8443
 sso, = daemon["sso_providers"]
 assert sso["return_url_domain"] == "external_host" and sso["return_url_prefix"] == "@"
 assert sso["match_by"] == "subject" and sso["auto_create_users"] is False

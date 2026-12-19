@@ -20,6 +20,11 @@ let inventory = [for k, _ in slots for verb in ["inspect", "image", "upgrade"] {
 let recovery = ["health", "snapshot", "restore", "admin", "upgrade-k8s"]
 
 env: {
+	// The split controller is retired. Keep state inspection for recovery.
+	RAWKODE_LEGACY_READ_ONLY: {
+		value:    schema.#ExecSecret & {command: "false", args: []}
+		policies: [{allowInfrastructure: ["apply", "destroy", "import"]}]
+	}
 	SCW_ACCESS_KEY: {value: secret & {secretName: "SCW_ACCESS_KEY"}, policies: [{allowTasks: inventory, allowInfrastructure: ["plan", "apply", "import"]}]}
 	SCW_SECRET_KEY: {value: secret & {secretName: "SCW_SECRET_KEY"}, policies: [{allowTasks: inventory, allowInfrastructure: ["plan", "apply", "import"]}]}
 	TALOS_SECRETS_YAML: {

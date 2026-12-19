@@ -24,7 +24,8 @@ identity() {
     --arg option "$REVIEWED_OPTION_ID" --arg tag "$tag" --arg slot "$slot" '
       length==1 and (.[0] | .id==$id and .project_id==$p and .offer_id==$offer and .protected==true and
       (.tags|sort)==(["rawkode-cloud",$slot,$tag]|sort) and .status=="ready" and
-      ($option=="included" or any(.options[]; .id==$option and .status=="option_status_enable")))'
+      .commitment.period=="one_month" and
+      any(.options[]; .id==$option and .status=="option_status_enable"))'
 }
 attached() {
   timeout 30 scw baremetal private-network list zone="$zone" server-id="$REVIEWED_SERVER_ID" -o json |
@@ -46,20 +47,15 @@ case $2 in
   allocate)
     inventory | jq -e 'length==0'
     # Revalidate the actual offer and network option before the paid POST.
-    if [[ -f model/deployment.cue ]]; then
-      timeout 30 scw baremetal offer list zone="$zone" subscription-period=monthly name=EM-A610R-NVMe -o json |
-        jq -e --arg offer "$REVIEWED_OFFER_ID" --arg option "$REVIEWED_OPTION_ID" '
-          map(select(.id==$offer and .name=="EM-A610R-NVMe" and .subscription_period=="monthly" and
-          .enable and (.stock|IN("available","low")) and .price_per_month!=null)) |
-          length==1 and any(.[0].options[]; .private_network!=null and
-            (if $option=="included" then .enabled else .id==$option and .manageable and .price!=null end))'
-    fi
+    timeout 30 scw baremetal offer list zone="$zone" subscription-period=monthly name=EM-A610R-NVMe -o json |
+      python3 -I ops/price.py
     : "${SCW_SECRET_KEY:?}"
     tag=$(journal claim)
     payload=$(jq -cn --arg project "$project" --arg name "$name" --arg offer "$REVIEWED_OFFER_ID" \
       --arg option "$REVIEWED_OPTION_ID" --arg slot "$slot" --arg tag "$tag" '
       {project_id:$project,name:$name,offer_id:$offer,protected:true,tags:["rawkode-cloud",$slot,$tag],
-      option_ids:([$option]|map(select(.!="included")))}')
+      commitment_period:env.REVIEWED_COMMITMENT,
+      option_ids:(if env.REVIEWED_OPTION_MODE=="paid" then [$option] else [] end)}')
     # No SDK retry, redirects, token in argv, user curl config or response logging.
     REVIEWED_SERVER_ID=$(printf 'X-Auth-Token: %s\n' "$SCW_SECRET_KEY" |
       curl -q --http1.1 --retry 0 --connect-timeout 10 --max-time 90 -fsS -H @- --json "$payload" \
