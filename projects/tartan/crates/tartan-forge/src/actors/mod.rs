@@ -120,16 +120,43 @@ fn is_safe_column_declaration(declaration: &str) -> bool {
         && !trimmed.chars().any(char::is_control)
 }
 
-/// Executes an actor RPC handler inside a structured span and records `tartan.actor.rpc.duration`
-/// and `tartan.actor.rpc.errors`.
+tokio::task_local! {
+    static CURRENT_ACTOR: &'static str;
+}
+
+/// Returns the actor type name for the currently executing [`trace_actor_rpc`] span, or
+/// `"unknown"` when called outside an instrumented actor RPC (such as startup hooks).
+pub(crate) fn current_actor() -> &'static str {
+    CURRENT_ACTOR.try_with(|actor| *actor).unwrap_or("unknown")
+}
+
+/// Binds `actor` to the task-local actor context while `fut` runs (for actor lifecycle hooks that
+/// execute SQLite transactions outside an RPC handler).
+#[allow(dead_code)]
+pub(crate) async fn with_actor_scope<T>(actor: &'static str, fut: impl Future<Output = T>) -> T {
+    CURRENT_ACTOR.scope(actor, fut).await
+}
+
+/// Executes an actor RPC handler inside a structured span, binds the actor name for nested SQLite
+/// transaction telemetry, and records `tartan.actor.rpc.duration` and `tartan.actor.rpc.errors`.
 pub(crate) async fn trace_actor_rpc<T>(
     actor: &'static str,
     action: &'static str,
     fut: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let started = Instant::now();
-    let span = tracing::info_span!("actor.rpc", actor, action);
-    let result = fut.instrument(span).await;
+    let span = tracing::info_span!(
+        "actor.rpc",
+        actor,
+        action,
+        otel.status_code = tracing::field::Empty,
+    );
+    let result = CURRENT_ACTOR
+        .scope(actor, fut.instrument(span.clone()))
+        .await;
+    if result.is_err() {
+        span.record("otel.status_code", "ERROR");
+    }
     tartan_telemetry::metrics().record_actor_rpc(actor, action, started.elapsed(), result.is_ok());
     result
 }

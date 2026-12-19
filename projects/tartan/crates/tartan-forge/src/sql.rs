@@ -1,11 +1,13 @@
 //! Typed access to rows returned by the actor's SQLite database.
 
 use std::future::Future;
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use rivetkit::{
     BindParam, ColumnValue, SqliteDb, SqliteDbExt, SqliteTransaction, SqliteTransactionOptions,
 };
+use tracing::Instrument as _;
 
 /// Maximum bind parameters per SQL `IN (?, ...)` chunk, safely below SQLite's variable limit.
 pub(crate) const SQL_VAR_CHUNK: usize = 500;
@@ -26,21 +28,40 @@ pub(crate) fn decode_first<T: FromRow>(rows: &[Vec<ColumnValue>]) -> Result<Opti
     rows.first().map(|row| T::from_row(row)).transpose()
 }
 
-/// Runs `f` inside a named SQLite transaction on `db`.
+/// Runs `f` inside a named SQLite transaction on `db`, recording a `sqlite.tx` span and the
+/// `tartan.sqlite.tx.duration` histogram with zero extra heap allocations on the hot path.
 pub(crate) async fn run_tx<T, F, Fut>(db: &SqliteDb, name: &'static str, f: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce(SqliteTransaction) -> Fut + Send + 'static,
     Fut: Future<Output = Result<T>> + Send + 'static,
 {
-    db.transaction(
-        f,
-        SqliteTransactionOptions {
-            name: Some(name),
-            timeout: None,
-        },
-    )
-    .await
+    let actor = crate::actors::current_actor();
+    let started = Instant::now();
+    let span = tracing::info_span!(
+        "sqlite.tx",
+        actor,
+        tx_name = name,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    let result = db
+        .transaction(
+            f,
+            SqliteTransactionOptions {
+                name: Some(name),
+                timeout: None,
+            },
+        )
+        .instrument(span.clone())
+        .await;
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    span.record("outcome", outcome);
+    if result.is_err() {
+        span.record("otel.status_code", "ERROR");
+    }
+    tartan_telemetry::metrics().record_sqlite_tx(actor, name, outcome, started.elapsed());
+    result
 }
 
 /// Builds a comma-separated placeholder list `"?, ?, ?"` of length `count`.

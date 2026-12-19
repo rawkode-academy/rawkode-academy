@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use anyhow::Result;
 use tokio::sync::Notify;
+use tracing::Instrument as _;
 
 /// How long a cached proof may be reused.
 pub const REUSE_MS: i64 = 10 * 60 * 1000;
@@ -111,8 +112,7 @@ impl MemoryProofCache {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The proof of `(did, rkey)` fetched less than [`REUSE_MS`] before `now_ms`, if any.
-    pub fn get(&self, did: &str, rkey: &str, now_ms: i64) -> Option<CachedProof> {
+    fn get_raw(&self, did: &str, rkey: &str, now_ms: i64) -> Option<CachedProof> {
         let state = self.lock();
         state
             .entries
@@ -121,74 +121,130 @@ impl MemoryProofCache {
             .map(|(proof, _)| proof.clone())
     }
 
+    /// The proof of `(did, rkey)` fetched less than [`REUSE_MS`] before `now_ms`, if any.
+    pub fn get(&self, did: &str, rkey: &str, now_ms: i64) -> Option<CachedProof> {
+        let span =
+            tracing::info_span!("proof_cache.get", did, rkey, result = tracing::field::Empty,);
+        let _entered = span.enter();
+        let found = self.get_raw(did, rkey, now_ms);
+        let result = if found.is_some() { "hit" } else { "miss" };
+        span.record("result", result);
+        tartan_telemetry::metrics().record_proof_cache(result);
+        found
+    }
+
     /// Keeps `proof` for `(did, rkey)`, evicting expired and oldest entries to stay within both
     /// `max_entries` and `max_bytes`.
     pub fn put(&self, did: &str, rkey: &str, proof: CachedProof) {
+        let span = tracing::info_span!(
+            "proof_cache.put",
+            did,
+            rkey,
+            evicted = tracing::field::Empty,
+        );
+        let _entered = span.enter();
         let entry_bytes = proof.approx_bytes(did, rkey);
         if self.max_entries == 0 || entry_bytes > self.max_bytes {
+            span.record("evicted", 0_u64);
             return;
         }
-        let mut state = self.lock();
-        let CacheState {
-            entries,
-            total_bytes,
-        } = &mut *state;
-        let key = (did.to_owned(), rkey.to_owned());
-        if let Some((_, old_bytes)) = entries.remove(&key) {
-            *total_bytes = total_bytes.saturating_sub(old_bytes);
-        }
-        let now = proof.fetched_at_ms;
-        if entries.len() >= self.max_entries
-            || total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        let mut evicted = 0_u64;
         {
-            entries.retain(|_, (kept, bytes)| {
-                let fresh = now - kept.fetched_at_ms < REUSE_MS;
-                if !fresh {
-                    *total_bytes = total_bytes.saturating_sub(*bytes);
-                }
-                fresh
-            });
-            while entries.len() >= self.max_entries
+            let mut state = self.lock();
+            let CacheState {
+                entries,
+                total_bytes,
+            } = &mut *state;
+            let key = (did.to_owned(), rkey.to_owned());
+            if let Some((_, old_bytes)) = entries.remove(&key) {
+                *total_bytes = total_bytes.saturating_sub(old_bytes);
+            }
+            let now = proof.fetched_at_ms;
+            if entries.len() >= self.max_entries
                 || total_bytes.saturating_add(entry_bytes) > self.max_bytes
             {
-                let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, (kept, _))| kept.fetched_at_ms)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                if let Some((_, removed_bytes)) = entries.remove(&oldest) {
-                    *total_bytes = total_bytes.saturating_sub(removed_bytes);
+                entries.retain(|_, (kept, bytes)| {
+                    let fresh = now - kept.fetched_at_ms < REUSE_MS;
+                    if !fresh {
+                        *total_bytes = total_bytes.saturating_sub(*bytes);
+                        evicted = evicted.saturating_add(1);
+                    }
+                    fresh
+                });
+                while entries.len() >= self.max_entries
+                    || total_bytes.saturating_add(entry_bytes) > self.max_bytes
+                {
+                    let Some(oldest) = entries
+                        .iter()
+                        .min_by_key(|(_, (kept, _))| kept.fetched_at_ms)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    if let Some((_, removed_bytes)) = entries.remove(&oldest) {
+                        *total_bytes = total_bytes.saturating_sub(removed_bytes);
+                        evicted = evicted.saturating_add(1);
+                    }
                 }
             }
+            *total_bytes = total_bytes.saturating_add(entry_bytes);
+            entries.insert(key, (proof, entry_bytes));
         }
-        *total_bytes = total_bytes.saturating_add(entry_bytes);
-        entries.insert(key, (proof, entry_bytes));
+        span.record("evicted", evicted);
+        if evicted > 0 {
+            tartan_telemetry::metrics().record_proof_cache_count("evict", evicted);
+        }
     }
 
     /// Drops every cached proof of `did`.
     pub fn drop_did(&self, did: &str) {
-        let mut state = self.lock();
-        let CacheState {
-            entries,
-            total_bytes,
-        } = &mut *state;
-        entries.retain(|(cached, _), (_, bytes)| {
-            if cached == did {
-                *total_bytes = total_bytes.saturating_sub(*bytes);
-                false
-            } else {
-                true
-            }
-        });
+        let span =
+            tracing::info_span!("proof_cache.drop_did", did, evicted = tracing::field::Empty,);
+        let _entered = span.enter();
+        let mut evicted = 0_u64;
+        {
+            let mut state = self.lock();
+            let CacheState {
+                entries,
+                total_bytes,
+            } = &mut *state;
+            entries.retain(|(cached, _), (_, bytes)| {
+                if cached == did {
+                    *total_bytes = total_bytes.saturating_sub(*bytes);
+                    evicted = evicted.saturating_add(1);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        span.record("evicted", evicted);
+        if evicted > 0 {
+            tartan_telemetry::metrics().record_proof_cache_count("evict", evicted);
+        }
     }
 
     /// Drops the cached proof of `(did, rkey)`.
     pub fn drop_record(&self, did: &str, rkey: &str) {
-        let mut state = self.lock();
-        if let Some((_, bytes)) = state.entries.remove(&(did.to_owned(), rkey.to_owned())) {
-            state.total_bytes = state.total_bytes.saturating_sub(bytes);
+        let span = tracing::info_span!(
+            "proof_cache.drop_record",
+            did,
+            rkey,
+            evicted = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let removed = {
+            let mut state = self.lock();
+            if let Some((_, bytes)) = state.entries.remove(&(did.to_owned(), rkey.to_owned())) {
+                state.total_bytes = state.total_bytes.saturating_sub(bytes);
+                true
+            } else {
+                false
+            }
+        };
+        span.record("evicted", u64::from(removed));
+        if removed {
+            tartan_telemetry::metrics().record_proof_cache("evict");
         }
     }
 
@@ -220,55 +276,74 @@ impl MemoryProofCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CachedProof>>,
     {
-        if let Some(cached) = self.get(did, rkey, now_ms) {
-            return Ok(cached);
-        }
-        let key = (did.to_owned(), rkey.to_owned());
-        loop {
-            let waiter = {
-                let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(cached) = self.get(did, rkey, now_ms) {
-                    return Ok(cached);
-                }
-                if let Some(existing) = inflight.get(&key) {
-                    Some(Arc::clone(existing))
-                } else {
-                    inflight.insert(key.clone(), Arc::new(Notify::new()));
-                    None
-                }
-            };
-            if let Some(notify) = waiter {
-                notify.notified().await;
-                if let Some(cached) = self.get(did, rkey, now_ms) {
-                    return Ok(cached);
-                }
-                // Leader failed or entry was dropped; loop to elect a new leader.
-                continue;
+        let span = tracing::info_span!(
+            "proof_cache.get_or_fetch",
+            did,
+            rkey,
+            result = tracing::field::Empty,
+        );
+        let span_inner = span.clone();
+        async move {
+            if let Some(cached) = self.get_raw(did, rkey, now_ms) {
+                span_inner.record("result", "hit");
+                tartan_telemetry::metrics().record_proof_cache("hit");
+                return Ok(cached);
             }
-            struct Guard<'a> {
-                inflight: &'a Mutex<HashMap<(String, String), Arc<Notify>>>,
-                key: (String, String),
-            }
-            impl Drop for Guard<'_> {
-                fn drop(&mut self) {
-                    let notify = self
-                        .inflight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&self.key);
-                    if let Some(notify) = notify {
-                        notify.notify_waiters();
+            let key = (did.to_owned(), rkey.to_owned());
+            loop {
+                let waiter = {
+                    let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(cached) = self.get_raw(did, rkey, now_ms) {
+                        span_inner.record("result", "hit");
+                        tartan_telemetry::metrics().record_proof_cache("hit");
+                        return Ok(cached);
+                    }
+                    if let Some(existing) = inflight.get(&key) {
+                        Some(Arc::clone(existing))
+                    } else {
+                        inflight.insert(key.clone(), Arc::new(Notify::new()));
+                        None
+                    }
+                };
+                if let Some(notify) = waiter {
+                    notify.notified().await;
+                    if let Some(cached) = self.get_raw(did, rkey, now_ms) {
+                        span_inner.record("result", "coalesced");
+                        tartan_telemetry::metrics().record_proof_cache("coalesced");
+                        return Ok(cached);
+                    }
+                    // Leader failed or entry was dropped; loop to elect a new leader.
+                    continue;
+                }
+                struct Guard<'a> {
+                    inflight: &'a Mutex<HashMap<(String, String), Arc<Notify>>>,
+                    key: (String, String),
+                }
+                impl Drop for Guard<'_> {
+                    fn drop(&mut self) {
+                        let notify = self
+                            .inflight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.key);
+                        if let Some(notify) = notify {
+                            notify.notify_waiters();
+                        }
                     }
                 }
+                let _guard = Guard {
+                    inflight: &self.inflight,
+                    key: key.clone(),
+                };
+                span_inner.record("result", "miss");
+                tartan_telemetry::metrics().record_proof_cache("miss");
+                let fetched = fetch().await?;
+                self.put(did, rkey, fetched.clone());
+                return Ok(fetched);
             }
-            let _guard = Guard {
-                inflight: &self.inflight,
-                key: key.clone(),
-            };
-            let fetched = fetch().await?;
-            self.put(did, rkey, fetched.clone());
-            return Ok(fetched);
         }
+        .instrument(span)
+        .await
     }
 }
 
