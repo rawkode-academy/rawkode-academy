@@ -22,9 +22,11 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tartan_forge::{NodeInfo, NodePath, identity_handle};
 use tartan_identity_api::{Authenticate, CredentialKind};
+use tracing::Instrument as _;
 
 const CLIENT: &str = "tartan-mcp";
 const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -355,9 +357,20 @@ fn client_key(
     bucket(ip)
 }
 
-fn check_limit(limiter: &RateLimiter, key: &str, message: &str) -> Result<(), ApiError> {
+fn check_limit(
+    limiter: &RateLimiter,
+    key: &str,
+    endpoint: &'static str,
+    message: &str,
+) -> Result<(), ApiError> {
     limiter.take(key).map_err(|retry_after| {
-        tracing::warn!(%key, retry_after, "{message}");
+        tracing::warn!(%key, endpoint, retry_after, "{message}");
+        tartan_telemetry::metrics().record_mcp_request(
+            endpoint,
+            None,
+            "rate_limited",
+            Duration::ZERO,
+        );
         ApiError::TooManyRequests {
             message: message.to_owned(),
             retry_after,
@@ -372,7 +385,12 @@ pub(crate) fn check_mcp_rate_limit(
 ) -> Result<(), ApiError> {
     let auth = server(state)?;
     let key = client_key(state, peer, headers);
-    check_limit(&auth.mcp_limit, &key, "too many MCP requests; retry later")
+    check_limit(
+        &auth.mcp_limit,
+        &key,
+        "mcp",
+        "too many MCP requests; retry later",
+    )
 }
 
 /// Validates that `secret` has `prefix` followed by 43 URL-safe base64 characters.
@@ -490,6 +508,7 @@ fn narrow_mcp_principal(mut principal: Principal, user: &User) -> Principal {
 }
 
 /// Resolves an MCP bearer token directly in-process without an intermediate token exchange.
+#[tracing::instrument(name = "mcp.oauth.authenticate", skip_all)]
 pub(crate) async fn authenticate_mcp(
     state: &GatewayState,
     secret: &str,
@@ -537,6 +556,7 @@ pub(crate) async fn resolve_mcp_repo(
 }
 
 /// Mints a short-lived Git-only bearer token directly in-process for `repo`.
+#[tracing::instrument(name = "mcp.oauth.issue_git_credentials", skip_all, fields(repository = %repo.path, push))]
 pub(crate) fn issue_git_credentials(
     state: &GatewayState,
     user: &User,
@@ -691,10 +711,14 @@ async fn register(
     headers: HeaderMap,
     Json(req): Json<Registration>,
 ) -> Result<Response, ApiError> {
+    let started = Instant::now();
+    let span = tracing::info_span!("mcp.oauth.register", outcome = tracing::field::Empty);
+    let _entered = span.enter();
     let auth = server(&state)?;
     check_limit(
         &auth.register_limit,
         &client_key(&state, peer, &headers),
+        "oauth/register",
         "too many OAuth registration requests; retry later",
     )?;
     let allowed = &auth.redirects;
@@ -705,6 +729,13 @@ async fn register(
             .iter()
             .all(|uri| allowed.iter().any(|a| a.as_str() == uri))
     {
+        span.record("outcome", "invalid_redirect_uri");
+        tartan_telemetry::metrics().record_mcp_request(
+            "oauth/register",
+            None,
+            "invalid",
+            started.elapsed(),
+        );
         return Ok(error("invalid_redirect_uri"));
     }
     if req
@@ -716,8 +747,17 @@ async fn register(
             .grant_types
             .is_some_and(|types| !types.iter().any(|g| g == "authorization_code"))
     {
+        span.record("outcome", "invalid_client_metadata");
+        tartan_telemetry::metrics().record_mcp_request(
+            "oauth/register",
+            None,
+            "invalid",
+            started.elapsed(),
+        );
         return Ok(error("invalid_client_metadata"));
     }
+    span.record("outcome", "ok");
+    tartan_telemetry::metrics().record_mcp_request("oauth/register", None, "ok", started.elapsed());
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -773,58 +813,64 @@ async fn consent(
     headers: HeaderMap,
     Query(q): Query<Authorization>,
 ) -> Result<Response, ApiError> {
-    let auth = server(&state)?;
-    check_limit(
-        &auth.authorize_limit,
-        &client_key(&state, peer, &headers),
-        "too many OAuth authorization requests; retry later",
-    )?;
-    let write = q.validate(&state)?;
-    let sign_in = || {
-        Ok(Redirect::to(&format!(
-            "/-/sign-in?return_to={}",
-            percent_encode(&uri.to_string())
-        ))
-        .into_response())
-    };
-    let Some(cookie) = state.access.session_secret(&headers) else {
-        return sign_in();
-    };
-    let principal = match current(&state, &sha256_hex(cookie)).await {
-        Err(ApiError::Unauthorized) => return sign_in(),
-        result => result?,
-    };
-    if write && !principal.rights.write {
-        return Err(forbidden());
-    }
-    let rights = if write {
-        "read, call extension tools, push Git branches and open drafts"
-    } else {
-        "read, clone and call read-only extension tools"
-    };
-    let account = principal
-        .account
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let page = format!(
-        r#"<!doctype html><title>Connect Tartan</title><main><h1>Connect Tartan MCP</h1>
+    let span = tracing::info_span!("mcp.oauth.consent");
+    async move {
+        let auth = server(&state)?;
+        check_limit(
+            &auth.authorize_limit,
+            &client_key(&state, peer, &headers),
+            "oauth/authorize",
+            "too many OAuth authorization requests; retry later",
+        )?;
+        let write = q.validate(&state)?;
+        let sign_in = || {
+            Ok(Redirect::to(&format!(
+                "/-/sign-in?return_to={}",
+                percent_encode(&uri.to_string())
+            ))
+            .into_response())
+        };
+        let Some(cookie) = state.access.session_secret(&headers) else {
+            return sign_in();
+        };
+        let principal = match current(&state, &sha256_hex(cookie)).await {
+            Err(ApiError::Unauthorized) => return sign_in(),
+            result => result?,
+        };
+        if write && !principal.rights.write {
+            return Err(forbidden());
+        }
+        let rights = if write {
+            "read, call extension tools, push Git branches and open drafts"
+        } else {
+            "read, clone and call read-only extension tools"
+        };
+        let account = principal
+            .account
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let page = format!(
+            r#"<!doctype html><title>Connect Tartan</title><main><h1>Connect Tartan MCP</h1>
     <p>As {account}, allow {CLIENT} to {rights} in <strong>{}</strong> for 30 minutes?</p>
     <form method="post"><button name="decision" value="allow">Allow</button>
     <button name="decision" value="deny">Deny</button></form></main>"#,
-        auth.repo.as_ref().map_or_else(
-            || "all repositories you can access on this forge".to_owned(),
-            ToString::to_string
+            auth.repo.as_ref().map_or_else(
+                || "all repositories you can access on this forge".to_owned(),
+                ToString::to_string
+            )
+        );
+        Ok((
+            [(
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+            )],
+            Html(page),
         )
-    );
-    Ok((
-        [(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-        )],
-        Html(page),
-    )
-        .into_response())
+            .into_response())
+    }
+    .instrument(span)
+    .await
 }
 
 #[derive(Deserialize)]
@@ -838,58 +884,87 @@ async fn approve(
     Query(q): Query<Authorization>,
     Form(form): Form<Decision>,
 ) -> Result<Response, ApiError> {
-    let auth = server(&state)?;
-    check_limit(
-        &auth.authorize_limit,
-        &client_key(&state, peer, &headers),
-        "too many OAuth authorization requests; retry later",
-    )?;
-    let write = q.validate(&state)?;
-    if let Some(response) = state.access.check_origin(&headers) {
-        return Ok(response);
-    }
-    let mut target = reqwest::Url::parse(&q.redirect_uri).map_err(|_| invalid())?;
-    target
-        .query_pairs_mut()
-        .append_pair("state", &q.state)
-        .append_pair("iss", origin(&state));
-    if form.decision != "allow" {
+    let started = Instant::now();
+    let span = tracing::info_span!("mcp.oauth.approve", outcome = tracing::field::Empty);
+    let span_inner = span.clone();
+    async move {
+        let auth = server(&state)?;
+        check_limit(
+            &auth.authorize_limit,
+            &client_key(&state, peer, &headers),
+            "oauth/authorize",
+            "too many OAuth authorization requests; retry later",
+        )?;
+        let write = q.validate(&state)?;
+        if let Some(response) = state.access.check_origin(&headers) {
+            span_inner.record("outcome", "csrf_rejected");
+            tartan_telemetry::metrics().record_mcp_request(
+                "oauth/authorize",
+                None,
+                "forbidden",
+                started.elapsed(),
+            );
+            return Ok(response);
+        }
+        let mut target = reqwest::Url::parse(&q.redirect_uri).map_err(|_| invalid())?;
         target
             .query_pairs_mut()
-            .append_pair("error", "access_denied");
-        return Ok(Redirect::to(target.as_str()).into_response());
+            .append_pair("state", &q.state)
+            .append_pair("iss", origin(&state));
+        if form.decision != "allow" {
+            target
+                .query_pairs_mut()
+                .append_pair("error", "access_denied");
+            span_inner.record("outcome", "denied");
+            tartan_telemetry::metrics().record_mcp_request(
+                "oauth/authorize",
+                None,
+                "denied",
+                started.elapsed(),
+            );
+            return Ok(Redirect::to(target.as_str()).into_response());
+        }
+        let session = sha256_hex(
+            state
+                .access
+                .session_secret(&headers)
+                .ok_or(ApiError::Unauthorized)?,
+        );
+        let principal = current(&state, &session).await?;
+        if write && !principal.rights.write {
+            return Err(forbidden());
+        }
+        let restriction = match &auth.repo {
+            Some(path) => Some((path.clone(), state.tree.repo(&state.client, path).await?.id)),
+            None => None,
+        };
+        let code = random()?;
+        let at = now(&state);
+        let user = User {
+            session: session.clone(),
+            restriction,
+            write,
+            until: at + 1800000,
+        };
+        auth.insert(
+            &code,
+            &session,
+            Grant::Code(user, q.code_challenge, q.redirect_uri.clone()),
+            at + 60000,
+            at,
+        )?;
+        target.query_pairs_mut().append_pair("code", &code);
+        span_inner.record("outcome", "ok");
+        tartan_telemetry::metrics().record_mcp_request(
+            "oauth/authorize",
+            None,
+            "ok",
+            started.elapsed(),
+        );
+        Ok(Redirect::to(target.as_str()).into_response())
     }
-    let session = sha256_hex(
-        state
-            .access
-            .session_secret(&headers)
-            .ok_or(ApiError::Unauthorized)?,
-    );
-    let principal = current(&state, &session).await?;
-    if write && !principal.rights.write {
-        return Err(forbidden());
-    }
-    let restriction = match &auth.repo {
-        Some(path) => Some((path.clone(), state.tree.repo(&state.client, path).await?.id)),
-        None => None,
-    };
-    let code = random()?;
-    let at = now(&state);
-    let user = User {
-        session: session.clone(),
-        restriction,
-        write,
-        until: at + 1800000,
-    };
-    auth.insert(
-        &code,
-        &session,
-        Grant::Code(user, q.code_challenge, q.redirect_uri.clone()),
-        at + 60000,
-        at,
-    )?;
-    target.query_pairs_mut().append_pair("code", &code);
-    Ok(Redirect::to(target.as_str()).into_response())
+    .instrument(span)
+    .await
 }
 
 #[derive(Deserialize)]
@@ -909,62 +984,151 @@ async fn token(
     headers: HeaderMap,
     Form(req): Form<Token>,
 ) -> Result<Response, ApiError> {
-    let auth = server(&state)?;
-    check_limit(
-        &auth.token_limit,
-        &client_key(&state, peer, &headers),
-        "too many OAuth token requests; retry later",
-    )?;
-    let at = now(&state);
-    let (user, aud) = match req.grant_type.as_str() {
-        "authorization_code" => {
-            if req.client_id.as_deref() != Some(CLIENT)
-                || !req.redirect_uri.as_deref().is_some_and(|r| auth.allows(r))
-                || req.resource != format!("{}/mcp", origin(&state))
-            {
-                return Ok(error("invalid_grant"));
-            }
-            let key = sha256_hex(&req.code.unwrap_or_default());
-            let Some((user, challenge, redirect)) = auth.grants.take_code(&key, at) else {
-                return Ok(error("invalid_grant"));
-            };
-            let verifier = req.code_verifier.unwrap_or_default();
-            if !(43..=128).contains(&verifier.len())
-                || !verifier
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
-                || URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != challenge
-                || req.redirect_uri.as_deref() != Some(redirect.as_str())
-            {
-                return Ok(error("invalid_grant"));
-            }
-            (user, Audience::Mcp)
-        }
-        EXCHANGE => {
-            if req.resource != format!("{}/-/oauth/api", origin(&state))
-                || req.subject_token_type.as_deref() != Some(ACCESS)
-            {
-                return Ok(error("invalid_target"));
-            }
-            let Ok(user) = auth.access(&req.subject_token.unwrap_or_default(), Audience::Mcp, at)
-            else {
-                return Ok(error("invalid_grant"));
-            };
-            (user, Audience::Api)
-        }
-        _ => return Ok(error("unsupported_grant_type")),
+    let started = Instant::now();
+    let grant_label = match req.grant_type.as_str() {
+        "authorization_code" => "authorization_code",
+        EXCHANGE => "token_exchange",
+        _ => "unsupported",
     };
-    match current(&state, &user.session).await {
-        Ok(_) => {}
-        Err(ApiError::Unauthorized | ApiError::Forbidden(_) | ApiError::NotFound(_)) => {
-            return Ok(error("invalid_grant"));
+    let span = tracing::info_span!(
+        "mcp.oauth.token",
+        grant_type = grant_label,
+        outcome = tracing::field::Empty,
+    );
+    let span_inner = span.clone();
+    async move {
+        let auth = server(&state)?;
+        check_limit(
+            &auth.token_limit,
+            &client_key(&state, peer, &headers),
+            "oauth/token",
+            "too many OAuth token requests; retry later",
+        )?;
+        let at = now(&state);
+        let (user, aud) = match req.grant_type.as_str() {
+            "authorization_code" => {
+                if req.client_id.as_deref() != Some(CLIENT)
+                    || !req.redirect_uri.as_deref().is_some_and(|r| auth.allows(r))
+                    || req.resource != format!("{}/mcp", origin(&state))
+                {
+                    span_inner.record("outcome", "invalid_grant");
+                    tartan_telemetry::metrics().record_mcp_request(
+                        "oauth/token",
+                        Some(grant_label),
+                        "denied",
+                        started.elapsed(),
+                    );
+                    return Ok(error("invalid_grant"));
+                }
+                let key = sha256_hex(&req.code.unwrap_or_default());
+                let Some((user, challenge, redirect)) = auth.grants.take_code(&key, at) else {
+                    span_inner.record("outcome", "invalid_grant");
+                    tartan_telemetry::metrics().record_mcp_request(
+                        "oauth/token",
+                        Some(grant_label),
+                        "denied",
+                        started.elapsed(),
+                    );
+                    return Ok(error("invalid_grant"));
+                };
+                let verifier = req.code_verifier.unwrap_or_default();
+                if !(43..=128).contains(&verifier.len())
+                    || !verifier
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+                    || URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != challenge
+                    || req.redirect_uri.as_deref() != Some(redirect.as_str())
+                {
+                    span_inner.record("outcome", "invalid_grant");
+                    tartan_telemetry::metrics().record_mcp_request(
+                        "oauth/token",
+                        Some(grant_label),
+                        "denied",
+                        started.elapsed(),
+                    );
+                    return Ok(error("invalid_grant"));
+                }
+                (user, Audience::Mcp)
+            }
+            EXCHANGE => {
+                if req.resource != format!("{}/-/oauth/api", origin(&state))
+                    || req.subject_token_type.as_deref() != Some(ACCESS)
+                {
+                    span_inner.record("outcome", "invalid_target");
+                    tartan_telemetry::metrics().record_mcp_request(
+                        "oauth/token",
+                        Some(grant_label),
+                        "denied",
+                        started.elapsed(),
+                    );
+                    return Ok(error("invalid_target"));
+                }
+                let Ok(user) =
+                    auth.access(&req.subject_token.unwrap_or_default(), Audience::Mcp, at)
+                else {
+                    span_inner.record("outcome", "invalid_grant");
+                    tartan_telemetry::metrics().record_mcp_request(
+                        "oauth/token",
+                        Some(grant_label),
+                        "denied",
+                        started.elapsed(),
+                    );
+                    return Ok(error("invalid_grant"));
+                };
+                (user, Audience::Api)
+            }
+            _ => {
+                span_inner.record("outcome", "unsupported_grant_type");
+                tartan_telemetry::metrics().record_mcp_request(
+                    "oauth/token",
+                    Some(grant_label),
+                    "invalid",
+                    started.elapsed(),
+                );
+                return Ok(error("unsupported_grant_type"));
+            }
+        };
+        match current(&state, &user.session).await {
+            Ok(_) => {}
+            Err(ApiError::Unauthorized | ApiError::Forbidden(_) | ApiError::NotFound(_)) => {
+                span_inner.record("outcome", "invalid_grant");
+                tartan_telemetry::metrics().record_mcp_request(
+                    "oauth/token",
+                    Some(grant_label),
+                    "denied",
+                    started.elapsed(),
+                );
+                return Ok(error("invalid_grant"));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to verify browser session during OAuth token issuance");
+                span_inner.record("outcome", "error");
+                tartan_telemetry::metrics().record_mcp_request(
+                    "oauth/token",
+                    Some(grant_label),
+                    "error",
+                    started.elapsed(),
+                );
+                return Err(e);
+            }
         }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to verify browser session during OAuth token issuance");
-            return Err(e);
-        }
+        let issued = auth.issue(user, aud, now(&state));
+        let outcome = match &issued {
+            Ok(resp) if resp.status().is_success() => "ok",
+            Ok(_) => "denied",
+            Err(_) => "error",
+        };
+        span_inner.record("outcome", outcome);
+        tartan_telemetry::metrics().record_mcp_request(
+            "oauth/token",
+            Some(grant_label),
+            outcome,
+            started.elapsed(),
+        );
+        issued
     }
-    auth.issue(user, aud, now(&state))
+    .instrument(span)
+    .await
 }
 
 async fn api(

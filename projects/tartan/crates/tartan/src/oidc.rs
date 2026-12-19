@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{FromRequest as _, Query, Request, State};
@@ -22,9 +22,9 @@ use openidconnect::core::{
     CoreProviderMetadata,
 };
 use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
-    EndpointSet, IdTokenClaims, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
-    Scope, TokenResponse as _,
+    AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet,
+    EndpointNotSet, EndpointSet, IdTokenClaims, IssuerUrl, Nonce, PkceCodeChallenge,
+    PkceCodeVerifier, RedirectUrl, Scope, TokenResponse as _,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -35,6 +35,8 @@ use tartan_identity_api::{
     PendingSignIn, SignInCapacity, SignInOidc,
 };
 use tokio::sync::Mutex;
+use tracing::Instrument as _;
+use tracing::instrument::WithSubscriber as _;
 
 use crate::access::{CsrfOriginLayer, cookie_value};
 use crate::auth::{
@@ -48,6 +50,36 @@ use crate::gateway::{GatewayState, HttpClientFactory};
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
 /// The callback path, the same for every provider.
 pub const CALLBACK_PATH: &str = "/-/auth/oidc/callback";
+
+/// Outbound HTTP adapter for `openidconnect` that injects the active W3C `traceparent` and
+/// `tracestate` headers into discovery and token-exchange requests.
+struct TracingHttpClient(reqwest::Client);
+
+impl<'c> AsyncHttpClient<'c> for TracingHttpClient {
+    type Error = <reqwest::Client as AsyncHttpClient<'c>>::Error;
+    type Future = <reqwest::Client as AsyncHttpClient<'c>>::Future;
+
+    fn call(&'c self, mut request: openidconnect::HttpRequest) -> Self::Future {
+        let (traceparent, tracestate) = tartan_telemetry::current_trace_headers();
+        if let Some(tp) = traceparent
+            && let Ok(value) = openidconnect::http::HeaderValue::from_str(&tp)
+        {
+            request.headers_mut().insert(
+                openidconnect::http::HeaderName::from_static(tartan_telemetry::TRACEPARENT_HEADER),
+                value,
+            );
+        }
+        if let Some(ts) = tracestate
+            && let Ok(value) = openidconnect::http::HeaderValue::from_str(&ts)
+        {
+            request.headers_mut().insert(
+                openidconnect::http::HeaderName::from_static(tartan_telemetry::TRACESTATE_HEADER),
+                value,
+            );
+        }
+        self.0.call(request)
+    }
+}
 
 /// The client type a discovery document gives.
 type DiscoveredClient = CoreClient<
@@ -160,6 +192,11 @@ impl OidcProviders {
     }
 
     /// Provider `id`'s client, from its discovery document (fetched when missing or stale).
+    #[tracing::instrument(
+        name = "oidc.discover",
+        skip_all,
+        fields(provider = id, cache_hit = tracing::field::Empty)
+    )]
     async fn client(
         &self,
         id: &str,
@@ -178,24 +215,54 @@ impl OidcProviders {
             }
         };
         let metadata = match cached {
-            Some(metadata) => metadata,
+            Some(metadata) => {
+                tracing::Span::current().record("cache_hit", true);
+                metadata
+            }
             None => {
+                tracing::Span::current().record("cache_hit", false);
                 // Perform network discovery without holding `provider.discovered`.
                 let issuer =
                     IssuerUrl::new(provider.config.issuer.clone()).map_err(|_| unreachable())?;
-                let http = self.http.clone();
-                let discovered =
-                    guarded(
-                        async move { CoreProviderMetadata::discover_async(issuer, &http).await },
-                    )
-                    .await;
+                let http = TracingHttpClient(self.http.clone());
+                let started = Instant::now();
+                let span = tracing::Span::current();
+                let dispatch = tracing::dispatcher::get_default(Clone::clone);
+                let discovered = guarded(
+                    async move { CoreProviderMetadata::discover_async(issuer, &http).await }
+                        .instrument(span)
+                        .with_subscriber(dispatch),
+                )
+                .await;
                 let metadata = match discovered {
-                    Some(Ok(metadata)) => metadata,
+                    Some(Ok(metadata)) => {
+                        tartan_telemetry::metrics().record_http_client(
+                            "oidc",
+                            "GET",
+                            Some(200),
+                            started.elapsed(),
+                        );
+                        metadata
+                    }
                     Some(Err(error)) => {
+                        tartan_telemetry::metrics().record_http_client(
+                            "oidc",
+                            "GET",
+                            None,
+                            started.elapsed(),
+                        );
                         tracing::warn!(provider = id, %error, "OpenID discovery failed");
                         return Err(unreachable());
                     }
-                    None => return Err(unreachable()),
+                    None => {
+                        tartan_telemetry::metrics().record_http_client(
+                            "oidc",
+                            "GET",
+                            None,
+                            started.elapsed(),
+                        );
+                        return Err(unreachable());
+                    }
                 };
                 if !discovery_endpoints_safe(&provider.config.issuer, &metadata) {
                     tracing::warn!(
@@ -338,6 +405,7 @@ async fn login(
     }
 }
 
+#[tracing::instrument(name = "oidc.login", skip_all, fields(provider = provider_id))]
 async fn start(
     state: &GatewayState,
     client_ip: &str,
@@ -444,6 +512,7 @@ fn claimed_name<AC: openidconnect::AdditionalClaims>(
 }
 
 /// `GET /-/auth/oidc/callback`.
+#[tracing::instrument(name = "oidc.callback", skip_all)]
 async fn callback(
     State(state): State<GatewayState>,
     ClientIp(client_ip): ClientIp,
@@ -572,6 +641,7 @@ fn capped_user_agent(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Exchanges `code` at provider `provider_id` and verifies the ID token it answers.
+#[tracing::instrument(name = "oidc.exchange", skip_all, fields(provider = provider_id))]
 async fn exchange(
     providers: &Arc<OidcProviders>,
     provider_id: &str,
@@ -581,57 +651,90 @@ async fn exchange(
 ) -> Result<Verified, Failure> {
     let (client, config) = providers.client(provider_id, redirect).await?;
     let issuer = config.issuer.clone();
-    let http = providers.http.clone();
-    let exchanged = guarded(async move {
-        let request = client
-            .exchange_code(AuthorizationCode::new(code))
-            .map_err(|error| error.to_string())?
-            .set_pkce_verifier(PkceCodeVerifier::new(stored.verifier));
-        let tokens = match request.request_async(&http).await {
-            Ok(tokens) => tokens,
-            Err(openidconnect::RequestTokenError::ServerResponse(response)) => {
-                return Ok(Err((
-                    response.error().to_string(),
-                    response.error_description().cloned(),
-                )));
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        let Some(id_token) = tokens.id_token() else {
-            return Ok(Ok(Err("the token response has no id_token".to_owned())));
-        };
-        let verifier = client.id_token_verifier();
-        let nonce = Nonce::new(stored.nonce);
-        let claims = match id_token.claims(&verifier, &nonce) {
-            Ok(claims) => claims,
-            Err(error) => return Ok(Ok(Err(error.to_string()))),
-        };
-        let email = match claims.email_verified() {
-            Some(true) => claims.email().map(|email| email.as_str().to_owned()),
-            _ => None,
-        };
-        Ok(Ok(Ok(Verified {
-            subject: claims.subject().as_str().to_owned(),
-            name: claimed_name(claims),
-            email,
-        })))
-    })
+    let http = TracingHttpClient(providers.http.clone());
+    let started = Instant::now();
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let exchanged = guarded(
+        async move {
+            let request = client
+                .exchange_code(AuthorizationCode::new(code))
+                .map_err(|error| error.to_string())?
+                .set_pkce_verifier(PkceCodeVerifier::new(stored.verifier));
+            let tokens = match request.request_async(&http).await {
+                Ok(tokens) => tokens,
+                Err(openidconnect::RequestTokenError::ServerResponse(response)) => {
+                    return Ok(Err((
+                        response.error().to_string(),
+                        response.error_description().cloned(),
+                    )));
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            let Some(id_token) = tokens.id_token() else {
+                return Ok(Ok(Err("the token response has no id_token".to_owned())));
+            };
+            let verifier = client.id_token_verifier();
+            let nonce = Nonce::new(stored.nonce);
+            let claims = match id_token.claims(&verifier, &nonce) {
+                Ok(claims) => claims,
+                Err(error) => return Ok(Ok(Err(error.to_string()))),
+            };
+            let email = match claims.email_verified() {
+                Some(true) => claims.email().map(|email| email.as_str().to_owned()),
+                _ => None,
+            };
+            Ok(Ok(Ok(Verified {
+                subject: claims.subject().as_str().to_owned(),
+                name: claimed_name(claims),
+                email,
+            })))
+        }
+        .instrument(span)
+        .with_subscriber(dispatch),
+    )
     .await;
     match exchanged {
-        Some(Ok(Ok(Ok(verified)))) => Ok(verified),
+        Some(Ok(Ok(Ok(verified)))) => {
+            tartan_telemetry::metrics().record_http_client(
+                "oidc",
+                "POST",
+                Some(200),
+                started.elapsed(),
+            );
+            Ok(verified)
+        }
         Some(Ok(Ok(Err(reason)))) => {
+            tartan_telemetry::metrics().record_http_client(
+                "oidc",
+                "POST",
+                Some(200),
+                started.elapsed(),
+            );
             tracing::warn!(provider = provider_id, %reason, "an ID token was refused");
             Err(Failure::new("invalid_token").host(&issuer))
         }
-        Some(Ok(Err((error, description)))) => Err(Failure::new("client_rejected")
-            .host(&issuer)
-            .detail("error", Some(&error))
-            .detail("error_description", description.as_deref())),
+        Some(Ok(Err((error, description)))) => {
+            tartan_telemetry::metrics().record_http_client(
+                "oidc",
+                "POST",
+                Some(400),
+                started.elapsed(),
+            );
+            Err(Failure::new("client_rejected")
+                .host(&issuer)
+                .detail("error", Some(&error))
+                .detail("error_description", description.as_deref()))
+        }
         Some(Err(reason)) => {
+            tartan_telemetry::metrics().record_http_client("oidc", "POST", None, started.elapsed());
             tracing::warn!(provider = provider_id, %reason, "the code exchange failed");
             Err(Failure::new("server_unreachable").host(&issuer))
         }
-        None => Err(Failure::new("server_unreachable").host(&issuer)),
+        None => {
+            tartan_telemetry::metrics().record_http_client("oidc", "POST", None, started.elapsed());
+            Err(Failure::new("server_unreachable").host(&issuer))
+        }
     }
 }
 

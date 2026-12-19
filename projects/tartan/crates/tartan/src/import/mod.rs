@@ -420,10 +420,18 @@ fn destination(repo: &NodeInfo, principal: &Principal) -> anyhow::Result<git::Re
         headers.push(format!("Authorization: Bearer {token}"));
         headers.push(format!("X-Walgit-Principal: {}", principal.account));
     }
+    let (traceparent, tracestate) = tartan_telemetry::current_trace_headers();
+    if let Some(tp) = traceparent {
+        headers.push(format!("{}: {tp}", tartan_telemetry::TRACEPARENT_HEADER));
+    }
+    if let Some(ts) = tracestate {
+        headers.push(format!("{}: {ts}", tartan_telemetry::TRACESTATE_HEADER));
+    }
     Ok(git::Remote { url, headers })
 }
 
 /// `POST /-/api/imports/preview` reads both tips. It neither creates a job nor changes Git.
+#[tracing::instrument(name = "import.preview", skip_all, fields(repository = %body.repository))]
 async fn preview(
     State(state): State<GatewayState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -450,6 +458,7 @@ async fn preview(
 }
 
 /// `POST /-/api/imports`: start an owner-authorized job.
+#[tracing::instrument(name = "import.start", skip_all, fields(repository = %body.repository))]
 async fn start(
     State(state): State<GatewayState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -583,7 +592,7 @@ async fn start(
         code: body.code,
         issues,
     };
-    tokio::spawn(run.run());
+    tartan_telemetry::spawn_instrumented(run.run());
     Ok((StatusCode::ACCEPTED, Json(view)))
 }
 
@@ -669,31 +678,46 @@ impl Run {
     }
 
     async fn run(self) {
+        use tracing::Instrument as _;
+
         let (id, path) = {
             let job = self.job.lock().unwrap_or_else(|e| e.into_inner());
             (job.id.clone(), job.path.clone())
         };
-        tracing::info!(%id, %path, repository = %self.meta.full_name, "import started");
-        let shutdown = self.state.imports.shutdown.clone();
-        let outcome = tokio::select! {
-            () = shutdown.cancelled() => Err("import cancelled during gateway shutdown".to_owned()),
-            result = async {
-                let _permit = self
-                    .state
-                    .imports
-                    .slots
-                    .acquire()
-                    .await
-                    .map_err(|_| "import runner unavailable".to_owned())?;
-                self.steps().await
-            } => result,
-        };
-        if let Err(error) = &outcome {
-            tracing::warn!(%id, %path, %error, "import failed");
-        } else {
-            tracing::info!(%id, %path, "import finished");
+        let span = tracing::info_span!(
+            "import.job",
+            job_id = %id,
+            %path,
+            repository = %self.meta.full_name,
+            code = self.code,
+            issues = self.issues,
+            refresh = self.refresh.is_some(),
+        );
+        async move {
+            tracing::info!(%id, %path, repository = %self.meta.full_name, "import started");
+            let shutdown = self.state.imports.shutdown.clone();
+            let outcome = tokio::select! {
+                () = shutdown.cancelled() => Err("import cancelled during gateway shutdown".to_owned()),
+                result = async {
+                    let _permit = self
+                        .state
+                        .imports
+                        .slots
+                        .acquire()
+                        .await
+                        .map_err(|_| "import runner unavailable".to_owned())?;
+                    self.steps().await
+                } => result,
+            };
+            if let Err(error) = &outcome {
+                tracing::warn!(%id, %path, %error, "import failed");
+            } else {
+                tracing::info!(%id, %path, "import finished");
+            }
+            self.finish(outcome.err());
         }
-        self.finish(outcome.err());
+        .instrument(span)
+        .await
     }
 
     async fn steps(&self) -> StepResult<()> {
@@ -721,6 +745,7 @@ impl Run {
         Ok(())
     }
 
+    #[tracing::instrument(name = "import.refresh", skip_all, fields(repository = %self.meta.full_name))]
     async fn refresh(&self, preview: &git::Preview) -> anyhow::Result<()> {
         self.update(
             "code",
@@ -748,6 +773,7 @@ impl Run {
     }
 
     /// Clones the source and pushes it.
+    #[tracing::instrument(name = "import.code", skip_all, fields(repository = %self.meta.full_name))]
     async fn code(&self) -> StepResult<()> {
         self.update(
             "code",
@@ -881,6 +907,7 @@ impl Run {
     }
 
     /// Reads the issues and their comments from GitHub and imports them in batches.
+    #[tracing::instrument(name = "import.issues", skip_all, fields(repository = %self.meta.full_name))]
     async fn import_issues(&self, labels: &[String]) -> StepResult<()> {
         let fail = |message: String| {
             self.update("issues", StepState::Failed, Some(message.clone()));

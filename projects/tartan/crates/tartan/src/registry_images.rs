@@ -34,6 +34,7 @@ use tartan_forge::{
     ListOciTags, NodeInfo, NodeKind, NodePath, OciBlobQuery, PutOciManifest, PutOciManifestReply,
     RecordOciBlob, ResolveOciManifest, repo_handle,
 };
+use tracing::Instrument as _;
 
 use crate::gateway::GatewayState;
 use crate::git_proxy::Refusal;
@@ -203,6 +204,17 @@ pub(crate) async fn check_login(
     state: &GatewayState,
     headers: &HeaderMap,
 ) -> Result<(), RegistryError> {
+    let span = tracing::info_span!("oci.check_login", outcome = tracing::field::Empty);
+    let result = check_login_inner(state, headers)
+        .instrument(span.clone())
+        .await;
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    span.record("outcome", outcome);
+    tartan_telemetry::metrics().record_oci_request("check_login", outcome);
+    result
+}
+
+async fn check_login_inner(state: &GatewayState, headers: &HeaderMap) -> Result<(), RegistryError> {
     let Some(secret) = crate::git_proxy::presented_secret(headers) else {
         return Err(RegistryError::unauthorized("sign in to use the registry"));
     };
@@ -255,8 +267,51 @@ pub(crate) async fn check_login(
     }
 }
 
+fn oci_op(route: &Route<'_>, method: &Method) -> &'static str {
+    match (route, method) {
+        (Route::Tags(_), &Method::GET) => "tags_list",
+        (Route::Manifest(_, _), &Method::GET) => "manifest_get",
+        (Route::Manifest(_, _), &Method::HEAD) => "manifest_head",
+        (Route::Manifest(_, _), &Method::PUT) => "manifest_put",
+        (Route::Blob(_, _), &Method::GET) => "blob_get",
+        (Route::Blob(_, _), &Method::HEAD) => "blob_head",
+        (Route::Upload(_, None), &Method::POST) => "upload_start",
+        (Route::Upload(_, Some(_)), &Method::PATCH) => "upload_patch",
+        (Route::Upload(_, Some(_)), &Method::PUT) => "upload_complete",
+        (Route::Upload(_, Some(_)), &Method::GET) => "upload_status",
+        (Route::Upload(_, Some(_)), &Method::DELETE) => "upload_cancel",
+        _ => "unsupported",
+    }
+}
+
 /// Serves an image resource.
 pub(crate) async fn serve(
+    state: &GatewayState,
+    route: Route<'_>,
+    request: Request,
+) -> Result<Response, RegistryError> {
+    let op = oci_op(&route, &request.method);
+    let span = tracing::info_span!(
+        "oci.request",
+        op,
+        image = route.name(),
+        http.request.method = %request.method,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    let result = serve_inner(state, route, request)
+        .instrument(span.clone())
+        .await;
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    span.record("outcome", outcome);
+    if result.is_err() {
+        span.record("otel.status_code", "ERROR");
+    }
+    tartan_telemetry::metrics().record_oci_request(op, outcome);
+    result
+}
+
+async fn serve_inner(
     state: &GatewayState,
     route: Route<'_>,
     request: Request,
