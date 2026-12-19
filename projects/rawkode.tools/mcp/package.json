@@ -12,8 +12,8 @@
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "1.4.2",
-    "@modelcontextprotocol/server": "2.4.0",
-    "agents": "0.36.0",
+    "@modelcontextprotocol/server": "2.5.0",
+    "agents": "0.37.0",
     "zod": "4.3.6"
   },
   "overrides": {
