@@ -18,9 +18,9 @@ ARG DEBIAN_RELEASE=trixie
 ARG RUST_VERSION=1.100.1
 ARG NODE_VERSION=22
 ARG NIX_VERSION=2.28.3
-ARG CUENV_VERSION=0.93.0
+ARG CUENV_VERSION=0.94.0
 # SHA-256 of the release asset cuenv-linux-x64 (matches GitHub's asset digest). Change both together.
-ARG CUENV_SHA256_AMD64=8deb0b3e640e150747e19b4d6a1f4d4d321caf9dfd415709dc7721b24d489a78
+ARG CUENV_SHA256_AMD64=8549fb657a87e4f661c5b3cf926e778b77380c7b8ca55fbb9574d605e6a2fc83
 ARG CUENV_DOWNLOAD_URL=""
 # Rootless BuildKit for image tasks (see "Images from CI" in docs/ci.mdx). Change both together.
 ARG BUILDKIT_IMAGE=docker.io/moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585

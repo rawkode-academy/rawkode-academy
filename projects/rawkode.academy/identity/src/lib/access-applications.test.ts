@@ -24,6 +24,18 @@ describe("access applications", () => {
 		).toBeDefined();
 	});
 
+	test("Rawkode Cloud exposes only the roles the cluster binds", () => {
+		const manifest = readFileSync(
+			new URL("../../../../rawkode.cloud/gitops/academy.yaml", import.meta.url),
+			"utf8",
+		);
+		const bound = [...manifest.matchAll(/name: academy:(\S+)/g)].map((match) => match[1]);
+		const offered = ACCESS_APPLICATIONS.find(
+			(app) => app.clientId === "rawkode-cloud-kubectl",
+		)?.roles.map((role) => role.key);
+		expect(offered?.sort()).toEqual(bound.sort());
+	});
+
 	test("client_approver is not an identity role", () => {
 		expect(
 			findAccessRole("rawkode-studio", "client_approver"),

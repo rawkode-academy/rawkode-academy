@@ -1,0 +1,24 @@
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: bootstrap
+  namespace: flux-system
+spec:
+  interval: 5m
+  url: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform
+  ref:
+    digest: sha256:13a52e6d23fe0e9fb40cd56edb3c56a0906207e5382d43227b7770e211210795
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: bootstrap
+  namespace: flux-system
+spec:
+  interval: 5m
+  path: ./
+  prune: true
+  wait: true
+  sourceRef:
+    kind: OCIRepository
+    name: bootstrap

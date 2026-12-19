@@ -1,16 +1,4 @@
-# Warpgate uses a rotating, externally held TokenRequest credential.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: warpgate-access
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: observer
-  namespace: warpgate-access
-automountServiceAccountToken: false
----
+# Academy roles for the rawkode-cloud-kubectl client arrive as "academy:<role>".
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -35,6 +23,20 @@ roleRef:
   kind: ClusterRole
   name: academy-observer
 subjects:
-  - kind: ServiceAccount
-    name: observer
-    namespace: warpgate-access
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: academy:observer
+---
+# Full control of the cluster, including Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: academy-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: academy:admin

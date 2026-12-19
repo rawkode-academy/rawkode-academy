@@ -68,7 +68,7 @@ jobs:
             aarch64) arch=arm64 ;;
             *) exit 1 ;;
           esac
-          curl -fsSL --retry 3 "https://github.com/cuenv/cuenv/releases/download/0.91.1/cuenv-linux-$arch" -o "$RUNNER_TEMP/cuenv"
+          curl -fsSL --retry 3 "https://github.com/cuenv/cuenv/releases/download/0.94.0/cuenv-linux-$arch" -o "$RUNNER_TEMP/cuenv"
           chmod +x "$RUNNER_TEMP/cuenv"
           module="$RUNNER_TEMP/provider-types"
           mkdir -p "$module/cue.mod"
