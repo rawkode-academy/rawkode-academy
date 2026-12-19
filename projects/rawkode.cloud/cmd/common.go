@@ -22,11 +22,7 @@ import (
 )
 
 const (
-	defaultTalosNodeFQDNSuffix       = "rka.internal"
-	defaultTalosAPINetbirdSubnet     = "100.64.0.0/10"
-	envTalosAllowedSubnets           = "TALOS_API_ALLOWED_SUBNETS"
-	infisicalNBSetupKeyPrimary       = "NB_SETUP_KEY"
-	infisicalNBSetupKeyCompatibility = "NETBIRD_SETUP_KEY"
+	defaultTalosNodeFQDNSuffix = "rka.internal"
 )
 
 func loadConfigForClusterOrFile(clusterName, filePath string) (*config.Config, string, error) {
@@ -40,6 +36,11 @@ func loadConfigForClusterOrFile(clusterName, filePath string) (*config.Config, s
 		return nil, "", fmt.Errorf("load config %s: %w", resolved, err)
 	}
 
+	if cfg.Cluster.PrivateManagement {
+		if err := validateSources(cfg); err != nil {
+			return nil, "", err
+		}
+	}
 	infClient, err := getOrCreateInfisicalClient(context.Background(), cfg)
 	if err != nil {
 		return nil, "", fmt.Errorf("create infisical client: %w", err)
@@ -152,6 +153,9 @@ func loadNodeState(ctx context.Context, cfg *config.Config) (*clusterstate.Nodes
 			publicIP, privateIP := extractServerIPs(server)
 			if cfg.Cluster.PrivateManagement {
 				privateIP = links[server.ID].IP
+				if err := matchReservation(cfg, server.Name, privateIP); err != nil {
+					return nil, err
+				}
 			}
 			status := nodeStatusFromServerStatus(server.Status)
 			nodes = append(nodes, clusterstate.NodeState{
@@ -339,20 +343,27 @@ func infisicalSecretPathReadCandidates(cfg *config.Config) []string {
 }
 
 func renderNodeTalosConfig(cfg *config.Config, machineConfig []byte, nodeName, nodeRole, privateIP string, vlan uint32) ([]byte, error) {
-	subject := ""
-	if cfg != nil {
-		subject = cfg.Cluster.AcademySubject
-	}
+	sans := nodeTalosCertSANs(nodeName)
 	if cfg == nil || !cfg.Cluster.PrivateManagement {
 		privateIP = ""
-	} else if _, err := managementEndpoint(cfg, "", privateIP); err != nil {
-		return nil, err
+	} else {
+		if err := validateSources(cfg); err != nil {
+			return nil, err
+		}
+		if err := matchReservation(cfg, nodeName, privateIP); err != nil {
+			return nil, err
+		}
+		sans = append(sans, privateIP)
 	}
-	out, err := talos.RenderNode(machineConfig, nodeName, nodeTalosCertSANs(nodeName), nodeRole == config.NodeTypeControlPlane, cfg != nil && cfg.MayastorEnabled(), subject, privateIP)
+	out, err := talos.RenderNode(machineConfig, nodeName, sans, nodeRole == config.NodeTypeControlPlane, cfg != nil && cfg.MayastorEnabled(), privateIP)
 	if err != nil || privateIP == "" {
 		return out, err
 	}
-	return talos.WithPrivateNetwork(out, cfg.Cluster.PrivateUplink, vlan)
+	out, err = talos.WithPrivateNetwork(out, cfg.Cluster.PrivateUplink, vlan)
+	if err != nil {
+		return nil, err
+	}
+	return appendManagement(out, cfg)
 }
 
 func nodeTalosCertSANs(nodeName string) []string {
@@ -375,85 +386,10 @@ func nodeTalosCertSANs(nodeName string) []string {
 	return sans
 }
 
-func netbirdSetupKeyLookupTargets(cfg *config.Config, secretPathOverride, secretKeyOverride string) (string, []string) {
-	secretPath := strings.TrimSpace(secretPathOverride)
-	if secretPath == "" && cfg != nil {
-		secretPath = strings.TrimSpace(cfg.Infisical.NetbirdSecretPath)
-	}
-	if secretPath == "" && cfg != nil {
-		secretPath = strings.TrimSpace(cfg.Infisical.SecretPath)
-	}
-	if secretPath == "" {
-		secretPath = infisicalSecretPathForCluster(cfg)
-	}
-
-	secretKey := strings.TrimSpace(secretKeyOverride)
-	if secretKey == "" && cfg != nil {
-		secretKey = strings.TrimSpace(cfg.Infisical.NetbirdSecretKey)
-	}
-	if secretKey != "" {
-		return secretPath, []string{secretKey}
-	}
-
-	return secretPath, []string{infisicalNBSetupKeyPrimary, infisicalNBSetupKeyCompatibility}
-}
-
-func loadOptionalNetbirdSetupKeyFromInfisicalWithOverrides(
-	ctx context.Context,
-	cfg *config.Config,
-	client *infisical.Client,
-	secretPathOverride,
-	secretKeyOverride string,
-) (string, error) {
-	secretPath, keyCandidates := netbirdSetupKeyLookupTargets(cfg, secretPathOverride, secretKeyOverride)
-	all, err := client.GetSecrets(ctx, cfg.Infisical.ProjectID, cfg.Infisical.Environment, secretPath)
-	if err != nil {
-		return "", fmt.Errorf("load infisical secrets: %w", err)
-	}
-
-	for _, key := range keyCandidates {
-		if value := strings.TrimSpace(all[key]); value != "" {
-			return value, nil
-		}
-	}
-
-	return "", nil
-}
-
-func loadOptionalNetbirdSetupKeyFromInfisical(ctx context.Context, cfg *config.Config, client *infisical.Client) (string, error) {
-	return loadOptionalNetbirdSetupKeyFromInfisicalWithOverrides(ctx, cfg, client, "", "")
-}
-
-func appendNetbirdExtensionServiceConfig(machineConfig []byte, setupKey string) ([]byte, error) {
-	setupKey = strings.TrimSpace(setupKey)
-	if setupKey == "" {
-		return machineConfig, nil
-	}
-
-	doc := map[string]any{
-		"apiVersion": "v1alpha1",
-		"kind":       "ExtensionServiceConfig",
-		"name":       "netbird",
-		"environment": []string{
-			"NB_SETUP_KEY=" + setupKey,
-		},
-	}
-	rawDoc, err := yaml.Marshal(doc)
-	if err != nil {
-		return nil, fmt.Errorf("encode netbird extension service config: %w", err)
-	}
-
-	return appendTalosConfigDocuments(machineConfig, rawDoc)
-}
-
-func appendTalosAPIIngressRestriction(machineConfig []byte, allowedSubnets []string) ([]byte, error) {
-	return appendIngressRule(machineConfig, allowedSubnets, []int{50000}, "ingress-apid")
-}
-
-func appendIngressRule(machineConfig []byte, allowedSubnets []string, ports []int, name string) ([]byte, error) {
+func appendIngressRule(machineConfig []byte, allowedSubnets []string, ports []int, protocol, name string) ([]byte, error) {
 	allowedSubnets = normalizeNonEmptyStrings(allowedSubnets...)
 	if len(allowedSubnets) == 0 {
-		return machineConfig, nil
+		return nil, fmt.Errorf("empty ingress for %s", name)
 	}
 
 	ingress := make([]map[string]string, 0, len(allowedSubnets))
@@ -467,7 +403,7 @@ func appendIngressRule(machineConfig []byte, allowedSubnets []string, ports []in
 		"name":       name,
 		"portSelector": map[string]any{
 			"ports":    ports,
-			"protocol": "tcp",
+			"protocol": protocol,
 		},
 		"ingress": ingress,
 	}
@@ -477,15 +413,6 @@ func appendIngressRule(machineConfig []byte, allowedSubnets []string, ports []in
 	}
 
 	return appendTalosConfigDocuments(machineConfig, rawDoc)
-}
-
-func talosAPIAllowedSubnets() []string {
-	if configured := strings.TrimSpace(os.Getenv(envTalosAllowedSubnets)); configured != "" {
-		parts := strings.Split(configured, ",")
-		return normalizeNonEmptyStrings(parts...)
-	}
-
-	return []string{defaultTalosAPINetbirdSubnet}
 }
 
 func appendTalosConfigDocuments(machineConfig []byte, docs ...[]byte) ([]byte, error) {

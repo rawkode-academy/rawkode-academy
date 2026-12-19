@@ -1,99 +1,144 @@
 # Rawkode Cloud operations
 
-The production profile targets three schedulable Talos control planes on monthly EM-A610R-NVMe servers in fr-par-1. Each server has its own etcd member. Three healthy voters tolerate a single failed voter. All three share a zone. The bootstrap endpoint uses the first server's private IP. A stable, redundant API endpoint and a tested loss-of-node procedure are still required before relying on automated failover.
+Use the Go CLI `rkc` for provisioning, maintenance and login. Everyday access goes through **external Warpgate v0.32.0** with Academy OIDC. Kubernetes sees one read-only service account. Only the isolated operator host can reach the Talos API. No daily user needs a private route, cluster CA or Infisical access.
 
-The platform bundle installs External Secrets and the Academy observer binding. Cilium, Gateway API CRDs, Flux and the Infisical store are bootstrapped by the CLI. Mayastor is disabled. No storage class, public application route, Tartan, Rivet or CI runner is deployed. The old single-host application layout needs a separate storage and recovery plan.
+## Build and check
 
-## Validate locally
-
-From the repository root, run the following commands. The configuration view, tests and kubeconfig generator do not need production secrets. Use talosctl v1.13.14 to match CI. Without TALOSCTL_VALIDATE the tests only use the embedded Talos parser.
+Run from the repository root with Go 1.27, the repository's pinned cuenv for generated configuration, kubectl, talosctl v1.13.14, jq, OpenSSL and Warpgate v0.32.0. CI verifies Linux binary hashes and runs the Academy tests with Bun 1.4.5.
 
 ```sh
 cuenv sync -A
 cd projects/rawkode.cloud
+mkdir -p .tmp
+go build -mod=readonly -o .tmp/rkc .
+export PATH="$PWD/.tmp:$PATH"
+rkc cluster status --config clusters/production.yaml
 TALOSCTL_VALIDATE="$(command -v talosctl)" go test -mod=readonly ./...
 go vet -mod=readonly ./...
-go build -mod=readonly -o /tmp/rkc .
-kubectl kustomize gitops
-python3 verify_identity.py
-/tmp/rkc cluster status --config clusters/production.yaml
+bash tests/access.sh .tmp/rkc
 ```
 
-## Before ordering any hardware
+Status without `--live` shows desired inventory only. These checks use no production credentials, orders, remote deployment or real sign-in. They validate three control-plane renders, a worker, private access rules, the rendered Flux role, CLI refusals and two offline gateway reconciliations against temporary SQLite. The Academy suite tests D1 migrations and the pinned Better Auth token handler with in-memory codes.
 
-1. Confirm billing is active and inspect the Scaleway project, server inventory, available offer, monthly commitment, installation fee and Private Network charges. A failed install can leave a billable server. Keep a single operator in charge of provisioning.
-2. Deploy the Academy identity change and apply D1 migration 0031. Check discovery at [id.rawkode.academy](https://id.rawkode.academy/.well-known/openid-configuration). Confirm the configured subject against the intended account. A new identity must be independently verified before changing the subject and matching binding.
-3. Publish the reviewed platform bundle from main. The Rawkode Cloud workflow validates pull requests and pushes a commit tag before moving latest on main. The cluster must be able to fetch the bundle without credentials. Test with a clean registry config and inspect the resulting manifests. Keep publication rights restricted to the release workflow. If private pulls are required, configure Flux registry authentication first.
-4. Provide a trusted operator route to the production VPC and production-private network in Paris before first boot. Confirm DHCP, a non-overlapping RFC1918 range, and upstream isolation for the unauthenticated Talos maintenance API on IPv4 and IPv6. Restrict access to the provisioning host. Check that Ubuntu and Talos use the configured predictable interface name (initially eno1). The Ubuntu pivot checks the uplink before wiping the OS disk and data disk signatures. Use only new empty servers.
-5. Configure restricted NetBird peers and DNS for the three production-control-plane-NN.rka.internal names. Permit the observer to TCP 6443 only and recovery operators to TCP 50000. Keep etcd, kubelet and trust traffic between nodes. The host rule admits private and overlay ranges. Apply tighter peer and network ACLs. Confirm external access is blocked independently, including during bootstrap.
-6. Use a privileged operator environment with INFISICAL_CLIENT_ID and INFISICAL_CLIENT_SECRET. Verify SCW_ACCESS_KEY, SCW_SECRET_KEY and NETBIRD_SETUP_KEY in the production Infisical project under /projects/rawkode-cloud. Limit key use, lifetime and groups. Audit the kubernetes tag used by the secret store. Never tag provider, Talos or recovery credentials for workload access. Check whether old cluster secrets remain before selecting new or recovery credentials. Store recovery copies securely outside the cluster.
+## Everyday access from a fresh laptop
+
+Install the reviewed `rkc` binary, kubectl and [kubelogin](https://github.com/int128/kubelogin) as `kubectl oidc-login`. Use a browser on this device and unlock its OS keyring. Ask the operator to verify your immutable Academy subject, link the account and approve the observer role. A new sign-in grants nothing.
 
 ```sh
-DOCKER_CONFIG="$(mktemp -d)" flux pull artifact \
-  oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform:latest \
-  --output="$(mktemp -d)"
+kubectl oidc-login get-token --help
+export KUBECONFIG="$HOME/.kube/rawkode-cloud-production"
+rkc cluster kubeconfig --output "$KUBECONFIG"
+kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}{"\n"}'
+kubectl auth whoami
+kubectl get pods -A
 ```
+
+Verify `https://access.rawkode.cloud:8443/rawkode-cloud-production` before signing in. The browser uses the public `rawkode-cloud-kubectl` client, S256 PKCE and exactly `http://127.0.0.1:18000/`. Keep TCP 18000 free. The profile uses OS trust, contains no credentials and refuses overwrite. Use the generated 0600 file. Warpgate v0.32.0's UI download skips certificate verification and omits the required callback and PKCE flags. To log out, clear the plugin cache with `kubectl oidc-login clean` and end Academy and Warpgate sessions.
+
+Expect `system:serviceaccount:warpgate-access:observer`. Each of these checks must return **no**. Additional bindings in an existing cluster can change effective permissions.
+
+```sh
+kubectl auth can-i get secrets -A
+kubectl auth can-i list secrets -A
+kubectl auth can-i patch deployments.apps -n default
+kubectl auth can-i create pods -n default
+kubectl auth can-i create pods --subresource=exec -n default
+kubectl auth can-i create pods --subresource=portforward -n default
+kubectl auth can-i create serviceaccounts --subresource=token -n warpgate-access
+kubectl auth can-i impersonate users
+```
+
+## Operator prerequisites before spending money
+
+1. Verify the actual Scaleway project, billing, existing servers, any old state and credentials, EM-A610R-NVMe offer, monthly commitment, installation and networking fees. Use one operator. These commands install Ubuntu, pivot to Talos, wipe the OS disk and clear data-disk signatures. Confirm both device names and use empty machines only. Check vendor support for the pinned versions before rollout.
+2. Establish the private route first. In Paris verify the `production` VPC, DHCP-enabled `production-private` network, dedicated subnet and **three pre-reserved IPAM addresses** matching `clusters/production.yaml`. The gateway target and first control plane use `10.77.0.11`. Confirm no overlapping pod or service networks. Verify the actual interface name (initially `eno1`) on both Ubuntu and Talos. The CLI checks availability of the requested reservation before each paid create and checks the resulting VLAN and address before the pivot.
+3. In a protected operator checkout, fill in `cluster.gatewayIP` and `cluster.recoveryIP` with distinct, independently approved private IPv4 addresses as seen by the machines. Reserve the sources outside member, pod and service allocations. Enforce anti-spoofing and independent routing. The checked-in empty values deliberately block provisioning. Keep credentials outside this file.
+4. **Before first boot**, enforce external IPv4 and IPv6 isolation on public and private interfaces. Only the recovery host may reach maintenance. Prove the gateway and other peers cannot. The host firewall becomes effective after machine configuration. Obtain independently verified console access to each machine before ordering. At each prompt compare the name and server UUID and enter the console's base64 SHA-256 SPKI fingerprint. Never copy it from the network probe. The gRPC client checks the pin on each TLS connection before sending PKI.
+5. Obtain the separately approved Flux bundle from the main release workflow. Verify the reviewed commit and contents, including `gitops/academy.yaml`, and test a clean pull from the intended network. Set `flux.ociDigest` to its immutable OCI manifest digest (`sha256:` plus 64 lowercase hex digits). Flux pins this digest. The CLI checks the source and applied revision and observed generations. A public pull currently requires anonymous registry read access. A private registry would need separately configured Flux authentication. No package is published by PR validation.
+6. On the recovery host, supply privileged `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` through a secret manager. Verify `SCW_ACCESS_KEY` and `SCW_SECRET_KEY` under `/projects/rawkode-cloud` in production. Review old Talos material before bootstrap. Restrict the External Secrets identity and the `kubernetes` tag to workload secrets. Keep provider, recovery, gateway and signing credentials outside workload reach. Retain an encrypted offline copy of the Talos bundle and credentials.
+
+### Node firewall
+
+The first applied configuration defaults to blocked ingress. Each custom rule uses individual /32 addresses. Preserve upstream filtering even after enrollment.
+
+| Destination | Approved sources |
+| --- | --- |
+| Kubernetes TCP 6443 | Gateway, recovery and cluster members |
+| Talos TCP 50000 | Recovery only |
+| etcd TCP 2379 and 2380 | Control planes only |
+| Trust and kubelet TCP 50001 and 10250 | Members only |
+| Cilium TCP 4240 and 4244, VXLAN UDP 8472 | Members only |
 
 ## Commission one server at a time
 
-Each order command below spends money. The CLI checks inventory, order name and pool size. It waits for the private network attachment and IPAM allocation, derives a boot schematic with the assigned VLAN and starts Ubuntu installation. Only the base schematic, interface and VLAN settings go to Image Factory. The CLI sends machine credentials over the private route. Use the provider console to inspect any failure before retrying. Re-running create against existing inventory is intentionally blocked.
+**Each command with `--confirm-order` spends money.** The CLI sends only the reviewed extensions and VLAN boot arguments to Image Factory. Maintenance DHCP uses the tagged link. The first machine configuration includes private addresses, the firewall and verified API SANs. An interrupted order or failed install can leave a billable machine. Stop and reconcile provider UUIDs, actual installation state and private addressing before any retry. Never blindly rerun an order or disk write.
 
 ```sh
-/tmp/rkc cluster create -e production --confirm-order production-control-plane-01
+rkc cluster create -e production --confirm-order production-control-plane-01
 ```
 
-Stop here until boot, VLAN addressing, external isolation, NetBird access and the login tests below work. In the recovery shell check node readiness, control-plane internal addresses, etcd membership, Cilium and Flux. Verify the External Secrets deployment and ClusterSecretStore are Ready. Capture a snapshot. A single node and a two-member etcd cluster both have zero failure tolerance.
+Stop and inspect the first node through `rkc cluster exec --cluster production`. Confirm its private address, authenticated Talos access, etcd membership, Kubernetes Ready, Cilium, Flux, External Secrets, the ClusterSecretStore and observer binding. Verify ingress restrictions and take a snapshot. A one- or two-member etcd cluster tolerates no voter loss.
 
 ```sh
-/tmp/rkc node add --cluster production --role control-plane --confirm-order production-control-plane-02
+rkc node add --cluster production --role control-plane --confirm-order production-control-plane-02
 ```
 
-Wait for the new member to be healthy and caught up. An accepted config does not prove a successful join. Repeat those checks after adding the final server.
+Wait for readiness and etcd catch-up. Config acceptance alone does not prove a join.
 
 ```sh
-/tmp/rkc node add --cluster production --role control-plane --confirm-order production-control-plane-03
-/tmp/rkc cluster status --config clusters/production.yaml --live
+rkc node add --cluster production --role control-plane --confirm-order production-control-plane-03
+rkc cluster status --config clusters/production.yaml --live
 ```
 
-Live status uses privileged operator credentials. It expects the full declared inventory and Ready nodes, Cilium and the Flux bootstrap objects. Check etcd quorum and workload health separately. Establish off-cluster monitoring and alerts for API availability, disk space, etcd, reconciliation and backup age before placing customer data here.
+Live status checks the full private inventory, Ready nodes, Cilium and Flux. Verify three healthy voters separately. All three schedulable control planes share fr-par-1. A redundant API endpoint, tested failover, monitoring, storage and backups are required before live workloads. Mayastor stays disabled. No workloads, CI workers or public application routes are provisioned here.
 
-## Academy login
+## Commission the external gateway
 
-Install kubectl and [kubelogin](https://github.com/int128/kubelogin) as the oidc-login plugin. A local keyring and a browser on the same device are required. From an authorised operator shell export **only** the public Kubernetes CA. Verify the CA fingerprint out of band before trusting another copy.
+Use a dedicated Linux x86_64 systemd host with the approved gateway IP, a verified SSH host key and no existing Warpgate installation. Keep both public ports closed. Install the standard CA bundle, Bash, OpenSSL, jq, curl, iproute2, coreutils and user management tools. Reserve `access.rawkode.cloud` with a publicly trusted certificate. The private upstream must have a valid IP SAN for `10.77.0.11`.
+
+From the isolated recovery host, export **only** the public Kubernetes CA. Verify its fingerprint out of band. From `projects/rawkode.cloud` run the following commands.
 
 ```sh
-/tmp/rkc cluster exec --cluster production
-# Inside the temporary operator shell
-mkdir -p "$HOME/.kube"
-kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$HOME/.kube/rawkode-ca.crt"
+rkc cluster exec --cluster production
+# In the temporary recovery shell
+umask 077
+kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > .tmp/kubernetes.crt
 exit
+rkc cluster warpgate --ca-file .tmp/kubernetes.crt --output-dir .tmp/edge
+warpgate config validate .tmp/edge/resources.yaml
 ```
 
-From a normal NetBird session, run the checks below. Use slot 2 or 3 for an alternate endpoint after those servers have joined.
+Review and transfer only the staged directory to a root-owned private directory on the verified gateway. The command refuses an existing output directory. The host bundle contains no login secret, admin kubeconfig or private key. Do not put it in Flux.
 
-```sh
-/tmp/rkc cluster kubeconfig --ca-file "$HOME/.kube/rawkode-ca.crt" --slot 1 > "$HOME/.kube/rawkode-cloud"
-export KUBECONFIG="$HOME/.kube/rawkode-cloud"
-kubectl auth whoami
-kubectl auth can-i get nodes
-kubectl auth can-i get secrets
-kubectl auth can-i create pods/exec
-kubectl auth can-i create clusterrolebindings
-```
+1. In a separately approved identity rollout, apply Academy migrations 0031 and 0032 and deploy the matching Worker. Supply one high-entropy confidential web secret as Worker secret `RAWKODE_CLOUD_WARPGATE_SECRET`. The trusted web registration is disabled without it. Its D1 row stays disabled and secretless. The exact callback is `https://access.rawkode.cloud/@warpgate/api/sso/return`. Keep the legacy Teleport registration independent.
+2. On the gateway, have the host secret manager supply root-owned 0600 files under `/run/rawkode-cloud/` before each service start. Provide `tls.crt` (full chain), `tls.key`, `academy-secret` (same web secret), a separate `admin-password` (at least 32 random characters) and `encryption-key` (32 random bytes in base64, stable across restarts). Protect the encryption key and database backups separately. Never put these values in arguments, logs, Git, generated profiles or persistent service configuration.
+3. As root in the verified directory, run `bash warpgate-host.sh apply` and then `bash warpgate-host.sh check`. The installer checks source routing and upstream TLS, stages the checksum-pinned v0.32.0 binary and owner marker together and starts the dedicated service on **loopback only**. The service supplies the secret at runtime and disables unrelated protocols. A successful check proves local service and configuration readiness only.
+4. Through the private management path, configure the external Vault backend `vault` for the single approved path. Arrange a separate constrained issuer to rotate a short-lived Kubernetes TokenRequest for `warpgate-access/observer` into `secret://vault/kv/rawkode-cloud#observer`. Keep issuance privileges away from the gateway. The target verifies upstream TLS and disables impersonation. No long-lived token Secret is created.
+5. Verify discovery and JWKS at `https://id.rawkode.academy`. Only `rawkode-cloud-kubectl` is in `additional_trusted_audiences`. Warpgate also trusts its own web client audience. Protect web tokens. Link each verified Academy `sub` explicitly, then separately grant `rawkode-cloud-observer`. Automatic creation is off and both role maps are empty. Disallow alternate credentials, API tokens, certificates and tickets for those accounts.
+6. Test through a restricted path before approving ingress. Only after the checks below pass, separately authorize TCP forwarding to the host's loopback web listener on 443 and native Kubernetes listener on 8443. Preserve TLS and the target path. Restrict admin access and keep the gateway isolated from the recovery host. To withdraw access, close forwarding and disable the target, then revoke roles and terminate sessions.
 
-Expect the academy-prefixed subject, then yes, no, no, no. Test a second Academy account and confirm the API rejects it. The API checks RS256, the issuer, the dedicated rawkode-cloud-kubectl audience and the exact subject. No group claims grant privileges. Revoke the binding and NetBird device immediately if access is lost, then revoke Academy sessions and clear the local token cache. A signed token can remain valid until expiry. The older rawkode-cloud Teleport client is unused. This path has no session recording or approval workflow.
+## Gates before enabling access
+
+- **Network** — Prove the private allowlists from the gateway, isolated recovery host, all three members, a different private client and the public Internet over IPv4 and IPv6. Confirm the gateway cannot reach Talos. Verify DHCP, source preservation, anti-spoofing, etcd and node health. From a regular Pod on each member, verify DNS, TLS and an authorized read through `https://kubernetes.default.svc` with Cilium active. If unreachable, inspect routing and source translation. Keep the private /32 allowlists intact.
+- **Legacy access** — Rebuild images from the new schematic. On existing installations explicitly remove the old extension configuration, overlay rules and direct API-server OIDC flags on every node, then verify the reconciled binding has no Academy user. Omission from a patch may leave existing configuration intact. Revoke old enrollment credentials and peer access. Prove direct Academy tokens and old profiles no longer work.
+- **Academy exchanges** — Exercise the pinned Academy build (Better Auth 1.6.13) through its authorization and token endpoints with a fresh code per attempt. The public client must succeed with the exact loopback, S256, matching verifier and no secret. Reject absent or plain PKCE, duplicate parameters, altered redirects and missing or incorrect verifiers. The web client must succeed with its exact callback and correct secret, and fail with a missing or wrong secret even with valid PKCE. Record outcomes without codes, tokens or secrets.
+- **Gateway authorization** — Repeat the laptop checks with assigned and unassigned accounts. Deny an unlinked subject, a linked account without the role, unrelated audiences (including Teleport), wrong issuer and expired tokens. Test bad certificates on both hops and confirm no impersonation. Check actual kubectl operations in a disposable namespace.
+- **Vault and rotation** — Warpgate [stores Vault authentication in its database](https://github.com/warp-tech/warpgate/blob/v0.32.0/warpgate-db-entities/src/SecretBackend.rs). Restrict database and backup access, verify encryption at rest and rehearse credential rotation. Require verified Vault TLS, a nonempty path allowlist and least-privilege Vault policy. Verify the TokenRequest issuer can mint only for the observer. Check the issued audience and expiry, then prove requests for another account, a different audience or an excessive lifetime cannot yield out-of-policy credentials. Verify the gateway cannot mint tokens. Rotate before expiry under load and prove refresh and expiry behavior. The [upstream client cache](https://github.com/warp-tech/warpgate/blob/v0.32.0/warpgate-protocol-kubernetes/src/server/mod.rs) can reuse a client carrying the previous token for up to five minutes, independently of user authorization.
+- **Role removal** — Warpgate can reuse [correlated authorization](https://github.com/warp-tech/warpgate/blob/v0.32.0/warpgate-protocol-kubernetes/src/correlator.rs) after a role is removed. `kubernetes.session_max_age: 5m` limits reuse from session creation. It does not guarantee an existing watch closes within five minutes. Start a watch, remove only the role and time two outcomes separately while a second operator generates test events. Record when new requests from the same client first stay denied and when the original watch stops delivering events. Distinguish a watch reconnect from the original stream. Test account disablement, explicit session termination and gateway restart separately. Block rollout until both timings meet the approved limits.
+- **Audit** — Correlate the Warpgate subject, account, session, time, target, verb and path with API audit events for the shared service account. Verify redaction and retention, including failed requests. Block rollout if attribution cannot be demonstrated.
+- **Independent recovery** — With Academy, Warpgate and its secret backend unavailable, use the isolated host and offline Talos bundle. Prove authenticated Talos access, emergency Kubernetes administration, snapshot restore and endpoint failover. Use the retained credentials with trusted local tools and an approved surviving private endpoint. Never reopen public or overlay access.
 
 ## Recovery and upgrades
 
-Use `/tmp/rkc cluster exec --cluster production` for elevated work. It fetches Talos credentials from Infisical and creates temporary admin files. Exiting deletes the files but cannot revoke copied credentials. Keep encrypted offline copies of the cluster secrets and Talos credentials with a tested private access path independent of Academy, Infisical and NetBird. Check `talosctl etcd members`, `talosctl etcd status`, `kubectl get nodes -o wide`, `kubectl get clustersecretstores` and `flux get all -A` using the intended node.
+Use `rkc cluster exec --cluster production` for elevated work. It fetches Talos credentials from Infisical and creates temporary admin files. Exiting deletes the files but cannot revoke copied credentials. Persistent recovery export requires explicit `rkc cluster access --cluster production --break-glass` and writes separate `rawkode-recovery` files under `~/.talos` and `~/.kube`. Keep encrypted offline copies of the cluster secrets and Talos credentials with a tested private access path independent of Academy, Warpgate, Vault and Infisical. Check `talosctl etcd members`, `talosctl etcd status`, `kubectl get nodes -o wide`, `kubectl get clustersecretstores` and `flux get all -A` using the intended node.
 
 ```sh
 umask 077
-/tmp/rkc etcd snapshot --cluster production --output "production-$(date -u +%Y%m%dT%H%M%SZ).db"
+rkc etcd snapshot --cluster production --output "production-$(date -u +%Y%m%dT%H%M%SZ).db"
 ```
 
 The snapshot contains secrets in plaintext. Encrypt it immediately on a protected volume, store it off-site with retention, automate the schedule and verify restore in an isolated environment. Back up application data separately. The restore command streams recovery data to Talos and requires --confirm-restore. Follow the [Talos recovery procedure](https://docs.siderolabs.com/talos/v1.13/build-and-extend-talos/cluster-operations-and-maintenance/disaster-recovery) for the bootstrap and quorum steps. Never restore over a healthy cluster.
 
 Review version changes and capture a snapshot before upgrades. Both upgrade commands require --node on private clusters. Verify all three members, Ready nodes and reconciliation again before touching another node. The API flags use the Talos 1.13 machine contract. Revalidate the renderer before a minor version upgrade. Private control-plane removal is blocked because the legacy removal path has no drain or etcd coordination. Cluster deletion still destroys the fleet after explicit confirmation.
 
-For a faulty platform release, revert the source change and promote the previous validated commit from main. If necessary suspend the bootstrap Kustomization with an operator credential, pin its OCIRepository to the last known good digest, then resume reconciliation and verify health. Keep the Academy observer binding disabled until the intended subject is confirmed.
+For a faulty platform release, revert the source change and promote the previous validated commit from main. If necessary suspend the bootstrap Kustomization with an operator credential, pin its OCIRepository to the last known good digest, then resume reconciliation and verify health. Keep gateway ingress closed until authorization and attribution have been checked again.

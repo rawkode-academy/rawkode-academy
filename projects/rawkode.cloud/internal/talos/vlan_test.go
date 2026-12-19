@@ -7,12 +7,15 @@ import (
 )
 
 func TestPrivatePivot(t *testing.T) {
-	base := []byte("customization:\n  systemExtensions:\n    officialExtensions: [siderolabs/netbird]\n")
+	base := []byte(installerSpec)
+	if strings.Contains(strings.ToLower(installerSpec), "netbird") {
+		t.Fatal("unexpected overlay extension")
+	}
 	result, err := networkSchematic(base, "eno1", 132)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, part := range []string{"siderolabs/netbird", "ip=:::::eno1:off", "vlan=eno1.132:eno1", "ip=eno1.132:dhcp"} {
+	for _, part := range []string{"siderolabs/nvme-cli", "ip=:::::eno1:off", "vlan=eno1.132:eno1", "ip=eno1.132:dhcp"} {
 		if !strings.Contains(string(result), part) {
 			t.Fatal("missing", part)
 		}

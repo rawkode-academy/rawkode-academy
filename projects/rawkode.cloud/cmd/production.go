@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"strings"
 	"time"
 
 	"github.com/rawkode-academy/rawkode-cloud3/internal/cluster"
 	"github.com/rawkode-academy/rawkode-cloud3/internal/config"
+	"github.com/rawkode-academy/rawkode-cloud3/internal/flux"
 	"github.com/rawkode-academy/rawkode-cloud3/internal/scaleway"
 	"github.com/rawkode-academy/rawkode-cloud3/internal/talos"
 	"github.com/scaleway/scaleway-sdk-go/scw"
@@ -33,11 +33,17 @@ func confirmTarget(cmd *cobra.Command, flag, target string) error {
 }
 
 func validateOrder(cmd *cobra.Command, cfg *config.Config, pool *config.NodePoolConfig, state *cluster.NodesState, name string, create bool) error {
+	if err := validateSources(cfg); err != nil {
+		return err
+	}
 	if err := confirmTarget(cmd, "confirm-order", name); err != nil {
 		return err
 	}
 	active, ready := 0, 0
 	for _, n := range state.Nodes {
+		if err := matchReservation(cfg, n.Name, n.PrivateIP); err != nil {
+			return err
+		}
 		if create || n.Name == name {
 			return fmt.Errorf("cluster already has server %s (%s), inspect inventory before ordering", n.Name, n.Status)
 		}
@@ -58,16 +64,9 @@ func validateOrder(cmd *cobra.Command, cfg *config.Config, pool *config.NodePool
 		if active >= pool.DesiredSize() {
 			return fmt.Errorf("pool %s is at its configured size %d", pool.Name, pool.DesiredSize())
 		}
-		if cfg.Cluster.AcademySubject == "" || cfg.Flux.OCIRepo == "" || cfg.Cluster.EffectiveFluxVersion() == "latest" {
-			return fmt.Errorf("configure Academy subject, GitOps OCI repository and pinned Flux version before ordering")
+		if !flux.ValidDigest(cfg.Flux.OCIDigest) || cfg.Flux.OCIRepo == "" || cfg.Cluster.EffectiveFluxVersion() == "latest" {
+			return fmt.Errorf("configure GitOps OCI repository, reviewed ociDigest and pinned Flux version before ordering")
 		}
-	}
-	return nil
-}
-
-func requireManagementKey(cfg *config.Config, key string) error {
-	if cfg.Cluster.PrivateManagement && strings.TrimSpace(key) == "" {
-		return fmt.Errorf("private management requires a NetBird setup key in Infisical")
 	}
 	return nil
 }
@@ -108,31 +107,12 @@ func managementEndpoint(cfg *config.Config, public, private string) (string, err
 
 func nodeManagementEndpoint(cfg *config.Config, node cluster.NodeState) string {
 	if cfg.Cluster.PrivateManagement {
-		return managementDNS(node.Name)
+		return node.PrivateIP
 	}
 	return node.PublicIP
 }
 
-func managementDNS(name string) string {
-	names := nodeTalosCertSANs(name)
-	return names[len(names)-1]
-}
-
-// Keep the same policy on bootstrap, joins and upgrade re-renders. Node
-// traffic stays on the VPC. The NetBird ACL governs operator device access.
-func appendManagement(configYAML []byte, cfg *config.Config, key string) ([]byte, error) {
-	if err := requireManagementKey(cfg, key); err != nil {
-		return nil, err
-	}
-	result, err := appendNetbirdExtensionServiceConfig(configYAML, key)
-	if err != nil || !cfg.Cluster.PrivateManagement {
-		return result, err
-	}
-	subnets := []string{defaultTalosAPINetbirdSubnet, "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
-	return appendIngressRule(result, subnets, []int{50000, 50001, 6443, 2379, 2380, 10250}, "ingress-management")
-}
-
-func privateBootstrap(cfg *config.Config, pool *config.NodePoolConfig, client *scaleway.Client, zone scw.Zone) func(context.Context, string) (string, error) {
+func privateBootstrap(cfg *config.Config, pool *config.NodePoolConfig, client *scaleway.Client, zone scw.Zone, expectedIP string) func(context.Context, string) (string, error) {
 	if !cfg.Cluster.PrivateManagement {
 		return nil
 	}
@@ -141,7 +121,10 @@ func privateBootstrap(cfg *config.Config, pool *config.NodePoolConfig, client *s
 		if err != nil {
 			return "", err
 		}
-		schematic, err := talos.PrivateSchematic(ctx, cfg.Cluster.TalosSchematic, cfg.Cluster.PrivateUplink, link.VLAN)
+		if link.IP != expectedIP {
+			return "", fmt.Errorf("private IP differs from reservation before install")
+		}
+		schematic, err := talos.PrivateSchematic(ctx, cfg.Cluster.PrivateUplink, link.VLAN)
 		if err != nil {
 			return "", err
 		}

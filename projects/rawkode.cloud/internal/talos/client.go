@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	talosx509 "github.com/siderolabs/crypto/x509"
 	machineapi "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,6 +38,7 @@ var (
 type Client struct {
 	targetNode string
 	insecure   bool
+	probeOnly  bool
 
 	conn    *grpc.ClientConn
 	machine machineapi.MachineServiceClient
@@ -91,16 +93,29 @@ func NewClient(endpoint string, talosconfig []byte) (*Client, error) {
 	}, nil
 }
 
-// NewInsecureClient creates a Talos client for maintenance mode.
-func NewInsecureClient(endpoint string) (*Client, error) {
+// NewMaintenanceClient uses the same SPKI check as talosctl apply-config
+// --cert-fingerprint, including on reconnects to a self-signed peer.
+func NewMaintenanceClient(endpoint, fingerprint string) (*Client, error) {
+	pin, err := talosx509.ParseFingerprint(fingerprint)
+	if err != nil || len(pin) != 32 || pin.String() != fingerprint {
+		return nil, fmt.Errorf("expected the console's base64 SHA-256 SPKI fingerprint")
+	}
+	return maintenanceConnection(endpoint, pin)
+}
+
+func maintenanceConnection(endpoint string, pin talosx509.Fingerprint) (*Client, error) {
 	dialEndpoint, targetNode, err := normalizeTalosEndpoint(endpoint)
 	if err != nil {
 		return nil, err
 	}
 
+	config := &tls.Config{InsecureSkipVerify: true} // self-signed maintenance API
+	if pin != nil {
+		config.VerifyConnection = talosx509.MatchSPKIFingerprints(pin)
+	}
 	conn, err := grpc.NewClient(
 		"dns:///"+dialEndpoint,
-		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{InsecureSkipVerify: true})), //nolint:gosec
+		grpc.WithTransportCredentials(credentials.NewTLS(config)),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(32*1024*1024)),
 	)
 	if err != nil {
@@ -110,6 +125,7 @@ func NewInsecureClient(endpoint string) (*Client, error) {
 	return &Client{
 		targetNode: targetNode,
 		insecure:   true,
+		probeOnly:  pin == nil,
 		conn:       conn,
 		machine:    machineapi.NewMachineServiceClient(conn),
 	}, nil
@@ -128,6 +144,9 @@ func (c *Client) Close() error {
 func (c *Client) ApplyConfig(ctx context.Context, configYAML []byte) error {
 	if c.machine == nil {
 		return fmt.Errorf("talos client is not initialized")
+	}
+	if c.probeOnly {
+		return fmt.Errorf("maintenance fingerprint required to apply config")
 	}
 	if len(strings.TrimSpace(string(configYAML))) == 0 {
 		return fmt.Errorf("machine config is required")
@@ -383,7 +402,7 @@ func (c *Client) Reset(ctx context.Context) error {
 }
 
 func probeTalosMaintenance(ctx context.Context, endpoint string) error {
-	client, err := NewInsecureClient(endpoint)
+	client, err := maintenanceConnection(endpoint, nil)
 	if err != nil {
 		return err
 	}

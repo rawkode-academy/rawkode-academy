@@ -3,15 +3,20 @@ module github.com/rawkode-academy/rawkode-cloud3
 go 1.27.0
 
 require (
+	github.com/fluxcd/pkg/apis/meta v1.38.0
+	github.com/siderolabs/crypto v0.6.5
+)
+
+require (
 	github.com/cilium/cilium v1.21.0-pre.5
 	github.com/fluxcd/flux2/v2 v2.10.2
 	github.com/fluxcd/kustomize-controller/api v1.10.3
 	github.com/fluxcd/source-controller/api v1.10.3
 	github.com/infisical/go-sdk v0.9.2
-	github.com/scaleway/scaleway-sdk-go v1.42.0
+	github.com/scaleway/scaleway-sdk-go v1.43.0
 	github.com/siderolabs/talos/pkg/machinery v1.14.8
 	github.com/spf13/cobra v1.10.2
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
@@ -88,7 +93,6 @@ require (
 	github.com/fluxcd/cli-utils v1.4.0 // indirect
 	github.com/fluxcd/pkg/apis/acl v0.12.0 // indirect
 	github.com/fluxcd/pkg/apis/kustomize v1.23.0 // indirect
-	github.com/fluxcd/pkg/apis/meta v1.38.0 // indirect
 	github.com/fluxcd/pkg/kustomize v1.44.0 // indirect
 	github.com/fluxcd/pkg/tar v1.4.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
@@ -194,7 +198,6 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
 	github.com/sasha-s/go-deadlock v0.3.9 // indirect
 	github.com/shopspring/decimal v1.4.0 // indirect
-	github.com/siderolabs/crypto v0.6.5 // indirect
 	github.com/siderolabs/gen v0.8.8 // indirect
 	github.com/siderolabs/go-pointer v1.0.1 // indirect
 	github.com/siderolabs/net v0.4.0 // indirect
@@ -233,7 +236,7 @@ require (
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
 	golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e // indirect
-	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect

@@ -98,7 +98,7 @@ func liveStatus(ctx context.Context, path string) error {
 	if err := cilium.Status(ctx, temp); err != nil {
 		return err
 	}
-	if err := flux.Status(ctx, temp, cfg.Flux.OCIRepo != ""); err != nil {
+	if err := flux.Status(ctx, temp, cfg.Flux.OCIRepo, cfg.Flux.OCIDigest); err != nil {
 		return err
 	}
 	fmt.Println("Scaleway membership, Kubernetes nodes, Cilium and Flux checked")

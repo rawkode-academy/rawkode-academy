@@ -120,6 +120,13 @@ func OrderServer(ctx context.Context, client *Client, params ProvisionParams) (*
 		if privateNetworkID == "" {
 			return nil, fmt.Errorf("private bootstrap requires a network")
 		}
+		region, err := params.Zone.Region()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := privateNetworkIPIDLookup(ctx, client.IPAM, region, privateNetworkID, params.PrivateNetworkReservedIP); err != nil {
+			return nil, fmt.Errorf("verify private reservation before ordering: %w", err)
+		}
 		// The provider assigns the VLAN only after attachment, so delay OS install.
 		req.Install = nil
 		req.UserData = nil

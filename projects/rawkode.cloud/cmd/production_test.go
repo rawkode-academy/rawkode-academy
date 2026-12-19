@@ -3,14 +3,12 @@ package cmd
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/pem"
-	"math/big"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -19,6 +17,7 @@ import (
 	"github.com/rawkode-academy/rawkode-cloud3/internal/talos"
 	"github.com/siderolabs/talos/pkg/machinery/config/configloader"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/clientcmd"
@@ -30,36 +29,45 @@ func production(t *testing.T) *config.Config {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.Flux.OCIDigest = "sha256:" + strings.Repeat("b", 64)
+	cfg.Cluster.GatewayIP = "10.77.0.21"
+	cfg.Cluster.RecoveryIP = "10.77.0.22"
 	return cfg
 }
 
 func TestProductionRender(t *testing.T) {
 	cfg := production(t)
 	t.Setenv("TALOS_NODE_FQDN_SUFFIX", "rka.internal")
-	if !cfg.Cluster.PrivateManagement || cfg.Cluster.AcademySubject == "" || cfg.Cluster.EffectiveFluxVersion() == "latest" || cfg.NodePools[0].DesiredSize() != 3 || cfg.NodePools[0].BillingCycle != "monthly" {
+	if !cfg.Cluster.PrivateManagement || cfg.Cluster.EffectiveFluxVersion() == "latest" || cfg.NodePools[0].DesiredSize() != 3 || cfg.NodePools[0].BillingCycle != "monthly" {
 		t.Fatal("invalid production settings")
 	}
+	cfg.Cluster.TalosSchematic = strings.Repeat("a", 64)
 	secrets, err := talos.GenerateSecretsYAML(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	assets, err := talos.GenerateConfig(context.Background(), talos.GenConfigParams{ClusterName: "production", Endpoint: "10.1.1.2", TalosVersion: cfg.Cluster.TalosVersion, KubernetesVersion: cfg.Cluster.KubernetesVersion, TalosSchematic: cfg.Cluster.TalosSchematic, InstallDisk: cfg.NodePools[0].Disks.OS, SecretsYAML: secrets})
+	assets, err := talos.GenerateConfig(context.Background(), talos.GenConfigParams{ClusterName: "production", Endpoint: "10.77.0.11", TalosVersion: cfg.Cluster.TalosVersion, KubernetesVersion: cfg.Cluster.KubernetesVersion, TalosSchematic: cfg.Cluster.TalosSchematic, InstallDisk: cfg.NodePools[0].Disks.OS, SecretsYAML: secrets})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for role, base := range map[string][]byte{config.NodeTypeControlPlane: assets.ControlPlane, config.NodeTypeWorker: assets.Worker} {
-		name := "production-" + role + "-01"
-		rendered, err := renderNodeTalosConfig(cfg, base, name, role, "10.1.1.2", 122)
+	cfg.NodePools = append(cfg.NodePools, config.NodePoolConfig{Name: "worker", Type: "worker", Size: 1, ReservedPrivateIPs: []string{"10.77.0.14"}})
+	for i := range 4 {
+		role, base := config.NodeTypeControlPlane, assets.ControlPlane
+		slot := i + 1
+		if i == 3 {
+			role, base, slot = config.NodeTypeWorker, assets.Worker, 1
+		}
+		name := pooledNodeName("production", role, slot)
+		ip := fmt.Sprintf("10.77.0.%d", 11+i)
+		profile := *cfg
+		if i < 3 {
+			profile.NodePools = cfg.NodePools[:1]
+		}
+		rendered, err := renderNodeTalosConfig(&profile, base, name, role, ip, 122)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = appendManagement(rendered, cfg, ""); err == nil {
-			t.Fatal("missing NetBird key allowed")
-		}
-		rendered, err = appendManagement(rendered, cfg, "test-only")
-		if err != nil {
-			t.Fatal(err)
-		}
+		assertIngress(t, rendered, i == 3)
 		if validator := os.Getenv("TALOSCTL_VALIDATE"); validator != "" {
 			path := filepath.Join(t.TempDir(), role+".yaml")
 			if err := os.WriteFile(path, rendered, 0600); err != nil {
@@ -72,36 +80,83 @@ func TestProductionRender(t *testing.T) {
 		if _, err = configloader.NewFromBytes(rendered); err != nil {
 			t.Fatalf("%s Talos config: %v", role, err)
 		}
-		for _, expected := range []string{"kind: HostnameConfig", "hostname: " + name, "kind: NetworkRuleConfig", "kind: ExtensionServiceConfig", "50000", "6443", "kind: VLANConfig", "kind: DHCPv4Config", "vlanID: 122", "name: eno1.122", "factory.talos.dev/metal-installer/" + cfg.Cluster.TalosSchematic + ":" + cfg.Cluster.TalosVersion, "validSubnets:", "10.1.1.2/32"} {
+		for _, expected := range []string{"kind: HostnameConfig", "hostname: " + name, "kind: NetworkRuleConfig", "50000", "6443", "kind: VLANConfig", "kind: DHCPv4Config", "vlanID: 122", "name: eno1.122", "factory.talos.dev/metal-installer/" + cfg.Cluster.TalosSchematic + ":" + cfg.Cluster.TalosVersion, "validSubnets:", ip + "/32"} {
 			if !bytes.Contains(rendered, []byte(expected)) {
 				t.Errorf("%s is missing %s", role, expected)
 			}
 		}
-		for _, expected := range []string{"oidc-issuer-url: " + talos.AcademyIssuer, "oidc-client-id: " + talos.AcademyClient, "oidc-required-claim: sub=" + cfg.Cluster.AcademySubject, "oidc-username-claim: sub", "oidc-username-prefix:", "advertisedSubnets:"} {
-			if bytes.Contains(rendered, []byte(expected)) != (role == config.NodeTypeControlPlane) {
-				t.Errorf("%s: incorrect %s", role, expected)
-			}
+		if bytes.Contains(rendered, []byte("advertisedSubnets:")) != (role == config.NodeTypeControlPlane) {
+			t.Fatal("incorrect etcd addresses")
 		}
-		if bytes.Contains(rendered, []byte("oidc-groups-claim")) {
-			t.Fatal("untrusted groups enabled")
+		for _, denied := range []string{"oidc-", "authentication-config", "netbird", "100.64.0.0/10", "ExtensionServiceConfig"} {
+			if bytes.Contains(rendered, []byte(denied)) {
+				t.Errorf("unexpected %s", denied)
+			}
 		}
 	}
 }
 
+func assertIngress(t *testing.T, rendered []byte, worker bool) {
+	t.Helper()
+	members := []string{"10.77.0.11/32", "10.77.0.12/32", "10.77.0.13/32"}
+	controlPlanes := members
+	if worker {
+		members = append(members, "10.77.0.14/32")
+	}
+	want := map[string][]string{
+		"tcp[6443]":        append(members, "10.77.0.21/32", "10.77.0.22/32"),
+		"tcp[50000]":       {"10.77.0.22/32"},
+		"tcp[50001 10250]": members,
+		"tcp[2379 2380]":   controlPlanes,
+		"tcp[4240 4244]":   members,
+		"udp[8472]":        members,
+	}
+	defaultBlock := false
+	decoder := yaml.NewDecoder(bytes.NewReader(rendered))
+	for {
+		var rule struct {
+			Kind         string
+			PortSelector struct {
+				Ports    []int
+				Protocol string
+			} `yaml:"portSelector"`
+			Ingress yaml.Node
+		}
+		if err := decoder.Decode(&rule); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if rule.Kind == "NetworkDefaultActionConfig" {
+			if defaultBlock || rule.Ingress.Value != "block" {
+				t.Fatal("unexpected default action")
+			}
+			defaultBlock = true
+		}
+		if rule.Kind != "NetworkRuleConfig" {
+			continue
+		}
+		ports := rule.PortSelector.Protocol + fmt.Sprint(rule.PortSelector.Ports)
+		var sources []struct{ Subnet string }
+		if err := rule.Ingress.Decode(&sources); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, src := range sources {
+			got = append(got, src.Subnet)
+		}
+		if len(got) == 0 || !reflect.DeepEqual(got, want[ports]) {
+			t.Fatalf("unexpected access to %s from %v", ports, got)
+		}
+		delete(want, ports)
+	}
+	if !defaultBlock || len(want) != 0 {
+		t.Fatal("missing firewall rules", want)
+	}
+}
+
 func TestProductionKubeconfig(t *testing.T) {
-	cfg := production(t)
-	t.Setenv("TALOS_NODE_FQDN_SUFFIX", "rka.internal")
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{IsCA: true, BasicConstraintsValid: true, SerialNumber: big.NewInt(2), KeyUsage: x509.KeyUsageCertSign}
-	cert, err := x509.CreateCertificate(rand.Reader, template, template, pub, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
-	data, err := academyKubeconfig(cfg, ca, 2)
+	data, err := academyKubeconfig()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +168,7 @@ func TestProductionKubeconfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := out.Contexts[out.CurrentContext]
-	if out.Clusters[ctx.Cluster].Server != "https://production-control-plane-02.rka.internal:6443" {
+	if c := out.Clusters[ctx.Cluster]; c.Server != "https://access.rawkode.cloud:8443/rawkode-cloud-production" || c.InsecureSkipTLSVerify || c.CertificateAuthority != "" || len(c.CertificateAuthorityData) > 0 {
 		t.Fatal("unexpected endpoint")
 	}
 	user := out.AuthInfos[ctx.AuthInfo]
@@ -121,16 +176,43 @@ func TestProductionKubeconfig(t *testing.T) {
 		t.Fatal("expected exec auth only")
 	}
 	args := strings.Join(user.Exec.Args, " ")
-	for _, arg := range []string{"--oidc-pkce-method=S256", "--oidc-redirect-url=http://127.0.0.1:18000/", "--oidc-client-id=" + talos.AcademyClient, "--token-cache-storage=keyring"} {
+	for _, arg := range []string{"--oidc-pkce-method=S256", "--oidc-redirect-url=http://127.0.0.1:18000/", "--oidc-client-id=rawkode-cloud-kubectl", "--listen-address=127.0.0.1:18000", "--oidc-issuer-url=https://id.rawkode.academy", "--token-cache-storage=keyring"} {
 		if !strings.Contains(args, arg) {
 			t.Error("missing " + arg)
 		}
 	}
-	if _, err = academyKubeconfig(cfg, ca, 4); err == nil {
-		t.Fatal("bad slot accepted")
+	if len(user.Exec.Args) != 8 || strings.Contains(args, "secret") {
+		t.Fatal("unexpected exec flags")
 	}
-	if _, err = academyKubeconfig(cfg, append(ca, []byte("private data")...), 1); err == nil {
-		t.Fatal("extra data accepted")
+}
+
+func TestUnapprovedSources(t *testing.T) {
+	cfg, err := config.Load("../clusters/production.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if validateSources(cfg) == nil {
+		t.Fatal("checked-in profile must require source approval")
+	}
+	for _, value := range []string{"", "10.77.0.22", "10.77.0.11", "10.77.0.0", "10.77.0.255", "10.0.0.0/8", "10.96.0.1", "10.111.255.1", "10.244.0.3", "100.64.0.2", "::1", "1.1.1.1", "::ffff:10.77.0.21"} {
+		cfg = production(t)
+		cfg.Cluster.GatewayIP = value
+		if _, err := appendManagement([]byte("machine: {}"), cfg); err == nil {
+			t.Fatal("approved invalid gateway", value)
+		}
+		cfg = production(t)
+		cfg.Cluster.RecoveryIP = value
+		if value != "10.77.0.22" && validateSources(cfg) == nil {
+			t.Fatal("approved invalid recovery", value)
+		}
+	}
+	cfg = production(t)
+	if _, err := renderNodeTalosConfig(cfg, nil, "production-control-plane-01", config.NodeTypeControlPlane, "10.77.0.12", 123); err == nil || !strings.Contains(err.Error(), "approved slot") {
+		t.Fatal("accepted swapped member")
+	}
+	cfg.NodePools[0].ReservedPrivateIPs = nil
+	if validateSources(cfg) == nil {
+		t.Fatal("missing members")
 	}
 }
 
@@ -153,10 +235,16 @@ func TestProductionGuards(t *testing.T) {
 	if err := order(); err != nil {
 		t.Fatal(err)
 	}
+	digest := cfg.Flux.OCIDigest
+	cfg.Flux.OCIDigest = ""
+	if order() == nil {
+		t.Fatal("order allowed without approved platform")
+	}
+	cfg.Flux.OCIDigest = digest
 	var nodes []core.Node
 	for n := 1; n <= 3; n++ {
 		host := pooledNodeName("production", "control-plane", n)
-		state.Nodes = append(state.Nodes, cluster.NodeState{Name: host, Role: config.NodeTypeControlPlane, Pool: "control-plane", Status: cluster.NodeStatusReady})
+		state.Nodes = append(state.Nodes, cluster.NodeState{Name: host, PrivateIP: cfg.NodePools[0].ReservedPrivateIPs[n-1], Role: config.NodeTypeControlPlane, Pool: "control-plane", Status: cluster.NodeStatusReady})
 		nodes = append(nodes, core.Node{ObjectMeta: metav1.ObjectMeta{Name: host}, Status: core.NodeStatus{Conditions: []core.NodeCondition{{Type: core.NodeReady, Status: core.ConditionTrue}}}})
 	}
 	if order() == nil {

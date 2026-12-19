@@ -9,16 +9,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const (
-	AcademyIssuer = "https://id.rawkode.academy"
-	AcademyClient = "rawkode-cloud-kubectl"
-	AcademyPrefix = "academy:"
-)
-
 // RenderNode applies legacy machine edits to the v1alpha1 document only.
 // Talos 1.12+ also emits a HostnameConfig and other separate documents.
 // yaml.Unmarshal on the whole stream silently discards them.
-func RenderNode(input []byte, name string, sans []string, controlPlane, mayastor bool, subject, privateIP string) ([]byte, error) {
+func RenderNode(input []byte, name string, sans []string, controlPlane, mayastor bool, privateIP string) ([]byte, error) {
 	var docs []map[string]any
 	var machine map[string]any
 	var hostname map[string]any
@@ -43,8 +37,8 @@ func RenderNode(input []byte, name string, sans []string, controlPlane, mayastor
 			machine = d
 		case d["kind"] == "HostnameConfig":
 			hostname = d
-		case d["kind"] == "KubeAPIServerConfig" && subject != "":
-			return nil, fmt.Errorf("Academy login needs a Talos 1.13 machine contract")
+		case d["kind"] == "KubeAPIServerConfig" && privateIP != "":
+			return nil, fmt.Errorf("private management needs a Talos 1.13 machine contract")
 		}
 		docs = append(docs, d)
 	}
@@ -96,10 +90,7 @@ func RenderNode(input []byte, name string, sans []string, controlPlane, mayastor
 			ensureMapField(ensureMapField(machine, "cluster"), "etcd")["advertisedSubnets"] = subnets
 		}
 	}
-	if controlPlane && subject != "" {
-		if strings.ContainsAny(subject, " \r\n\t,=") {
-			return nil, fmt.Errorf("invalid Academy subject")
-		}
+	if controlPlane && privateIP != "" {
 		api := ensureMapField(ensureMapField(machine, "cluster"), "apiServer")
 		api["certSANs"] = normalizeStringSet(append(stringSlice(api["certSANs"]), sans...)...)
 		args := ensureMapField(api, "extraArgs")
@@ -108,12 +99,7 @@ func RenderNode(input []byte, name string, sans []string, controlPlane, mayastor
 				return nil, fmt.Errorf("conflicting authentication option %s", key)
 			}
 		}
-		args["oidc-issuer-url"] = AcademyIssuer
-		args["oidc-client-id"] = AcademyClient
-		args["oidc-username-claim"] = "sub"
-		args["oidc-username-prefix"] = AcademyPrefix
-		args["oidc-required-claim"] = "sub=" + subject
-		args["oidc-signing-algs"] = "RS256"
+
 	}
 	var out bytes.Buffer
 	enc := yaml.NewEncoder(&out)

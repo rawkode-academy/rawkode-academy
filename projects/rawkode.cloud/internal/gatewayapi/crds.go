@@ -3,12 +3,14 @@ package gatewayapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,6 +27,7 @@ import (
 
 const (
 	DefaultGatewayAPIVersion = "v1.4.1"
+	gatewayAPISHA256         = "553327e0ff32a1a2be446bf93823c8413cf9253ac6a6d5407eebd1e8d269f69e"
 	fieldManager             = "rawkode-cloud3"
 )
 
@@ -36,7 +39,7 @@ type InstallCRDsParams struct {
 
 // crdURL returns the download URL for the experimental Gateway API CRD bundle.
 // The experimental bundle includes TLSRoute, TCPRoute, and UDPRoute CRDs
-// required for TLS passthrough (e.g. Teleport ACME TLS-ALPN-01).
+// required for TLS passthrough.
 func crdURL(version string) string {
 	return fmt.Sprintf(
 		"https://github.com/kubernetes-sigs/gateway-api/releases/download/%s/experimental-install.yaml",
@@ -44,16 +47,16 @@ func crdURL(version string) string {
 	)
 }
 
-// httpGet is a package-level variable to allow test injection.
-var httpGet = http.Get
-
-// InstallCRDs downloads the Gateway API standard CRD bundle and applies it via server-side apply.
+// InstallCRDs verifies the reviewed experimental CRDs before server-side apply.
 func InstallCRDs(ctx context.Context, params InstallCRDsParams) error {
 	version := strings.TrimSpace(params.GatewayAPIVersion)
 	if version == "" {
 		version = DefaultGatewayAPIVersion
 	}
 
+	if version != DefaultGatewayAPIVersion {
+		return fmt.Errorf("no reviewed Gateway API digest for %s", version)
+	}
 	slog.Info("installing gateway API CRDs", "version", version)
 
 	manifest, err := fetchManifest(ctx, crdURL(version))
@@ -95,8 +98,14 @@ func InstallCRDs(ctx context.Context, params InstallCRDsParams) error {
 	return nil
 }
 
-func fetchManifest(_ context.Context, url string) (string, error) {
-	resp, err := httpGet(url)
+func fetchManifest(ctx context.Context, url string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("HTTP GET %s: %w", url, err)
 	}
@@ -106,11 +115,14 @@ func fetchManifest(_ context.Context, url string) (string, error) {
 		return "", fmt.Errorf("HTTP GET %s returned status %d", url, resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return "", fmt.Errorf("read response body from %s: %w", url, err)
 	}
 
+	if fmt.Sprintf("%x", sha256.Sum256(body)) != gatewayAPISHA256 {
+		return "", fmt.Errorf("Gateway API %s digest mismatch", DefaultGatewayAPIVersion)
+	}
 	return string(body), nil
 }
 

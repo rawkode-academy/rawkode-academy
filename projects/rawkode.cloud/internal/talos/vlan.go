@@ -37,41 +37,47 @@ func networkSchematic(base []byte, parent string, vlan uint32) ([]byte, error) {
 	return yaml.Marshal(spec)
 }
 
-// Use only the existing public schematic, interface name and VLAN ID.
-// Keep all credentials and machine configuration out of Image Factory.
-func PrivateSchematic(ctx context.Context, base, parent string, vlan uint32) (string, error) {
-	if !schematicPattern.MatchString(base) {
-		return "", fmt.Errorf("invalid base schematic ID")
+// Both first boot and subsequent upgrades use this reviewed extension list.
+// Only the initial image needs VLAN kernel arguments. No runtime data or
+// credentials are submitted to the factory.
+const installerSpec = `customization:
+  bootloader: sd-boot
+  systemExtensions:
+    officialExtensions:
+      - siderolabs/amd-ucode
+      - siderolabs/btrfs
+      - siderolabs/nvme-cli
+`
+
+func InstallerSchematic(ctx context.Context) (string, error) {
+	return registerSchematic(ctx, []byte(installerSpec))
+}
+
+func PrivateSchematic(ctx context.Context, parent string, vlan uint32) (string, error) {
+	spec, err := networkSchematic([]byte(installerSpec), parent, vlan)
+	if err != nil {
+		return "", err
 	}
+	return registerSchematic(ctx, spec)
+}
+
+func registerSchematic(ctx context.Context, spec []byte) (string, error) {
 	const factory = "https://factory.talos.dev/schematics"
 	client := http.Client{Timeout: 30 * time.Second}
-	request := func(method, url string, body io.Reader) ([]byte, error) {
-		req, err := http.NewRequestWithContext(ctx, method, url, body)
-		if err != nil {
-			return nil, err
-		}
-		if body != nil {
-			req.Header.Set("Content-Type", "application/yaml")
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("Image Factory: %s", resp.Status)
-		}
-		return io.ReadAll(io.LimitReader(resp.Body, 65536))
-	}
-	raw, err := request(http.MethodGet, factory+"/"+base, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, factory, bytes.NewReader(spec))
 	if err != nil {
 		return "", err
 	}
-	spec, err := networkSchematic(raw, parent, vlan)
+	req.Header.Set("Content-Type", "application/yaml")
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
-	result, err := request(http.MethodPost, factory, bytes.NewReader(spec))
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("Image Factory: %s", resp.Status)
+	}
+	result, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if err != nil {
 		return "", err
 	}

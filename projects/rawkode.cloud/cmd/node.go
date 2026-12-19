@@ -64,13 +64,6 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	netbirdSetupKey, err := loadOptionalNetbirdSetupKeyFromInfisical(ctx, cfg, infClient)
-	if err != nil {
-		return err
-	}
-	if err := requireManagementKey(cfg, netbirdSetupKey); err != nil {
-		return err
-	}
 	var (
 		name      string
 		privateIP string
@@ -99,11 +92,12 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if role == config.NodeTypeControlPlane {
-		privateIP, err = controlPlaneReservedIPForSlot(pool, slot)
-		if err != nil {
-			return err
-		}
+	privateIP, err = controlPlaneReservedIPForSlot(pool, slot)
+	if err != nil {
+		return err
+	}
+	if err := prepareInstaller(ctx, cfg); err != nil {
+		return err
 	}
 
 	if existing, ok := findNodeByName(state, name); ok && existing.Status != clusterstate.NodeStatusDeleted {
@@ -157,7 +151,7 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 	})
 
 	server, err := scaleway.OrderServer(ctx, scwClient, scaleway.ProvisionParams{
-		PrivateBootstrap:         privateBootstrap(cfg, pool, scwClient, zone),
+		PrivateBootstrap:         privateBootstrap(cfg, pool, scwClient, zone, privateIP),
 		OfferID:                  offerID,
 		Zone:                     zone,
 		OSID:                     osID,
@@ -216,12 +210,7 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("render node-specific Talos config for %q: %w", name, err)
 	}
-	nodeConfig, err = appendManagement(nodeConfig, cfg, netbirdSetupKey)
-	if err != nil {
-		return fmt.Errorf("append netbird extension service config: %w", err)
-	}
-
-	talosClient, err := talos.NewInsecureClient(address)
+	talosClient, err := maintenanceClient(name, server.ID, address)
 	if err != nil {
 		return fmt.Errorf("create talos client: %w", err)
 	}

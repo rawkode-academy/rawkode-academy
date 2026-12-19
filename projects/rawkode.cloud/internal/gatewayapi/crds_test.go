@@ -1,6 +1,9 @@
 package gatewayapi
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -100,5 +103,16 @@ metadata:
 func TestDefaultGatewayAPIVersion(t *testing.T) {
 	if DefaultGatewayAPIVersion != "v1.4.1" {
 		t.Fatalf("DefaultGatewayAPIVersion = %q, want %q", DefaultGatewayAPIVersion, "v1.4.1")
+	}
+}
+
+func TestRejectUnreviewedGatewayManifest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("not the reviewed manifest")) }))
+	defer server.Close()
+	if _, err := fetchManifest(context.Background(), server.URL); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatalf("unexpected result: %v", err)
+	}
+	if err := InstallCRDs(context.Background(), InstallCRDsParams{GatewayAPIVersion: "v9.9.9"}); err == nil || !strings.Contains(err.Error(), "no reviewed") {
+		t.Fatal("accepted unreviewed version")
 	}
 }

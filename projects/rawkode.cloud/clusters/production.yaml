@@ -4,11 +4,11 @@ cluster:
   privateManagement: true
   # Verify predictable NIC naming on the chosen offer. Pivot checks before wiping.
   privateUplink: eno1
-  # David's immutable Academy ID, also used by the Tartan forge owner.
-  academySubject: HmYDQjc3JVFo7visJIL5FneGFzNAJjDT
+  # Fill in two independently reviewed private IPv4 sources before provisioning.
+  gatewayIP: ""
+  recoveryIP: ""
   talosVersion: v1.13.14
   kubernetesVersion: v1.36.8
-  talosSchematic: 81efb800f02421130d6f701caaae6f1cb182ef0e7631da1c801dfcb3699c86cd
   ciliumVersion: v1.20.6
   fluxVersion: v2.10.2
   controlPlaneTaints: false
@@ -24,6 +24,8 @@ nodePools:
     zone: fr-par-1
     offer: EM-A610R-NVMe
     billingCycle: monthly
+    # Reserve these addresses in production-private before ordering.
+    reservedPrivateIPs: [10.77.0.11, 10.77.0.12, 10.77.0.13]
     disks:
       os: /dev/nvme0n1
       data: /dev/nvme1n1
@@ -38,7 +40,8 @@ infisical:
   projectSlug: rawkode-academy
   environment: production
   secretPath: /projects/rawkode-cloud
-  netbirdSecretKey: NETBIRD_SETUP_KEY
 
 flux:
+  # Pin the reviewed platform manifest including the Warpgate observer.
+  ociDigest: ""
   ociRepo: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform

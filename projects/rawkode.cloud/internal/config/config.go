@@ -32,8 +32,9 @@ type ClusterConfig struct {
 	// PrivateManagement routes provisioning over the Scaleway private network.
 	PrivateManagement bool   `yaml:"privateManagement"`
 	PrivateUplink     string `yaml:"privateUplink"`
-	// AcademySubject is the only OIDC subject accepted by this control plane.
-	AcademySubject    string `yaml:"academySubject"`
+	// Distinct reviewed addresses as seen by the nodes after routing.
+	GatewayIP         string `yaml:"gatewayIP"`
+	RecoveryIP        string `yaml:"recoveryIP"`
 	TalosVersion      string `yaml:"talosVersion"`
 	KubernetesVersion string `yaml:"kubernetesVersion"`
 	TalosSchematic    string `yaml:"talosSchematic"`
@@ -90,20 +91,19 @@ type MayastorConfig struct {
 
 // InfisicalConfig holds secrets management settings.
 type InfisicalConfig struct {
-	SiteURL           string `yaml:"siteUrl"`
-	ProjectID         string `yaml:"projectId"`
-	ProjectSlug       string `yaml:"projectSlug"`
-	Environment       string `yaml:"environment"`
-	SecretPath        string `yaml:"secretPath"`
-	NetbirdSecretPath string `yaml:"netbirdSecretPath"`
-	NetbirdSecretKey  string `yaml:"netbirdSecretKey"`
-	ClientID          string `yaml:"clientId"`
-	ClientSecret      string `yaml:"clientSecret"`
+	SiteURL      string `yaml:"siteUrl"`
+	ProjectID    string `yaml:"projectId"`
+	ProjectSlug  string `yaml:"projectSlug"`
+	Environment  string `yaml:"environment"`
+	SecretPath   string `yaml:"secretPath"`
+	ClientID     string `yaml:"clientId"`
+	ClientSecret string `yaml:"clientSecret"`
 }
 
 // FluxConfig holds FluxCD configuration.
 type FluxConfig struct {
-	OCIRepo string `yaml:"ociRepo"`
+	OCIRepo   string `yaml:"ociRepo"`
+	OCIDigest string `yaml:"ociDigest"`
 }
 
 const (
@@ -128,6 +128,9 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
+	if cfg.Environment == "production" && !cfg.Cluster.PrivateManagement {
+		return nil, fmt.Errorf("production requires private management")
+	}
 	// Environment variable overrides for sensitive values
 	if v := os.Getenv("CLOUDFLARE_API_TOKEN"); v != "" {
 		cfg.cloudflareAPIToken = v

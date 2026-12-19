@@ -37,8 +37,6 @@ const (
 	infisicalTalosControlPlaneKey = "TALOS_CONTROL_PLANE_CONFIG_YAML"
 	infisicalTalosWorkerKey       = "TALOS_WORKER_CONFIG_YAML"
 	infisicalTalosConfigKey       = "TALOSCONFIG_YAML"
-	opContextNetbirdSecretPath    = "netbirdSecretPath"
-	opContextNetbirdSecretKey     = "netbirdSecretKey"
 )
 
 var infisicalClientCache struct {
@@ -91,8 +89,6 @@ func init() {
 	clusterCreateCmd.Flags().StringP("file", "f", "", "Path to cluster config YAML")
 	clusterCreateCmd.Flags().String("node-name", "", "Deprecated: control-plane names are now auto-generated from the pool")
 	clusterCreateCmd.Flags().String("pool", "", "Node pool name (defaults to first control-plane pool)")
-	clusterCreateCmd.Flags().String("netbird-secret-path", "", "Infisical secret path for Netbird setup key lookup (overrides infisical.netbirdSecretPath; defaults to infisical.secretPath)")
-	clusterCreateCmd.Flags().String("netbird-secret-key", "", "Infisical secret key for Netbird setup key lookup (overrides infisical.netbirdSecretKey)")
 
 	clusterDeleteCmd.Flags().StringP("environment", "e", "", "Cluster/environment name")
 	clusterDeleteCmd.Flags().StringP("file", "f", "", "Path to cluster config YAML")
@@ -113,7 +109,6 @@ var createClusterPhases = []string{
 	"post-bootstrap",
 	"bootstrap-secrets",
 	"verify",
-	"restrict-talos-api",
 }
 
 var (
@@ -144,8 +139,6 @@ func runClusterCreate(cmd *cobra.Command, args []string) error {
 	cfgPathFlag, _ := cmd.Flags().GetString("file")
 	nodeNameFlag, _ := cmd.Flags().GetString("node-name")
 	poolName, _ := cmd.Flags().GetString("pool")
-	netbirdSecretPathFlag, _ := cmd.Flags().GetString("netbird-secret-path")
-	netbirdSecretKeyFlag, _ := cmd.Flags().GetString("netbird-secret-key")
 
 	cfg, cfgPath, err := loadConfigForClusterOrFile(clusterName, cfgPathFlag)
 	if err != nil {
@@ -179,19 +172,8 @@ func runClusterCreate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	netbirdSecretPath := strings.TrimSpace(netbirdSecretPathFlag)
-	if netbirdSecretPath == "" {
-		netbirdSecretPath = strings.TrimSpace(cfg.Infisical.NetbirdSecretPath)
-	}
-	if netbirdSecretPath == "" {
-		netbirdSecretPath = strings.TrimSpace(cfg.Infisical.SecretPath)
-	}
-	if netbirdSecretPath == "" {
-		netbirdSecretPath = infisicalSecretPathForCluster(cfg)
-	}
-	netbirdSecretKey := strings.TrimSpace(netbirdSecretKeyFlag)
-	if netbirdSecretKey == "" {
-		netbirdSecretKey = strings.TrimSpace(cfg.Infisical.NetbirdSecretKey)
+	if err := prepareInstaller(ctx, cfg); err != nil {
+		return err
 	}
 
 	op := operation.New(operation.GenerateID(), operation.TypeCreateCluster, cfg.Environment, createClusterPhases)
@@ -202,9 +184,6 @@ func runClusterCreate(cmd *cobra.Command, args []string) error {
 	if privateIP != "" {
 		op.SetContext("privateIP", privateIP)
 	}
-	op.SetContext(opContextNetbirdSecretPath, netbirdSecretPath)
-	op.SetContext(opContextNetbirdSecretKey, netbirdSecretKey)
-
 	resumePhase := op.ResumePhase()
 	if resumePhase == "" {
 		fmt.Println("Operation already complete.")
@@ -262,8 +241,6 @@ func executeCreateCluster(
 			phaseErr = phaseBootstrapSecrets(ctx, op, cfg)
 		case "verify":
 			phaseErr = phaseVerify(ctx, op, cfg)
-		case "restrict-talos-api":
-			phaseErr = phaseRestrictTalosAPI(ctx, op, cfg)
 		default:
 			phaseErr = fmt.Errorf("unknown phase %q", phase)
 		}
@@ -287,15 +264,6 @@ func phaseInit(ctx context.Context, op *operation.Operation, cfg *config.Config)
 	client, err := newInfisicalClient(ctx, cfg)
 	if err != nil {
 		return err
-	}
-	if cfg.Cluster.PrivateManagement {
-		key, err := loadOptionalNetbirdSetupKeyFromInfisicalWithOverrides(ctx, cfg, client, op.GetContextString(opContextNetbirdSecretPath), op.GetContextString(opContextNetbirdSecretKey))
-		if err != nil {
-			return err
-		}
-		if err := requireManagementKey(cfg, key); err != nil {
-			return err
-		}
 	}
 	if _, err := ensureTalosSecretsYAML(ctx, cfg, client); err != nil {
 		return err
@@ -415,7 +383,7 @@ func phaseOrderServer(
 
 	// Order the server
 	server, err := scaleway.OrderServer(ctx, scwClient, scaleway.ProvisionParams{
-		PrivateBootstrap:         privateBootstrap(cfg, pool, scwClient, zone),
+		PrivateBootstrap:         privateBootstrap(cfg, pool, scwClient, zone, privateIP),
 		OfferID:                  offerID,
 		Zone:                     zone,
 		OSID:                     osID,
@@ -541,28 +509,17 @@ func phaseApplyConfig(ctx context.Context, op *operation.Operation, cfg *config.
 	if err != nil {
 		return fmt.Errorf("render node-specific Talos config for %q: %w", nodeName, err)
 	}
-	netbirdSecretPath := strings.TrimSpace(op.GetContextString(opContextNetbirdSecretPath))
-	netbirdSecretKey := strings.TrimSpace(op.GetContextString(opContextNetbirdSecretKey))
-	netbirdSetupKey, err := loadOptionalNetbirdSetupKeyFromInfisicalWithOverrides(ctx, cfg, client, netbirdSecretPath, netbirdSecretKey)
-	if err != nil {
-		return fmt.Errorf("load netbird setup key: %w", err)
-	}
-	nodeConfig, err = appendManagement(nodeConfig, cfg, netbirdSetupKey)
-	if err != nil {
-		return fmt.Errorf("append netbird extension service config: %w", err)
-	}
-
 	address, err := managementEndpoint(cfg, publicIP, op.GetContextString("privateIP"))
 	if err != nil {
 		return err
 	}
-	talosClient, err := talos.NewInsecureClient(address)
+	talosClient, err := maintenanceClient(nodeName, op.GetContextString("serverId"), address)
 	if err != nil {
 		return fmt.Errorf("create talos client: %w", err)
 	}
 	defer talosClient.Close()
 
-	slog.Info("phase apply-config: applying Talos control-plane config", "ip", publicIP, "endpoint", endpoint, "node", nodeName)
+	slog.Info("phase apply-config: applying Talos control-plane config", "ip", address, "endpoint", endpoint, "node", nodeName)
 	if err := talosClient.ApplyConfig(ctx, nodeConfig); err != nil {
 		return err
 	}
@@ -743,6 +700,7 @@ func phasePostBootstrap(ctx context.Context, op *operation.Operation, cfg *confi
 	if err := fluxBootstrapFn(ctx, flux.BootstrapParams{
 		Kubeconfig: kubeconfigPath,
 		OCIRepo:    ociRepo,
+		OCIDigest:  cfg.Flux.OCIDigest,
 		Version:    cfg.Cluster.EffectiveFluxVersion(),
 	}); err != nil {
 		slog.Warn("flux bootstrap failed", "error", err)
@@ -1066,7 +1024,7 @@ func phaseVerify(ctx context.Context, op *operation.Operation, cfg *config.Confi
 	if err := cilium.Status(ctx, path); err != nil {
 		return err
 	}
-	if err := flux.Status(ctx, path, cfg.Flux.OCIRepo != ""); err != nil {
+	if err := flux.Status(ctx, path, cfg.Flux.OCIRepo, cfg.Flux.OCIDigest); err != nil {
 		return err
 	}
 
@@ -1083,105 +1041,6 @@ func phaseVerify(ctx context.Context, op *operation.Operation, cfg *config.Confi
 	fmt.Printf("  Node:       %s\n", nodeName)
 	fmt.Printf("  Public IP:  %s\n", op.GetContextString("publicIP"))
 	fmt.Printf("  Server ID:  %s\n", op.GetContextString("serverId"))
-
-	return nil
-}
-
-func phaseRestrictTalosAPI(ctx context.Context, op *operation.Operation, cfg *config.Config) error {
-	if cfg.Cluster.PrivateManagement {
-		// Policy was included in the very first config. Prove the overlay
-		// works before declaring the operator path usable.
-		client, err := newInfisicalClient(ctx, cfg)
-		if err != nil {
-			return err
-		}
-		tc, err := loadTalosconfigFromInfisical(ctx, cfg, client)
-		if err != nil {
-			return err
-		}
-		node := managementDNS(nodeNameForOperation(op, cfg.Environment))
-		api, err := talos.NewClient(node, tc)
-		if err != nil {
-			return err
-		}
-		defer api.Close()
-		if err := api.WaitForServiceRunning(ctx, "ext-netbird", 5*time.Minute); err != nil {
-			return fmt.Errorf("verify NetBird access to %s: %w", node, err)
-		}
-		op.SetContext("talosAPIRestricted", true)
-		return nil
-	}
-	publicIP := strings.TrimSpace(op.GetContextString("publicIP"))
-	if publicIP == "" {
-		return fmt.Errorf("no public IP in operation context")
-	}
-
-	endpoint := strings.TrimSpace(op.GetContextString("controlPlaneEndpoint"))
-	if endpoint == "" {
-		endpoint = controlPlaneEndpoint(op.GetContextString("privateIP"), publicIP)
-	}
-
-	infClient, err := newInfisicalClient(ctx, cfg)
-	if err != nil {
-		return err
-	}
-
-	netbirdSecretPath := strings.TrimSpace(op.GetContextString(opContextNetbirdSecretPath))
-	netbirdSecretKey := strings.TrimSpace(op.GetContextString(opContextNetbirdSecretKey))
-	netbirdLookupPath, netbirdKeyCandidates := netbirdSetupKeyLookupTargets(cfg, netbirdSecretPath, netbirdSecretKey)
-	netbirdSetupKey, err := loadOptionalNetbirdSetupKeyFromInfisicalWithOverrides(ctx, cfg, infClient, netbirdSecretPath, netbirdSecretKey)
-	if err != nil {
-		return fmt.Errorf("load netbird setup key: %w", err)
-	}
-	if netbirdSetupKey == "" {
-		slog.Info(
-			"phase restrict-talos-api: skipping (Netbird setup key not found in Infisical)",
-			"secret_path",
-			netbirdLookupPath,
-			"secret_key_candidates",
-			netbirdKeyCandidates,
-		)
-		return nil
-	}
-
-	assets, err := ensureTalosAssets(ctx, cfg, endpoint, infClient)
-	if err != nil {
-		return err
-	}
-
-	nodeName := nodeNameForOperation(op, cfg.Environment)
-	vlan, _ := op.Context["vlan"].(uint32)
-	nodeConfig, err := renderNodeTalosConfig(cfg, assets.ControlPlane, nodeName, config.NodeTypeControlPlane, op.GetContextString("privateIP"), vlan)
-	if err != nil {
-		return fmt.Errorf("render node-specific Talos config for %q: %w", nodeName, err)
-	}
-	nodeConfig, err = appendNetbirdExtensionServiceConfig(nodeConfig, netbirdSetupKey)
-	if err != nil {
-		return fmt.Errorf("append netbird extension service config: %w", err)
-	}
-
-	allowedSubnets := talosAPIAllowedSubnets()
-	nodeConfig, err = appendTalosAPIIngressRestriction(nodeConfig, allowedSubnets)
-	if err != nil {
-		return fmt.Errorf("append Talos API ingress restriction: %w", err)
-	}
-
-	talosClient, err := talos.NewClient(publicIP, assets.Talosconfig)
-	if err != nil {
-		return fmt.Errorf("create talos client: %w", err)
-	}
-	defer talosClient.Close()
-
-	if err := talosClient.WaitForServiceRunning(ctx, "ext-netbird", 10*time.Minute); err != nil {
-		return fmt.Errorf("wait for netbird service: %w", err)
-	}
-
-	if err := talosClient.ApplyConfig(ctx, nodeConfig); err != nil {
-		return fmt.Errorf("apply Talos API ingress restriction: %w", err)
-	}
-
-	op.SetContext("talosAPIRestricted", true)
-	slog.Info("phase restrict-talos-api: applied ingress restriction for Talos API", "allowed_subnets", allowedSubnets)
 
 	return nil
 }

@@ -83,6 +83,9 @@ func runUpgradeTalos(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if err := prepareInstaller(ctx, cfg); err != nil {
+		return err
+	}
 	orderedNodes, err := upgradeTargets(cmd, cfg, state)
 	if err != nil {
 		return err
@@ -136,6 +139,9 @@ func runUpgradeK8s(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if err := prepareInstaller(ctx, cfg); err != nil {
+		return err
+	}
 	orderedNodes, err := upgradeTargets(cmd, cfg, state)
 	if err != nil {
 		return err
@@ -166,11 +172,6 @@ func runUpgradeK8s(cmd *cobra.Command, args []string) error {
 	if len(assets.Talosconfig) == 0 {
 		return fmt.Errorf("generated talosconfig is empty")
 	}
-	netbirdSetupKey, err := loadOptionalNetbirdSetupKeyFromInfisical(ctx, cfg, infClient)
-	if err != nil {
-		return fmt.Errorf("load netbird setup key: %w", err)
-	}
-
 	for _, node := range orderedNodes {
 		baseConfig := assets.Worker
 		if node.Role == config.NodeTypeControlPlane {
@@ -180,11 +181,6 @@ func runUpgradeK8s(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("render node-specific Talos config for node %s: %w", node.Name, err)
 		}
-		nodeConfig, err = appendManagement(nodeConfig, cfg, netbirdSetupKey)
-		if err != nil {
-			return fmt.Errorf("append netbird extension service config for node %s: %w", node.Name, err)
-		}
-
 		client, err := talos.NewClient(nodeManagementEndpoint(cfg, node), assets.Talosconfig)
 		if err != nil {
 			return fmt.Errorf("create talos client for node %s: %w", node.Name, err)
