@@ -8,6 +8,7 @@ import {
   getRealtimeKitParticipantSourceIds,
   isRealtimeKitSnapshotAuthoritative,
   mapRealtimeKitParticipantSources,
+  mapRealtimeKitSelfSources,
   type RealtimeKitParticipant,
   type RealtimeKitProducerState,
 } from "./participantSources";
@@ -419,5 +420,12 @@ describe("RealtimeKit participant source mapping", () => {
     expect(state.onStageSourceIds).not.toContain(newSource.id);
     expect(state.onStageSourceIds).not.toContain(oldSource.id);
     expect(state.audioMix[newSource.id]).toBeUndefined();
+  });
+
+  it("maps self camera to the same durable source ID seen by the cloud programme renderer", () => {
+    const producer = participant("producer", "david", { id: "producer-peer-42" });
+    const selfMapping = mapRealtimeKitSelfSources(producer, "producer", "session-1");
+    const remoteMapping = mapRealtimeKitParticipantSources([producer], "session-1");
+    expect(selfMapping.sources[0]?.id).toBe(remoteMapping.sources[0]?.id);
   });
 });

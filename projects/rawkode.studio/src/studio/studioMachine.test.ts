@@ -792,10 +792,50 @@ describe("studioMachine", () => {
     );
     const screen = getSceneLayers(oneUp, "screenshare").find((layer) => layer.type === "screen");
 
-    expect(screen?.bounds.width).toBeGreaterThan(1600);
+    expect(getSceneLayers(oneUp, "screenshare").find((layer) => layer.type === "screen")?.bounds.width)
+      .toBeGreaterThan(1600);
     expect(enabledCameras.map((layer) => layer.id)).toEqual(["screenshare-host-camera", "screenshare-guest-camera"]);
     expect(enabledCameras.every((layer) => layer.bounds.width === 286)).toBe(true);
     expect(enabledCameras.every((layer) => layer.bounds.height === 176)).toBe(true);
+  });
+
+  it("supports StreamYard stage layouts, banners, tickers, and brand settings", () => {
+    let state = createInitialStudioState();
+    state = reduceStudioState(state, { type: "layout.apply", layout: "side-by-side" });
+    expect(state.activeStinger).toBeUndefined();
+    expect(getScene(state, state.programSceneId)?.layout).toBe("side-by-side");
+
+    state = reduceStudioState(state, { type: "layout.apply", layout: "spotlight" });
+    expect(getScene(state, state.programSceneId)?.layout).toBe("spotlight");
+
+    state = reduceStudioState(state, { type: "layout.apply", layout: "screen-only" });
+    expect(getScene(state, state.programSceneId)?.layout).toBe("screen-only");
+
+    state = reduceStudioState(state, {
+      type: "banner.add",
+      text: "Ask questions in chat",
+      subtext: "rawkode.academy",
+      ticker: true,
+    });
+    const bannerId = state.banners?.[0]?.id ?? "";
+    expect(bannerId).toBeTruthy();
+    expect(state.banners?.[0]?.ticker).toBe(true);
+
+    state = reduceStudioState(state, { type: "banner.toggle", bannerId });
+    expect(state.activeBannerId).toBe(bannerId);
+    state = reduceStudioState(state, { type: "banner.toggle", bannerId });
+    expect(state.activeBannerId).toBeNull();
+
+    state = reduceStudioState(state, {
+      type: "brand.update",
+      patch: { accentColor: "#7688ff", showLogo: false, theme: "minimal" },
+    });
+    expect(state.brand).toEqual({
+      accentColor: "#7688ff",
+      showLogo: false,
+      showNameTags: true,
+      theme: "minimal",
+    });
   });
 
   it("restores screenshare people overlay when a camera is shown again", () => {

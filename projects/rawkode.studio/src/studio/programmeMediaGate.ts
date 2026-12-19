@@ -1,6 +1,7 @@
 import type { StudioLayer, StudioSource } from "../types";
 
 const REALTIMEKIT_SCREEN_PREFIX = "source-realtimekit-screen-v3.";
+const REALTIMEKIT_SELF_SCREEN_PREFIX = "source-realtimekit-screen-v2.";
 
 export function isRealtimeKitScreenSourceId(sourceId: string): boolean {
   return sourceId.startsWith(REALTIMEKIT_SCREEN_PREFIX);
@@ -10,6 +11,13 @@ export function isRealtimeKitScreenSourceId(sourceId: string): boolean {
 export function isRealtimeKitScreenSource(source: StudioSource | undefined): boolean {
   return source?.type === "screen" && isRealtimeKitScreenSourceId(source.id) &&
     source.settings?.runtimeSource === "realtimekit" && source.settings.realtimeKitSource === "screen";
+}
+
+/** A producer's own RealtimeKit screen share uses the deterministic v2 peer ID. */
+export function isRealtimeKitSelfScreenSource(source: StudioSource | undefined): boolean {
+  return source?.type === "screen" && source.id.startsWith(REALTIMEKIT_SELF_SCREEN_PREFIX) &&
+    source.settings?.runtimeSource === "realtimekit" && source.settings.realtimeKitSource === "screen" &&
+    source.settings.runtimeSelf === true;
 }
 
 export function canChangeScreenAdmission(
@@ -38,6 +46,7 @@ export function selectRoomProgrammeStreams(
   return new Map([...streams].filter(([sourceId, stream]) => {
     const source = sources.get(sourceId);
     if (source?.type === "camera") return true;
+    if (isRealtimeKitSelfScreenSource(source)) return true;
     if (!isRealtimeKitScreenSource(source)) return false;
     try {
       return stream.getVideoTracks().length === 1 && stream.getAudioTracks().length === 0;
@@ -68,6 +77,7 @@ export function isVisibleProducerScreen(
   const runtimeSource = source.settings?.runtimeSource;
   return isOwnedProducerScreen(source.id, ownerId, localSources) ||
     ((runtimeSource === "local" || runtimeSource === "unavailable-local") && onStageSourceIds.includes(source.id)) ||
+    (isRealtimeKitSelfScreenSource(source) && (roomSources.has(source.id) || onStageSourceIds.includes(source.id))) ||
     (isRealtimeKitScreenSource(source) && (roomSources.has(source.id) || onStageSourceIds.includes(source.id)));
 }
 
@@ -80,7 +90,8 @@ export function filterProgrammeScreenLayers(
       source.id === layer.sourceId && source.type === "screen" &&
       ((source.settings?.runtimeSource === "local" &&
         typeof source.settings.runtimeOwnerId === "string" && source.settings.runtimeOwnerId.length > 0) ||
-        isRealtimeKitScreenSource(source))
+        isRealtimeKitScreenSource(source) ||
+        isRealtimeKitSelfScreenSource(source))
     )
   );
 }

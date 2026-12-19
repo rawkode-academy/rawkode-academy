@@ -62,6 +62,8 @@ import type {
   ActiveSceneStinger,
   CanvasResolution,
   StudioAudioMixControl,
+  StudioBanner,
+  StudioBrandConfig,
   StudioLayer,
 } from "../types";
 
@@ -115,9 +117,12 @@ class StudioRequestError extends Error {
 }
 
 const props = defineProps<{
+  activeBanner?: StudioBanner | null;
   activeOverlays?: Record<string, ActiveOverlay>;
   activeStinger?: ActiveSceneStinger;
   audioMix?: Record<string, StudioAudioMixControl>;
+  brand?: StudioBrandConfig;
+  hideToolbar?: boolean;
   layers: StudioLayer[];
   mediaStreams?: Map<string, MediaStream>;
   programmeAudioStreams?: Map<string, MediaStream>;
@@ -372,8 +377,10 @@ async function paint(timestamp = performance.now()): Promise<void> {
   await frameCommitGuard.render(async () => {
     bufferContext.setTransform(1, 0, 0, 1, 0, 0);
     await renderProgramCanvas(bufferContext, {
+    activeBanner: props.activeBanner,
     activeOverlays: props.activeOverlays,
     activeStinger: props.activeStinger,
+    brand: props.brand,
     layers: props.layers,
     mediaVideoElements: getMediaVideoElements(),
     overlayTransitionProgresses: getOverlayTransitionProgresses(),
@@ -2413,7 +2420,7 @@ function updateCanvasDisplaySize(width = frameElement.value?.clientWidth ?? 0, h
     :class="{ 'has-recording-recovery': showRecordingRecovery }"
     :aria-label="title"
   >
-    <div class="canvas-toolbar">
+    <div v-if="!hideToolbar" class="canvas-toolbar">
       <div>
         <strong>{{ title }}</strong>
         <span>{{ subtitle ?? "HTML compositor" }}</span>

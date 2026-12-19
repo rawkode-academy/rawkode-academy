@@ -53,7 +53,18 @@ const sourceTypes = new Set([
 ]);
 const sourceStatuses = new Set(["loading", "missing", "muted", "ready"]);
 const peopleRoles = new Set(["guests", "hosts", "producer"]);
-const sceneLayouts = new Set(["dynamic-grid", "freeform", "remotion", "screenshare", "solo"]);
+const sceneLayouts = new Set([
+	"dynamic-grid",
+	"freeform",
+	"remotion",
+	"screen-only",
+	"screenshare",
+	"side-by-side",
+	"solo",
+	"spotlight",
+]);
+const brandThemes = new Set(["dark", "rawkode", "minimal"]);
+const maximumBanners = 50;
 const sceneTransitions = new Set([
 	"blur",
 	"cube-spin",
@@ -393,7 +404,33 @@ export function isStudioControlState(value: unknown): value is StudioState {
 		}
 	}
 	if (!isOptionalGeneration(value.lifecycleGeneration)) return false;
+	if (value.banners !== undefined) {
+		if (!Array.isArray(value.banners) || value.banners.length > maximumBanners) return false;
+		if (!value.banners.every(isStudioBanner)) return false;
+	}
+	if (value.activeBannerId !== undefined && value.activeBannerId !== null && !isId(value.activeBannerId)) {
+		return false;
+	}
+	if (value.brand !== undefined && !isStudioBrandConfig(value.brand)) {
+		return false;
+	}
 
+	return true;
+}
+
+function isStudioBanner(value: unknown): boolean {
+	if (!isRecord(value)) return false;
+	if (!isId(value.id) || !isNonEmptyBoundedString(value.text, 240)) return false;
+	if (value.subtext !== undefined && !isBoundedString(value.subtext, 240)) return false;
+	if (value.ticker !== undefined && typeof value.ticker !== "boolean") return false;
+	return true;
+}
+
+function isStudioBrandConfig(value: unknown): boolean {
+	if (!isRecord(value)) return false;
+	if (typeof value.accentColor !== "string" || !/^#[0-9a-fA-F]{6}$/.test(value.accentColor)) return false;
+	if (typeof value.showLogo !== "boolean" || typeof value.showNameTags !== "boolean") return false;
+	if (typeof value.theme !== "string" || !brandThemes.has(value.theme)) return false;
 	return true;
 }
 

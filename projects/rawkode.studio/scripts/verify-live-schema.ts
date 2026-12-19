@@ -12,6 +12,7 @@ export const schemaFlags = [
 	"migration_0009",
 	"migration_0010",
 	"migration_0011",
+	"migration_0012",
 	"sessions_table",
 	"recordings_table",
 	"invites_table",
@@ -52,6 +53,10 @@ export const schemaFlags = [
 	"whip_identity_trigger",
 	"whip_pending_delete_trigger",
 	"whip_legacy_gate_trigger",
+	"studio_destinations_table",
+	"studio_session_destinations_table",
+	"studio_broadcasts_table",
+	"studio_broadcasts_one_active_prod_idx",
 ];
 
 export const schemaQuery = `SELECT
@@ -68,6 +73,7 @@ export const schemaQuery = `SELECT
   EXISTS(SELECT 1 FROM d1_migrations WHERE name = '0009_stream_output_inputs.sql') AS migration_0009,
   EXISTS(SELECT 1 FROM d1_migrations WHERE name = '0010_stream_cancelled_attempts.sql') AS migration_0010,
   EXISTS(SELECT 1 FROM d1_migrations WHERE name = '0011_whip_provider_lifecycle.sql') AS migration_0011,
+  EXISTS(SELECT 1 FROM d1_migrations WHERE name = '0012_cloud_broadcasts.sql') AS migration_0012,
   EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'studio_sessions') AS sessions_table,
   EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'studio_recordings') AS recordings_table,
   EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'studio_invites') AS invites_table,
@@ -113,6 +119,10 @@ export const schemaQuery = `SELECT
   EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'studio_whip_provider_attempt_identity_immutable') AS whip_identity_trigger,
   EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'studio_whip_provider_attempt_pending_not_deleted') AS whip_pending_delete_trigger,
   EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'studio_whip_provider_gate_requires_legacy_retirement') AS whip_legacy_gate_trigger,
+  EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'studio_destinations') AS studio_destinations_table,
+  EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'studio_session_destinations') AS studio_session_destinations_table,
+  EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'studio_broadcasts') AS studio_broadcasts_table,
+  EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'studio_broadcasts_one_active_prod_idx') AS studio_broadcasts_one_active_prod_idx,
   NOT EXISTS(
     SELECT video_id
       FROM studio_recordings

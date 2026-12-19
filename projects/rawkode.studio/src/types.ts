@@ -2,7 +2,63 @@ export type LayerType = "audio" | "background" | "camera" | "html" | "remotion" 
 export type PeopleRole = "guests" | "hosts" | "producer";
 export type SourceType = "audio" | "camera" | "comment" | "graphic" | "html" | "remotion" | "screen" | "video" | "browser";
 export type StudioPhase = "designing" | "previewing" | "live" | "recording";
-export type SceneLayout = "dynamic-grid" | "freeform" | "remotion" | "screenshare" | "solo";
+export type SceneLayout =
+  | "dynamic-grid"
+  | "freeform"
+  | "remotion"
+  | "screen-only"
+  | "screenshare"
+  | "side-by-side"
+  | "solo"
+  | "spotlight";
+export type StudioMode = "stage" | "director";
+export type StudioBrandTheme = "dark" | "rawkode" | "minimal";
+
+export interface StudioBanner {
+  id: string;
+  text: string;
+  subtext?: string;
+  ticker?: boolean;
+}
+
+export interface StudioBrandConfig {
+  accentColor: string;
+  showLogo: boolean;
+  showNameTags: boolean;
+  theme: StudioBrandTheme;
+}
+
+export interface StudioChatMessage {
+  createdAt: number;
+  id: string;
+  senderName: string;
+  senderRole: string;
+  text: string;
+}
+
+export interface StudioRoomPresenceMember {
+  clientId: string;
+  githubHandle: string | null;
+  name: string;
+  role: string;
+}
+
+export interface StudioBroadcastSummary {
+  broadcastId: string | null;
+  dashPlaybackUrl: string | null;
+  destinations: Array<{
+    destinationId: string;
+    lastError: string | null;
+    name: string;
+    platform: "youtube" | "twitch" | "linkedin" | "x" | "custom";
+    status: "idle" | "starting" | "live" | "error" | "stopped";
+  }>;
+  errorMessage: string | null;
+  hlsPlaybackUrl: string | null;
+  llhlsPlaybackUrl: string | null;
+  startedAt: number | null;
+  state: "idle" | "starting" | "connecting" | "live" | "stopping" | "ended" | "failed";
+}
 export type TransitionAxis = "x" | "y";
 export type TransitionDirection = "down" | "left" | "right" | "up";
 export type SceneTransition =
@@ -157,6 +213,9 @@ export interface StudioState {
   activeStinger?: ActiveSceneStinger;
   lifecycleGeneration?: number;
   lastHookId?: string;
+  banners?: StudioBanner[];
+  activeBannerId?: string | null;
+  brand?: StudioBrandConfig;
   isPlaying: boolean;
   isRecording: boolean;
   status: string;

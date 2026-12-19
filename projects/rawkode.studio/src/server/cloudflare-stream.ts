@@ -11,6 +11,20 @@ export interface CloudflareStreamLiveInput {
 	enabled?: boolean;
 	meta?: Record<string, unknown>;
 	modified?: string;
+	playback?: {
+		dash?: string;
+		hls?: string;
+	};
+	preferLowLatency?: boolean;
+	rtmps?: {
+		streamKey?: string;
+		url?: string;
+	};
+	srt?: {
+		passphrase?: string;
+		streamId?: string;
+		url?: string;
+	};
 	status?: string | {
 		current?: {
 			ingestProtocol?: string;
@@ -25,6 +39,18 @@ export interface CloudflareStreamLiveInput {
 	webRTCPlayback?: {
 		url?: string;
 	};
+}
+
+export interface CloudflareStreamOutputSummary {
+	enabled: boolean;
+	uid: string;
+	url: string;
+}
+
+export interface CloudflareStreamPlaybackUrls {
+	dashPlaybackUrl: string | null;
+	hlsPlaybackUrl: string | null;
+	llhlsPlaybackUrl: string | null;
 }
 
 interface CloudflareApiEnvelope<T> {
@@ -141,6 +167,159 @@ export async function getCloudflareStreamLiveInput(
 		config,
 		`/stream/live_inputs/${encodeURIComponent(liveInputId)}`,
 		{ method: "GET" },
+	);
+}
+
+export function buildCloudflareStreamPlaybackUrls(
+	liveInputUid: string,
+	customerSubdomain?: string | null,
+	providerPlayback?: { dash?: string; hls?: string } | null,
+): CloudflareStreamPlaybackUrls {
+	const rawHls = providerPlayback?.hls?.trim() || null;
+	const rawDash = providerPlayback?.dash?.trim() || null;
+	if (rawHls) {
+		const llhlsUrl = rawHls.includes("protocol=")
+			? rawHls
+			: `${rawHls}${rawHls.includes("?") ? "&" : "?"}protocol=llhls`;
+		return {
+			hlsPlaybackUrl: rawHls,
+			llhlsPlaybackUrl: llhlsUrl,
+			dashPlaybackUrl: rawDash,
+		};
+	}
+	const host = customerSubdomain?.trim()
+		? customerSubdomain.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "")
+		: "videodelivery.net";
+	const encodedUid = encodeURIComponent(liveInputUid);
+	const base = `https://${host}/${encodedUid}/manifest`;
+	return {
+		hlsPlaybackUrl: `${base}/video.m3u8`,
+		llhlsPlaybackUrl: `${base}/video.m3u8?protocol=llhls`,
+		dashPlaybackUrl: `${base}/video.mpd`,
+	};
+}
+
+export async function createCloudflareStreamRtmpsLiveInput(
+	config: CloudflareStreamConfig,
+	input: {
+		idempotencyKey?: string;
+		name: string;
+		sessionId: string;
+		streamEnvironment: StreamEnvironment;
+	},
+): Promise<CloudflareStreamLiveInput> {
+	return await cloudflareStreamRequest<CloudflareStreamLiveInput>(
+		config,
+		"/stream/live_inputs",
+		{
+			method: "POST",
+			headers: input.idempotencyKey ? { "Idempotency-Key": input.idempotencyKey } : undefined,
+			body: JSON.stringify({
+				enabled: true,
+				preferLowLatency: true,
+				meta: {
+					name: input.name,
+					studioPurpose: "cloud-broadcast",
+					studioSessionId: input.sessionId,
+					streamEnvironment: input.streamEnvironment,
+				},
+				recording: {
+					mode: "off",
+					requireSignedURLs: false,
+				},
+			}),
+			signal: AbortSignal.timeout(10_000),
+		},
+	);
+}
+
+export async function listCloudflareStreamOutputs(
+	config: CloudflareStreamConfig,
+	liveInputId: string,
+): Promise<CloudflareStreamOutputSummary[]> {
+	const result = await cloudflareStreamRequest<Array<{ enabled?: boolean; uid?: string; url?: string }>>(
+		config,
+		`/stream/live_inputs/${encodeURIComponent(liveInputId)}/outputs`,
+		{ method: "GET", signal: AbortSignal.timeout(10_000) },
+	);
+	if (!Array.isArray(result)) return [];
+	return result.flatMap((output) => {
+		if (!output.uid || !output.url) return [];
+		try {
+			const parsed = new URL(output.url);
+			const displayUrl = `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}`;
+			return [{ enabled: output.enabled === true, uid: output.uid, url: displayUrl }];
+		} catch {
+			return [];
+		}
+	});
+}
+
+export async function createCloudflareStreamOutput(
+	config: CloudflareStreamConfig,
+	liveInputId: string,
+	input: { enabled: boolean; streamKey: string; url: string },
+): Promise<CloudflareStreamOutputSummary> {
+	const response = await fetch(
+		`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(config.accountId)}/stream/live_inputs/${encodeURIComponent(liveInputId)}/outputs`,
+		{
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${config.apiToken}`,
+			},
+			body: JSON.stringify({
+				enabled: input.enabled,
+				streamKey: input.streamKey,
+				url: input.url,
+			}),
+			signal: AbortSignal.timeout(10_000),
+		},
+	);
+	const envelope = await response.json().catch(() => null) as CloudflareApiEnvelope<{
+		enabled?: boolean;
+		uid?: string;
+		url?: string;
+	}> | null;
+	if (!response.ok || envelope?.success === false || !envelope?.result?.uid) {
+		throw new Error(`Cloudflare Stream output creation failed (HTTP ${response.status}).`);
+	}
+	const parsed = new URL(input.url);
+	return {
+		enabled: envelope.result.enabled === true,
+		uid: envelope.result.uid,
+		url: `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}`,
+	};
+}
+
+export async function setCloudflareStreamOutputEnabled(
+	config: CloudflareStreamConfig,
+	liveInputId: string,
+	outputId: string,
+	enabled: boolean,
+): Promise<void> {
+	await cloudflareStreamRequest(
+		config,
+		`/stream/live_inputs/${encodeURIComponent(liveInputId)}/outputs/${encodeURIComponent(outputId)}`,
+		{
+			method: "PUT",
+			body: JSON.stringify({ enabled }),
+			signal: AbortSignal.timeout(10_000),
+		},
+	);
+}
+
+export async function disableAllCloudflareStreamOutputs(
+	config: CloudflareStreamConfig,
+	liveInputId: string,
+): Promise<void> {
+	const outputs = await listCloudflareStreamOutputs(config, liveInputId).catch(() => []);
+	await Promise.all(
+		outputs
+			.filter((output) => output.enabled)
+			.map((output) =>
+				setCloudflareStreamOutputEnabled(config, liveInputId, output.uid, false).catch(() => undefined),
+			),
 	);
 }
 
