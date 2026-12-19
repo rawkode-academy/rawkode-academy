@@ -11,16 +11,16 @@
     "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "zod": "4.3.6"
+    "zod": "4.6.7"
   },
   "overrides": {
     "workerd": "1.20261031.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261031.1",
+    "@cloudflare/workers-types": "5.20261214.1",
     "@types/node": "24.10.1",
-    "miniflare": "5.20261023.3-beta",
+    "miniflare": "5.20261210.0",
     "typescript": "5.9.3",
-    "wrangler": "4.156.0"
+    "wrangler": "4.173.1"
   }
 }
