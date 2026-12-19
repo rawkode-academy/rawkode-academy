@@ -1,12 +1,13 @@
 //! What an import reads from GitHub's REST API: a repository, its labels, and its issues
 //! with their comments. Pull requests, which the issues API also lists, are left out.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::Value;
+use tracing::Instrument as _;
 
 use crate::gateway::HttpClientFactory;
 
@@ -158,58 +159,92 @@ impl GitHub {
 
     /// The JSON at `url`, with the `next` page its `Link` header names.
     async fn fetch(&self, url: &str, what: &str) -> Result<(Value, Option<String>), GitHubError> {
-        let mut request = self
-            .http
-            .get(url)
-            .header("accept", "application/vnd.github+json")
-            .header("x-github-api-version", "2022-11-28");
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "import.github.fetch",
+            what,
+            http.response.status_code = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let span_inner = span.clone();
+        async move {
+            let mut request = self
+                .http
+                .get(url)
+                .header("accept", "application/vnd.github+json")
+                .header("x-github-api-version", "2022-11-28");
+            let mut trace_headers = reqwest::header::HeaderMap::new();
+            tartan_telemetry::inject_http_context(&mut trace_headers);
+            request = request.headers(trace_headers);
+            if let Some(token) = &self.token {
+                request = request.bearer_auth(token);
+            }
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    span_inner.record("otel.status_code", "ERROR");
+                    tartan_telemetry::metrics().record_http_client(
+                        "github",
+                        "GET",
+                        None,
+                        started.elapsed(),
+                    );
+                    return Err(GitHubError::Other(error.without_url().to_string()));
+                }
+            };
+            let status = response.status();
+            span_inner.record("http.response.status_code", i64::from(status.as_u16()));
+            if !status.is_success() {
+                span_inner.record("otel.status_code", "ERROR");
+            }
+            tartan_telemetry::metrics().record_http_client(
+                "github",
+                "GET",
+                Some(status.as_u16()),
+                started.elapsed(),
+            );
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let (remaining, reset) = (header("x-ratelimit-remaining"), header("x-ratelimit-reset"));
+            let next = header("link").and_then(|link| next_link(&link));
+            match status.as_u16() {
+                200..=299 => {
+                    let bytes = HttpClientFactory::read_capped_bytes(response, MAX_API_BODY_BYTES)
+                        .await
+                        .map_err(GitHubError::Other)?;
+                    serde_json::from_slice(&bytes)
+                        .map(|value| (value, next))
+                        .map_err(|error| GitHubError::Other(error.to_string()))
+                }
+                401 => Err(GitHubError::BadToken),
+                404 => Err(GitHubError::NotFound(what.to_owned())),
+                403 | 429 if remaining.as_deref() == Some("0") || status.as_u16() == 429 => {
+                    let until = reset
+                        .and_then(|reset| reset.parse::<u64>().ok())
+                        .map(|reset| format!(" (it resets at Unix time {reset})"))
+                        .unwrap_or_default();
+                    Err(GitHubError::RateLimited(until))
+                }
+                _ => {
+                    let body = HttpClientFactory::read_capped_bytes(response, MAX_ERROR_BODY_BYTES)
+                        .await
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .unwrap_or_default();
+                    let message = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|value| value["message"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| body.chars().take(200).collect());
+                    Err(GitHubError::Other(format!("{status}: {message}")))
+                }
+            }
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| GitHubError::Other(error.without_url().to_string()))?;
-        let status = response.status();
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        };
-        let (remaining, reset) = (header("x-ratelimit-remaining"), header("x-ratelimit-reset"));
-        let next = header("link").and_then(|link| next_link(&link));
-        match status.as_u16() {
-            200..=299 => {
-                let bytes = HttpClientFactory::read_capped_bytes(response, MAX_API_BODY_BYTES)
-                    .await
-                    .map_err(GitHubError::Other)?;
-                serde_json::from_slice(&bytes)
-                    .map(|value| (value, next))
-                    .map_err(|error| GitHubError::Other(error.to_string()))
-            }
-            401 => Err(GitHubError::BadToken),
-            404 => Err(GitHubError::NotFound(what.to_owned())),
-            403 | 429 if remaining.as_deref() == Some("0") || status.as_u16() == 429 => {
-                let until = reset
-                    .and_then(|reset| reset.parse::<u64>().ok())
-                    .map(|reset| format!(" (it resets at Unix time {reset})"))
-                    .unwrap_or_default();
-                Err(GitHubError::RateLimited(until))
-            }
-            _ => {
-                let body = HttpClientFactory::read_capped_bytes(response, MAX_ERROR_BODY_BYTES)
-                    .await
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default();
-                let message = serde_json::from_str::<Value>(&body)
-                    .ok()
-                    .and_then(|value| value["message"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| body.chars().take(200).collect());
-                Err(GitHubError::Other(format!("{status}: {message}")))
-            }
-        }
+        .instrument(span)
+        .await
     }
 
     fn pages<'a>(&'a self, path: &str, what: &'a str) -> Pages<'a> {

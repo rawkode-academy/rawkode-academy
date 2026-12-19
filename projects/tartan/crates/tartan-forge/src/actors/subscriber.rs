@@ -118,66 +118,59 @@ impl Actor for Subscriber {
 impl Handler<Deliver> for Subscriber {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Deliver) -> Result<()> {
         trace_actor_rpc("subscriber", Deliver::NAME, async move {
-            ctx.sql()
-                .transaction(
-                    move |tx| async move {
-                        let current = tx
-                            .execute(
-                                "SELECT seq FROM cursors WHERE source = ?",
-                                Some(vec![param_text(action.source.as_str())]),
-                            )
-                            .await?;
-                        let cursor = match current.rows.first() {
-                            Some(row) => u64::try_from(integer(row, 0)?)?,
-                            None => 0,
-                        };
-                        if action.after > cursor {
-                            tracing::warn!(source = %action.source, cursor, after = action.after,
-                                "events between the subscriber's cursor and this delivery are missing");
-                        }
-                        let mut inserted_any = false;
-                        for event in action.events.iter().filter(|event| event.seq > cursor) {
-                            tx.execute(
-                                "INSERT OR IGNORE INTO received (source, seq, id, type, at_ms, data)
-                                 VALUES (?, ?, ?, ?, ?, ?)",
-                                Some(vec![
-                                    param_text(event.source.as_str()),
-                                    param_integer(i64::try_from(event.seq)?),
-                                    param_text(event.id.as_str()),
-                                    param_text(event.kind.as_str()),
-                                    param_integer(event.at_ms),
-                                    param_text(event.data.to_string()),
-                                ]),
-                            )
-                            .await?;
-                            inserted_any = true;
-                        }
-                        tx.execute(
-                            "INSERT INTO cursors (source, seq) VALUES (?, ?)
-                             ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-                            Some(vec![
-                                param_text(action.source.as_str()),
-                                param_integer(i64::try_from(action.through)?),
-                            ]),
-                        )
-                        .await?;
-                        if inserted_any {
-                            tx.execute(
-                                "DELETE FROM received WHERE n <= (
-                                     SELECT n FROM received ORDER BY n DESC LIMIT 1 OFFSET ?
-                                 )",
-                                Some(vec![param_integer(MAX_RECEIVED)]),
-                            )
-                            .await?;
-                        }
-                        Ok(())
-                    },
-                    SqliteTransactionOptions {
-                        name: Some("deliver"),
-                        timeout: None,
-                    },
+            crate::sql::run_tx(ctx.sql(), "deliver", move |tx| async move {
+                let current = tx
+                    .execute(
+                        "SELECT seq FROM cursors WHERE source = ?",
+                        Some(vec![param_text(action.source.as_str())]),
+                    )
+                    .await?;
+                let cursor = match current.rows.first() {
+                    Some(row) => u64::try_from(integer(row, 0)?)?,
+                    None => 0,
+                };
+                if action.after > cursor {
+                    tracing::warn!(source = %action.source, cursor, after = action.after,
+                        "events between the subscriber's cursor and this delivery are missing");
+                }
+                let mut inserted_any = false;
+                for event in action.events.iter().filter(|event| event.seq > cursor) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO received (source, seq, id, type, at_ms, data)
+                         VALUES (?, ?, ?, ?, ?, ?)",
+                        Some(vec![
+                            param_text(event.source.as_str()),
+                            param_integer(i64::try_from(event.seq)?),
+                            param_text(event.id.as_str()),
+                            param_text(event.kind.as_str()),
+                            param_integer(event.at_ms),
+                            param_text(event.data.to_string()),
+                        ]),
+                    )
+                    .await?;
+                    inserted_any = true;
+                }
+                tx.execute(
+                    "INSERT INTO cursors (source, seq) VALUES (?, ?)
+                     ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                    Some(vec![
+                        param_text(action.source.as_str()),
+                        param_integer(i64::try_from(action.through)?),
+                    ]),
                 )
-                .await
+                .await?;
+                if inserted_any {
+                    tx.execute(
+                        "DELETE FROM received WHERE n <= (
+                             SELECT n FROM received ORDER BY n DESC LIMIT 1 OFFSET ?
+                         )",
+                        Some(vec![param_integer(MAX_RECEIVED)]),
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+            .await
         })
         .await
     }
@@ -185,32 +178,28 @@ impl Handler<Deliver> for Subscriber {
 
 impl Handler<RenameSource> for Subscriber {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RenameSource) -> Result<()> {
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    tx.execute(
-                        "INSERT INTO cursors (source, seq)
-                         SELECT ?, seq FROM cursors WHERE source = ?
-                         ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-                        Some(vec![
-                            param_text(action.to.as_str()),
-                            param_text(action.from.as_str()),
-                        ]),
-                    )
-                    .await?;
-                    tx.execute(
-                        "DELETE FROM cursors WHERE source = ?",
-                        Some(vec![param_text(action.from.as_str())]),
-                    )
-                    .await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("rename_source"),
-                    timeout: None,
-                },
-            )
+        trace_actor_rpc("subscriber", RenameSource::NAME, async move {
+            crate::sql::run_tx(ctx.sql(), "rename_source", move |tx| async move {
+                tx.execute(
+                    "INSERT INTO cursors (source, seq)
+                     SELECT ?, seq FROM cursors WHERE source = ?
+                     ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                    Some(vec![
+                        param_text(action.to.as_str()),
+                        param_text(action.from.as_str()),
+                    ]),
+                )
+                .await?;
+                tx.execute(
+                    "DELETE FROM cursors WHERE source = ?",
+                    Some(vec![param_text(action.from.as_str())]),
+                )
+                .await?;
+                Ok(())
+            })
             .await
+        })
+        .await
     }
 }
 
@@ -220,19 +209,22 @@ impl Handler<Received> for Subscriber {
         ctx: Ctx<Self>,
         action: Received,
     ) -> Result<Vec<ReceivedEvent>> {
-        let limit = action.limit.clamp(1, READ_LIMIT);
-        let result = ctx
-            .sql()
-            .query(
-                "SELECT n, source, seq, id, type, at_ms, data FROM received
-                 WHERE n > ? ORDER BY n LIMIT ?",
-                Some(vec![
-                    param_integer(i64::try_from(action.after)?),
-                    param_integer(i64::from(limit)),
-                ]),
-            )
-            .await?;
-        decode_received_capped(&result.rows)
+        trace_actor_rpc("subscriber", Received::NAME, async move {
+            let limit = action.limit.clamp(1, READ_LIMIT);
+            let result = ctx
+                .sql()
+                .query(
+                    "SELECT n, source, seq, id, type, at_ms, data FROM received
+                     WHERE n > ? ORDER BY n LIMIT ?",
+                    Some(vec![
+                        param_integer(i64::try_from(action.after)?),
+                        param_integer(i64::from(limit)),
+                    ]),
+                )
+                .await?;
+            decode_received_capped(&result.rows)
+        })
+        .await
     }
 }
 

@@ -230,32 +230,38 @@ fn full_name(path: &str, name: &str) -> String {
 
 impl Handler<RecordOciBlob> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordOciBlob) -> Result<()> {
-        ctx.sql()
-            .execute(
-                "INSERT OR IGNORE INTO oci_blobs (name, digest, added_at) VALUES (?, ?, ?)",
-                Some(vec![
-                    param_text(action.name),
-                    param_text(action.digest),
-                    param_integer(now_ms()),
-                ]),
-            )
-            .await?;
-        Ok(())
+        crate::actors::trace_actor_rpc("repo", RecordOciBlob::NAME, async move {
+            ctx.sql()
+                .execute(
+                    "INSERT OR IGNORE INTO oci_blobs (name, digest, added_at) VALUES (?, ?, ?)",
+                    Some(vec![
+                        param_text(action.name),
+                        param_text(action.digest),
+                        param_integer(now_ms()),
+                    ]),
+                )
+                .await?;
+            Ok(())
+        })
+        .await
     }
 }
 
 impl Handler<OciBlobQuery> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: OciBlobQuery) -> Result<bool> {
-        let rows = ctx
-            .sql()
-            .query(
-                "SELECT 1 FROM oci_blobs WHERE name = ?1 AND digest = ?2
-                 UNION ALL SELECT 1 FROM oci_manifests WHERE name = ?1 AND digest = ?2
-                 LIMIT 1",
-                Some(vec![param_text(action.name), param_text(action.digest)]),
-            )
-            .await?;
-        Ok(!rows.rows.is_empty())
+        crate::actors::trace_actor_rpc("repo", OciBlobQuery::NAME, async move {
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT 1 FROM oci_blobs WHERE name = ?1 AND digest = ?2
+                     UNION ALL SELECT 1 FROM oci_manifests WHERE name = ?1 AND digest = ?2
+                     LIMIT 1",
+                    Some(vec![param_text(action.name), param_text(action.digest)]),
+                )
+                .await?;
+            Ok(!rows.rows.is_empty())
+        })
+        .await
     }
 }
 
@@ -265,35 +271,41 @@ impl Handler<ResolveOciManifest> for Repo {
         ctx: Ctx<Self>,
         action: ResolveOciManifest,
     ) -> Result<Option<String>> {
-        let query = if action.reference.starts_with("sha256:") {
-            "SELECT digest FROM oci_manifests WHERE name = ? AND digest = ?"
-        } else {
-            "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?"
-        };
-        let rows = ctx
-            .sql()
-            .query(
-                query,
-                Some(vec![param_text(action.name), param_text(action.reference)]),
-            )
-            .await?;
-        rows.rows.first().map(|row| text(row, 0)).transpose()
+        crate::actors::trace_actor_rpc("repo", ResolveOciManifest::NAME, async move {
+            let query = if action.reference.starts_with("sha256:") {
+                "SELECT digest FROM oci_manifests WHERE name = ? AND digest = ?"
+            } else {
+                "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?"
+            };
+            let rows = ctx
+                .sql()
+                .query(
+                    query,
+                    Some(vec![param_text(action.name), param_text(action.reference)]),
+                )
+                .await?;
+            rows.rows.first().map(|row| text(row, 0)).transpose()
+        })
+        .await
     }
 }
 
 impl Handler<ListOciTags> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ListOciTags) -> Result<Vec<String>> {
-        let rows = ctx
-            .sql()
-            .query(
-                "SELECT tag FROM oci_tags WHERE name = ? ORDER BY tag LIMIT ?",
-                Some(vec![
-                    param_text(action.name),
-                    param_integer(i64::try_from(OCI_TAGS_MAX)?),
-                ]),
-            )
-            .await?;
-        rows.rows.iter().map(|row| text(row, 0)).collect()
+        crate::actors::trace_actor_rpc("repo", ListOciTags::NAME, async move {
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT tag FROM oci_tags WHERE name = ? ORDER BY tag LIMIT ?",
+                    Some(vec![
+                        param_text(action.name),
+                        param_integer(i64::try_from(OCI_TAGS_MAX)?),
+                    ]),
+                )
+                .await?;
+            rows.rows.iter().map(|row| text(row, 0)).collect()
+        })
+        .await
     }
 }
 
@@ -303,12 +315,11 @@ impl Handler<PutOciManifest> for Repo {
         ctx: Ctx<Self>,
         action: PutOciManifest,
     ) -> Result<PutOciManifestReply> {
-        let path = self.node(&ctx).await?.path.to_string();
-        let source = self.source();
-        let (reply, appended) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
+        crate::actors::trace_actor_rpc("repo", PutOciManifest::NAME, async move {
+            let path = self.node(&ctx).await?.path.to_string();
+            let source = self.source();
+            let (reply, appended) =
+                crate::sql::run_tx(ctx.sql(), "put_oci_manifest", move |tx| async move {
                     let mut missing = Vec::new();
                     for (digest, table) in action
                         .blobs
@@ -410,17 +421,14 @@ impl Handler<PutOciManifest> for Repo {
                         }
                     }
                     Ok((PutOciManifestReply::Stored { previous }, appended))
-                },
-                SqliteTransactionOptions {
-                    name: Some("put_oci_manifest"),
-                    timeout: None,
-                },
-            )
-            .await?;
-        if appended {
-            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        }
-        Ok(reply)
+                })
+                .await?;
+            if appended {
+                self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            }
+            Ok(reply)
+        })
+        .await
     }
 }
 
@@ -430,36 +438,39 @@ impl Handler<ListOciTagged> for Repo {
         ctx: Ctx<Self>,
         action: ListOciTagged,
     ) -> Result<Vec<(String, String)>> {
-        let rows = if action.prefix.is_empty() {
-            ctx.sql()
-                .query(
-                    "SELECT name, digest FROM oci_tags
-                     WHERE tag = ?1
-                     ORDER BY name LIMIT ?2",
-                    Some(vec![
-                        param_text(action.tag),
-                        param_integer(i64::try_from(OCI_TAGS_MAX)?),
-                    ]),
-                )
-                .await?
-        } else {
-            ctx.sql()
-                .query(
-                    "SELECT name, digest FROM oci_tags
-                     WHERE tag = ?1 AND (name = ?2 OR substr(name, 1, length(?2) + 1) = ?2 || '/')
-                     ORDER BY name LIMIT ?3",
-                    Some(vec![
-                        param_text(action.tag),
-                        param_text(action.prefix),
-                        param_integer(i64::try_from(OCI_TAGS_MAX)?),
-                    ]),
-                )
-                .await?
-        };
-        rows.rows
-            .iter()
-            .map(|row| Ok((text(row, 0)?, text(row, 1)?)))
-            .collect()
+        crate::actors::trace_actor_rpc("repo", ListOciTagged::NAME, async move {
+            let rows = if action.prefix.is_empty() {
+                ctx.sql()
+                    .query(
+                        "SELECT name, digest FROM oci_tags
+                         WHERE tag = ?1
+                         ORDER BY name LIMIT ?2",
+                        Some(vec![
+                            param_text(action.tag),
+                            param_integer(i64::try_from(OCI_TAGS_MAX)?),
+                        ]),
+                    )
+                    .await?
+            } else {
+                ctx.sql()
+                    .query(
+                        "SELECT name, digest FROM oci_tags
+                         WHERE tag = ?1 AND (name = ?2 OR substr(name, 1, length(?2) + 1) = ?2 || '/')
+                         ORDER BY name LIMIT ?3",
+                        Some(vec![
+                            param_text(action.tag),
+                            param_text(action.prefix),
+                            param_integer(i64::try_from(OCI_TAGS_MAX)?),
+                        ]),
+                    )
+                    .await?
+            };
+            rows.rows
+                .iter()
+                .map(|row| Ok((text(row, 0)?, text(row, 1)?)))
+                .collect()
+        })
+        .await
     }
 }
 
@@ -547,161 +558,167 @@ impl Handler<PromoteOciImage> for Repo {
         ctx: Ctx<Self>,
         action: PromoteOciImage,
     ) -> Result<PromoteOciImageReply> {
-        // Fast check before touching the object store: if `from`'s tag already moved, skip.
-        let current = ctx
-            .sql()
-            .query(
-                "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
-                Some(vec![
-                    param_text(action.from.as_str()),
-                    param_text(action.tag.as_str()),
-                ]),
-            )
-            .await?;
-        let current = current.rows.first().map(|row| text(row, 0)).transpose()?;
-        if current.as_deref() != Some(action.digest.as_str()) {
-            return Ok(PromoteOciImageReply::Moved);
-        }
+        crate::actors::trace_actor_rpc("repo", PromoteOciImage::NAME, async move {
+            let result: Result<PromoteOciImageReply> = async {
+                // Fast check before touching the object store: if `from`'s tag already moved, skip.
+                let current = ctx
+                    .sql()
+                    .query(
+                        "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
+                        Some(vec![
+                            param_text(action.from.as_str()),
+                            param_text(action.tag.as_str()),
+                        ]),
+                    )
+                    .await?;
+                let current = current.rows.first().map(|row| text(row, 0)).transpose()?;
+                if current.as_deref() != Some(action.digest.as_str()) {
+                    return Ok(PromoteOciImageReply::Moved);
+                }
 
-        let objects = services()?.objects.clone();
-        let (referenced_manifests, referenced_blobs) =
-            collect_oci_references(objects.as_ref(), &action.digest).await?;
+                let objects = services()?.objects.clone();
+                let (referenced_manifests, referenced_blobs) =
+                    collect_oci_references(objects.as_ref(), &action.digest).await?;
 
-        let path = self.node(&ctx).await?.path.to_string();
-        let source = self.source();
-        let (reply, appended) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let current = tx
-                        .execute(
-                            "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
-                            Some(vec![
-                                param_text(action.from.as_str()),
-                                param_text(action.tag.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    let current = current.rows.first().map(|row| text(row, 0)).transpose()?;
-                    if current.as_deref() != Some(action.digest.as_str()) {
-                        return Ok((PromoteOciImageReply::Moved, false));
-                    }
-                    let now = now_ms();
-                    for digest in &referenced_blobs {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO oci_blobs (name, digest, added_at)
-                             SELECT ?1, digest, ?3 FROM oci_blobs WHERE name = ?2 AND digest = ?4",
-                            Some(vec![
-                                param_text(action.to.as_str()),
-                                param_text(action.from.as_str()),
-                                param_integer(now),
-                                param_text(digest.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    }
-                    let mut copied_changes: i64 = 0;
-                    for digest in &referenced_manifests {
-                        let copied = tx
+                let path = self.node(&ctx).await?.path.to_string();
+                let source = self.source();
+                let (reply, appended) =
+                    crate::sql::run_tx(ctx.sql(), "promote_oci_image", move |tx| async move {
+                        let current = tx
                             .execute(
-                                "INSERT OR IGNORE INTO oci_manifests
-                                   (name, digest, media_type, artifact_type, subject, size,
-                                    pushed_by, pushed_at)
-                                 SELECT ?1, digest, media_type, artifact_type, subject, size, ?3, ?4
-                                 FROM oci_manifests WHERE name = ?2 AND digest = ?5",
+                                "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
+                                Some(vec![
+                                    param_text(action.from.as_str()),
+                                    param_text(action.tag.as_str()),
+                                ]),
+                            )
+                            .await?;
+                        let current = current.rows.first().map(|row| text(row, 0)).transpose()?;
+                        if current.as_deref() != Some(action.digest.as_str()) {
+                            return Ok((PromoteOciImageReply::Moved, false));
+                        }
+                        let now = now_ms();
+                        for digest in &referenced_blobs {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO oci_blobs (name, digest, added_at)
+                                 SELECT ?1, digest, ?3 FROM oci_blobs WHERE name = ?2 AND digest = ?4",
                                 Some(vec![
                                     param_text(action.to.as_str()),
                                     param_text(action.from.as_str()),
-                                    param_text(action.pusher.as_str()),
                                     param_integer(now),
                                     param_text(digest.as_str()),
                                 ]),
                             )
                             .await?;
-                        copied_changes = copied_changes.saturating_add(copied.changes);
-                    }
-                    let image = full_name(&path, &action.to);
-                    let from_image = full_name(&path, &action.from);
-                    let mut appended = false;
-                    if copied_changes > 0 {
-                        let manifest = tx
+                        }
+                        let mut copied_changes: i64 = 0;
+                        for digest in &referenced_manifests {
+                            let copied = tx
+                                .execute(
+                                    "INSERT OR IGNORE INTO oci_manifests
+                                       (name, digest, media_type, artifact_type, subject, size,
+                                        pushed_by, pushed_at)
+                                     SELECT ?1, digest, media_type, artifact_type, subject, size, ?3, ?4
+                                     FROM oci_manifests WHERE name = ?2 AND digest = ?5",
+                                    Some(vec![
+                                        param_text(action.to.as_str()),
+                                        param_text(action.from.as_str()),
+                                        param_text(action.pusher.as_str()),
+                                        param_integer(now),
+                                        param_text(digest.as_str()),
+                                    ]),
+                                )
+                                .await?;
+                            copied_changes = copied_changes.saturating_add(copied.changes);
+                        }
+                        let image = full_name(&path, &action.to);
+                        let from_image = full_name(&path, &action.from);
+                        let mut appended = false;
+                        if copied_changes > 0 {
+                            let manifest = tx
+                                .execute(
+                                    "SELECT media_type, artifact_type, subject, size
+                                     FROM oci_manifests WHERE name = ? AND digest = ?",
+                                    Some(vec![
+                                        param_text(action.to.as_str()),
+                                        param_text(action.digest.as_str()),
+                                    ]),
+                                )
+                                .await?;
+                            if let Some(row) = manifest.rows.first() {
+                                let data = json!({
+                                    "image": image,
+                                    "name": action.to,
+                                    "digest": action.digest,
+                                    "media_type": text(row, 0)?,
+                                    "artifact_type": crate::sql::optional_text(row, 1)?,
+                                    "subject": crate::sql::optional_text(row, 2)?,
+                                    "size": crate::sql::integer(row, 3)?,
+                                    "annotations": action.annotations,
+                                    "tag": action.tag,
+                                    "pusher": action.pusher,
+                                    "promoted_from": from_image,
+                                });
+                                append(&tx, &source, "registry.manifest.pushed", data).await?;
+                                appended = true;
+                            }
+                        }
+                        let before = tx
                             .execute(
-                                "SELECT media_type, artifact_type, subject, size
-                                 FROM oci_manifests WHERE name = ? AND digest = ?",
+                                "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
                                 Some(vec![
                                     param_text(action.to.as_str()),
-                                    param_text(action.digest.as_str()),
+                                    param_text(action.tag.as_str()),
                                 ]),
                             )
                             .await?;
-                        if let Some(row) = manifest.rows.first() {
+                        let previous = before.rows.first().map(|row| text(row, 0)).transpose()?;
+                        if previous.as_deref() != Some(action.digest.as_str()) {
+                            tx.execute(
+                                "INSERT INTO oci_tags (name, tag, digest, pushed_by, updated_at)
+                                 VALUES (?, ?, ?, ?, ?)
+                                 ON CONFLICT (name, tag) DO UPDATE SET digest = excluded.digest,
+                                   pushed_by = excluded.pushed_by,
+                                   updated_at = excluded.updated_at",
+                                Some(vec![
+                                    param_text(action.to.as_str()),
+                                    param_text(action.tag.as_str()),
+                                    param_text(action.digest.as_str()),
+                                    param_text(action.pusher.as_str()),
+                                    param_integer(now),
+                                ]),
+                            )
+                            .await?;
                             let data = json!({
                                 "image": image,
                                 "name": action.to,
-                                "digest": action.digest,
-                                "media_type": text(row, 0)?,
-                                "artifact_type": crate::sql::optional_text(row, 1)?,
-                                "subject": crate::sql::optional_text(row, 2)?,
-                                "size": crate::sql::integer(row, 3)?,
-                                "annotations": action.annotations,
                                 "tag": action.tag,
+                                "digest": action.digest,
+                                "previous": previous,
                                 "pusher": action.pusher,
                                 "promoted_from": from_image,
                             });
-                            append(&tx, &source, "registry.manifest.pushed", data).await?;
+                            append(&tx, &source, "registry.tag.updated", data).await?;
                             appended = true;
                         }
-                    }
-                    let before = tx
-                        .execute(
-                            "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
-                            Some(vec![
-                                param_text(action.to.as_str()),
-                                param_text(action.tag.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    let previous = before.rows.first().map(|row| text(row, 0)).transpose()?;
-                    if previous.as_deref() != Some(action.digest.as_str()) {
-                        tx.execute(
-                            "INSERT INTO oci_tags (name, tag, digest, pushed_by, updated_at)
-                             VALUES (?, ?, ?, ?, ?)
-                             ON CONFLICT (name, tag) DO UPDATE SET digest = excluded.digest,
-                               pushed_by = excluded.pushed_by,
-                               updated_at = excluded.updated_at",
-                            Some(vec![
-                                param_text(action.to.as_str()),
-                                param_text(action.tag.as_str()),
-                                param_text(action.digest.as_str()),
-                                param_text(action.pusher.as_str()),
-                                param_integer(now),
-                            ]),
-                        )
-                        .await?;
-                        let data = json!({
-                            "image": image,
-                            "name": action.to,
-                            "tag": action.tag,
-                            "digest": action.digest,
-                            "previous": previous,
-                            "pusher": action.pusher,
-                            "promoted_from": from_image,
-                        });
-                        append(&tx, &source, "registry.tag.updated", data).await?;
-                        appended = true;
-                    }
-                    Ok((PromoteOciImageReply::Promoted { previous }, appended))
-                },
-                SqliteTransactionOptions {
-                    name: Some("promote_oci_image"),
-                    timeout: None,
-                },
-            )
-            .await?;
-        if appended {
-            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        }
-        Ok(reply)
+                        Ok((PromoteOciImageReply::Promoted { previous }, appended))
+                    })
+                    .await?;
+                if appended {
+                    self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+                }
+                Ok(reply)
+            }
+            .await;
+            let outcome = match &result {
+                Ok(PromoteOciImageReply::Promoted { .. }) => "ok",
+                Ok(PromoteOciImageReply::Moved) => "moved",
+                Err(_) => "error",
+            };
+            tartan_telemetry::metrics().record_oci_request("promote", outcome);
+            result
+        })
+        .await
     }
 }
 

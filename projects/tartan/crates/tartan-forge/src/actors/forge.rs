@@ -545,40 +545,33 @@ impl Forge {
         let _ = action;
 
         let migrated = report.clone();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let placed = tx
-                        .execute(
-                            "SELECT target, pool FROM placements WHERE target LIKE 'org/%'",
-                            None,
-                        )
-                        .await?;
-                    for row in &placed.rows {
-                        let target = text(row, 0)?;
-                        let group = format!("group/{}", &target["org/".len()..]);
-                        tx.execute(
-                            "INSERT OR IGNORE INTO placements (target, pool) VALUES (?, ?)",
-                            Some(vec![param_text(group), param_text(text(row, 1)?)]),
-                        )
-                        .await?;
-                        tx.execute(
-                            "DELETE FROM placements WHERE target = ?",
-                            Some(vec![param_text(target)]),
-                        )
-                        .await?;
-                    }
-                    tx.execute("DROP TABLE orgs", None).await?;
-                    let data = json!({ "groups": migrated.groups, "repos": migrated.repos });
-                    append(&tx, SOURCE, "forge.migrated", data).await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("finish_migration"),
-                    timeout: None,
-                },
-            )
-            .await?;
+        crate::sql::run_tx(ctx.sql(), "finish_migration", move |tx| async move {
+            let placed = tx
+                .execute(
+                    "SELECT target, pool FROM placements WHERE target LIKE 'org/%'",
+                    None,
+                )
+                .await?;
+            for row in &placed.rows {
+                let target = text(row, 0)?;
+                let group = format!("group/{}", &target["org/".len()..]);
+                tx.execute(
+                    "INSERT OR IGNORE INTO placements (target, pool) VALUES (?, ?)",
+                    Some(vec![param_text(group), param_text(text(row, 1)?)]),
+                )
+                .await?;
+                tx.execute(
+                    "DELETE FROM placements WHERE target = ?",
+                    Some(vec![param_text(target)]),
+                )
+                .await?;
+            }
+            tx.execute("DROP TABLE orgs", None).await?;
+            let data = json!({ "groups": migrated.groups, "repos": migrated.repos });
+            append(&tx, SOURCE, "forge.migrated", data).await?;
+            Ok(())
+        })
+        .await?;
         tracing::info!(
             groups = report.groups,
             repos = report.repos,
@@ -590,78 +583,88 @@ impl Forge {
 
 impl Handler<RootGroup> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: RootGroup) -> Result<RootGroupInfo> {
-        Self::root(&ctx).await
+        crate::actors::trace_actor_rpc(
+            "forge",
+            RootGroup::NAME,
+            async move { Self::root(&ctx).await },
+        )
+        .await
     }
 }
 
 impl Handler<Migrate> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Migrate) -> Result<MigrationReport> {
-        let report = Self::migrate(&ctx, &action).await?;
-        if report.groups > 0 {
-            self.flush_later(&ctx).await;
-        }
-        Ok(report)
+        crate::actors::trace_actor_rpc("forge", Migrate::NAME, async move {
+            let report = Self::migrate(&ctx, &action).await?;
+            if report.groups > 0 {
+                self.flush_later(&ctx).await;
+            }
+            Ok(report)
+        })
+        .await
     }
 }
 
 impl Handler<MigrationPending> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: MigrationPending) -> Result<bool> {
-        table_exists(ctx.sql(), "orgs").await
+        crate::actors::trace_actor_rpc("forge", MigrationPending::NAME, async move {
+            table_exists(ctx.sql(), "orgs").await
+        })
+        .await
     }
 }
 
 impl Handler<SetPlacement> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SetPlacement) -> Result<()> {
-        if !valid_placement_target(&action.target) {
-            bail!(
-                "placement target {:?} is not group/<path> or repo/<path>",
-                action.target
-            );
-        }
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    match &action.pool {
-                        Some(pool) => {
-                            tx.execute(
-                                "INSERT INTO placements (target, pool) VALUES (?, ?)
-                                 ON CONFLICT (target) DO UPDATE SET pool = excluded.pool",
-                                Some(vec![param_text(action.target.as_str()), param_text(pool)]),
-                            )
-                            .await?;
-                        }
-                        None => {
-                            tx.execute(
-                                "DELETE FROM placements WHERE target = ?",
-                                Some(vec![param_text(action.target.as_str())]),
-                            )
-                            .await?;
-                        }
+        crate::actors::trace_actor_rpc("forge", SetPlacement::NAME, async move {
+            if !valid_placement_target(&action.target) {
+                bail!(
+                    "placement target {:?} is not group/<path> or repo/<path>",
+                    action.target
+                );
+            }
+            crate::sql::run_tx(ctx.sql(), "set_placement", move |tx| async move {
+                match &action.pool {
+                    Some(pool) => {
+                        tx.execute(
+                            "INSERT INTO placements (target, pool) VALUES (?, ?)
+                             ON CONFLICT (target) DO UPDATE SET pool = excluded.pool",
+                            Some(vec![param_text(action.target.as_str()), param_text(pool)]),
+                        )
+                        .await?;
                     }
-                    let data = json!({ "target": action.target, "pool": action.pool });
-                    append(&tx, SOURCE, "placement.set", data).await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("set_placement"),
-                    timeout: None,
-                },
-            )
+                    None => {
+                        tx.execute(
+                            "DELETE FROM placements WHERE target = ?",
+                            Some(vec![param_text(action.target.as_str())]),
+                        )
+                        .await?;
+                    }
+                }
+                let data = json!({ "target": action.target, "pool": action.pool });
+                append(&tx, SOURCE, "placement.set", data).await?;
+                Ok(())
+            })
             .await?;
-        self.flush_later(&ctx).await;
-        Ok(())
+            self.flush_later(&ctx).await;
+            Ok(())
+        })
+        .await
     }
 }
 
 impl Handler<Placement> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Placement) -> Result<Option<String>> {
-        if !valid_placement_target(&action.target) {
-            bail!(
-                "placement target {:?} is not group/<path> or repo/<path>",
-                action.target
-            );
-        }
-        Self::placement_for(&ctx, &action.target).await
+        crate::actors::trace_actor_rpc("forge", Placement::NAME, async move {
+            if !valid_placement_target(&action.target) {
+                bail!(
+                    "placement target {:?} is not group/<path> or repo/<path>",
+                    action.target
+                );
+            }
+            Self::placement_for(&ctx, &action.target).await
+        })
+        .await
     }
 }
 
@@ -682,28 +685,21 @@ impl Forge {
     ) -> Result<()> {
         let subscriber = action.subscriber;
         let subscriber_name = subscriber.name.as_str().to_owned();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    tx.execute(
-                        "INSERT INTO subscribers (name, pattern) VALUES (?, ?)
-                         ON CONFLICT (name) DO UPDATE SET pattern = excluded.pattern",
-                        Some(vec![
-                            param_text(subscriber.name.as_str()),
-                            param_text(subscriber.pattern.as_str()),
-                        ]),
-                    )
-                    .await?;
-                    let data = json!({ "name": subscriber.name, "pattern": subscriber.pattern });
-                    append(&tx, SOURCE, "subscriber.registered", data).await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("register_subscriber"),
-                    timeout: None,
-                },
+        crate::sql::run_tx(ctx.sql(), "register_subscriber", move |tx| async move {
+            tx.execute(
+                "INSERT INTO subscribers (name, pattern) VALUES (?, ?)
+                 ON CONFLICT (name) DO UPDATE SET pattern = excluded.pattern",
+                Some(vec![
+                    param_text(subscriber.name.as_str()),
+                    param_text(subscriber.pattern.as_str()),
+                ]),
             )
             .await?;
+            let data = json!({ "name": subscriber.name, "pattern": subscriber.pattern });
+            append(&tx, SOURCE, "subscriber.registered", data).await?;
+            Ok(())
+        })
+        .await?;
         // Ensure the subscriber actor exists before any outbox attempts `get_typed` delivery.
         let client = ctx.client()?;
         subscriber_handle(&client, &subscriber_name)?
@@ -731,7 +727,10 @@ impl Handler<ListSubscribers> for Forge {
         ctx: Ctx<Self>,
         _action: ListSubscribers,
     ) -> Result<Vec<SubscriberSpec>> {
-        subscribers(&ctx).await
+        crate::actors::trace_actor_rpc("forge", ListSubscribers::NAME, async move {
+            subscribers(&ctx).await
+        })
+        .await
     }
 }
 
@@ -741,47 +740,43 @@ impl Handler<PublishPackage> for Forge {
         ctx: Ctx<Self>,
         action: PublishPackage,
     ) -> Result<PackageInfo> {
-        let package = action.package;
-        if let Some(existing) = package_row(&ctx, &package.id, &package.version).await? {
-            if existing.digest != package.digest {
-                bail!(
-                    "{}@{} is already published with other contents",
-                    package.id,
-                    package.version
-                );
+        crate::actors::trace_actor_rpc("forge", PublishPackage::NAME, async move {
+            let package = action.package;
+            if let Some(existing) = package_row(&ctx, &package.id, &package.version).await? {
+                if existing.digest != package.digest {
+                    bail!(
+                        "{}@{} is already published with other contents",
+                        package.id,
+                        package.version
+                    );
+                }
+                return Ok(existing);
             }
-            return Ok(existing);
-        }
-        let stored = package.clone();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    tx.execute(
-                        "INSERT INTO packages (id, version, digest, manifest) VALUES (?, ?, ?, ?)",
-                        Some(vec![
-                            param_text(stored.id.as_str()),
-                            param_text(stored.version.as_str()),
-                            param_text(stored.digest.as_str()),
-                            param_text(stored.manifest.to_string()),
-                        ]),
-                    )
-                    .await?;
-                    let data = json!({
-                        "id": stored.id,
-                        "version": stored.version,
-                        "digest": stored.digest,
-                    });
-                    append(&tx, SOURCE, "package.published", data).await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("publish_package"),
-                    timeout: None,
-                },
-            )
+            let stored = package.clone();
+            crate::sql::run_tx(ctx.sql(), "publish_package", move |tx| async move {
+                tx.execute(
+                    "INSERT INTO packages (id, version, digest, manifest) VALUES (?, ?, ?, ?)",
+                    Some(vec![
+                        param_text(stored.id.as_str()),
+                        param_text(stored.version.as_str()),
+                        param_text(stored.digest.as_str()),
+                        param_text(stored.manifest.to_string()),
+                    ]),
+                )
+                .await?;
+                let data = json!({
+                    "id": stored.id,
+                    "version": stored.version,
+                    "digest": stored.digest,
+                });
+                append(&tx, SOURCE, "package.published", data).await?;
+                Ok(())
+            })
             .await?;
-        self.flush_later(&ctx).await;
-        Ok(package)
+            self.flush_later(&ctx).await;
+            Ok(package)
+        })
+        .await
     }
 }
 
@@ -791,7 +786,10 @@ impl Handler<PackageQuery> for Forge {
         ctx: Ctx<Self>,
         action: PackageQuery,
     ) -> Result<Option<PackageInfo>> {
-        package_row(&ctx, &action.id, &action.version).await
+        crate::actors::trace_actor_rpc("forge", PackageQuery::NAME, async move {
+            package_row(&ctx, &action.id, &action.version).await
+        })
+        .await
     }
 }
 
@@ -801,14 +799,17 @@ impl Handler<ListPackages> for Forge {
         ctx: Ctx<Self>,
         _action: ListPackages,
     ) -> Result<Vec<PackageInfo>> {
-        let result = ctx
-            .sql()
-            .query(
-                "SELECT id, version, digest, manifest FROM packages ORDER BY id, version",
-                None,
-            )
-            .await?;
-        crate::sql::decode_rows(&result.rows)
+        crate::actors::trace_actor_rpc("forge", ListPackages::NAME, async move {
+            let result = ctx
+                .sql()
+                .query(
+                    "SELECT id, version, digest, manifest FROM packages ORDER BY id, version",
+                    None,
+                )
+                .await?;
+            crate::sql::decode_rows(&result.rows)
+        })
+        .await
     }
 }
 
@@ -836,14 +837,20 @@ impl crate::sql::FromRow for PackageInfo {
 
 impl Handler<ReadEvents> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
-        read(ctx.sql(), SOURCE, action.after, action.limit).await
+        crate::actors::trace_actor_rpc("forge", ReadEvents::NAME, async move {
+            read(ctx.sql(), SOURCE, action.after, action.limit).await
+        })
+        .await
     }
 }
 
 impl Handler<Flush> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        let list = forge_recipients(&ctx).await?;
-        self.outbox.flush(&ctx, SubscriberSource::Known(list)).await
+        crate::actors::trace_actor_rpc("forge", Flush::NAME, async move {
+            let list = forge_recipients(&ctx).await?;
+            self.outbox.flush(&ctx, SubscriberSource::Known(list)).await
+        })
+        .await
     }
 }
 
@@ -853,7 +860,10 @@ impl Handler<ListRecipients> for Forge {
         ctx: Ctx<Self>,
         _action: ListRecipients,
     ) -> Result<Vec<Recipient>> {
-        recipients(&ctx).await
+        crate::actors::trace_actor_rpc("forge", ListRecipients::NAME, async move {
+            recipients(&ctx).await
+        })
+        .await
     }
 }
 
@@ -863,71 +873,70 @@ impl Handler<ListScopedRecipients> for Forge {
         ctx: Ctx<Self>,
         action: ListScopedRecipients,
     ) -> Result<ScopedRecipientsPage> {
-        scoped_recipients(&ctx, &action).await
+        crate::actors::trace_actor_rpc("forge", ListScopedRecipients::NAME, async move {
+            scoped_recipients(&ctx, &action).await
+        })
+        .await
     }
 }
 
 impl Handler<SubscribeInstallation> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SubscribeInstallation) -> Result<()> {
-        let repo_id = action.repo_id.clone();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
+        crate::actors::trace_actor_rpc("forge", SubscribeInstallation::NAME, async move {
+            let repo_id = action.repo_id.clone();
+            crate::sql::run_tx(ctx.sql(), "subscribe_installation", move |tx| async move {
+                tx.execute(
+                    "DELETE FROM installation_subscriptions WHERE installation_id = ?",
+                    Some(vec![param_text(action.installation_id.as_str())]),
+                )
+                .await?;
+                for pattern in &action.patterns {
                     tx.execute(
-                        "DELETE FROM installation_subscriptions WHERE installation_id = ?",
-                        Some(vec![param_text(action.installation_id.as_str())]),
+                        "INSERT OR IGNORE INTO installation_subscriptions
+                         (installation_id, pattern, repo_id, pool, project)
+                         VALUES (?, ?, ?, ?, ?)",
+                        Some(vec![
+                            param_text(action.installation_id.as_str()),
+                            param_text(pattern.as_str()),
+                            param_text(action.repo_id.as_str()),
+                            param_optional_text(action.pool.clone()),
+                            param_text(action.project.as_str()),
+                        ]),
                     )
                     .await?;
-                    for pattern in &action.patterns {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO installation_subscriptions
-                             (installation_id, pattern, repo_id, pool, project)
-                             VALUES (?, ?, ?, ?, ?)",
-                            Some(vec![
-                                param_text(action.installation_id.as_str()),
-                                param_text(pattern.as_str()),
-                                param_text(action.repo_id.as_str()),
-                                param_optional_text(action.pool.clone()),
-                                param_text(action.project.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    }
-                    let data = json!({
-                        "installation_id": action.installation_id,
-                        "patterns": action.patterns,
-                        "repo_id": action.repo_id,
-                    });
-                    append(&tx, SOURCE, "extension.subscribed", data).await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("subscribe_installation"),
-                    timeout: None,
-                },
-            )
+                }
+                let data = json!({
+                    "installation_id": action.installation_id,
+                    "patterns": action.patterns,
+                    "repo_id": action.repo_id,
+                });
+                append(&tx, SOURCE, "extension.subscribed", data).await?;
+                Ok(())
+            })
             .await?;
-        self.flush_later(&ctx).await;
-        // Wake the repository and its extensions, so the installation gets their history now.
-        let client = ctx.client()?;
-        ctx.wait_until(async move {
-            use rivetkit::TypedClientExt;
-            use rivetkit::client::GetOptions;
+            self.flush_later(&ctx).await;
+            // Wake the repository and its extensions, so the installation gets their history now.
+            let client = ctx.client()?;
+            ctx.wait_until(async move {
+                use rivetkit::TypedClientExt;
+                use rivetkit::client::GetOptions;
 
-            let flushed = match client.get_typed::<crate::Repo>(
-                crate::actors::REPO,
-                [repo_id.as_str()],
-                GetOptions::default(),
-            ) {
-                Ok(repo) => repo.send(FlushTree {}).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = flushed {
-                tracing::warn!(repo = %repo_id, %error,
-                    "could not wake the sources of a new subscription");
-            }
-        });
-        Ok(())
+                let flushed = match client.get_typed::<crate::Repo>(
+                    crate::actors::REPO,
+                    [repo_id.as_str()],
+                    GetOptions::default(),
+                ) {
+                    Ok(repo) => repo.send(FlushTree {}).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = flushed {
+                    tracing::warn!(repo = %repo_id, %error,
+                        "could not wake the sources of a new subscription");
+                }
+            });
+            Ok(())
+        })
+        .await
     }
 }
 

@@ -60,6 +60,7 @@ pub(crate) struct Preview {
 }
 
 impl Preview {
+    #[tracing::instrument(name = "import.git.preview", skip_all, fields(%repository, %path))]
     pub(crate) async fn read(
         repository: String,
         path: String,
@@ -185,6 +186,7 @@ impl Clone {
     }
 }
 
+#[tracing::instrument(name = "import.git.refresh_main", skip_all, fields(repository = %preview.repository, path = %preview.path))]
 pub(crate) async fn refresh_main(
     preview: &Preview,
     source: &Remote,

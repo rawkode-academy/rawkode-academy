@@ -36,21 +36,18 @@ impl Handler<OpenDraft> for Repo {
         ctx: Ctx<Self>,
         OpenDraft(draft): OpenDraft,
     ) -> Result<(i64, Draft, bool)> {
-        let source = self.source();
-        let result = ctx
-            .sql()
-            .transaction(
-                move |tx| async move { insert(&tx, &source, draft).await },
-                SqliteTransactionOptions {
-                    name: Some("open_draft"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("repo", OpenDraft::NAME, async move {
+            let source = self.source();
+            let result = crate::sql::run_tx(ctx.sql(), "open_draft", move |tx| async move {
+                insert(&tx, &source, draft).await
+            })
             .await?;
-        if result.2 {
-            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        }
-        Ok(result)
+            if result.2 {
+                self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            }
+            Ok(result)
+        })
+        .await
     }
 }
 
@@ -113,16 +110,19 @@ impl Handler<ReadDraft> for Repo {
         ctx: Ctx<Self>,
         ReadDraft(number): ReadDraft,
     ) -> Result<Option<Draft>> {
-        let rows = ctx
-            .sql()
-            .query(
-                "SELECT draft FROM draft_pulls WHERE number=?",
-                Some(vec![param_integer(number)]),
-            )
-            .await?;
-        rows.rows
-            .first()
-            .map(|row| Ok(serde_json::from_str(&text(row, 0)?)?))
-            .transpose()
+        crate::actors::trace_actor_rpc("repo", ReadDraft::NAME, async move {
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT draft FROM draft_pulls WHERE number=?",
+                    Some(vec![param_integer(number)]),
+                )
+                .await?;
+            rows.rows
+                .first()
+                .map(|row| Ok(serde_json::from_str(&text(row, 0)?)?))
+                .transpose()
+        })
+        .await
     }
 }

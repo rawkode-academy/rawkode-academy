@@ -856,37 +856,34 @@ impl CiLedger {
     async fn backfill_run_snapshots(&self, ctx: &Ctx<Self>) -> Result<()> {
         apply_schema(ctx.sql(), SCHEMA).await?;
         let source = self.source();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let done = tx
-                        .execute("SELECT 1 FROM ci_run_snapshots_backfilled", None)
-                        .await?;
-                    if !done.rows.is_empty() {
-                        return Ok(());
-                    }
-                    let runs = tx
-                        .execute(
-                            "SELECT run_id FROM ci_runs ORDER BY created_at_ms ASC, run_id ASC",
-                            None,
-                        )
-                        .await?;
-                    for row in &runs.rows {
-                        Self::append_run_snapshot(&tx, &source, &text(row, 0)?).await?;
-                    }
-                    tx.execute(
-                        "INSERT INTO ci_run_snapshots_backfilled (id) VALUES (1)",
+        crate::sql::run_tx(
+            ctx.sql(),
+            "backfill_ci_run_snapshots",
+            move |tx| async move {
+                let done = tx
+                    .execute("SELECT 1 FROM ci_run_snapshots_backfilled", None)
+                    .await?;
+                if !done.rows.is_empty() {
+                    return Ok(());
+                }
+                let runs = tx
+                    .execute(
+                        "SELECT run_id FROM ci_runs ORDER BY created_at_ms ASC, run_id ASC",
                         None,
                     )
                     .await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("backfill_ci_run_snapshots"),
-                    timeout: None,
-                },
-            )
-            .await
+                for row in &runs.rows {
+                    Self::append_run_snapshot(&tx, &source, &text(row, 0)?).await?;
+                }
+                tx.execute(
+                    "INSERT INTO ci_run_snapshots_backfilled (id) VALUES (1)",
+                    None,
+                )
+                .await?;
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Appends `ci.run.updated` in `tx`: the run and its attempts as readers see them
@@ -907,15 +904,10 @@ impl CiLedger {
 
     async fn load_run_detail(&self, ctx: &Ctx<Self>, run_id: &str) -> Result<Option<CiRunDetail>> {
         let run_id = run_id.to_owned();
-        ctx.sql()
-            .transaction(
-                move |tx| async move { Self::load_run_detail_tx(&tx, &run_id).await },
-                SqliteTransactionOptions {
-                    name: Some("load_ci_run_detail"),
-                    timeout: None,
-                },
-            )
-            .await
+        crate::sql::run_tx(ctx.sql(), "load_ci_run_detail", move |tx| async move {
+            Self::load_run_detail_tx(&tx, &run_id).await
+        })
+        .await
     }
 
     async fn load_attempts_by_state(
@@ -996,11 +988,9 @@ impl CiLedger {
         let cuenv_pin = Self::configured_cuenv_pin();
         let deadline_secs = Self::default_deadline_secs();
 
-        let (detail, created_new) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    // Idempotency check via dedupe_key.
+        let (detail, created_new) =
+            crate::sql::run_tx(ctx.sql(), "ingest_push_run", move |tx| async move {
+                // Idempotency check via dedupe_key.
                     let existing = tx
                         .execute(
                             "SELECT run_id FROM ci_runs WHERE dedupe_key = ?",
@@ -1252,14 +1242,9 @@ impl CiLedger {
                     for older in &superseded {
                         Self::append_run_snapshot(&tx, &source, older).await?;
                     }
-                    Self::append_run_snapshot(&tx, &source, &run_id).await?;
-                    Ok((Self::load_run_detail_tx(&tx, &run_id).await?, true))
-                },
-                SqliteTransactionOptions {
-                    name: Some("ingest_push_run"),
-                    timeout: None,
-                },
-            )
+                Self::append_run_snapshot(&tx, &source, &run_id).await?;
+                Ok((Self::load_run_detail_tx(&tx, &run_id).await?, true))
+            })
             .await?;
 
         if created_new {
@@ -2019,45 +2004,45 @@ impl CiLedger {
         let repo_id = self.repo_id.clone();
         let attempt = attempt.clone();
 
-        let committed = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let now = now_ms();
-                    let updated = tx
-                        .execute(
-                            "UPDATE ci_attempts
+        let committed = crate::sql::run_tx(
+            ctx.sql(),
+            "mark_attempt_dispatching",
+            move |tx| async move {
+                let now = now_ms();
+                let updated = tx
+                    .execute(
+                        "UPDATE ci_attempts
                              SET state = 'dispatching', lease_expires_at_ms = ?,
                                  dispatched_at_ms = ?, updated_at_ms = ?
                              WHERE attempt_id = ? AND state = 'queued' AND lease_token = ?",
-                            Some(vec![
-                                param_integer(lease_expires_at_ms),
-                                param_integer(now),
-                                param_integer(now),
-                                param_text(attempt.attempt_id.as_str()),
-                                param_text(attempt.lease_token.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    if updated.changes != 1 {
-                        return Ok(false);
-                    }
-
-                    tx.execute(
-                        "UPDATE ci_runs SET state = 'dispatching', updated_at_ms = ?
-                         WHERE run_id = ? AND latest_attempt = ?",
                         Some(vec![
+                            param_integer(lease_expires_at_ms),
                             param_integer(now),
-                            param_text(attempt.run_id.as_str()),
-                            param_integer(i64::from(attempt.attempt_number)),
+                            param_integer(now),
+                            param_text(attempt.attempt_id.as_str()),
+                            param_text(attempt.lease_token.as_str()),
                         ]),
                     )
                     .await?;
+                if updated.changes != 1 {
+                    return Ok(false);
+                }
 
-                    // Fenced check update.
-                    let check_updated = tx
-                        .execute(
-                            "UPDATE ci_checks
+                tx.execute(
+                    "UPDATE ci_runs SET state = 'dispatching', updated_at_ms = ?
+                         WHERE run_id = ? AND latest_attempt = ?",
+                    Some(vec![
+                        param_integer(now),
+                        param_text(attempt.run_id.as_str()),
+                        param_integer(i64::from(attempt.attempt_number)),
+                    ]),
+                )
+                .await?;
+
+                // Fenced check update.
+                let check_updated = tx
+                    .execute(
+                        "UPDATE ci_checks
                              SET state = 'dispatching', active_attempt_id = ?,
                                  active_attempt_number = ?, updated_at_ms = ?
                              WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?
@@ -2066,65 +2051,61 @@ impl CiLedger {
                                    SELECT 1 FROM ci_runs
                                    WHERE run_id = ? AND latest_attempt = ?
                                )",
-                            Some(vec![
-                                param_text(attempt.attempt_id.as_str()),
-                                param_integer(i64::from(attempt.attempt_number)),
-                                param_integer(now),
-                                param_text(attempt.ref_name.as_str()),
-                                param_text(attempt.project_name.as_str()),
-                                param_text(attempt.pipeline_name.as_str()),
-                                param_text(attempt.head_sha.as_str()),
-                                param_text(attempt.run_id.as_str()),
-                                param_text(attempt.run_id.as_str()),
-                                param_integer(i64::from(attempt.attempt_number)),
-                            ]),
-                        )
-                        .await?;
+                        Some(vec![
+                            param_text(attempt.attempt_id.as_str()),
+                            param_integer(i64::from(attempt.attempt_number)),
+                            param_integer(now),
+                            param_text(attempt.ref_name.as_str()),
+                            param_text(attempt.project_name.as_str()),
+                            param_text(attempt.pipeline_name.as_str()),
+                            param_text(attempt.head_sha.as_str()),
+                            param_text(attempt.run_id.as_str()),
+                            param_text(attempt.run_id.as_str()),
+                            param_integer(i64::from(attempt.attempt_number)),
+                        ]),
+                    )
+                    .await?;
 
+                append(
+                    &tx,
+                    &source,
+                    "ci.attempt.dispatched",
+                    json!({
+                        "repo_id": repo_id,
+                        "run_id": attempt.run_id,
+                        "attempt_id": attempt.attempt_id,
+                        "attempt_number": attempt.attempt_number,
+                        "head_sha": attempt.head_sha,
+                        "lease_expires_at_ms": lease_expires_at_ms,
+                    }),
+                )
+                .await?;
+                Self::append_run_snapshot(&tx, &source, &attempt.run_id).await?;
+
+                if check_updated.changes == 1 {
                     append(
                         &tx,
                         &source,
-                        "ci.attempt.dispatched",
+                        "ci.check.updated",
                         json!({
                             "repo_id": repo_id,
+                            "ref_name": attempt.ref_name,
+                            "project_name": attempt.project_name,
+                            "pipeline_name": attempt.pipeline_name,
+                            "head_sha": attempt.head_sha,
                             "run_id": attempt.run_id,
                             "attempt_id": attempt.attempt_id,
-                            "attempt_number": attempt.attempt_number,
-                            "head_sha": attempt.head_sha,
-                            "lease_expires_at_ms": lease_expires_at_ms,
+                            "state": "dispatching",
+                            "advisory": true,
                         }),
                     )
                     .await?;
-                    Self::append_run_snapshot(&tx, &source, &attempt.run_id).await?;
+                }
 
-                    if check_updated.changes == 1 {
-                        append(
-                            &tx,
-                            &source,
-                            "ci.check.updated",
-                            json!({
-                                "repo_id": repo_id,
-                                "ref_name": attempt.ref_name,
-                                "project_name": attempt.project_name,
-                                "pipeline_name": attempt.pipeline_name,
-                                "head_sha": attempt.head_sha,
-                                "run_id": attempt.run_id,
-                                "attempt_id": attempt.attempt_id,
-                                "state": "dispatching",
-                                "advisory": true,
-                            }),
-                        )
-                        .await?;
-                    }
-
-                    Ok(true)
-                },
-                SqliteTransactionOptions {
-                    name: Some("mark_attempt_dispatching"),
-                    timeout: None,
-                },
-            )
-            .await?;
+                Ok(true)
+            },
+        )
+        .await?;
 
         if committed {
             self.outbox.flush_later(ctx, SubscriberSource::Forge);
@@ -2143,53 +2124,51 @@ impl CiLedger {
         let attempt = attempt.clone();
         let instance_id = instance_id.to_owned();
 
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let now = now_ms();
-                    let updated = tx
-                        .execute(
-                            "UPDATE ci_attempts
+        crate::sql::run_tx(ctx.sql(), "mark_attempt_running", move |tx| async move {
+            let now = now_ms();
+            let updated = tx
+                .execute(
+                    "UPDATE ci_attempts
                              SET state = 'running', instance_id = ?, updated_at_ms = ?
                              WHERE attempt_id = ? AND state = 'dispatching' AND lease_token = ?",
-                            Some(vec![
-                                param_text(instance_id.as_str()),
-                                param_integer(now),
-                                param_text(attempt.attempt_id.as_str()),
-                                param_text(attempt.lease_token.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    if updated.changes != 1 {
-                        // Still record instance_id if attempt transitioned to cancelling while create was in flight.
-                        tx.execute(
-                            "UPDATE ci_attempts SET instance_id = ?, updated_at_ms = ?
+                    Some(vec![
+                        param_text(instance_id.as_str()),
+                        param_integer(now),
+                        param_text(attempt.attempt_id.as_str()),
+                        param_text(attempt.lease_token.as_str()),
+                    ]),
+                )
+                .await?;
+            if updated.changes != 1 {
+                // Still record instance_id if attempt transitioned to cancelling while create was in flight.
+                tx.execute(
+                    "UPDATE ci_attempts SET instance_id = ?, updated_at_ms = ?
                              WHERE attempt_id = ? AND instance_id IS NULL",
-                            Some(vec![
-                                param_text(instance_id.as_str()),
-                                param_integer(now),
-                                param_text(attempt.attempt_id.as_str()),
-                            ]),
-                        )
-                        .await?;
-                        return Ok(());
-                    }
+                    Some(vec![
+                        param_text(instance_id.as_str()),
+                        param_integer(now),
+                        param_text(attempt.attempt_id.as_str()),
+                    ]),
+                )
+                .await?;
+                return Ok(());
+            }
 
-                    tx.execute(
-                        "UPDATE ci_runs SET state = 'running', updated_at_ms = ?
+            tx.execute(
+                "UPDATE ci_runs SET state = 'running', updated_at_ms = ?
                          WHERE run_id = ? AND latest_attempt = ?",
-                        Some(vec![
-                            param_integer(now),
-                            param_text(attempt.run_id.as_str()),
-                            param_integer(i64::from(attempt.attempt_number)),
-                        ]),
-                    )
-                    .await?;
-                    Self::append_run_snapshot(&tx, &source, &attempt.run_id).await?;
+                Some(vec![
+                    param_integer(now),
+                    param_text(attempt.run_id.as_str()),
+                    param_integer(i64::from(attempt.attempt_number)),
+                ]),
+            )
+            .await?;
+            Self::append_run_snapshot(&tx, &source, &attempt.run_id).await?;
 
-                    let check_updated = tx
-                        .execute(
-                            "UPDATE ci_checks
+            let check_updated = tx
+                .execute(
+                    "UPDATE ci_checks
                              SET state = 'running', active_attempt_id = ?,
                                  active_attempt_number = ?, updated_at_ms = ?
                              WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?
@@ -2198,49 +2177,44 @@ impl CiLedger {
                                    SELECT 1 FROM ci_runs
                                    WHERE run_id = ? AND latest_attempt = ?
                                )",
-                            Some(vec![
-                                param_text(attempt.attempt_id.as_str()),
-                                param_integer(i64::from(attempt.attempt_number)),
-                                param_integer(now),
-                                param_text(attempt.ref_name.as_str()),
-                                param_text(attempt.project_name.as_str()),
-                                param_text(attempt.pipeline_name.as_str()),
-                                param_text(attempt.head_sha.as_str()),
-                                param_text(attempt.run_id.as_str()),
-                                param_text(attempt.run_id.as_str()),
-                                param_integer(i64::from(attempt.attempt_number)),
-                            ]),
-                        )
-                        .await?;
+                    Some(vec![
+                        param_text(attempt.attempt_id.as_str()),
+                        param_integer(i64::from(attempt.attempt_number)),
+                        param_integer(now),
+                        param_text(attempt.ref_name.as_str()),
+                        param_text(attempt.project_name.as_str()),
+                        param_text(attempt.pipeline_name.as_str()),
+                        param_text(attempt.head_sha.as_str()),
+                        param_text(attempt.run_id.as_str()),
+                        param_text(attempt.run_id.as_str()),
+                        param_integer(i64::from(attempt.attempt_number)),
+                    ]),
+                )
+                .await?;
 
-                    if check_updated.changes == 1 {
-                        append(
-                            &tx,
-                            &source,
-                            "ci.check.updated",
-                            json!({
-                                "repo_id": repo_id,
-                                "ref_name": attempt.ref_name,
-                                "project_name": attempt.project_name,
-                                "pipeline_name": attempt.pipeline_name,
-                                "head_sha": attempt.head_sha,
-                                "run_id": attempt.run_id,
-                                "attempt_id": attempt.attempt_id,
-                                "state": "running",
-                                "advisory": true,
-                            }),
-                        )
-                        .await?;
-                    }
+            if check_updated.changes == 1 {
+                append(
+                    &tx,
+                    &source,
+                    "ci.check.updated",
+                    json!({
+                        "repo_id": repo_id,
+                        "ref_name": attempt.ref_name,
+                        "project_name": attempt.project_name,
+                        "pipeline_name": attempt.pipeline_name,
+                        "head_sha": attempt.head_sha,
+                        "run_id": attempt.run_id,
+                        "attempt_id": attempt.attempt_id,
+                        "state": "running",
+                        "advisory": true,
+                    }),
+                )
+                .await?;
+            }
 
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("mark_attempt_running"),
-                    timeout: None,
-                },
-            )
-            .await?;
+            Ok(())
+        })
+        .await?;
 
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
         Ok(())
@@ -2293,11 +2267,9 @@ impl CiLedger {
         let failure_reason = outcome.failure_reason().map(str::to_owned);
         let diagnostics_cloned = diagnostics.cloned();
 
-        let (attempt_updated, check_was_updated) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let now = now_ms();
+        let (attempt_updated, check_was_updated) =
+            crate::sql::run_tx(ctx.sql(), "commit_attempt_outcome", move |tx| async move {
+                let now = now_ms();
                     let updated_attempt = tx
                         .execute(
                             "UPDATE ci_attempts
@@ -2444,13 +2416,8 @@ impl CiLedger {
                         .await?;
                         return Ok((true, true));
                     }
-                    Ok((true, false))
-                },
-                SqliteTransactionOptions {
-                    name: Some("commit_attempt_outcome"),
-                    timeout: None,
-                },
-            )
+                Ok((true, false))
+            })
             .await?;
 
         if attempt_updated {
@@ -2745,126 +2712,125 @@ impl Handler<ManualDispatchCi> for CiLedger {
         ctx: Ctx<Self>,
         action: ManualDispatchCi,
     ) -> Result<DispatchCiReply> {
-        let project = action.project.trim().to_owned();
-        let pipeline = action.pipeline.trim().to_owned();
-        let ref_name = action.ref_name.trim().to_owned();
-        let project_root = action
-            .project_root
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_PROJECT_ROOT)
-            .to_owned();
+        crate::actors::trace_actor_rpc("ci_ledger", ManualDispatchCi::NAME, async move {
+            let project = action.project.trim().to_owned();
+            let pipeline = action.pipeline.trim().to_owned();
+            let ref_name = action.ref_name.trim().to_owned();
+            let project_root = action
+                .project_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_PROJECT_ROOT)
+                .to_owned();
 
-        if project.is_empty() {
-            return Ok(DispatchCiReply::Invalid("project must not be empty".into()));
-        }
-        if pipeline.is_empty() {
-            return Ok(DispatchCiReply::Invalid(
-                "pipeline must not be empty".into(),
-            ));
-        }
-        if ref_name.is_empty() {
-            return Ok(DispatchCiReply::Invalid(
-                "ref_name must not be empty".into(),
-            ));
-        }
+            if project.is_empty() {
+                return Ok(DispatchCiReply::Invalid("project must not be empty".into()));
+            }
+            if pipeline.is_empty() {
+                return Ok(DispatchCiReply::Invalid(
+                    "pipeline must not be empty".into(),
+                ));
+            }
+            if ref_name.is_empty() {
+                return Ok(DispatchCiReply::Invalid(
+                    "ref_name must not be empty".into(),
+                ));
+            }
 
-        let Some(head_sha) = normalize_sha(&action.head_sha) else {
-            return Ok(DispatchCiReply::Invalid(format!(
-                "head_sha {:?} must be a full 40- or 64-character hex commit SHA",
-                action.head_sha
-            )));
-        };
-        if is_zero_sha(&head_sha) {
-            return Ok(DispatchCiReply::Invalid(
-                "head_sha must not be the all-zero SHA".into(),
-            ));
-        }
+            let Some(head_sha) = normalize_sha(&action.head_sha) else {
+                return Ok(DispatchCiReply::Invalid(format!(
+                    "head_sha {:?} must be a full 40- or 64-character hex commit SHA",
+                    action.head_sha
+                )));
+            };
+            if is_zero_sha(&head_sha) {
+                return Ok(DispatchCiReply::Invalid(
+                    "head_sha must not be the all-zero SHA".into(),
+                ));
+            }
 
-        let base_sha = match action
-            .base_sha
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => match normalize_sha(raw) {
-                Some(sha) if !is_zero_sha(&sha) => Some(sha),
-                _ => {
-                    return Ok(DispatchCiReply::Invalid(format!(
-                        "base_sha {raw:?} must be a full non-zero hex commit SHA"
-                    )));
-                }
-            },
-            None => None,
-        };
-        let no_base_reason = action
-            .no_base_reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            let base_sha = match action
+                .base_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => match normalize_sha(raw) {
+                    Some(sha) if !is_zero_sha(&sha) => Some(sha),
+                    _ => {
+                        return Ok(DispatchCiReply::Invalid(format!(
+                            "base_sha {raw:?} must be a full non-zero hex commit SHA"
+                        )));
+                    }
+                },
+                None => None,
+            };
+            let no_base_reason = action
+                .no_base_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
 
-        if base_sha.is_some() == no_base_reason.is_some() {
-            return Ok(DispatchCiReply::Invalid(
-                "exactly one of base_sha or no_base_reason must be provided".into(),
-            ));
-        }
+            if base_sha.is_some() == no_base_reason.is_some() {
+                return Ok(DispatchCiReply::Invalid(
+                    "exactly one of base_sha or no_base_reason must be provided".into(),
+                ));
+            }
 
-        let deadline_secs = action
-            .deadline_secs
-            .unwrap_or_else(Self::default_deadline_secs);
-        if !(tartan_config::deployment::MIN_CI_DEADLINE_SECS
-            ..=tartan_config::deployment::MAX_CI_DEADLINE_SECS)
-            .contains(&deadline_secs)
-        {
-            return Ok(DispatchCiReply::Invalid(format!(
-                "deadline_secs {deadline_secs} must be between {} and {}",
-                tartan_config::deployment::MIN_CI_DEADLINE_SECS,
-                tartan_config::deployment::MAX_CI_DEADLINE_SECS
-            )));
-        }
+            let deadline_secs = action
+                .deadline_secs
+                .unwrap_or_else(Self::default_deadline_secs);
+            if !(tartan_config::deployment::MIN_CI_DEADLINE_SECS
+                ..=tartan_config::deployment::MAX_CI_DEADLINE_SECS)
+                .contains(&deadline_secs)
+            {
+                return Ok(DispatchCiReply::Invalid(format!(
+                    "deadline_secs {deadline_secs} must be between {} and {}",
+                    tartan_config::deployment::MIN_CI_DEADLINE_SECS,
+                    tartan_config::deployment::MAX_CI_DEADLINE_SECS
+                )));
+            }
 
-        if !self.is_repo_allowed(&ctx, true).await? {
-            return Ok(DispatchCiReply::Forbidden(
-                "repository is not enabled in ci.allowed_repos".into(),
-            ));
-        }
+            if !self.is_repo_allowed(&ctx, true).await? {
+                return Ok(DispatchCiReply::Forbidden(
+                    "repository is not enabled in ci.allowed_repos".into(),
+                ));
+            }
 
-        let dedupe_key = match action
-            .idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(key) => format!("manual:{key}"),
-            None => format!("manual:{}", ulid::Ulid::new().to_string().to_lowercase()),
-        };
+            let dedupe_key = match action
+                .idempotency_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(key) => format!("manual:{key}"),
+                None => format!("manual:{}", ulid::Ulid::new().to_string().to_lowercase()),
+            };
 
-        let policy_revision = action
-            .policy_revision
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_POLICY_REVISION)
-            .to_owned();
-        let trust_tier = action
-            .trust_tier
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_TRUST_TIER)
-            .to_owned();
-        let runner_image = Self::configured_runner_image();
-        let cuenv_pin = Self::configured_cuenv_pin();
-        let repo_id = self.repo_id.clone();
-        let source = self.source();
-        let requested_by = action.requested_by.clone();
+            let policy_revision = action
+                .policy_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_POLICY_REVISION)
+                .to_owned();
+            let trust_tier = action
+                .trust_tier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_TRUST_TIER)
+                .to_owned();
+            let runner_image = Self::configured_runner_image();
+            let cuenv_pin = Self::configured_cuenv_pin();
+            let repo_id = self.repo_id.clone();
+            let source = self.source();
+            let requested_by = action.requested_by.clone();
 
-        let (reply, created_new) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
+            let (reply, created_new) =
+                crate::sql::run_tx(ctx.sql(), "manual_dispatch_ci", move |tx| async move {
                     let existing = tx
                         .execute(
                             "SELECT run_id FROM ci_runs WHERE dedupe_key = ?",
@@ -3033,25 +2999,22 @@ impl Handler<ManualDispatchCi> for CiLedger {
                         .await?
                         .ok_or_else(|| anyhow!("missing created run {run_id}"))?;
                     Ok((DispatchCiReply::Created(detail), true))
-                },
-                SqliteTransactionOptions {
-                    name: Some("manual_dispatch_ci"),
-                    timeout: None,
-                },
-            )
-            .await?;
+                })
+                .await?;
 
-        if created_new {
-            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-            if action.schedule_reconcile
-                && services()
-                    .ok()
-                    .is_some_and(|s| s.ci_runner.name() != "disabled")
-            {
-                let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
+            if created_new {
+                self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+                if action.schedule_reconcile
+                    && services()
+                        .ok()
+                        .is_some_and(|s| s.ci_runner.name() != "disabled")
+                {
+                    let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
+                }
             }
-        }
-        Ok(reply)
+            Ok(reply)
+        })
+        .await
     }
 }
 
@@ -3075,15 +3038,14 @@ impl Handler<RerunCiRun> for CiLedger {
         ctx: Ctx<Self>,
         action: RerunCiRun,
     ) -> Result<CiRunMutationReply> {
-        let source = self.source();
-        let repo_id = self.repo_id.clone();
-        let run_id = action.run_id.clone();
-        let requested_by = action.requested_by.clone();
+        crate::actors::trace_actor_rpc("ci_ledger", RerunCiRun::NAME, async move {
+            let source = self.source();
+            let repo_id = self.repo_id.clone();
+            let run_id = action.run_id.clone();
+            let requested_by = action.requested_by.clone();
 
-        let (found, needs_cancel_reconcile) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
+            let (found, needs_cancel_reconcile) =
+                crate::sql::run_tx(ctx.sql(), "rerun_ci_run", move |tx| async move {
                     let run_rows = tx
                         .execute(
                             "SELECT ref_name, project_name, pipeline_name, head_sha, latest_attempt
@@ -3204,32 +3166,29 @@ impl Handler<RerunCiRun> for CiLedger {
                     Self::append_run_snapshot(&tx, &source, &run_id).await?;
                     let detail = Self::load_run_detail_tx(&tx, &run_id).await?;
                     Ok((detail, active.changes > 0))
-                },
-                SqliteTransactionOptions {
-                    name: Some("rerun_ci_run"),
-                    timeout: None,
-                },
-            )
-            .await?;
+                })
+                .await?;
 
-        let Some(mut detail) = found else {
-            return Ok(CiRunMutationReply::NotFound);
-        };
-        if needs_cancel_reconcile {
-            let _guard = self.driving.lock().await;
-            let _ = self.reconcile_cancelling(&ctx).await;
-            if let Some(refreshed) = self.load_run_detail(&ctx, &action.run_id).await? {
-                detail = refreshed;
+            let Some(mut detail) = found else {
+                return Ok(CiRunMutationReply::NotFound);
+            };
+            if needs_cancel_reconcile {
+                let _guard = self.driving.lock().await;
+                let _ = self.reconcile_cancelling(&ctx).await;
+                if let Some(refreshed) = self.load_run_detail(&ctx, &action.run_id).await? {
+                    detail = refreshed;
+                }
             }
-        }
-        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        if services()
-            .ok()
-            .is_some_and(|s| s.ci_runner.name() != "disabled")
-        {
-            let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
-        }
-        Ok(CiRunMutationReply::Updated(Box::new(detail)))
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            if services()
+                .ok()
+                .is_some_and(|s| s.ci_runner.name() != "disabled")
+            {
+                let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
+            }
+            Ok(CiRunMutationReply::Updated(Box::new(detail)))
+        })
+        .await
     }
 }
 
@@ -3239,18 +3198,17 @@ impl Handler<CancelCiRun> for CiLedger {
         ctx: Ctx<Self>,
         action: CancelCiRun,
     ) -> Result<CiRunMutationReply> {
-        let source = self.source();
-        let repo_id = self.repo_id.clone();
-        let run_id = action.run_id.clone();
-        let reason = action
-            .reason
-            .clone()
-            .unwrap_or_else(|| format!("cancelled by {}", action.requested_by));
+        crate::actors::trace_actor_rpc("ci_ledger", CancelCiRun::NAME, async move {
+            let source = self.source();
+            let repo_id = self.repo_id.clone();
+            let run_id = action.run_id.clone();
+            let reason = action
+                .reason
+                .clone()
+                .unwrap_or_else(|| format!("cancelled by {}", action.requested_by));
 
-        let (exists, needs_backend_cancel) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
+            let (exists, needs_backend_cancel) =
+                crate::sql::run_tx(ctx.sql(), "cancel_ci_run", move |tx| async move {
                     let run_rows = tx
                         .execute(
                             "SELECT ref_name, project_name, pipeline_name, head_sha, latest_attempt
@@ -3363,28 +3321,25 @@ impl Handler<CancelCiRun> for CiLedger {
 
                     Self::append_run_snapshot(&tx, &source, &run_id).await?;
                     Ok((true, cancelling_inflight.changes > 0))
-                },
-                SqliteTransactionOptions {
-                    name: Some("cancel_ci_run"),
-                    timeout: None,
-                },
-            )
-            .await?;
+                })
+                .await?;
 
-        if !exists {
-            return Ok(CiRunMutationReply::NotFound);
-        }
+            if !exists {
+                return Ok(CiRunMutationReply::NotFound);
+            }
 
-        if needs_backend_cancel {
-            let _guard = self.driving.lock().await;
-            let _ = self.reconcile_cancelling(&ctx).await;
-        }
-        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            if needs_backend_cancel {
+                let _guard = self.driving.lock().await;
+                let _ = self.reconcile_cancelling(&ctx).await;
+            }
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
 
-        match self.load_run_detail(&ctx, &action.run_id).await? {
-            Some(detail) => Ok(CiRunMutationReply::Updated(Box::new(detail))),
-            None => Ok(CiRunMutationReply::NotFound),
-        }
+            match self.load_run_detail(&ctx, &action.run_id).await? {
+                Some(detail) => Ok(CiRunMutationReply::Updated(Box::new(detail))),
+                None => Ok(CiRunMutationReply::NotFound),
+            }
+        })
+        .await
     }
 }
 
@@ -3394,39 +3349,42 @@ impl Handler<ListCiRuns> for CiLedger {
         ctx: Ctx<Self>,
         action: ListCiRuns,
     ) -> Result<Vec<CiRunSummary>> {
-        let limit = i64::from(action.limit.unwrap_or(50).clamp(1, 200));
-        let rows = ctx
-            .sql()
-            .query(
-                "SELECT run_id, repo_id, dedupe_key, trigger_kind, ref_name, host_seq, head_sha,
-                        base_sha, no_base_reason, project_name, project_root, pipeline_name,
-                        policy_revision, runner_image, cuenv_pin, trust_tier, deadline_secs,
-                        state, latest_attempt, created_at_ms, updated_at_ms, requested_by
-                 FROM ci_runs
-                 WHERE (? IS NULL OR ref_name = ?)
-                   AND (? IS NULL OR project_name = ?)
-                   AND (? IS NULL OR pipeline_name = ?)
-                   AND (? IS NULL OR head_sha = ?)
-                 ORDER BY created_at_ms DESC, run_id DESC
-                 LIMIT ?",
-                Some(vec![
-                    param_optional_text(action.ref_name.clone()),
-                    param_optional_text(action.ref_name),
-                    param_optional_text(action.project_name.clone()),
-                    param_optional_text(action.project_name),
-                    param_optional_text(action.pipeline_name.clone()),
-                    param_optional_text(action.pipeline_name),
-                    param_optional_text(action.head_sha.as_deref().map(str::to_ascii_lowercase)),
-                    param_optional_text(action.head_sha.as_deref().map(str::to_ascii_lowercase)),
-                    param_integer(limit),
-                ]),
-            )
-            .await?;
-        let mut out = Vec::with_capacity(rows.rows.len());
-        for row in &rows.rows {
-            out.push(row_to_run_summary(row)?);
-        }
-        Ok(out)
+        crate::actors::trace_actor_rpc("ci_ledger", ListCiRuns::NAME, async move {
+            let limit = i64::from(action.limit.unwrap_or(50).clamp(1, 200));
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT run_id, repo_id, dedupe_key, trigger_kind, ref_name, host_seq, head_sha,
+                            base_sha, no_base_reason, project_name, project_root, pipeline_name,
+                            policy_revision, runner_image, cuenv_pin, trust_tier, deadline_secs,
+                            state, latest_attempt, created_at_ms, updated_at_ms, requested_by
+                     FROM ci_runs
+                     WHERE (? IS NULL OR ref_name = ?)
+                       AND (? IS NULL OR project_name = ?)
+                       AND (? IS NULL OR pipeline_name = ?)
+                       AND (? IS NULL OR head_sha = ?)
+                     ORDER BY created_at_ms DESC, run_id DESC
+                     LIMIT ?",
+                    Some(vec![
+                        param_optional_text(action.ref_name.clone()),
+                        param_optional_text(action.ref_name),
+                        param_optional_text(action.project_name.clone()),
+                        param_optional_text(action.project_name),
+                        param_optional_text(action.pipeline_name.clone()),
+                        param_optional_text(action.pipeline_name),
+                        param_optional_text(action.head_sha.as_deref().map(str::to_ascii_lowercase)),
+                        param_optional_text(action.head_sha.as_deref().map(str::to_ascii_lowercase)),
+                        param_integer(limit),
+                    ]),
+                )
+                .await?;
+            let mut out = Vec::with_capacity(rows.rows.len());
+            for row in &rows.rows {
+                out.push(row_to_run_summary(row)?);
+            }
+            Ok(out)
+        })
+        .await
     }
 }
 
@@ -3436,36 +3394,42 @@ impl Handler<GetCiRun> for CiLedger {
         ctx: Ctx<Self>,
         action: GetCiRun,
     ) -> Result<Option<CiRunDetail>> {
-        self.load_run_detail(&ctx, &action.run_id).await
+        crate::actors::trace_actor_rpc("ci_ledger", GetCiRun::NAME, async move {
+            self.load_run_detail(&ctx, &action.run_id).await
+        })
+        .await
     }
 }
 
 impl Handler<CheckRegistryGrant> for CiLedger {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CheckRegistryGrant) -> Result<bool> {
-        let rows = ctx
-            .sql()
-            .query(
-                "SELECT a.lease_token, a.state, COALESCE(a.dispatched_at_ms, a.created_at_ms),
-                        r.deadline_secs
-                 FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
-                 WHERE a.attempt_id = ? AND a.repo_id = ?",
-                Some(vec![
-                    param_text(action.attempt_id.as_str()),
-                    param_text(self.repo_id.as_str()),
-                ]),
-            )
-            .await?;
-        let Some(row) = rows.rows.first() else {
-            return Ok(false);
-        };
-        let lease_token = text(row, 0)?;
-        let state = text(row, 1)?;
-        let started_at_ms = integer(row, 2)?;
-        let deadline_ms = integer(row, 3)?.saturating_mul(1000);
-        let live = matches!(state.as_str(), "dispatching" | "running")
-            && now_ms() < started_at_ms.saturating_add(deadline_ms);
-        let expected = crate::ci::registry::grant_secret(&action.attempt_id, &lease_token);
-        Ok(live && crate::ci::registry::secrets_match(&action.secret, &expected))
+        crate::actors::trace_actor_rpc("ci_ledger", CheckRegistryGrant::NAME, async move {
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT a.lease_token, a.state, COALESCE(a.dispatched_at_ms, a.created_at_ms),
+                            r.deadline_secs
+                     FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
+                     WHERE a.attempt_id = ? AND a.repo_id = ?",
+                    Some(vec![
+                        param_text(action.attempt_id.as_str()),
+                        param_text(self.repo_id.as_str()),
+                    ]),
+                )
+                .await?;
+            let Some(row) = rows.rows.first() else {
+                return Ok(false);
+            };
+            let lease_token = text(row, 0)?;
+            let state = text(row, 1)?;
+            let started_at_ms = integer(row, 2)?;
+            let deadline_ms = integer(row, 3)?.saturating_mul(1000);
+            let live = matches!(state.as_str(), "dispatching" | "running")
+                && now_ms() < started_at_ms.saturating_add(deadline_ms);
+            let expected = crate::ci::registry::grant_secret(&action.attempt_id, &lease_token);
+            Ok(live && crate::ci::registry::secrets_match(&action.secret, &expected))
+        })
+        .await
     }
 }
 
@@ -3475,47 +3439,50 @@ impl Handler<ListCiChecks> for CiLedger {
         ctx: Ctx<Self>,
         action: ListCiChecks,
     ) -> Result<Vec<CiCheckView>> {
-        let rows = ctx
-            .sql()
-            .query(
-                "SELECT ref_name, project_name, pipeline_name, repo_id, head_sha, head_seq,
-                        active_run_id, active_attempt_id, active_attempt_number, state,
-                        advisory, report_object_key, summary, updated_at_ms
-                 FROM ci_checks
-                 WHERE (? IS NULL OR ref_name = ?)
-                   AND (? IS NULL OR project_name = ?)
-                   AND (? IS NULL OR pipeline_name = ?)
-                 ORDER BY ref_name ASC, project_name ASC, pipeline_name ASC",
-                Some(vec![
-                    param_optional_text(action.ref_name.clone()),
-                    param_optional_text(action.ref_name),
-                    param_optional_text(action.project_name.clone()),
-                    param_optional_text(action.project_name),
-                    param_optional_text(action.pipeline_name.clone()),
-                    param_optional_text(action.pipeline_name),
-                ]),
-            )
-            .await?;
-        let mut out = Vec::with_capacity(rows.rows.len());
-        for row in &rows.rows {
-            out.push(CiCheckView {
-                ref_name: text(row, 0)?,
-                project_name: text(row, 1)?,
-                pipeline_name: text(row, 2)?,
-                repo_id: text(row, 3)?,
-                head_sha: text(row, 4)?,
-                head_seq: integer(row, 5)?,
-                active_run_id: text(row, 6)?,
-                active_attempt_id: optional_text(row, 7)?,
-                active_attempt_number: u32::try_from(integer(row, 8)?.max(0))?,
-                state: text(row, 9)?,
-                advisory: integer(row, 10)? != 0,
-                report_object_key: optional_text(row, 11)?,
-                summary: optional_text(row, 12)?,
-                updated_at_ms: integer(row, 13)?,
-            });
-        }
-        Ok(out)
+        crate::actors::trace_actor_rpc("ci_ledger", ListCiChecks::NAME, async move {
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT ref_name, project_name, pipeline_name, repo_id, head_sha, head_seq,
+                            active_run_id, active_attempt_id, active_attempt_number, state,
+                            advisory, report_object_key, summary, updated_at_ms
+                     FROM ci_checks
+                     WHERE (? IS NULL OR ref_name = ?)
+                       AND (? IS NULL OR project_name = ?)
+                       AND (? IS NULL OR pipeline_name = ?)
+                     ORDER BY ref_name ASC, project_name ASC, pipeline_name ASC",
+                    Some(vec![
+                        param_optional_text(action.ref_name.clone()),
+                        param_optional_text(action.ref_name),
+                        param_optional_text(action.project_name.clone()),
+                        param_optional_text(action.project_name),
+                        param_optional_text(action.pipeline_name.clone()),
+                        param_optional_text(action.pipeline_name),
+                    ]),
+                )
+                .await?;
+            let mut out = Vec::with_capacity(rows.rows.len());
+            for row in &rows.rows {
+                out.push(CiCheckView {
+                    ref_name: text(row, 0)?,
+                    project_name: text(row, 1)?,
+                    pipeline_name: text(row, 2)?,
+                    repo_id: text(row, 3)?,
+                    head_sha: text(row, 4)?,
+                    head_seq: integer(row, 5)?,
+                    active_run_id: text(row, 6)?,
+                    active_attempt_id: optional_text(row, 7)?,
+                    active_attempt_number: u32::try_from(integer(row, 8)?.max(0))?,
+                    state: text(row, 9)?,
+                    advisory: integer(row, 10)? != 0,
+                    report_object_key: optional_text(row, 11)?,
+                    summary: optional_text(row, 12)?,
+                    updated_at_ms: integer(row, 13)?,
+                });
+            }
+            Ok(out)
+        })
+        .await
     }
 }
 
@@ -3525,7 +3492,10 @@ impl Handler<WakeFromRepo> for CiLedger {
         ctx: Ctx<Self>,
         _action: WakeFromRepo,
     ) -> Result<ReconcileSummary> {
-        self.run_reconcile(&ctx, true).await
+        crate::actors::trace_actor_rpc("ci_ledger", WakeFromRepo::NAME, async move {
+            self.run_reconcile(&ctx, true).await
+        })
+        .await
     }
 }
 
@@ -3548,7 +3518,10 @@ impl Handler<ReadEvents> for CiLedger {
         ctx: Ctx<Self>,
         action: ReadEvents,
     ) -> Result<Vec<crate::Envelope>> {
-        read(ctx.sql(), &self.source(), action.after, action.limit).await
+        crate::actors::trace_actor_rpc("ci_ledger", ReadEvents::NAME, async move {
+            read(ctx.sql(), &self.source(), action.after, action.limit).await
+        })
+        .await
     }
 }
 
@@ -3558,19 +3531,26 @@ impl Handler<ReadRecentEvents> for CiLedger {
         ctx: Ctx<Self>,
         action: ReadRecentEvents,
     ) -> Result<Vec<crate::Envelope>> {
-        read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
+        crate::actors::trace_actor_rpc("ci_ledger", ReadRecentEvents::NAME, async move {
+            read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
+        })
+        .await
     }
 }
 
 impl Handler<Flush> for CiLedger {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        crate::actors::trace_actor_rpc("ci_ledger", Flush::NAME, async move {
+            self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        })
+        .await
     }
 }
 
 impl Handler<Destroy> for CiLedger {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
-        ctx.destroy()
+        crate::actors::trace_actor_rpc("ci_ledger", Destroy::NAME, async move { ctx.destroy() })
+            .await
     }
 }
 

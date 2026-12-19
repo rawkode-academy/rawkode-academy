@@ -119,6 +119,7 @@ fn progress(line: &[u8]) -> Option<String> {
     Some(format!("{stage} {percent}%"))
 }
 
+#[tracing::instrument(name = "import.git.transfer", skip_all, fields(phase = what))]
 async fn transfer(mut command: Command, what: &str, mut report: impl FnMut(String)) -> Result<()> {
     tokio::time::timeout(TRANSFER_TIMEOUT, async {
         let started = std::time::Instant::now();
@@ -175,6 +176,7 @@ impl Clone {
 
     /// Clones `source` bare into a new directory under `parent`: its branches and tags, without
     /// GitHub's pull request refs.
+    #[tracing::instrument(name = "import.git.clone_bare", skip_all)]
     pub(crate) async fn bare(
         source: &Remote,
         parent: &Path,
@@ -220,6 +222,7 @@ impl Clone {
     }
 
     /// Pushes `refspecs` to `url`, sending `headers`.
+    #[tracing::instrument(name = "import.git.push", skip_all, fields(refspecs = refspecs.len()))]
     pub(crate) async fn push(
         &self,
         url: &str,

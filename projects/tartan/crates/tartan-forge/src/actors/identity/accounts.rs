@@ -240,22 +240,21 @@ async fn insert_identity(
 
 impl Handler<SignInOidc> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SignInOidc) -> Result<SignedInOidc> {
-        if !tartan_config::identity_ref::is_provider_id(&action.provider) {
-            bail!("{:?} is not a provider id", action.provider);
-        }
-        if action.subject.is_empty()
-            || action.subject.len() > 255
-            || action.subject.chars().any(char::is_control)
-        {
-            bail!("the subject is empty, longer than 255 bytes or has control characters");
-        }
-        let name = clean_name(action.name);
-        let email = clean_email(action.email);
-        let now = now_ms();
-        let signed_in = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
+        crate::actors::trace_actor_rpc("identity", SignInOidc::NAME, async move {
+            let result: Result<SignedInOidc> = async {
+                if !tartan_config::identity_ref::is_provider_id(&action.provider) {
+                    bail!("{:?} is not a provider id", action.provider);
+                }
+                if action.subject.is_empty()
+                    || action.subject.len() > 255
+                    || action.subject.chars().any(char::is_control)
+                {
+                    bail!("the subject is empty, longer than 255 bytes or has control characters");
+                }
+                let name = clean_name(action.name);
+                let email = clean_email(action.email);
+                let now = now_ms();
+                let signed_in = run_tx(ctx.sql(), "sign_in_oidc", move |tx| async move {
                     let found = tx
                         .execute(
                             "SELECT account FROM identities
@@ -320,89 +319,86 @@ impl Handler<SignInOidc> for Identity {
                     )
                     .await?;
                     Ok(SignedInOidc { session, created })
-                },
-                SqliteTransactionOptions {
-                    name: Some("sign_in_oidc"),
-                    timeout: None,
-                },
-            )
-            .await?;
-        self.flush_later(&ctx);
-        Ok(signed_in)
+                })
+                .await?;
+                self.flush_later(&ctx);
+                Ok(signed_in)
+            }
+            .await;
+            let outcome = if result.is_ok() { "ok" } else { "error" };
+            tartan_telemetry::metrics().record_identity_auth("oidc", outcome);
+            result
+        })
+        .await
     }
 }
 
 impl Handler<LinkAtproto> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LinkAtproto) -> Result<Linked> {
-        require_account(&action.account)?;
-        parse_did(&action.did)?;
-        let now = now_ms();
-        let (account, did, handle) = (action.account, action.did, action.handle);
-        let link_did = did.clone();
-        let linked = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let exists = tx
-                        .execute(
-                            "SELECT 1 FROM accounts WHERE id = ?",
-                            Some(vec![param_text(account.as_str())]),
-                        )
-                        .await?;
-                    if exists.rows.is_empty() {
-                        return Ok(Linked::NoAccount);
-                    }
-                    if let Some(holder) = tx
-                        .execute(
-                            "SELECT account FROM identities
-                             WHERE kind = 'atproto' AND provider = '' AND subject = ?",
-                            Some(vec![param_text(did.as_str())]),
-                        )
-                        .await?
-                        .rows
-                        .first()
-                    {
-                        return Ok(if text(holder, 0)? == account {
-                            Linked::Unchanged
-                        } else {
-                            Linked::AlreadyLinked
-                        });
-                    }
-                    let replaced = unlink(&tx, &account).await?;
-                    insert_identity(&tx, "atproto", "", &did, &account, None, now).await?;
-                    if let Some(old) = &replaced {
-                        forget_linked_in(&tx, old).await?;
-                    }
-                    if let Some(handle) = &handle {
-                        tx.execute(
-                            "INSERT INTO people (did, known_as, first_seen_at) VALUES (?, '[]', ?)
-                             ON CONFLICT (did) DO NOTHING",
-                            Some(vec![param_text(did.as_str()), param_integer(now)]),
-                        )
-                        .await?;
-                        tx.execute(
-                            "UPDATE people SET handle = ?, handle_checked_at = ? WHERE did = ?",
-                            Some(vec![
-                                param_text(handle.as_str()),
-                                param_integer(now),
-                                param_text(did.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    }
-                    Ok(Linked::Linked { replaced })
-                },
-                SqliteTransactionOptions {
-                    name: Some("link_atproto"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("identity", LinkAtproto::NAME, async move {
+            require_account(&action.account)?;
+            parse_did(&action.did)?;
+            let now = now_ms();
+            let (account, did, handle) = (action.account, action.did, action.handle);
+            let link_did = did.clone();
+            let linked = run_tx(ctx.sql(), "link_atproto", move |tx| async move {
+                let exists = tx
+                    .execute(
+                        "SELECT 1 FROM accounts WHERE id = ?",
+                        Some(vec![param_text(account.as_str())]),
+                    )
+                    .await?;
+                if exists.rows.is_empty() {
+                    return Ok(Linked::NoAccount);
+                }
+                if let Some(holder) = tx
+                    .execute(
+                        "SELECT account FROM identities
+                         WHERE kind = 'atproto' AND provider = '' AND subject = ?",
+                        Some(vec![param_text(did.as_str())]),
+                    )
+                    .await?
+                    .rows
+                    .first()
+                {
+                    return Ok(if text(holder, 0)? == account {
+                        Linked::Unchanged
+                    } else {
+                        Linked::AlreadyLinked
+                    });
+                }
+                let replaced = unlink(&tx, &account).await?;
+                insert_identity(&tx, "atproto", "", &did, &account, None, now).await?;
+                if let Some(old) = &replaced {
+                    forget_linked_in(&tx, old).await?;
+                }
+                if let Some(handle) = &handle {
+                    tx.execute(
+                        "INSERT INTO people (did, known_as, first_seen_at) VALUES (?, '[]', ?)
+                         ON CONFLICT (did) DO NOTHING",
+                        Some(vec![param_text(did.as_str()), param_integer(now)]),
+                    )
+                    .await?;
+                    tx.execute(
+                        "UPDATE people SET handle = ?, handle_checked_at = ? WHERE did = ?",
+                        Some(vec![
+                            param_text(handle.as_str()),
+                            param_integer(now),
+                            param_text(did.as_str()),
+                        ]),
+                    )
+                    .await?;
+                }
+                Ok(Linked::Linked { replaced })
+            })
             .await?;
-        if let Linked::Linked { .. } = &linked {
-            self.know(&ctx, &link_did, KnownAs::Linked).await?;
-            self.flush_later(&ctx);
-        }
-        Ok(linked)
+            if let Linked::Linked { .. } = &linked {
+                self.know(&ctx, &link_did, KnownAs::Linked).await?;
+                self.flush_later(&ctx);
+            }
+            Ok(linked)
+        })
+        .await
     }
 }
 
@@ -458,20 +454,23 @@ impl Handler<UnlinkAtproto> for Identity {
         ctx: Ctx<Self>,
         action: UnlinkAtproto,
     ) -> Result<Option<String>> {
-        require_account(&action.account)?;
-        let account = action.account;
-        let unlinked = run_tx(ctx.sql(), "unlink_atproto", move |tx| async move {
-            let unlinked = unlink(&tx, &account).await?;
-            if let Some(did) = &unlinked {
-                forget_linked_in(&tx, did).await?;
+        crate::actors::trace_actor_rpc("identity", UnlinkAtproto::NAME, async move {
+            require_account(&action.account)?;
+            let account = action.account;
+            let unlinked = run_tx(ctx.sql(), "unlink_atproto", move |tx| async move {
+                let unlinked = unlink(&tx, &account).await?;
+                if let Some(did) = &unlinked {
+                    forget_linked_in(&tx, did).await?;
+                }
+                Ok(unlinked)
+            })
+            .await?;
+            if unlinked.is_some() {
+                self.flush_later(&ctx);
             }
             Ok(unlinked)
         })
-        .await?;
-        if unlinked.is_some() {
-            self.flush_later(&ctx);
-        }
-        Ok(unlinked)
+        .await
     }
 }
 
@@ -481,88 +480,92 @@ impl Handler<Accounts> for Identity {
         ctx: Ctx<Self>,
         action: Accounts,
     ) -> Result<Vec<Option<Account>>> {
-        if action.ids.len() > ACCOUNTS_LIMIT {
-            bail!("at most {ACCOUNTS_LIMIT} accounts per lookup");
-        }
-        if action.ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut unique: Vec<&str> = Vec::with_capacity(action.ids.len());
-        let mut seen = HashSet::with_capacity(action.ids.len());
-        for id in &action.ids {
-            if seen.insert(id.as_str()) {
-                unique.push(id.as_str());
+        crate::actors::trace_actor_rpc("identity", Accounts::NAME, async move {
+            if action.ids.len() > ACCOUNTS_LIMIT {
+                bail!("at most {ACCOUNTS_LIMIT} accounts per lookup");
             }
-        }
-        let mut by_id: HashMap<String, Account> = HashMap::with_capacity(unique.len());
-        for chunk in unique.chunks(SQL_VAR_CHUNK) {
-            let marks = placeholders(chunk.len());
-            let params: Vec<_> = chunk.iter().map(|id| param_text(*id)).collect();
-            let account_rows = ctx
-                .sql()
-                .query(
-                    &format!("SELECT id, name, created_at FROM accounts WHERE id IN ({marks})"),
-                    Some(params.clone()),
-                )
-                .await?;
-            for row in &account_rows.rows {
-                let id = text(row, 0)?;
-                by_id.insert(
-                    id.clone(),
-                    Account {
-                        id,
-                        name: optional_text(row, 1)?,
-                        did: None,
-                        handle: None,
-                        identities: Vec::new(),
-                        created_at: integer(row, 2)?,
-                    },
-                );
+            if action.ids.is_empty() {
+                return Ok(Vec::new());
             }
-            let identity_rows = ctx
-                .sql()
-                .query(
-                    &format!(
-                        "SELECT i.account, i.kind, i.provider, i.subject, i.email, i.linked_at,
-                                p.handle, p.status
-                         FROM identities i
-                         LEFT JOIN people p ON i.kind = 'atproto' AND p.did = i.subject
-                         WHERE i.account IN ({marks})
-                         ORDER BY i.linked_at, i.subject"
-                    ),
-                    Some(params),
-                )
-                .await?;
-            for row in &identity_rows.rows {
-                let account_id = text(row, 0)?;
-                let Some(account) = by_id.get_mut(&account_id) else {
-                    continue;
-                };
-                let linked_at = integer(row, 5)?;
-                match text(row, 1)?.as_str() {
-                    "oidc" => account.identities.push(AccountIdentity::Oidc {
-                        provider: text(row, 2)?,
-                        subject: text(row, 3)?,
-                        email: optional_text(row, 4)?,
-                        linked_at,
-                    }),
-                    "atproto" => {
-                        let subject = text(row, 3)?;
-                        let shown = optional_text(row, 6)?;
-                        account.did = Some(subject.clone());
-                        account.handle.clone_from(&shown);
-                        account.identities.push(AccountIdentity::Atproto {
-                            did: subject,
-                            handle: shown,
-                            status: optional_text(row, 7)?.unwrap_or_else(|| "active".to_owned()),
-                            linked_at,
-                        });
-                    }
-                    _ => {}
+            let mut unique: Vec<&str> = Vec::with_capacity(action.ids.len());
+            let mut seen = HashSet::with_capacity(action.ids.len());
+            for id in &action.ids {
+                if seen.insert(id.as_str()) {
+                    unique.push(id.as_str());
                 }
             }
-        }
-        Ok(action.ids.iter().map(|id| by_id.get(id).cloned()).collect())
+            let mut by_id: HashMap<String, Account> = HashMap::with_capacity(unique.len());
+            for chunk in unique.chunks(SQL_VAR_CHUNK) {
+                let marks = placeholders(chunk.len());
+                let params: Vec<_> = chunk.iter().map(|id| param_text(*id)).collect();
+                let account_rows = ctx
+                    .sql()
+                    .query(
+                        &format!("SELECT id, name, created_at FROM accounts WHERE id IN ({marks})"),
+                        Some(params.clone()),
+                    )
+                    .await?;
+                for row in &account_rows.rows {
+                    let id = text(row, 0)?;
+                    by_id.insert(
+                        id.clone(),
+                        Account {
+                            id,
+                            name: optional_text(row, 1)?,
+                            did: None,
+                            handle: None,
+                            identities: Vec::new(),
+                            created_at: integer(row, 2)?,
+                        },
+                    );
+                }
+                let identity_rows = ctx
+                    .sql()
+                    .query(
+                        &format!(
+                            "SELECT i.account, i.kind, i.provider, i.subject, i.email, i.linked_at,
+                                    p.handle, p.status
+                             FROM identities i
+                             LEFT JOIN people p ON i.kind = 'atproto' AND p.did = i.subject
+                             WHERE i.account IN ({marks})
+                             ORDER BY i.linked_at, i.subject"
+                        ),
+                        Some(params),
+                    )
+                    .await?;
+                for row in &identity_rows.rows {
+                    let account_id = text(row, 0)?;
+                    let Some(account) = by_id.get_mut(&account_id) else {
+                        continue;
+                    };
+                    let linked_at = integer(row, 5)?;
+                    match text(row, 1)?.as_str() {
+                        "oidc" => account.identities.push(AccountIdentity::Oidc {
+                            provider: text(row, 2)?,
+                            subject: text(row, 3)?,
+                            email: optional_text(row, 4)?,
+                            linked_at,
+                        }),
+                        "atproto" => {
+                            let subject = text(row, 3)?;
+                            let shown = optional_text(row, 6)?;
+                            account.did = Some(subject.clone());
+                            account.handle.clone_from(&shown);
+                            account.identities.push(AccountIdentity::Atproto {
+                                did: subject,
+                                handle: shown,
+                                status: optional_text(row, 7)?
+                                    .unwrap_or_else(|| "active".to_owned()),
+                                linked_at,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(action.ids.iter().map(|id| by_id.get(id).cloned()).collect())
+        })
+        .await
     }
 }
 

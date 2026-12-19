@@ -158,6 +158,21 @@ fn not_served(error: &str) -> bool {
         || error.contains("not found")
 }
 
+fn finish_op<T>(
+    op: &'static str,
+    started: Instant,
+    span: &tracing::Span,
+    result: Result<T>,
+) -> Result<T> {
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    span.record("outcome", outcome);
+    if result.is_err() {
+        span.record("otel.status_code", "ERROR");
+    }
+    tartan_telemetry::metrics().record_git_cache_op(op, outcome, started.elapsed());
+    result
+}
+
 impl GitCache {
     /// A cache under `root`, bounded at `max_bytes`.
     pub fn new(root: impl Into<PathBuf>, max_bytes: u64) -> Self {
@@ -186,13 +201,32 @@ impl GitCache {
 
     /// Deletes the cached bare repository for `key` and removes its lock entry.
     pub fn remove_repo(&self, key: &str) {
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.remove_repo",
+            key,
+            outcome = tracing::field::Empty
+        );
+        let _entered = span.enter();
         let Ok(path) = self.path(key) else {
+            span.record("outcome", "invalid");
+            tartan_telemetry::metrics().record_git_cache_op(
+                "remove_repo",
+                "invalid",
+                started.elapsed(),
+            );
             return;
         };
         let lock = repository_lock(&path);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = std::fs::remove_dir_all(&path);
+        let outcome = if std::fs::remove_dir_all(&path).is_ok() {
+            "ok"
+        } else {
+            "missing"
+        };
         remove_repository_lock(&path, &lock);
+        span.record("outcome", outcome);
+        tartan_telemetry::metrics().record_git_cache_op("remove_repo", outcome, started.elapsed());
     }
 
     /// Local objects for a disposable import to borrow read-only. A cache miss or
@@ -222,14 +256,23 @@ impl GitCache {
         token: Option<&str>,
         oids: &[gix::ObjectId],
     ) -> Result<bool> {
+        let started = Instant::now();
         let missing: Vec<gix::ObjectId> = oids
             .iter()
             .filter(|oid| !repo.has_object(**oid))
             .copied()
             .collect();
         if missing.is_empty() {
+            tartan_telemetry::metrics().record_git_cache_op("fetch", "hit", started.elapsed());
             return Ok(false);
         }
+        let span = tracing::info_span!(
+            "git_cache.fetch",
+            missing = missing.len(),
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
         if let Some(token) = token {
             // In memory only: the snapshot is committed to this handle, never to disk.
             let mut config = repo.config_snapshot_mut();
@@ -297,6 +340,13 @@ impl GitCache {
 
         if let Err(error) = fetched {
             if cancel.load(Ordering::Relaxed) {
+                span.record("outcome", "timeout");
+                span.record("otel.status_code", "ERROR");
+                tartan_telemetry::metrics().record_git_cache_op(
+                    "fetch",
+                    "timeout",
+                    started.elapsed(),
+                );
                 bail!(
                     "fetch from {} timed out after {}s",
                     redact(url),
@@ -307,21 +357,38 @@ impl GitCache {
             if not_served(&text)
                 && let Some(oid) = missing.first()
             {
+                span.record("outcome", "not_served");
+                tartan_telemetry::metrics().record_git_cache_op(
+                    "fetch",
+                    "not_served",
+                    started.elapsed(),
+                );
                 return Err(anyhow::Error::new(ObjectNotServed {
                     oid: oid.to_string(),
                 })
                 .context(text));
             }
+            span.record("outcome", "error");
+            span.record("otel.status_code", "ERROR");
+            tartan_telemetry::metrics().record_git_cache_op("fetch", "error", started.elapsed());
             return Err(error.context(format!("fetch from {}", redact(url))));
         }
         for oid in &missing {
             if !repo.has_object(*oid) {
+                span.record("outcome", "not_served");
+                tartan_telemetry::metrics().record_git_cache_op(
+                    "fetch",
+                    "not_served",
+                    started.elapsed(),
+                );
                 return Err(ObjectNotServed {
                     oid: oid.to_string(),
                 }
                 .into());
             }
         }
+        span.record("outcome", "ok");
+        tartan_telemetry::metrics().record_git_cache_op("fetch", "ok", started.elapsed());
         Ok(true)
     }
 
@@ -338,46 +405,69 @@ impl GitCache {
         hidden: &[String],
         limit: usize,
     ) -> Result<Walk> {
-        let path = self.path(key)?;
-        let lock = repository_lock(&path);
-        let (walk, fetched) = {
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut repo = self.open(&path)?;
-            let new_id = parse_oid(new)?;
-            let mut fetched = self.ensure(&mut repo, url, token, &[new_id])?;
-            // The hidden tips are fetched when they can be; one the host no longer serves hides
-            // nothing, so the walk only lists more.
-            let mut hide = Vec::new();
-            for old in hidden {
-                let old_id = parse_oid(old)?;
-                if old_id.is_null() {
-                    continue;
-                }
-                match self.ensure(&mut repo, url, token, &[old_id]) {
-                    Ok(did_fetch) => {
-                        fetched |= did_fetch;
-                        hide.push(old_id);
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.list_new_objects",
+            key,
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let result = (|| -> Result<Walk> {
+            let path = self.path(key)?;
+            let lock = repository_lock(&path);
+            let (walk, fetched) = {
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut repo = self.open(&path)?;
+                let new_id = parse_oid(new)?;
+                let mut fetched = self.ensure(&mut repo, url, token, &[new_id])?;
+                // The hidden tips are fetched when they can be; one the host no longer serves hides
+                // nothing, so the walk only lists more.
+                let mut hide = Vec::new();
+                for old in hidden {
+                    let old_id = parse_oid(old)?;
+                    if old_id.is_null() {
+                        continue;
                     }
-                    Err(error) if error.downcast_ref::<ObjectNotServed>().is_some() => {}
-                    Err(error) => return Err(error),
+                    match self.ensure(&mut repo, url, token, &[old_id]) {
+                        Ok(did_fetch) => {
+                            fetched |= did_fetch;
+                            hide.push(old_id);
+                        }
+                        Err(error) if error.downcast_ref::<ObjectNotServed>().is_some() => {}
+                        Err(error) => return Err(error),
+                    }
                 }
+                (list(&repo, new_id, &hide, limit)?, fetched)
+            };
+            if fetched {
+                self.maybe_prune(&path);
             }
-            (list(&repo, new_id, &hide, limit)?, fetched)
-        };
-        if fetched {
-            self.maybe_prune(&path);
-        }
-        Ok(walk)
+            Ok(walk)
+        })();
+        finish_op("list_new_objects", started, &span, result)
     }
 
     /// Reads `oids` (each a listed commit or tag) from the cache repository for `key`, checking
     /// each against its id. Blocking: call it from a blocking task.
     pub fn read_objects(&self, key: &str, oids: &[String]) -> Result<Vec<RawObject>> {
-        let path = self.path(key)?;
-        let lock = repository_lock(&path);
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let repo = gix::open(&path).with_context(|| format!("open {}", path.display()))?;
-        read_raw_objects(&repo, oids)
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.read_objects",
+            key,
+            count = oids.len(),
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let result = (|| -> Result<Vec<RawObject>> {
+            let path = self.path(key)?;
+            let lock = repository_lock(&path);
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let repo = gix::open(&path).with_context(|| format!("open {}", path.display()))?;
+            read_raw_objects(&repo, oids)
+        })();
+        finish_op("read_objects", started, &span, result)
     }
 
     /// Reads `oids` from the cache repository for `key`, transparently re-fetching from `url` if
@@ -389,22 +479,34 @@ impl GitCache {
         token: Option<&str>,
         oids: &[String],
     ) -> Result<Vec<RawObject>> {
-        let path = self.path(key)?;
-        let lock = repository_lock(&path);
-        let (objects, fetched) = {
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut repo = self.open(&path)?;
-            let parsed = oids
-                .iter()
-                .map(|oid| parse_oid(oid))
-                .collect::<Result<Vec<_>>>()?;
-            let fetched = self.ensure(&mut repo, url, token, &parsed)?;
-            (read_raw_objects(&repo, oids)?, fetched)
-        };
-        if fetched {
-            self.maybe_prune(&path);
-        }
-        Ok(objects)
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.read_objects_or_fetch",
+            key,
+            count = oids.len(),
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let result = (|| -> Result<Vec<RawObject>> {
+            let path = self.path(key)?;
+            let lock = repository_lock(&path);
+            let (objects, fetched) = {
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut repo = self.open(&path)?;
+                let parsed = oids
+                    .iter()
+                    .map(|oid| parse_oid(oid))
+                    .collect::<Result<Vec<_>>>()?;
+                let fetched = self.ensure(&mut repo, url, token, &parsed)?;
+                (read_raw_objects(&repo, oids)?, fetched)
+            };
+            if fetched {
+                self.maybe_prune(&path);
+            }
+            Ok(objects)
+        })();
+        finish_op("read_objects_or_fetch", started, &span, result)
     }
 
     /// Whether `ancestor` is `head` or one of its ancestors in the repository at `url`.
@@ -417,23 +519,34 @@ impl GitCache {
         ancestor: &str,
         head: &str,
     ) -> Result<bool> {
-        let path = self.path(key)?;
-        let lock = repository_lock(&path);
-        let (result, fetched) = {
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut repo = self.open(&path)?;
-            let (ancestor, head) = (parse_oid(ancestor)?, parse_oid(head)?);
-            let fetched = self.ensure(&mut repo, url, token, &[head])?;
-            if ancestor == head {
-                (true, fetched)
-            } else {
-                (walk_contains(&repo, head, ancestor)?, fetched)
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.is_ancestor",
+            key,
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let result = (|| -> Result<bool> {
+            let path = self.path(key)?;
+            let lock = repository_lock(&path);
+            let (result, fetched) = {
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut repo = self.open(&path)?;
+                let (ancestor, head) = (parse_oid(ancestor)?, parse_oid(head)?);
+                let fetched = self.ensure(&mut repo, url, token, &[head])?;
+                if ancestor == head {
+                    (true, fetched)
+                } else {
+                    (walk_contains(&repo, head, ancestor)?, fetched)
+                }
+            };
+            if fetched {
+                self.maybe_prune(&path);
             }
-        };
-        if fetched {
-            self.maybe_prune(&path);
-        }
-        Ok(result)
+            Ok(result)
+        })();
+        finish_op("is_ancestor", started, &span, result)
     }
 
     /// Searches the files of `commit` in the repository at `url`: paths containing `query`,
@@ -449,19 +562,30 @@ impl GitCache {
         query: &str,
         limits: &SearchLimits,
     ) -> Result<SearchResult> {
-        let path = self.path(key)?;
-        let lock = repository_lock(&path);
-        let (result, fetched) = {
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut repo = self.open(&path)?;
-            let id = parse_oid(commit)?;
-            let fetched = self.ensure(&mut repo, url, token, &[id])?;
-            (search_commit(&repo, id, query, limits)?, fetched)
-        };
-        if fetched {
-            self.maybe_prune(&path);
-        }
-        Ok(result)
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.search",
+            key,
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let result = (|| -> Result<SearchResult> {
+            let path = self.path(key)?;
+            let lock = repository_lock(&path);
+            let (result, fetched) = {
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut repo = self.open(&path)?;
+                let id = parse_oid(commit)?;
+                let fetched = self.ensure(&mut repo, url, token, &[id])?;
+                (search_commit(&repo, id, query, limits)?, fetched)
+            };
+            if fetched {
+                self.maybe_prune(&path);
+            }
+            Ok(result)
+        })();
+        finish_op("search", started, &span, result)
     }
 
     /// The files of `commit` in the repository at `url` whose paths `wanted` picks, with their
@@ -478,40 +602,51 @@ impl GitCache {
         max_files: usize,
         max_bytes: usize,
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        let path = self.path(key)?;
-        let lock = repository_lock(&path);
-        let (result, fetched) = {
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut repo = self.open(&path)?;
-            let id = parse_oid(commit)?;
-            let fetched = self.ensure(&mut repo, url, token, &[id])?;
-            let tree = repo.find_commit(id).map_err(chain)?.tree().map_err(chain)?;
-            let (entries, truncated) = walk_tree_entries(&repo, &tree, MAX_TREE_ENTRIES, true)?;
-            if truncated {
-                bail!("repository tree exceeds {MAX_TREE_ENTRIES} entries");
-            }
-            let mut found = std::collections::BTreeMap::new();
-            let mut bytes = 0_u64;
-            for (file, _mode, oid) in entries {
-                if !wanted(&file) {
-                    continue;
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.files",
+            key,
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let result = (|| -> Result<std::collections::BTreeMap<String, String>> {
+            let path = self.path(key)?;
+            let lock = repository_lock(&path);
+            let (result, fetched) = {
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut repo = self.open(&path)?;
+                let id = parse_oid(commit)?;
+                let fetched = self.ensure(&mut repo, url, token, &[id])?;
+                let tree = repo.find_commit(id).map_err(chain)?.tree().map_err(chain)?;
+                let (entries, truncated) = walk_tree_entries(&repo, &tree, MAX_TREE_ENTRIES, true)?;
+                if truncated {
+                    bail!("repository tree exceeds {MAX_TREE_ENTRIES} entries");
                 }
-                let header = repo.find_header(oid).map_err(chain)?;
-                bytes = bytes.saturating_add(header.size());
-                if found.len() >= max_files || bytes > max_bytes as u64 {
-                    bail!("more than {max_files} files or {max_bytes} bytes");
+                let mut found = std::collections::BTreeMap::new();
+                let mut bytes = 0_u64;
+                for (file, _mode, oid) in entries {
+                    if !wanted(&file) {
+                        continue;
+                    }
+                    let header = repo.find_header(oid).map_err(chain)?;
+                    bytes = bytes.saturating_add(header.size());
+                    if found.len() >= max_files || bytes > max_bytes as u64 {
+                        bail!("more than {max_files} files or {max_bytes} bytes");
+                    }
+                    let blob = repo.find_object(oid).map_err(chain)?;
+                    let text = String::from_utf8(blob.data.clone())
+                        .map_err(|_| anyhow!("{file} is not UTF-8"))?;
+                    found.insert(file, text);
                 }
-                let blob = repo.find_object(oid).map_err(chain)?;
-                let text = String::from_utf8(blob.data.clone())
-                    .map_err(|_| anyhow!("{file} is not UTF-8"))?;
-                found.insert(file, text);
+                (found, fetched)
+            };
+            if fetched {
+                self.maybe_prune(&path);
             }
-            (found, fetched)
-        };
-        if fetched {
-            self.maybe_prune(&path);
-        }
-        Ok(result)
+            Ok(result)
+        })();
+        finish_op("files", started, &span, result)
     }
 
     /// What Jujutsu recorded in each of `commits` in the repository at `url` (its change id,
@@ -524,33 +659,45 @@ impl GitCache {
         token: Option<&str>,
         commits: &[String],
     ) -> Result<HashMap<String, JjCommit>> {
-        let path = self.path(key)?;
-        let lock = repository_lock(&path);
-        let (found, fetched) = {
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut repo = self.open(&path)?;
-            let ids = commits
-                .iter()
-                .map(|oid| parse_oid(oid))
-                .collect::<Result<Vec<_>>>()?;
-            let fetched = self.ensure(&mut repo, url, token, &ids)?;
-            let mut found = HashMap::new();
-            for id in ids {
-                let (kind, bytes) = read_checked(&repo, id)?;
-                if kind != gix::object::Kind::Commit {
-                    continue;
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.jj_commits",
+            key,
+            count = commits.len(),
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let result = (|| -> Result<HashMap<String, JjCommit>> {
+            let path = self.path(key)?;
+            let lock = repository_lock(&path);
+            let (found, fetched) = {
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut repo = self.open(&path)?;
+                let ids = commits
+                    .iter()
+                    .map(|oid| parse_oid(oid))
+                    .collect::<Result<Vec<_>>>()?;
+                let fetched = self.ensure(&mut repo, url, token, &ids)?;
+                let mut found = HashMap::new();
+                for id in ids {
+                    let (kind, bytes) = read_checked(&repo, id)?;
+                    if kind != gix::object::Kind::Commit {
+                        continue;
+                    }
+                    let info = jj::jj_commit(&bytes);
+                    if info != JjCommit::default() {
+                        found.insert(id.to_string(), info);
+                    }
                 }
-                let info = jj::jj_commit(&bytes);
-                if info != JjCommit::default() {
-                    found.insert(id.to_string(), info);
-                }
+                (found, fetched)
+            };
+            if fetched {
+                self.maybe_prune(&path);
             }
-            (found, fetched)
-        };
-        if fetched {
-            self.maybe_prune(&path);
-        }
-        Ok(found)
+            Ok(found)
+        })();
+        finish_op("jj_commits", started, &span, result)
     }
 
     /// The unresolved conflict Jujutsu recorded in `commit` of the repository at `url`, path
@@ -562,19 +709,30 @@ impl GitCache {
         token: Option<&str>,
         commit: &str,
     ) -> Result<Conflicts> {
-        let path = self.path(key)?;
-        let lock = repository_lock(&path);
-        let (result, fetched) = {
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut repo = self.open(&path)?;
-            let id = parse_oid(commit)?;
-            let fetched = self.ensure(&mut repo, url, token, &[id])?;
-            (jj::conflicts_of(&repo, id)?, fetched)
-        };
-        if fetched {
-            self.maybe_prune(&path);
-        }
-        Ok(result)
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.conflicts",
+            key,
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let result = (|| -> Result<Conflicts> {
+            let path = self.path(key)?;
+            let lock = repository_lock(&path);
+            let (result, fetched) = {
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut repo = self.open(&path)?;
+                let id = parse_oid(commit)?;
+                let fetched = self.ensure(&mut repo, url, token, &[id])?;
+                (jj::conflicts_of(&repo, id)?, fetched)
+            };
+            if fetched {
+                self.maybe_prune(&path);
+            }
+            Ok(result)
+        })();
+        finish_op("conflicts", started, &span, result)
     }
 
     /// Serialized, throttled LRU prune: runs at most once per [`PRUNE_MIN_INTERVAL`] (or eagerly
@@ -598,6 +756,14 @@ impl GitCache {
     /// Removes least-recently-used cache repositories, other than `keep`, while the cache is
     /// larger than its bound.
     fn prune_unlocked(&self, keep: &Path) {
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "git_cache.prune",
+            removed = tracing::field::Empty,
+            bytes_freed = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+        );
+        let _entered = span.enter();
         let mut repos = Vec::new();
         collect_repositories(&self.root, &mut repos);
         let mut sized: Vec<(PathBuf, u64, std::time::SystemTime)> = repos
@@ -612,9 +778,15 @@ impl GitCache {
             .collect();
         let mut total: u64 = sized.iter().map(|(_, size, _)| size).sum();
         if total <= self.max_bytes {
+            span.record("removed", 0_u64);
+            span.record("bytes_freed", 0_u64);
+            span.record("outcome", "ok");
+            tartan_telemetry::metrics().record_git_cache_op("prune", "ok", started.elapsed());
             return;
         }
         sized.sort_by_key(|(_, _, used)| *used);
+        let mut removed = 0_u64;
+        let mut bytes_freed = 0_u64;
         for (path, size, _) in sized {
             if total <= self.max_bytes {
                 break;
@@ -632,10 +804,17 @@ impl GitCache {
             }
             if std::fs::remove_dir_all(&path).is_ok() {
                 total = total.saturating_sub(size);
+                removed = removed.saturating_add(1);
+                bytes_freed = bytes_freed.saturating_add(size);
                 drop(_held);
                 remove_repository_lock(&path, &lock);
             }
         }
+        let outcome = if removed > 0 { "evicted" } else { "ok" };
+        span.record("removed", removed);
+        span.record("bytes_freed", bytes_freed);
+        span.record("outcome", outcome);
+        tartan_telemetry::metrics().record_git_cache_op("prune", outcome, started.elapsed());
     }
 }
 

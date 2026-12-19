@@ -278,25 +278,34 @@ impl Identity {
 
 impl Handler<ReadEvents> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
-        read(ctx.sql(), SOURCE, action.after, action.limit).await
+        crate::actors::trace_actor_rpc("identity", ReadEvents::NAME, async move {
+            read(ctx.sql(), SOURCE, action.after, action.limit).await
+        })
+        .await
     }
 }
 
 impl Handler<Flush> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        crate::actors::trace_actor_rpc("identity", Flush::NAME, async move {
+            self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        })
+        .await
     }
 }
 
 impl Handler<Schedules> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Schedules) -> Result<Vec<String>> {
-        Ok(ctx
-            .cron()
-            .list()
-            .await?
-            .into_iter()
-            .map(|job| job.name)
-            .collect())
+        crate::actors::trace_actor_rpc("identity", Schedules::NAME, async move {
+            Ok(ctx
+                .cron()
+                .list()
+                .await?
+                .into_iter()
+                .map(|job| job.name)
+                .collect())
+        })
+        .await
     }
 }
 

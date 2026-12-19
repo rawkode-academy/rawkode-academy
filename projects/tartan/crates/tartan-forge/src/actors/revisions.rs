@@ -86,31 +86,24 @@ impl Repo {
         }
         let ref_name = ref_name.to_owned();
         let seen_at = now_ms();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    for (change, oid) in found {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO change_revisions
-                               (change_id, oid, seq, ref_name, seen_at) VALUES (?, ?, ?, ?, ?)",
-                            Some(vec![
-                                param_text(change),
-                                param_text(oid),
-                                param_integer(seq),
-                                param_text(ref_name.as_str()),
-                                param_integer(seen_at),
-                            ]),
-                        )
-                        .await?;
-                    }
-                    Ok(())
-                },
-                rivetkit::SqliteTransactionOptions {
-                    name: Some("record_revisions"),
-                    timeout: None,
-                },
-            )
-            .await
+        crate::sql::run_tx(ctx.sql(), "record_revisions", move |tx| async move {
+            for (change, oid) in found {
+                tx.execute(
+                    "INSERT OR IGNORE INTO change_revisions
+                       (change_id, oid, seq, ref_name, seen_at) VALUES (?, ?, ?, ?, ?)",
+                    Some(vec![
+                        param_text(change),
+                        param_text(oid),
+                        param_integer(seq),
+                        param_text(ref_name.as_str()),
+                        param_integer(seen_at),
+                    ]),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -120,30 +113,33 @@ impl Handler<ChangeRevisions> for Repo {
         ctx: Ctx<Self>,
         action: ChangeRevisions,
     ) -> Result<Vec<Revision>> {
-        let rows = ctx
-            .sql()
-            .query(
-                "SELECT oid, seq, ref_name, seen_at FROM (
-                   SELECT oid, seq, ref_name, seen_at FROM change_revisions WHERE change_id = ?
-                   ORDER BY seq DESC, seen_at DESC, oid LIMIT ?
-                 ) ORDER BY seq, seen_at, oid",
-                Some(vec![
-                    param_text(action.change_id.as_str()),
-                    param_integer(REVISIONS_MAX),
-                ]),
-            )
-            .await?;
-        rows.rows
-            .iter()
-            .map(|row| {
-                Ok(Revision {
-                    sha: text(row, 0)?,
-                    seq: integer(row, 1)?,
-                    ref_name: text(row, 2)?,
-                    seen_at: integer(row, 3)?,
+        crate::actors::trace_actor_rpc("repo", ChangeRevisions::NAME, async move {
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT oid, seq, ref_name, seen_at FROM (
+                       SELECT oid, seq, ref_name, seen_at FROM change_revisions WHERE change_id = ?
+                       ORDER BY seq DESC, seen_at DESC, oid LIMIT ?
+                     ) ORDER BY seq, seen_at, oid",
+                    Some(vec![
+                        param_text(action.change_id.as_str()),
+                        param_integer(REVISIONS_MAX),
+                    ]),
+                )
+                .await?;
+            rows.rows
+                .iter()
+                .map(|row| {
+                    Ok(Revision {
+                        sha: text(row, 0)?,
+                        seq: integer(row, 1)?,
+                        ref_name: text(row, 2)?,
+                        seen_at: integer(row, 3)?,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
+        .await
     }
 }
 

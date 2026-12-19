@@ -13,7 +13,7 @@ use tartan_identity_api::{People, RecordKey, SignerStanding, status_is_inactive}
 
 use super::{
     CHECK_COLUMNS, CONFIG_BRANCH, STORED_COLUMNS, StoredFailure, Verify, check_row, coverage,
-    options, stored_row,
+    stored_row,
 };
 use crate::actors::repo::Repo;
 use crate::clients::identity_handle;
@@ -132,7 +132,8 @@ impl Action for VerifySchedules {
 
 impl Handler<Verify> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Verify) -> Result<()> {
-        self.verify(&ctx).await
+        crate::actors::trace_actor_rpc("repo", Verify::NAME, async move { self.verify(&ctx).await })
+            .await
     }
 }
 
@@ -142,27 +143,33 @@ impl Handler<VerifySchedules> for Repo {
         ctx: Ctx<Self>,
         _action: VerifySchedules,
     ) -> Result<Vec<(String, i64)>> {
-        Ok(ctx
-            .schedule()
-            .list()
-            .await?
-            .into_iter()
-            .filter(|event| event.action == Verify::NAME)
-            .map(|event| (event.id, event.run_at))
-            .collect())
+        crate::actors::trace_actor_rpc("repo", VerifySchedules::NAME, async move {
+            Ok(ctx
+                .schedule()
+                .list()
+                .await?
+                .into_iter()
+                .filter(|event| event.action == Verify::NAME)
+                .map(|event| (event.id, event.run_at))
+                .collect())
+        })
+        .await
     }
 }
 
 impl Handler<ProofReferenced> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ProofReferenced) -> Result<bool> {
-        let found = ctx
-            .sql()
-            .query(
-                "SELECT 1 FROM object_signatures WHERE proof_sha256 = ? LIMIT 1",
-                Some(vec![param_text(action.sha256.as_str())]),
-            )
-            .await?;
-        Ok(!found.rows.is_empty())
+        crate::actors::trace_actor_rpc("repo", ProofReferenced::NAME, async move {
+            let found = ctx
+                .sql()
+                .query(
+                    "SELECT 1 FROM object_signatures WHERE proof_sha256 = ? LIMIT 1",
+                    Some(vec![param_text(action.sha256.as_str())]),
+                )
+                .await?;
+            Ok(!found.rows.is_empty())
+        })
+        .await
     }
 }
 
@@ -341,7 +348,10 @@ impl Handler<SignatureQuery> for Repo {
         ctx: Ctx<Self>,
         action: SignatureQuery,
     ) -> Result<Option<Value>> {
-        self.signature_view(&ctx, &action.oid).await
+        crate::actors::trace_actor_rpc("repo", SignatureQuery::NAME, async move {
+            self.signature_view(&ctx, &action.oid).await
+        })
+        .await
     }
 }
 
@@ -351,7 +361,10 @@ impl Handler<RefSignatures> for Repo {
         ctx: Ctx<Self>,
         action: RefSignatures,
     ) -> Result<Option<Value>> {
-        self.ref_view(&ctx, &action.ref_name).await
+        crate::actors::trace_actor_rpc("repo", RefSignatures::NAME, async move {
+            self.ref_view(&ctx, &action.ref_name).await
+        })
+        .await
     }
 }
 
@@ -361,24 +374,27 @@ impl Handler<BranchSignatures> for Repo {
         ctx: Ctx<Self>,
         _action: BranchSignatures,
     ) -> Result<Vec<Value>> {
-        let refs = ctx
-            .sql()
-            .query(
-                "SELECT ref_name FROM ref_signing WHERE ref_name LIKE 'refs/heads/%' AND head != ''
-                 UNION
-                 SELECT ref_name FROM signature_checks WHERE ref_name LIKE 'refs/heads/%'
-                 ORDER BY 1",
-                None,
-            )
-            .await?;
-        let mut out = Vec::new();
-        for row in &refs.rows {
-            let ref_name = text(row, 0)?;
-            if let Some(view) = self.ref_view(&ctx, &ref_name).await? {
-                out.push(view);
+        crate::actors::trace_actor_rpc("repo", BranchSignatures::NAME, async move {
+            let refs = ctx
+                .sql()
+                .query(
+                    "SELECT ref_name FROM ref_signing WHERE ref_name LIKE 'refs/heads/%' AND head != ''
+                     UNION
+                     SELECT ref_name FROM signature_checks WHERE ref_name LIKE 'refs/heads/%'
+                     ORDER BY 1",
+                    None,
+                )
+                .await?;
+            let mut out = Vec::new();
+            for row in &refs.rows {
+                let ref_name = text(row, 0)?;
+                if let Some(view) = self.ref_view(&ctx, &ref_name).await? {
+                    out.push(view);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
+        .await
     }
 }
 
@@ -460,91 +476,94 @@ impl Handler<ConfigStatusQuery> for Repo {
         ctx: Ctx<Self>,
         _action: ConfigStatusQuery,
     ) -> Result<ConfigStatus> {
-        let applied = ctx
-            .sql()
-            .query("SELECT sha FROM config_applied WHERE id = 1", None)
-            .await?
-            .rows
-            .first()
-            .map(|r| text(r, 0))
-            .transpose()?;
-        let head = ctx
-            .sql()
-            .query("SELECT sha, applied FROM config_head WHERE id = 1", None)
-            .await?;
-        let mut pending = Value::Null;
-        if let Some(r) = head.rows.first()
-            && integer(r, 1)? == 0
-        {
-            let commit = text(r, 0)?;
-            let mut waiting_on = Value::Null;
-            let mut check = Value::Null;
-            if let Some((seq, _)) = self.head_update(&ctx).await? {
-                let queued = ctx
-                    .sql()
-                    .query(
-                        &format!(
-                            "SELECT {CHECK_COLUMNS} FROM signature_checks WHERE seq = ? AND ref_name = ?"
-                        ),
-                        Some(vec![param_integer(seq), param_text(CONFIG_BRANCH)]),
-                    )
-                    .await?;
-                if let Some(row) = queued.rows.first() {
-                    let row = check_row(row)?;
-                    if coverage(row.rule.as_deref(), CONFIG_BRANCH).is_covered() {
-                        waiting_on = json!("signature_check");
-                        check = json!({
-                            "oid": row.new,
-                            "attempts": row.attempts,
-                            "next_at": row.next_at,
-                            "last_error": row.last_error,
-                        });
-                    }
-                } else {
-                    let judged = ctx
+        crate::actors::trace_actor_rpc("repo", ConfigStatusQuery::NAME, async move {
+            let applied = ctx
+                .sql()
+                .query("SELECT sha FROM config_applied WHERE id = 1", None)
+                .await?
+                .rows
+                .first()
+                .map(|r| text(r, 0))
+                .transpose()?;
+            let head = ctx
+                .sql()
+                .query("SELECT sha, applied FROM config_head WHERE id = 1", None)
+                .await?;
+            let mut pending = Value::Null;
+            if let Some(r) = head.rows.first()
+                && integer(r, 1)? == 0
+            {
+                let commit = text(r, 0)?;
+                let mut waiting_on = Value::Null;
+                let mut check = Value::Null;
+                if let Some((seq, _)) = self.head_update(&ctx).await? {
+                    let queued = ctx
                         .sql()
                         .query(
-                            "SELECT compliant, rule FROM update_signing
-                             WHERE seq = ? AND ref_name = ?",
+                            &format!(
+                                "SELECT {CHECK_COLUMNS} FROM signature_checks WHERE seq = ? AND ref_name = ?"
+                            ),
                             Some(vec![param_integer(seq), param_text(CONFIG_BRANCH)]),
                         )
                         .await?;
-                    if let Some(r) = judged.rows.first()
-                        && integer(r, 0)? == 0
-                        && coverage(optional_text(r, 1)?.as_deref(), CONFIG_BRANCH).is_covered()
-                    {
-                        waiting_on = json!("signing_violation");
+                    if let Some(row) = queued.rows.first() {
+                        let row = check_row(row)?;
+                        if coverage(row.rule.as_deref(), CONFIG_BRANCH).is_covered() {
+                            waiting_on = json!("signature_check");
+                            check = json!({
+                                "oid": row.new,
+                                "attempts": row.attempts,
+                                "next_at": row.next_at,
+                                "last_error": row.last_error,
+                            });
+                        }
+                    } else {
+                        let judged = ctx
+                            .sql()
+                            .query(
+                                "SELECT compliant, rule FROM update_signing
+                                 WHERE seq = ? AND ref_name = ?",
+                                Some(vec![param_integer(seq), param_text(CONFIG_BRANCH)]),
+                            )
+                            .await?;
+                        if let Some(r) = judged.rows.first()
+                            && integer(r, 0)? == 0
+                            && coverage(optional_text(r, 1)?.as_deref(), CONFIG_BRANCH).is_covered()
+                        {
+                            waiting_on = json!("signing_violation");
+                        }
                     }
                 }
+                if waiting_on.is_null() {
+                    waiting_on = json!("evaluation");
+                }
+                // `waiting_on` is the word of design D15; `check` details a signature check.
+                pending = json!({ "commit": commit, "waiting_on": waiting_on, "check": check });
             }
-            if waiting_on.is_null() {
-                waiting_on = json!("evaluation");
-            }
-            // `waiting_on` is the word of design D15; `check` details a signature check.
-            pending = json!({ "commit": commit, "waiting_on": waiting_on, "check": check });
-        }
-        let rule = ctx
-            .sql()
-            .query(
-                "SELECT rule, config_commit FROM signing_rule WHERE id = 1",
-                None,
-            )
-            .await?;
-        let (rule, config_commit) = match rule.rows.first() {
-            Some(r) => (
-                serde_json::from_str::<Value>(&text(r, 0)?).unwrap_or(Value::Null),
-                Value::String(text(r, 1)?),
-            ),
-            None => (Value::Null, Value::Null),
-        };
-        let projects = crate::actors::projects::status(&ctx, applied.as_deref()).await?;
-        Ok(json!({
-            "projects": projects,
-            "applied": applied.map(|commit| json!({ "commit": commit })),
-            "pending": pending,
-            "rule": rule,
-            "config_commit": config_commit,
-        }))
+            let rule = ctx
+                .sql()
+                .query(
+                    "SELECT rule, config_commit FROM signing_rule WHERE id = 1",
+                    None,
+                )
+                .await?;
+            let (rule, config_commit) = match rule.rows.first() {
+                Some(r) => (
+                    serde_json::from_str::<Value>(&text(r, 0)?).unwrap_or(Value::Null),
+                    Value::String(text(r, 1)?),
+                ),
+                None => (Value::Null, Value::Null),
+            };
+            let projects = crate::actors::projects::status(&ctx, applied.as_deref()).await?;
+            Ok(json!({
+                "projects": projects,
+                "applied": applied.map(|commit| json!({ "commit": commit })),
+                "pending": pending,
+                "rule": rule,
+                "config_commit": config_commit,
+            }))
+        })
+        .await
     }
 }
 
@@ -578,161 +597,157 @@ impl Handler<RecheckSignature> for Repo {
         ctx: Ctx<Self>,
         action: RecheckSignature,
     ) -> Result<RecheckOutcome> {
-        let refused = || {
-            if action.signer.is_some() {
-                RecheckOutcome::NotFound
-            } else {
-                RecheckOutcome::Conflict
-            }
-        };
-        let start = BTreeSet::from([action.oid.clone()]);
-        let mut updates = updates_listing(&ctx, &start).await?;
-        if updates.is_empty() {
-            return Ok(refused());
-        }
-        if let Some(signer) = &action.signer {
-            let stored = ctx
-                .sql()
-                .query(
-                    "SELECT did FROM object_signatures WHERE oid = ? AND status = 'unverifiable'",
-                    Some(vec![param_text(action.oid.as_str())]),
-                )
-                .await?;
-            let did = stored
-                .rows
-                .first()
-                .map(|r| optional_text(r, 0))
-                .transpose()?
-                .flatten();
-            if did.as_deref() != Some(signer.as_str()) {
-                return Ok(RecheckOutcome::NotFound);
-            }
-        }
-        // Frontier BFS closure over `update_objects`: each update and each object is queried at
-        // most once, avoiding quadratic re-scanning of previously visited nodes.
-        let mut objects: BTreeSet<String> = BTreeSet::new();
-        let mut pending_updates: Vec<(i64, String)> = updates.iter().cloned().collect();
-        while !pending_updates.is_empty() {
-            let mut new_objects: BTreeSet<String> = BTreeSet::new();
-            let batch = std::mem::take(&mut pending_updates);
-            for chunk in batch.chunks(200) {
-                let tuple_marks = (0..chunk.len())
-                    .map(|_| "(?, ?)")
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let mut params = Vec::with_capacity(chunk.len() * 2);
-                for (seq, ref_name) in chunk {
-                    params.push(param_integer(*seq));
-                    params.push(param_text(ref_name.as_str()));
+        crate::actors::trace_actor_rpc("repo", RecheckSignature::NAME, async move {
+            let refused = || {
+                if action.signer.is_some() {
+                    RecheckOutcome::NotFound
+                } else {
+                    RecheckOutcome::Conflict
                 }
-                let listed = ctx
+            };
+            let start = BTreeSet::from([action.oid.clone()]);
+            let mut updates = updates_listing(&ctx, &start).await?;
+            if updates.is_empty() {
+                return Ok(refused());
+            }
+            if let Some(signer) = &action.signer {
+                let stored = ctx
                     .sql()
                     .query(
-                        &format!(
-                            "SELECT oid FROM update_objects
-                             WHERE (seq, ref_name) IN (VALUES {tuple_marks})"
-                        ),
-                        Some(params),
+                        "SELECT did FROM object_signatures WHERE oid = ? AND status = 'unverifiable'",
+                        Some(vec![param_text(action.oid.as_str())]),
                     )
                     .await?;
-                for row in &listed.rows {
-                    let oid = text(row, 0)?;
-                    if objects.insert(oid.clone()) {
-                        new_objects.insert(oid);
-                    }
+                let did = stored
+                    .rows
+                    .first()
+                    .map(|r| optional_text(r, 0))
+                    .transpose()?
+                    .flatten();
+                if did.as_deref() != Some(signer.as_str()) {
+                    return Ok(RecheckOutcome::NotFound);
                 }
             }
-            if !new_objects.is_empty() {
-                for update in updates_listing(&ctx, &new_objects).await? {
-                    if updates.insert(update.clone()) {
-                        pending_updates.push(update);
+            // Frontier BFS closure over `update_objects`: each update and each object is queried at
+            // most once, avoiding quadratic re-scanning of previously visited nodes.
+            let mut objects: BTreeSet<String> = BTreeSet::new();
+            let mut pending_updates: Vec<(i64, String)> = updates.iter().cloned().collect();
+            while !pending_updates.is_empty() {
+                let mut new_objects: BTreeSet<String> = BTreeSet::new();
+                let batch = std::mem::take(&mut pending_updates);
+                for chunk in batch.chunks(200) {
+                    let tuple_marks = (0..chunk.len())
+                        .map(|_| "(?, ?)")
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut params = Vec::with_capacity(chunk.len() * 2);
+                    for (seq, ref_name) in chunk {
+                        params.push(param_integer(*seq));
+                        params.push(param_text(ref_name.as_str()));
                     }
-                }
-            }
-        }
-        let head = self.head_update(&ctx).await?;
-        let now = now_ms();
-        let count = updates.len();
-        let (updates_tx, objects_tx) = (updates.clone(), objects.clone());
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    for oid in &objects_tx {
-                        tx.execute(
-                            "DELETE FROM object_signatures WHERE oid = ? AND status = 'unverifiable'",
-                            Some(vec![param_text(oid.as_str())]),
+                    let listed = ctx
+                        .sql()
+                        .query(
+                            &format!(
+                                "SELECT oid FROM update_objects
+                                 WHERE (seq, ref_name) IN (VALUES {tuple_marks})"
+                            ),
+                            Some(params),
                         )
                         .await?;
-                    }
-                    for (seq, ref_name) in &updates_tx {
-                        let judged = tx
-                            .execute(
-                                "SELECT old, new, rule, compliant FROM update_signing
-                                 WHERE seq = ? AND ref_name = ?",
-                                Some(vec![param_integer(*seq), param_text(ref_name.as_str())]),
-                            )
-                            .await?;
-                        let Some(r) = judged.rows.first() else {
-                            continue;
-                        };
-                        let (old, new, rule, compliant) = (
-                            optional_text(r, 0)?,
-                            text(r, 1)?,
-                            optional_text(r, 2)?,
-                            integer(r, 3)? == 1,
-                        );
-                        // A row still queued for this update (a re-check of a re-check) is
-                        // replaced with the next generation, so an attempt working the old
-                        // one writes nothing over it.
-                        let generation = tx
-                            .execute(
-                                "SELECT generation FROM signature_checks
-                                 WHERE seq = ? AND ref_name = ?",
-                                Some(vec![
-                                    param_integer(*seq),
-                                    param_text(ref_name.as_str()),
-                                ]),
-                            )
-                            .await?
-                            .rows
-                            .first()
-                            .map(|r| integer(r, 0))
-                            .transpose()?
-                            .map_or(0, |generation| generation + 1);
-                        tx.execute(
-                            "INSERT OR REPLACE INTO signature_checks
-                               (seq, ref_name, old, new, rule, attempts, next_at, fetched_dids,
-                                generation)
-                             VALUES (?, ?, ?, ?, ?, 0, ?, '[]', ?)",
-                            Some(vec![
-                                param_integer(*seq),
-                                param_text(ref_name.as_str()),
-                                old.map_or(BindParam::Null, param_text),
-                                param_text(new.as_str()),
-                                rule.clone().map_or(BindParam::Null, param_text),
-                                param_integer(now),
-                                param_integer(generation),
-                            ]),
-                        )
-                        .await?;
-                        let is_head = head.as_ref() == Some(&(*seq, ref_name.clone()));
-                        if is_head
-                            && !compliant
-                            && coverage(rule.as_deref(), CONFIG_BRANCH).is_covered()
-                        {
-                            tx.execute("UPDATE config_head SET applied = 0 WHERE id = 1", None)
-                                .await?;
+                    for row in &listed.rows {
+                        let oid = text(row, 0)?;
+                        if objects.insert(oid.clone()) {
+                            new_objects.insert(oid);
                         }
                     }
-                    Ok(())
-                },
-                options("recheck_signature"),
-            )
+                }
+                if !new_objects.is_empty() {
+                    for update in updates_listing(&ctx, &new_objects).await? {
+                        if updates.insert(update.clone()) {
+                            pending_updates.push(update);
+                        }
+                    }
+                }
+            }
+            let head = self.head_update(&ctx).await?;
+            let now = now_ms();
+            let count = updates.len();
+            let (updates_tx, objects_tx) = (updates.clone(), objects.clone());
+            crate::sql::run_tx(ctx.sql(), "recheck_signature", move |tx| async move {
+                for oid in &objects_tx {
+                    tx.execute(
+                        "DELETE FROM object_signatures WHERE oid = ? AND status = 'unverifiable'",
+                        Some(vec![param_text(oid.as_str())]),
+                    )
+                    .await?;
+                }
+                for (seq, ref_name) in &updates_tx {
+                    let judged = tx
+                        .execute(
+                            "SELECT old, new, rule, compliant FROM update_signing
+                             WHERE seq = ? AND ref_name = ?",
+                            Some(vec![param_integer(*seq), param_text(ref_name.as_str())]),
+                        )
+                        .await?;
+                    let Some(r) = judged.rows.first() else {
+                        continue;
+                    };
+                    let (old, new, rule, compliant) = (
+                        optional_text(r, 0)?,
+                        text(r, 1)?,
+                        optional_text(r, 2)?,
+                        integer(r, 3)? == 1,
+                    );
+                    // A row still queued for this update (a re-check of a re-check) is
+                    // replaced with the next generation, so an attempt working the old
+                    // one writes nothing over it.
+                    let generation = tx
+                        .execute(
+                            "SELECT generation FROM signature_checks
+                             WHERE seq = ? AND ref_name = ?",
+                            Some(vec![param_integer(*seq), param_text(ref_name.as_str())]),
+                        )
+                        .await?
+                        .rows
+                        .first()
+                        .map(|r| integer(r, 0))
+                        .transpose()?
+                        .map_or(0, |generation| generation + 1);
+                    tx.execute(
+                        "INSERT OR REPLACE INTO signature_checks
+                           (seq, ref_name, old, new, rule, attempts, next_at, fetched_dids,
+                            generation)
+                         VALUES (?, ?, ?, ?, ?, 0, ?, '[]', ?)",
+                        Some(vec![
+                            param_integer(*seq),
+                            param_text(ref_name.as_str()),
+                            old.map_or(BindParam::Null, param_text),
+                            param_text(new.as_str()),
+                            rule.clone().map_or(BindParam::Null, param_text),
+                            param_integer(now),
+                            param_integer(generation),
+                        ]),
+                    )
+                    .await?;
+                    let is_head = head.as_ref() == Some(&(*seq, ref_name.clone()));
+                    if is_head
+                        && !compliant
+                        && coverage(rule.as_deref(), CONFIG_BRANCH).is_covered()
+                    {
+                        tx.execute("UPDATE config_head SET applied = 0 WHERE id = 1", None)
+                            .await?;
+                    }
+                }
+                Ok(())
+            })
             .await?;
-        self.ensure_verify_at(&ctx, now).await?;
-        tracing::info!(repo = %self.id, oid = %action.oid, updates = count,
-            "unverifiable signature re-queued");
-        Ok(RecheckOutcome::Requeued { updates: count })
+            self.ensure_verify_at(&ctx, now).await?;
+            tracing::info!(repo = %self.id, oid = %action.oid, updates = count,
+                "unverifiable signature re-queued");
+            Ok(RecheckOutcome::Requeued { updates: count })
+        })
+        .await
     }
 }
 

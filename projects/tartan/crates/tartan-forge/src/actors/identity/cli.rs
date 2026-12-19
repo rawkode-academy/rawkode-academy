@@ -37,55 +37,54 @@ impl Handler<IssueCliCode> for Identity {
         ctx: Ctx<Self>,
         action: IssueCliCode,
     ) -> Result<Result<String, CliRefusal>> {
-        require_account(&action.account)?;
-        if action.challenge.len() != 43 || !is_base64url(&action.challenge) {
-            return Ok(Err(invalid(
-                "the challenge is a base64url SHA-256: 43 characters",
-            )));
-        }
-        if !is_display_text(&action.device, MAX_DEVICE_CHARS) {
-            return Ok(Err(invalid(
-                "the device name is 1 to 64 printable characters",
-            )));
-        }
-        let now = now_ms();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let live = tx
-                        .execute(
-                            "SELECT COUNT(*) FROM cli_codes WHERE account = ? AND expires_at > ?",
-                            Some(vec![param_text(action.account.as_str()), param_integer(now)]),
-                        )
-                        .await?;
-                    let count = live.rows.first().map_or(Ok(0), |row| integer(row, 0))?;
-                    if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_CLI_CODES_PER_DID {
-                        return Ok(Err(CliRefusal::TooMany));
-                    }
-                    let code = random_secret()?;
-                    tx.execute(
-                        "INSERT INTO cli_codes
-                         (code_sha256, account, challenge, device, client_ip, created_at, expires_at)
-                         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        crate::actors::trace_actor_rpc("identity", IssueCliCode::NAME, async move {
+            require_account(&action.account)?;
+            if action.challenge.len() != 43 || !is_base64url(&action.challenge) {
+                return Ok(Err(invalid(
+                    "the challenge is a base64url SHA-256: 43 characters",
+                )));
+            }
+            if !is_display_text(&action.device, MAX_DEVICE_CHARS) {
+                return Ok(Err(invalid(
+                    "the device name is 1 to 64 printable characters",
+                )));
+            }
+            let now = now_ms();
+            crate::sql::run_tx(ctx.sql(), "issue_cli_code", move |tx| async move {
+                let live = tx
+                    .execute(
+                        "SELECT COUNT(*) FROM cli_codes WHERE account = ? AND expires_at > ?",
                         Some(vec![
-                            param_blob(sha256(&code)),
                             param_text(action.account.as_str()),
-                            param_text(action.challenge.as_str()),
-                            param_text(action.device.as_str()),
-                            param_text(action.client_ip.as_str()),
                             param_integer(now),
-                            param_integer(now + CODE_LIFETIME_MS),
                         ]),
                     )
                     .await?;
-                    Ok(Ok(code))
-                },
-                SqliteTransactionOptions {
-                    name: Some("issue_cli_code"),
-                    timeout: None,
-                },
-            )
+                let count = live.rows.first().map_or(Ok(0), |row| integer(row, 0))?;
+                if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_CLI_CODES_PER_DID {
+                    return Ok(Err(CliRefusal::TooMany));
+                }
+                let code = random_secret()?;
+                tx.execute(
+                    "INSERT INTO cli_codes
+                     (code_sha256, account, challenge, device, client_ip, created_at, expires_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    Some(vec![
+                        param_blob(sha256(&code)),
+                        param_text(action.account.as_str()),
+                        param_text(action.challenge.as_str()),
+                        param_text(action.device.as_str()),
+                        param_text(action.client_ip.as_str()),
+                        param_integer(now),
+                        param_integer(now + CODE_LIFETIME_MS),
+                    ]),
+                )
+                .await?;
+                Ok(Ok(code))
+            })
             .await
+        })
+        .await
     }
 }
 
@@ -95,31 +94,41 @@ impl Handler<RedeemCliCode> for Identity {
         ctx: Ctx<Self>,
         action: RedeemCliCode,
     ) -> Result<Result<NewSession, CliRefusal>> {
-        let now = now_ms();
-        // Atomic single transaction: the code is always consumed on lookup (returning `Ok(Err)`
-        // commits the DELETE even on wrong verifier) and session creation commits in the same
-        // transaction so a crash or SQL failure cannot drop the code without issuing the session.
-        crate::sql::run_tx(ctx.sql(), "redeem_cli_code", move |tx| async move {
-            let taken = tx
-                .execute(
-                    "DELETE FROM cli_codes WHERE code_sha256 = ?
-                     RETURNING account, challenge, device, expires_at",
-                    Some(vec![param_blob(sha256(&action.code))]),
-                )
-                .await?;
-            let Some(row) = taken.rows.first() else {
-                return Ok(Err(CliRefusal::Refused));
+        crate::actors::trace_actor_rpc("identity", RedeemCliCode::NAME, async move {
+            let now = now_ms();
+            // Atomic single transaction: the code is always consumed on lookup (returning `Ok(Err)`
+            // commits the DELETE even on wrong verifier) and session creation commits in the same
+            // transaction so a crash or SQL failure cannot drop the code without issuing the session.
+            let result = crate::sql::run_tx(ctx.sql(), "redeem_cli_code", move |tx| async move {
+                let taken = tx
+                    .execute(
+                        "DELETE FROM cli_codes WHERE code_sha256 = ?
+                         RETURNING account, challenge, device, expires_at",
+                        Some(vec![param_blob(sha256(&action.code))]),
+                    )
+                    .await?;
+                let Some(row) = taken.rows.first() else {
+                    return Ok(Err(CliRefusal::Refused));
+                };
+                let (account, challenge, device) = (text(row, 0)?, text(row, 1)?, text(row, 2)?);
+                if integer(row, 3)? <= now
+                    || !is_verifier(&action.verifier)
+                    || !constant_time_eq(s256(&action.verifier).as_bytes(), challenge.as_bytes())
+                {
+                    return Ok(Err(CliRefusal::Refused));
+                }
+                let session =
+                    insert_session(&tx, &account, SessionKind::Cli, Some(device), now).await?;
+                Ok(Ok(session))
+            })
+            .await;
+            let outcome = match &result {
+                Ok(Ok(_)) => "ok",
+                Ok(Err(_)) => "denied",
+                Err(_) => "error",
             };
-            let (account, challenge, device) = (text(row, 0)?, text(row, 1)?, text(row, 2)?);
-            if integer(row, 3)? <= now
-                || !is_verifier(&action.verifier)
-                || !constant_time_eq(s256(&action.verifier).as_bytes(), challenge.as_bytes())
-            {
-                return Ok(Err(CliRefusal::Refused));
-            }
-            let session =
-                insert_session(&tx, &account, SessionKind::Cli, Some(device), now).await?;
-            Ok(Ok(session))
+            tartan_telemetry::metrics().record_identity_auth("cli_code", outcome);
+            result
         })
         .await
     }

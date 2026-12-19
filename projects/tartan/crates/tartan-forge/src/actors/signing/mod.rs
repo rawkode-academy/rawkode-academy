@@ -378,13 +378,6 @@ struct Unfinished {
     deferred: HashSet<String>,
 }
 
-fn options(name: &'static str) -> SqliteTransactionOptions<'static> {
-    SqliteTransactionOptions {
-        name: Some(name),
-        timeout: None,
-    }
-}
-
 impl Repo {
     /// Makes sure a `verify` schedule is pending at or before `at` (clock milliseconds),
     /// registering one only when none is pending or the pending one is later (design D8, *One
@@ -603,6 +596,11 @@ impl Repo {
     }
 
     /// One attempt at one queued row (design D8, *Bounded attempts*).
+    #[tracing::instrument(
+        name = "signing.attempt",
+        skip_all,
+        fields(repo = %self.id, seq = row.seq, ref_name = %row.ref_name, attempts = row.attempts)
+    )]
     async fn attempt(
         self: &Arc<Self>,
         ctx: &Ctx<Self>,
@@ -981,46 +979,42 @@ impl Repo {
         let (seq, ref_name, generation) = (row.seq, row.ref_name.clone(), row.generation);
         let listed = listed.to_vec();
         let tip_not_commit = tip_not_commit.map(str::to_owned);
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    tx.execute(
-                        "DELETE FROM check_objects WHERE seq = ? AND ref_name = ?",
-                        Some(vec![param_integer(seq), param_text(ref_name.as_str())]),
-                    )
-                    .await?;
-                    for (position, (oid, kind)) in listed.iter().enumerate() {
-                        tx.execute(
-                            "INSERT INTO check_objects (seq, ref_name, position, oid, kind)
-                             VALUES (?, ?, ?, ?, ?)",
-                            Some(vec![
-                                param_integer(seq),
-                                param_text(ref_name.as_str()),
-                                param_integer(i64::try_from(position)?),
-                                param_text(oid.as_str()),
-                                param_text(kind.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    }
-                    tx.execute(
-                        "UPDATE signature_checks SET walked = 1, truncated = ?, tip_not_commit = ?,
-                           host_failed_at = NULL
-                         WHERE seq = ? AND ref_name = ? AND generation = ?",
-                        Some(vec![
-                            param_integer(i64::from(truncated)),
-                            param_optional_text(tip_not_commit),
-                            param_integer(seq),
-                            param_text(ref_name.as_str()),
-                            param_integer(generation),
-                        ]),
-                    )
-                    .await?;
-                    Ok(())
-                },
-                options("save_listing"),
+        crate::sql::run_tx(ctx.sql(), "save_listing", move |tx| async move {
+            tx.execute(
+                "DELETE FROM check_objects WHERE seq = ? AND ref_name = ?",
+                Some(vec![param_integer(seq), param_text(ref_name.as_str())]),
             )
-            .await
+            .await?;
+            for (position, (oid, kind)) in listed.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO check_objects (seq, ref_name, position, oid, kind)
+                     VALUES (?, ?, ?, ?, ?)",
+                    Some(vec![
+                        param_integer(seq),
+                        param_text(ref_name.as_str()),
+                        param_integer(i64::try_from(position)?),
+                        param_text(oid.as_str()),
+                        param_text(kind.as_str()),
+                    ]),
+                )
+                .await?;
+            }
+            tx.execute(
+                "UPDATE signature_checks SET walked = 1, truncated = ?, tip_not_commit = ?,
+                   host_failed_at = NULL
+                 WHERE seq = ? AND ref_name = ? AND generation = ?",
+                Some(vec![
+                    param_integer(i64::from(truncated)),
+                    param_optional_text(tip_not_commit),
+                    param_integer(seq),
+                    param_text(ref_name.as_str()),
+                    param_integer(generation),
+                ]),
+            )
+            .await?;
+            Ok(())
+        })
+        .await
     }
 
     /// The listing an earlier walk of `row` saved, or the tip alone when no walk succeeded.
@@ -1101,17 +1095,13 @@ impl Repo {
         }
         let now = now_ms();
         let rows = results.clone();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    for result in rows {
-                        insert_result(&tx, &result, now).await?;
-                    }
-                    Ok(())
-                },
-                options("store_signature_results"),
-            )
-            .await?;
+        crate::sql::run_tx(ctx.sql(), "store_signature_results", move |tx| async move {
+            for result in rows {
+                insert_result(&tx, &result, now).await?;
+            }
+            Ok(())
+        })
+        .await?;
         self.record_verified(ctx, results.iter().filter(|r| r.status == Status::Verified))
             .await;
         Ok(())
@@ -1214,6 +1204,19 @@ impl Repo {
 
     /// Judges a row's update and removes it from the queue (design D8 step 6, D11
     /// *Compliance*), then hands a resolved head update to reconciliation.
+    #[tracing::instrument(
+        name = "signing.verdict",
+        skip_all,
+        fields(
+            repo = %self.id,
+            seq = row.seq,
+            ref_name = %row.ref_name,
+            gave_up,
+            compliant = tracing::field::Empty,
+            covered = tracing::field::Empty,
+            violations = tracing::field::Empty,
+        )
+    )]
     async fn resolve(
         self: &Arc<Self>,
         ctx: &Ctx<Self>,
@@ -1374,16 +1377,17 @@ impl Repo {
         }
         let compliant = problem.is_none();
         let covered = cover.is_covered();
+        let current_span = tracing::Span::current();
+        current_span.record("compliant", compliant);
+        current_span.record("covered", covered);
+        current_span.record("violations", violations.len() as u64);
 
         let source = self.source();
         let row_for_tx = row.clone();
         let problem_for_tx = problem.clone();
         let violations_text = Value::Array(violations.clone()).to_string();
-        let judged_now = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let row = row_for_tx;
+        let judged_now = crate::sql::run_tx(ctx.sql(), "judge_update", move |tx| async move {
+            let row = row_for_tx;
                     // A re-check that replaced the row while this attempt ran wins: the
                     // replacement is worked later, and this attempt writes nothing.
                     let current = tx
@@ -1493,10 +1497,8 @@ impl Repo {
                         .await?;
                     }
                     Ok(true)
-                },
-                options("judge_update"),
-            )
-            .await?;
+                })
+                .await?;
         if !judged_now {
             tracing::info!(repo = %self.id, seq = row.seq, ref_name = %row.ref_name,
                 "a re-check replaced the update while it was checked; its new check decides");

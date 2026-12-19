@@ -102,56 +102,49 @@ impl Identity {
         parse_did(did)?;
         let now = now_ms();
         let did = did.to_owned();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let existing = tx
-                        .execute(
-                            "SELECT known_as, status_checked_at FROM people WHERE did = ?",
-                            Some(vec![param_text(did.as_str())]),
-                        )
-                        .await?;
-                    let (mut known_as, never_checked) = match existing.rows.first() {
-                        Some(row) => (
-                            decode_known_as(&text(row, 0)?),
-                            optional_integer(row, 1)?.is_none(),
-                        ),
-                        None => (Vec::new(), true),
-                    };
-                    if known_as.contains(&because) {
-                        return Ok((true, never_checked));
-                    }
-                    if because == KnownAs::Signer {
-                        let signers = tx
-                            .execute(
-                                "SELECT COUNT(*) FROM people WHERE known_as LIKE '%\"signer\"%'",
-                                None,
-                            )
-                            .await?;
-                        let count = signers.rows.first().map_or(Ok(0), |row| integer(row, 0))?;
-                        if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_SIGNERS {
-                            tracing::warn!(%did, "the forge-wide signer cap is reached; not watching");
-                            return Ok((false, false));
-                        }
-                    }
-                    known_as.push(because);
-                    ensure_person(&tx, &did, now).await?;
-                    tx.execute(
-                        "UPDATE people SET known_as = ? WHERE did = ?",
-                        Some(vec![
-                            param_text(encode_known_as(&known_as)),
-                            param_text(did.as_str()),
-                        ]),
+        crate::sql::run_tx(ctx.sql(), "know_did", move |tx| async move {
+            let existing = tx
+                .execute(
+                    "SELECT known_as, status_checked_at FROM people WHERE did = ?",
+                    Some(vec![param_text(did.as_str())]),
+                )
+                .await?;
+            let (mut known_as, never_checked) = match existing.rows.first() {
+                Some(row) => (
+                    decode_known_as(&text(row, 0)?),
+                    optional_integer(row, 1)?.is_none(),
+                ),
+                None => (Vec::new(), true),
+            };
+            if known_as.contains(&because) {
+                return Ok((true, never_checked));
+            }
+            if because == KnownAs::Signer {
+                let signers = tx
+                    .execute(
+                        "SELECT COUNT(*) FROM people WHERE known_as LIKE '%\"signer\"%'",
+                        None,
                     )
                     .await?;
-                    Ok((true, never_checked))
-                },
-                SqliteTransactionOptions {
-                    name: Some("know_did"),
-                    timeout: None,
-                },
+                let count = signers.rows.first().map_or(Ok(0), |row| integer(row, 0))?;
+                if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_SIGNERS {
+                    tracing::warn!(%did, "the forge-wide signer cap is reached; not watching");
+                    return Ok((false, false));
+                }
+            }
+            known_as.push(because);
+            ensure_person(&tx, &did, now).await?;
+            tx.execute(
+                "UPDATE people SET known_as = ? WHERE did = ?",
+                Some(vec![
+                    param_text(encode_known_as(&known_as)),
+                    param_text(did.as_str()),
+                ]),
             )
-            .await
+            .await?;
+            Ok((true, never_checked))
+        })
+        .await
     }
 
     /// Re-learns `did`'s identity, handle and account status (design D9, D10 *Account
@@ -161,7 +154,7 @@ impl Identity {
         let resolver = services()?.resolver.clone();
         // Identity work runs in its own task, so a panic on hostile input is a failed fetch
         // (which keeps the previous status) rather than a crashed action.
-        let learned = match tokio::spawn(learn(resolver, parsed)).await {
+        let learned = match tartan_telemetry::spawn_instrumented(learn(resolver, parsed)).await {
             Ok(learned) => learned,
             Err(error) => {
                 tracing::warn!(%did, %error, "the identity refresh failed");
@@ -183,85 +176,78 @@ impl Identity {
         let stored = (pds.clone(), key.clone());
         let learned_handle = learned.handle.clone();
         let learned_status = learned.status.clone();
-        let (status, handle, evidence_changed, recorded) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    ensure_person(&tx, &did_owned, now).await?;
-                    let current = tx
-                        .execute(
-                            "SELECT status, handle, pds, atproto_key FROM people WHERE did = ?",
-                            Some(vec![param_text(did_owned.as_str())]),
-                        )
-                        .await?;
-                    let row = current
-                        .rows
-                        .first()
-                        .ok_or_else(|| anyhow::anyhow!("the person row is missing"))?;
-                    let previous_status = text(row, 0)?;
-                    let previous_handle = optional_text(row, 1)?;
-                    let previous_evidence = (optional_text(row, 2)?, optional_text(row, 3)?);
-                    let mut recorded = false;
+        let (status, handle, evidence_changed, recorded) =
+            crate::sql::run_tx(ctx.sql(), "refresh_identity", move |tx| async move {
+                ensure_person(&tx, &did_owned, now).await?;
+                let current = tx
+                    .execute(
+                        "SELECT status, handle, pds, atproto_key FROM people WHERE did = ?",
+                        Some(vec![param_text(did_owned.as_str())]),
+                    )
+                    .await?;
+                let row = current
+                    .rows
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("the person row is missing"))?;
+                let previous_status = text(row, 0)?;
+                let previous_handle = optional_text(row, 1)?;
+                let previous_evidence = (optional_text(row, 2)?, optional_text(row, 3)?);
+                let mut recorded = false;
 
-                    let mut evidence_changed = false;
-                    if resolved {
-                        evidence_changed = previous_evidence != stored;
-                        tx.execute(
-                            "UPDATE people SET pds = ?, atproto_key = ? WHERE did = ?",
-                            Some(vec![
-                                param_optional_text(stored.0),
-                                param_optional_text(stored.1),
-                                param_text(did_owned.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    }
-
-                    let mut handle = previous_handle.clone();
-                    if let Some(new) = learned_handle {
-                        tx.execute(
-                            "UPDATE people SET handle = ?, handle_checked_at = ? WHERE did = ?",
-                            Some(vec![
-                                param_text(new.as_str()),
-                                param_integer(now),
-                                param_text(did_owned.as_str()),
-                            ]),
-                        )
-                        .await?;
-                        if let Some(old) = &previous_handle
-                            && *old != new
-                        {
-                            let data = json!({ "did": did_owned, "old": old, "new": new });
-                            append(&tx, SOURCE, "person.handle.changed", data).await?;
-                            recorded = true;
-                        }
-                        handle = Some(new);
-                    }
-
-                    let Some(status) = learned_status else {
-                        return Ok((previous_status, handle, evidence_changed, recorded));
-                    };
+                let mut evidence_changed = false;
+                if resolved {
+                    evidence_changed = previous_evidence != stored;
                     tx.execute(
-                        "UPDATE people SET status = ?, status_checked_at = ? WHERE did = ?",
+                        "UPDATE people SET pds = ?, atproto_key = ? WHERE did = ?",
                         Some(vec![
-                            param_text(status.as_str()),
+                            param_optional_text(stored.0),
+                            param_optional_text(stored.1),
+                            param_text(did_owned.as_str()),
+                        ]),
+                    )
+                    .await?;
+                }
+
+                let mut handle = previous_handle.clone();
+                if let Some(new) = learned_handle {
+                    tx.execute(
+                        "UPDATE people SET handle = ?, handle_checked_at = ? WHERE did = ?",
+                        Some(vec![
+                            param_text(new.as_str()),
                             param_integer(now),
                             param_text(did_owned.as_str()),
                         ]),
                     )
                     .await?;
-                    if status != previous_status {
-                        let data = json!({ "did": did_owned, "status": status });
-                        append(&tx, SOURCE, "person.status.changed", data).await?;
+                    if let Some(old) = &previous_handle
+                        && *old != new
+                    {
+                        let data = json!({ "did": did_owned, "old": old, "new": new });
+                        append(&tx, SOURCE, "person.handle.changed", data).await?;
                         recorded = true;
                     }
-                    Ok((status, handle, evidence_changed, recorded))
-                },
-                SqliteTransactionOptions {
-                    name: Some("refresh_identity"),
-                    timeout: None,
-                },
-            )
+                    handle = Some(new);
+                }
+
+                let Some(status) = learned_status else {
+                    return Ok((previous_status, handle, evidence_changed, recorded));
+                };
+                tx.execute(
+                    "UPDATE people SET status = ?, status_checked_at = ? WHERE did = ?",
+                    Some(vec![
+                        param_text(status.as_str()),
+                        param_integer(now),
+                        param_text(did_owned.as_str()),
+                    ]),
+                )
+                .await?;
+                if status != previous_status {
+                    let data = json!({ "did": did_owned, "status": status });
+                    append(&tx, SOURCE, "person.status.changed", data).await?;
+                    recorded = true;
+                }
+                Ok((status, handle, evidence_changed, recorded))
+            })
             .await?;
         if evidence_changed {
             crate::proof_cache::proof_cache().drop_did(did);
@@ -509,20 +495,26 @@ pub(super) async fn drop_former_owners(ctx: &Ctx<Identity>) -> Result<Vec<String
 
 impl Handler<KnowDid> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: KnowDid) -> Result<bool> {
-        let (known, never_checked) = self.know(&ctx, &action.did, action.because).await?;
-        if known && never_checked {
-            let background = ctx.clone();
-            ctx.wait_until(async move {
-                self.refresh_quietly(background, action.did).await;
-            });
-        }
-        Ok(known)
+        crate::actors::trace_actor_rpc("identity", KnowDid::NAME, async move {
+            let (known, never_checked) = self.know(&ctx, &action.did, action.because).await?;
+            if known && never_checked {
+                let background = ctx.clone();
+                ctx.wait_until(async move {
+                    self.refresh_quietly(background, action.did).await;
+                });
+            }
+            Ok(known)
+        })
+        .await
     }
 }
 
 impl Handler<RefreshIdentity> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RefreshIdentity) -> Result<Refreshed> {
-        self.refresh(&ctx, &action.did).await
+        crate::actors::trace_actor_rpc("identity", RefreshIdentity::NAME, async move {
+            self.refresh(&ctx, &action.did).await
+        })
+        .await
     }
 }
 
@@ -532,68 +524,79 @@ impl Handler<People> for Identity {
         ctx: Ctx<Self>,
         action: People,
     ) -> Result<Vec<Option<Person>>> {
-        if action.dids.len() > PEOPLE_LIMIT {
-            anyhow::bail!("at most {PEOPLE_LIMIT} DIDs per lookup");
-        }
-        if action.dids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut unique: Vec<&str> = Vec::with_capacity(action.dids.len());
-        let mut seen = HashSet::with_capacity(action.dids.len());
-        for did in &action.dids {
-            if seen.insert(did.as_str()) {
-                unique.push(did.as_str());
+        crate::actors::trace_actor_rpc("identity", People::NAME, async move {
+            if action.dids.len() > PEOPLE_LIMIT {
+                anyhow::bail!("at most {PEOPLE_LIMIT} DIDs per lookup");
             }
-        }
-        let mut by_did: HashMap<String, Person> = HashMap::with_capacity(unique.len());
-        for chunk in unique.chunks(SQL_VAR_CHUNK) {
-            let marks = placeholders(chunk.len());
-            let params: Vec<_> = chunk.iter().map(|did| param_text(*did)).collect();
-            let result = ctx
-                .sql()
-                .query(
-                    &format!(
-                        "SELECT p.did, p.handle, p.pds, p.atproto_key, p.status,
-                                p.status_checked_at, p.known_as, p.first_seen_at,
-                                p.last_signed_at, p.handle_checked_at, i.account
-                         FROM people p
-                         LEFT JOIN identities i
-                           ON i.kind = 'atproto' AND i.provider = '' AND i.subject = p.did
-                         WHERE p.did IN ({marks})"
-                    ),
-                    Some(params),
-                )
-                .await?;
-            for row in &result.rows {
-                let mut person = person_from_row(row)?;
-                person.account = optional_text(row, 10)?;
-                by_did.insert(person.did.clone(), person);
+            if action.dids.is_empty() {
+                return Ok(Vec::new());
             }
-        }
-        Ok(action
-            .dids
-            .iter()
-            .map(|did| by_did.get(did).cloned())
-            .collect())
+            let mut unique: Vec<&str> = Vec::with_capacity(action.dids.len());
+            let mut seen = HashSet::with_capacity(action.dids.len());
+            for did in &action.dids {
+                if seen.insert(did.as_str()) {
+                    unique.push(did.as_str());
+                }
+            }
+            let mut by_did: HashMap<String, Person> = HashMap::with_capacity(unique.len());
+            for chunk in unique.chunks(SQL_VAR_CHUNK) {
+                let marks = placeholders(chunk.len());
+                let params: Vec<_> = chunk.iter().map(|did| param_text(*did)).collect();
+                let result = ctx
+                    .sql()
+                    .query(
+                        &format!(
+                            "SELECT p.did, p.handle, p.pds, p.atproto_key, p.status,
+                                    p.status_checked_at, p.known_as, p.first_seen_at,
+                                    p.last_signed_at, p.handle_checked_at, i.account
+                             FROM people p
+                             LEFT JOIN identities i
+                               ON i.kind = 'atproto' AND i.provider = '' AND i.subject = p.did
+                             WHERE p.did IN ({marks})"
+                        ),
+                        Some(params),
+                    )
+                    .await?;
+                for row in &result.rows {
+                    let mut person = person_from_row(row)?;
+                    person.account = optional_text(row, 10)?;
+                    by_did.insert(person.did.clone(), person);
+                }
+            }
+            Ok(action
+                .dids
+                .iter()
+                .map(|did| by_did.get(did).cloned())
+                .collect())
+        })
+        .await
     }
 }
 
 impl Handler<Sweep> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Sweep) -> Result<SweepReport> {
-        self.sweep(ctx).await
+        crate::actors::trace_actor_rpc(
+            "identity",
+            Sweep::NAME,
+            async move { self.sweep(ctx).await },
+        )
+        .await
     }
 }
 
 impl Handler<WatchedDids> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: WatchedDids) -> Result<Vec<String>> {
-        let rows = ctx
-            .sql()
-            .query(
-                "SELECT did FROM people WHERE known_as <> '[]' ORDER BY did",
-                None,
-            )
-            .await?;
-        rows.rows.iter().map(|row| text(row, 0)).collect()
+        crate::actors::trace_actor_rpc("identity", WatchedDids::NAME, async move {
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT did FROM people WHERE known_as <> '[]' ORDER BY did",
+                    None,
+                )
+                .await?;
+            rows.rows.iter().map(|row| text(row, 0)).collect()
+        })
+        .await
     }
 }
 

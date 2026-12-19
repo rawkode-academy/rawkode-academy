@@ -560,33 +560,26 @@ impl Repo {
                 "sha": sha, "count": after.len(), "problemCount": problems.len(),
             })
         });
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    tx.execute(
-                        "INSERT INTO project_discovery (id, digest, sha, checked_sha, report)
+        crate::sql::run_tx(ctx.sql(), "projects_indexed", move |tx| async move {
+            tx.execute(
+                "INSERT INTO project_discovery (id, digest, sha, checked_sha, report)
                  VALUES (1, ?, ?, ?, ?)
                  ON CONFLICT (id) DO UPDATE SET digest = excluded.digest, sha = excluded.sha,
                     checked_sha = excluded.checked_sha, report = excluded.report",
-                        Some(vec![
-                            param_text(cached_digest.as_str()),
-                            param_text(checked.as_str()),
-                            param_text(checked.as_str()),
-                            param_text(summary.to_string()),
-                        ]),
-                    )
-                    .await?;
-                    if let Some(data) = event {
-                        append(&tx, &source, "projects.indexed", data).await?;
-                    }
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("projects_indexed"),
-                    timeout: None,
-                },
+                Some(vec![
+                    param_text(cached_digest.as_str()),
+                    param_text(checked.as_str()),
+                    param_text(checked.as_str()),
+                    param_text(summary.to_string()),
+                ]),
             )
             .await?;
+            if let Some(data) = event {
+                append(&tx, &source, "projects.indexed", data).await?;
+            }
+            Ok(())
+        })
+        .await?;
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
         Ok(Reconciled::Done)
     }
@@ -614,43 +607,36 @@ impl Repo {
                 "problems": problems,
             })
         });
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    tx.execute("UPDATE projects SET present = 0", None).await?;
-                    for project in &after {
-                        tx.execute(
-                            "INSERT INTO projects (name, root, sha, present, display_name, group_name, ci_pipelines)
-                             VALUES (?, ?, ?, 1, ?, ?, ?)
-                             ON CONFLICT (name) DO UPDATE SET root = excluded.root,
-                               sha = excluded.sha, present = 1,
-                               display_name = excluded.display_name, group_name = excluded.group_name,
-                               ci_pipelines = excluded.ci_pipelines",
-                            Some(vec![
-                                param_text(project.name.as_str()),
-                                param_text(project.root.as_str()),
-                                param_text(sha.as_str()),
-                                param_optional_text(project.display_name.clone()),
-                                param_optional_text(project.group.clone()),
-                                param_optional_text(
-                                    (!project.ci_pipelines.is_empty())
-                                        .then(|| json!(project.ci_pipelines).to_string()),
-                                ),
-                            ]),
-                        )
-                        .await?;
-                    }
-                    if let Some(data) = event {
-                        append(&tx, &source, "projects.changed", data).await?;
-                    }
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("projects_changed"),
-                    timeout: None,
-                },
-            )
-            .await?;
+        crate::sql::run_tx(ctx.sql(), "projects_changed", move |tx| async move {
+            tx.execute("UPDATE projects SET present = 0", None).await?;
+            for project in &after {
+                tx.execute(
+                    "INSERT INTO projects (name, root, sha, present, display_name, group_name, ci_pipelines)
+                     VALUES (?, ?, ?, 1, ?, ?, ?)
+                     ON CONFLICT (name) DO UPDATE SET root = excluded.root,
+                       sha = excluded.sha, present = 1,
+                       display_name = excluded.display_name, group_name = excluded.group_name,
+                       ci_pipelines = excluded.ci_pipelines",
+                    Some(vec![
+                        param_text(project.name.as_str()),
+                        param_text(project.root.as_str()),
+                        param_text(sha.as_str()),
+                        param_optional_text(project.display_name.clone()),
+                        param_optional_text(project.group.clone()),
+                        param_optional_text(
+                            (!project.ci_pipelines.is_empty())
+                                .then(|| json!(project.ci_pipelines).to_string()),
+                        ),
+                    ]),
+                )
+                .await?;
+            }
+            if let Some(data) = event {
+                append(&tx, &source, "projects.changed", data).await?;
+            }
+            Ok(())
+        })
+        .await?;
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
         Ok(())
     }
@@ -663,18 +649,11 @@ impl Repo {
         problems: Vec<String>,
     ) -> Result<()> {
         let (source, data) = (self.source(), json!({ "sha": sha, "problems": problems }));
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    append(&tx, &source, "projects.refused", data).await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("projects_refused"),
-                    timeout: None,
-                },
-            )
-            .await?;
+        crate::sql::run_tx(ctx.sql(), "projects_refused", move |tx| async move {
+            append(&tx, &source, "projects.refused", data).await?;
+            Ok(())
+        })
+        .await?;
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
         Ok(())
     }

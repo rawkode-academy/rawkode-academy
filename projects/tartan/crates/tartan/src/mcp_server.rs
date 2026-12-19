@@ -10,6 +10,7 @@
 //!   cursors.
 
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::{
@@ -23,6 +24,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tartan_forge::{Draft, InstallationInfo, NodeInfo, NodeKind, NodePath, ProjectInfo};
+use tracing::Instrument as _;
 
 use crate::{
     ApiError, GatewayState, Rights,
@@ -305,63 +307,99 @@ pub(crate) async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let auth = mcp_oauth::server(&state)?;
-    // Never accept browser-originated requests or ambiguous duplicate Authorization headers.
-    if headers.contains_key(header::ORIGIN)
-        || headers.get_all(header::AUTHORIZATION).iter().count() > 1
-    {
-        return Err(ApiError::Forbidden("forbidden".into()));
-    }
-    mcp_oauth::check_mcp_rate_limit(&state, peer, &headers)?;
+    let started = Instant::now();
+    let span = tracing::info_span!("mcp.http", http.request.method = %method);
+    async move {
+        let auth = mcp_oauth::server(&state)?;
+        // Never accept browser-originated requests or ambiguous duplicate Authorization headers.
+        if headers.contains_key(header::ORIGIN)
+            || headers.get_all(header::AUTHORIZATION).iter().count() > 1
+        {
+            tartan_telemetry::metrics().record_mcp_request(
+                "http",
+                None,
+                "forbidden",
+                started.elapsed(),
+            );
+            return Err(ApiError::Forbidden("forbidden".into()));
+        }
+        mcp_oauth::check_mcp_rate_limit(&state, peer, &headers)?;
 
-    let origin = mcp_oauth::origin(&state).to_owned();
-    let unauthorized = || {
-        let mut response = StatusCode::UNAUTHORIZED.into_response();
-        let challenge = format!(
-            "Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\", scope=\"repo:read repo:write\""
-        );
-        if let Ok(value) = HeaderValue::from_str(&challenge) {
+        let origin = mcp_oauth::origin(&state).to_owned();
+        let unauthorized = || {
+            let mut response = StatusCode::UNAUTHORIZED.into_response();
+            let challenge = format!(
+                "Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\", scope=\"repo:read repo:write\""
+            );
+            if let Ok(value) = HeaderValue::from_str(&challenge) {
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, value);
+            }
+            response
+        };
+
+        let Some(secret) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+        else {
+            tartan_telemetry::metrics().record_mcp_request(
+                "http",
+                None,
+                "unauthorized",
+                started.elapsed(),
+            );
+            return Ok(unauthorized());
+        };
+
+        let session = match mcp_oauth::authenticate_mcp(&state, secret).await {
+            Ok(session) => session,
+            Err(ApiError::Unauthorized | ApiError::Forbidden(_) | ApiError::NotFound(_)) => {
+                tartan_telemetry::metrics().record_mcp_request(
+                    "http",
+                    None,
+                    "unauthorized",
+                    started.elapsed(),
+                );
+                return Ok(unauthorized());
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "MCP authentication backend failed");
+                tartan_telemetry::metrics().record_mcp_request(
+                    "http",
+                    None,
+                    "error",
+                    started.elapsed(),
+                );
+                return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            }
+        };
+
+        if method != Method::POST {
+            tartan_telemetry::metrics().record_mcp_request(
+                "http",
+                None,
+                "method_not_allowed",
+                started.elapsed(),
+            );
+            let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
             response
                 .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, value);
+                .insert(header::ALLOW, HeaderValue::from_static("POST"));
+            return Ok(response);
         }
-        response
-    };
 
-    let Some(secret) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-    else {
-        return Ok(unauthorized());
-    };
-
-    let session = match mcp_oauth::authenticate_mcp(&state, secret).await {
-        Ok(session) => session,
-        Err(ApiError::Unauthorized | ApiError::Forbidden(_) | ApiError::NotFound(_)) => {
-            return Ok(unauthorized());
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "MCP authentication backend failed");
-            return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
-        }
-    };
-
-    if method != Method::POST {
-        let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
-        response
-            .headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("POST"));
-        return Ok(response);
+        let backend = GatewayBackend {
+            state: &state,
+            session,
+            origin,
+            repo_restriction: auth.repo.clone(),
+        };
+        Ok(handle_jsonrpc_bytes(&backend, secret, &body).await)
     }
-
-    let backend = GatewayBackend {
-        state: &state,
-        session,
-        origin,
-        repo_restriction: auth.repo.clone(),
-    };
-    Ok(handle_jsonrpc_bytes(&backend, secret, &body).await)
+    .instrument(span)
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,15 +448,50 @@ impl RpcError {
     }
 }
 
+fn canonical_mcp_method(method: &str) -> &'static str {
+    match method {
+        "initialize" => "initialize",
+        "ping" => "ping",
+        "tools/list" => "tools/list",
+        "tools/call" => "tools/call",
+        "events/list" => "events/list",
+        "events/poll" => "events/poll",
+        m if m.starts_with("notifications/") => "notification",
+        _ => "unknown",
+    }
+}
+
+fn canonical_mcp_tool(tool: &str) -> &'static str {
+    match tool {
+        "get_clone_info" => "get_clone_info",
+        "get_git_credentials" => "get_git_credentials",
+        "open_draft_pull_request" => "open_draft_pull_request",
+        "get_repository_context" => "get_repository_context",
+        "find_projects" => "find_projects",
+        "get_commit_impact" => "get_commit_impact",
+        "read_events" => "read_events",
+        "list_extension_tools" => "list_extension_tools",
+        "call_extension_tool" => "call_extension_tool",
+        _ => "unknown",
+    }
+}
+
 async fn handle_jsonrpc_bytes(
     backend: &dyn McpBackend,
     caller_token: &str,
     body: &[u8],
 ) -> Response {
+    let started = Instant::now();
     let request: JsonRpcRequest = match serde_json::from_slice(body) {
         Ok(req) => req,
         Err(err) => {
             tracing::debug!(error = %err, "rejected malformed MCP JSON-RPC body");
+            tartan_telemetry::metrics().record_mcp_request(
+                "parse_error",
+                None,
+                "error",
+                started.elapsed(),
+            );
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
@@ -431,6 +504,12 @@ async fn handle_jsonrpc_bytes(
         }
     };
     if request.jsonrpc != "2.0" || request.method.is_empty() {
+        tartan_telemetry::metrics().record_mcp_request(
+            "invalid_request",
+            None,
+            "error",
+            started.elapsed(),
+        );
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -441,23 +520,64 @@ async fn handle_jsonrpc_bytes(
         )
             .into_response();
     }
+    let metric_method = canonical_mcp_method(&request.method);
     let Some(id) = request.id else {
         // JSON-RPC notifications (e.g. `notifications/initialized`) get 202 Accepted.
+        tartan_telemetry::metrics().record_mcp_request(
+            metric_method,
+            None,
+            "notification",
+            started.elapsed(),
+        );
         return StatusCode::ACCEPTED.into_response();
     };
-    let response_body =
-        match dispatch_rpc(backend, caller_token, &request.method, request.params).await {
-            Ok(result) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result,
-            }),
-            Err(err) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": err.to_value(),
-            }),
-        };
+    let metric_tool = if request.method == "tools/call" {
+        request
+            .params
+            .as_ref()
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .map(canonical_mcp_tool)
+    } else {
+        None
+    };
+    let rpc_span = tracing::info_span!(
+        "mcp.rpc",
+        method = metric_method,
+        tool = metric_tool.unwrap_or(""),
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    let rpc_result = dispatch_rpc(backend, caller_token, &request.method, request.params)
+        .instrument(rpc_span.clone())
+        .await;
+    let outcome = match &rpc_result {
+        Ok(value) if value.get("isError").and_then(Value::as_bool) == Some(true) => "tool_error",
+        Ok(_) => "ok",
+        Err(_) => {
+            rpc_span.record("otel.status_code", "ERROR");
+            "rpc_error"
+        }
+    };
+    rpc_span.record("outcome", outcome);
+    tartan_telemetry::metrics().record_mcp_request(
+        metric_method,
+        metric_tool,
+        outcome,
+        started.elapsed(),
+    );
+    let response_body = match rpc_result {
+        Ok(result) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }),
+        Err(err) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": err.to_value(),
+        }),
+    };
     (StatusCode::OK, Json(response_body)).into_response()
 }
 

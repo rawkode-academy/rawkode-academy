@@ -298,31 +298,23 @@ impl Identity {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let now = now_ms();
-        let created = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let account = match (owner, session_id) {
-                        (Some(owner), _) => match operator_account(&tx, &owner, true, now).await? {
-                            Ok(Some(account)) => account,
-                            Ok(None) | Err(_) => {
-                                return Ok(Err(TokenRefusal::NotOwner { owner }));
-                            }
-                        },
-                        (None, Some(session)) => match live_session(&tx, &session, now).await? {
-                            Some((account, _)) => account,
-                            None => return Ok(Err(TokenRefusal::NoSession)),
-                        },
-                        (None, None) => return Ok(Err(TokenRefusal::NoSession)),
-                    };
-                    insert_token(&tx, &account, request, now).await
+        let created = crate::sql::run_tx(ctx.sql(), "create_token", move |tx| async move {
+            let account = match (owner, session_id) {
+                (Some(owner), _) => match operator_account(&tx, &owner, true, now).await? {
+                    Ok(Some(account)) => account,
+                    Ok(None) | Err(_) => {
+                        return Ok(Err(TokenRefusal::NotOwner { owner }));
+                    }
                 },
-                SqliteTransactionOptions {
-                    name: Some("create_token"),
-                    timeout: None,
+                (None, Some(session)) => match live_session(&tx, &session, now).await? {
+                    Some((account, _)) => account,
+                    None => return Ok(Err(TokenRefusal::NoSession)),
                 },
-            )
-            .await?;
+                (None, None) => return Ok(Err(TokenRefusal::NoSession)),
+            };
+            insert_token(&tx, &account, request, now).await
+        })
+        .await?;
         if created.is_ok() {
             self.flush_later(ctx);
         }
@@ -337,16 +329,10 @@ impl Identity {
         allowed: impl Fn(&str) -> bool + Send + 'static,
     ) -> Result<Result<(), TokenRefusal>> {
         let now = now_ms();
-        let revoked = ctx
-            .sql()
-            .transaction(
-                move |tx| async move { revoke_token(&tx, &id, &by, allowed, now).await },
-                SqliteTransactionOptions {
-                    name: Some("revoke_token"),
-                    timeout: None,
-                },
-            )
-            .await?;
+        let revoked = crate::sql::run_tx(ctx.sql(), "revoke_token", move |tx| async move {
+            revoke_token(&tx, &id, &by, allowed, now).await
+        })
+        .await?;
         if revoked == Ok(true) {
             self.flush_later(ctx);
         }
@@ -395,15 +381,10 @@ async fn owner_account(
     owner: &str,
 ) -> Result<Result<Option<String>, TokenRefusal>> {
     let owner = owner.to_owned();
-    ctx.sql()
-        .transaction(
-            move |tx| async move { operator_account(&tx, &owner, false, now_ms()).await },
-            SqliteTransactionOptions {
-                name: Some("owner_account"),
-                timeout: None,
-            },
-        )
-        .await
+    crate::sql::run_tx(ctx.sql(), "owner_account", move |tx| async move {
+        operator_account(&tx, &owner, false, now_ms()).await
+    })
+    .await
 }
 
 impl Handler<CreateToken> for Identity {
@@ -412,14 +393,20 @@ impl Handler<CreateToken> for Identity {
         ctx: Ctx<Self>,
         action: CreateToken,
     ) -> Result<Result<NewToken, TokenRefusal>> {
-        self.create_token(&ctx, None, Some(action.session_id), action.request)
-            .await
+        crate::actors::trace_actor_rpc("identity", CreateToken::NAME, async move {
+            self.create_token(&ctx, None, Some(action.session_id), action.request)
+                .await
+        })
+        .await
     }
 }
 
 impl Handler<ListTokens> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ListTokens) -> Result<Vec<TokenInfo>> {
-        Self::list_tokens(&ctx, &action.account).await
+        crate::actors::trace_actor_rpc("identity", ListTokens::NAME, async move {
+            Self::list_tokens(&ctx, &action.account).await
+        })
+        .await
     }
 }
 
@@ -429,22 +416,19 @@ impl Handler<RevokeToken> for Identity {
         ctx: Ctx<Self>,
         action: RevokeToken,
     ) -> Result<Result<(), TokenRefusal>> {
-        let by = action.by.clone();
-        let asking = action.by.clone();
-        let facts = ctx
-            .sql()
-            .transaction(
-                move |tx| async move { credential_facts(&tx, &asking).await },
-                SqliteTransactionOptions {
-                    name: Some("revoker"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("identity", RevokeToken::NAME, async move {
+            let by = action.by.clone();
+            let asking = action.by.clone();
+            let facts = crate::sql::run_tx(ctx.sql(), "revoker", move |tx| async move {
+                credential_facts(&tx, &asking).await
+            })
             .await?;
-        let by_owner =
-            facts.is_some_and(|facts| services().is_ok_and(|s| s.is_owner(&facts.references)));
-        self.revoke(&ctx, action.id, action.by, move |account| {
-            by_owner || account == by
+            let by_owner =
+                facts.is_some_and(|facts| services().is_ok_and(|s| s.is_owner(&facts.references)));
+            self.revoke(&ctx, action.id, action.by, move |account| {
+                by_owner || account == by
+            })
+            .await
         })
         .await
     }
@@ -456,8 +440,11 @@ impl Handler<AdminCreateToken> for Identity {
         ctx: Ctx<Self>,
         action: AdminCreateToken,
     ) -> Result<Result<NewToken, TokenRefusal>> {
-        self.create_token(&ctx, Some(action.owner), None, action.request)
-            .await
+        crate::actors::trace_actor_rpc("identity", AdminCreateToken::NAME, async move {
+            self.create_token(&ctx, Some(action.owner), None, action.request)
+                .await
+        })
+        .await
     }
 }
 
@@ -467,11 +454,14 @@ impl Handler<AdminListTokens> for Identity {
         ctx: Ctx<Self>,
         action: AdminListTokens,
     ) -> Result<Result<Vec<TokenInfo>, TokenRefusal>> {
-        match owner_account(&ctx, &action.owner).await? {
-            Ok(Some(account)) => Ok(Ok(Self::list_tokens(&ctx, &account).await?)),
-            Ok(None) => Ok(Ok(Vec::new())),
-            Err(refusal) => Ok(Err(refusal)),
-        }
+        crate::actors::trace_actor_rpc("identity", AdminListTokens::NAME, async move {
+            match owner_account(&ctx, &action.owner).await? {
+                Ok(Some(account)) => Ok(Ok(Self::list_tokens(&ctx, &account).await?)),
+                Ok(None) => Ok(Ok(Vec::new())),
+                Err(refusal) => Ok(Err(refusal)),
+            }
+        })
+        .await
     }
 }
 
@@ -481,13 +471,16 @@ impl Handler<AdminRevokeToken> for Identity {
         ctx: Ctx<Self>,
         action: AdminRevokeToken,
     ) -> Result<Result<(), TokenRefusal>> {
-        let account = match owner_account(&ctx, &action.owner).await? {
-            Ok(Some(account)) => account,
-            Ok(None) => return Ok(Err(TokenRefusal::NotFound)),
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        self.revoke(&ctx, action.id, OPERATOR.to_owned(), move |holder| {
-            holder == account
+        crate::actors::trace_actor_rpc("identity", AdminRevokeToken::NAME, async move {
+            let account = match owner_account(&ctx, &action.owner).await? {
+                Ok(Some(account)) => account,
+                Ok(None) => return Ok(Err(TokenRefusal::NotFound)),
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            self.revoke(&ctx, action.id, OPERATOR.to_owned(), move |holder| {
+                holder == account
+            })
+            .await
         })
         .await
     }
