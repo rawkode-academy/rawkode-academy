@@ -552,6 +552,11 @@ async fn sweep(state: &GatewayState, shutdown: &CancellationToken) -> Result<()>
 
 /// One run: fetch from the Git host, push to every mirror. Answers whether the leases should
 /// be kept for another run because no mirror was reached.
+#[tracing::instrument(
+    name = "mirror.sync",
+    skip(state, repo, leases),
+    fields(repo_id = tracing::field::Empty, lease_count = leases.len())
+)]
 async fn sync(
     state: &GatewayState,
     repo: &RepoMirrors,
@@ -560,6 +565,7 @@ async fn sync(
     let Some(target) = repo.lock_target().clone() else {
         return Ok(false);
     };
+    tracing::Span::current().record("repo_id", target.repo_id.as_str());
     let mirrors = repo_handle(&state.client, &target.repo_id, target.pool.clone())?
         .send(RepoMirrorsQuery {})
         .await?;
@@ -1101,6 +1107,7 @@ impl Copy {
 /// `GET /-/api/tree/<repo>/-/mirrors`: the repository's mirrors, the deploy key (if already
 /// provisioned) to add to each, and how each fared last. Never creates SSH keys in storage on
 /// `GET`.
+#[tracing::instrument(name = "mirror.status", skip(state, repo), fields(repo_id = %repo.id))]
 pub(crate) async fn status(
     state: &GatewayState,
     repo: &NodeInfo,
@@ -1126,6 +1133,53 @@ pub(crate) async fn status(
         listed.push(status_of(name, mirror, &public_key, MirrorState::Pending));
     }
     Ok(Json(listed))
+}
+
+/// `POST /-/api/tree/<repo>/-/mirrors/<name>/key`: provisions the SSH deploy key for a
+/// configured mirror (or returns the existing one) and answers with its updated [`MirrorStatus`].
+#[tracing::instrument(
+    name = "mirror.provision_key",
+    skip(state, repo),
+    fields(repo_id = %repo.id, mirror = %name)
+)]
+pub(crate) async fn provision_key(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    name: &str,
+) -> Result<Json<MirrorStatus>, ApiError> {
+    let mirrors = repo_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(RepoMirrorsQuery {})
+        .await?;
+    let Some(mirror) = mirrors.get(name) else {
+        return Err(ApiError::NotFound(format!("mirror {name}")));
+    };
+    let key = state
+        .mirrors
+        .key(&repo.id, name)
+        .await
+        .map_err(ApiError::Unavailable)?;
+
+    let status = state
+        .mirrors
+        .statuses(&repo.id)
+        .and_then(|known| known.get(name).cloned())
+        .filter(|existing| existing.url == mirror.url)
+        .map(|mut existing| {
+            existing.public_key.clone_from(&key.public);
+            existing
+        })
+        .unwrap_or_else(|| status_of(name, mirror, &key.public, MirrorState::Pending));
+
+    if let Some(repo_mirrors) = state.mirrors.lock_repos().get(&repo.id).cloned() {
+        let mut statuses = repo_mirrors.lock_status();
+        if let Some(existing) = statuses.get_mut(name)
+            && existing.url == mirror.url
+        {
+            existing.public_key.clone_from(&key.public);
+        }
+    }
+
+    Ok(Json(status))
 }
 
 #[cfg(test)]
@@ -1295,5 +1349,40 @@ mod tests {
             assert!(repo.lock_work().running);
         }
         assert!(!repo.lock_work().running);
+    }
+
+    #[tokio::test]
+    async fn existing_public_key_is_read_only_and_key_provisioning_is_idempotent() {
+        let mirrors = Mirrors::default();
+        assert!(
+            mirrors
+                .existing_public_key("repo-1", "github")
+                .await
+                .expect("read missing")
+                .is_none(),
+            "reading an unprovisioned mirror must not create a key"
+        );
+        assert!(
+            mirrors
+                .secrets
+                .get("mirrors/repo-1/github")
+                .await
+                .expect("secret lookup")
+                .is_none(),
+            "secret store must remain empty after existing_public_key"
+        );
+
+        let first = mirrors.key("repo-1", "github").await.expect("provision");
+        assert!(first.public.starts_with("ssh-ed25519 "), "{}", first.public);
+        let second = mirrors.key("repo-1", "github").await.expect("idempotent");
+        assert_eq!(first.public, second.public);
+        assert_eq!(
+            mirrors
+                .existing_public_key("repo-1", "github")
+                .await
+                .expect("read provisioned")
+                .as_deref(),
+            Some(first.public.as_str())
+        );
     }
 }
