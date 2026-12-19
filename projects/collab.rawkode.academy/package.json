@@ -20,17 +20,17 @@
   },
   "dependencies": {
     "@astrojs/cloudflare": "14.4.2",
-    "@astrojs/vue": "7.1.2",
+    "@astrojs/vue": "7.1.7",
     "@rawkodeacademy/design-system": "file:../../packages/design-system",
-    "astro": "7.4.2",
-    "hls.js": "1.5.17",
-    "vue": "3.5.31"
+    "astro": "7.5.2",
+    "hls.js": "1.7.5",
+    "vue": "3.5.47"
   },
   "devDependencies": {
     "@astrojs/check": "0.9.12",
-    "@cloudflare/workers-types": "5.20261031.1",
+    "@cloudflare/workers-types": "5.20261214.1",
     "@types/node": "24.10.1",
     "typescript": "5.9.3",
-    "wrangler": "4.156.0"
+    "wrangler": "4.173.1"
   }
 }
