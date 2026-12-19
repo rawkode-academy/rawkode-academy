@@ -45,6 +45,10 @@ owners: ["rawkode-academy:sub:HmYDQjc3JVFo7visJIL5FneGFzNAJjDT"]
 readers:      "signed_in"
 participants: "signed_in"
 
+// The monorepo's main follows GitHub's: pull requests still merge there, and Tartan fast-forwards
+// to them about every minute, so CI and configuration need no manual "Refresh main".
+mirrors: pull: "rawkode-academy": "https://github.com/rawkode-academy/rawkode-academy.git"
+
 // Native CI on Namespace Compute (docs/ci.mdx). Tartan signs in to Namespace as its own OIDC
 // issuer (self_issuer): Namespace fetches /.well-known/openid-configuration and
 // /-/oidc/jwks.json from code.rawkode.academy, and its trust relationship admits subject
