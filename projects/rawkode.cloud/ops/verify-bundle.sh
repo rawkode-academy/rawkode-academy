@@ -5,6 +5,10 @@ umask 077
 cd "$(dirname "$0")/.."
 digest=${1:?Supply the lowercase OCI manifest SHA-256 without a prefix}
 [[ $digest =~ ^[a-f0-9]{64}$ && $(flux --version) == 'flux version 2.10.2' ]]
+[[ $(python3 -I ops/bundle.py digest "$(git rev-parse HEAD)") == "$digest" ]] || {
+  echo 'The approved manifest does not match this checkout.' >&2
+  exit 1
+}
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 repo=oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform

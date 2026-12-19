@@ -1,6 +1,6 @@
 # Run on Scaleway
 
-**Production is gated.** A separately approved release must supply the matching, anonymously readable [platform bundle](#release-the-platform-bundle). This draft has not published it. The live Scaleway, Infisical, R2, Talos, Vault and Academy paths still need commissioning. The disposable tests do not create real infrastructure.
+**A reviewed draft can supply the platform bundle before merge.** The release operator must publish the exact approved digest and confirm anonymous read access before production apply. This draft has not published a bundle. Live Scaleway, Infisical, R2, Talos, Vault and Academy commissioning are outstanding.
 
 The production project is `infrastructure/rawkode-cloud`. From the repository root, after the one-time setup below, run
 
@@ -15,15 +15,42 @@ One Cuenv graph owns networking, IPAM, protected orders, workload identity, Talo
 
 ## Release the platform bundle
 
-A release operator needs separate publication approval. A PR run and a push to main only validate the change. After review and merge, select **Rawkode Cloud → Run workflow** on main. Supply the approved full current main SHA as `release_commit`. A blank or nonmatching value skips publication. The job validates the commit, pushes only its SHA tag, records the OCI manifest digest and pulls it back anonymously. If GHCR is private, stop for a separate visibility decision. Never put a registry credential in the cluster to bypass this check.
+### Prepare offline from the reviewed draft
 
-Use the exact release checkout. Check the workflow summary against the recorded commit and verify its lowercase 64-character digest locally. From the repository root, run
+On an isolated build host without registry or cloud credentials, check out the exact reviewed 40-character head from the PR. Compare the commit and checksum in the successful **Rawkode Cloud** validation log (search for `Offline platform bundle`). In the repository root set `REVIEWED_SHA` and `PLATFORM_DIGEST` to those independently reviewed values. Use lowercase hex with no `sha256:` prefix.
+
+```sh
+set -eu
+test "$(git rev-parse HEAD)" = "${REVIEWED_SHA:?Set the approved full PR commit}"
+bundle=projects/rawkode.cloud/ops/bundle.py
+layout="$(mktemp -d)/platform"
+python3 -I "$bundle" build "$REVIEWED_SHA" "$layout"
+python3 -I "$bundle" check "$REVIEWED_SHA" "$layout" "${PLATFORM_DIGEST:?Set the approved manifest digest}"
+```
+
+The build writes only a local OCI layout. It accepts exactly `academy.yaml`, `external-secrets.yaml` and `kustomization.yaml` from the signed-off Git tree. It rejects modified files, extra files and symlinks. The manifest records the Git revision. Every commit has its own digest, even if the manifests are unchanged. The check reconstructs the layout byte-for-byte and verifies all blobs. Do not commit this directory. Any new head requires a fresh check and approval.
+
+### Separate publication approval
+
+David must authorize publication of that **specific commit and digest** to `ghcr.io/rawkode-academy/rawkode-academy/cloud-platform` for anonymous pull. The checkout and CI never receive a package write token. Transfer only the verified layout and approved digest to a trusted publisher outside the checkout. Use a preinstalled ORAS 1.3.0 and existing scoped package credentials from a credential helper. Keep production credentials off this host. If visibility would have to change, stop for separate approval. No workflow in this draft publishes the package.
+
+Only after publication approval, set `layout` to the transferred directory and `PLATFORM_DIGEST` to the independently approved digest. This operation writes the package by digest with no tag update.
+
+```sh
+set -eu
+repo=ghcr.io/rawkode-academy/rawkode-academy/cloud-platform
+printf '%s\n' "$PLATFORM_DIGEST" | grep -Exq '[a-f0-9]{64}'
+printf '%s  %s\n' "$PLATFORM_DIGEST" "$layout/blobs/sha256/$PLATFORM_DIGEST" | sha256sum --check
+oras cp --from-oci-layout "$layout@sha256:$PLATFORM_DIGEST" "$repo@sha256:$PLATFORM_DIGEST"
+```
+
+If the registry refuses digest-only publication or the digest cannot be read anonymously, stop. Do not substitute a mutable tag. From the reviewed checkout on the provisioning host, without publisher credentials, verify the registry copy with pinned Flux 2.10.2 and kubectl.
 
 ```sh
 bash projects/rawkode.cloud/ops/verify-bundle.sh "$PLATFORM_DIGEST"
 ```
 
-The same check runs before every apply. The Flux pull is by manifest digest and uses a fresh home. All files must match `gitops/` byte-for-byte and the built manifests must contain the observer RBAC. A different file, inaccessible registry or missing digest blocks provider writes. The release has no cluster credentials and runs no apply.
+The apply guard repeats this check. Flux pulls by digest with an empty home. The files must match `gitops/` exactly and contain observer RBAC. A stale revision, inaccessible registry or content mismatch blocks all provider writes.
 
 ## One-time setup
 
@@ -36,7 +63,7 @@ cuenv sync -A
 cp -n projects/rawkode.cloud/model/site.cue.example projects/rawkode.cloud/model/site.cue
 ```
 
-3. Fill in `model/site.cue` on that host. Use the Scaleway organization UUID that owns the project. Cuenv supplies both required CLI defaults, so no `scw init` credential file is needed. Confirm the monthly `EM-A610R-NVMe` offer UUID, private-network option, fees and stock with Scaleway. Set `optionID` to the exact network option UUID even if included. Select `optionMode` as `paid` or `included`. Set `maxMonthlyCents` to the combined monthly server and network ceiling **per machine** and `maxSetupCents` to the setup ceiling **per machine**, in integer EUR cents. Budget for three times both amounts plus applicable taxes and separately billed usage. Only a one-month commitment is supported. The adapter checks full catalog rates without discounts immediately before each order. Missing prices or fees, unknown currency or term, and a nonzero included-option price block the POST. These are client-side catalog checks. Scaleway does not provide this request with an atomic price lock. Verify the ongoing subscription and cancellation terms independently. Verify the exact published `ghcr.io/rawkode-academy/rawkode-academy/cloud-platform` manifest digest includes the observer RBAC. A branch commit is not an OCI digest. Both SHA-256 fields omit the prefix. Verify the gateway Ed25519 host key via the independent console. Keep `orders.cue` and `commission.cue` empty. The combined graph retains the existing `infrastructure-rawkode-cloud` R2 identity. Stop before applying if the older lifecycle project or another controller has managed this fleet. Never silently move or duplicate state.
+3. Fill in `model/site.cue` on that host. Use the Scaleway organization UUID that owns the project. Cuenv supplies both required CLI defaults, so no `scw init` credential file is needed. Confirm the monthly `EM-A610R-NVMe` offer UUID, private-network option, fees and stock with Scaleway. Set `optionID` to the exact network option UUID even if included. Select `optionMode` as `paid` or `included`. Set `maxMonthlyCents` to the combined monthly server and network ceiling **per machine** and `maxSetupCents` to the setup ceiling **per machine**, in integer EUR cents. Budget for three times both amounts plus applicable taxes and separately billed usage. Only a one-month commitment is supported. The adapter checks full catalog rates without discounts immediately before each order. Missing prices or fees, unknown currency or term, and a nonzero included-option price block the POST. These are client-side catalog checks. Scaleway does not provide this request with an atomic price lock. Verify the ongoing subscription and cancellation terms independently. Verify the exact published `ghcr.io/rawkode-academy/rawkode-academy/cloud-platform` manifest digest includes the observer RBAC. A branch commit is not an OCI digest. Copy `PLATFORM_DIGEST` into `platformDigest`. Both SHA-256 fields omit the prefix. Verify the gateway Ed25519 host key via the independent console. Keep `orders.cue` and `commission.cue` empty. The combined graph retains the existing `infrastructure-rawkode-cloud` R2 identity. Stop before applying if the older lifecycle project or another controller has managed this fleet. Never silently move or duplicate state.
 4. Supply `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` via your secret manager. Cuenv reads the existing R2 state credentials and `SCW_ACCESS_KEY` / `SCW_SECRET_KEY` in the production Infisical project. Under the home directory of the sole authorized account, provision `.local/state/rawkode-cloud` with mode 0700 and protected backups. Initialize it only after reconciling existing orders and state. Its `authority` file contains the public Scaleway project UUID `6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436`. Mount the original `talos-secrets.yaml` in this directory. Use regular 0600 files. For a new cluster generate the bundle once with `talosctl gen secrets` and protect an independent backup. Use that same bundle for recovery. Obtain only the public CA hash with
 
 ```sh
@@ -52,7 +79,14 @@ cue export yaml: "$ledger/talos-secrets.yaml" | jq -er .certs.os.crt |
 
 From `infrastructure/rawkode-cloud` the apply-scoped `RAWKODE_FLEET_GUARD` reads both Cuenv tenants using `state list` and `state pull` without logging the payload. A missing inventory, legacy writer, other environment, unrecognized resource, unresolved operation, ownership mismatch or orphan order intent stops the apply. The previous split lifecycle controller is read-only. An older network-only deployment needs independent reconciliation before migration. Never clear state or the journal to force acceptance.
 
-Run `python3 -I ../../projects/rawkode.cloud/ops/guard.py` in that directory for a read-only diagnosis. Protect both tenants from concurrent writers. Cuenv locks the active tenant only. The network, IPAM, Infisical and order resources depend on a live check of the dedicated project and zone. Every server there must match a protected allocation receipt. A foreign machine, wrong host pin or non-loopback listener stops commissioning. Keep external ACLs in force. Checks of host sockets cannot detect upstream forwarding or NAT.
+From `infrastructure/rawkode-cloud` run the following checks before confirming any purchase. The first checks local inputs only, even before publication. It checks credential presence and file permissions without authenticating. The second reads both state tenants and verifies the anonymously pulled bundle. Neither check requests provider changes. The live fleet, gateway and catalog checks still run as part of the apply.
+
+```sh
+python3 -I ../../projects/rawkode.cloud/ops/guard.py --local
+python3 -I ../../projects/rawkode.cloud/ops/guard.py
+```
+
+Protect both tenants from concurrent writers. Cuenv locks the active tenant only. The network, IPAM, Infisical and order resources depend on a live check of the dedicated project and zone. Every server there must match a protected allocation receipt. A foreign machine, wrong host pin or non-loopback listener stops commissioning. Keep external ACLs in force. Checks of host sockets cannot detect upstream forwarding or NAT.
 
 ## During the same apply
 

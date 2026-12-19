@@ -94,6 +94,7 @@ export PATH="$lab/bin:$PATH"
 source tests/graph.sh
 source tests/production-cue.sh
 bash tests/gateway-install.sh
+bash tests/bundle.sh
 echo 'Checked zero servers, one explicit order and rejected unsafe inputs.'
 talosctl gen secrets -o "$lab/bundle"
 source tests/flux.sh

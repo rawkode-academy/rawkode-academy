@@ -33,8 +33,21 @@ mv env.cue ops .tmp observed infrastructure/rawkode-cloud/
 cd infrastructure/rawkode-cloud
 cp "$src/../../infrastructure/rawkode-cloud/gate.cue" gate.cue
 mkdir "$legacy/ops"
-cp "$src"/ops/{guard.py,verify-bundle.sh} "$legacy/ops/"
+cp "$src"/ops/{guard.py,bundle.py,verify-bundle.sh} "$legacy/ops/"
 cp -r "$src/gitops" "$legacy/"
+mkdir "$legacy/.tmp"
+cp .tmp/terraform-provider-cloud "$legacy/.tmp/"
+# A real isolated Git commit, independent of all repository and user settings.
+(
+  cd "$work"
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+  git init -q
+  git add projects/rawkode.cloud/gitops
+  git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
+)
+expected=$(python3 -I "$legacy/ops/bundle.py" digest "$(git rev-parse HEAD)")
+sed -i "s/b\{64\}/$expected/" "$legacy/model/site.cue"
+echo "$expected" >"$legacy/expected"
 cat >"$legacy/env.cue" <<CUE
 package cuenv
 import "github.com/cuenv/cuenv/schema"
@@ -106,7 +119,7 @@ cat >bin/flux <<'MOCK'
 #!/usr/bin/env bash
 set -eu
 if [[ $1 == --version ]]; then echo 'flux version 2.10.2'; exit; fi
-[[ "$1 $2" == 'pull artifact' && $3 == "oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform@sha256:$(printf 'b%.0s' {1..64})" ]]
+[[ "$1 $2" == 'pull artifact' && $3 == "oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform@sha256:$(cat expected)" ]]
 [[ -d $5 ]]
 cp -r gitops/. "$5"/
 if [[ -e bad-bundle ]]; then echo 'changed' >>"$5/academy.yaml"; fi
@@ -129,6 +142,8 @@ chmod +x bin/*
 export PATH="$PWD/bin:$PATH"
 mkdir "$HOME/.ssh"
 echo mock >"$HOME/.ssh/rawkode-rescue-known-hosts"
+echo fixture >"$HOME/.ssh/rawkode-warpgate"
+echo fixture >"$ledger/talos-secrets.yaml"
 echo 6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436 >"$ledger/authority"
 cat >ops/order.sh <<'MOCK'
 set -eu
@@ -173,6 +188,37 @@ fi
 ADAPTER
 production_test() {
   jq -e '.data.summary.create==25' result >/dev/null
+  # Even the full guard must reject these inputs before resolving remote
+  # state or contacting the registry. Record any attempted external call.
+  mkdir sentinels
+  for tool in cuenv flux scw ssh curl; do
+    printf '#!/bin/bash\ntouch "%s/observed/external"\nexit 1\n' "$work/infrastructure/rawkode-cloud" >"sentinels/$tool"
+    chmod +x "sentinels/$tool"
+  done
+  input_check() {
+    env -i PATH="$PWD/sentinels:$PATH" HOME="$HOME" CUE_CACHE_DIR="$cache" \
+      INFISICAL_CLIENT_ID=fixture INFISICAL_CLIENT_SECRET="${secret-fixture}" \
+      python3 -I "$legacy/ops/guard.py" "$@"
+  }
+  input_check --local
+  if secret= input_check >refusal 2>&1; then exit 1; fi
+  grep -q 'INFISICAL_CLIENT_SECRET' refusal
+  for file in "$ledger/authority" "$ledger/talos-secrets.yaml" "$HOME/.ssh/rawkode-warpgate" "$legacy/.tmp/terraform-provider-cloud"; do
+    mv "$file" "$file.off"
+    if input_check >refusal 2>&1; then exit 1; fi
+    mv "$file.off" "$file"
+  done
+  cp "$legacy/model/site.cue" site.saved
+  sed -i "s/$expected/$(printf '0%.0s' {1..64})/" "$legacy/model/site.cue"
+  if input_check >refusal 2>&1; then exit 1; fi
+  grep -q 'approved OCI digest' refusal
+  mv site.saved "$legacy/model/site.cue"
+  cp "$legacy/gitops/academy.yaml" original
+  echo 'changed' >>"$legacy/gitops/academy.yaml"
+  if input_check >refusal 2>&1; then exit 1; fi
+  mv original "$legacy/gitops/academy.yaml"
+  [[ ! -e observed/external && ! -e observed/events && ! -e observed/base-events ]]
+  echo 'Missing local inputs and wrong digest rejected before external commands.'
   mv "$legacy/model/site.cue" "$legacy/model/site.off"
   plan
   jq -e '.data.summary.create==8' result >/dev/null
@@ -194,7 +240,7 @@ production_test() {
     unlink "$bad"
   done
   echo 'Rejected a mismatched bundle, unmanaged fleet and orphan intent before writes.'
-  python3 -I "$legacy/ops/guard.py"
+  INFISICAL_CLIENT_ID=fixture INFISICAL_CLIENT_SECRET=fixture python3 -I "$legacy/ops/guard.py"
   # Simulate the operator accepting the disk proposal, then independently
   # matching the three console keys. Production never auto-approves these.
   (
@@ -244,8 +290,6 @@ infrastructure: {
   }
 }
 CUE
-  mkdir "$legacy/.tmp"
-  cp .tmp/terraform-provider-cloud "$legacy/.tmp/"
   cat >"$legacy/ops/resource.sh" <<'LEGACY'
 case $2 in preflight) echo absent ;; apply) echo applied ;; read) echo ready ;; esac
 LEGACY

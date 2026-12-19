@@ -10,12 +10,16 @@ for d in /dev/kvm /dev/net/tun; do
   else missing "$d (character device with read/write access)"; fi
 done
 if [[ -c /dev/kvm && -w /dev/kvm && -r /dev/kvm && -c /dev/net/tun && -w /dev/net/tun && -r /dev/net/tun ]]; then
-  python3 - <<'PY' || missing 'KVM API or TUN open'
-import fcntl, os
+  python3 - <<'PY' || missing 'KVM API or TUN/TAP support'
+import fcntl
 with open("/dev/kvm","r+b",buffering=0) as kvm:
     if fcntl.ioctl(kvm, 0xae00, 0) != 12:
         raise SystemExit(1)
-os.close(os.open("/dev/net/tun", os.O_RDWR))
+with open("/dev/net/tun","r+b",buffering=0) as tun:
+    # Linux amd64 TUNGETFEATURES, IFF_TAP. Creates no interface.
+    flags = fcntl.ioctl(tun, 0x800454cf, bytes(4))
+    if not (int.from_bytes(flags, "little") & 0x0002):
+        raise SystemExit(1)
 PY
 fi
 available=$(awk '$1=="MemAvailable:" {print int($2/1024)}' /proc/meminfo)

@@ -1,5 +1,7 @@
 """Read-only apply input for Cuenv. Never forward a state payload or CLI error."""
 import json
+import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -41,9 +43,47 @@ def state(path, name):
     return records
 
 
+def local_inputs():
+    require(Path.cwd() == project.parents[1] / "infrastructure/rawkode-cloud", "working directory")
+    require((project / "model/site.cue").is_file(), "projects/rawkode.cloud/model/site.cue")
+    for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"):
+        require(os.environ.get(key, "").strip(), key)
+    provider = project / ".tmp/terraform-provider-cloud"
+    require(provider.is_file() and not provider.is_symlink() and os.access(provider, os.X_OK),
+            "built Cuenv provider")
+    for path in (ledger, ledger / "authority", ledger / "talos-secrets.yaml",
+                 Path.home() / ".ssh/rawkode-warpgate"):
+        require(path.exists() and not path.is_symlink(), str(path))
+        meta = path.stat()
+        valid = (path.is_dir() and stat.S_IMODE(meta.st_mode) == 0o700 if path == ledger else
+                 path.is_file() and meta.st_size > 0 and stat.S_IMODE(meta.st_mode) == 0o600)
+        require(valid and meta.st_uid == os.getuid(), str(path) + " ownership or permissions")
+    require((ledger / "authority").read_text().strip() == "6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436", "authority")
+    # No backend, secret resolver, provider or registry calls during this phase.
+    env = {"PATH": os.environ["PATH"], "HOME": str(Path.home()), "CUE_REGISTRY": "none"}
+    for key in ("CUE_CACHE_DIR", "XDG_CACHE_HOME"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+
+    def local(*args):
+        return subprocess.run(args, cwd=project, env=env, check=True, capture_output=True,
+                              timeout=45).stdout.decode().strip()
+
+    site = json.loads(local("cue", "export", "./model", "-e", "deployment.production"))
+    graph = json.loads(local("cue", "export", "../../infrastructure/rawkode-cloud", "-e", "infrastructure.resources"))
+    commit = local("git", "rev-parse", "HEAD")
+    expected = local(sys.executable, "-I", "ops/bundle.py", "digest", commit)
+    require(expected == site["platformDigest"], "approved OCI digest for this checkout")
+    require(len(graph) == 25, "complete production resource graph")
+    return site, graph
+
+
 def guard():
-    site = read("cue", "export", "./model", "-e", "deployment.production", cwd=project)
-    graph = read("cue", "export", ".", "-e", "infrastructure.resources")
+    site, graph = local_inputs()
+    if sys.argv[1:] == ["--local"]:
+        print("Local inputs and 25 declarations checked. External systems were not contacted.")
+        return
+    require(len(sys.argv) == 1, "arguments")
     declared = {r["type"] + "." + name for name, r in graph.items()}
     require("cloud_preflight.preflight" in declared, "production inventory")
     require(not state(project, "rawkode-cloud"), "legacy lifecycle state")

@@ -2,7 +2,7 @@
 
 ## Scaleway production
 
-Use [production setup and approvals](PRODUCTION.md) first. A matching, separately approved [platform release](PRODUCTION.md#release-the-platform-bundle) is required. No package has been published by this draft. The checked-in configuration buys no servers. With the production inventory enabled, the following command can order three monthly servers, write their boot disks and install the external Warpgate service on the supplied gateway host.
+Use [production setup and approvals](PRODUCTION.md) first. The [offline bundle builder](PRODUCTION.md#release-the-platform-bundle) works from an exact reviewed draft head. Apply requires separate approval and publication of its digest. This draft has published no package. The checked-in configuration buys no servers. With the production inventory enabled, the following command can order three monthly servers, write their boot disks and install the external Warpgate service on the supplied gateway host.
 
 ```sh
 cd infrastructure/rawkode-cloud
@@ -34,7 +34,7 @@ Use the following command **instead** on a dedicated, externally isolated host w
 ISOLATED_QEMU_LAB=10.5.0.0/24 bash projects/rawkode.cloud/tests/run.sh
 ```
 
-The probe fails before VM creation when dependencies are missing. The 45-minute VM stage boots three blank maintenance guests and checks each guest’s latest key against its own serial console. Cuenv applies the machine configs, bootstraps etcd once and reconciles Gateway API and Cilium. Require three voting peers, three named Ready nodes, Cilium ready on all three and six unchanged resources on replan. Cleanup targets only the temporary VM state and prints the state path if destruction fails. Inspect that path and retire the disposable host after an interrupted test. The lab never orders hardware or installs Flux, Infisical or Warpgate.
+The early hosted probe is diagnostic. The required check runs after setup and verifies access, KVM API version 12 and TUN/TAP support before VM creation. The 45-minute VM stage boots three blank maintenance guests and checks each guest’s latest key against its own serial console. Cuenv applies the machine configs, bootstraps etcd once and reconciles Gateway API and Cilium. Require three voting peers, three named Ready nodes, Cilium ready on all three and six unchanged resources on replan. Cleanup targets only the temporary VM state and prints the state path if destruction fails. Inspect that path and retire the disposable host after an interrupted test. The lab never orders hardware or installs Flux, Infisical or Warpgate.
 
 For a hosted attempt, edit the description of a **reviewed, same-repository PR targeting main** and add `Run disposable Talos lab at <full head SHA>` with the exact 40-character commit ID. The job uses a standard disposable public-repository GitHub-hosted Ubuntu runner, the requested head SHA, read-only checkout and no persisted credentials. It checks devices before setup and blocks external ingress to the subnet before boot. A push invalidates the request. To retry the same revision, remove the line, save and then add it again. A skipped job, unsupported host or six-create plan is not VM evidence.
 

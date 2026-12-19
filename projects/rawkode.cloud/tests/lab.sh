@@ -124,7 +124,11 @@ fi
 cue export . -e infrastructure | jq -e --arg url "http://127.0.0.1:$port" '
   .state=={turso:{url:$url}} and all(.providers[]; (.path|startswith(".tmp/")))' >/dev/null
 infra() {
-  if ! env -i PATH="$PATH" HOME="$HOME" CUE_CACHE_DIR="$CUE_CACHE_DIR" cuenv infra "$@" --json --show-diagnostics >result 2>err; then
+  local -a fixture_env=()
+  if [[ $mode == production ]]; then
+    fixture_env=(INFISICAL_CLIENT_ID=fixture INFISICAL_CLIENT_SECRET=fixture)
+  fi
+  if ! env -i "${fixture_env[@]}" PATH="$PATH" HOME="$HOME" CUE_CACHE_DIR="$CUE_CACHE_DIR" cuenv infra "$@" --json --show-diagnostics >result 2>err; then
     jq -r '.error // .message // .status' result >&2 || true
     if [[ -f adapter.err ]]; then tail -6 adapter.err; fi
     if [[ $mode == qemu && -f observations ]]; then

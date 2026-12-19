@@ -14,12 +14,7 @@ on:
   push:
     branches: [main]
     paths: *paths
-  workflow_dispatch:
-    inputs:
-      release_commit:
-        description: Approved main commit SHA to publish as the platform bundle (blank runs validation only)
-        type: string
-        required: false
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -36,6 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Report host capabilities without creating VMs
         run: bash projects/rawkode.cloud/tests/probe.sh
@@ -91,8 +87,8 @@ jobs:
       - name: Probe Linux VM support on a disposable hosted runner
         run: |
           echo "Testing $(git rev-parse HEAD)"
-          sudo -n bash projects/rawkode.cloud/tests/probe.sh
-          test -c /dev/kvm && test -c /dev/net/tun || exit 1
+          # run.sh requires a successful privileged probe after Nix setup.
+          bash projects/rawkode.cloud/tests/probe.sh || echo "::warning::Early host probe incomplete"
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf swtpm iptables
           # Block new externally routed ingress before any maintenance guest.
@@ -102,35 +98,3 @@ jobs:
       - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
       - name: Verify three real Talos nodes through Cuenv
         run: ISOLATED_QEMU_LAB=10.5.0.0/24 bash projects/rawkode.cloud/tests/run.sh
-  publish:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.release_commit == github.sha
-    needs: validate
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Fetch pinned Flux
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl --connect-timeout 10 --max-time 120 --retry 2 -fsSL https://github.com/fluxcd/flux2/releases/download/v2.10.2/flux_2.10.2_linux_amd64.tar.gz -o flux.tar.gz
-          echo "bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544  flux.tar.gz" | sha256sum --check
-          tar -xzf flux.tar.gz flux
-      - name: Publish validated platform manifests
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REPOSITORY: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform
-        run: |
-          echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          digest=$("$RUNNER_TEMP/flux" push artifact "$REPOSITORY:$GITHUB_SHA" \
-            --path=projects/rawkode.cloud/gitops \
-            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA" --output json |
-            jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$"))')
-          printf 'Commit `%s` yielded `%s@%s`\n' "$GITHUB_SHA" "$REPOSITORY" "$digest" >>"$GITHUB_STEP_SUMMARY"
-          PATH="$RUNNER_TEMP:$PATH" bash projects/rawkode.cloud/ops/verify-bundle.sh "${digest#sha256:}"
-          echo 'Verified anonymous pull, exact files and observer RBAC.' >>"$GITHUB_STEP_SUMMARY"
