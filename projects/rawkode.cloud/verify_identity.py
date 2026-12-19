@@ -120,8 +120,7 @@ for rule in observer["rules"]:
     assert "*" not in rule["apiGroups"] and "nonResourceURLs" not in rule
     assert set(rule["resources"]) <= {
         "nodes", "namespaces", "pods", "services", "events", "persistentvolumeclaims",
-        "daemonsets", "deployments", "replicasets", "statefulsets", "kustomizations",
-        "helmreleases", "ocirepositories", "helmrepositories",
+        "daemonsets", "deployments", "replicasets", "statefulsets",
     }
 assert any("" in rule["apiGroups"] and "pods" in rule["resources"] for rule in observer["rules"])
 print("Verified exact ingress per node. Rendered RBAC grants pod reads and excludes Secrets, writes, exec and port-forward.")

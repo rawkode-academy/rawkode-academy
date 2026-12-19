@@ -45,7 +45,7 @@ def state(path, name):
 
 def local_inputs():
     require(Path.cwd() == project.parents[1] / "infrastructure/rawkode-cloud", "working directory")
-    require((project / "model/site.cue").is_file(), "projects/rawkode.cloud/model/site.cue")
+    require((project / "model/site.cue").is_file() and not (project / "model/site.cue").is_symlink(), "projects/rawkode.cloud/model/site.cue")
     for key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"):
         require(os.environ.get(key, "").strip(), key)
     provider = project / ".tmp/terraform-provider-cloud"
@@ -71,9 +71,23 @@ def local_inputs():
 
     site = json.loads(local("cue", "export", "./model", "-e", "deployment.production"))
     graph = json.loads(local("cue", "export", "../../infrastructure/rawkode-cloud", "-e", "infrastructure.resources"))
-    commit = local("git", "rev-parse", "HEAD")
-    expected = local(sys.executable, "-I", "ops/bundle.py", "digest", commit)
-    require(expected == site["platformDigest"], "approved OCI digest for this checkout")
+    # The reviewed CUE tree is the source of truth, including untracked
+    # files CUE would merge. Only the local site inventory may vary.
+    root = project.parents[1]
+    for folder in (project / "render", project / "model", project / "lifecycle", project / "ops", Path.cwd()):
+        names = local("git", "--no-replace-objects", "ls-tree", "-r", "--full-tree",
+                      "--name-only", "HEAD", "--", ":/" + str(folder.relative_to(root))).splitlines()
+        names = [f for f in names if f.endswith((".cue", ".sh", ".py", ".service"))]
+        inputs = {str(f.relative_to(root)) for f in folder.iterdir()
+                  if f.suffix in (".cue", ".sh", ".py", ".service") and f != project / "model/site.cue"}
+        require(inputs and inputs == set(names), "reviewed " + folder.name + " files")
+        actual = local("git", "hash-object", "--no-filters", *(str(root / name) for name in names)).splitlines()
+        expected = local("git", "--no-replace-objects", "rev-parse", *("HEAD:" + name for name in names)).splitlines()
+        require(not folder.is_symlink() and all((root / name).is_file() and not (root / name).is_symlink()
+                                                for name in names) and actual == expected,
+                "unchanged " + folder.name + " files")
+    require(graph["platform"]["configuration"]["revision"] ==
+            graph["warpgate"]["configuration"]["platform_revision"], "platform revision")
     require(len(graph) == 25, "complete production resource graph")
     return site, graph
 
@@ -109,8 +123,13 @@ def guard():
         require(record["slot"] == slot and all(record[key] == desired[key] for key in (
             "project_id", "zone", "offer_id", "option_id", "option_mode", "commitment",
             "monthly_cents", "setup_cents", "name", "private_ip")), "approved inventory")
-    subprocess.run(["bash", "ops/verify-bundle.sh", site["platformDigest"]], cwd=project,
-                   check=True, timeout=180, capture_output=True)
+    # Legacy OCI-backed records require separate migration. No takeover
+    # of old state, even when a cluster cannot currently be contacted.
+    require(all("source_digest" not in record for record in records.values()), "legacy platform state")
+    if records.keys() & {"cloud_etcd.quorum", "cloud_gateway.gateway", "cloud_cilium.cilium",
+                         "cloud_platform.platform", "cloud_warpgate.warpgate"}:
+        subprocess.run(["bash", "ops/check-owner.sh", site["clusterCA"]], cwd=project,
+                       check=True, timeout=90, capture_output=True)
     print("verified")
 
 
@@ -118,4 +137,4 @@ if __name__ == "__main__":
     try:
         guard()
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-        sys.exit("Refused production apply. Verify site inventory, state access, ledger and platform bundle.")
+        sys.exit("Refused production apply. Verify site inventory, state access, ledger and platform ownership.")

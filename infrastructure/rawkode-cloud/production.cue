@@ -25,13 +25,12 @@ for _, site in cloud.deployment {
 	let hosts = render.#ApprovedSources
 	let services = lifecycle.#Services & {
 		ca:         site.clusterCA
-		digest:     site.platformDigest
 		generation: site.credentialGeneration
 		initialize: site.bootstrap
 		gateway:    p.versions.gatewayAPI
 		machines:   [p.nodes, [p.api, p.schematic, p.uplink, p.disk, p.versions.talos, p.versions.kubernetes, hosts]]
 		networking: [p.versions.cilium, p.versions.gatewayAPI, render.cilium]
-		platform:   [p.versions.flux, render.bootstrap, render.store]
+		platform:   render.platform
 	}
 	let root = infrastructure.resources
 	let cluster = {cluster_ca: site.clusterCA}
@@ -111,8 +110,8 @@ for _, site in cloud.deployment {
 				type:      "cloud_warpgate"
 				dependsOn: ["platform"]
 				configuration: edge & {
-					source_digest: site.platformDigest
-					revision:      hex.Encode(sha256.Sum256(json.Marshal([p.warpgate, render.warpgate, render.resources, site.credentialGeneration, site.platformDigest])))
+					platform_revision: services.resources.platform.configuration.revision
+					revision:          hex.Encode(sha256.Sum256(json.Marshal([p.warpgate, render.warpgate, render.resources, services.resources.platform.configuration.revision])))
 				}
 			}
 		}

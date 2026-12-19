@@ -18,7 +18,7 @@ openssl genrsa -out sa.key 2048 2>/dev/null
 etcd --data-dir="$work/data" --listen-client-urls="$client" --advertise-client-urls="$client" \
   --listen-peer-urls="$peer" --initial-advertise-peer-urls="$peer" --initial-cluster="default=$peer" >etcd.log 2>&1 &
 etcd=$!
-kube-apiserver --etcd-servers="$client" --bind-address=127.0.0.1 --advertise-address=127.0.0.1 \
+kube-apiserver --etcd-servers="$client" --disable-admission-plugins=ValidatingAdmissionWebhook --bind-address=127.0.0.1 --advertise-address=127.0.0.1 \
   --secure-port="$secure" --client-ca-file=ca.crt --tls-cert-file=server.crt --tls-private-key-file=server.key \
   --service-cluster-ip-range=10.96.0.0/24 --service-account-key-file=sa.key --service-account-signing-key-file=sa.key \
   --service-account-issuer=https://localhost --authorization-mode=RBAC >api.log 2>&1 &
@@ -72,6 +72,15 @@ api_test() {
   jq -e '.data.summary.update==1' result >/dev/null
   apply
   kubectl get crd gateways.gateway.networking.k8s.io -o name
+  # There are no webhook pods here. Simulate controller status and events only.
+  # Exercise the actual adapter and RBAC against this loopback API.
+  (cd "$src" && python3 -I ops/platform.py render)
+  mkdir -p projects/rawkode.cloud/{.tmp,ops} infrastructure/rawkode-cloud
+  cp -r "$src"/{render,model} projects/rawkode.cloud/
+  rm -f projects/rawkode.cloud/model/site.cue
+  cp "$src"/ops/platform.py projects/rawkode.cloud/ops/
+  cp "$src"/.tmp/external-secrets-*.tgz projects/rawkode.cloud/.tmp/
+  (cd projects/rawkode.cloud && python3 -I "$src/tests/platform.py" "$secure")
   plan
   jq -e '.data.summary.unchanged==1' result >/dev/null
 }

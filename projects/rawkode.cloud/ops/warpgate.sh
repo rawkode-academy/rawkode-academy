@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # cuenv may append task summaries to stdout. Write the two distinct Warpgate
-# inputs directly, outside the cluster's GitOps bundle.
+# inputs directly, outside the cluster.
 set -euo pipefail
 umask 077
 mkdir -p .tmp

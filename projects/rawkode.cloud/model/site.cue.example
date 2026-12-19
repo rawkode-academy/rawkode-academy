@@ -13,7 +13,6 @@ deployment: production: {
     maxMonthlyCents:      int & >0 // server plus option
     maxSetupCents:        int & >=0 // one-time fee
     clusterCA:            "<Talos OS CA DER SHA-256, lowercase hex>"
-    platformDigest:       "<published cloud-platform SHA-256, lowercase hex>"
     credentialGeneration: 1
     isolation:            "external-acl-confirmed"
     bootstrap:            "initialize-empty-quorum"

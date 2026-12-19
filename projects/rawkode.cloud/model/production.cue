@@ -14,12 +14,10 @@ production: {
 	uplink:  "eno1"
 	disk:    "/dev/nvme0n1"
 	api:     "https://\(nodes.cp01.ip):6443"
-	gitops:  "oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform"
 	versions: {
 		talos:      "v1.13.14"
 		kubernetes: "1.36.8"
 		cilium:     "1.20.6"
-		flux:       "v2.10.2"
 		gatewayAPI: "v1.4.1"
 	}
 	academy: {
