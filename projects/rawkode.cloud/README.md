@@ -66,6 +66,7 @@ The NetBird setup key works once, for a day. To rebuild the NetBird server, repl
 
 - **Talos and Kubernetes:** change `_talosVersion` or `_kubernetesVersion` and apply. Nodes are upgraded one at a time. Leave `_bootTalosVersion` alone: changing it replaces the servers.
 - **Cilium:** change the version in `scripts/cilium.sh`, run `cuenv t cilium`, review the diff and apply. Talos only adds missing manifests, so run `talosctl upgrade-k8s` or apply the file yourself to update a running cluster.
+- **Gateway API:** keep the version in `_extraManifests` the same as the one in Cilium's `go.mod`. After applying, run `kubectl apply --server-side --force-conflicts -f` with that URL and restart `cilium-operator`, which only checks for these resources when it starts.
 
 ## Release the Flux bundle
 

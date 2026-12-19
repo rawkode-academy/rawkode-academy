@@ -58,6 +58,7 @@ _talosSchematic:   "ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c
 
 _networkCIDR:   "10.77.0.0/16"
 _subnetCIDR:    "10.77.0.0/24"
+_podCIDR:       "10.244.0.0/16"
 _netbirdIP:     "10.77.0.10"                       // Routes NetBird peers to this network
 _apiEndpointIP: "10.77.0.11"                       // Load balancer, used by the nodes themselves
 _apiHost:       "kubernetes.rawkode.cloud"
@@ -161,8 +162,15 @@ _networkRules: [
 	{
 		name:     "cilium-health"
 		protocol: "tcp"
-		ports:    [4240, 4244]
+		ports:    [4240]
 		ingress:  _memberIngress
+	},
+	{
+		// Hubble Relay runs as a pod and reads flows from every node.
+		name:     "hubble"
+		protocol: "tcp"
+		ports:    [4244]
+		ingress:  list.Concat([_memberIngress, [{subnet: _podCIDR}]])
 	},
 	{
 		name:     "cilium-vxlan"
@@ -176,8 +184,9 @@ _networkRules: [
 // and GitOps. Regenerate the Cilium file with `cuenv t cilium`.
 _ciliumManifest: string @embed(file=manifests/cilium.yaml, type=text)
 _fluxSync:       string @embed(file=manifests/flux-sync.yaml, type=text)
+// Match the Gateway API version to the one Cilium is built with.
 _extraManifests: [
-	"https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.4.1/experimental-install.yaml",
+	"https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.3/experimental-install.yaml",
 	"https://github.com/fluxcd/flux2/releases/download/v2.10.2/install.yaml",
 ]
 
@@ -357,7 +366,7 @@ infrastructure: {
 									allowSchedulingOnControlPlanes: true
 									network: {
 										cni: name: "none"
-										podSubnets:     ["10.244.0.0/16"]
+										podSubnets:     [_podCIDR]
 										serviceSubnets: ["10.96.0.0/12"]
 									}
 									proxy: disabled: true
