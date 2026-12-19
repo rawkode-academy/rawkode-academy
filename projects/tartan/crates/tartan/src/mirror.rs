@@ -1195,6 +1195,7 @@ mod tests {
             url: "git@github.com:acme/web.git".into(),
             force,
             prune,
+            pull: None,
         }
     }
 

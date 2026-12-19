@@ -35,7 +35,9 @@
 //! three change only when the forge restarts with a new configuration.
 //!
 //! `mirrors: known_hosts` lists SSH host keys, as `known_hosts` lines, that repositories' push
-//! mirrors may push to besides GitHub's, which the forge knows.
+//! mirrors may push to besides GitHub's, which the forge knows. `mirrors: pull` maps repository
+//! paths to public `https://` remotes whose `main` each repository's `main` follows, like a
+//! repository's own `mirrors: <name>: pull`, but in effect before the repository says so itself.
 //!
 //! The package is evaluated natively, with no registry: it is the operator's file, not a
 //! repository's, and imports nothing but CUE's standard library. CUE's evaluator in the forge
@@ -89,6 +91,8 @@ pub struct Deployment {
     pub ci: Option<CiDeploymentConfig>,
     /// SSH host keys, as `known_hosts` lines, push mirrors may push to besides GitHub's.
     pub mirror_known_hosts: Vec<String>,
+    /// Repository paths whose `main` follows a public `https://` remote's (`mirrors: pull`).
+    pub mirror_pulls: std::collections::BTreeMap<String, String>,
     /// Where the forge keeps the secrets it makes (`secrets:`): a cloud backend, or `None` for
     /// the forge's own object store (`kind: "local"`, the default).
     pub secrets: Option<CloudSecretBackend>,
@@ -512,9 +516,43 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
                     return invalid(format!("mirrors.known_hosts is {other}, not a list"));
                 }
             }
+            match mirrors.remove("pull") {
+                None => {}
+                Some(Value::Object(pulls)) => {
+                    for (path, url) in pulls {
+                        let path_ok = !path.is_empty()
+                            && path.split('/').all(|segment| {
+                                !segment.is_empty()
+                                    && segment != "."
+                                    && segment != ".."
+                                    && segment.chars().all(|c| {
+                                        c.is_ascii_lowercase()
+                                            || c.is_ascii_digit()
+                                            || matches!(c, '-' | '_' | '.')
+                                    })
+                            });
+                        if !path_ok {
+                            return invalid(format!(
+                                "mirrors.pull: {path:?} is not a repository path such as \"acme/web\""
+                            ));
+                        }
+                        match url {
+                            Value::String(url) if crate::mirrors::valid_pull_url(&url) => {
+                                deployment.mirror_pulls.insert(path, url);
+                            }
+                            other => {
+                                return invalid(format!(
+                                    "mirrors.pull.{path:?} is {other}, not an https remote such as \"https://github.com/acme/web.git\""
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some(other) => return invalid(format!("mirrors.pull is {other}, not a struct")),
+            }
             if let Some(key) = mirrors.keys().next() {
                 return invalid(format!(
-                    "mirrors.{key} is not a setting: mirrors has known_hosts"
+                    "mirrors.{key} is not a setting: mirrors has known_hosts and pull"
                 ));
             }
         }
@@ -1014,6 +1052,14 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
         let deployment =
             parse(json!({"owners": [OWNER], "mirrors": {"known_hosts": [line]}})).expect("valid");
         assert_eq!(deployment.mirror_known_hosts, [line]);
+        let deployment = parse(json!({"owners": [OWNER], "mirrors": {"pull": {
+            "rawkode-academy": "https://github.com/rawkode-academy/rawkode-academy.git"
+        }}}))
+        .expect("valid");
+        assert_eq!(
+            deployment.mirror_pulls["rawkode-academy"],
+            "https://github.com/rawkode-academy/rawkode-academy.git"
+        );
         for (mirrors, expected) in [
             (json!({"known_hosts": "x"}), "not a list"),
             (
@@ -1021,6 +1067,14 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
                 "not a known_hosts line",
             ),
             (json!({"github": {}}), "mirrors has known_hosts"),
+            (
+                json!({"pull": {"Acme/Web": "https://github.com/acme/web.git"}}),
+                "not a repository path",
+            ),
+            (
+                json!({"pull": {"acme/web": "git@github.com:acme/web.git"}}),
+                "not an https remote",
+            ),
         ] {
             let error = refused(json!({"owners": [OWNER], "mirrors": mirrors}));
             assert!(error.contains(expected), "{mirrors}: {error}");
