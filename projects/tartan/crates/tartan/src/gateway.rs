@@ -150,6 +150,13 @@ pub fn router(state: GatewayState) -> Router {
         .nest("/-/api", api)
         .merge(auth)
         .route("/-/hooks/git-host", post(git_host_events))
+        // A CI runner pushes its result with a per-attempt secret, not a Tartan credential.
+        .route(
+            "/-/ci/attempts/{attempt_id}/result",
+            post(crate::ci_routes::runner_result).layer(axum::extract::DefaultBodyLimit::max(
+                crate::ci_routes::MAX_RUNNER_RESULT_BYTES + 1,
+            )),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
         .route("/-/health", get(ready))

@@ -11,8 +11,9 @@ use base64::engine::general_purpose::STANDARD;
 use clap::Parser;
 use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, BootstrapOptions,
-    DEFAULT_EXECUTION_TIMEOUT_SECS, DEFAULT_GIT_TIMEOUT_SECS, REGISTRY_GRANT_ENV_VAR,
-    UnresolvableBasePolicy, run_attempt,
+    DEFAULT_EXECUTION_TIMEOUT_SECS, DEFAULT_GIT_TIMEOUT_SECS, PushOutcome, REGISTRY_GRANT_ENV_VAR,
+    RESULT_PUSH_WINDOW, RESULT_TOKEN_ENV_VAR, UnresolvableBasePolicy, push_result, pushable_result,
+    run_attempt,
 };
 
 #[derive(Debug, Parser)]
@@ -29,6 +30,21 @@ struct Cli {
     /// Maximum seconds to stay alive in `--standby` mode before exiting cleanly.
     #[arg(long, default_value_t = 3660)]
     standby_max_secs: u64,
+
+    /// Start the attempt in its own session and return at once (printing `started`), so the
+    /// command that launched it does not stay open for the length of the build. Use with
+    /// `--result-url`: the attempt then pushes its result to the forge itself.
+    #[arg(long)]
+    detach: bool,
+
+    /// Set on the process `--detach` starts; not for direct use.
+    #[arg(long, hide = true)]
+    detached_child: bool,
+
+    /// Forge URL the attempt pushes its `BootstrapEnvelope` to when it ends, authenticated by
+    /// the secret in `TARTAN_BOOTSTRAP_RESULT_TOKEN`.
+    #[arg(long)]
+    result_url: Option<String>,
 
     /// Launch spec encoded as raw JSON.
     #[arg(long, conflicts_with_all = ["spec_b64", "spec_file"])]
@@ -257,10 +273,67 @@ fn run_standby(max_secs: u64) -> ExitCode {
     })
 }
 
+/// Marks that this runner container has started its attempt, so a retried or replayed start
+/// (a lost `RunCommandSync` answer, a forge restart) never runs the build twice.
+const STARTED_MARKER: &str = "/tmp/tartan-attempt.started";
+
+/// Starts this program again without `--detach` and returns without waiting for it.
+fn detach() -> ExitCode {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(STARTED_MARKER)
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            println!("already-started");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("tartan-attempt-bootstrap: could not mark the attempt started: {error}");
+            return ExitCode::from(2);
+        }
+    }
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os()
+        .skip(1)
+        .filter(|arg| arg != "--detach")
+        .collect();
+    args.push("--detached-child".into());
+    let spawned = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    });
+    match spawned {
+        Ok(_) => {
+            println!("started");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("tartan-attempt-bootstrap: could not start the attempt: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.standby {
         return run_standby(cli.standby_max_secs);
+    }
+    if cli.detach {
+        if cli.result_url.is_none() {
+            eprintln!("tartan-attempt-bootstrap: --detach needs --result-url");
+            return ExitCode::from(2);
+        }
+        return detach();
+    }
+    if cli.detached_child {
+        // Leave the launching command's session so its end does not end the attempt.
+        let _ = rustix::process::setsid();
     }
     // Emit OTLP traces when configured and stderr logs only when RUST_LOG is set; stdout stays
     // strictly reserved for the single JSON `BootstrapEnvelope` line.
@@ -294,6 +367,24 @@ fn main() -> ExitCode {
 
     if let Some(guard) = telemetry.as_mut() {
         guard.shutdown();
+    }
+
+    if let Some(url) = cli.result_url.as_deref() {
+        let token = std::env::var(RESULT_TOKEN_ENV_VAR).unwrap_or_default();
+        match pushable_result(&envelope) {
+            Ok(body) => match push_result(url, &token, body, RESULT_PUSH_WINDOW) {
+                PushOutcome::Recorded => {}
+                PushOutcome::Refused(status) => {
+                    eprintln!("tartan-attempt-bootstrap: the forge refused the result ({status})");
+                }
+                PushOutcome::GaveUp(error) => {
+                    eprintln!("tartan-attempt-bootstrap: could not push the result: {error}");
+                }
+            },
+            Err(error) => {
+                eprintln!("tartan-attempt-bootstrap: failed to serialize the result: {error}");
+            }
+        }
     }
 
     match serde_json::to_string(&envelope) {

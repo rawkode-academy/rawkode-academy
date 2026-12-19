@@ -167,6 +167,7 @@ async fn main() -> Result<()> {
     let clock: Arc<dyn tartan_forge::Clock> = Arc::new(SystemClock);
     let ci_runtime = tartan::ci_runtime::build_ci_runtime(
         &forge_id,
+        settings.public_url.origin(),
         deployment.ci.as_ref(),
         &|name| std::env::var(name).ok(),
         clock.clone(),

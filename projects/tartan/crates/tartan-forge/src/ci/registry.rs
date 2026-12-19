@@ -42,6 +42,19 @@ pub fn grant_secret(attempt_id: &str, lease_token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// The bearer secret a runner presents to `POST /-/ci/attempts/<attempt>/result` when it
+/// pushes its result. Derived from the attempt's lease token under its own domain, so it
+/// cannot be used as a registry grant and the lease token itself never leaves the forge.
+#[must_use]
+pub fn result_secret(attempt_id: &str, lease_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tartan-ci-runner-result\0");
+    hasher.update(attempt_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(lease_token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Splits a presented grant into its attempt id and secret, or `None` when it is not one.
 #[must_use]
 pub fn parse_grant(secret: &str) -> Option<(&str, &str)> {
@@ -133,6 +146,16 @@ mod tests {
             grant_secret(ATTEMPT, "lease_a"),
             grant_secret("att_other", "lease_a")
         );
+    }
+
+    #[test]
+    fn result_secrets_are_distinct_from_grants_and_bound_to_the_lease() {
+        let secret = result_secret("att_1", "lease_1");
+        assert_eq!(secret.len(), 64);
+        assert_eq!(secret, result_secret("att_1", "lease_1"));
+        assert_ne!(secret, result_secret("att_1", "lease_2"));
+        assert_ne!(secret, result_secret("att_2", "lease_1"));
+        assert!(!grant_secret("att_1", "lease_1").contains(&secret));
     }
 
     #[test]

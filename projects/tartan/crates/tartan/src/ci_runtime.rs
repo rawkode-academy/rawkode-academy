@@ -29,9 +29,11 @@ pub struct CiRuntime {
 }
 
 /// Builds the CI runner backend and optional `self_issuer` public discovery/JWKS state from
-/// `deployment.ci` using `env_lookup` for any `*_env` variables.
+/// `deployment.ci` using `env_lookup` for any `*_env` variables. Runners push their results to
+/// `public_url` (the forge's own origin).
 pub fn build_ci_runtime(
     forge_id: &str,
+    public_url: &str,
     ci_config: Option<&CiDeploymentConfig>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
     clock: Arc<dyn Clock>,
@@ -96,7 +98,10 @@ pub fn build_ci_runtime(
                 ns_cfg,
                 auth,
                 clock,
-                NamespaceBackendOptions::default(),
+                NamespaceBackendOptions {
+                    result_base_url: Some(public_url.to_owned()),
+                    ..NamespaceBackendOptions::default()
+                },
             )?;
 
             Ok(CiRuntime {

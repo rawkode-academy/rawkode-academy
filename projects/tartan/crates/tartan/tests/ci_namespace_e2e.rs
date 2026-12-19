@@ -41,7 +41,9 @@ use tartan::ci_oidc::{CI_OIDC_DISCOVERY_PATH, CI_OIDC_JWKS_PATH};
 use tartan::ci_runtime::build_ci_runtime;
 use tartan::ci_sweeper::sweep_orphans_once;
 use tartan::{GatewayState, RegistryStore, router};
-use tartan_attempt_bootstrap::{BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES};
+use tartan_attempt_bootstrap::{
+    BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES, RESULT_TOKEN_ENV_VAR,
+};
 use tartan_config::deployment::{
     CiBackendConfig, CiDeploymentConfig, NamespaceAuthConfig, NamespaceBackendConfig,
     OidcTokenProviderConfig, Readers,
@@ -589,10 +591,32 @@ async fn handle_run_command(
             .unwrap_or(MockRunBehavior::Pass)
     };
 
+    let started = (
+        StatusCode::OK,
+        Json(json!({
+            "exit_code": 0,
+            "stdout": STANDARD.encode("started\n"),
+            "stderr": ""
+        })),
+    );
+    assert!(
+        cmd.iter().any(|a| a == "--detach"),
+        "bootstrap must start detached"
+    );
     if matches!(behavior, MockRunBehavior::Hanging) {
-        // Stay running until aborted by cancel/timeout/drain.
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        // The runner starts but never pushes a result: the attempt stays running until
+        // cancel/timeout/drain.
+        return started;
     }
+    let result_url = cmd
+        .windows(2)
+        .find(|w| w[0] == "--result-url")
+        .map(|w| w[1].clone())
+        .expect("bootstrap command carries --result-url");
+    let result_token = body["command"]["environment"][RESULT_TOKEN_ENV_VAR]
+        .as_str()
+        .expect("result token in command.environment")
+        .to_owned();
 
     let envelope = match behavior {
         MockRunBehavior::Pass | MockRunBehavior::AmbiguousCreatePass => {
@@ -715,14 +739,26 @@ async fn handle_run_command(
         MockRunBehavior::Hanging | MockRunBehavior::QuotaExceeded => unreachable!(),
     };
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "exit_code": envelope.exit_code,
-            "stdout": STANDARD.encode(serde_json::to_string(&envelope).expect("json")),
-            "stderr": ""
-        })),
-    )
+    // Like the detached bootstrap, push the result to the forge after the start call returns.
+    let http = st.http.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let body = tartan_attempt_bootstrap::pushable_result(&envelope).expect("json");
+        let response = http
+            .post(&result_url)
+            .bearer_auth(&result_token)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .expect("push result to forge");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::NO_CONTENT,
+            "forge must record the runner's pushed result"
+        );
+    });
+    started
 }
 
 fn write_self_issuer_key(dir: &TempDir) -> std::path::PathBuf {
@@ -845,6 +881,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
     let key_path_str = key_path.display().to_string();
     let ci_runtime = build_ci_runtime(
         &forge_id,
+        &base,
         Some(&ci_config),
         &|k| (k == "TARTAN_CI_OIDC_KEY_FILE").then(|| key_path_str.clone()),
         clock.clone(),
