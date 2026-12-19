@@ -5,7 +5,7 @@ are [walgit](https://github.com/tobi/walgit), which keeps repositories in an S3-
 ([RustFS](https://rustfs.com) in development). The web interface (`web/`) is Astro with Vue single-file components and
 Panda CSS.
 
-See [Tartan MCP](mcp/README.md) for Git clone instructions and same-repository draft pull requests.
+See [Working with agents](docs/src/content/docs/agents.mdx) for hosted MCP access, Git clone instructions and same-repository draft pull requests.
 
 ## Architecture
 
@@ -107,8 +107,8 @@ drop.
 
 ### Working with agents
 
-[Connect a client](docs/src/content/docs/agents.mdx) to the forge's hosted MCP server at `/mcp`
-([`mcp/`](mcp/README.md)), which signs in with OAuth. It exposes repository context, cuenv project
+[Connect a client](docs/src/content/docs/agents.mdx) to the forge's hosted MCP server at `/mcp`,
+which signs in with OAuth. It exposes repository context, cuenv project
 discovery, commit impact, resumable event pages and the installed extensions' tools, alongside
 short-lived Git credentials and draft pull requests. Clients that support MCP Events can subscribe
 to repository and extension events.

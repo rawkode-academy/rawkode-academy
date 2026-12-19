@@ -51,6 +51,9 @@ TARTAN_LOG_FORMAT = "json"
 guest_path = "/etc/tartan/forge.cue"
 local_path = "forge.cue"
 
+[[restart]]
+policy = "always"
+
 [http_service]
 internal_port = 8080
 force_https = true

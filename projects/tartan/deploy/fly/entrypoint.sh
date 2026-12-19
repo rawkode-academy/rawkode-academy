@@ -18,20 +18,32 @@ if [[ "$(stat -c %u "$data")" != "$uid" ]]; then
 fi
 
 # The Rivet engine writes its output to files on the volume, not to the machine's log. Show
-# the end of the previous run's, so a crash loop's cause reaches `fly logs`.
-engine_logs="$data/.rivetkit/var/logs/rivet-engine"
+# the end of the previous run's logs on stderr so a crash loop's cause reaches `fly logs`.
+engine_logs="${RIVETKIT_STORAGE_PATH:-$data}/.rivetkit/var/logs/rivet-engine"
 if [[ -d "$engine_logs" ]]; then
 	while IFS= read -r log; do
 		[[ -n "$log" ]] || continue
-		echo "--- previous rivet engine log: $(basename "$log") (last 40 lines)"
-		tail -n 40 "$log" || true
-	done < <(find "$engine_logs" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 2 | cut -d' ' -f2-)
+		echo "--- previous rivet engine log: $(basename "$log") (last 100 lines)" >&2
+		tail -n 100 "$log" >&2 || true
+	done < <((find "$engine_logs" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 2 | cut -d' ' -f2-) || true)
 fi
+
+write_secret_b64() {
+	local target="$1"
+	local value="$2"
+	local dir
+	dir="$(dirname "$target")"
+	mkdir -p "$dir"
+	local tmp="${target}.tmp.$$"
+	(umask 077 && printf '%s' "$value" | base64 -d >"$tmp") || { rm -f "$tmp"; return 1; }
+	chown "$uid:$gid" "$tmp"
+	chmod 0600 "$tmp"
+	mv -f "$tmp" "$target"
+}
 
 if [[ -n "${TARTAN_OAUTH_KEYS_B64:-}" ]]; then
 	keys="${TARTAN_OAUTH_KEYS_FILE:-$data/oauth-keys.json}"
-	(umask 077 && printf '%s' "$TARTAN_OAUTH_KEYS_B64" | base64 -d >"$keys")
-	chown "$uid:$gid" "$keys"
+	write_secret_b64 "$keys" "$TARTAN_OAUTH_KEYS_B64"
 	export TARTAN_OAUTH_KEYS_FILE="$keys"
 fi
 unset TARTAN_OAUTH_KEYS_B64
@@ -41,10 +53,11 @@ unset TARTAN_OAUTH_KEYS_B64
 # Like the OAuth keys it must be 0600 and owned by tartan.
 if [[ -n "${TARTAN_CI_OIDC_KEY_B64:-}" ]]; then
 	ci_key="${TARTAN_CI_OIDC_KEY_FILE:-$data/ci-oidc-key.json}"
-	(umask 077 && printf '%s' "$TARTAN_CI_OIDC_KEY_B64" | base64 -d >"$ci_key")
-	chown "$uid:$gid" "$ci_key"
+	write_secret_b64 "$ci_key" "$TARTAN_CI_OIDC_KEY_B64"
 	export TARTAN_CI_OIDC_KEY_FILE="$ci_key"
 fi
 unset TARTAN_CI_OIDC_KEY_B64
 
+# Hand off via exec so tini forwards SIGTERM/SIGINT directly to tartan-container (and its
+# children) without an extra shell layer trapping signals.
 exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- /usr/local/bin/tartan-container "$@"

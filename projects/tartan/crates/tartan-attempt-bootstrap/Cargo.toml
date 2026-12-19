@@ -15,7 +15,7 @@ rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 tartan-telemetry.workspace = true
-tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "signal", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]

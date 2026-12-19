@@ -18,8 +18,10 @@ rscue-evaluator = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50c
 rscue-core = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
 rscue-export = { git = "https://github.com/rawkode/rscue", rev = "fa1cf61f50ca816fad6a5f4ce39aab1af0267997" }
 glob = "0.3.3"
+futures-util = "=0.3.34"
 hex = "0.4"
 hmac = "0.12"
+http = "=1.5.0"
 object_store = { version = "0.14.2", features = ["aws"] }
 oci-client = { version = "0.18.0", default-features = false, features = ["rustls-tls"] }
 oci-spec = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }
@@ -32,7 +34,7 @@ serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", default-features = false }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-opentelemetry = "0.29"
@@ -73,6 +75,7 @@ tartan-atproto = { path = "crates/tartan-atproto" }
 tartan-attempt-bootstrap = { path = "crates/tartan-attempt-bootstrap" }
 tartan-identity-api = { path = "crates/tartan-identity-api" }
 tartan-config = { path = "crates/tartan-config" }
+tartan-devnet = { path = "crates/tartan-devnet" }
 tartan-extensions = { path = "crates/tartan-extensions" }
 tartan-forge = { path = "crates/tartan-forge" }
 tartan-runner-namespace = { path = "crates/tartan-runner-namespace" }

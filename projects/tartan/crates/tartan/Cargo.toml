@@ -18,11 +18,11 @@ thiserror.workspace = true
 axum.workspace = true
 base64.workspace = true
 # Jetstream's WebSocket stream is split into a sink and a stream (design D10).
-futures-util = "=0.3.34"
+futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
-http = "=1.5.0"
+http.workspace = true
 ipnet.workspace = true
 jacquard-common.workspace = true
 jacquard-identity.workspace = true
@@ -49,8 +49,8 @@ tartan-telemetry.workspace = true
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 zeroize = "1.8"
 ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", "std"] }
-tempfile = "3"
-tokio.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 tokio-tungstenite.workspace = true
 tower-http.workspace = true
@@ -65,7 +65,7 @@ tartan-forge = { workspace = true, features = ["legacy-org-seed", "test-utils"] 
 # identity rules accept.
 tartan-atproto = { workspace = true, features = ["dev-identity"] }
 tartan-attempt-bootstrap.workspace = true
-tartan-devnet = { path = "../tartan-devnet" }
+tartan-devnet.workspace = true
 chrono.workspace = true
 
 [lints]

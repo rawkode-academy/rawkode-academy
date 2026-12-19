@@ -101,10 +101,10 @@ all)
 	forge_env
 
 	tartan_pid=""
-	mcp_pid=""
 	walgit_pid=""
 	pids=()
 	signalled=""
+	stopped=""
 
 	wait_for_exit() {
 		local pid="$1"
@@ -121,16 +121,14 @@ all)
 	}
 
 	# Ordered graceful shutdown: stop the HTTP gateway first so in-flight requests drain while
-	# MCP and walgit remain available, then stop MCP, then stop walgit-server last.
+	# walgit remains available, then stop walgit-server last.
 	stop() {
+		[[ -n "$stopped" ]] && return
+		stopped=1
 		trap - TERM INT
 		if [[ -n "$tartan_pid" ]]; then
 			kill -TERM "$tartan_pid" 2>/dev/null || true
 			wait_for_exit "$tartan_pid" 25
-		fi
-		if [[ -n "$mcp_pid" ]]; then
-			kill -TERM "$mcp_pid" 2>/dev/null || true
-			wait_for_exit "$mcp_pid" 10
 		fi
 		if [[ -n "$walgit_pid" ]]; then
 			kill -TERM "$walgit_pid" 2>/dev/null || true
@@ -138,18 +136,6 @@ all)
 		fi
 	}
 	trap 'signalled=1; stop' TERM INT
-
-	# The MCP process has no need for storage, identity, Git host or engine secrets.
-	# The gateway proxies /mcp and the adapter calls back over loopback.
-	if [[ -n "${TARTAN_MCP_REDIRECT_URI:-}" && -x /usr/local/bin/node && -f /usr/share/tartan/mcp/server.js ]]; then
-		mcp_env=("TARTAN_ORIGIN=${TARTAN_PUBLIC_URL:?}" "TARTAN_GATEWAY=http://127.0.0.1:8080")
-		if [[ -n "${TARTAN_MCP_REPO:-}" ]]; then
-			mcp_env+=("TARTAN_REPO=$TARTAN_MCP_REPO")
-		fi
-		env -i "${mcp_env[@]}" /usr/local/bin/node /usr/share/tartan/mcp/server.js &
-		mcp_pid=$!
-		pids+=("$mcp_pid")
-	fi
 
 	# Isolate walgit-server's environment so gateway/engine/identity secrets (RIVET_TOKEN,
 	# TARTAN_SECRETS_KEY, OIDC secrets, OAuth keys) are never exposed to it.

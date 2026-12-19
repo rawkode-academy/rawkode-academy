@@ -19,7 +19,7 @@ tartan-config.workspace = true
 tartan-forge.workspace = true
 tartan-telemetry.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
@@ -27,6 +27,7 @@ axum.workspace = true
 jose-jwk.workspace = true
 p256.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [lints]
 workspace = true
