@@ -8,10 +8,10 @@ require (
 	github.com/fluxcd/kustomize-controller/api v1.10.3
 	github.com/fluxcd/source-controller/api v1.10.3
 	github.com/infisical/go-sdk v0.9.2
-	github.com/scaleway/scaleway-sdk-go v1.42.0
+	github.com/scaleway/scaleway-sdk-go v1.43.0
 	github.com/siderolabs/talos/pkg/machinery v1.14.8
 	github.com/spf13/cobra v1.10.2
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
@@ -232,7 +232,7 @@ require (
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
 	golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e // indirect
-	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
