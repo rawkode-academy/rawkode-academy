@@ -1,7 +1,7 @@
 [package]
 name = "tartan-ext"
 version = "0.2.0"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 description = "Rust SDK for Tartan extensions: the tartan:ext@0.2.0 WIT world, defaults, tartan-ui@2 builders and an SQL helper"
 publish = false
@@ -20,3 +20,10 @@ jsonschema = { version = "0.33", default-features = false }
 
 # Built for wasm32-unknown-unknown, outside the host workspace.
 [workspace]
+
+[lints.rust]
+# wit-bindgen FFI macros require #[allow(unsafe_code)] at the generated boundary.
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"

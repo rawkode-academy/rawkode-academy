@@ -10,16 +10,23 @@
 //!   contribution `issue-panel`, the admin-only `settings.repo` contribution `settings`, and the
 //!   command `ping` running the action `ping`. Each render shows the context the host gave it.
 
-wit_bindgen::generate!({
-    path: "../../wit",
-    world: "extension",
-});
+#[allow(unsafe_code)]
+mod bindings {
+    wit_bindgen::generate!({
+        path: "../../wit",
+        world: "extension",
+    });
 
+    use super::Fixture;
+    export!(Fixture);
+}
+
+use bindings::{Error, Event, GateDecision, Guest, SlotContext};
 use serde_json::{Value, json};
 
-use crate::tartan::ext::sql::{self, Value as SqlValue};
-use crate::tartan::ext::types::Verdict;
-use crate::tartan::ext::{calls, effects};
+use crate::bindings::tartan::ext::sql::{self, Value as SqlValue};
+use crate::bindings::tartan::ext::types::Verdict;
+use crate::bindings::tartan::ext::{calls, effects};
 
 struct Fixture;
 
@@ -182,5 +189,3 @@ fn context_items(renderer: &str, ctx: &SlotContext, props: &Value) -> Vec<Value>
         item("props", json!(props.to_string())),
     ]
 }
-
-export!(Fixture);

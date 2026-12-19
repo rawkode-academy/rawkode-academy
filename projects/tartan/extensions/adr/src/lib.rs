@@ -184,6 +184,7 @@ impl Extension for Adr {
 export!(Adr);
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use tartan_ext::serde_json::json;

@@ -22,3 +22,10 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[lints.rust]
+# wit-bindgen export! expands unsafe FFI glue inside tartan_ext::export!.
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"

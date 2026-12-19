@@ -1296,6 +1296,7 @@ pub fn refused_result(message: &str) -> Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
 	use super::*;
 
