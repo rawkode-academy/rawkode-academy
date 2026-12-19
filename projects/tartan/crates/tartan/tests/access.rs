@@ -363,6 +363,123 @@ async fn rights_by_read_mode() {
     apply(None).await;
     assert_eq!(get(&private, As::Nobody, web).await, 200);
 
+    // Mirror deploy keys stay unprovisioned on GET and require admin + CSRF-checked POST to create.
+    // Query `open` (a second gateway with its own fresh SecretStore that did not receive the push
+    // webhook) so no background mirror sync races with the read-only GET check.
+    apply(Some(
+        "package tartan\nmirrors: github: url: \"git@github.com:acme/web.git\"\n",
+    ))
+    .await;
+    let (code, listed_mirrors, _) = call(
+        &open,
+        As::Cookie(&alice),
+        reqwest::Method::GET,
+        "/-/api/tree/acme/web/-/mirrors",
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{listed_mirrors}");
+    assert_eq!(listed_mirrors[0]["name"], json!("github"));
+    assert_eq!(
+        listed_mirrors[0]["public_key"],
+        json!(""),
+        "GET /-/mirrors must remain read-only and not auto-provision deploy keys"
+    );
+    assert_eq!(
+        call(
+            &open,
+            As::Nobody,
+            reqwest::Method::POST,
+            "/-/api/tree/acme/web/-/mirrors/github/key",
+            None,
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        call(
+            &open,
+            As::Cookie(&bob),
+            reqwest::Method::POST,
+            "/-/api/tree/acme/web/-/mirrors/github/key",
+            None,
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &open,
+            As::CookieNoOrigin(&alice),
+            reqwest::Method::POST,
+            "/-/api/tree/acme/web/-/mirrors/github/key",
+            None,
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &open,
+            As::Cookie(&alice),
+            reqwest::Method::GET,
+            "/-/api/tree/acme/web/-/mirrors/github/key",
+            None,
+        )
+        .await
+        .0,
+        405
+    );
+    assert_eq!(
+        call(
+            &open,
+            As::Cookie(&alice),
+            reqwest::Method::POST,
+            "/-/api/tree/acme/web/-/mirrors/missing/key",
+            None,
+        )
+        .await
+        .0,
+        404
+    );
+    let (code, provisioned, _) = call(
+        &open,
+        As::Cookie(&alice),
+        reqwest::Method::POST,
+        "/-/api/tree/acme/web/-/mirrors/github/key",
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{provisioned}");
+    let public_key = provisioned["public_key"]
+        .as_str()
+        .expect("provisioned public_key");
+    assert!(public_key.starts_with("ssh-ed25519 "), "{provisioned}");
+    let (code, again, _) = call(
+        &open,
+        As::Cookie(&alice),
+        reqwest::Method::POST,
+        "/-/api/tree/acme/web/-/mirrors/github/key",
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{again}");
+    assert_eq!(again["public_key"], json!(public_key));
+    let (code, after_get, _) = call(
+        &open,
+        As::Cookie(&alice),
+        reqwest::Method::GET,
+        "/-/api/tree/acme/web/-/mirrors",
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{after_get}");
+    assert_eq!(after_get[0]["public_key"], json!(public_key));
+    apply(None).await;
+
     // Private-only groups are hidden from guests (both in listings and direct reads).
     assert_eq!(
         forge

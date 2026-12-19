@@ -133,6 +133,30 @@ pub(super) async fn mirrors(http: &Client, base: &str, dir: &Path) {
             .is_some_and(|key| key.starts_with("ssh-ed25519 ")),
         "{mirror}"
     );
+    // Explicit key provisioning is idempotent for configured mirrors and 404 for unknown names.
+    let provisioned: Value = http
+        .post(format!(
+            "{base}/-/api/tree/acme/mirrored/-/mirrors/copy/key"
+        ))
+        .bearer_auth(token())
+        .send()
+        .await
+        .expect("gateway answers")
+        .error_for_status()
+        .expect("success")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(provisioned["public_key"], mirror["public_key"]);
+    let missing = http
+        .post(format!(
+            "{base}/-/api/tree/acme/mirrored/-/mirrors/missing/key"
+        ))
+        .bearer_auth(token())
+        .send()
+        .await
+        .expect("gateway answers");
+    assert_eq!(missing.status().as_u16(), 404);
     let refs = remote(&work, &copy).await;
     assert!(
         refs.contains(&("refs/heads/main".into(), first.clone())),
