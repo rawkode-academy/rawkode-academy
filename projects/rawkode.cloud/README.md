@@ -81,4 +81,4 @@ Flux applies [gitops/](gitops) from an OCI bundle pinned by digest in [manifests
 gh workflow run rawkode-cloud.yml --ref main -f publish=true -f reviewed_sha="$REVIEWED_SHA"
 ```
 
-The job summary shows the new digest. Put it in `manifests/flux-sync.yaml`.
+The job summary shows the new digest. Put it in `manifests/flux-sync.yaml`, then run `kubectl apply -f manifests/flux-sync.yaml` as an admin. Run `cuenv -e production i apply` too, so that new nodes get the same digest: on its own it does not update a running cluster.
