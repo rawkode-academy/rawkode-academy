@@ -21,7 +21,8 @@ cue export "$infra" -e infrastructure | jq -e '
 cue export "$infra" -e env >/dev/null
 cue export "$infra" -e tasks >/dev/null
 cue export ./render -e cilium | jq -e '.kubeProxyReplacement and .k8sServicePort==7445' >/dev/null
-cue export ./render -e platform.store | jq -e '.spec.conditions[0].namespaces==["tartan"] and .spec.provider.infisical.secretsScope.secretsPath=="/projects/tartan"' >/dev/null
+cue export ./render -e bootstrap | jq -e '.items[0].spec.url==("oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform")' >/dev/null
+cue export ./render -e store | jq -e '.spec.conditions[0].namespaces==["tartan"] and .spec.provider.infisical.secretsScope.secretsPath=="/projects/tartan"' >/dev/null
 
 # Independent test module paths, so a future reviewed order never becomes test input.
 sandbox="$lab/infrastructure/rawkode-cloud"
@@ -93,8 +94,10 @@ export PATH="$lab/bin:$PATH"
 source tests/graph.sh
 source tests/production-cue.sh
 bash tests/gateway-install.sh
+bash tests/bundle.sh
 echo 'Checked zero servers, one explicit order and rejected unsafe inputs.'
 talosctl gen secrets -o "$lab/bundle"
+source tests/flux.sh
 source tests/hardware.sh
 for node in cp01 cp02 cp03; do
   (
@@ -116,7 +119,9 @@ for node in cp01 cp02 cp03; do
     grep -Fq "$ip" "$tmp/info"
   )
 done
-cue export ./render -e platform.observer --out json | jq -c '.[]' | awk 'NR>1 {print "---"} {print}' >"$lab/platform.yaml"
+if command -v kubectl >/dev/null; then kubectl kustomize gitops >"$lab/platform.yaml"
+else kustomize build gitops >"$lab/platform.yaml"; fi
+grep -q 'kind: HelmRelease' "$lab/platform.yaml"
 HOME="$lab/home" bash ops/login.sh
 reject env HOME="$lab/home" bash ops/login.sh
 (cd "$project" && bash ops/warpgate.sh)

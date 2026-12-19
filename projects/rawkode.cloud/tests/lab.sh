@@ -54,6 +54,7 @@ _graph:lifecycle.#Rollout & {
   admission:{
     isolation:"external-acl-confirmed"
     bootstrap:"initialize-empty-quorum"
+    platformDigest:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     credentialGeneration:1
   enrollment:verified:{cp01:"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",cp02:"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=",cp03:"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="}
     for k in ["1","2","3"] {

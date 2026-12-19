@@ -13,6 +13,12 @@ if [[ -n ${deployment:-} ]]; then
   [[ $(cat "$ledger/authority") == "$project" ]]
   protected_file "$ledger/talos-secrets.yaml"
   TALOS_SECRETS_YAML=$(cat "$ledger/talos-secrets.yaml")
+  if [[ $kind == platform && $action == apply ]]; then
+    protected_file "$ledger/eso-client-id"
+    protected_file "$ledger/eso-client-secret"
+    ESO_CLIENT_ID=$(cat "$ledger/eso-client-id")
+    ESO_CLIENT_SECRET=$(cat "$ledger/eso-client-secret")
+  fi
 fi
 talos_access
 jq -e '(.nodes|length)==3 and ([.nodes[].ip]|unique|length)==3' <<<"$fleet"
@@ -52,13 +58,12 @@ fresh_quorum() {
 case $kind in
   preflight)
     [[ -n ${deployment:-} ]]
-    for tool in scw ssh ssh-keyscan ssh-keygen curl zstd openssl kubectl helm python3; do
+    for tool in scw ssh ssh-keyscan ssh-keygen curl zstd openssl kubectl helm flux python3; do
       command -v "$tool" >/dev/null
     done
     scw version | grep -Eq '(^|[[:space:]])v?2[.]69[.]0([[:space:]]|$)'
     [[ $(kubectl version --client -o json | jq -r .clientVersion.gitVersion) == v1.36.0 ]]
-    [[ $(helm version --template '{{.Version}}') == v3.19.0 ]]
-    python3 -I ops/platform.py render
+    [[ $(helm version --template '{{.Version}}') == v3.19.0 && $(flux --version) == "flux version 2.10.2" ]]
     source ops/edge.sh
     bash ops/fleet.sh
     edge_preflight
@@ -90,7 +95,8 @@ case $kind in
   gateway|cilium|platform|warpgate)
     [[ $(kubectl version --client -o json | jq -r .clientVersion.gitVersion) == v1.36.0 ]]
     case $kind in
-      cilium|platform|warpgate) [[ $(helm version --template '{{.Version}}') == v3.19.0 ]] ;;
+      cilium) [[ $(helm version --template '{{.Version}}') == v3.19.0 ]] ;;
+      platform|warpgate) [[ $(flux --version) == "flux version 2.10.2" ]] ;;
     esac
     export KUBECONFIG="$tmp/kubeconfig"
     if [[ $action == preflight ]]; then
@@ -104,21 +110,13 @@ case $kind in
     fi
     kubectl config set-cluster "$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')" --server="https://$ip:6443"
     kubectl --request-timeout=10s get --raw=/readyz
-    case $kind in
-      gateway|cilium) python3 -I ops/platform.py ownership ;;
-      platform)
-        state=$(python3 -I ops/platform.py "$action" "$REVIEWED_REVISION" "$ca")
-        status "$state" ;;
-      warpgate)
-        state=$(python3 -I ops/platform.py verify "$REVIEWED_PLATFORM_REVISION" "$ca")
-        if [[ $state != ready ]]; then
-          [[ $action == read ]] && status drift
-          exit 1
-        fi
-        source ops/edge.sh
-        edge_reconcile
-        exit 1 ;;
-    esac
+    if [[ $kind == warpgate ]]; then
+      source ops/flux.sh
+      platform_health
+      source ops/edge.sh
+      edge_reconcile
+      exit 1
+    fi
     if [[ $kind == gateway ]]; then source ops/gateway.sh; fi
     source ops/addons.sh
     ;;

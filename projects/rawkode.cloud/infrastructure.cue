@@ -32,7 +32,7 @@ for _, gate in _commission {
 		nodes:          fleet.nodes
 		machineIntent:  [fleet.api, fleet.schematic, fleet.uplink, fleet.disk, fleet.versions.talos, fleet.versions.kubernetes, render.#ApprovedSources]
 		ciliumIntent:   [fleet.versions.cilium, fleet.versions.gatewayAPI, render.cilium]
-		platformIntent: render.platform
+		platformIntent: [fleet.versions.flux, render.bootstrap, render.store]
 	}
 	infrastructure: {
 		state: s3: {

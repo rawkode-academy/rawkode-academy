@@ -22,6 +22,7 @@ import (
 	clusterCA:            #Hash
 	isolation!:           "external-acl-confirmed"
 	bootstrap!:           "initialize-empty-quorum"
+	platformDigest:       #Hash
 	credentialGeneration: int & >=1
 	cp01:                 #Hardware
 	cp02:                 #Hardware & {serverID: !=cp01.serverID, serial: !=cp01.serial}
@@ -42,6 +43,7 @@ import (
 	let cluster = {cluster_ca: gate.clusterCA}
 	let services = #Services & {
 		ca:         gate.clusterCA
+		digest:     gate.platformDigest
 		generation: gate.credentialGeneration
 		initialize: gate.bootstrap
 		gateway:    gatewayVersion
@@ -91,6 +93,7 @@ import (
 // platform definitions. No script orders the cluster lifecycle.
 #Services: {
 	ca:         #Hash
+	digest:     #Hash
 	generation: int & >=1
 	initialize: string
 	gateway:    string
@@ -102,7 +105,7 @@ import (
 	let gatewayChecksums = {"v1.4.1": "553327e0ff32a1a2be446bf93823c8413cf9253ac6a6d5407eebd1e8d269f69e"}
 	machineRevision: hex.Encode(sha256.Sum256(json.Marshal(machines)))
 	let networkRevision = hex.Encode(sha256.Sum256(json.Marshal(networking)))
-	let platformRevision = hex.Encode(sha256.Sum256(json.Marshal([platform, generation])))
+	let platformRevision = hex.Encode(sha256.Sum256(json.Marshal([platform, generation, digest])))
 	resources: {
 		quorum: {
 			type:          "cloud_etcd"
@@ -122,7 +125,7 @@ import (
 		platform: {
 			type:          "cloud_platform"
 			dependsOn:     ["cilium"]
-			configuration: cluster & {revision: platformRevision}
+			configuration: cluster & {revision: platformRevision, source_digest: digest}
 		}
 	}
 }

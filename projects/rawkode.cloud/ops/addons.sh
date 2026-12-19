@@ -28,34 +28,65 @@ cilium_health() {
       jq -e --argjson desired "$(cue export ./render -e cilium)" '.==$desired' &&
     ready_nodes
 }
+source ops/flux.sh
 cilium=$(jq -er .versions.cilium <<<"$fleet")
+flux_version=$(jq -er .versions.flux <<<"$fleet")
 current=$(get_record)
 if [[ -n $current ]]; then
   jq -e --arg ca "$ca" '.data.owner==$ca' <<<"$current"
 else
   # Never take over a preexisting installation just because state was lost.
-  existing=$(kubectl -n kube-system get daemonset cilium --ignore-not-found -o name)
+  case $kind in
+    cilium) existing=$(kubectl -n kube-system get daemonset cilium --ignore-not-found -o name) ;;
+    platform) existing=$(kubectl get namespace flux-system --ignore-not-found -o name) ;;
+  esac
   [[ -z $existing ]]
 fi
 if [[ $action != apply ]]; then
   if [[ -z $current ]]; then status absent; fi
   if ! jq -e --arg rev "$REVIEWED_REVISION" '.data.revision==$rev' <<<"$current"; then status drift; fi
-  if cilium_health; then status ready; fi
+  if [[ $kind == cilium ]]; then
+    if cilium_health; then status ready; fi
+  elif platform_health; then
+    status ready
+  fi
   status drift
 fi
-put_record pending
-cue export ./render -e cilium --out yaml >"$tmp/cilium.yaml"
-[[ $cilium == 1.20.6 ]]
-curl -fsSL --connect-timeout 10 --max-time 120 --retry 2 "https://helm.cilium.io/cilium-$cilium.tgz" -o "$tmp/cilium.tgz"
-echo "f7039072dc5b78e038aa6327deb37f6e74f9a0a659b9a2113e9616aab750d46a  $tmp/cilium.tgz" | sha256sum --check
-helm upgrade --install cilium "$tmp/cilium.tgz" \
-  --version "$cilium" -n kube-system -f "$tmp/cilium.yaml"
-kubectl -n kube-system rollout status daemonset/cilium --timeout=10m
-kubectl wait node --all --for=condition=Ready --timeout=10m
-for ((attempt=0;attempt<90;attempt++)); do
-  if ready_nodes; then break; fi
-  sleep 3
-done
-cilium_health
+case $kind in
+  cilium)
+    put_record pending
+    cue export ./render -e cilium --out yaml >"$tmp/cilium.yaml"
+    helm upgrade --install cilium cilium --repo https://helm.cilium.io \
+      --version "$cilium" -n kube-system -f "$tmp/cilium.yaml"
+    kubectl -n kube-system rollout status daemonset/cilium --timeout=10m
+    kubectl wait node --all --for=condition=Ready --timeout=10m
+    for ((attempt=0;attempt<90;attempt++)); do
+      if ready_nodes; then break; fi
+      sleep 3
+    done
+    cilium_health ;;
+  platform)
+    : "${ESO_CLIENT_ID:?}" "${ESO_CLIENT_SECRET:?}"
+    put_record pending
+    flux install --version="$flux_version"
+    cue export ./render -e bootstrap |
+      jq --arg hash "sha256:$REVIEWED_SOURCE_DIGEST" '.items[0].spec.ref={digest:$hash}' |
+      kubectl apply --server-side -f -
+    kubectl -n flux-system wait --for=condition=Ready kustomization.kustomize.toolkit.fluxcd.io/bootstrap --timeout=12m
+    kubectl -n flux-system wait --for=condition=Ready helmrelease/external-secrets --timeout=10m
+    for ((attempt=0;attempt<120;attempt++)); do
+      if flux_health; then break; fi
+      sleep 5
+    done
+    flux_health
+    printf '%s' "$ESO_CLIENT_ID" >"$tmp/clientId"
+    printf '%s' "$ESO_CLIENT_SECRET" >"$tmp/clientSecret"
+    kubectl -n external-secrets create secret generic infisical-universal-auth \
+      --from-file="$tmp/clientId" --from-file="$tmp/clientSecret" --dry-run=client -o yaml |
+      kubectl apply --server-side -f -
+    cue export ./render -e store | kubectl apply --server-side -f -
+    kubectl wait --for=condition=Ready clustersecretstore/infisical --timeout=3m
+    platform_health ;;
+esac
 put_record "$REVIEWED_REVISION"
 status applied

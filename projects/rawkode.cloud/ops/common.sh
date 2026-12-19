@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 die() { echo "$*" >&2; exit 1; }
 # Never pass cluster PKI or workload credentials through to unrelated CLIs.
-export -n TALOS_SECRETS_YAML
+export -n TALOS_SECRETS_YAML ESO_CLIENT_ID ESO_CLIENT_SECRET
 fleet=$(cue export ./model -e production)
 deployment=$(cue export ./model -e deployment | jq -c '.production // empty')
 ledger="$HOME/.local/state/rawkode-cloud"

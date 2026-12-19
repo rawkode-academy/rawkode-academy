@@ -46,7 +46,7 @@ warpgate: {
 	}]
 }
 
-// Warpgate resources are reconciled on the external host.
+// Warpgate resources are reconciled on the external host, outside Flux.
 resources: yaml.MarshalStream([
 	{
 		apiVersion: "warpgate/v1"

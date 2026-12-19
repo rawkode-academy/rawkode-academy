@@ -14,6 +14,7 @@ deployment: close({production?: #Production})
 	maxMonthlyCents!:     int & >0 & <=99999999
 	maxSetupCents!:       int & >=0 & <=99999999
 	clusterCA:            string & =~"^[0-9a-f]{64}$"
+	platformDigest:       string & =~"^[0-9a-f]{64}$"
 	credentialGeneration: int & >=1
 	isolation!:           "external-acl-confirmed"
 	bootstrap!:           "initialize-empty-quorum"

@@ -2,7 +2,7 @@
 
 ## Scaleway production
 
-Use [production setup and approvals](PRODUCTION.md) first. Cuenv reconciles the reviewed manifests directly on apply. No package publication is needed. The checked-in configuration buys no servers. With the production inventory enabled, the following command can order three monthly servers, write their boot disks and install the external Warpgate service on the supplied gateway host.
+Use [production setup and approvals](PRODUCTION.md) first. The [offline bundle builder](PRODUCTION.md#release-the-platform-bundle) works from an exact reviewed draft head. Apply requires separate approval and publication of its digest. This draft has published no package. The checked-in configuration buys no servers. With the production inventory enabled, the following command can order three monthly servers, write their boot disks and install the external Warpgate service on the supplied gateway host.
 
 ```sh
 cd infrastructure/rawkode-cloud
@@ -21,9 +21,9 @@ bash projects/rawkode.cloud/tests/run.sh
 
 Prerequisites include Bash, Git, curl, GNU coreutils and tar, gzip, xz, jq, Python 3, OpenSSL, Go 1.27 and Nix with flakes enabled. Allow outbound HTTPS for public tools, modules and schemas. Cuenv CLI 0.92.1 with schema 0.92.0 emits a version warning. The lab uses temporary local state and a 75-minute overall timeout. Run it from a clean checkout. Check the log for skips.
 
-- The production simulation exercises 25 resources with fake registry and hardware operations. Expect 25 unchanged on replan and zero provider writes for unowned servers, modified platform sources, an unresolved order or conflicting legacy state.
+- The production simulation exercises 25 resources with fake registry and hardware operations. Expect 25 unchanged on replan and zero provider writes for unowned servers, a mismatched bundle, an unresolved order or conflicting legacy state.
 - Expect ten planned lifecycle creates with synthetic inventory, one mock paid POST across a lost reply, refusal and verified import, a ten-resource no-op, drift repair and destructive replacement refusal.
-- A real loopback etcd and TLS Kubernetes API server establish 12 [bundled, hash-verified Gateway API CRDs](third_party/gateway-api/README.md), detect a deletion, repair it and return to a no-op. The API fixture exercises the direct platform adapter and real observer authorization. It simulates rollout status and validation events. There are no webhook pods, so validating webhook admission is disabled on this loopback server only. The six-create QEMU plan does not start VMs.
+- A real loopback etcd and TLS Kubernetes API server establish 12 [bundled, hash-verified Gateway API CRDs](third_party/gateway-api/README.md), detect a deletion, repair it and return to a no-op. The six-create QEMU plan does not start VMs.
 - If `qemu-system-x86_64` with SLIRP is available, the default run also boots one diskless Talos v1.13.14 kernel with software emulation. It checks the maintenance API, verifies that a wrong key fails TLS, and runs a dry run with the serial-console key. Only a random loopback port is forwarded. This guest cannot reach external networks and exits without creating a cluster.
 
 ### Boot three disposable Talos VMs
@@ -34,7 +34,7 @@ Use the following command **instead** on a dedicated, externally isolated host w
 ISOLATED_QEMU_LAB=10.5.0.0/24 bash projects/rawkode.cloud/tests/run.sh
 ```
 
-The early hosted probe is diagnostic. The required check runs after setup and verifies access, KVM API version 12 and TUN/TAP support before VM creation. The 45-minute VM stage boots three blank maintenance guests and checks each guest’s latest key against its own serial console. Cuenv applies the machine configs, bootstraps etcd once and reconciles Gateway API and Cilium. Require three voting peers, three named Ready nodes, Cilium ready on all three and six unchanged resources on replan. Cleanup targets only the temporary VM state and prints the state path if destruction fails. Inspect that path and retire the disposable host after an interrupted test. The lab never orders hardware or installs Infisical or Warpgate.
+The early hosted probe is diagnostic. The required check runs after setup and verifies access, KVM API version 12 and TUN/TAP support before VM creation. The 45-minute VM stage boots three blank maintenance guests and checks each guest’s latest key against its own serial console. Cuenv applies the machine configs, bootstraps etcd once and reconciles Gateway API and Cilium. Require three voting peers, three named Ready nodes, Cilium ready on all three and six unchanged resources on replan. Cleanup targets only the temporary VM state and prints the state path if destruction fails. Inspect that path and retire the disposable host after an interrupted test. The lab never orders hardware or installs Flux, Infisical or Warpgate.
 
 For a hosted attempt, edit the description of a **reviewed, same-repository PR targeting main** and add `Run disposable Talos lab at <full head SHA>` with the exact 40-character commit ID. The job uses a standard disposable public-repository GitHub-hosted Ubuntu runner, the requested head SHA, read-only checkout and no persisted credentials. It checks devices before setup and blocks external ingress to the subnet before boot. A push invalidates the request. To retry the same revision, remove the line, save and then add it again. A skipped job, unsupported host or six-create plan is not VM evidence.
 
@@ -53,7 +53,7 @@ cuenv task check
 cuenv task warpgate
 ```
 
-The tests render all three machines with synthetic sources, replay the client migrations in SQLite and check the resulting firewall, login file, gateway resources and observer RBAC. The Warpgate checks use a dummy web credential and a disposable TLS pair. No cloud plan or deployment runs here.
+The tests render all three machines with synthetic sources, replay the client migrations in SQLite and check the resulting firewall, login file, gateway resources and Flux RBAC. The Warpgate checks use a dummy web credential and a disposable TLS pair. No cloud plan or deployment runs here.
 
 ## Approve private access before commissioning
 
@@ -102,13 +102,13 @@ kubectl auth can-i impersonate users
 
 ## External gateway and identity
 
-The [combined production graph](PRODUCTION.md) installs Warpgate **v0.32.0 outside this cluster** on the supplied host. DNS, user links, credentials and routing remain separate commissioning inputs. Run `cuenv task warpgate` in this project for a new private review directory under `.tmp`. Keep both files private.
+The [combined production graph](PRODUCTION.md) installs Warpgate **v0.32.0 outside this cluster** on the supplied host. DNS, user links, credentials and routing remain separate commissioning inputs. Run `cuenv task warpgate` in this project for a new private review directory under `.tmp`. Keep both files out of the Flux bundle.
 
 1. Reserve `access.rawkode.cloud` for the gateway with a publicly trusted certificate. Keep the managed service bound to loopback. After separate ingress approval route TCP 443 to its local web listener and TCP 8443 to the native [Kubernetes listener](https://warpgate.null.page/targets/kubernetes/) using the [commissioning procedure](PRODUCTION.md#during-the-same-apply). Preserve the target path. Restrict administrative access and isolate gateway egress from recovery. Distribute only the public cluster CA to the gateway's OS trust store. Verify the server chain and IP SAN for `10.77.0.11` before enabling the private target. Stop on any mismatch.
 2. Review `daemon-fragment.yaml` against the host configuration. The dedicated systemd service loads TLS files and credentials from the host secret manager. Create one high-entropy confidential web secret out of band. Bind it as the Academy Worker secret `RAWKODE_CLOUD_WARPGATE_SECRET`. Supply the same value through the gateway's `academy-secret` credential. The service places it in `sso_providers[0].provider.client_secret` only in protected runtime storage. Warpgate expects the actual field there. The review fragment alone fails `warpgate check`. Never pass a secret in a CUE tag, argument, task output, state, persistent render, debug log or shell history. Rotate both ends together.
 3. Deploy Academy migrations 0031 and 0032 and the matching Worker in a separately approved rollout. The web client `rawkode-cloud-warpgate` has exactly `https://access.rawkode.cloud/@warpgate/api/sso/return` as its callback. Its D1 row is disabled and secretless for foreign keys. Better Auth uses the trusted runtime entry, disabled when the binding is absent. The legacy Teleport registration is independent. Validate discovery at `https://id.rawkode.academy`, JWKS, RS256, timestamps, issuer, subjects and audiences. Only the public kubectl ID is in `additional_trusted_audiences`. [Warpgate's verifier](https://github.com/warp-tech/warpgate/blob/v0.32.0/warpgate-sso/src/sso.rs) also accepts its own web audience. Protect web tokens accordingly.
 4. Validate `resources.yaml` with `warpgate config validate <directory>/resources.yaml`. Check that the managed role and target are unchanged in the dedicated database. Configure the external Vault backend named `vault` with read access only to the designated path. A separate trusted issuer must rotate a short-lived Kubernetes TokenRequest for `warpgate-access/observer` into `secret://vault/kv/rawkode-cloud#observer`. Use the API server's audience. Keep issuance privileges away from the gateway. Verify renewal, cache refresh and expiry before use. No long-lived token Secret or privileged kubeconfig belongs on the gateway.
-5. Link each approved Academy `sub` explicitly to the named provider, and grant the non-default role only after separate review. Automatic creation is off. Both role mapping tables are empty. Disallow alternate login credentials, API tokens, certificates and tickets for these accounts. The target uses verified TLS, strips impersonation headers and authenticates as the dedicated observer. Cuenv binds the `academy-observer` role only to the observer service account.
+5. Link each approved Academy `sub` explicitly to the named provider, and grant the non-default role only after separate review. Automatic creation is off. Both role mapping tables are empty. Disallow alternate login credentials, API tokens, certificates and tickets for these accounts. The target uses verified TLS, strips impersonation headers and authenticates as the dedicated observer. Flux binds the `academy-observer` role only to the observer service account.
 
 ## Gates before enabling access
 

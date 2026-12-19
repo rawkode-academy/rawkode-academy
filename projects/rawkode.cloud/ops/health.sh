@@ -10,7 +10,10 @@ kubectl get nodes -o json | jq -e --argjson expected "$(jq .nodes <<<"$fleet")" 
   (.items|length)==($expected|length) and
   ($ready|sort) == ([$expected[] | {name,ip}]|sort)' >/dev/null || die "Expected all three named nodes Ready on their reserved IPs"
 kubectl -n kube-system rollout status daemonset/cilium --timeout=2m
-revision=$(cue export ../../infrastructure/rawkode-cloud -e infrastructure.resources.platform.configuration.revision --out text)
-ca=$(jq -er .clusterCA <<<"$deployment")
-[[ $(python3 -I ops/platform.py verify "$revision" "$ca") == ready ]] ||
-  die "The reviewed platform is not healthy. Do not commission Warpgate."
+source ops/flux.sh
+if [[ -n $deployment ]]; then
+  REVIEWED_SOURCE_DIGEST=$(jq -er .platformDigest <<<"$deployment")
+else
+  REVIEWED_SOURCE_DIGEST=$(cue export . -e infrastructure.resources.platform.configuration.source_digest --out text)
+fi
+platform_health || die "The reviewed Flux revision is not healthy. Do not commission Warpgate."

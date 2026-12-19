@@ -16,6 +16,7 @@ deployment:production:{
   maxMonthlyCents:10100
   maxSetupCents:1000
   clusterCA:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  platformDigest:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   credentialGeneration:1
   isolation:"external-acl-confirmed"
   bootstrap:"initialize-empty-quorum"
@@ -32,12 +33,21 @@ mv env.cue ops .tmp observed infrastructure/rawkode-cloud/
 cd infrastructure/rawkode-cloud
 cp "$src/../../infrastructure/rawkode-cloud/gate.cue" gate.cue
 mkdir "$legacy/ops"
-cp "$src"/ops/guard.py "$legacy/ops/"
-cat >"$legacy/ops/check-owner.sh" <<'MOCK'
-[[ ! -f observed-flux ]]
-MOCK
+cp "$src"/ops/{guard.py,bundle.py,verify-bundle.sh} "$legacy/ops/"
+cp -r "$src/gitops" "$legacy/"
 mkdir "$legacy/.tmp"
 cp .tmp/terraform-provider-cloud "$legacy/.tmp/"
+# A real isolated Git commit, independent of all repository and user settings.
+(
+  cd "$work"
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+  git init -q
+  git add projects/rawkode.cloud/gitops
+  git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
+)
+expected=$(python3 -I "$legacy/ops/bundle.py" digest "$(git rev-parse HEAD)")
+sed -i "s/b\{64\}/$expected/" "$legacy/model/site.cue"
+echo "$expected" >"$legacy/expected"
 cat >"$legacy/env.cue" <<CUE
 package cuenv
 import "github.com/cuenv/cuenv/schema"
@@ -68,16 +78,6 @@ infrastructure:resources: {
   }
 }
 CUE
-# A real isolated Git commit, independent of all repository and user settings.
-(
-  cd "$work"
-  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-  git init -q
-  git add projects/rawkode.cloud/{model,render,lifecycle,ops}
-  git add infrastructure/rawkode-cloud/*.cue
-  git rm --cached -q projects/rawkode.cloud/model/site.cue
-  git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
-)
 cue export . -e infrastructure.resources | jq -e 'length==25 and
   .machine_cp01.configuration.fingerprint.cuenvOutput.name=="peers" and
   .disks.configuration.cp01_id.cuenvOutput.name=="cp01" and
@@ -114,6 +114,15 @@ case "$*" in
     jq -cn '[("1","2","3") as $n|{id:("ip-"+$n),address:("10.77.0.1"+$n+"/24")}]' ;;
   *) exit 1 ;;
 esac
+MOCK
+cat >bin/flux <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+if [[ $1 == --version ]]; then echo 'flux version 2.10.2'; exit; fi
+[[ "$1 $2" == 'pull artifact' && $3 == "oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform@sha256:$(cat expected)" ]]
+[[ -d $5 ]]
+cp -r gitops/. "$5"/
+if [[ -e bad-bundle ]]; then echo 'changed' >>"$5/academy.yaml"; fi
 MOCK
 cat >bin/ssh <<'MOCK'
 #!/usr/bin/env bash
@@ -180,9 +189,9 @@ ADAPTER
 production_test() {
   jq -e '.data.summary.create==25' result >/dev/null
   # Even the full guard must reject these inputs before resolving remote
-  # state or contacting a provider. Record any attempted external call.
+  # state or contacting the registry. Record any attempted external call.
   mkdir sentinels
-  for tool in cuenv kubectl scw ssh curl; do
+  for tool in cuenv flux scw ssh curl; do
     printf '#!/bin/bash\ntouch "%s/observed/external"\nexit 1\n' "$work/infrastructure/rawkode-cloud" >"sentinels/$tool"
     chmod +x "sentinels/$tool"
   done
@@ -199,13 +208,17 @@ production_test() {
     if input_check >refusal 2>&1; then exit 1; fi
     mv "$file.off" "$file"
   done
-  cp "$legacy/render/platform.cue" original
-  echo '// changed' >>"$legacy/render/platform.cue"
+  cp "$legacy/model/site.cue" site.saved
+  sed -i "s/$expected/$(printf '0%.0s' {1..64})/" "$legacy/model/site.cue"
   if input_check >refusal 2>&1; then exit 1; fi
-  grep -q 'unchanged render files' refusal
-  mv original "$legacy/render/platform.cue"
+  grep -q 'approved OCI digest' refusal
+  mv site.saved "$legacy/model/site.cue"
+  cp "$legacy/gitops/academy.yaml" original
+  echo 'changed' >>"$legacy/gitops/academy.yaml"
+  if input_check >refusal 2>&1; then exit 1; fi
+  mv original "$legacy/gitops/academy.yaml"
   [[ ! -e observed/external && ! -e observed/events && ! -e observed/base-events ]]
-  echo 'Missing local inputs and modified source rejected before external commands.'
+  echo 'Missing local inputs and wrong digest rejected before external commands.'
   mv "$legacy/model/site.cue" "$legacy/model/site.off"
   plan
   jq -e '.data.summary.create==8' result >/dev/null
@@ -214,7 +227,7 @@ production_test() {
   [[ ! -e observed/base-events ]]
   mv "$legacy/model/site.off" "$legacy/model/site.cue"
   plan
-  for bad in observed/unowned "$ledger/order-cp01.intent"; do
+  for bad in "$legacy/bad-bundle" observed/unowned "$ledger/order-cp01.intent"; do
     touch "$bad"
     if apply >refusal 2>&1; then echo "Unexpected acceptance of $bad"; exit 1; fi
     [[ ! -e observed/events && ! -e observed/preflight-cluster && ! -e observed/base-events ]]
@@ -226,7 +239,7 @@ production_test() {
     jq -e '.data.resources==[]' result >/dev/null
     unlink "$bad"
   done
-  echo 'Rejected unmanaged fleet and orphan intent before writes.'
+  echo 'Rejected a mismatched bundle, unmanaged fleet and orphan intent before writes.'
   INFISICAL_CLIENT_ID=fixture INFISICAL_CLIENT_SECRET=fixture python3 -I "$legacy/ops/guard.py"
   # Simulate the operator accepting the disk proposal, then independently
   # matching the three console keys. Production never auto-approves these.
@@ -246,33 +259,13 @@ production_test() {
     done
   ) &
   approvals=$!
-  # Execute the operator's interactive command under a pseudo-terminal.
-  # The only backend and provider are the isolated ones asserted by lab.sh.
-  interactive_apply() {
-    printf 'yes\n' | env -i PATH="$PATH" HOME="$HOME" CUE_CACHE_DIR="$cache" \
-      INFISICAL_CLIENT_ID=fixture INFISICAL_CLIENT_SECRET=fixture \
-      script -qec 'cuenv infra apply' /dev/null >interactive || return 1
-    grep -q 'to apply these changes' interactive
-  }
-  if ! interactive_apply; then kill "$approvals" 2>/dev/null || true; return 1; fi
+  if ! apply; then kill "$approvals" 2>/dev/null || true; return 1; fi
   wait "$approvals"
   plan
   jq -e '.data.summary.unchanged==25' result >/dev/null
   apply
   [[ $(wc -l <observed/events) == 12 && $(tail -1 observed/events) == warpgate-cluster ]]
   [[ $(wc -l <observed/base-events) == 8 ]]
-  echo drift >observed/platform-cluster
-  plan
-  jq -e '.data.summary.update==1' result >/dev/null
-  touch "$legacy/observed-flux"
-  if apply >refusal 2>&1; then exit 1; fi
-  grep -q RAWKODE_FLEET_GUARD refusal
-  [[ $(wc -l <observed/events) == 12 && $(cat observed/platform-cluster) == drift ]]
-  unlink "$legacy/observed-flux"
-  interactive_apply
-  plan
-  jq -e '.data.summary.unchanged==25' result >/dev/null
-  echo 'Interactive cuenv infra apply created 25 resources, refused Flux ownership, repaired platform drift and replanned unchanged.'
   # Recheck ownership on refresh, even with a previously approved plan.
   echo drift >observed/warpgate-cluster
   unlink observed/base-1
@@ -281,7 +274,7 @@ production_test() {
   touch observed/unowned
   if apply >refusal 2>&1; then exit 1; fi
   grep -q 'cloud_preflight' refusal
-  [[ $(wc -l <observed/base-events) == 8 && $(wc -l <observed/events) == 13 ]]
+  [[ $(wc -l <observed/base-events) == 8 && $(wc -l <observed/events) == 12 ]]
   unlink observed/unowned
   # Populate the *other* tenant on the same disposable backend. The production
   # guard must now refuse even a plan that would only repair service drift.
@@ -305,7 +298,7 @@ LEGACY
   jq -e '.data.summary.update==2' result >/dev/null
   if apply >refusal 2>&1; then exit 1; fi
   grep -q RAWKODE_FLEET_GUARD refusal
-  [[ $(wc -l <observed/events) == 13 && $(cat observed/warpgate-cluster) == drift ]]
+  [[ $(wc -l <observed/events) == 12 && $(cat observed/warpgate-cluster) == drift ]]
   [[ $(wc -l <observed/base-events) == 8 && ! -e observed/base-1 ]]
   echo 'Legacy state in the other Cuenv tenant blocked all repair writes.'
   sed -i 's/LAB-1/LAB-9/g' "$ledger/disks.json"

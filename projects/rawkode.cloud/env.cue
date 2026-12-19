@@ -31,6 +31,9 @@ env: {
 		value:    secret & {secretName: "TALOS_SECRETS_YAML"}
 		policies: [{allowTasks: recovery, allowInfrastructure: ["plan", "apply", "import"]}, {allowTasks: [for k, _ in slots {"upgrade-\(k)"}]}]
 	}
+	for key in ["ESO_CLIENT_ID", "ESO_CLIENT_SECRET"] {
+		(key): {value: secret & {secretName: key}, policies: [{allowInfrastructure: ["apply"]}]}
+	}
 }
 
 tasks: {

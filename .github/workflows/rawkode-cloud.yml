@@ -44,7 +44,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: cuenv sync -A
       - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
-      - name: Check bootstrap, access and platform manifests
+      - name: Check bootstrap, access and GitOps
         working-directory: projects/rawkode.cloud
         run: |
           curl --connect-timeout 10 --max-time 120 --retry 2 -fsSL https://github.com/warp-tech/warpgate/releases/download/v0.32.0/warpgate-v0.32.0-x86_64-linux -o "$RUNNER_TEMP/warpgate"

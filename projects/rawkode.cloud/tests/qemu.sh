@@ -10,7 +10,7 @@ if [[ $mode == qemu ]]; then
   [[ $(talosctl version --client --short | tail -1) == 'Talos v1.13.14' ]]
   [[ -z $(ip route show match 10.5.0.0/24 | grep -v '^default' || true) ]]
 fi
-cp "$src"/ops/{resource,gateway,addons,pin}.sh "$src/ops/platform.py" ops/
+cp "$src"/ops/{resource,gateway,addons,flux,pin}.sh ops/
 cp -r "$src/third_party" .
 mkdir render
 cp "$src"/render/cilium.cue render/
@@ -44,7 +44,7 @@ ca=$(cue export yaml: "$TALOSCONFIG" | jq -er '.contexts[.context].ca' |
   base64 -d | openssl x509 -outform DER | sha256sum | cut -d' ' -f1)
 echo "_graph:admission:clusterCA:\"$ca\"" >>env.cue
 # The blank VM already has an ISO. Drop the metal-only tasks and the
-# external Infisical deployment from this disposable graph.
+# external Flux/Infisical deployment from this disposable graph.
 cue export . -e _graph.resources | jq -c '
   del(.install_cp01,.install_cp02,.install_cp03,.platform) |
   del(.machine_cp01.dependsOn,.machine_cp02.dependsOn,.machine_cp03.dependsOn)' >vm-resources.json

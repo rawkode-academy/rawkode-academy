@@ -41,8 +41,8 @@ var constraints = attributes{
 	"disk_serial":    "^[A-Za-z0-9._-]+$", "private_ip": "^10[.]([0-9]{1,3}[.]){2}[0-9]{1,3}$",
 	"vlan":      "^[1-9][0-9]{0,3}$",
 	"isolation": "^external-acl-confirmed$", "approval": "^initialize-empty-quorum$",
-	"platform_revision": digest,
-	"schematic":         digest, "fingerprint": "^[a-zA-Z0-9+/]{43}=$",
+	"source_digest": digest,
+	"schematic":     digest, "fingerprint": "^[a-zA-Z0-9+/]{43}=$",
 }
 
 type resource struct {
@@ -57,9 +57,9 @@ var kinds = []resource{
 	{"etcd", []string{"approval"}, false},
 	{"gateway", nil, true},
 	{"cilium", nil, true},
-	{"platform", nil, true},
+	{"platform", []string{"source_digest"}, true},
 	{"preflight", []string{"gateway_ip", "host_key", "billing"}, false},
-	{"warpgate", []string{"platform_revision", "gateway_ip", "host_key"}, true},
+	{"warpgate", []string{"source_digest", "gateway_ip", "host_key"}, true},
 }
 
 func provider() *schema.Provider {
@@ -84,7 +84,7 @@ func (r resource) definition() *schema.Resource {
 		},
 	}
 	for _, k := range r.fields {
-		s.Schema[k] = &schema.Schema{Type: schema.TypeString, Required: true, ForceNew: !(r.mutable && (k == "revision" || k == "platform_revision")),
+		s.Schema[k] = &schema.Schema{Type: schema.TypeString, Required: true, ForceNew: !(r.mutable && (k == "revision" || k == "source_digest")),
 			ValidateFunc: validation.StringMatch(regexp.MustCompile(constraints[k]), "invalid reviewed "+k)}
 	}
 	if r.mutable {
@@ -156,6 +156,9 @@ func (r resource) invoke(ctx context.Context, a attributes, op string) string {
 	}
 	if a["slot"] != "" || r.kind == "disks" || r.kind == "preflight" {
 		allow = append(allow, "SCW_ACCESS_KEY", "SCW_SECRET_KEY", "SCW_DEFAULT_ORGANIZATION_ID", "SCW_DEFAULT_PROJECT_ID")
+	}
+	if op == "apply" && r.kind == "platform" {
+		allow = append(allow, "ESO_CLIENT_ID", "ESO_CLIENT_SECRET")
 	}
 	for _, k := range allow {
 		if v, ok := os.LookupEnv(k); ok {

@@ -33,7 +33,7 @@ func TestProviderContract(t *testing.T) {
 			}
 			mutable := name == "cloud_gateway" || name == "cloud_cilium" || name == "cloud_platform" || name == "cloud_warpgate"
 			for key, attr := range res.Schema {
-				if attr.ForceNew == (mutable && (key == "revision" || key == "platform_revision")) {
+				if attr.ForceNew == (mutable && (key == "revision" || key == "source_digest")) {
 					t.Errorf("unsafe update semantics for %s", key)
 				}
 				if !attr.Required || attr.Sensitive || attr.Type != schema.TypeString || attr.ValidateFunc == nil {
