@@ -4,6 +4,8 @@ import type {
   Bounds,
   CanvasResolution,
   OverlayTransitionEffect,
+  StudioBanner,
+  StudioBrandConfig,
   StudioLayer,
   TransitionDirection,
 } from "../types";
@@ -12,8 +14,10 @@ import { getRenderLayerStack } from "../studio/layerStack";
 import { drawRemotionCompositionLayer } from "../remotion/brandCompositions";
 
 export interface ProgramRenderOptions {
+  activeBanner?: StudioBanner | null;
   activeOverlays?: Record<string, ActiveOverlay>;
   activeStinger?: ActiveSceneStinger;
+  brand?: StudioBrandConfig;
   mediaVideoElements?: Map<string, HTMLVideoElement>;
   overlayTransitionProgresses?: Map<string, number>;
   overlayTransitionStarts?: Map<string, number>;
@@ -30,7 +34,7 @@ export async function renderProgramCanvas(
   options: ProgramRenderOptions,
 ): Promise<void> {
   context.clearRect(0, 0, options.resolution.width, options.resolution.height);
-  drawBaseStage(context, options.resolution);
+  drawBaseStage(context, options.resolution, options.brand);
 
   for (const layer of getRenderLayerStack(options.layers)) {
     if (layer.type === "background") {
@@ -38,7 +42,13 @@ export async function renderProgramCanvas(
     }
 
     if (layer.type === "camera") {
-      drawCameraTile(context, layer, options.timestamp, getMediaVideoElement(layer, options));
+      drawCameraTile(
+        context,
+        layer,
+        options.timestamp,
+        getMediaVideoElement(layer, options),
+        options.brand,
+      );
     }
 
     if (layer.type === "screen") {
@@ -63,6 +73,12 @@ export async function renderProgramCanvas(
     }
   }
 
+  if (options.activeBanner) {
+    drawActiveBanner(context, options.resolution, options.activeBanner, options.brand, options.timestamp);
+  }
+  if (options.brand?.showLogo !== false) {
+    drawCornerBrandLogo(context, options.resolution, options.brand);
+  }
   drawActiveStinger(context, options);
 }
 
@@ -544,29 +560,130 @@ function easeInOut(progress: number): number {
   return progress < 0.5 ? 2 * progress * progress : 1 - ((-2 * progress + 2) ** 2) / 2;
 }
 
-function drawBaseStage(context: CanvasRenderingContext2D, resolution: CanvasResolution): void {
+function drawBaseStage(
+  context: CanvasRenderingContext2D,
+  resolution: CanvasResolution,
+  brand?: StudioBrandConfig,
+): void {
+  const theme = brand?.theme ?? "rawkode";
   const gradient = context.createLinearGradient(0, 0, resolution.width, resolution.height);
-  gradient.addColorStop(0, "#0a1119");
-  gradient.addColorStop(0.52, "#11141c");
-  gradient.addColorStop(1, "#19120f");
+  if (theme === "dark") {
+    gradient.addColorStop(0, "#05070a");
+    gradient.addColorStop(1, "#0b0f16");
+  } else if (theme === "minimal") {
+    gradient.addColorStop(0, "#0d1117");
+    gradient.addColorStop(1, "#111827");
+  } else {
+    gradient.addColorStop(0, "#0a1119");
+    gradient.addColorStop(0.52, "#11141c");
+    gradient.addColorStop(1, "#19120f");
+  }
 
   context.fillStyle = gradient;
   context.fillRect(0, 0, resolution.width, resolution.height);
 
-  context.strokeStyle = "rgba(255, 255, 255, 0.05)";
+  if (theme !== "minimal") {
+    context.strokeStyle = "rgba(255, 255, 255, 0.05)";
+    context.lineWidth = 2;
+    for (let x = 120; x < resolution.width; x += 160) {
+      context.beginPath();
+      context.moveTo(x, 0);
+      context.lineTo(x, resolution.height);
+      context.stroke();
+    }
+    for (let y = 90; y < resolution.height; y += 120) {
+      context.beginPath();
+      context.moveTo(0, y);
+      context.lineTo(resolution.width, y);
+      context.stroke();
+    }
+  }
+}
+
+function drawActiveBanner(
+  context: CanvasRenderingContext2D,
+  resolution: CanvasResolution,
+  banner: StudioBanner,
+  brand: StudioBrandConfig | undefined,
+  timestamp: number,
+): void {
+  const accent = brand?.accentColor ?? "#39d5c5";
+  context.save();
+  if (banner.ticker) {
+    const barHeight = 64;
+    const y = resolution.height - barHeight;
+    context.fillStyle = "rgba(7, 11, 16, 0.94)";
+    context.fillRect(0, y, resolution.width, barHeight);
+    context.fillStyle = accent;
+    context.fillRect(0, y, resolution.width, 4);
+    context.font = "700 28px Inter, system-ui, sans-serif";
+    context.textBaseline = "middle";
+    const message = banner.subtext ? `${banner.text}  •  ${banner.subtext}` : banner.text;
+    const unit = `${message}     •     `;
+    const unitWidth = Math.max(200, context.measureText(unit).width);
+    const offset = ((timestamp / 1000) * 110) % unitWidth;
+    context.fillStyle = "#f4f8fb";
+    for (let x = -offset; x < resolution.width + unitWidth; x += unitWidth) {
+      context.fillText(unit, x, y + barHeight / 2 + 2);
+    }
+    context.restore();
+    return;
+  }
+
+  const x = 64;
+  const maxWidth = resolution.width - 128;
+  const hasSubtext = Boolean(banner.subtext?.trim());
+  const cardHeight = hasSubtext ? 124 : 84;
+  const y = resolution.height - cardHeight - 56;
+
+  context.font = "800 34px Inter, system-ui, sans-serif";
+  const titleWidth = context.measureText(banner.text).width;
+  context.font = "600 24px Inter, system-ui, sans-serif";
+  const subWidth = hasSubtext ? context.measureText(banner.subtext!).width : 0;
+  const cardWidth = Math.min(maxWidth, Math.max(titleWidth, subWidth) + 92);
+
+  roundedRect(context, x, y, cardWidth, cardHeight, 16);
+  context.fillStyle = "rgba(7, 11, 16, 0.92)";
+  context.fill();
+  context.fillStyle = accent;
+  roundedRect(context, x, y, 12, cardHeight, 6);
+  context.fill();
+
+  context.fillStyle = "#ffffff";
+  context.font = "800 34px Inter, system-ui, sans-serif";
+  context.textBaseline = "middle";
+  context.fillText(banner.text, x + 36, hasSubtext ? y + 44 : y + cardHeight / 2, cardWidth - 64);
+
+  if (hasSubtext) {
+    context.fillStyle = "#cde0e6";
+    context.font = "600 24px Inter, system-ui, sans-serif";
+    context.fillText(banner.subtext!, x + 36, y + 86, cardWidth - 64);
+  }
+  context.restore();
+}
+
+function drawCornerBrandLogo(
+  context: CanvasRenderingContext2D,
+  resolution: CanvasResolution,
+  brand?: StudioBrandConfig,
+): void {
+  const accent = brand?.accentColor ?? "#39d5c5";
+  const x = resolution.width - 104;
+  const y = 36;
+  context.save();
+  context.globalAlpha = 0.9;
+  roundedRect(context, x, y, 68, 44, 10);
+  context.fillStyle = "rgba(7, 11, 16, 0.78)";
+  context.fill();
+  context.strokeStyle = `${accent}aa`;
   context.lineWidth = 2;
-  for (let x = 120; x < resolution.width; x += 160) {
-    context.beginPath();
-    context.moveTo(x, 0);
-    context.lineTo(x, resolution.height);
-    context.stroke();
-  }
-  for (let y = 90; y < resolution.height; y += 120) {
-    context.beginPath();
-    context.moveTo(0, y);
-    context.lineTo(resolution.width, y);
-    context.stroke();
-  }
+  context.stroke();
+  context.fillStyle = accent;
+  context.font = "900 22px Inter, system-ui, sans-serif";
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  context.fillText("RS", x + 34, y + 23);
+  context.restore();
 }
 
 function drawSceneBackground(context: CanvasRenderingContext2D, layer: StudioLayer): void {
@@ -597,9 +714,10 @@ function drawCameraTile(
   layer: StudioLayer,
   timestamp: number,
   videoElement?: HTMLVideoElement,
+  brand?: StudioBrandConfig,
 ): void {
   const { x, y, width, height } = layer.bounds;
-  const accent = layer.color ?? "#39d5c5";
+  const accent = layer.color ?? brand?.accentColor ?? "#39d5c5";
   const pulse = 0.45 + Math.sin(timestamp / 260 + layer.id.length) * 0.28;
   const hasLiveVideo = hasDrawableVideo(videoElement);
 
@@ -651,23 +769,25 @@ function drawCameraTile(
   context.lineWidth = hasLiveVideo ? 4 : 3;
   context.stroke();
 
-  context.fillStyle = "rgba(0, 0, 0, 0.46)";
-  roundedRect(context, x + 26, y + height - 82, width - 52, 52, 14);
-  context.fill();
+  if (brand?.showNameTags !== false) {
+    context.fillStyle = "rgba(0, 0, 0, 0.46)";
+    roundedRect(context, x + 26, y + height - 82, width - 52, 52, 14);
+    context.fill();
 
-  context.fillStyle = "#f8fbff";
-  context.font = "700 25px Inter, system-ui, sans-serif";
-  context.textBaseline = "middle";
-  context.fillText(layer.label ?? layer.name, x + 48, y + height - 56);
+    context.fillStyle = "#f8fbff";
+    context.font = "700 25px Inter, system-ui, sans-serif";
+    context.textBaseline = "middle";
+    context.fillText(layer.label ?? layer.name, x + 48, y + height - 56);
 
-  context.fillStyle = accent;
-  roundedRect(context, x + width - 130, y + height - 67, 78, 22, 11);
-  context.fill();
-  context.fillStyle = "#051014";
-  context.font = "800 13px Inter, system-ui, sans-serif";
-  context.textAlign = "center";
-  context.fillText("LIVE", x + width - 91, y + height - 56);
-  context.textAlign = "start";
+    context.fillStyle = accent;
+    roundedRect(context, x + width - 130, y + height - 67, 78, 22, 11);
+    context.fill();
+    context.fillStyle = "#051014";
+    context.font = "800 13px Inter, system-ui, sans-serif";
+    context.textAlign = "center";
+    context.fillText("LIVE", x + width - 91, y + height - 56);
+    context.textAlign = "start";
+  }
 
   context.restore();
 }

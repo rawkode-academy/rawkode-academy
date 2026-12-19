@@ -28,6 +28,20 @@ describe("Studio control state", () => {
 		expect(JSON.parse(serializeStudioControlState(state))).toEqual(state);
 	});
 
+	it("accepts StreamYard layouts, banners, tickers, and brand settings", () => {
+		const state = reduceStudioState(
+			reduceStudioState(
+				reduceStudioState(createInitialStudioState(), { type: "layout.apply", layout: "side-by-side" }),
+				{ type: "banner.add", text: "Welcome", subtext: "Live Q&A", ticker: true },
+			),
+			{ type: "brand.update", patch: { accentColor: "#39d5c5", showLogo: true, showNameTags: false, theme: "dark" } },
+		);
+
+		expect(isStudioControlState(state)).toBe(true);
+		expect(() => serializeStudioControlState(state)).not.toThrow();
+		expect(isStudioControlState({ ...state, brand: { ...state.brand!, accentColor: "not-a-color" } })).toBe(false);
+	});
+
 	it("validates bounded authoritative audio mix controls", () => {
 		const state = createInitialStudioState();
 		state.audioMix["source-realtimekit-camera-studio-guest-alice"] = {

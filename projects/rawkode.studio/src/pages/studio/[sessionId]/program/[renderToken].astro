@@ -1,0 +1,34 @@
+---
+import { env } from "cloudflare:workers";
+import ProgramRenderer from "../../../../components/ProgramRenderer.vue";
+import { verifyProgramRenderToken } from "../../../../server/crypto";
+
+const sessionId = Astro.params.sessionId ?? "";
+const renderToken = Astro.params.renderToken ?? "";
+
+const claims = await verifyProgramRenderToken(env, renderToken, sessionId);
+if (!claims) {
+	return new Response("Invalid or expired programme render token.", {
+		status: 403,
+		headers: { "Cache-Control": "no-store" },
+	});
+}
+
+Astro.response.headers.set("Cache-Control", "no-store");
+---
+
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=1920, initial-scale=1" />
+		<title>Rawkode Studio Programme</title>
+	</head>
+	<body>
+		<ProgramRenderer
+			client:only="vue"
+			renderToken={renderToken}
+			sessionId={sessionId}
+		/>
+	</body>
+</html>

@@ -1,5 +1,12 @@
 import type { CanvasResolution, StudioLayer, StudioScene, StudioSource, StudioState } from "../types";
-import { getDynamicGridBounds, getScreenshareCameraBounds } from "./layouts";
+import {
+  getDynamicGridBounds,
+  getScreenOnlyBounds,
+  getScreenshareCameraBounds,
+  getSideBySideBounds,
+  getSoloBounds,
+  getSpotlightBounds,
+} from "./layouts";
 
 const admissionSourceTypes = new Set<StudioSource["type"]>(["audio", "camera", "screen", "video"]);
 const admissionLayerTypes = new Set<StudioLayer["type"]>(["audio", "camera", "screen", "video"]);
@@ -45,15 +52,32 @@ export function selectOnStageLayers(
   resolution?: CanvasResolution,
 ): StudioLayer[] {
   const admitted = new Set(onStageSourceIds ?? []);
-  const selected = layers.filter((layer) =>
-    !admissionLayerTypes.has(layer.type) ||
-    (typeof layer.sourceId === "string" && admitted.has(layer.sourceId))
-  );
+  const selected = layers.filter((layer) => {
+    if (scene?.layout === "screen-only" && layer.type === "camera") {
+      return false;
+    }
+    return !admissionLayerTypes.has(layer.type) ||
+      (typeof layer.sourceId === "string" && admitted.has(layer.sourceId));
+  });
+  if (scene?.layout === "screen-only" && resolution) {
+    const full = getScreenOnlyBounds(resolution);
+    return selected.map((layer) =>
+      layer.type === "screen" && layer.settings?.studioManualBounds !== true
+        ? { ...layer, bounds: full }
+        : layer,
+    );
+  }
   const getBounds = scene?.layout === "dynamic-grid"
     ? getDynamicGridBounds
-    : scene?.layout === "screenshare"
-      ? getScreenshareCameraBounds
-      : undefined;
+    : scene?.layout === "side-by-side"
+      ? getSideBySideBounds
+      : scene?.layout === "spotlight"
+        ? getSpotlightBounds
+        : scene?.layout === "solo"
+          ? getSoloBounds
+          : scene?.layout === "screenshare"
+            ? getScreenshareCameraBounds
+            : undefined;
   if (!getBounds || !resolution) return selected;
 
   const cameras = selected.filter((layer) => layer.enabled && layer.type === "camera");

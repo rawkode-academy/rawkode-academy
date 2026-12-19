@@ -12,6 +12,7 @@
     "deploy:dry-run": "bun x wrangler deploy --dry-run",
     "migrate": "bun x wrangler d1 migrations apply rawkode-academy-studio --remote",
     "test": "vitest run",
+    "spike:broadcast": "bun run scripts/spike-cloud-broadcast.ts",
     "verify:live": "bun run scripts/verify-live.ts",
     "preview": "astro preview --host localhost --port 4323"
   },

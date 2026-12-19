@@ -47,6 +47,88 @@ export function getDynamicGridBounds(count: number, resolution: CanvasResolution
   });
 }
 
+export function getSoloBounds(count: number, resolution: CanvasResolution): Bounds[] {
+  const participantCount = normalizeCount(count);
+  const canvas = getCanvasSize(resolution);
+  if (participantCount === 0 || !canvas) return [];
+  return scaleBounds([{ x: 48, y: 40, width: 1824, height: 1000 }], resolution)
+    .concat(
+      participantCount > 1
+        ? getScreenshareCameraBounds(participantCount - 1, resolution)
+        : [],
+    )
+    .slice(0, participantCount);
+}
+
+export function getSideBySideBounds(count: number, resolution: CanvasResolution): Bounds[] {
+  const participantCount = normalizeCount(count);
+  const canvas = getCanvasSize(resolution);
+  if (participantCount === 0 || !canvas) return [];
+  if (participantCount === 1) {
+    return scaleBounds([{ x: 48, y: 40, width: 1824, height: 1000 }], resolution);
+  }
+  const gap = Math.round(canvas.width * 0.012);
+  const marginX = Math.round(canvas.width * 0.025);
+  const marginY = Math.round(canvas.height * 0.06);
+  const totalWidth = canvas.width - marginX * 2 - gap * (participantCount - 1);
+  const tileWidth = Math.max(1, Math.floor(totalWidth / participantCount));
+  const tileHeight = Math.max(1, canvas.height - marginY * 2);
+  return Array.from({ length: participantCount }, (_, index) =>
+    clampBoundsToCanvas(
+      {
+        x: marginX + index * (tileWidth + gap),
+        y: marginY,
+        width: tileWidth,
+        height: tileHeight,
+      },
+      canvas,
+    ),
+  );
+}
+
+export function getSpotlightBounds(count: number, resolution: CanvasResolution): Bounds[] {
+  const participantCount = normalizeCount(count);
+  const canvas = getCanvasSize(resolution);
+  if (participantCount === 0 || !canvas) return [];
+  if (participantCount === 1) {
+    return scaleBounds([{ x: 48, y: 40, width: 1824, height: 1000 }], resolution);
+  }
+  const marginX = Math.round(canvas.width * 0.025);
+  const marginY = Math.round(canvas.height * 0.045);
+  const gap = Math.round(canvas.width * 0.015);
+  const innerWidth = canvas.width - marginX * 2;
+  const innerHeight = canvas.height - marginY * 2;
+  const primaryWidth = Math.round((innerWidth - gap) * 0.72);
+  const sidebarWidth = Math.max(1, innerWidth - gap - primaryWidth);
+  const others = participantCount - 1;
+  const sidebarGap = others > 1 ? Math.round(canvas.height * 0.018) : 0;
+  const sidebarTileHeight = Math.max(1, Math.floor((innerHeight - sidebarGap * (others - 1)) / others));
+
+  return [
+    clampBoundsToCanvas(
+      { x: marginX, y: marginY, width: primaryWidth, height: innerHeight },
+      canvas,
+    ),
+    ...Array.from({ length: others }, (_, index) =>
+      clampBoundsToCanvas(
+        {
+          x: marginX + primaryWidth + gap,
+          y: marginY + index * (sidebarTileHeight + sidebarGap),
+          width: sidebarWidth,
+          height: sidebarTileHeight,
+        },
+        canvas,
+      ),
+    ),
+  ];
+}
+
+export function getScreenOnlyBounds(resolution: CanvasResolution): Bounds {
+  const canvas = getCanvasSize(resolution);
+  if (!canvas) return { x: 0, y: 0, width: 1920, height: 1080 };
+  return { x: 0, y: 0, width: canvas.width, height: canvas.height };
+}
+
 export function getScreenshareCameraBounds(count: number, resolution: CanvasResolution): Bounds[] {
   const participantCount = normalizeCount(count);
   const canvas = getCanvasSize(resolution);

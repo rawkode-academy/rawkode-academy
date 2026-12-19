@@ -7,7 +7,12 @@ import {
   reduceStudioState,
   type StudioEvent,
 } from "./studioMachine";
-import type { StudioState } from "../types";
+import type {
+  StudioBroadcastSummary,
+  StudioChatMessage,
+  StudioRoomPresenceMember,
+  StudioState,
+} from "../types";
 import { selectOnStageLayers, sourceRequiresAdmission } from "./sourceAdmission";
 import { isRealtimeKitScreenSourceId } from "./programmeMediaGate";
 import {
@@ -50,6 +55,8 @@ function elapsedSince(start: RequestStart): number {
 
 interface StudioMachineOptions {
   pollIntervalMs?: number;
+  readOnly?: boolean;
+  renderToken?: string;
   sessionId?: string;
   synchronize?: boolean;
 }
@@ -65,8 +72,16 @@ export function useStudioMachine(
   const syncError = ref("");
   const syncConflictNotice = ref("");
   const hasFreshState = ref(false);
+  const presence = ref<StudioRoomPresenceMember[]>([]);
+  const chatMessages = ref<StudioChatMessage[]>([]);
+  const broadcastState = ref<StudioBroadcastSummary | null>(null);
+  const wsConnected = ref(false);
   const synchronize = Boolean(options.synchronize && options.sessionId);
   const pollIntervalMs = Math.max(1_000, options.pollIntervalMs ?? 2_000);
+  let roomSocket: WebSocket | undefined;
+  let wsReconnectTimer: number | undefined;
+  let wsReconnectAttempt = 0;
+  let wsDisposed = false;
   let changeSerial = 0;
   let savedSerial = 0;
   let pendingChanges: PendingChange[] = [];
@@ -224,8 +239,165 @@ export function useStudioMachine(
     }
   }
 
+  function sendChatMessage(text: string): void {
+    const clean = text.trim();
+    if (!clean || !roomSocket || roomSocket.readyState !== WebSocket.OPEN) return;
+    roomSocket.send(JSON.stringify({ type: "chat.send", text: clean }));
+  }
+
+  function connectRoomWebSocket(): void {
+    if (
+      !active ||
+      wsDisposed ||
+      !synchronize ||
+      !options.sessionId ||
+      typeof WebSocket === "undefined" ||
+      typeof window === "undefined" ||
+      !window.location?.host
+    ) {
+      return;
+    }
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const params = new URLSearchParams({ sessionId: options.sessionId });
+    if (options.renderToken) params.set("renderToken", options.renderToken);
+    const socketUrl = `${protocol}//${window.location.host}/api/studio/room-ws?${params.toString()}`;
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(socketUrl);
+    } catch {
+      return;
+    }
+    roomSocket = socket;
+
+    socket.addEventListener("open", () => {
+      if (!active || roomSocket !== socket) return;
+      wsConnected.value = true;
+      wsReconnectAttempt = 0;
+    });
+
+    socket.addEventListener("message", (event) => {
+      if (!active || roomSocket !== socket || typeof event.data !== "string") return;
+      let payload: {
+        broadcast?: StudioBroadcastSummary | null;
+        chat?: StudioChatMessage[];
+        error?: string;
+        message?: StudioChatMessage;
+        presence?: StudioRoomPresenceMember[];
+        snapshot?: StudioControlStateResponse;
+        type?: string;
+      } | null = null;
+      try {
+        payload = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!payload) return;
+
+      if (payload.type === "init") {
+        if (payload.presence) presence.value = payload.presence;
+        if (payload.chat) chatMessages.value = payload.chat;
+        if (payload.broadcast !== undefined) broadcastState.value = payload.broadcast;
+        if (payload.snapshot?.state) {
+          applyRemoteState(payload.snapshot);
+          refreshFreshness({ wallTime: Date.now(), monotonicTime: performance.now() });
+        } else if (!options.readOnly && payload.snapshot?.revision === 0 && revision.value === 0) {
+          socket.send(JSON.stringify({
+            expectedRevision: 0,
+            state: state.value,
+            type: "state.update",
+          }));
+        }
+        return;
+      }
+      if (payload.type === "state.snapshot" && payload.snapshot?.state) {
+        const remote = payload.snapshot;
+        const remoteState = payload.snapshot.state;
+        if (remote.revision >= revision.value) {
+          if (changeSerial === savedSerial || statesEqual(state.value, remoteState)) {
+            applyRemoteState(remote);
+          } else if (remote.revision === revision.value + 1 && lastDispatchedSave) {
+            revision.value = remote.revision;
+            savedSerial = Math.max(savedSerial, lastDispatchedSave.serial);
+            pendingChanges = pendingChanges.filter((change) => change.serial > savedSerial);
+            hasFreshState.value = true;
+            syncStatus.value = syncConflictNotice.value ? "conflict" : "ready";
+            syncError.value = syncConflictNotice.value;
+          } else if (!rebasePendingSafeChanges(remote)) {
+            applyRemoteConflict({ ...remote, error: "Another producer changed the programme." });
+          }
+          refreshFreshness({ wallTime: Date.now(), monotonicTime: performance.now() });
+        }
+        return;
+      }
+      if (payload.type === "state.conflict" && payload.snapshot) {
+        if (payload.snapshot.state) {
+          if (!rebasePendingSafeChanges(payload.snapshot)) {
+            applyRemoteConflict({
+              ...payload.snapshot,
+              error: payload.error ?? "Another producer changed the programme.",
+            });
+          }
+          refreshFreshness({ wallTime: Date.now(), monotonicTime: performance.now() });
+        }
+        return;
+      }
+      if (payload.type === "presence.update" && payload.presence) {
+        presence.value = payload.presence;
+        return;
+      }
+      if (payload.type === "chat.message" && payload.message) {
+        chatMessages.value = [...chatMessages.value, payload.message].slice(-100);
+        return;
+      }
+      if (payload.type === "broadcast.update" && payload.broadcast !== undefined) {
+        broadcastState.value = payload.broadcast;
+      }
+    });
+
+    socket.addEventListener("close", () => {
+      if (roomSocket === socket) {
+        roomSocket = undefined;
+        wsConnected.value = false;
+      }
+      if (!active || wsDisposed) return;
+      const delay = Math.min(10_000, 500 * 2 ** wsReconnectAttempt);
+      wsReconnectAttempt += 1;
+      wsReconnectTimer = window.setTimeout(() => {
+        wsReconnectTimer = undefined;
+        connectRoomWebSocket();
+      }, delay);
+    });
+  }
+
+  function disconnectRoomWebSocket(): void {
+    wsDisposed = true;
+    wsConnected.value = false;
+    if (wsReconnectTimer !== undefined) {
+      window.clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = undefined;
+    }
+    const socket = roomSocket;
+    roomSocket = undefined;
+    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+      socket.close();
+    }
+  }
+
   function scheduleSave(): void {
-    if (!synchronize || saveTimer !== undefined) return;
+    if (!synchronize || options.readOnly) return;
+    if (roomSocket && roomSocket.readyState === WebSocket.OPEN && hasFreshState.value) {
+      const requestSerial = changeSerial;
+      const expectedRevision = revision.value;
+      lastDispatchedSave = { serial: requestSerial, expectedRevision };
+      syncStatus.value = "saving";
+      roomSocket.send(JSON.stringify({
+        expectedRevision,
+        state: state.value,
+        type: "state.update",
+      }));
+      return;
+    }
+    if (saveTimer !== undefined) return;
     saveTimer = window.setTimeout(() => {
       saveTimer = undefined;
       void saveControlState();
@@ -247,7 +419,9 @@ export function useStudioMachine(
         applyRemoteState(remote);
         refreshFreshness(startedAt);
       } else if (remote.revision === 0) {
-        await saveControlState(true);
+        if (!wsConnected.value) {
+          await saveControlState(true);
+        }
       } else {
         throw new Error("Studio control state response was missing its programme.");
       }
@@ -263,7 +437,11 @@ export function useStudioMachine(
   }
 
   async function pollControlState(): Promise<void> {
-    if (!active || !options.sessionId || saveInFlight || pollInFlight) return;
+    if (!active || !options.sessionId || saveInFlight || pollInFlight || options.readOnly) return;
+    if (wsConnected.value && hasFreshState.value) {
+      refreshFreshness({ wallTime: Date.now(), monotonicTime: performance.now() });
+      return;
+    }
     pollInFlight = true;
     const generation = syncGeneration;
     try {
@@ -553,12 +731,16 @@ export function useStudioMachine(
 
   onMounted(() => {
     if (synchronize) {
-      void initializeSynchronization();
+      connectRoomWebSocket();
+      if (!options.readOnly) {
+        void initializeSynchronization();
+      }
     }
   });
 
   onBeforeUnmount(() => {
     active = false;
+    disconnectRoomWebSocket();
     if (saveTimer !== undefined) window.clearTimeout(saveTimer);
     if (pollTimer !== undefined) window.clearInterval(pollTimer);
     if (freshnessTimer !== undefined) window.clearTimeout(freshnessTimer);
@@ -568,6 +750,7 @@ export function useStudioMachine(
   return {
     state,
     send,
+    sendChatMessage,
     acknowledgeConflict,
     previewScene,
     programScene,
@@ -577,6 +760,10 @@ export function useStudioMachine(
     hasStagedScene,
     nextScene,
     isSynchronized,
+    presence,
+    chatMessages,
+    broadcastState,
+    wsConnected,
     remoteStateEpoch,
     revision,
     syncError,

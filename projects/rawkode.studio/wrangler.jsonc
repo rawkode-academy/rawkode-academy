@@ -42,6 +42,20 @@
 			"migrations_dir": "./data-model"
 		}
 	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "STUDIO_ROOMS",
+				"class_name": "StudioRoomDO"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["StudioRoomDO"]
+		}
+	],
 	"r2_buckets": [
 		{
 			"binding": "RECORDINGS",

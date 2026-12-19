@@ -1,11 +1,27 @@
 # Rawkode Studio
 
-Rawkode Studio is the browser production console for Rawkode live events. It combines a RealtimeKit contributor room, a persisted programme compositor, Cloudflare Stream WebRTC/WHIP publishing, and recording-first VOD handoff.
+Rawkode Studio is the browser production console for Rawkode live events. It supports both:
+
+- **StreamYard-style cloud broadcasting (default Stage Mode):** all hosts, guests, and producers publish through RealtimeKit, a `StudioRoomDO` Durable Object syncs stage/layout/banner/audio/chat state over WebSocket (`/api/studio/room-ws`), and RealtimeKit's cloud headless Chrome container renders `/studio/{sessionId}/program/{renderToken}` and pushes RTMPS into a single Cloudflare Stream live input (`preferLowLatency: true`) for LL-HLS/HLS playback (`~3–5s`) and saved RTMP/RTMPS simulcast outputs (YouTube, Twitch, LinkedIn, X, custom RTMP).
+- **Legacy Director Mode / browser WHIP path:** preserved behind the **Director** mode toggle for dual Preview/Program + Rundown operation and recording-first VOD handoff.
+
+### Cloud broadcast setup (migration `0012` & Phase 0 spike)
+
+1. Apply migration `0012_cloud_broadcasts.sql` (adds `studio_destinations`, `studio_session_destinations`, and `studio_broadcasts`).
+2. Configure the `STUDIO_ROOMS` Durable Object binding (already declared in `wrangler.jsonc`).
+3. Set `STUDIO_SECRETS_ENCRYPTION_KEY` (required in production for AES-GCM saved stream-key encryption and HMAC-signed render tokens).
+4. Optionally set `CLOUDFLARE_STREAM_CUSTOMER_SUBDOMAIN` to build customer-subdomain HLS/LL-HLS playback URLs when Cloudflare omits explicit manifest URLs.
+5. Run the isolated Phase 0 live provider spike before enabling production events:
+
+```sh
+cuenv exec --env production -- bun run spike:broadcast
+```
 
 An operator can schedule a standalone production show from the Studio dashboard.
 The new session appears on `play.rawkode.academy`; its producer room owns Go live
 and End. The public `/api/studio/show-lineup` endpoint returns only upcoming
-production sessions and a confirmed live session with its playback URL.
+production sessions and a confirmed live session with its playback URL and
+`playbackProtocol` (`"hls"` or `"whep"`).
 Content-backed sessions continue to appear on their Academy watch pages.
 
 This is an operator runbook for the current MVP. “Implemented” below means present in this checkout; it does not mean a production dependency has passed its go-live gate.
@@ -483,6 +499,9 @@ producers during rehearsal.
 
 - `SESSION`: KV namespace for Rawkode identity sessions.
 - `STUDIO_DB`: D1 database with migrations in `data-model/`.
+- `STUDIO_ROOMS`: Durable Object namespace (`StudioRoomDO`) for real-time stage/layout/banner/chat WebSocket sync.
+- `STUDIO_SECRETS_ENCRYPTION_KEY`: required production secret for AES-GCM saved stream-key encryption and HMAC-signed programme render tokens.
+- `CLOUDFLARE_STREAM_CUSTOMER_SUBDOMAIN`: optional Cloudflare Stream customer subdomain for HLS/LL-HLS manifest URL construction.
 - `RECORDINGS`: private Studio source recordings and ready markers in `rawkode-academy-content`.
 - `RECORDINGS_BUCKET_NAME`: source bucket name written into ready markers.
 - `CLOUDFLARE_ACCOUNT_ID`: account that owns RealtimeKit and Stream.

@@ -65,6 +65,70 @@ textarea:focus-visible {
   min-height: 0;
 }
 
+.studio-app.stage-mode-app {
+  grid-template-columns: minmax(0, 1fr) clamp(280px, 24vw, 340px);
+  grid-template-rows: 58px minmax(0, 1fr);
+  min-height: 0;
+}
+
+.sy-stage-main {
+  grid-column: 1;
+  grid-row: 2;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto 192px;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sy-stage-canvas-wrap {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  padding: 12px 16px 4px;
+}
+
+.sy-stage-canvas-wrap .canvas-deck {
+  height: 100%;
+  min-height: 0;
+}
+
+.studio-app.stage-mode-app > .sy-sidebar {
+  grid-column: 2;
+  grid-row: 2;
+}
+
+.studio-sync-banner {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 128, 108, 0.45);
+  background: rgba(20, 12, 14, 0.96);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.realtimekit-room.is-headless {
+  position: static;
+}
+
+.realtimekit-room-drawer.is-join-modal {
+  position: fixed;
+  inset: 72px 16px 16px 16px;
+  width: auto;
+  height: auto;
+  max-width: 780px;
+  max-height: 600px;
+  margin: auto;
+  z-index: 40;
+}
+
 .green-room-stage {
   grid-column: 1;
   grid-row: 2;
@@ -329,7 +393,7 @@ textarea:focus-visible {
   margin: 0 auto 16px;
 }
 
-.show-schedule-panel form {
+.show-schedule-panel > form {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
   align-items: end;

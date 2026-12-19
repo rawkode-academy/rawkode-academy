@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import BackstageTray from "./components/BackstageTray.vue";
+import BroadcastTopBar from "./components/BroadcastTopBar.vue";
+import LayoutBar from "./components/LayoutBar.vue";
 import PeopleRail from "./components/PeopleRail.vue";
+import ProductionSidebar from "./components/ProductionSidebar.vue";
 import RealtimeKitRoom from "./components/RealtimeKitRoom.vue";
 import SceneSwitcher from "./components/SceneSwitcher.vue";
 import StudioCanvas from "./components/StudioCanvas.vue";
@@ -20,7 +24,16 @@ import {
   getOwnedLocalSourceIds,
   shouldPersistOwnedSourceCleanup,
 } from "./studio/localSourceOwnership";
-import type { ActiveOverlay, Bounds, StudioAudioMixControl, StudioSource } from "./types";
+import type {
+  ActiveOverlay,
+  Bounds,
+  SceneLayout,
+  StudioAudioMixControl,
+  StudioBrandConfig,
+  StudioBroadcastSummary,
+  StudioMode,
+  StudioSource,
+} from "./types";
 
 type CaptureStatus = "blocked" | "ended" | "missing" | "ready" | "requesting" | "unavailable";
 type RoomMediaPayload = {
@@ -45,6 +58,7 @@ const props = defineProps<{
 const {
   state,
   send,
+  sendChatMessage,
   acknowledgeConflict,
   hasStagedScene,
   programLayers,
@@ -52,6 +66,9 @@ const {
   previewLayers,
   previewScene,
   isSynchronized,
+  chatMessages,
+  broadcastState,
+  wsConnected,
   remoteStateEpoch,
   syncConflictNotice,
   syncError,
@@ -60,6 +77,109 @@ const {
   sessionId: props.sessionId,
   synchronize: props.roomRole?.toLowerCase() === "producer" || props.roomRole?.toLowerCase() === "program",
 });
+
+const studioMode = ref<StudioMode>("stage");
+const roomRef = ref<InstanceType<typeof RealtimeKitRoom> | null>(null);
+const selfAudioEnabled = ref(false);
+const selfVideoEnabled = ref(false);
+const selfScreenShareEnabled = ref(false);
+const selfRoomJoined = ref(false);
+
+const activeBanner = computed(() => {
+  const id = state.value.activeBannerId;
+  if (!id) return null;
+  return state.value.banners?.find((banner) => banner.id === id) ?? null;
+});
+const brandConfig = computed<StudioBrandConfig>(() => state.value.brand ?? {
+  accentColor: "#39d5c5",
+  showLogo: true,
+  showNameTags: true,
+  theme: "rawkode",
+});
+
+function handleSelfStateChange(payload: {
+  audioEnabled: boolean;
+  joined: boolean;
+  screenShareEnabled: boolean;
+  videoEnabled: boolean;
+}): void {
+  selfAudioEnabled.value = payload.audioEnabled;
+  selfRoomJoined.value = payload.joined;
+  selfScreenShareEnabled.value = payload.screenShareEnabled;
+  selfVideoEnabled.value = payload.videoEnabled;
+}
+
+function handleBroadcastChange(summary: StudioBroadcastSummary): void {
+  broadcastState.value = summary;
+  currentStreamStatus.value = summary.state;
+}
+
+function applyLayout(layout: SceneLayout, focusSourceId?: string): void {
+  send({ type: "layout.apply", layout, focusSourceId });
+}
+
+function cutToScene(sceneId: string): void {
+  send({ type: "scene.cutTo", sceneId });
+}
+
+function soloSource(sourceId: string): void {
+  if (!state.value.onStageSourceIds.includes(sourceId)) {
+    setSourceAdmission(sourceId, true);
+  }
+  applyLayout("solo", sourceId);
+}
+
+function kickSource(source: StudioSource): void {
+  const peerId = source.settings?.realtimeKitParticipantId;
+  if (typeof peerId === "string" && peerId) {
+    void roomRef.value?.kickParticipant(peerId);
+  }
+}
+
+function addBanner(text: string, subtext: string, ticker: boolean): void {
+  send({ type: "banner.add", text, subtext, ticker });
+}
+
+function deleteBanner(bannerId: string): void {
+  send({ type: "banner.delete", bannerId });
+}
+
+function toggleBanner(bannerId: string): void {
+  send({ type: "banner.toggle", bannerId });
+}
+
+function clearBanner(): void {
+  send({ type: "banner.clear" });
+}
+
+function updateBrand(patch: Partial<StudioBrandConfig>): void {
+  send({ type: "brand.update", patch });
+}
+
+function updateLowerThirdSpeaker(value: string): void {
+  send({ type: "lowerThird.speaker.update", value });
+}
+
+function updateLowerThirdComment(value: string): void {
+  send({ type: "lowerThird.comment.update", value });
+}
+
+function showLowerThird(): void {
+  send({ type: "lowerThird.show" });
+}
+
+function clearLowerThird(): void {
+  send({ type: "lowerThird.clear" });
+}
+
+function triggerJoinRoom(): void {
+  if (selfRoomJoined.value) return;
+  void roomRef.value?.openRoom();
+}
+
+function triggerLeaveRoom(): void {
+  void roomRef.value?.closeRoom();
+}
 
 const overlayTimers = new Map<string, number>();
 const overlayTimerKeys = new Map<string, string>();
@@ -177,7 +297,10 @@ onMounted(() => {
   window.addEventListener("resize", updateWidgetMaxHeight);
   window.addEventListener("pagehide", persistOwnedSourceCleanup);
   window.addEventListener("keydown", handleProductionShortcut);
-  if (hasProductionControls.value) {
+  // Only capture camera locally when there is no RealtimeKit session.
+  // When sessionId is present, all media flows through RealtimeKit so both the
+  // Producer and the Cloud Programme Renderer see the exact same sources.
+  if (hasProductionControls.value && !props.sessionId) {
     void startHostCapture();
   }
 });
@@ -564,7 +687,7 @@ function isVisibleRuntimeSource(source: StudioSource): boolean {
   }
 
   if (source.id === localCameraSourceId.value) {
-    return hasProductionControls.value;
+    return hasProductionControls.value && !props.sessionId;
   }
 
   return roomMediaSources.value.has(source.id) || state.value.onStageSourceIds.includes(source.id);
@@ -626,28 +749,30 @@ function reconcileRuntimeSources(): void {
   }
 
   const runtimeSources = new Map(roomMediaSources.value);
-  const existing = state.value.sources.find((source) => source.id === localCameraSourceId.value);
-  runtimeSources.set(localCameraSourceId.value, {
-    ...existing,
-    id: localCameraSourceId.value,
-    name: existing?.name ?? "Producer Camera",
-    type: "camera",
-    status: hostCaptureStatus.value === "ready"
-      ? "ready"
-      : hostCaptureStatus.value === "requesting"
-        ? "loading"
-        : "missing",
-    color: existing?.color ?? "#ffb26f",
-    label: existing?.label ?? "Producer",
-    roles: ["producer"],
-    settings: {
-      ...existing?.settings,
-      captureError: hostCaptureError.value,
-      captureStatus: hostCaptureStatus.value,
-      runtimeOwnerId,
-      runtimeSource: "local",
-    },
-  });
+  if (!props.sessionId) {
+    const existing = state.value.sources.find((source) => source.id === localCameraSourceId.value);
+    runtimeSources.set(localCameraSourceId.value, {
+      ...existing,
+      id: localCameraSourceId.value,
+      name: existing?.name ?? "Producer Camera",
+      type: "camera",
+      status: hostCaptureStatus.value === "ready"
+        ? "ready"
+        : hostCaptureStatus.value === "requesting"
+          ? "loading"
+          : "missing",
+      color: existing?.color ?? "#ffb26f",
+      label: existing?.label ?? "Producer",
+      roles: ["producer"],
+      settings: {
+        ...existing?.settings,
+        captureError: hostCaptureError.value,
+        captureStatus: hostCaptureStatus.value,
+        runtimeOwnerId,
+        runtimeSource: "local",
+      },
+    });
+  }
   for (const source of screenShareSources.value) {
     runtimeSources.set(source.id, source);
   }
@@ -978,10 +1103,25 @@ function updateWidgetMaxHeight(): void {
 <template>
   <div
     class="studio-app"
-    :class="{ 'green-room-app': !hasProductionControls }"
+    :class="{
+      'green-room-app': !hasProductionControls,
+      'stage-mode-app': hasProductionControls && studioMode === 'stage',
+    }"
     :style="studioLayoutStyle"
   >
-    <header class="top-bar">
+    <BroadcastTopBar
+      v-if="hasProductionControls"
+      :broadcast-state="broadcastState"
+      :mode="studioMode"
+      :session-id="props.sessionId"
+      :session-title="props.sessionTitle"
+      :stream-environment="props.streamEnvironment"
+      :sync-status="syncStatus"
+      :ws-connected="wsConnected"
+      @broadcast-change="handleBroadcastChange"
+      @update:mode="(mode) => (studioMode = mode)"
+    />
+    <header v-else class="top-bar">
       <div class="brand-block">
         <span class="brand-mark" aria-hidden="true">RS</span>
         <div>
@@ -994,36 +1134,123 @@ function updateWidgetMaxHeight(): void {
         <span v-if="currentRecordingStatus">{{ currentRecordingStatus }}</span>
         <span v-if="props.streamEnvironment">{{ props.streamEnvironment }} stream</span>
         <span v-if="currentStreamStatus">{{ currentStreamStatus }}</span>
-        <span v-if="hasProductionControls">programme {{ syncStatus }}</span>
-        <span v-if="hasProductionControls" class="studio-operation-status">{{ state.status }}</span>
-        <span v-if="syncConflictNotice" class="room-error">{{ syncConflictNotice }}</span>
-        <span
-          v-if="syncError && syncError !== syncConflictNotice"
-          class="room-error"
-        >
-          {{ syncError }}
-        </span>
-        <button
-          v-if="syncConflictNotice"
-          class="status-dismiss"
-          type="button"
-          @click="acknowledgeConflict"
-        >
-          Dismiss conflict
-        </button>
       </div>
-      <RealtimeKitRoom
-        v-if="props.sessionId && hasProductionControls"
-        :invite-token="props.inviteToken"
-        :provider-ready="props.providerStatus !== 'Meeting pending'"
-        :role="roomRole"
-        :session-id="props.sessionId"
-        @media-streams-change="syncRoomMediaStreams"
-      />
     </header>
 
+    <div
+      v-if="hasProductionControls && (syncConflictNotice || (syncError && syncError !== syncConflictNotice))"
+      class="studio-sync-banner"
+      role="alert"
+      aria-live="polite"
+    >
+      <span v-if="syncConflictNotice" class="room-error">{{ syncConflictNotice }}</span>
+      <span v-if="syncError && syncError !== syncConflictNotice" class="room-error">{{ syncError }}</span>
+      <button
+        v-if="syncConflictNotice"
+        class="status-dismiss"
+        type="button"
+        @click="acknowledgeConflict"
+      >
+        Dismiss conflict
+      </button>
+    </div>
+
+    <RealtimeKitRoom
+      v-if="props.sessionId && hasProductionControls"
+      ref="roomRef"
+      :auto-open="true"
+      :headless="studioMode === 'stage'"
+      :invite-token="props.inviteToken"
+      :provider-ready="props.providerStatus !== 'Meeting pending'"
+      :role="roomRole"
+      :session-id="props.sessionId"
+      @media-streams-change="syncRoomMediaStreams"
+      @self-state-change="handleSelfStateChange"
+    />
+
+    <template v-if="hasProductionControls && isSynchronized && studioMode === 'stage'">
+      <main class="sy-stage-main" aria-label="Live broadcast stage">
+        <div class="sy-stage-canvas-wrap">
+          <StudioCanvas
+            title="Live Stage"
+            :active-banner="activeBanner"
+            :active-overlays="state.activeOverlays"
+            :active-stinger="state.activeStinger"
+            :audio-mix="state.audioMix"
+            :brand="brandConfig"
+            :can-publish-live="false"
+            :content-backed="props.contentBacked"
+            :hide-toolbar="true"
+            :is-playing="state.isPlaying"
+            :is-recording="state.isRecording"
+            :layers="safeProgramLayers"
+            :media-streams="mediaStreams"
+            :programme-audio-streams="programmeMediaStreams"
+            :required-programme-audio-source-ids="requiredProgrammeAudioSourceIds"
+            :resolution="state.resolution"
+            :session-id="props.sessionId"
+            :stream-environment="props.streamEnvironment"
+            :stream-status="props.streamStatus"
+            :takeover-lease="props.takeoverLease"
+            @recording-change="setRecording"
+            @recording-status-change="setRecordingStatus"
+            @stream-status-change="setStreamStatus"
+            @exported="markProgramExported"
+          />
+        </div>
+        <LayoutBar
+          :active-layout="programScene?.layout"
+          :program-scene-id="state.programSceneId"
+          @apply-layout="applyLayout"
+          @cut-scene="cutToScene"
+        />
+        <BackstageTray
+          :audio-controls="programmeAudioControls"
+          :audio-enabled="selfAudioEnabled"
+          :can-admit="isSynchronized"
+          :media-streams="mediaStreams"
+          :on-stage-source-ids="state.onStageSourceIds"
+          :room-joined="selfRoomJoined"
+          :screen-share-enabled="selfScreenShareEnabled"
+          :sources="sourcesForUi"
+          :video-enabled="selfVideoEnabled"
+          @audio-mute-change="setProgrammeAudioSourceMuted"
+          @join-room="triggerJoinRoom"
+          @kick-source="kickSource"
+          @leave-room="triggerLeaveRoom"
+          @solo-source="soloSource"
+          @source-admission-change="setSourceAdmission"
+          @toggle-audio="() => roomRef?.toggleAudio()"
+          @toggle-screen-share="() => roomRef?.toggleScreenShare()"
+          @toggle-video="() => roomRef?.toggleVideo()"
+        />
+      </main>
+      <ProductionSidebar
+        :active-banner-id="state.activeBannerId"
+        :audio-controls="programmeAudioControls"
+        :banners="state.banners ?? []"
+        :brand="brandConfig"
+        :chat-messages="chatMessages"
+        :lower-third-comment="state.lowerThird.comment"
+        :lower-third-speaker="state.lowerThird.speaker"
+        :sources="sourcesForUi"
+        @add-banner="addBanner"
+        @audio-gain-change="setProgrammeAudioSourceGain"
+        @audio-mute-change="setProgrammeAudioSourceMuted"
+        @clear-banner="clearBanner"
+        @clear-lower-third="clearLowerThird"
+        @delete-banner="deleteBanner"
+        @send-chat="sendChatMessage"
+        @show-lower-third="showLowerThird"
+        @toggle-banner="toggleBanner"
+        @update-brand="updateBrand"
+        @update-lower-third-comment="updateLowerThirdComment"
+        @update-lower-third-speaker="updateLowerThirdSpeaker"
+      />
+    </template>
+
+    <template v-else-if="hasProductionControls && isSynchronized">
     <PeopleRail
-      v-if="hasProductionControls && isSynchronized"
       :audio-controls="programmeAudioControls"
       :on-stage-source-ids="state.onStageSourceIds"
       :sources="sourcesForUi"
@@ -1034,7 +1261,6 @@ function updateWidgetMaxHeight(): void {
     />
 
     <section
-      v-if="hasProductionControls && isSynchronized"
       class="stage-column"
       aria-label="Programme production controls"
     >
@@ -1062,6 +1288,8 @@ function updateWidgetMaxHeight(): void {
           <StudioCanvas
             title="Preview"
             :subtitle="hasStagedScene ? 'Staged output' : 'Matches programme'"
+            :active-banner="activeBanner"
+            :brand="brandConfig"
             :layers="previewLayers"
             :active-overlays="state.activeOverlays"
             :media-streams="mediaStreams"
@@ -1084,6 +1312,8 @@ function updateWidgetMaxHeight(): void {
           <StudioCanvas
             title="Programme"
             subtitle="Current output"
+            :active-banner="activeBanner"
+            :brand="brandConfig"
             :layers="safeProgramLayers"
             :active-overlays="state.activeOverlays"
             :active-stinger="state.activeStinger"
@@ -1108,6 +1338,40 @@ function updateWidgetMaxHeight(): void {
         </div>
       </div>
     </section>
+
+    <div
+      class="widget-resizer"
+      :class="{ active: isResizingWidgets }"
+      role="separator"
+      aria-label="Resize screen sources panel"
+      aria-orientation="horizontal"
+      :aria-valuenow="widgetHeight"
+      aria-valuemin="150"
+      :aria-valuemax="widgetMaxHeight"
+      :aria-valuetext="`${widgetHeight} pixels`"
+      tabindex="0"
+      @pointerdown="startWidgetResize"
+      @keydown.up.prevent="adjustWidgetHeight(24)"
+      @keydown.down.prevent="adjustWidgetHeight(-24)"
+    />
+
+    <StudioWidgets
+      :can-admit="isSynchronized"
+      :sources="sourcesForUi"
+      :media-streams="mediaStreams"
+      :active-screen-share-source-id="state.activeScreenShareSourceId"
+      :audio-controls="programmeAudioControls"
+      :on-stage-source-ids="state.onStageSourceIds"
+      :local-owner-id="runtimeOwnerId"
+      @audio-gain-change="setProgrammeAudioSourceGain"
+      @audio-mute-change="setProgrammeAudioSourceMuted"
+      @select-screen-share="selectScreenShare"
+      @add-screen-share="addScreenShare"
+      @stop-screen-share="stopScreenShare"
+      @retry-screen-share="retryScreenShare"
+      @source-admission-change="setSourceAdmission"
+    />
+    </template>
 
     <section
       v-else-if="hasProductionControls"
@@ -1136,10 +1400,10 @@ function updateWidgetMaxHeight(): void {
           Use RealtimeKit to check your camera and microphone, then join the other contributors.
           Programme switching, streaming, and recording are managed by the producer.
           You can share your screen in the room; the producer can preview and add it to Programme.
-          Screen-share audio is not included yet.
         </p>
         <RealtimeKitRoom
           v-if="props.sessionId"
+          :auto-open="true"
           :invite-token="props.inviteToken"
           :provider-ready="props.providerStatus !== 'Meeting pending'"
           :role="roomRole"
@@ -1148,40 +1412,5 @@ function updateWidgetMaxHeight(): void {
         />
       </div>
     </section>
-
-    <div
-      v-if="hasProductionControls"
-      class="widget-resizer"
-      :class="{ active: isResizingWidgets }"
-      role="separator"
-      aria-label="Resize screen sources panel"
-      aria-orientation="horizontal"
-      :aria-valuenow="widgetHeight"
-      aria-valuemin="150"
-      :aria-valuemax="widgetMaxHeight"
-      :aria-valuetext="`${widgetHeight} pixels`"
-      tabindex="0"
-      @pointerdown="startWidgetResize"
-      @keydown.up.prevent="adjustWidgetHeight(24)"
-      @keydown.down.prevent="adjustWidgetHeight(-24)"
-    />
-
-    <StudioWidgets
-      v-if="hasProductionControls"
-      :can-admit="isSynchronized"
-      :sources="sourcesForUi"
-      :media-streams="mediaStreams"
-      :active-screen-share-source-id="state.activeScreenShareSourceId"
-      :audio-controls="programmeAudioControls"
-      :on-stage-source-ids="state.onStageSourceIds"
-      :local-owner-id="runtimeOwnerId"
-      @audio-gain-change="setProgrammeAudioSourceGain"
-      @audio-mute-change="setProgrammeAudioSourceMuted"
-      @select-screen-share="selectScreenShare"
-      @add-screen-share="addScreenShare"
-      @stop-screen-share="stopScreenShare"
-      @retry-screen-share="retryScreenShare"
-      @source-admission-change="setSourceAdmission"
-    />
   </div>
 </template>

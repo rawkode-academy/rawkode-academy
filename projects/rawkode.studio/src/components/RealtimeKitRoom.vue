@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import RealtimeKitClient from "@cloudflare/realtimekit";
 import { defineCustomElements } from "@cloudflare/realtimekit-ui/loader";
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import ContributorLocalRecording from "./ContributorLocalRecording.vue";
 import {
   createRealtimeKitSourceAuthority,
   getRealtimeKitParticipantSourceIds,
   isRealtimeKitSnapshotAuthoritative,
   mapRealtimeKitParticipantSources,
+  mapRealtimeKitSelfSources,
   type RealtimeKitParticipant,
   type RealtimeKitParticipantRole,
   type RealtimeKitParticipantSourceMapping,
@@ -25,6 +26,8 @@ type RealtimeKitMeetingElement = HTMLElement & {
 };
 
 const props = defineProps<{
+  autoOpen?: boolean;
+  headless?: boolean;
   inviteToken?: string;
   providerReady?: boolean;
   role: RealtimeKitParticipantRole;
@@ -37,6 +40,12 @@ const emit = defineEmits<{
     departedSourceIds?: string[];
     sources: StudioSource[];
     streams: Map<string, MediaStream>;
+  }];
+  "self-state-change": [payload: {
+    audioEnabled: boolean;
+    joined: boolean;
+    screenShareEnabled: boolean;
+    videoEnabled: boolean;
   }];
 }>();
 
@@ -372,6 +381,12 @@ function syncSelfMedia(nextMeeting: RealtimeKitMeeting): void {
   ].filter((track): track is MediaStreamTrack => track?.readyState === "live");
   selfMediaStream.value = tracks.length > 0 ? new MediaStream(tracks) : null;
   selfParticipantId.value = self.customParticipantId || self.userId || self.id;
+  emit("self-state-change", {
+    audioEnabled: Boolean(self.audioEnabled),
+    joined: self.roomJoined === true,
+    screenShareEnabled: Boolean(self.screenShareEnabled),
+    videoEnabled: Boolean(self.videoEnabled),
+  });
 }
 
 function stopWatchingRoomMedia(): void {
@@ -392,6 +407,29 @@ function emitRoomMediaStreams(
     ? mapRealtimeKitParticipantSources(getRemoteParticipants(nextMeeting), props.sessionId, joined)
     : { sources: [], streams: [] };
   if (authoritative) {
+    const selfMapping = mapRealtimeKitSelfSources(
+      nextMeeting.self as unknown as RealtimeKitParticipant,
+      props.role,
+      props.sessionId,
+    );
+    if (props.headless || selfMapping.streams.length > 0) {
+      for (const source of selfMapping.sources) {
+        if (!mapping.sources.some((existing) => existing.id === source.id)) {
+          mapping.sources.push({
+            ...source,
+            settings: {
+              ...source.settings,
+              runtimeSelf: true,
+            },
+          });
+        }
+      }
+      for (const stream of selfMapping.streams) {
+        if (!mapping.streams.some((existing) => existing.sourceId === stream.sourceId)) {
+          mapping.streams.push(stream);
+        }
+      }
+    }
     departedSourceIds.push(...getGoneScreenPublicationIds(joined));
     for (const source of mapping.sources) {
       const peerId = source.settings?.realtimeKitParticipantId;
@@ -497,18 +535,104 @@ watch(
   },
 );
 
+async function toggleAudio(): Promise<void> {
+  const current = meeting.value;
+  if (!current) return;
+  if (current.self.audioEnabled) await current.self.disableAudio();
+  else await current.self.enableAudio();
+  syncSelfMedia(current);
+}
+
+async function toggleVideo(): Promise<void> {
+  const current = meeting.value;
+  if (!current) return;
+  if (current.self.videoEnabled) await current.self.disableVideo();
+  else await current.self.enableVideo();
+  syncSelfMedia(current);
+}
+
+async function toggleScreenShare(): Promise<void> {
+  const current = meeting.value;
+  if (!current) return;
+  if (current.self.screenShareEnabled) await current.self.disableScreenShare();
+  else await current.self.enableScreenShare();
+  syncSelfMedia(current);
+}
+
+async function joinRoom(): Promise<void> {
+  const current = meeting.value;
+  if (!current || current.self.roomJoined) return;
+  await current.joinRoom();
+  roomJoined.value = current.self.roomJoined === true;
+  syncSelfMedia(current);
+}
+
+async function kickParticipant(peerId: string): Promise<void> {
+  const current = meeting.value;
+  if (!current || !peerId) return;
+  const participant = current.participants.joined.get(peerId) as { kick?: () => Promise<void> } | undefined;
+  await participant?.kick?.();
+}
+
+async function listDevices(): Promise<{ audio: MediaDeviceInfo[]; video: MediaDeviceInfo[] }> {
+  const current = meeting.value;
+  if (!current) return { audio: [], video: [] };
+  const [audio, video] = await Promise.all([
+    current.self.getAudioDevices().catch(() => []),
+    current.self.getVideoDevices().catch(() => []),
+  ]);
+  return { audio, video };
+}
+
+async function selectAudioDevice(deviceId: string): Promise<void> {
+  const current = meeting.value;
+  if (!current) return;
+  const devices = await current.self.getAudioDevices().catch(() => []);
+  const device = devices.find((candidate) => candidate.deviceId === deviceId);
+  if (device) await current.self.setDevice(device);
+}
+
+async function selectVideoDevice(deviceId: string): Promise<void> {
+  const current = meeting.value;
+  if (!current) return;
+  const devices = await current.self.getVideoDevices().catch(() => []);
+  const device = devices.find((candidate) => candidate.deviceId === deviceId);
+  if (device) await current.self.setDevice(device);
+}
+
+onMounted(() => {
+  if (props.autoOpen && canToggleRoom.value && state.value === "idle") {
+    void openRoom();
+  }
+});
+
 onBeforeUnmount(() => {
   void closeRoom(false);
+});
+
+defineExpose({
+  closeRoom,
+  joinRoom,
+  kickParticipant,
+  listDevices,
+  openRoom,
+  selectAudioDevice,
+  selectVideoDevice,
+  toggleAudio,
+  toggleScreenShare,
+  toggleVideo,
 });
 </script>
 
 <template>
   <div
     class="realtimekit-room"
+    :class="{ 'is-headless': headless }"
     :data-state="state"
     :aria-busy="state === 'opening'"
   >
     <button
+      v-if="!headless"
       class="secondary-button compact"
       type="button"
       :disabled="!canToggleRoom"
@@ -518,24 +642,25 @@ onBeforeUnmount(() => {
     >
       {{ buttonLabel }}
     </button>
-    <span class="room-state" role="status" aria-live="polite" aria-atomic="true">
+    <span v-if="!headless" class="room-state" role="status" aria-live="polite" aria-atomic="true">
       {{ roomStateLabel }}
     </span>
     <span v-if="errorMessage" class="room-error" role="alert">{{ errorMessage }}</span>
-    <p class="room-preflight-summary" aria-live="polite">
+    <p v-if="!headless" class="room-preflight-summary" aria-live="polite">
       {{ roomStatus.instructions }}
     </p>
     <div
       id="realtimekit-room-drawer"
-      v-show="state === 'open'"
+      v-show="state === 'open' && (!headless || !roomJoined)"
       class="realtimekit-room-drawer"
+      :class="{ 'is-join-modal': headless && !roomJoined }"
       role="region"
       :aria-label="roomJoined ? 'RealtimeKit contributor room' : 'RealtimeKit device setup'"
     >
       <rtk-meeting ref="meetingElement" mode="fill" show-setup-screen="true" />
     </div>
     <ContributorLocalRecording
-      v-if="state === 'open' && selfParticipantId"
+      v-if="!headless && state === 'open' && selfParticipantId"
       :media-stream="selfMediaStream"
       :participant-id="selfParticipantId"
       :session-id="sessionId"

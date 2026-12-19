@@ -30,9 +30,12 @@ export type RealtimeKitProviderOperation =
 	| "add-participant"
 	| "create-meeting"
 	| "disable-meeting"
+	| "get-recording"
 	| "kick-all"
 	| "list-participants"
-	| "refresh-participant-token";
+	| "refresh-participant-token"
+	| "start-recording"
+	| "stop-recording";
 
 export type RealtimeKitProviderFailureKind =
 	| "invalid-response"
@@ -524,4 +527,94 @@ export async function findRealtimeKitParticipantByCustomId(
 	}
 
 	return null;
+}
+
+export interface RealtimeKitBroadcastResult {
+	id: string;
+	status: string;
+}
+
+export async function startRealtimeKitBroadcast(
+	config: RealtimeKitConfig,
+	input: {
+		fileNamePrefix: string;
+		height?: number;
+		meetingId: string;
+		programUrl: string;
+		rtmpUrl: string;
+		width?: number;
+	},
+): Promise<RealtimeKitBroadcastResult> {
+	const response = await realtimeKitFetch<{ id?: string; status?: string }>(
+		config,
+		"start-recording",
+		"/recordings",
+		{
+			method: "POST",
+			body: JSON.stringify({
+				meeting_id: input.meetingId,
+				url: input.programUrl,
+				file_name_prefix: input.fileNamePrefix.replace(/[^-\w\s]/g, "-").slice(0, 80),
+				rtmp_out_config: {
+					rtmp_url: input.rtmpUrl,
+				},
+				video_config: {
+					codec: "H264",
+					width: input.width ?? 1920,
+					height: input.height ?? 1080,
+					export_file: false,
+				},
+				audio_config: {
+					codec: "AAC",
+					channel: "stereo",
+					export_file: false,
+				},
+				realtimekit_bucket_config: {
+					enabled: false,
+				},
+			}),
+		},
+	);
+	if (typeof response.value.id !== "string" || !response.value.id) {
+		throw invalidResponse("start-recording", response);
+	}
+	return {
+		id: response.value.id,
+		status: typeof response.value.status === "string" ? response.value.status : "INVOKED",
+	};
+}
+
+export async function getRealtimeKitRecordingStatus(
+	config: RealtimeKitConfig,
+	recordingId: string,
+): Promise<{ id: string; status: string }> {
+	const response = await realtimeKitFetch<{ id?: string; status?: string }>(
+		config,
+		"get-recording",
+		`/recordings/${encodeURIComponent(recordingId)}`,
+		{ method: "GET" },
+	);
+	return {
+		id: typeof response.value.id === "string" && response.value.id ? response.value.id : recordingId,
+		status: typeof response.value.status === "string" ? response.value.status : "UNKNOWN",
+	};
+}
+
+export async function stopRealtimeKitBroadcast(
+	config: RealtimeKitConfig,
+	recordingId: string,
+): Promise<{ id: string; status: string }> {
+	const response = await realtimeKitFetch<{ id?: string; status?: string }>(
+		config,
+		"stop-recording",
+		`/recordings/${encodeURIComponent(recordingId)}`,
+		{
+			method: "PUT",
+			body: JSON.stringify({ action: "stop" }),
+		},
+	);
+	return {
+		id: typeof response.value.id === "string" && response.value.id ? response.value.id : recordingId,
+		status: typeof response.value.status === "string" ? response.value.status : "STOPPING",
+	};
 }
