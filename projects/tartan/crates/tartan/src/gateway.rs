@@ -157,6 +157,12 @@ pub fn router(state: GatewayState) -> Router {
                 crate::ci_routes::MAX_RUNNER_RESULT_BYTES + 1,
             )),
         )
+        .route(
+            "/-/ci/attempts/{attempt_id}/events",
+            post(crate::ci_routes::runner_events).layer(axum::extract::DefaultBodyLimit::max(
+                crate::ci_routes::MAX_RUNNER_EVENTS_BODY_BYTES + 1,
+            )),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
         .route("/-/health", get(ready))

@@ -49,8 +49,8 @@ use tartan_config::deployment::{
     OidcTokenProviderConfig, Readers,
 };
 use tartan_forge::{
-    CiAdmissionsStatus, CiCheckView, CiRunDetail, Clock, Extensions, GitHost, ReconcileCi,
-    Services, ci_control_handle, ci_ledger_handle, install_services, register_actors,
+    CiAdmissionsStatus, CiCheckView, CiRunDetail, Clock, Extensions, GitHost, ReadEvents,
+    ReconcileCi, Services, ci_control_handle, ci_ledger_handle, install_services, register_actors,
 };
 use tartan_identity_api::TokenScope;
 use tartan_runner_namespace::{
@@ -739,10 +739,38 @@ async fn handle_run_command(
         MockRunBehavior::Hanging | MockRunBehavior::QuotaExceeded => unreachable!(),
     };
 
-    // Like the detached bootstrap, push the result to the forge after the start call returns.
+    // Like the detached bootstrap, stream cuenv's events while the attempt runs, then push the
+    // result to the forge, after the start call returns.
+    let events_url = result_url.replace("/result", "/events");
+    let streams = matches!(behavior, MockRunBehavior::Pass);
     let http = st.http.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
+        if streams {
+            let batch = json!({
+                "seq": 1,
+                "events": [
+                    {"category": {"type": "Ci", "data": {"event": "PipelinePlanned", "data": {
+                        "project": "projects/tartan", "pipeline": "default",
+                        "tasks": [{"name": "docs", "selected": true}]}}}},
+                    {"category": {"type": "Task", "data": {"event": "Output", "data": {
+                        "name": "docs", "stream": "Stdout", "content": "built"}}}},
+                ],
+            });
+            let post = |token: String| {
+                http.post(&events_url)
+                    .bearer_auth(token)
+                    .json(&batch)
+                    .send()
+            };
+            let wrong = post("wrong".to_owned()).await.expect("post events");
+            assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+            for _ in 0..2 {
+                // The second send repeats batch 1: accepted, not published again.
+                let response = post(result_token.clone()).await.expect("post events");
+                assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+            }
+        }
         let body = tartan_attempt_bootstrap::pushable_result(&envelope).expect("json");
         let response = http
             .post(&result_url)
@@ -1047,6 +1075,24 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
     assert!(done1.attempts[0].report_object_key.is_some());
     assert!(ns_state.iam_exchanges.load(Ordering::SeqCst) >= 1);
     assert!(ns_state.live_instance_ids().await.is_empty());
+
+    // The events the runner streamed were published once, as `ci.attempt.events`.
+    let streamed: Vec<Value> = ci_ledger_handle(&client, &harness.repo_id, None)
+        .expect("handle")
+        .send(ReadEvents {
+            after: 0,
+            limit: 500,
+        })
+        .await
+        .expect("ledger events")
+        .into_iter()
+        .filter(|e| e.kind == "ci.attempt.events" && e.data["run_id"] == done1.run.run_id)
+        .map(|e| e.data)
+        .collect();
+    assert_eq!(streamed.len(), 1, "{streamed:?}");
+    assert_eq!(streamed[0]["seq"], 1);
+    assert_eq!(streamed[0]["attempt_id"], done1.attempts[0].attempt_id);
+    assert_eq!(streamed[0]["events"].as_array().map(Vec::len), Some(2));
 
     // Verify GetCiRun JSON never exposes lease_token and CreateInstance tags tartan.pool.
     let raw_run: Value = http

@@ -59,37 +59,102 @@ pub(crate) async fn runner_result(
     if !serde_json::from_str::<serde_json::Value>(&result).is_ok_and(|value| value.is_object()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let unavailable = |error: anyhow::Error| {
-        tracing::warn!(%attempt_id, %error, "could not record a CI runner result");
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    let ledger = match attempt_ledger(&state, &attempt_id).await {
+        Ok(Some(ledger)) => ledger,
+        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(error) => return runner_unavailable(&attempt_id, &error),
     };
-    let slots = match ci_control_handle(&state.client) {
-        Ok(control) => match control.send(tartan_forge::ListCiSlots {}).await {
-            Ok(slots) => slots,
-            Err(error) => return unavailable(error),
-        },
-        Err(error) => return unavailable(error),
-    };
-    let Some(slot) = slots.into_iter().find(|slot| slot.attempt_id == attempt_id) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let recorded = match ci_ledger_handle(&state.client, &slot.repo_id, slot.pool) {
-        Ok(ledger) => {
-            ledger
-                .send(tartan_forge::RecordRunnerResult {
-                    attempt_id: attempt_id.clone(),
-                    secret,
-                    result,
-                })
-                .await
-        }
-        Err(error) => return unavailable(error),
-    };
+    let recorded = ledger
+        .send(tartan_forge::RecordRunnerResult {
+            attempt_id: attempt_id.clone(),
+            secret,
+            result,
+        })
+        .await;
     match recorded {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
-        Err(error) => unavailable(error),
+        Err(error) => runner_unavailable(&attempt_id, &error),
     }
+}
+
+/// Largest batch of runner events accepted: the events themselves, plus the batch's framing.
+pub(crate) const MAX_RUNNER_EVENTS_BODY_BYTES: usize =
+    tartan_forge::MAX_RUNNER_EVENTS_BATCH_BYTES + 1024;
+
+/// A batch of cuenv events a runner streams while its attempt runs.
+#[derive(Debug, Deserialize)]
+struct RunnerEventsBody {
+    /// The batch's number, from 1.
+    seq: i64,
+    /// cuenv's events, one object each.
+    events: Vec<serde_json::Value>,
+}
+
+/// `POST /-/ci/attempts/<attempt_id>/events`: a runner streams the cuenv events of its attempt
+/// in numbered batches, authenticated like its result. 204 when recorded (or already recorded);
+/// 401 when the secret is wrong or the attempt has ended; 503 when the forge cannot record it
+/// now (the runner retries).
+pub(crate) async fn runner_events(
+    State(state): State<GatewayState>,
+    axum::extract::Path(attempt_id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(secret) = crate::git_proxy::presented_secret(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if body.len() > MAX_RUNNER_EVENTS_BODY_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(batch) = serde_json::from_slice::<RunnerEventsBody>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if batch.seq < 1 || !batch.events.iter().all(serde_json::Value::is_object) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let ledger = match attempt_ledger(&state, &attempt_id).await {
+        Ok(Some(ledger)) => ledger,
+        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(error) => return runner_unavailable(&attempt_id, &error),
+    };
+    let recorded = ledger
+        .send(tartan_forge::RecordRunnerEvents {
+            attempt_id: attempt_id.clone(),
+            secret,
+            seq: batch.seq,
+            events: batch.events,
+        })
+        .await;
+    match recorded {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(error) => runner_unavailable(&attempt_id, &error),
+    }
+}
+
+/// The ledger of the repository whose attempt `attempt_id` holds a CI slot, or `None` when no
+/// live attempt has that id.
+async fn attempt_ledger(
+    state: &GatewayState,
+    attempt_id: &str,
+) -> anyhow::Result<Option<rivetkit::TypedActorHandle<tartan_forge::CiLedger>>> {
+    let slots = ci_control_handle(&state.client)?
+        .send(tartan_forge::ListCiSlots {})
+        .await?;
+    let Some(slot) = slots.into_iter().find(|slot| slot.attempt_id == attempt_id) else {
+        return Ok(None);
+    };
+    Ok(Some(ci_ledger_handle(
+        &state.client,
+        &slot.repo_id,
+        slot.pool,
+    )?))
+}
+
+fn runner_unavailable(attempt_id: &str, error: &anyhow::Error) -> Response {
+    tracing::warn!(%attempt_id, %error, "could not record what a CI runner sent");
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
 /// Global (non-tree) CI routes, nested under `/-/api`.

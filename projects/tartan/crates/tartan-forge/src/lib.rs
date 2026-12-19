@@ -37,8 +37,9 @@ pub use crate::actors::ci::{
     AcquireCiSlot, CancelCiRun, CheckRegistryGrant, CiAdmissionsStatus, CiAttemptView, CiCheckView,
     CiControl, CiLeaseSlot, CiLedger, CiRunDetail, CiRunMutationReply, CiRunSummary,
     DispatchCiReply, GetCiAdmissions, GetCiRun, IngestRefUpdate, ListCiChecks, ListCiRuns,
-    ListCiSlots, ManualDispatchCi, ReconcileCi, ReconcileSummary, RecordRunnerResult,
-    ReleaseCiSlot, RenewCiSlot, RerunCiRun, SetCiAdmissions, SlotAcquireResult, WakeFromRepo,
+    ListCiSlots, MAX_RUNNER_EVENTS_BATCH_BYTES, ManualDispatchCi, ReconcileCi, ReconcileSummary,
+    RecordRunnerEvents, RecordRunnerResult, ReleaseCiSlot, RenewCiSlot, RerunCiRun,
+    SetCiAdmissions, SlotAcquireResult, WakeFromRepo,
 };
 pub use crate::actors::extension::{
     Act, Badges, CallReply, CallTool, Caller, CallerKind, DeliverEvents, Disable, Extension,
