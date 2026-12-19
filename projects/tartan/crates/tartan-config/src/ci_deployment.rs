@@ -29,9 +29,18 @@ pub const MAX_SELF_ISSUER_TTL_SECS: u64 = 300;
 
 static ENV_VAR_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z0-9_]*$").expect("valid regex"));
-static DIGEST_PINNED_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$").expect("valid regex")
+/// An image reference with an explicit tag, a `@sha256:` digest, or both.
+static RUNNER_IMAGE_REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^[a-zA-Z0-9][a-zA-Z0-9._/-]*(:[0-9]+)?(/[a-zA-Z0-9._-]+)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(@sha256:[0-9a-f]{64})?$",
+    )
+    .expect("valid regex")
 });
+
+fn is_runner_image_ref(image: &str) -> bool {
+    let last = image.rsplit('/').next().unwrap_or(image);
+    RUNNER_IMAGE_REF.is_match(image) && (last.contains(':') || last.contains('@'))
+}
 
 /// Field names that suggest an operator tried to embed a literal secret in CUE.
 const FORBIDDEN_SECRET_FIELDS: &[&str] = &[
@@ -231,9 +240,9 @@ pub(crate) fn parse_ci(value: Value) -> Result<CiDeploymentConfig, DeploymentErr
         None => None,
         Some(value) => {
             let image = parse_non_empty_token("ci.runner_image", value)?;
-            if !DIGEST_PINNED_IMAGE.is_match(&image) {
+            if !is_runner_image_ref(&image) {
                 return Err(DeploymentError::Invalid(format!(
-                    "ci.runner_image {image:?} must be digest-pinned with @sha256:<64 lowercase hex chars>"
+                    "ci.runner_image {image:?} must name a tag (`:<tag>`) or a digest (`@sha256:<64 lowercase hex chars>`)"
                 )));
             }
             Some(image)
@@ -260,8 +269,7 @@ pub(crate) fn parse_ci(value: Value) -> Result<CiDeploymentConfig, DeploymentErr
     if !matches!(backend, CiBackendConfig::Disabled) {
         if runner_image.is_none() {
             return Err(DeploymentError::Invalid(
-                "ci.runner_image is required when ci.backend is enabled (must be @sha256 digest-pinned)"
-                    .into(),
+                "ci.runner_image is required when ci.backend is enabled".into(),
             ));
         }
         if cuenv_pin.is_none() {

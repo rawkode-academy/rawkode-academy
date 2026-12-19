@@ -643,9 +643,9 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     )
     .expect("backend");
 
-    // Non-digest-pinned image is refused locally before any network call.
+    // An image with neither tag nor digest is refused locally before any network call.
     let mut bad_req = sample_request();
-    bad_req.runner_image = "nscr.io/dbjdlqg1sjeoq/tartan-ci-pilot:latest".to_owned();
+    bad_req.runner_image = "nscr.io/dbjdlqg1sjeoq/tartan-ci-pilot".to_owned();
     assert!(matches!(
         backend.create(&bad_req).await,
         Err(BackendError::Permanent(_))
