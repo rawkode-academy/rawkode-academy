@@ -24,6 +24,8 @@
 //! | `TARTAN_S3_ACCESS_KEY`, `TARTAN_S3_SECRET_KEY` | its credentials |
 //! | `TARTAN_S3_REGION` | optional, default `us-east-1` |
 //! | `TARTAN_SECRETS_KEY` | optional: 32 bytes, base64, sealing the secrets the forge keeps in the object store, such as push mirrors' SSH keys |
+//! | `TARTAN_SECRETS_MIGRATE_UNSEALED` | optional: `1` re-seals legacy unsealed secrets in place on read when `TARTAN_SECRETS_KEY` is set |
+//! | `TARTAN_ALLOW_UNSEALED_SECRETS` | optional: `1` allows unsealed local secrets outside development when `TARTAN_SECRETS_KEY` is unset |
 //! | `TARTAN_MIRROR_INTERVAL_SECS` | optional: how often every repository's mirrors are caught up, default 600 |
 //! | `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE`, `RIVET_POOL` | the Rivet engine and the pool this process serves |
 //! | `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` | optional OpenTelemetry service identity and OTLP exporter configuration |
@@ -143,27 +145,12 @@ async fn main() -> Result<()> {
         )
         .context("the secrets backend")?,
         None => {
-            let secrets = tartan::secrets::ObjectSecrets::new(
+            let non_dev = !resolver.mode().is_development() && !settings.public_url.is_http();
+            Arc::new(build_local_secrets(
                 store.clone(),
-                std::env::var(tartan::secrets::KEY_VARIABLE).ok().as_deref(),
-            )?;
-            if !secrets.sealed() {
-                let non_dev = !resolver.mode().is_development() && !settings.public_url.is_http();
-                let allow_unsealed =
-                    std::env::var("TARTAN_ALLOW_UNSEALED_SECRETS").as_deref() == Ok("1");
-                if non_dev && !allow_unsealed {
-                    return Err(refuse(format!(
-                        "{} must be set outside development so forge secrets are sealed \
-                         (set TARTAN_ALLOW_UNSEALED_SECRETS=1 to override)",
-                        tartan::secrets::KEY_VARIABLE
-                    )));
-                }
-                tracing::warn!(
-                    "{} is not set, so the secrets the forge keeps (push mirror keys) are stored unsealed",
-                    tartan::secrets::KEY_VARIABLE
-                );
-            }
-            Arc::new(secrets)
+                &|name| std::env::var(name).ok(),
+                non_dev,
+            )?)
         }
     };
     tracing::info!(backend = secrets.kind(), "secrets backend");
@@ -400,6 +387,48 @@ async fn shutdown_signal() {
     }
 }
 
+/// Builds the forge's object-store [`tartan::secrets::ObjectSecrets`] according to
+/// `TARTAN_SECRETS_KEY`, `TARTAN_SECRETS_MIGRATE_UNSEALED`, and `TARTAN_ALLOW_UNSEALED_SECRETS`.
+fn build_local_secrets(
+    store: Arc<dyn ObjectStore>,
+    env: &dyn Fn(&str) -> Option<String>,
+    non_dev: bool,
+) -> Result<tartan::secrets::ObjectSecrets> {
+    let key = env(tartan::secrets::KEY_VARIABLE);
+    let migrate_unsealed = env(tartan::secrets::MIGRATE_UNSEALED_VARIABLE).as_deref() == Some("1");
+    let secrets = tartan::secrets::ObjectSecrets::new(store, key.as_deref())?
+        .with_migrate_unsealed(migrate_unsealed);
+    if !secrets.sealed() {
+        if migrate_unsealed {
+            tracing::warn!(
+                "{}=1 is set without {}; unsealed secret migration is inactive",
+                tartan::secrets::MIGRATE_UNSEALED_VARIABLE,
+                tartan::secrets::KEY_VARIABLE
+            );
+        }
+        let allow_unsealed = env("TARTAN_ALLOW_UNSEALED_SECRETS").as_deref() == Some("1");
+        if non_dev && !allow_unsealed {
+            return Err(refuse(format!(
+                "{} must be set outside development so forge secrets are sealed \
+                 (set TARTAN_ALLOW_UNSEALED_SECRETS=1 to override)",
+                tartan::secrets::KEY_VARIABLE
+            )));
+        }
+        tracing::warn!(
+            "{} is not set, so the secrets the forge keeps (push mirror keys) are stored unsealed",
+            tartan::secrets::KEY_VARIABLE
+        );
+    } else if secrets.migrates_unsealed() {
+        tracing::warn!(
+            "{}=1 is active: legacy unsealed secrets will be re-sealed in place on read; \
+             unset {} once all secrets have been migrated",
+            tartan::secrets::MIGRATE_UNSEALED_VARIABLE,
+            tartan::secrets::MIGRATE_UNSEALED_VARIABLE
+        );
+    }
+    Ok(secrets)
+}
+
 /// Only allow plain HTTP to S3 when the configured endpoint explicitly uses the `http://` scheme.
 fn allow_http_endpoint(endpoint: &str) -> bool {
     reqwest::Url::parse(endpoint.trim()).is_ok_and(|url| url.scheme() == "http")
@@ -548,5 +577,61 @@ mod tests {
         assert!(allow_http_endpoint("http://minio.local:9000"));
         assert!(!allow_http_endpoint("https://r2.cloudflarestorage.com"));
         assert!(!allow_http_endpoint("not-a-url"));
+    }
+
+    #[test]
+    fn local_secrets_policy_preserves_rollout_safety() {
+        const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let env_from = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+
+        // Production without key or override is refused.
+        assert!(build_local_secrets(store.clone(), &env_from(&[]), true).is_err());
+        // Production with migration flag alone (no key, no allow_unsealed) is still refused.
+        assert!(
+            build_local_secrets(
+                store.clone(),
+                &env_from(&[("TARTAN_SECRETS_MIGRATE_UNSEALED", "1")]),
+                true
+            )
+            .is_err()
+        );
+        // Existing production with TARTAN_ALLOW_UNSEALED_SECRETS=1 keeps working.
+        let unsealed = build_local_secrets(
+            store.clone(),
+            &env_from(&[("TARTAN_ALLOW_UNSEALED_SECRETS", "1")]),
+            true,
+        )
+        .expect("allow unsealed");
+        assert!(!unsealed.sealed());
+        assert!(!unsealed.migrates_unsealed());
+        // Setting TARTAN_SECRETS_KEY defaults to strict sealed mode.
+        let strict = build_local_secrets(
+            store.clone(),
+            &env_from(&[("TARTAN_SECRETS_KEY", KEY)]),
+            true,
+        )
+        .expect("strict sealed");
+        assert!(strict.sealed());
+        assert!(!strict.migrates_unsealed());
+        // Explicit opt-in enables in-place migration while sealed.
+        let migrating = build_local_secrets(
+            store,
+            &env_from(&[
+                ("TARTAN_SECRETS_KEY", KEY),
+                ("TARTAN_SECRETS_MIGRATE_UNSEALED", "1"),
+            ]),
+            true,
+        )
+        .expect("migrating");
+        assert!(migrating.sealed());
+        assert!(migrating.migrates_unsealed());
     }
 }
