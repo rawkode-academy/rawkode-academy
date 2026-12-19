@@ -11,5 +11,9 @@ kubectl get nodes -o json | jq -e --argjson expected "$(jq .nodes <<<"$fleet")" 
   ($ready|sort) == ([$expected[] | {name,ip}]|sort)' >/dev/null || die "Expected all three named nodes Ready on their reserved IPs"
 kubectl -n kube-system rollout status daemonset/cilium --timeout=2m
 source ops/flux.sh
-REVIEWED_SOURCE_DIGEST=$(cue export . -e infrastructure.resources.platform.configuration.source_digest --out text)
+if [[ -n $deployment ]]; then
+  REVIEWED_SOURCE_DIGEST=$(jq -er .platformDigest <<<"$deployment")
+else
+  REVIEWED_SOURCE_DIGEST=$(cue export . -e infrastructure.resources.platform.configuration.source_digest --out text)
+fi
 platform_health || die "The reviewed Flux revision is not healthy. Do not commission Warpgate."

@@ -27,7 +27,7 @@ cuenv task build-provider
 cuenv task check
 go -C provider test -mod=readonly ./...
 go -C provider vet -mod=readonly ./...
-for mode in metal-plan order-ok order fixture api qemu-plan; do
+for mode in metal-plan production order-ok order fixture api qemu-plan; do
   echo "Testing $mode"
   timeout --kill-after=90s 10m bash tests/lab.sh "$mode"
 done

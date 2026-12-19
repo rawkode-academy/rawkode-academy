@@ -18,3 +18,7 @@ import (
 		recovery: !=node.ip
 	}
 }
+
+for _, site in cloud.deployment {
+	#ApprovedSources: site.sources
+}

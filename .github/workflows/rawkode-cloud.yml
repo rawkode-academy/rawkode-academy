@@ -59,7 +59,7 @@ jobs:
           cuenv task build-provider
           go -C provider test -mod=readonly ./...
           go -C provider vet -mod=readonly ./...
-          for mode in metal-plan order-ok order fixture api qemu-plan; do
+          for mode in metal-plan production order-ok order fixture api qemu-plan; do
             echo "::group::$mode"
             timeout --kill-after=90s 10m bash tests/lab.sh "$mode"
             echo "::endgroup::"

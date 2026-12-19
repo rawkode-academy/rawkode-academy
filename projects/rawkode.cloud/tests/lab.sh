@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 src=$PWD
 mode=${1:-fixture}
-case $mode in fixture|qemu|qemu-plan|api|order|order-ok|metal-plan) ;; *) exit 2;; esac
+case $mode in fixture|qemu|qemu-plan|api|order|order-ok|production|metal-plan) ;; *) exit 2;; esac
 [[ $(cuenv --version) == "cuenv 0.92.1" ]] || { echo "Use cuenv 0.92.1" >&2; exit 1; }
 [[ -x .tmp/terraform-provider-cloud ]] || { echo "Run cuenv task build-provider first" >&2; exit 1; }
 work=$(mktemp -d)
@@ -105,11 +105,13 @@ COMMON
 fi
 if [[ $mode == api ]]; then source "$src/tests/api.sh"; fi
 if [[ $mode == order* ]]; then source "$src/tests/order.sh"; fi
+if [[ $mode == production ]]; then source "$src/tests/production.sh"; fi
 if [[ $mode == metal-plan ]]; then
   # Reuse the real composition with only the backend and inventory replaced.
   mkdir -p projects/rawkode.cloud
   cp -r "$src"/{lifecycle,model,render} projects/rawkode.cloud/
   # No operator-supplied private source is used in a disposable plan.
+  rm -f projects/rawkode.cloud/model/site.cue
   render=projects/rawkode.cloud/render
   if [[ -f "$render/approved.cue" ]]; then mv "$render/approved.cue" ./unused; fi
   printf 'package render\n#ApprovedSources: {gateway: "10.77.0.21", recovery: "10.77.0.22"}\n' >"$render/fixture.cue"
@@ -122,7 +124,7 @@ fi
 cue export . -e infrastructure | jq -e --arg url "http://127.0.0.1:$port" '
   .state=={turso:{url:$url}} and all(.providers[]; (.path|startswith(".tmp/")))' >/dev/null
 infra() {
-  if ! env -i PATH="$PATH" HOME="$HOME" CUE_CACHE_DIR="$CUE_CACHE_DIR" cuenv i "$@" --json --show-diagnostics >result 2>err; then
+  if ! env -i PATH="$PATH" HOME="$HOME" CUE_CACHE_DIR="$CUE_CACHE_DIR" cuenv infra "$@" --json --show-diagnostics >result 2>err; then
     jq -r '.error // .message // .status' result >&2 || true
     if [[ -f adapter.err ]]; then tail -6 adapter.err; fi
     if [[ $mode == qemu && -f observations ]]; then
@@ -143,6 +145,7 @@ plan() {
 }
 apply() { infra apply --yes --expect-plan "$digest"; }
 plan
+if [[ $mode == production ]]; then production_test; exit; fi
 if [[ $mode == order* ]]; then order_test; exit; fi
 if [[ $mode == api ]]; then
   api_test

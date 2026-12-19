@@ -7,6 +7,10 @@ import (
 )
 
 _commission: close({production?: lifecycle.#Admission})
+// Never authorize the older split lifecycle alongside the production graph.
+for _, _ in cloud.deployment {
+	_commission: close({})
+}
 let fleet = cloud.production
 for _, gate in _commission {
 	let graph = lifecycle.#Rollout & {

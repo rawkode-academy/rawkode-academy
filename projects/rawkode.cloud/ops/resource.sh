@@ -6,6 +6,20 @@ kind=$1 action=$2
 source ops/common.sh "${REVIEWED_SLOT:-cp01}"
 status() { printf '%s\n' "$1" >&3; exit 0; }
 [[ $(talosctl version --client --short | tail -1) == "Talos $version" ]]
+# In the shared Scaleway project only this local adapter reads the mounted
+# PKI. Registry plugins never receive Talos, ESO or Warpgate credentials.
+if [[ -n ${deployment:-} ]]; then
+  [[ -d $ledger && -O $ledger && ! -L $ledger && $(stat -c %a "$ledger") == 700 ]]
+  [[ $(cat "$ledger/authority") == "$project" ]]
+  protected_file "$ledger/talos-secrets.yaml"
+  TALOS_SECRETS_YAML=$(cat "$ledger/talos-secrets.yaml")
+  if [[ $kind == platform && $action == apply ]]; then
+    protected_file "$ledger/eso-client-id"
+    protected_file "$ledger/eso-client-secret"
+    ESO_CLIENT_ID=$(cat "$ledger/eso-client-id")
+    ESO_CLIENT_SECRET=$(cat "$ledger/eso-client-secret")
+  fi
+fi
 talos_access
 jq -e '(.nodes|length)==3 and ([.nodes[].ip]|unique|length)==3' <<<"$fleet"
 ca=$(cue export yaml: "$TALOSCONFIG" | jq -er '.contexts[.context].ca' |
@@ -42,6 +56,21 @@ fresh_quorum() {
   done <<<"$peers"
 }
 case $kind in
+  preflight)
+    [[ -n ${deployment:-} ]]
+    for tool in scw ssh ssh-keyscan ssh-keygen curl zstd openssl kubectl helm flux python3; do
+      command -v "$tool" >/dev/null
+    done
+    scw version | grep -Eq '(^|[[:space:]])v?2[.]69[.]0([[:space:]]|$)'
+    [[ $(kubectl version --client -o json | jq -r .clientVersion.gitVersion) == v1.36.0 ]]
+    [[ $(helm version --template '{{.Version}}') == v3.19.0 && $(flux --version) == "flux version 2.10.2" ]]
+    source ops/edge.sh
+    edge_preflight
+    case $action in
+      preflight) status absent ;;
+      apply) status applied ;;
+      read) status ready ;;
+    esac ;;
   install|machine)
     [[ $ip == "$REVIEWED_PRIVATE_IP" && $REVIEWED_ISOLATION == external-acl-confirmed ]]
     source ops/hardware.sh
@@ -62,11 +91,11 @@ case $kind in
         talosctl bootstrap
         status applied ;;
     esac ;;
-  gateway|cilium|platform)
+  gateway|cilium|platform|warpgate)
     [[ $(kubectl version --client -o json | jq -r .clientVersion.gitVersion) == v1.36.0 ]]
     case $kind in
       cilium) [[ $(helm version --template '{{.Version}}') == v3.19.0 ]] ;;
-      platform) [[ $(flux --version) == "flux version 2.10.2" ]] ;;
+      platform|warpgate) [[ $(flux --version) == "flux version 2.10.2" ]] ;;
     esac
     export KUBECONFIG="$tmp/kubeconfig"
     if [[ $action == preflight ]]; then
@@ -80,6 +109,13 @@ case $kind in
     fi
     kubectl config set-cluster "$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')" --server="https://$ip:6443"
     kubectl --request-timeout=10s get --raw=/readyz
+    if [[ $kind == warpgate ]]; then
+      source ops/flux.sh
+      platform_health
+      source ops/edge.sh
+      edge_reconcile
+      exit 1
+    fi
     if [[ $kind == gateway ]]; then source ops/gateway.sh; fi
     source ops/addons.sh
     ;;

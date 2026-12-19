@@ -38,13 +38,20 @@ import (
 	ciliumIntent:   _
 	platformIntent: _
 	gatewayVersion: "v1.4.1"
-	let gatewayChecksums = {"v1.4.1": "553327e0ff32a1a2be446bf93823c8413cf9253ac6a6d5407eebd1e8d269f69e"}
 	let gate = admission
-	let cluster = {cluster_ca: gate.clusterCA}
 	let members = nodes
-	let machineRevision = hex.Encode(sha256.Sum256(json.Marshal([members, machineIntent])))
-	let networkRevision = hex.Encode(sha256.Sum256(json.Marshal(ciliumIntent)))
-	let platformRevision = hex.Encode(sha256.Sum256(json.Marshal([platformIntent, gate.credentialGeneration, gate.platformDigest])))
+	let cluster = {cluster_ca: gate.clusterCA}
+	let services = #Services & {
+		ca:         gate.clusterCA
+		digest:     gate.platformDigest
+		generation: gate.credentialGeneration
+		initialize: gate.bootstrap
+		gateway:    gatewayVersion
+		machines:   [members, machineIntent]
+		networking: ciliumIntent
+		platform:   platformIntent
+	}
+	let machineRevision = services.machineRevision
 	providers: cloud: {
 		source: "rawkode/cloud"
 		path:   ".tmp/terraform-provider-cloud"
@@ -77,26 +84,48 @@ import (
 			}
 		}
 		for _, _ in gate.enrollment {
-			quorum: {
-				type:          "cloud_etcd"
-				dependsOn:     [for k, _ in members {"machine_\(k)"}]
-				configuration: cluster & {approval: gate.bootstrap, revision: machineRevision}
-			}
-			gateway: {
-				type:          "cloud_gateway"
-				dependsOn:     ["quorum"]
-				configuration: cluster & {revision: gatewayChecksums[gatewayVersion]}
-			}
-			cilium: {
-				type:          "cloud_cilium"
-				dependsOn:     ["gateway"]
-				configuration: cluster & {revision: networkRevision}
-			}
-			platform: {
-				type:          "cloud_platform"
-				dependsOn:     ["cilium"]
-				configuration: cluster & {revision: platformRevision, source_digest: gate.platformDigest}
-			}
+			for key, svc in services.resources {(key): svc}
+		}
+	}
+}
+
+// Both the isolated tests and the Scaleway graph use the same quorum and
+// platform definitions. No script orders the cluster lifecycle.
+#Services: {
+	ca:         #Hash
+	digest:     #Hash
+	generation: int & >=1
+	initialize: string
+	gateway:    string
+	machines:   _
+	networking: _
+	platform:   _
+	let version = gateway
+	let cluster = {cluster_ca: ca}
+	let gatewayChecksums = {"v1.4.1": "553327e0ff32a1a2be446bf93823c8413cf9253ac6a6d5407eebd1e8d269f69e"}
+	machineRevision: hex.Encode(sha256.Sum256(json.Marshal(machines)))
+	let networkRevision = hex.Encode(sha256.Sum256(json.Marshal(networking)))
+	let platformRevision = hex.Encode(sha256.Sum256(json.Marshal([platform, generation, digest])))
+	resources: {
+		quorum: {
+			type:          "cloud_etcd"
+			dependsOn:     ["machine_cp01", "machine_cp02", "machine_cp03"]
+			configuration: cluster & {approval: initialize, revision: machineRevision}
+		}
+		gateway: {
+			type:          "cloud_gateway"
+			dependsOn:     ["quorum"]
+			configuration: cluster & {revision: gatewayChecksums[version]}
+		}
+		cilium: {
+			type:          "cloud_cilium"
+			dependsOn:     ["gateway"]
+			configuration: cluster & {revision: networkRevision}
+		}
+		platform: {
+			type:          "cloud_platform"
+			dependsOn:     ["cilium"]
+			configuration: cluster & {revision: platformRevision, source_digest: digest}
 		}
 	}
 }

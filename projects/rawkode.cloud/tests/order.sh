@@ -12,13 +12,14 @@ infrastructure:resources:cp01:{
     zone:"fr-par-1"
     offer_id:"33333333-3333-3333-3333-333333333333"
     option_id:"44444444-4444-4444-4444-444444444444"
-    network_id:"11111111-1111-1111-1111-111111111111"
-    ipam_id:"22222222-2222-2222-2222-222222222222"
+    network_id:"fr-par/11111111-1111-1111-1111-111111111111"
+    ipam_id:"fr-par/22222222-2222-2222-2222-222222222222"
   }
 }
 CUE
 cp "$src"/ops/{order.sh,journal.py} ops/
-mkdir -p bin "$HOME/.local/state/rawkode-cloud"
+mkdir -p bin model "$HOME/.local/state/rawkode-cloud"
+printf 'package cloud\ndeployment:production:{}\n' >model/deployment.cue
 echo 6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436 >"$HOME/.local/state/rawkode-cloud/authority"
 cat >bin/curl <<'MOCK'
 #!/usr/bin/env bash
@@ -27,7 +28,7 @@ grep -qx 'X-Auth-Token: fixture'
 while [[ $1 != --json ]]; do shift; done
 [[ $3 == https://api.scaleway.com/baremetal/v1/zones/fr-par-1/servers ]]
 jq -e '(.protected==true and .install==null and (.tags[2]|startswith("intent-")))' <<<"$2" >/dev/null
-jq '.+{id:"55555555-5555-5555-5555-555555555555",status:"ready",options:[{id:.option_ids[0],status:"option_status_enable"}]}' <<<"$2" >allocated
+jq '.+{id:"55555555-5555-5555-5555-555555555555",status:"ready",boot_type:"normal",options:[{id:.option_ids[0],status:"option_status_enable"}]}' <<<"$2" >allocated
 echo POST >>orders
 [[ -e acknowledge ]] || exit 28
 cp allocated visible
@@ -38,6 +39,11 @@ cat >bin/scw <<'MOCK'
 set -eu
 case "$*" in
   version) echo 2.69.0 ;;
+  "baremetal offer list "*)
+    echo '[{"id":"33333333-3333-3333-3333-333333333333","name":"EM-A610R-NVMe","subscription_period":"monthly","enable":true,"stock":"available","price_per_month":{},"options":[{"id":"44444444-4444-4444-4444-444444444444","manageable":true,"price":{},"private_network":{}}]}]' ;;
+  "baremetal server reboot 55555555-5555-5555-5555-555555555555 zone=fr-par-1 boot-type=rescue")
+    [[ -f attached && -f $HOME/.local/state/rawkode-cloud/order-cp01.verified ]]
+    echo rescue >>reboots ;;
   "ipam ip list "*) echo '[{"id":"22222222-2222-2222-2222-222222222222","address":"10.77.0.11/24"}]' ;;
   "baremetal server list "*) if [[ -f visible ]]; then jq -s . visible; else echo '[]'; fi ;;
   "baremetal private-network add "*)
@@ -59,8 +65,8 @@ order_test() {
     plan
     jq -e '.data.summary.unchanged==1' result >/dev/null
     apply
-    [[ -f attached && $(wc -l <orders) == 1 ]]
-    echo "Verified one acknowledged mock order, attachment and no-op"
+    [[ -f attached && $(wc -l <orders) == 1 && $(wc -l <reboots) == 1 ]]
+    echo "Verified one acknowledged mock order, attachment, rescue reboot and no-op"
     return
   fi
   if apply >refusal 2>&1; then exit 1; fi

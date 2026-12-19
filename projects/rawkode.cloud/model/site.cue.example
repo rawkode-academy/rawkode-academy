@@ -1,0 +1,19 @@
+package cloud
+
+// Copy to site.cue on the provisioning host. Replace every placeholder.
+// This selects the complete production graph and THREE PAID monthly servers.
+deployment: production: {
+    buy:                  "three-EM-A610R-NVMe-fr-par-1-monthly"
+    offerID:              "<approved Scaleway offer UUID>"
+    optionID:             "<private-network option UUID or included>"
+    clusterCA:            "<Talos OS CA DER SHA-256, lowercase hex>"
+    platformDigest:       "<published cloud-platform SHA-256, lowercase hex>"
+    credentialGeneration: 1
+    isolation:            "external-acl-confirmed"
+    bootstrap:            "initialize-empty-quorum"
+    sources: {
+        gateway:  "<externally isolated Warpgate host private IPv4>"
+        recovery: "<independently isolated commissioning host private IPv4>"
+    }
+    gatewaySSHKey: "SHA256:<verified gateway Ed25519 host key fingerprint>"
+}

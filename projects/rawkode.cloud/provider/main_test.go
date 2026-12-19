@@ -12,8 +12,8 @@ func TestProviderContract(t *testing.T) {
 	if err := p.InternalValidate(); err != nil {
 		t.Fatal(err)
 	}
-	if len(p.ResourcesMap) != 7 {
-		t.Fatal("expected seven resource types")
+	if len(p.ResourcesMap) != 11 {
+		t.Fatal("expected eleven resource types")
 	}
 	for name, res := range p.ResourcesMap {
 		t.Run(name, func(t *testing.T) {
@@ -21,11 +21,17 @@ func TestProviderContract(t *testing.T) {
 			if !res.DeleteContext(context.Background(), d, nil).HasError() {
 				t.Fatal("unexpected delete")
 			}
+			if name == "cloud_disks" || name == "cloud_peers" {
+				if res.Importer != nil {
+					t.Fatal("must revalidate local evidence")
+				}
+				return
+			}
 			d.SetId("malformed")
 			if _, err := res.Importer.StateContext(context.Background(), d, nil); err == nil {
 				t.Fatal("accepted unverified import")
 			}
-			mutable := name == "cloud_gateway" || name == "cloud_cilium" || name == "cloud_platform"
+			mutable := name == "cloud_gateway" || name == "cloud_cilium" || name == "cloud_platform" || name == "cloud_warpgate"
 			for key, attr := range res.Schema {
 				if attr.ForceNew == (mutable && (key == "revision" || key == "source_digest")) {
 					t.Errorf("unsafe update semantics for %s", key)

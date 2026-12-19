@@ -28,6 +28,9 @@ const digest = "^[0-9a-f]{64}$"
 const uuid = "[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}"
 
 var constraints = attributes{
+	"billing": "^three-EM-A610R-NVMe-fr-par-1-monthly$",
+	"cp01_id": "^" + uuid + "$", "cp02_id": "^" + uuid + "$", "cp03_id": "^" + uuid + "$",
+	"gateway_ip": "^[0-9.]+$", "host_key": "^SHA256:[a-zA-Z0-9+/]{43}$",
 	"name": "^production-control-plane-0[123]$", "zone": "^fr-par-1$", "project_id": "^6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436$",
 	"offer_id": "^" + uuid + "$", "option_id": "^(included|" + uuid + ")$", "network_id": "^" + uuid + "$", "ipam_id": "^" + uuid + "$",
 	"cluster_ca": digest, "revision": digest, "image_sha256": digest,
@@ -53,6 +56,8 @@ var kinds = []resource{
 	{"gateway", nil, true},
 	{"cilium", nil, true},
 	{"platform", []string{"source_digest"}, true},
+	{"preflight", []string{"gateway_ip", "host_key", "billing"}, false},
+	{"warpgate", []string{"source_digest", "gateway_ip", "host_key"}, true},
 }
 
 func provider() *schema.Provider {
@@ -62,6 +67,8 @@ func provider() *schema.Provider {
 		p.ResourcesMap["cloud_"+r.kind] = r.definition()
 	}
 	p.ResourcesMap["cloud_order"] = orderResource()
+	p.ResourcesMap["cloud_disks"] = approvalResource("disks", "vlan", "disk_serial", "image_sha256", "schematic", "write_approval")
+	p.ResourcesMap["cloud_peers"] = approvalResource("peers", "fingerprint")
 	return p
 }
 
@@ -138,10 +145,14 @@ func (r resource) invoke(ctx context.Context, a attributes, op string) string {
 	cmd := exec.CommandContext(ctx, "bash", adapter, r.kind, op)
 	cmd.Dir = filepath.Dir(filepath.Dir(bin))
 	allow := []string{"HOME", "PATH", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"}
-	if r.kind != "order" {
+	if r.kind == "disks" || r.kind == "peers" {
+		adapter = "ops/evidence.sh"
+		cmd = exec.CommandContext(ctx, "bash", adapter, r.kind)
+		cmd.Dir = filepath.Dir(filepath.Dir(bin))
+	} else if r.kind != "order" {
 		allow = append(allow, "TALOS_SECRETS_YAML")
 	}
-	if a["slot"] != "" {
+	if a["slot"] != "" || r.kind == "disks" {
 		allow = append(allow, "SCW_ACCESS_KEY", "SCW_SECRET_KEY")
 	}
 	if op == "apply" && r.kind == "platform" {

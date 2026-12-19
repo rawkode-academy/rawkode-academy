@@ -1,5 +1,16 @@
 # Rawkode Cloud
 
+## Scaleway production
+
+Use [production setup and approvals](PRODUCTION.md) first. The checked-in configuration buys no servers. With the production inventory enabled, the following command can order three monthly servers, write their boot disks and install the external Warpgate service on the supplied gateway host.
+
+```sh
+cd infrastructure/rawkode-cloud
+cuenv infra apply
+```
+
+The same apply waits for the disk and console identity approvals. No per-node installation, join or bootstrap commands are needed. The service remains externally isolated through the [identity and access gates](#gates-before-enabling-access).
+
 ## Run the disposable lab
 
 From a fresh **Linux amd64** checkout, run this one command at the repository root. It uses no Scaleway, Academy, Warpgate or state credentials. It installs hash-verified tools under the ignored `projects/rawkode.cloud/.tmp/bin`, runs `cuenv sync -A` and builds the local provider.
@@ -28,19 +39,6 @@ For a hosted attempt, edit the description of a **reviewed, same-repository PR t
 
 See [lifecycle coverage, migration gaps and recovery](LIFECYCLE.md). The existing Go CLI stays available pending parity. Do not use both controllers on one fleet.
 
-## Production prerequisites
-
-Production requires separate billing, network, hardware, state, credential and destructive-operation approvals. The gateway and identity rollout is separately gated. The local commands above do not authorize either rollout.
-
-The [production inventory](model/production.cue) describes three schedulable Talos control planes. The [order list](../../infrastructure/rawkode-cloud/orders.cue) starts empty. An empty list on a new state buys no servers. Never empty it to pause an existing cluster.
-
-| Change | Review here | Execute with |
-| --- | --- | --- |
-| Region, network, machines, versions and Academy client | [model](model/production.cue) | `cuenv task preview` |
-| VPC, private network, IPAM, orders and workload identity | [infrastructure](../../infrastructure/rawkode-cloud/infrastructure.cue) | `cuenv i plan` and a separate operator apply |
-| Install, Talos machines, etcd, Gateway API, Cilium, Flux and ESO | [lifecycle graph](lifecycle/graph.cue) | `cuenv i plan` and a reviewed lifecycle apply |
-| External Secrets and gateway RBAC | [gitops](gitops) | Flux from GHCR |
-
 ## Inspect without credentials
 
 From the repository root, use its pinned cuenv and Nix runtime. Put CUE 0.18.0, jq, Python 3, OpenSSL, talosctl v1.13.14 and kubectl or kustomize on PATH. Install Warpgate v0.32.0 for the offline configuration checks. CI pins its Linux binary by SHA-256. The checks use a temporary PKI and a fake read-only Scaleway CLI.
@@ -58,7 +56,7 @@ The tests render all three machines with synthetic sources, replay the client mi
 
 ## Approve private access before commissioning
 
-No source addresses are approved in this change. In a separate reviewed `render/approved.cue` file in package `render`, supply both `#ApprovedSources.gateway` and `#ApprovedSources.recovery` as bare IPv4 addresses. Use distinct, reserved RFC1918 hosts as observed after routing, outside member, service and pod allocations. Verify real subnet boundaries, ownership and route isolation independently. Never use the fixture addresses as defaults. [CUE](render/sources.cue) refuses missing, public, shared, member and range inputs. Inspection, imaging, installation, join and image upgrade stop before changing a host when sources are absent.
+No source addresses are approved in this change. For the production graph supply both `sources.gateway` and `sources.recovery` in `model/site.cue` as bare IPv4 addresses. Use distinct, reserved RFC1918 hosts as observed after routing, outside member, service and pod allocations. Verify real subnet boundaries, ownership and route isolation independently. Never use the fixture addresses as defaults. [CUE](render/sources.cue) refuses missing, public, shared, member and range inputs. Inspection, imaging, installation, join and image upgrade stop before changing a host when sources are absent.
 
 | Destination on each node | Allowed private source hosts |
 | --- | --- |
@@ -69,82 +67,6 @@ No source addresses are approved in this change. In a separate reviewed `render/
 Every rule uses individual /32 addresses. Keep both management APIs off the public interface with upstream filtering before first boot. The Talos host firewall is only available after configuration.
 
 **First-boot gate.** Before booting the image, verify external filtering and isolation of the maintenance VLAN on IPv4 and IPv6. Keep public and gateway paths closed during maintenance. Prove only the isolated recovery host can reach the unauthenticated Talos API before sending the first configuration. Stop if the external controls or source addresses cannot be verified.
-
-## Review and order hardware
-
-Use a single trusted provisioning host with scw 2.69.0, OpenSSH, curl, OpenSSL, zstd, GNU coreutils, Helm, Flux 2.10.2 and age. Set the operator's `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` through your secret manager. Use the production Infisical environment and no cuenv `--env` flag. State lives under this project's identity in the existing cuenv-state R2 bucket. Planning uses the read-only state credentials. Apply uses the write credentials. CI has no cloud apply step.
-
-Before any paid operation, build the reviewed local provider with `cuenv task build-provider` in `projects/rawkode.cloud`. Authorize exactly one durable provisioning account for the project. On that host provision a protected, persistent `~/.local/state/rawkode-cloud` directory (0700) with an `authority` file (0600) containing only the project UUID from `model/production.cue`. Initialize it **once**, only after reconciling any existing orders, disks and prior journals. Use storage with exclusive creation, fsync and protected backups. Restrict order and disk access to that authority. A fresh home, stale restore, lost ledger or second host invalidates the fence. Stop and recover the original ledger before further operations.
-
-1. Check the Scaleway account and billing status, available machines and private networks. Account for any previous infrastructure before the first apply. Import existing objects or stop on duplicates. Confirm `10.77.0.0/24` is free and reachable over an isolated provisioning route. The three reservations are `.11` to `.13`.
-2. Store `SCW_ACCESS_KEY` and `SCW_SECRET_KEY` in `/projects/rawkode-cloud`. In `infrastructure/rawkode-cloud` review the initial eight resources. There should be a VPC, a private network, three reserved addresses and three Infisical objects. Review the state identity, potential costs and every replacement. cuenv infrastructure is experimental and replaces by deleting first.
-3. Run these commands separately. Replace the digest below with the exact value printed by the reviewed plan.
-
-```sh
-cuenv i plan
-cuenv i apply --expect-plan 'sha256:<reviewed-digest>'
-cuenv task quote-cp01
-```
-
-4. Check availability, monthly commitment, installation fee and Private Network price in Scaleway. The quote prints provider prices and a proposed `_orders: cp01: {...}` row. Review it against the reservation and append just that row to `orders.cue`. Keep previous rows. The local `cloud_order` provider binds these reviewed IDs to a single durable claim and tags the paid request with a unique correlation ID. Recheck the IDs if the network, address or offer changes.
-5. Plan again. Proceed only if the sole addition is the intended protected server. Applying the new digest **orders billable hardware**. An installation failure leaves the server billable. Repeat the quote and review per additional slot. Removing a row plans deletion, which the local provider refuses. Decommission separately under explicit approval.
-
-## Commission the cluster through Cuenv
-
-Use the same reviewed checkout for planning and applying. [Lifecycle and migration](LIFECYCLE.md) lists the coverage, recovery steps and isolated tests. **This is a candidate for lab review.** The Sidero [support matrix](https://docs.siderolabs.com/talos/v1.14/getting-started/support-matrix) marks the end of Talos 1.13 community support on 2026-09-03. Keep v1.13.14 for comparable evidence. Before production, confirm enterprise coverage or separately qualify a supported release.
-
-The operator supplies the following inputs from `projects/rawkode.cloud` after the infrastructure orders are reconciled.
-
-1. Verify all three protected machines against the reviewed orders and provider IDs. Inspect the actual VLAN, EFI boot, `eno1` and the blank `/dev/nvme0n1` serials. Supply rescue access and independently verified SSH host keys in `~/.ssh/rawkode-rescue-known-hosts` on the isolated provisioning host. The provider expects the approved blank machines in rescue mode. It never reboots an arbitrary normal machine into rescue.
-2. Enforce external first-boot isolation **before power-on**, including IPv6. Allow only the provisioning host to reach the maintenance API on each reserved private address. Allow the necessary member traffic on the private network. Verify DHCP, expected MAC to IP assignments, egress and denial from outside that boundary. A CUE declaration records the attestation. It cannot create or test physical isolation. Do not commission until this is proven.
-3. Generate one fresh `talosctl gen secrets` bundle in a protected location. Store `TALOS_SECRETS_YAML` in the operational Infisical folder, keep an encrypted recovery copy, and calculate `clusterCA` as the lowercase SHA-256 of the DER Talos machine CA. Never regenerate the bundle for retries. Only the independent recovery host should have the bootstrap and administrative credentials. The approved gateway IP and recovery IP are part of the immutable machine revision. The provider also validates the source file before imaging or configuring a server.
-4. Provide `ESO_CLIENT_ID` and `ESO_CLIENT_SECRET` for the infrastructure project's restricted workload identity in that same operational folder. Verify the reviewed GHCR platform artifact can be fetched and record its digest without the `sha256:` prefix. Only main publishes the bundle. Confirm Flux can retrieve it and review the observer binding. Keep the gateway disabled until all identity and access gates below pass. Review every secret exposed to `tartan`.
-5. Verify the public schematic IDs and compressed raw image hashes for the exact slot, VLAN and Talos version. Use `cuenv task inspect-cp01` and `cuenv task image-cp01` for inventory and public image review, repeating for the other slots. Check the resulting .id and .sha256 files in `.tmp`. No image or machine configuration needs to be handed between steps. Review and retain a complete `_commission.production` row in [commission.cue](commission.cue) against [the schema](lifecycle/graph.cue). Each disk approval binds the server ID and serial. Never put credentials, bundle contents or private keys there.
-
-```cue
-_commission: production: {
-    clusterCA: "<64 hex digits>"
-    isolation: "external-acl-confirmed"
-    bootstrap: "initialize-empty-quorum"
-    credentialGeneration: 1
-    platformDigest: "<64 hex digits>"
-    cp01: {
-        serverID: "<provider UUID>"
-        serial: "<verified disk serial>"
-        approveWrite: "install-<provider UUID>-<verified disk serial>"
-        vlan: 123 // replace with the observed VLAN
-        schematic: "<64 hex digits>"
-        imageSHA256: "<64 hex digits>"
-    }
-    // Supply the same fields with independently reviewed values for cp02 and cp03.
-}
-```
-
-Use Cuenv 0.92.1, Go 1.27, CUE 0.18.0, scw 2.69.0, talosctl v1.13.14, kubectl v1.36.0, Helm v3.19.0 and Flux 2.10.2. Keep the working tree, local provider binary, reviewed inputs and CLI versions fixed across these commands. Cuenv's digest binds the planned changes. It does not attest the executables, scripts, credentials or ACLs.
-
-```sh
-cuenv task build-provider
-cuenv i state list
-cuenv i plan
-# After separate authorization, use exactly the digest reviewed above.
-cuenv i apply --expect-plan 'sha256:<reviewed-digest>'
-cuenv i plan
-```
-
-The first plan should contain exactly **three installation resources**. A durable intent precedes each disk write. Installation verifies the compressed digest and exact decompressed bytes read back from the approved blank disk, records a receipt on the provisioning host, then reboots. Partitions, mounts and signatures block writing, but unlabelled data cannot be detected. The second disk is untouched. Keep the external ACL in place. On each independently authenticated provider console confirm the slot, serial, private address and most recent Talos `server certificate issued` fingerprint. A certificate can rotate after the initial command hint. Use SHA-256 SPKI in standard base64 with its trailing `=`. Never learn the trusted key from the unauthenticated network. Record the three distinct public pins inside the same `_commission.production` object, for example
-
-```cue
-enrollment: verified: {
-    cp01: "<verified cp01 SPKI>"
-    cp02: "<verified cp02 SPKI>"
-    cp03: "<verified cp03 SPKI>"
-}
-```
-
-Review the next plan for seven additional resources, then apply only that reviewed digest. Cuenv passes the verified key to `talosctl apply-config --cert-fingerprint`. A changed pin requires a new independent review. Retain the pins for subsequent plans. Authenticated reads check the running schematic, disk and the active and persisted machine configuration before bootstrap and convergence. Before enabling Warpgate, require `cuenv task health` to verify Flux applied the exact reviewed source revision at the current generation.
-
-The lifecycle uses its own `rawkode-cloud` state identity in the existing private R2 bucket. No lifecycle infrastructure is enabled while `_commission` is empty. Expect ten unchanged resources after both commissioning phases converge. Check every difference, including refreshes. An empty order list, an empty admission or a successful render proves nothing about a running cluster. On interruption, [recover or import before retrying](LIFECYCLE.md#interruption-and-adoption). Never run a second controller against the same fleet.
-
 
 ## Everyday access from a fresh laptop
 
@@ -179,12 +101,12 @@ kubectl auth can-i impersonate users
 
 ## External gateway and identity
 
-Run Warpgate **v0.32.0 outside this cluster**. This change proposes the DNS name, ports and secret reference. It creates no host, DNS record, gateway user, credential or route. Run `cuenv task warpgate` in this project for a new private review directory under `.tmp`. Keep both files out of the Flux bundle.
+The [combined production graph](PRODUCTION.md) installs Warpgate **v0.32.0 outside this cluster** on the supplied host. DNS, user links, credentials and routing remain separate commissioning inputs. Run `cuenv task warpgate` in this project for a new private review directory under `.tmp`. Keep both files out of the Flux bundle.
 
 1. Reserve `access.rawkode.cloud` for the gateway with a publicly trusted certificate. Route TCP 443 to the web listener and TCP 8443 directly to the native [Kubernetes listener](https://warpgate.null.page/targets/kubernetes/). Preserve the target path. Restrict administrative access and isolate gateway egress from recovery. Distribute only the public cluster CA to the gateway's OS trust store. Verify the server chain and IP SAN for `10.77.0.11` before enabling the private target. Stop on any mismatch.
-2. Review `daemon-fragment.yaml` against the host configuration, including existing providers and listener settings. Mount the listener certificate and private key at the configured paths relative to the daemon configuration. Create one high-entropy confidential web secret out of band. Bind it as the Academy Worker secret `RAWKODE_CLOUD_WARPGATE_SECRET`. Have the gateway's secret manager supply the same value in `sso_providers[0].provider.client_secret` only in the protected runtime config, e.g. a service-only 0600 file in memory. Warpgate expects the actual field there. The review fragment alone fails `warpgate check`. Never pass a secret in a CUE tag, argument, task output, state, persistent render, debug log or shell history. Rotate both ends together.
+2. Review `daemon-fragment.yaml` against the host configuration. The dedicated systemd service loads TLS files and credentials from the host secret manager. Create one high-entropy confidential web secret out of band. Bind it as the Academy Worker secret `RAWKODE_CLOUD_WARPGATE_SECRET`. Supply the same value through the gateway's `academy-secret` credential. The service places it in `sso_providers[0].provider.client_secret` only in protected runtime storage. Warpgate expects the actual field there. The review fragment alone fails `warpgate check`. Never pass a secret in a CUE tag, argument, task output, state, persistent render, debug log or shell history. Rotate both ends together.
 3. Deploy Academy migrations 0031 and 0032 and the matching Worker in a separately approved rollout. The web client `rawkode-cloud-warpgate` has exactly `https://access.rawkode.cloud/@warpgate/api/sso/return` as its callback. Its D1 row is disabled and secretless for foreign keys. Better Auth uses the trusted runtime entry, disabled when the binding is absent. The legacy Teleport registration is independent. Validate discovery at `https://id.rawkode.academy`, JWKS, RS256, timestamps, issuer, subjects and audiences. Only the public kubectl ID is in `additional_trusted_audiences`. [Warpgate's verifier](https://github.com/warp-tech/warpgate/blob/v0.32.0/warpgate-sso/src/sso.rs) also accepts its own web audience. Protect web tokens accordingly.
-4. Validate `resources.yaml` with `warpgate config validate <directory>/resources.yaml`. Review the role and target against the gateway database before any separately authorized reconciliation. Configure the external Vault backend named `vault` with read access only to the designated path. A separate trusted issuer must rotate a short-lived Kubernetes TokenRequest for `warpgate-access/observer` into `secret://vault/kv/rawkode-cloud#observer`. Use the API server's audience. Keep issuance privileges away from the gateway. Verify renewal, cache refresh and expiry before use. No long-lived token Secret or privileged kubeconfig belongs on the gateway.
+4. Validate `resources.yaml` with `warpgate config validate <directory>/resources.yaml`. Check that the managed role and target are unchanged in the dedicated database. Configure the external Vault backend named `vault` with read access only to the designated path. A separate trusted issuer must rotate a short-lived Kubernetes TokenRequest for `warpgate-access/observer` into `secret://vault/kv/rawkode-cloud#observer`. Use the API server's audience. Keep issuance privileges away from the gateway. Verify renewal, cache refresh and expiry before use. No long-lived token Secret or privileged kubeconfig belongs on the gateway.
 5. Link each approved Academy `sub` explicitly to the named provider, and grant the non-default role only after separate review. Automatic creation is off. Both role mapping tables are empty. Disallow alternate login credentials, API tokens, certificates and tickets for these accounts. The target uses verified TLS, strips impersonation headers and authenticates as the dedicated observer. Flux binds the `academy-observer` role only to the observer service account.
 
 ## Gates before enabling access

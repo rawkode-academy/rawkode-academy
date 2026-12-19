@@ -30,6 +30,7 @@ project="$lab/projects/rawkode.cloud"
 mkdir -p "$lab/bin" "$sandbox" "$project"
 cp "$infra"/{env.cue,infrastructure.cue,quote.sh} "$sandbox/"
 cp -r model render ops "$project/"
+rm -f "$project/model/site.cue"
 # A later deployment supplies this reviewed file. Fixtures must stay independent.
 if [[ -f "$project/render/approved.cue" ]]; then mv "$project/render/approved.cue" "$lab/"; fi
 cp tests/scw.sh "$lab/bin/scw"
@@ -91,6 +92,7 @@ export PATH="$lab/bin:$PATH"
   grep -q 'overwrite' "$lab/output"
 )
 source tests/graph.sh
+source tests/production-cue.sh
 echo 'Checked zero servers, one explicit order and rejected unsafe inputs.'
 talosctl gen secrets -o "$lab/bundle"
 source tests/flux.sh
@@ -137,6 +139,7 @@ if command -v warpgate >/dev/null; then
   # Confirm the pinned parser actually consumes this field at this location.
   jq '.kubernetes.session_max_age="invalid"' "$lab/daemon.yaml" >"$lab/invalid-age.yaml"
   reject warpgate -c "$lab/invalid-age.yaml" check
+  bash tests/warpgate-service.sh
   echo 'Warpgate offline checks passed with a 5m Kubernetes session and refused an invalid duration.'
 else
   echo 'Warpgate binary absent. Skipped offline config validation.' >&2

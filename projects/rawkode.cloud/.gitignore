@@ -1,3 +1,5 @@
 .tmp/
 .claude/
 /yml
+
+/model/site.cue

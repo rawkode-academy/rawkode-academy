@@ -9,6 +9,8 @@ zone=$REVIEWED_ZONE
 name=$REVIEWED_NAME
 slot=$REVIEWED_SLOT
 project=$REVIEWED_PROJECT_ID
+REVIEWED_NETWORK_ID=${REVIEWED_NETWORK_ID#fr-par/}
+REVIEWED_IPAM_ID=${REVIEWED_IPAM_ID#fr-par/}
 network=$REVIEWED_NETWORK_ID
 reservation=$REVIEWED_IPAM_ID
 [[ $name == "production-control-plane-${slot#cp}" && $REVIEWED_PRIVATE_IP == "10.77.0.1${slot#cp0}" ]]
@@ -43,6 +45,15 @@ timeout 30 scw ipam ip list region=fr-par project-id="$project" private-network-
 case $2 in
   allocate)
     inventory | jq -e 'length==0'
+    # Revalidate the actual offer and network option before the paid POST.
+    if [[ -f model/deployment.cue ]]; then
+      timeout 30 scw baremetal offer list zone="$zone" subscription-period=monthly name=EM-A610R-NVMe -o json |
+        jq -e --arg offer "$REVIEWED_OFFER_ID" --arg option "$REVIEWED_OPTION_ID" '
+          map(select(.id==$offer and .name=="EM-A610R-NVMe" and .subscription_period=="monthly" and
+          .enable and (.stock|IN("available","low")) and .price_per_month!=null)) |
+          length==1 and any(.[0].options[]; .private_network!=null and
+            (if $option=="included" then .enabled else .id==$option and .manageable and .price!=null end))'
+    fi
     : "${SCW_SECRET_KEY:?}"
     tag=$(journal claim)
     payload=$(jq -cn --arg project "$project" --arg name "$name" --arg offer "$REVIEWED_OFFER_ID" \
@@ -61,6 +72,15 @@ case $2 in
     wait_for attached
     identity
     journal complete
+    # Only this just-created protected UUID may be put into rescue. An
+    # ambiguous reboot is recovered by inspection/import, never a new POST.
+    if [[ -f model/deployment.cue ]] && cue export ./model -e deployment | jq -e '.production != null'; then
+      live=$(inventory | jq -ce 'select(length==1) | .[0]')
+      jq -e --arg id "$REVIEWED_SERVER_ID" '.id==$id and .protected and .install==null' <<<"$live"
+      if [[ $(jq -er .boot_type <<<"$live") != rescue ]]; then
+        timeout 90 scw baremetal server reboot "$REVIEWED_SERVER_ID" zone="$zone" boot-type=rescue
+      fi
+    fi
     echo "$REVIEWED_SERVER_ID" >&3 ;;
   adopt|inspect)
     tag=$(journal tag)

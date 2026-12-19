@@ -23,7 +23,9 @@ case "$kind/$action" in
     [[ $boot == rescue ]]
     known="$HOME/.ssh/rawkode-rescue-known-hosts"
     [[ -s $known ]]
-    bash ops/image.sh "$slot"
+    if [[ ! -s $artifact.zst || ! -s $artifact.id || ! -s $artifact.sha256 ]]; then
+      bash ops/image.sh "$slot"
+    fi
     [[ $(cat "$artifact.id") == "$REVIEWED_SCHEMATIC" ]]
     CONFIRM_SERVER="$name" DISK_SERIAL="$REVIEWED_DISK_SERIAL" RESCUE_KNOWN_HOSTS="$known" \
       bash ops/install.sh "$slot"
