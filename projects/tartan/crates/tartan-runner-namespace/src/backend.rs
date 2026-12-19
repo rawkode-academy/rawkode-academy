@@ -598,9 +598,9 @@ impl RunnerBackend for NamespaceRunnerBackend {
 
     #[tracing::instrument(skip(self, req), fields(repo_id = %req.repo_id, run_id = %req.run_id, attempt_id = %req.attempt_id))]
     async fn create(&self, req: &CreateInstanceRequest) -> Result<InstanceHandle, BackendError> {
-        if !is_digest_pinned(&req.runner_image) {
+        if !names_tag_or_digest(&req.runner_image) {
             return Err(BackendError::Permanent(format!(
-                "runner_image {:?} must be digest-pinned (@sha256:<64 hex>)",
+                "runner_image {:?} must name a tag or an @sha256 digest",
                 req.runner_image
             )));
         }
@@ -1200,15 +1200,19 @@ fn is_destroyed_status(status: Option<&str>) -> bool {
     })
 }
 
-fn is_digest_pinned(image: &str) -> bool {
-    let Some((name, digest)) = image.rsplit_once("@sha256:") else {
-        return false;
-    };
-    !name.is_empty()
-        && digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+/// True when `image` names a tag or a `@sha256:` digest. Tags are allowed: the runner image lives
+/// in the operator's own registry, and every attempt gets a fresh instance that pulls it anew.
+fn names_tag_or_digest(image: &str) -> bool {
+    if let Some((name, digest)) = image.rsplit_once("@sha256:") {
+        return !name.is_empty()
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+    }
+    let last = image.rsplit('/').next().unwrap_or(image);
+    matches!(last.split_once(':'), Some((name, tag)) if !name.is_empty() && !tag.is_empty())
+        && !image.chars().any(char::is_whitespace)
 }
 
 /// True when Namespace's command service could not open a connection to the instance's agent,

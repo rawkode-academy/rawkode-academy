@@ -58,8 +58,9 @@ ci: {
 	default_deadline_secs: 1800
 	// "rawkode-academy" is the monorepo itself: "<group>/*" only matches paths below the group.
 	allowed_repos: ["rawkode-academy", "rawkode-academy/*"]
-	// projects/tartan/container/ci-pilot/Dockerfile, built with `nsc build` on 2026-12-18.
-	runner_image: "nscr.io/dbjdlqg1sjeoq/tartan-ci-pilot:2026-12-18@sha256:0b0c30f6fa692b34df40a32c8d5b956bdcda38ac8d6a8a6535757aedd85f77d1"
+	// projects/tartan/container/ci-pilot/Dockerfile, pushed with `nsc build ... --name <this> --push`.
+	// Each attempt pulls the tag afresh, so a new push needs no change here.
+	runner_image: "nscr.io/dbjdlqg1sjeoq/tartan-ci-pilot:latest"
 	cuenv_pin:    "0.92.0"
 	backend: namespace: {
 		region_endpoint: "https://eu.compute.namespaceapis.com"

@@ -7,11 +7,11 @@
 #
 #   docker build --platform linux/amd64 \
 #     -f projects/tartan/container/ci-pilot/Dockerfile \
-#     -t nscr.io/<tenant>/tartan-ci-pilot:0.92.0 \
+#     -t nscr.io/<tenant>/tartan-ci-pilot:latest \
 #     .
 #
-# Push and pin the immutable digest (`@sha256:...`) into `ci.runner_image` in `TARTAN_CONFIG`.
-# Never pass tags without `@sha256:` digests; Tartan refuses unpinned runner images.
+# Push it; `ci.runner_image` in gitops/forge.cue names the tag, so a new push is picked up by
+# the next attempt with no config change. A `@sha256:` digest also works when you want to pin.
 
 ARG DEBIAN_RELEASE=trixie
 # Matches projects/tartan/rust-toolchain.toml.

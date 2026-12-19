@@ -1268,10 +1268,24 @@ ci: {{
         // Unknown field rejected (closed schema).
         assert!(refused(json!({"extra_field": true})).contains("is not a setting"));
 
-        // Non-digest-pinned runner image rejected.
+        // Tags, digests, and registry ports are accepted.
+        for image in [
+            "nscr.io/dbjdlqg1sjeoq/tartan-ci-pilot:latest",
+            "localhost:5000/ci/runner:2026-12-19",
+            "ghcr.io/rawkode-academy/tartan-runner:v1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            let parsed = parse(json!({"owners": [OWNER], "ci": {"runner_image": image}}));
+            assert!(parsed.is_ok(), "{image}: {parsed:?}");
+        }
+
+        // A runner image must name a tag or a digest; a bare name is ambiguous.
         assert!(
-            refused(json!({"runner_image": "ghcr.io/rawkode-academy/tartan-runner:latest"}))
-                .contains("digest-pinned")
+            refused(json!({"runner_image": "ghcr.io/rawkode-academy/tartan-runner"}))
+                .contains("must name a tag")
+        );
+        assert!(
+            refused(json!({"runner_image": "ghcr.io/rawkode-academy/tartan-runner:"}))
+                .contains("must name a tag")
         );
 
         // Missing runner_image or cuenv_pin when namespace backend enabled.

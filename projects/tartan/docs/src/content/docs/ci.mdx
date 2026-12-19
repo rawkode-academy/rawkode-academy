@@ -103,7 +103,7 @@ ci: {
 | `max_concurrent` | Forge-wide concurrency limit (`>= 1`, default `1`) |
 | `default_deadline_secs` | Default attempt deadline in seconds (`60..=3600`, default `900`) |
 | `allowed_repos` | Repositories enabled for CI (exact `repo_id`, exact path, `<group>/*`, or `*`) |
-| `runner_image` | Digest-pinned container image (`@sha256:<64 hex>`), required when `backend` is enabled |
+| `runner_image` | Container image with a tag (`:latest`) or a digest (`@sha256:<64 hex>`), required when `backend` is enabled |
 | `cuenv_pin` | Non-empty pinned `cuenv` version or digest, required when `backend` is enabled |
 | `backend` | `"disabled"` (default) or a `namespace` struct (`region_endpoint`, `iam_endpoint`, `tenant_id`, `egress_allowlist`, `auth`) |
 
@@ -167,7 +167,7 @@ buildctl-daemonless.sh build \
 
 The grant reaches the runner VM inside the bootstrap's launch spec, so Namespace's command API sees it. It can only write a quarantine that dies with the attempt.
 
-## Pilot runner image and digest pinning
+## Pilot runner image
 
 The pilot Linux `amd64` runner image is defined in `projects/tartan/container/ci-pilot/Dockerfile`:
 
@@ -179,16 +179,15 @@ The pilot Linux `amd64` runner image is defined in `projects/tartan/container/ci
   - Offline npm cache for `projects/tartan/docs` at `/opt/tartan-cache/npm` (`npm_config_cache` + `npm_config_offline=true`).
   - Locked `cue.mod/gen` Terraform provider schemas at `/opt/tartan-cache/cue-gen` (restored into the gitignored path before `cuenv ci` runs with `checkout.require_clean: true`).
 
-Build, push, and pin by immutable digest:
+Build and push it under the tag that `ci.runner_image` names:
 
 ```sh
-docker build --platform linux/amd64 \
-  -f projects/tartan/container/ci-pilot/Dockerfile \
-  -t nscr.io/<tenant>/tartan-ci-pilot:0.92.0 \
-  .
-docker push nscr.io/<tenant>/tartan-ci-pilot:0.92.0
-# Copy the printed @sha256:... digest into ci.runner_image in TARTAN_CONFIG.
+nsc build . -f projects/tartan/container/ci-pilot/Dockerfile \
+  --platform linux/amd64 \
+  --name nscr.io/<tenant>/tartan-ci-pilot:latest --push
 ```
+
+Every attempt gets a fresh instance that pulls the image, so a new push is used from the next attempt on, with no config change. Name a `@sha256:` digest instead when you want to pin one build.
 
 Every Namespace instance is created with:
 
