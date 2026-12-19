@@ -1,0 +1,183 @@
+Linux (none) 6.12.121-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2026-12-07 21:12:50 x86_64 GNU/Linux
+LAB cgroup controllers: cpuset cpu io memory hugetlb pids
+[    2.510433] /dev/sda: Can't lookup blockdev
+mount: mounting /dev/sda on /mnt failed: No such file or directory
+PHASE before base-1
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE base-1 samples=12000 p50_us=11.529 p95_us=35.955 p99_us=211.735 max_us=1118.133 checksum=0
+TRACE base-1
+paired=0 total_ms=0.000 max_us=0.000
+PHASE after base-1
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+ENDPHASE base-1
+PHASE before high-1
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE high-1 samples=12000 p50_us=32.269 p95_us=106.265 p99_us=293.889 max_us=7180.231 checksum=0
+TRACE high-1
+paired=338 total_ms=101.296 max_us=11540.000
+     reclaim-lab-514     [000] .N...     4.863734: mm_vmscan_memcg_reclaim_begin: order=0 gfp_flags=GFP_HIGHUSER_MOVABLE
+     reclaim-lab-514     [000] .....     4.875274: mm_vmscan_memcg_reclaim_end: nr_reclaimed=64
+     reclaim-lab-514     [000] .N...     4.878680: mm_vmscan_memcg_reclaim_begin: order=0 gfp_flags=GFP_HIGHUSER_MOVABLE
+PHASE after high-1
+low 0
+high 338
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=57905
+full avg10=0.00 avg60=0.00 avg300=0.00 total=57905
+workingset_refault_file 7138
+pgscan_direct 21632
+pgsteal_direct 21632
+ENDPHASE high-1
+PHASE before high-2
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE high-2 samples=12000 p50_us=31.695 p95_us=109.618 p99_us=282.898 max_us=848.384 checksum=0
+TRACE high-2
+paired=339 total_ms=84.962 max_us=705.000
+     reclaim-lab-526     [001] .N...     6.722166: mm_vmscan_memcg_reclaim_begin: order=0 gfp_flags=GFP_HIGHUSER_MOVABLE
+     reclaim-lab-526     [001] .....     6.722611: mm_vmscan_memcg_reclaim_end: nr_reclaimed=64
+     reclaim-lab-526     [001] .....     6.725408: mm_vmscan_memcg_reclaim_begin: order=0 gfp_flags=GFP_HIGHUSER_MOVABLE
+PHASE after high-2
+low 0
+high 339
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=45091
+full avg10=0.00 avg60=0.00 avg300=0.00 total=45091
+workingset_refault_file 7159
+pgscan_direct 21696
+pgsteal_direct 21696
+ENDPHASE high-2
+PHASE before base-2
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE base-2 samples=12000 p50_us=11.052 p95_us=39.577 p99_us=160.490 max_us=60994.280 checksum=0
+TRACE base-2
+paired=0 total_ms=0.000 max_us=0.000
+PHASE after base-2
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+ENDPHASE base-2
+PHASE before base-3
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE base-3 samples=12000 p50_us=11.222 p95_us=40.880 p99_us=151.056 max_us=3108.984 checksum=0
+TRACE base-3
+paired=0 total_ms=0.000 max_us=0.000
+PHASE after base-3
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+ENDPHASE base-3
+PHASE before high-3
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE high-3 samples=12000 p50_us=29.485 p95_us=71.418 p99_us=259.333 max_us=1469.199 checksum=0
+TRACE high-3
+paired=339 total_ms=97.502 max_us=10330.000
+     reclaim-lab-562     [001] .N...    11.587986: mm_vmscan_memcg_reclaim_begin: order=0 gfp_flags=GFP_HIGHUSER_MOVABLE
+     reclaim-lab-562     [001] .....    11.589275: mm_vmscan_memcg_reclaim_end: nr_reclaimed=64
+     reclaim-lab-562     [001] .....    11.592533: mm_vmscan_memcg_reclaim_begin: order=0 gfp_flags=GFP_HIGHUSER_MOVABLE
+PHASE after high-3
+low 0
+high 339
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=100435
+full avg10=0.00 avg60=0.00 avg300=0.00 total=100435
+workingset_refault_file 7139
+pgscan_direct 21696
+pgsteal_direct 21696
+ENDPHASE high-3
+LAB COMPLETE
+[   12.812704] reboot: Power down
