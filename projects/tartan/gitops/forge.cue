@@ -55,7 +55,7 @@ participants: "signed_in"
 // VM needs to pull the runner image: without them the container never starts.
 ci: {
 	max_concurrent:        1
-	default_deadline_secs: 1800
+	default_deadline_secs: 2700
 	// "rawkode-academy" is the monorepo itself: "<group>/*" only matches paths below the group.
 	allowed_repos: ["rawkode-academy", "rawkode-academy/*"]
 	// projects/tartan/container/ci-pilot/Dockerfile, built and published by the "ci pilot image" job
