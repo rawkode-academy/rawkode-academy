@@ -27,7 +27,7 @@ hex.workspace = true
 hmac.workspace = true
 # jacquard-oauth's DPoP helpers take the `http` crate's request type; the version is the one
 # tartan-atproto pins.
-http = "=1.5.0"
+http.workspace = true
 jacquard-common.workspace = true
 jacquard-oauth.workspace = true
 keyring.workspace = true
@@ -44,15 +44,16 @@ tartan-atproto.workspace = true
 tartan-identity-api.workspace = true
 tartan-telemetry.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }
 toml.workspace = true
 tracing.workspace = true
 webbrowser.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-tartan-devnet = { path = "../tartan-devnet" }
+tartan-devnet.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "process"] }
 
 [lints]
 workspace = true

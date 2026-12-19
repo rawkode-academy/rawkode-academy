@@ -49,6 +49,7 @@ pub mod sql;
 pub mod ui;
 
 /// The bindings generated from `wit/tartan.wit`.
+#[allow(unsafe_code)]
 pub mod bindings {
 	wit_bindgen::generate!({
 		path: "../../../wit",
@@ -212,11 +213,15 @@ impl<T: Extension> bindings::Guest for T {
 #[macro_export]
 macro_rules! export {
 	($ty:ident) => {
-		$crate::bindings::__export_tartan_extension!($ty with_types_in $crate::bindings);
+		#[allow(unsafe_code)]
+		const _: () = {
+			$crate::bindings::__export_tartan_extension!($ty with_types_in $crate::bindings);
+		};
 	};
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
 	use super::*;
 

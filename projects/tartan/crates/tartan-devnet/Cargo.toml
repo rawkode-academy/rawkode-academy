@@ -22,7 +22,7 @@ cid.workspace = true
 clap.workspace = true
 # Jetstream's WebSocket is driven with tokio-tungstenite over a hyper upgrade rather
 # than through axum's `ws` feature, which would add a fourth tokio-tungstenite major.
-futures-util = "=0.3.34"
+futures-util.workspace = true
 getrandom.workspace = true
 # The listeners serve their connections themselves, so a handler can close its
 # connection without answering (an offline service, or a write whose answer is lost).
@@ -41,14 +41,14 @@ serde_json.workspace = true
 sha2.workspace = true
 tartan-atproto = { workspace = true, features = ["dev-identity"] }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url = "=2.5.8"
 
 [dev-dependencies]
-http = "=1.5.0"
+http.workspace = true
 jacquard-oauth.workspace = true
 
 [lints]

@@ -36,7 +36,6 @@ updates:
       # Tartan is outside the Bun workspace too, and #2023 bumped its
       # package.json without the lockfile, which broke the container build.
       - "/projects/tartan/docs"
-      - "/projects/tartan/mcp"
       - "/projects/tartan/web"
       # The other projects outside the Bun workspace that lock with npm.
       - "/projects/collab.rawkode.academy"
