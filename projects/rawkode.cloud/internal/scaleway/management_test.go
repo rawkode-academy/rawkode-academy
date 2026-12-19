@@ -19,7 +19,7 @@ func TestManagementAttachment(t *testing.T) {
 		return mapManagementLinks("private", []*metal.ServerPrivateNetwork{a}, ips)
 	}
 	got, err := lookup()
-	if err != nil || got["server"] != (ManagementLink{IP: "10.1.2.3", VLAN: vlan}) {
+	if err != nil || got["server"] != (ManagementLink{IP: "10.1.2.3", ReservationID: "v4", VLAN: vlan}) {
 		t.Fatal(got, err)
 	}
 	a.IpamIPIDs = append(a.IpamIPIDs, "other")

@@ -122,13 +122,19 @@ func (r orderRecord) matches(s *baremetal.Server) bool {
 // A stale list or a renamed server must not free a slot. The production
 // project/zone is dedicated to this fleet. Unknown legacy state needs review.
 func checkFleet(ctx context.Context, client *Client, dir, project string, zone scw.Zone) error {
+	_, err := readFleet(ctx, client, dir, project, zone)
+	return err
+}
+
+func readFleet(ctx context.Context, client *Client, dir, project string, zone scw.Zone) (map[string]orderRecord, error) {
+	byName := map[string]orderRecord{}
 	live, err := client.Baremetal.ListServers(&baremetal.ListServersRequest{Zone: zone, ProjectID: &project}, scw.WithAllPages(), scw.WithContext(ctx))
 	if err != nil {
-		return fmt.Errorf("check project inventory: %w", err)
+		return nil, fmt.Errorf("check project inventory: %w", err)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	byID := map[string]orderRecord{}
 	for _, entry := range entries {
@@ -139,20 +145,24 @@ func checkFleet(ctx context.Context, client *Client, dir, project string, zone s
 		var r orderRecord
 		if err != nil || json.Unmarshal(b, &r) != nil || !validID(r.ServerID) || r.Project != project || r.Zone != zone ||
 			!serverName.MatchString(r.Name) || entry.Name() != receipt(r.Name) || byID[r.ServerID].ServerID != "" {
-			return fmt.Errorf("unrecognized or incomplete journal record %s: reconcile manually", entry.Name())
+			return nil, fmt.Errorf("unrecognized or incomplete journal record %s: reconcile manually", entry.Name())
 		}
 		byID[r.ServerID] = r
 	}
 	for _, s := range live.Servers {
 		if s == nil || !byID[s.ID].matches(s) {
-			return fmt.Errorf("unmatched Scaleway server: reconcile inventory with order receipts")
+			return nil, fmt.Errorf("unmatched Scaleway server: reconcile inventory with order receipts")
 		}
+		if byName[s.Name].ServerID != "" {
+			return nil, fmt.Errorf("duplicate provider name %s", s.Name)
+		}
+		byName[s.Name] = byID[s.ID]
 		delete(byID, s.ID)
 	}
 	if len(byID) != 0 {
-		return fmt.Errorf("server missing from inventory: reconcile order receipts")
+		return nil, fmt.Errorf("server missing from inventory: reconcile order receipts")
 	}
-	return nil
+	return byName, nil
 }
 
 func claimOrder(dir string, r *orderRecord) error {

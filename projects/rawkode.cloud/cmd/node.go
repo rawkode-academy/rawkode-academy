@@ -50,6 +50,14 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if cfg.Environment == "production" {
+		unlock, err := scaleway.LockAuthority(cfg.Scaleway.ProjectID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+
 	state, err := loadNodeState(ctx, cfg)
 	if err != nil {
 		return err

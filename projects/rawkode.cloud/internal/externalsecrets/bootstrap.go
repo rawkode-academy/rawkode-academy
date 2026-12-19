@@ -54,6 +54,18 @@ type BootstrapUniversalAuthParams struct {
 	Timeout             time.Duration
 }
 
+// Status checks the existing controller and store without rotating credentials.
+func Status(ctx context.Context, cfg *rest.Config) error {
+	client, err := newBootstrapClient(cfg)
+	if err != nil {
+		return err
+	}
+	if err := waitForExternalSecretsDeployment(ctx, client, DefaultControllerNamespace, time.Minute); err != nil {
+		return err
+	}
+	return waitForClusterSecretStoreReady(ctx, client, DefaultStoreName, time.Minute)
+}
+
 // BootstrapUniversalAuth creates or updates the auth Secret and ClusterSecretStore used by ESO.
 func BootstrapUniversalAuth(ctx context.Context, params BootstrapUniversalAuthParams) error {
 	if ctx == nil {

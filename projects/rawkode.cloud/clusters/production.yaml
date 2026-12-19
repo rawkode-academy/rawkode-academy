@@ -51,6 +51,6 @@ infisical:
   secretPath: /projects/rawkode-cloud
 
 flux:
-  # Pin the reviewed platform manifest including the Warpgate observer.
-  ociDigest: ""
+  # Verified against the three GitOps files at main 2f3030601ea4c5a904e9bca057d5f13436499237.
+  ociDigest: "sha256:13a52e6d23fe0e9fb40cd56edb3c56a0906207e5382d43227b7770e211210795"
   ociRepo: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform

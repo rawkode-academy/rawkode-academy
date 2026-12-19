@@ -12,8 +12,9 @@ import (
 )
 
 type ManagementLink struct {
-	IP   string
-	VLAN uint32
+	IP            string
+	ReservationID string
+	VLAN          uint32
 }
 
 // ManagementLinks is read-only. Bare Metal's public address list is not a
@@ -74,7 +75,7 @@ func mapManagementLinks(network string, attachments []*metal.ServerPrivateNetwor
 				if _, seen := out[a.ServerID]; seen {
 					return nil, fmt.Errorf("ambiguous IPv4 attachment for %s", a.ServerID)
 				}
-				out[a.ServerID] = ManagementLink{IP: ip, VLAN: *a.Vlan}
+				out[a.ServerID] = ManagementLink{IP: ip, VLAN: *a.Vlan, ReservationID: id}
 			}
 		}
 	}
