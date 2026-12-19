@@ -63,7 +63,7 @@ ci: {
 	// of .github/workflows/tartan-container.yml whenever its inputs change. Each attempt pulls the
 	// tag afresh, so a new build needs no change here.
 	runner_image: "ghcr.io/rawkode-academy/tartan/ci-pilot:latest"
-	cuenv_pin:    "0.92.0"
+	cuenv_pin:    "0.93.0"
 	backend: namespace: {
 		region_endpoint: "https://eu.compute.namespaceapis.com"
 		iam_endpoint:    "https://iam.namespaceapis.com"
