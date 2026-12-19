@@ -43,61 +43,6 @@ func TestInfisicalSecretPathReadCandidates(t *testing.T) {
 	}
 }
 
-func TestNetbirdSetupKeyLookupTargetsDefaults(t *testing.T) {
-	cfg := &config.Config{
-		Environment: "production",
-		Infisical: config.InfisicalConfig{
-			SecretPath: "/projects/rawkode-cloud",
-		},
-	}
-
-	path, candidates := netbirdSetupKeyLookupTargets(cfg, "", "")
-	if path != "/projects/rawkode-cloud" {
-		t.Fatalf("netbirdSetupKeyLookupTargets() path = %q, want %q", path, "/projects/rawkode-cloud")
-	}
-	if len(candidates) != 2 {
-		t.Fatalf("netbirdSetupKeyLookupTargets() candidates length = %d, want 2", len(candidates))
-	}
-	if candidates[0] != infisicalNBSetupKeyPrimary || candidates[1] != infisicalNBSetupKeyCompatibility {
-		t.Fatalf("netbirdSetupKeyLookupTargets() candidates = %v, want [%q %q]", candidates, infisicalNBSetupKeyPrimary, infisicalNBSetupKeyCompatibility)
-	}
-}
-
-func TestNetbirdSetupKeyLookupTargetsOverrides(t *testing.T) {
-	cfg := &config.Config{
-		Environment: "production",
-		Infisical: config.InfisicalConfig{
-			SecretPath: "/projects/rawkode-cloud",
-		},
-	}
-
-	path, candidates := netbirdSetupKeyLookupTargets(cfg, " /apps/shared/netbird ", " CUSTOM_NETBIRD_KEY ")
-	if path != "/apps/shared/netbird" {
-		t.Fatalf("netbirdSetupKeyLookupTargets() path = %q, want %q", path, "/apps/shared/netbird")
-	}
-	if len(candidates) != 1 || candidates[0] != "CUSTOM_NETBIRD_KEY" {
-		t.Fatalf("netbirdSetupKeyLookupTargets() candidates = %v, want [%q]", candidates, "CUSTOM_NETBIRD_KEY")
-	}
-}
-
-func TestNetbirdSetupKeyLookupTargetsConfigDefaults(t *testing.T) {
-	cfg := &config.Config{
-		Environment: "production",
-		Infisical: config.InfisicalConfig{
-			SecretPath:       "/projects/rawkode-cloud",
-			NetbirdSecretKey: "NETBIRD_SETUP_KEY",
-		},
-	}
-
-	path, candidates := netbirdSetupKeyLookupTargets(cfg, "", "")
-	if path != "/projects/rawkode-cloud" {
-		t.Fatalf("netbirdSetupKeyLookupTargets() path = %q, want %q", path, "/projects/rawkode-cloud")
-	}
-	if len(candidates) != 1 || candidates[0] != "NETBIRD_SETUP_KEY" {
-		t.Fatalf("netbirdSetupKeyLookupTargets() candidates = %v, want [%q]", candidates, "NETBIRD_SETUP_KEY")
-	}
-}
-
 func TestControlPlaneReservedIPForSlot(t *testing.T) {
 	pool := &config.NodePoolConfig{
 		Name: "main",
@@ -235,7 +180,7 @@ func TestControlPlaneEndpointFromStatePrefersPrivateIP(t *testing.T) {
 
 func TestAppendTalosConfigDocuments(t *testing.T) {
 	base := []byte("version: v1alpha1\nmachine: {}\n")
-	doc := []byte("apiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird\n")
+	doc := []byte("apiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: example\n")
 
 	out, err := appendTalosConfigDocuments(base, doc)
 	if err != nil {
@@ -246,28 +191,7 @@ func TestAppendTalosConfigDocuments(t *testing.T) {
 	if !strings.Contains(encoded, "version: v1alpha1") {
 		t.Fatalf("expected base config in output, got:\n%s", encoded)
 	}
-	if !strings.Contains(encoded, "---\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: netbird") {
+	if !strings.Contains(encoded, "---\napiVersion: v1alpha1\nkind: ExtensionServiceConfig\nname: example") {
 		t.Fatalf("expected appended document separator and document, got:\n%s", encoded)
-	}
-}
-
-func TestTalosAPIAllowedSubnetsDefault(t *testing.T) {
-	t.Setenv(envTalosAllowedSubnets, "")
-
-	got := talosAPIAllowedSubnets()
-	if len(got) != 1 || got[0] != defaultTalosAPINetbirdSubnet {
-		t.Fatalf("talosAPIAllowedSubnets() = %v, want [%q]", got, defaultTalosAPINetbirdSubnet)
-	}
-}
-
-func TestTalosAPIAllowedSubnetsEnv(t *testing.T) {
-	t.Setenv(envTalosAllowedSubnets, "100.64.0.0/10, fd00::/8, 100.64.0.0/10")
-
-	got := talosAPIAllowedSubnets()
-	if len(got) != 2 {
-		t.Fatalf("talosAPIAllowedSubnets() length = %d, want 2 (got %v)", len(got), got)
-	}
-	if got[0] != "100.64.0.0/10" || got[1] != "fd00::/8" {
-		t.Fatalf("talosAPIAllowedSubnets() = %v, want [100.64.0.0/10 fd00::/8]", got)
 	}
 }

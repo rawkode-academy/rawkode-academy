@@ -9,12 +9,6 @@ import (
 	"github.com/scaleway/scaleway-sdk-go/scw"
 )
 
-// ResolveOfferForBillingCycle resolves an offer reference (name or UUID)
-// to the exact offer UUID for the requested billing cycle.
-func ResolveOfferForBillingCycle(ctx context.Context, client *Client, zone scw.Zone, offerRef, billingCycle string) (string, baremetal.OfferSubscriptionPeriod, error) {
-	return resolveOfferForBillingCycle(ctx, client, zone, offerRef, billingCycle)
-}
-
 // ResolveUbuntuOSID resolves the best Ubuntu OS ID compatible with an offer.
 func ResolveUbuntuOSID(ctx context.Context, client *Client, zone scw.Zone, offerID string) (string, error) {
 	offerID = strings.TrimSpace(offerID)

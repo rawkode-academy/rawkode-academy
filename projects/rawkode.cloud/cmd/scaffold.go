@@ -12,11 +12,14 @@ import (
 const scaffoldTemplate = `environment: %s
 
 cluster:
-  talosVersion: v1.12.4
+  privateManagement: true
+  privateUplink: eno1
+  gatewayIP: ""
+  recoveryIP: ""
+  talosVersion: v1.13.14
   kubernetesVersion: v1.35.0
-  talosSchematic: ""
   ciliumVersion: v1.19.0
-  fluxVersion: latest
+  fluxVersion: v2.10.2
   controlPlaneTaints: true
 
 scaleway:
@@ -32,8 +35,6 @@ nodePools:
     billingCycle: hourly
     reservedPrivateIPs:
       - 172.16.16.16
-      - 172.16.16.17
-      - 172.16.16.18
     disks:
       os: /dev/nvme0n1
       data: /dev/nvme1n1
@@ -48,11 +49,9 @@ infisical:
   projectSlug: ""
   environment: production
   secretPath: /%s # exact Infisical path; environment selection comes from infisical.environment
-  # Optional NetBird setup key lookup overrides:
-  # netbirdSecretPath: /projects/rawkode-cloud
-  # netbirdSecretKey: NETBIRD_SETUP_KEY
 
 flux:
+  ociDigest: ""
   ociRepo: "oci://ghcr.io/rawkode-academy/rawkode-academy/gitops"
 `
 

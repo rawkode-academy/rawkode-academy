@@ -1,5 +1,6 @@
 import { env } from "cloudflare:workers";
 import type { APIRoute } from "astro";
+import { validNativeAuthorization } from "../../lib/native-pkce";
 import { createAuth } from "../../lib/auth";
 
 const handler: APIRoute = async (context) => {
@@ -11,11 +12,11 @@ const handler: APIRoute = async (context) => {
 	if (pathname === "/auth/oauth2/authorize" && context.request.method !== "GET") {
 		return new Response("Method not allowed", { status: 405, headers: { "Allow": "GET", "Cache-Control": "no-store" } });
 	}
-	if (context.request.method === "GET" && pathname === "/auth/oauth2/authorize" && url.searchParams.get("client_id") === "rawkode-academy-mobile") {
-		const challenge = url.searchParams.get("code_challenge") ?? "";
-		if (url.searchParams.get("response_type") !== "code" || url.searchParams.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) {
-			return new Response("S256 PKCE is required", { status: 400, headers: { "Cache-Control": "no-store" } });
-		}
+	if (pathname === "/auth/oauth2/authorize" && !validNativeAuthorization(url.searchParams)) {
+		return new Response("Invalid native authorization request. S256 PKCE is required.", {
+			status: 400,
+			headers: { "Cache-Control": "no-store" },
+		});
 	}
 
 	// Clients that use the username as an account name (Waddle: the XMPP localpart).

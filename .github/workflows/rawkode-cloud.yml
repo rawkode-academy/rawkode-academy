@@ -1,0 +1,133 @@
+name: Rawkode Cloud
+on:
+  pull_request:
+    paths: &paths
+      - '.github/workflows/rawkode-cloud.yml'
+      - 'projects/rawkode.cloud/**'
+      - 'projects/rawkode.academy/identity/src/lib/auth.ts'
+      - 'projects/rawkode.academy/identity/src/lib/cloud-clients.test.ts'
+      - 'projects/rawkode.academy/identity/migrations/0032_add_rawkode_cloud_warpgate.sql'
+      - 'projects/rawkode.academy/identity/src/pages/auth/**'
+      - 'projects/rawkode.academy/identity/src/lib/native-pkce*.ts'
+      - 'projects/rawkode.academy/identity/migrations/0031_add_rawkode_cloud_kubectl.sql'
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the reviewed platform bundle to GHCR
+        type: boolean
+        required: true
+        default: false
+      reviewed_sha:
+        description: Full reviewed main commit SHA required for publication
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rawkode-cloud-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify release request
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$REVIEWED_SHA" == "$GITHUB_SHA" && "$REVIEWED_SHA" == "$(git rev-parse HEAD)" ]]
+      - name: Sync repository configuration
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^\t\tversion: "\(.*\)"$/\1/p' env.cue | head -n 1)"
+          curl -fsSL "https://github.com/cuenv/cuenv/releases/download/$version/cuenv-linux-x64" -o "$RUNNER_TEMP/cuenv"
+          chmod +x "$RUNNER_TEMP/cuenv"
+          "$RUNNER_TEMP/cuenv" sync -A
+      - name: Check the Academy clients, D1 migrations and token exchanges
+        run: |
+          curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 120 --retry 2 \
+            https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip -o "$RUNNER_TEMP/bun.zip"
+          echo "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb  $RUNNER_TEMP/bun.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/bun-linux-x64:$PATH"
+          # Use only the identity workspace and the repository lockfile.
+          root="$RUNNER_TEMP/identity-tests"
+          identity=projects/rawkode.academy/identity
+          mkdir -p "$root/$identity"
+          cp package.json bun.lock "$root/"
+          cp -r "$identity"/{package.json,migrations,src} "$root/$identity/"
+          cd "$root"
+          bun install --filter id.rawkode.academy --ignore-scripts --frozen-lockfile
+          cd "$identity"
+          bun test
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: projects/rawkode.cloud/go.mod
+          cache-dependency-path: projects/rawkode.cloud/go.sum
+      - name: Check bootstrap, access and GitOps
+        working-directory: projects/rawkode.cloud
+        run: |
+          curl -fsSL https://github.com/siderolabs/talos/releases/download/v1.13.14/talosctl-linux-amd64 -o "$RUNNER_TEMP/talosctl"
+          echo "8efdba6ff7b39194dc146fed75fd14f0caa7699a150649b64986082f63ce9972  $RUNNER_TEMP/talosctl" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/talosctl"
+          TALOSCTL_VALIDATE="$RUNNER_TEMP/talosctl" go test -mod=readonly ./...
+          go vet -mod=readonly ./...
+          kubectl kustomize gitops > "$RUNNER_TEMP/cluster.yaml"
+          go build -mod=readonly -o "$RUNNER_TEMP/rkc" .
+          curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 180 --retry 2 \
+            https://github.com/warp-tech/warpgate/releases/download/v0.32.0/warpgate-v0.32.0-x86_64-linux -o "$RUNNER_TEMP/warpgate"
+          echo "a38edbd7f4a60fb64d2924992cc575190ef918b76601997f6b6dc84e9200e257  $RUNNER_TEMP/warpgate" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/warpgate"
+          PATH="$RUNNER_TEMP:$PATH" bash tests/access.sh "$RUNNER_TEMP/rkc"
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.publish == true && inputs.reviewed_sha == github.sha && github.run_attempt == '1'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Fetch pinned Flux
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/fluxcd/flux2/releases/download/v2.10.2/flux_2.10.2_linux_amd64.tar.gz -o flux.tar.gz
+          echo "bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544  flux.tar.gz" | sha256sum --check
+          tar -xzf flux.tar.gz flux
+      - name: Publish validated platform manifests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          REPOSITORY: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform
+        run: |
+          set -euo pipefail
+          [[ "$REVIEWED_SHA" == "$GITHUB_SHA" && "$REVIEWED_SHA" == "$(git rev-parse HEAD)" ]]
+          echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          digest=$("$RUNNER_TEMP/flux" push artifact "$REPOSITORY:$GITHUB_SHA" \
+            --path=projects/rawkode.cloud/gitops \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --revision="main@sha1:$GITHUB_SHA" --output json | jq -er '.digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          "$RUNNER_TEMP/flux" pull artifact "$REPOSITORY@$digest" --output "$RUNNER_TEMP/released"
+          diff -r --no-dereference projects/rawkode.cloud/gitops "$RUNNER_TEMP/released"
+          printf 'Verified %s at %s@%s\n' "$GITHUB_SHA" "$REPOSITORY" "$digest" >> "$GITHUB_STEP_SUMMARY"

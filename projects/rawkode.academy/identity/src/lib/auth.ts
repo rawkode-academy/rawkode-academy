@@ -22,6 +22,7 @@ export interface AuthEnv {
 	AUTH_SECRET: SecretsStoreSecret;
 	GITHUB_OAUTH_CLIENT_ID: SecretsStoreSecret;
 	GITHUB_OAUTH_CLIENT_SECRET: SecretsStoreSecret;
+	RAWKODE_CLOUD_WARPGATE_SECRET?: string;
 	SITE_URL?: string;
 	ANALYTICS?: Fetcher;
 }
@@ -318,6 +319,27 @@ export const createAuth = async (env: AuthEnv) => {
 						redirectUrls: [
 							"https://xmpp.rawkode.academy/api/auth/callback",
 						],
+						disabled: false,
+						skipConsent: true,
+						metadata: null,
+					},
+					{
+						// A Worker secret enables this client independently of other sign-ins.
+						clientId: "rawkode-cloud-warpgate",
+						name: "Rawkode Cloud Warpgate",
+						type: "web",
+						clientSecret: env.RAWKODE_CLOUD_WARPGATE_SECRET,
+						redirectUrls: ["https://access.rawkode.cloud/@warpgate/api/sso/return"],
+						disabled: !env.RAWKODE_CLOUD_WARPGATE_SECRET?.trim(),
+						skipConsent: true,
+						metadata: null,
+					},
+					{
+						// kubelogin is a public native client. S256 is enforced at /authorize.
+						clientId: "rawkode-cloud-kubectl",
+						name: "Rawkode Cloud kubectl",
+						type: "public",
+						redirectUrls: ["http://127.0.0.1:18000/"],
 						disabled: false,
 						skipConsent: true,
 						metadata: null,

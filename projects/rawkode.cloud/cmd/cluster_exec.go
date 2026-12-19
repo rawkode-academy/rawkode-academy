@@ -16,7 +16,7 @@ import (
 
 var clusterExecCmd = &cobra.Command{
 	Use:   "exec",
-	Short: "Open an interactive shell with talosctl and kubectl configured for a cluster",
+	Short: "Open a temporary privileged recovery shell with talosctl and kubectl",
 	RunE:  runClusterExec,
 }
 

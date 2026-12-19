@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	clusterstate "github.com/rawkode-academy/rawkode-cloud3/internal/cluster"
 	"github.com/rawkode-academy/rawkode-cloud3/internal/config"
@@ -20,7 +21,7 @@ import (
 
 var clusterAccessCmd = &cobra.Command{
 	Use:   "access",
-	Short: "Write local talosctl and kubectl config files for a cluster",
+	Short: "Export privileged recovery credentials (use cluster kubeconfig for daily access)",
 	RunE:  runClusterAccess,
 }
 
@@ -36,12 +37,16 @@ func init() {
 
 	clusterAccessCmd.Flags().String("cluster", "", "Cluster/environment name")
 	clusterAccessCmd.Flags().StringP("file", "f", "", "Path to cluster config YAML")
-	clusterAccessCmd.Flags().String("talosconfig-out", "~/.talos/config", "Path to write talosconfig")
-	clusterAccessCmd.Flags().String("kubeconfig-out", "~/.kube/config", "Path to write kubeconfig")
+	clusterAccessCmd.Flags().Bool("break-glass", false, "Explicitly export privileged recovery credentials")
+	clusterAccessCmd.Flags().String("talosconfig-out", "~/.talos/rawkode-recovery", "Path to write talosconfig")
+	clusterAccessCmd.Flags().String("kubeconfig-out", "~/.kube/rawkode-recovery", "Path to write kubeconfig")
 	clusterAccessCmd.Flags().Bool("overwrite", false, "Overwrite destination files if they already exist")
 }
 
 func runClusterAccess(cmd *cobra.Command, args []string) error {
+	if ok, _ := cmd.Flags().GetBool("break-glass"); !ok {
+		return fmt.Errorf("use rkc cluster kubeconfig for daily access, or --break-glass for privileged recovery export")
+	}
 	ctx := context.Background()
 
 	clusterName, _ := cmd.Flags().GetString("cluster")
@@ -109,6 +114,14 @@ func buildClusterAccessMaterials(ctx context.Context, clusterName, cfgFile strin
 	}
 
 	candidates := talosAccessEndpoints(controlPlane)
+	if cfg.Cluster.PrivateManagement {
+		candidates = nil
+		for _, n := range state.Nodes {
+			if n.Role == config.NodeTypeControlPlane && n.Status == clusterstate.NodeStatusReady {
+				candidates = append(candidates, n.PrivateIP)
+			}
+		}
+	}
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no control-plane endpoint available in state")
 	}
@@ -125,7 +138,9 @@ func buildClusterAccessMaterials(ctx context.Context, clusterName, cfgFile strin
 			continue
 		}
 
-		kubeconfig, err = talosClient.Kubeconfig(ctx)
+		attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
+		kubeconfig, err = talosClient.Kubeconfig(attempt)
+		cancel()
 		closeErr := talosClient.Close()
 		if err == nil && closeErr == nil {
 			selectedEndpoint = endpoint
@@ -181,8 +196,6 @@ func talosAccessEndpoints(node *clusterstate.NodeState) []string {
 		out = append(out, value)
 	}
 
-	// Prefer Netbird/DNS-based control-plane names first; those are the primary
-	// path for local operator access in this environment.
 	if nodeName := strings.TrimSpace(node.Name); nodeName != "" {
 		if strings.Contains(nodeName, ".") {
 			add(nodeName)
@@ -235,9 +248,7 @@ func rewriteTalosconfigEndpoint(talosconfig []byte, endpoint string) ([]byte, er
 	}
 
 	contextMap["endpoints"] = []string{endpoint}
-	if !looksPrivateAddress(endpoint) {
-		contextMap["nodes"] = []string{endpoint}
-	}
+	contextMap["nodes"] = []string{endpoint}
 	contexts[contextName] = contextMap
 	cfg["contexts"] = contexts
 
@@ -265,7 +276,7 @@ func looksPrivateAddress(value string) bool {
 
 func rewriteKubeconfigServerIfNeeded(kubeconfig []byte, endpoint string) ([]byte, error) {
 	endpoint = strings.TrimSpace(endpoint)
-	if endpoint == "" || looksPrivateAddress(endpoint) {
+	if endpoint == "" {
 		return kubeconfig, nil
 	}
 
@@ -290,7 +301,7 @@ func rewriteKubeconfigServerIfNeeded(kubeconfig []byte, endpoint string) ([]byte
 			continue
 		}
 		server := stringValue(clusterSection["server"])
-		if !isPrivateKubeServer(server) {
+		if !looksPrivateAddress(endpoint) && !isPrivateKubeServer(server) {
 			continue
 		}
 
@@ -371,7 +382,7 @@ func writeConfigFile(path string, data []byte, overwrite bool) error {
 	if !overwrite {
 		_, err := os.Stat(path)
 		if err == nil {
-			return fmt.Errorf("file %s already exists (set --overwrite to replace it)", path)
+			return fmt.Errorf("file %s already exists", path)
 		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -382,9 +393,20 @@ func writeConfigFile(path string, data []byte, overwrite bool) error {
 		return err
 	}
 
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	file, err := os.CreateTemp(filepath.Dir(path), ".credentials-*")
+	if err != nil {
 		return err
 	}
-
-	return nil
+	defer os.Remove(file.Name())
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if overwrite {
+		return os.Rename(file.Name(), path)
+	}
+	return os.Link(file.Name(), path)
 }

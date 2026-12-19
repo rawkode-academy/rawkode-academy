@@ -61,7 +61,7 @@ func runEtcdSnapshot(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	client, err := talos.NewClient(controlPlane.PublicIP, talosconfig)
+	client, err := talos.NewClient(nodeManagementEndpoint(cfg, *controlPlane), talosconfig)
 	if err != nil {
 		return err
 	}
@@ -91,6 +91,9 @@ func runEtcdRestore(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if err := confirmTarget(cmd, "confirm-restore", cfg.Environment); err != nil {
+		return err
+	}
 	state, err := loadNodeState(ctx, cfg)
 	if err != nil {
 		return err
@@ -109,7 +112,7 @@ func runEtcdRestore(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	client, err := talos.NewClient(controlPlane.PublicIP, talosconfig)
+	client, err := talos.NewClient(nodeManagementEndpoint(cfg, *controlPlane), talosconfig)
 	if err != nil {
 		return err
 	}

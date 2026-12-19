@@ -52,7 +52,7 @@ func GenerateMachineConfig(params MachineConfigParams, secrets *SecretsBundle) (
 		return nil, fmt.Errorf("control plane endpoint is required")
 	}
 
-	installImage := fmt.Sprintf("factory.talos.dev/installer/%s/%s",
+	installImage := fmt.Sprintf("factory.talos.dev/metal-installer/%s:%s",
 		params.TalosSchematic, params.TalosVersion)
 	osDisk := params.OSDisk
 	if osDisk == "" {

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/rawkode-academy/rawkode-cloud3/internal/infisical"
+	"github.com/rawkode-academy/rawkode-cloud3/internal/scaleway"
 	"gopkg.in/yaml.v3"
 )
 
@@ -29,6 +30,12 @@ type Config struct {
 
 // ClusterConfig holds Kubernetes/Talos version info.
 type ClusterConfig struct {
+	// PrivateManagement routes provisioning over the Scaleway private network.
+	PrivateManagement bool   `yaml:"privateManagement"`
+	PrivateUplink     string `yaml:"privateUplink"`
+	// Distinct reviewed addresses as seen by the nodes after routing.
+	GatewayIP         string `yaml:"gatewayIP"`
+	RecoveryIP        string `yaml:"recoveryIP"`
 	TalosVersion      string `yaml:"talosVersion"`
 	KubernetesVersion string `yaml:"kubernetesVersion"`
 	TalosSchematic    string `yaml:"talosSchematic"`
@@ -47,14 +54,15 @@ type ScalewayConfig struct {
 
 // NodePoolConfig describes a group of nodes sharing the same hardware/disk layout.
 type NodePoolConfig struct {
-	Name               string     `yaml:"name"`
-	Type               string     `yaml:"type"`
-	Zone               string     `yaml:"zone"`
-	Size               int        `yaml:"size"`
-	Offer              string     `yaml:"offer"`
-	BillingCycle       string     `yaml:"billingCycle"`
-	Disks              DiskConfig `yaml:"disks"`
-	ReservedPrivateIPs []string   `yaml:"reservedPrivateIPs"`
+	Name               string                 `yaml:"name"`
+	Type               string                 `yaml:"type"`
+	Zone               string                 `yaml:"zone"`
+	Size               int                    `yaml:"size"`
+	Offer              string                 `yaml:"offer"`
+	BillingCycle       string                 `yaml:"billingCycle"`
+	OrderApproval      scaleway.OrderApproval `yaml:"orderApproval"`
+	Disks              DiskConfig             `yaml:"disks"`
+	ReservedPrivateIPs []string               `yaml:"reservedPrivateIPs"`
 }
 
 const (
@@ -85,20 +93,19 @@ type MayastorConfig struct {
 
 // InfisicalConfig holds secrets management settings.
 type InfisicalConfig struct {
-	SiteURL           string `yaml:"siteUrl"`
-	ProjectID         string `yaml:"projectId"`
-	ProjectSlug       string `yaml:"projectSlug"`
-	Environment       string `yaml:"environment"`
-	SecretPath        string `yaml:"secretPath"`
-	NetbirdSecretPath string `yaml:"netbirdSecretPath"`
-	NetbirdSecretKey  string `yaml:"netbirdSecretKey"`
-	ClientID          string `yaml:"clientId"`
-	ClientSecret      string `yaml:"clientSecret"`
+	SiteURL      string `yaml:"siteUrl"`
+	ProjectID    string `yaml:"projectId"`
+	ProjectSlug  string `yaml:"projectSlug"`
+	Environment  string `yaml:"environment"`
+	SecretPath   string `yaml:"secretPath"`
+	ClientID     string `yaml:"clientId"`
+	ClientSecret string `yaml:"clientSecret"`
 }
 
 // FluxConfig holds FluxCD configuration.
 type FluxConfig struct {
-	OCIRepo string `yaml:"ociRepo"`
+	OCIRepo   string `yaml:"ociRepo"`
+	OCIDigest string `yaml:"ociDigest"`
 }
 
 const (
@@ -123,6 +130,9 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
+	if cfg.Environment == "production" && !cfg.Cluster.PrivateManagement {
+		return nil, fmt.Errorf("production requires private management")
+	}
 	// Environment variable overrides for sensitive values
 	if v := os.Getenv("CLOUDFLARE_API_TOKEN"); v != "" {
 		cfg.cloudflareAPIToken = v

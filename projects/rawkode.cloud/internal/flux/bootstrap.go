@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -36,7 +37,7 @@ import (
 type BootstrapParams struct {
 	Kubeconfig string
 	OCIRepo    string // OCI repository URL (e.g. oci://ghcr.io/rawkode-academy/flux)
-	Branch     string
+	OCIDigest  string
 	Version    string // Optional Flux version for install manifest generation.
 }
 
@@ -75,7 +76,7 @@ func Bootstrap(ctx context.Context, params BootstrapParams) error {
 		return nil
 	}
 
-	if err := upsertOCIResources(ctx, cfg, strings.TrimSpace(params.OCIRepo)); err != nil {
+	if err := upsertOCIResources(ctx, cfg, strings.TrimSpace(params.OCIRepo), params.OCIDigest); err != nil {
 		return err
 	}
 
@@ -114,13 +115,13 @@ func installComponents(ctx context.Context, cfg *rest.Config, version string) er
 	return nil
 }
 
-func upsertOCIResources(ctx context.Context, cfg *rest.Config, ociRepo string) error {
+func upsertOCIResources(ctx context.Context, cfg *rest.Config, ociRepo, digest string) error {
 	kubeClient, err := newFluxClient(cfg)
 	if err != nil {
 		return fmt.Errorf("create kubernetes client: %w", err)
 	}
 
-	if err := upsertOCIRepository(ctx, kubeClient, ociRepo); err != nil {
+	if err := upsertOCIRepository(ctx, kubeClient, ociRepo, digest); err != nil {
 		return err
 	}
 
@@ -132,14 +133,17 @@ func upsertOCIResources(ctx context.Context, cfg *rest.Config, ociRepo string) e
 		return err
 	}
 
-	if err := waitForKustomizationReady(ctx, kubeClient, 5*time.Minute); err != nil {
+	if err := waitForKustomizationReady(ctx, kubeClient, 5*time.Minute, ociRepo, digest); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-func upsertOCIRepository(ctx context.Context, kubeClient ctrlclient.Client, ociRepo string) error {
+func upsertOCIRepository(ctx context.Context, kubeClient ctrlclient.Client, ociRepo, digest string) error {
+	if !ValidDigest(digest) {
+		return fmt.Errorf("reviewed OCI digest required")
+	}
 	desired := &sourcev1.OCIRepository{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      clusterConfigName,
@@ -147,11 +151,11 @@ func upsertOCIRepository(ctx context.Context, kubeClient ctrlclient.Client, ociR
 		},
 		Spec: sourcev1.OCIRepositorySpec{
 			URL: ociRepo,
-			Interval: metav1.Duration{
+			Interval: &metav1.Duration{
 				Duration: 5 * time.Minute,
 			},
 			Reference: &sourcev1.OCIRepositoryRef{
-				Tag: "latest",
+				Digest: digest,
 			},
 		},
 	}
@@ -229,16 +233,26 @@ func waitForOCIRepositoryReady(ctx context.Context, kubeClient ctrlclient.Client
 		if err := kubeClient.Get(ctx, key, &repo); err != nil {
 			return nil, err
 		}
+		if repo.Generation != repo.Status.ObservedGeneration || repo.Status.Artifact == nil || !current(repo.Generation, repo.Status.Conditions) {
+			return nil, nil
+		}
 		return repo.Status.Conditions, nil
 	})
 }
 
-func waitForKustomizationReady(ctx context.Context, kubeClient ctrlclient.Client, timeout time.Duration) error {
+func waitForKustomizationReady(ctx context.Context, kubeClient ctrlclient.Client, timeout time.Duration, ociRepo, digest string) error {
 	key := ctrlclient.ObjectKey{Name: clusterConfigName, Namespace: fluxNamespace}
 	return waitForReadyCondition(ctx, timeout, "Kustomization/"+key.String(), func(ctx context.Context) ([]metav1.Condition, error) {
 		var ks kustomizev1.Kustomization
 		if err := kubeClient.Get(ctx, key, &ks); err != nil {
 			return nil, err
+		}
+		var source sourcev1.OCIRepository
+		if err := kubeClient.Get(ctx, key, &source); err != nil {
+			return nil, err
+		}
+		if !reconciled(&source, &ks, ociRepo, digest) {
+			return nil, nil
 		}
 		return ks.Status.Conditions, nil
 	})
@@ -502,7 +516,7 @@ func newFluxScheme() *runtime.Scheme {
 }
 
 // Status checks FluxCD reconciliation status.
-func Status(ctx context.Context, kubeconfig string) error {
+func Status(ctx context.Context, kubeconfig string, ociRepo, digest string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -532,9 +546,14 @@ func Status(ctx context.Context, kubeconfig string) error {
 	if err := kubeClient.List(ctx, &repositories, ctrlclient.InNamespace(fluxNamespace)); err != nil {
 		return fmt.Errorf("list OCIRepositories: %w", err)
 	}
+	var source *sourcev1.OCIRepository
+	var sync *kustomizev1.Kustomization
 	for _, repo := range repositories.Items {
-		if readyCondition := apimeta.FindStatusCondition(repo.Status.Conditions, readyConditionType); readyCondition != nil && readyCondition.Status == metav1.ConditionFalse {
-			return fmt.Errorf("OCIRepository %s/%s not ready: %s", repo.Namespace, repo.Name, readyCondition.Message)
+		if repo.Name == clusterConfigName && !repo.Spec.Suspend {
+			source = &repo
+		}
+		if readyCondition := apimeta.FindStatusCondition(repo.Status.Conditions, readyConditionType); readyCondition == nil || readyCondition.Status != metav1.ConditionTrue || readyCondition.ObservedGeneration != repo.Generation {
+			return fmt.Errorf("OCIRepository %s/%s is not ready at generation %d", repo.Namespace, repo.Name, repo.Generation)
 		}
 	}
 
@@ -543,11 +562,17 @@ func Status(ctx context.Context, kubeconfig string) error {
 		return fmt.Errorf("list Kustomizations: %w", err)
 	}
 	for _, ks := range kustomizations.Items {
-		if readyCondition := apimeta.FindStatusCondition(ks.Status.Conditions, readyConditionType); readyCondition != nil && readyCondition.Status == metav1.ConditionFalse {
-			return fmt.Errorf("Kustomization %s/%s not ready: %s", ks.Namespace, ks.Name, readyCondition.Message)
+		if ks.Name == clusterConfigName && !ks.Spec.Suspend && ks.Spec.SourceRef.Name == clusterConfigName && ks.Spec.SourceRef.Kind == "OCIRepository" {
+			sync = &ks
+		}
+		if readyCondition := apimeta.FindStatusCondition(ks.Status.Conditions, readyConditionType); readyCondition == nil || readyCondition.Status != metav1.ConditionTrue || readyCondition.ObservedGeneration != ks.Generation {
+			return fmt.Errorf("Kustomization %s/%s is not ready at generation %d", ks.Namespace, ks.Name, ks.Generation)
 		}
 	}
 
+	if ociRepo != "" && !reconciled(source, sync, ociRepo, digest) {
+		return fmt.Errorf("bootstrap OCIRepository and Kustomization have not reconciled the approved platform digest")
+	}
 	slog.Info("fluxcd status healthy")
 	return nil
 }
@@ -555,4 +580,28 @@ func Status(ctx context.Context, kubeconfig string) error {
 // IsInstalled is retained for compatibility and always returns true because Flux integration is in-process.
 func IsInstalled() bool {
 	return true
+}
+
+var digestPattern = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
+
+func ValidDigest(digest string) bool { return digestPattern.MatchString(digest) }
+
+func current(generation int64, conditions []metav1.Condition) bool {
+	ready := apimeta.FindStatusCondition(conditions, readyConditionType)
+	return generation > 0 && ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == generation
+}
+
+// The observer policy ships in the platform bundle. Ready can still refer
+// to an old source or an earlier Kustomization generation.
+func reconciled(repo *sourcev1.OCIRepository, ks *kustomizev1.Kustomization, url, digest string) bool {
+	if repo == nil || ks == nil || repo.Spec.Suspend || ks.Spec.Suspend || !ValidDigest(digest) ||
+		repo.Spec.URL != url || repo.Spec.Reference == nil || *repo.Spec.Reference != (sourcev1.OCIRepositoryRef{Digest: digest}) ||
+		repo.Status.Artifact == nil || repo.Generation != repo.Status.ObservedGeneration || !current(repo.Generation, repo.Status.Conditions) ||
+		ks.Generation != ks.Status.ObservedGeneration || !current(ks.Generation, ks.Status.Conditions) {
+		return false
+	}
+	ref := ks.Spec.SourceRef
+	rev := repo.Status.Artifact.Revision
+	return ref.Kind == sourcev1.OCIRepositoryKind && ref.Name == clusterConfigName && (ref.Namespace == "" || ref.Namespace == fluxNamespace) &&
+		ks.Spec.Path == "./" && ks.Status.LastAppliedRevision == rev && (rev == digest || strings.HasSuffix(rev, "@"+digest))
 }

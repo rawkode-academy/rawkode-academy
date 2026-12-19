@@ -10,6 +10,7 @@ const defaultDataDisk = "/dev/nvme1n1"
 
 // PivotParams holds parameters for generating the Talos pivot script.
 type PivotParams struct {
+	PrivateUplink  string
 	TalosVersion   string
 	TalosSchematic string
 	OSDisk         string
@@ -30,8 +31,16 @@ func BuildPivotScript(params PivotParams) string {
 	imageURL := fmt.Sprintf("https://factory.talos.dev/image/%s/%s/metal-amd64.raw.zst",
 		params.TalosSchematic, params.TalosVersion)
 
+	check := ""
+	if params.PrivateUplink != "" {
+		check = fmt.Sprintf(`# Refuse to pivot if the expected physical uplink is not the default.
+test "$(ip -4 route show default | awk 'NR == 1 {for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}')" = %q
+test -e /sys/class/net/%s/device
+`, params.PrivateUplink, params.PrivateUplink)
+	}
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -xeuo pipefail
+%s
 
 TALOS_VERSION="%s"
 TALOS_IMAGE_URL="%s"
@@ -96,7 +105,7 @@ LD_LIBRARY_PATH="${STAGE}/lib" "${STAGE}/bin/efibootmgr" --create --disk "${OS_D
 # 9. Hard reboot via sysrq (systemd is gone, normal reboot won't work)
 echo "==> Rebooting into Talos maintenance mode"
 echo b > /proc/sysrq-trigger
-`, params.TalosVersion, imageURL, osDisk, dataDisk)
+`, check, params.TalosVersion, imageURL, osDisk, dataDisk)
 }
 
 // BuildCloudInit wraps the pivot script in a cloud-config YAML suitable

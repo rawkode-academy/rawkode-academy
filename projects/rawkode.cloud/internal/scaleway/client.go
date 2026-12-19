@@ -2,7 +2,9 @@ package scaleway
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
+	"time"
 
 	baremetal "github.com/scaleway/scaleway-sdk-go/api/baremetal/v1"
 	baremetalv3 "github.com/scaleway/scaleway-sdk-go/api/baremetal/v3"
@@ -26,6 +28,18 @@ type Client struct {
 	VPC                       *vpc.API
 }
 
+// Never replay a paid POST via redirects or a retrying transport. The pinned
+// SDK uses a single Do for CreateServer. Use a fresh HTTP/1 connection.
+func providerHTTPClient() *http.Client {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		Transport:     &http.Transport{Protocols: protocols, DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 // NewClient creates a Scaleway client with access to bare metal and IAM APIs.
 func NewClient(accessKey, secretKey, projectID, organizationID string) (*Client, error) {
 	accessKey = strings.TrimSpace(accessKey)
@@ -36,6 +50,7 @@ func NewClient(accessKey, secretKey, projectID, organizationID string) (*Client,
 
 	opts := []scw.ClientOption{
 		scw.WithAuth(accessKey, secretKey),
+		scw.WithHTTPClient(providerHTTPClient()),
 	}
 	if trimmed := strings.TrimSpace(projectID); trimmed != "" {
 		opts = append(opts, scw.WithDefaultProjectID(trimmed))

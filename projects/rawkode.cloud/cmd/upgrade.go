@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/rawkode-academy/rawkode-cloud3/internal/cluster"
@@ -28,6 +29,40 @@ var upgradeK8sCmd = &cobra.Command{
 	RunE:  runUpgradeK8s,
 }
 
+func upgradeTargets(cmd *cobra.Command, cfg *config.Config, state *cluster.NodesState) ([]cluster.NodeState, error) {
+	name, _ := cmd.Flags().GetString("node")
+	if name == "" && cfg.Cluster.PrivateManagement {
+		return nil, fmt.Errorf("specify one --node and verify cluster health between upgrades")
+	}
+	var targets []cluster.NodeState
+	for _, n := range state.Nodes {
+		if name != "" && name != n.Name {
+			continue
+		}
+		if n.Status == cluster.NodeStatusDeleted || n.Status == cluster.NodeStatusFailed {
+			continue
+		}
+		if cfg.Cluster.PrivateManagement {
+			if n.Status != cluster.NodeStatusReady {
+				return nil, fmt.Errorf("node %s is not ready", n.Name)
+			}
+			if _, err := managementEndpoint(cfg, "", n.PrivateIP); err != nil {
+				return nil, err
+			}
+		} else if n.PublicIP == "" {
+			continue
+		}
+		targets = append(targets, n)
+	}
+	if len(targets) == 0 || (name != "" && len(targets) != 1) {
+		return nil, fmt.Errorf("no unambiguous active upgrade target")
+	}
+	sort.SliceStable(targets, func(i, j int) bool {
+		return targets[i].Role == config.NodeTypeControlPlane && targets[j].Role == config.NodeTypeWorker
+	})
+	return targets, nil
+}
+
 func runUpgradeTalos(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
 	clusterName, _ := cmd.Flags().GetString("cluster")
@@ -48,6 +83,13 @@ func runUpgradeTalos(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if err := prepareInstaller(ctx, cfg); err != nil {
+		return err
+	}
+	orderedNodes, err := upgradeTargets(cmd, cfg, state)
+	if err != nil {
+		return err
+	}
 	infClient, err := newInfisicalClient(ctx, cfg)
 	if err != nil {
 		return err
@@ -57,33 +99,10 @@ func runUpgradeTalos(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	imageURL := fmt.Sprintf("factory.talos.dev/installer/%s/%s", cfg.Cluster.TalosSchematic, version)
-
-	orderedNodes := make([]cluster.NodeState, 0, len(state.Nodes))
-	for _, node := range state.Nodes {
-		if node.Status == cluster.NodeStatusDeleted || node.Status == cluster.NodeStatusFailed {
-			continue
-		}
-		if strings.TrimSpace(node.PublicIP) == "" {
-			continue
-		}
-		orderedNodes = append(orderedNodes, node)
-	}
-	// Control planes first.
-	for i := range orderedNodes {
-		for j := i + 1; j < len(orderedNodes); j++ {
-			if orderedNodes[i].Role == config.NodeTypeWorker && orderedNodes[j].Role == config.NodeTypeControlPlane {
-				orderedNodes[i], orderedNodes[j] = orderedNodes[j], orderedNodes[i]
-			}
-		}
-	}
-
-	if len(orderedNodes) == 0 {
-		return fmt.Errorf("no active nodes found to upgrade")
-	}
+	imageURL := fmt.Sprintf("factory.talos.dev/metal-installer/%s:%s", cfg.Cluster.TalosSchematic, version)
 
 	for _, node := range orderedNodes {
-		client, err := talos.NewClient(node.PublicIP, talosconfig)
+		client, err := talos.NewClient(nodeManagementEndpoint(cfg, node), talosconfig)
 		if err != nil {
 			return fmt.Errorf("create talos client for node %s: %w", node.Name, err)
 		}
@@ -96,7 +115,7 @@ func runUpgradeTalos(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	fmt.Printf("Upgraded Talos to %s on cluster %q (config=%s)\n", version, cfg.Environment, cfgPath)
+	fmt.Printf("Submitted Talos %s upgrade for selected nodes on cluster %q (config=%s)\n", version, cfg.Environment, cfgPath)
 	return nil
 }
 
@@ -120,6 +139,13 @@ func runUpgradeK8s(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if err := prepareInstaller(ctx, cfg); err != nil {
+		return err
+	}
+	orderedNodes, err := upgradeTargets(cmd, cfg, state)
+	if err != nil {
+		return err
+	}
 	infClient, err := newInfisicalClient(ctx, cfg)
 	if err != nil {
 		return err
@@ -130,6 +156,11 @@ func runUpgradeK8s(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if cfg.Cluster.PrivateManagement {
+		if _, err := managementEndpoint(cfg, "", endpoint); err != nil {
+			return err
+		}
+	}
 	cfgForUpgrade := *cfg
 	cfgForUpgrade.Cluster = cfg.Cluster
 	cfgForUpgrade.Cluster.KubernetesVersion = version
@@ -141,47 +172,16 @@ func runUpgradeK8s(cmd *cobra.Command, args []string) error {
 	if len(assets.Talosconfig) == 0 {
 		return fmt.Errorf("generated talosconfig is empty")
 	}
-	netbirdSetupKey, err := loadOptionalNetbirdSetupKeyFromInfisical(ctx, cfg, infClient)
-	if err != nil {
-		return fmt.Errorf("load netbird setup key: %w", err)
-	}
-
-	orderedNodes := make([]cluster.NodeState, 0, len(state.Nodes))
-	for _, node := range state.Nodes {
-		if node.Status == cluster.NodeStatusDeleted || node.Status == cluster.NodeStatusFailed {
-			continue
-		}
-		if strings.TrimSpace(node.PublicIP) == "" {
-			continue
-		}
-		orderedNodes = append(orderedNodes, node)
-	}
-	for i := range orderedNodes {
-		for j := i + 1; j < len(orderedNodes); j++ {
-			if orderedNodes[i].Role == config.NodeTypeWorker && orderedNodes[j].Role == config.NodeTypeControlPlane {
-				orderedNodes[i], orderedNodes[j] = orderedNodes[j], orderedNodes[i]
-			}
-		}
-	}
-	if len(orderedNodes) == 0 {
-		return fmt.Errorf("no active nodes found to upgrade")
-	}
-
 	for _, node := range orderedNodes {
 		baseConfig := assets.Worker
 		if node.Role == config.NodeTypeControlPlane {
 			baseConfig = assets.ControlPlane
 		}
-		nodeConfig, err := renderNodeTalosConfig(cfg, baseConfig, node.Name, node.Role)
+		nodeConfig, err := renderNodeTalosConfig(cfg, baseConfig, node.Name, node.Role, node.PrivateIP, node.VLAN)
 		if err != nil {
 			return fmt.Errorf("render node-specific Talos config for node %s: %w", node.Name, err)
 		}
-		nodeConfig, err = appendNetbirdExtensionServiceConfig(nodeConfig, netbirdSetupKey)
-		if err != nil {
-			return fmt.Errorf("append netbird extension service config for node %s: %w", node.Name, err)
-		}
-
-		client, err := talos.NewClient(node.PublicIP, assets.Talosconfig)
+		client, err := talos.NewClient(nodeManagementEndpoint(cfg, node), assets.Talosconfig)
 		if err != nil {
 			return fmt.Errorf("create talos client for node %s: %w", node.Name, err)
 		}
@@ -194,11 +194,14 @@ func runUpgradeK8s(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	fmt.Printf("Upgraded Kubernetes to %s on cluster %q (config=%s)\n", version, cfg.Environment, cfgPath)
+	fmt.Printf("Submitted Kubernetes %s upgrade for selected nodes on cluster %q (config=%s)\n", version, cfg.Environment, cfgPath)
 	return nil
 }
 
 func init() {
+	for _, cmd := range []*cobra.Command{upgradeTalosCmd, upgradeK8sCmd} {
+		cmd.Flags().String("node", "", "Single server to upgrade (required for private clusters)")
+	}
 	upgradeCmd.AddCommand(upgradeTalosCmd)
 	upgradeCmd.AddCommand(upgradeK8sCmd)
 
