@@ -22,6 +22,7 @@ var addServerPrivateNetworkWithIPAMIDs = func(ctx context.Context, client *Clien
 
 // ProvisionParams holds all parameters for creating a server with OS install.
 type ProvisionParams struct {
+	Reviewed                 *OrderReview
 	PrivateBootstrap         func(context.Context, string) (string, error)
 	OfferName                string
 	Approval                 OrderApproval
@@ -38,50 +39,21 @@ type ProvisionParams struct {
 // OrderServer creates a new bare metal server with Scaleway and triggers OS
 // installation with a Talos pivot cloud-init script.
 func OrderServer(ctx context.Context, client *Client, params ProvisionParams) (*baremetal.Server, error) {
-	a := params.Approval
-	if err := a.Validate(params.BillingCycle); err != nil {
+	review, partitioningSchema, err := inspectOrder(ctx, client, params)
+	if err != nil {
 		return nil, err
 	}
-	project, _ := client.Core.GetDefaultProjectID()
-	if err := CheckOrderJournal(project, params.Name); err != nil {
-		return nil, err
+	if params.Reviewed != nil && !params.Reviewed.equal(review) {
+		return nil, fmt.Errorf("order details or quote changed since approval for %s, review again", params.Name)
 	}
+	record := review.record
+	a := record.Approval
+	project := record.Project
+	reservation := record.ReservationID
 	dir, err := orderDir(project)
 	if err != nil {
 		return nil, err
 	}
-	if params.PrivateBootstrap == nil || params.PrivateNetworkID == "" || params.PrivateNetworkReservedIP == "" || params.OfferName == "" {
-		return nil, fmt.Errorf("private bootstrap, approved reservation and offer name required")
-	}
-	region, err := params.Zone.Region()
-	if err != nil {
-		return nil, err
-	}
-	key, err := client.IAM.GetSSHKey(&iam.GetSSHKeyRequest{SSHKeyID: a.SSHKeyID}, scw.WithContext(ctx))
-	if err != nil || key.ID != a.SSHKeyID || key.Disabled || key.ProjectID != project {
-		return nil, fmt.Errorf("approved SSH key unavailable, disabled or outside order project")
-	}
-	osInfo, err := client.Baremetal.GetOS(&baremetal.GetOSRequest{Zone: params.Zone, OsID: params.OSID}, scw.WithContext(ctx))
-	if err != nil || osInfo.ID != params.OSID || !osInfo.Enabled || !osInfo.CustomPartitioningSupported {
-		return nil, fmt.Errorf("approved OS unavailable or does not support custom partitioning")
-	}
-	partitioningSchema, err := buildInstallPartitioningSchema(params)
-	if err != nil {
-		return nil, fmt.Errorf("build install partitioning schema: %w", err)
-	}
-	reservation, err := privateNetworkIPIDLookup(ctx, client.IPAM, region, params.PrivateNetworkID, params.PrivateNetworkReservedIP)
-	if err != nil || !validID(reservation) {
-		return nil, fmt.Errorf("verify approved private reservation before ordering")
-	}
-	if err := checkFleet(ctx, client, dir, project, params.Zone); err != nil {
-		return nil, err
-	}
-	price, err := getQuote(ctx, client, params)
-	if err != nil {
-		return nil, err
-	}
-	record := orderRecord{Project: project, Name: params.Name, Zone: params.Zone, OfferName: params.OfferName, Approval: a,
-		NetworkID: params.PrivateNetworkID, ReservationID: reservation, PrivateIP: params.PrivateNetworkReservedIP, Quote: price}
 	if err := claimOrder(dir, &record); err != nil {
 		return nil, err
 	}
@@ -139,6 +111,62 @@ func OrderServer(ctx context.Context, client *Client, params ProvisionParams) (*
 		return nil, fmt.Errorf("ordered %s: reconcile journal: %w", server.ID, err)
 	}
 	return server, nil
+}
+
+// ReviewOrder exercises all allocation prerequisites without claiming an
+// intent or writing anything. OrderServer checks them again just before POST.
+func ReviewOrder(ctx context.Context, client *Client, params ProvisionParams) (*OrderReview, error) {
+	r, _, err := inspectOrder(ctx, client, params)
+	return r, err
+}
+
+func inspectOrder(ctx context.Context, client *Client, params ProvisionParams) (*OrderReview, *baremetal.Schema, error) {
+	a := params.Approval
+	if err := a.Validate(params.BillingCycle); err != nil {
+		return nil, nil, err
+	}
+	project, _ := client.Core.GetDefaultProjectID()
+	if err := CheckOrderJournal(project, params.Name); err != nil {
+		return nil, nil, err
+	}
+	dir, err := orderDir(project)
+	if err != nil {
+		return nil, nil, err
+	}
+	if params.PrivateBootstrap == nil || params.PrivateNetworkID == "" || params.PrivateNetworkReservedIP == "" || params.OfferName == "" {
+		return nil, nil, fmt.Errorf("private bootstrap, approved reservation and offer name required")
+	}
+	region, err := params.Zone.Region()
+	if err != nil {
+		return nil, nil, err
+	}
+	key, err := client.IAM.GetSSHKey(&iam.GetSSHKeyRequest{SSHKeyID: a.SSHKeyID}, scw.WithContext(ctx))
+	if err != nil || key.ID != a.SSHKeyID || key.Disabled || key.ProjectID != project {
+		return nil, nil, fmt.Errorf("approved SSH key unavailable, disabled or outside order project")
+	}
+	osInfo, err := client.Baremetal.GetOS(&baremetal.GetOSRequest{Zone: params.Zone, OsID: params.OSID}, scw.WithContext(ctx))
+	if err != nil || osInfo.ID != params.OSID || !osInfo.Enabled || !osInfo.CustomPartitioningSupported {
+		return nil, nil, fmt.Errorf("approved OS unavailable or does not support custom partitioning")
+	}
+	partitioningSchema, err := buildInstallPartitioningSchema(params)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build install partitioning schema: %w", err)
+	}
+	reservation, err := privateNetworkIPIDLookup(ctx, client.IPAM, region, params.PrivateNetworkID, params.PrivateNetworkReservedIP)
+	if err != nil || !validID(reservation) {
+		return nil, nil, fmt.Errorf("verify approved private reservation before ordering")
+	}
+	if err := checkFleet(ctx, client, dir, project, params.Zone); err != nil {
+		return nil, nil, err
+	}
+	price, err := getQuote(ctx, client, params)
+	if err != nil {
+		return nil, nil, err
+	}
+	record := orderRecord{Project: project, Name: params.Name, Zone: params.Zone, OfferName: params.OfferName, Approval: a,
+		NetworkID: params.PrivateNetworkID, ReservationID: reservation, PrivateIP: params.PrivateNetworkReservedIP, Quote: price}
+
+	return &OrderReview{record: record, osID: params.OSID, osDisk: params.PivotOSDisk, dataDisk: params.PivotDataDisk}, partitioningSchema, nil
 }
 
 // WaitForReady polls Scaleway until the server reaches a terminal state.
@@ -288,6 +316,7 @@ func findPrivateNetworkIPIDByAddress(ctx context.Context, ipamAPI *ipam.API, reg
 		return "", fmt.Errorf("list ipam ips for private network %s: %w", privateNetworkID, err)
 	}
 
+	var matched string
 	for _, candidate := range resp.IPs {
 		if candidate == nil || candidate.Address.IP == nil || candidate.Address.IP.To4() == nil {
 			continue
@@ -298,8 +327,13 @@ func findPrivateNetworkIPIDByAddress(ctx context.Context, ipamAPI *ipam.API, reg
 		if candidate.Resource != nil && candidate.Resource.ID != "" {
 			return "", fmt.Errorf("reserved ip %s (%s) is already attached to resource %s (%s)", targetIPv4, candidate.ID, candidate.Resource.ID, candidate.Resource.Type)
 		}
-		return candidate.ID, nil
+		if matched != "" || candidate.ID == "" {
+			return "", fmt.Errorf("ambiguous private reservation %s", targetIPv4)
+		}
+		matched = candidate.ID
 	}
-
+	if matched != "" {
+		return matched, nil
+	}
 	return "", fmt.Errorf("reserved ip %s was not found in private network %s", targetIPv4, privateNetworkID)
 }

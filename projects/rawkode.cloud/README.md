@@ -2,6 +2,8 @@
 
 Use the Go CLI `rkc` for provisioning, maintenance and login. Everyday access goes through **external Warpgate v0.32.0** with Academy OIDC. Kubernetes sees one read-only service account. Only the isolated operator host can reach the Talos API. No daily user needs a private route, cluster CA or Infisical access.
 
+From `projects/rawkode.cloud` on the isolated recovery host, use **`rkc cluster create -e production`** for all three control planes. Complete the [operator prerequisites](#operator-prerequisites-before-spending-money) first. Add `--plan` for a read-only check. Keep the external gateway closed until [commissioning](#commission-the-external-gateway).
+
 ## Identity rollout on merge
 
 A push to main changing Identity migrations or source triggers the existing [Identity production workflow](../../.github/workflows/rawkode-academy-identity-default.yml). Its [default pipeline](../rawkode.academy/identity/env.cue) applies all pending remote D1 migrations with `wrangler d1 migrations apply identity --remote` before `wrangler deploy`. This includes 0031 and 0032 for the public and confidential clients. The GitHub production environment had no required reviewers at review time. A missing Worker secret disables confidential login while migrations and deployment can still run. A later deployment can also apply pending migrations.
@@ -56,7 +58,9 @@ kubectl auth can-i impersonate users
 
 ## Approve and verify the Flux release
 
-PR and main push runs validate only. Only an approved manual dispatch on main can publish. Review the exact current main commit, workflow and `projects/rawkode.cloud/gitops` tree. On the trusted publisher with the approved GitHub CLI account, use the full reviewed SHA. Dispatching with publication enabled **writes to GHCR**.
+The production profile already pins the bundle for main `2f3030601ea4c5a904e9bca057d5f13436499237`. [The release job](https://github.com/rawkode-academy/rawkode-academy/actions/runs/50499698466) pushed it before its local pull failed. Independent pulls by tag and digest matched all three GitOps files. Verify that same digest from the intended network. No new publication is needed for this CLI change.
+
+For future releases, PR and main push runs validate only. Only an approved manual dispatch on main can publish. Review the exact current main commit, workflow and `projects/rawkode.cloud/gitops` tree. On the trusted publisher with the approved GitHub CLI account, use the full reviewed SHA. Dispatching with publication enabled **writes to GHCR**.
 
 ```sh
 repo=rawkode-academy/rawkode-academy
@@ -68,7 +72,7 @@ test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$REVIEWED_SHA" &&
 
 Check the dispatch run's SHA and both validation and publish jobs. A stale SHA, another ref or a rerun cannot publish. The release job uses Flux v2.10.2, tags only the commit, pulls by the returned manifest digest and compares the extracted tree. It reports the verified digest in its summary. On error, inspect existing tags and digests before considering another approved dispatch. Do not change package visibility.
 
-Independently verify using a clean checkout of the reviewed SHA and the same Flux version on the intended network with the intended registry access. Set `DIGEST` from the verified summary.
+Independently verify using a clean checkout of the reviewed SHA and the same Flux version on the intended network with the intended registry access. For the pinned release, set `REVIEWED_SHA` to the GitOps commit above and `DIGEST` to `flux.ociDigest` from the production profile. Run the following check at the repository root on that GitOps commit.
 
 ```sh
 (
@@ -88,7 +92,7 @@ Require an exact match including the observer role. Only then set `flux.ociDiges
 
 1. Verify the actual Scaleway project, billing, existing servers, any old state and credentials, EM-A610R-NVMe offer, monthly commitment, installation and networking fees. Use one operator. These commands install Ubuntu, pivot to Talos, wipe the OS disk and clear data-disk signatures. Confirm both device names and use empty machines only. Check vendor support for the pinned versions before rollout.
 2. Establish the private route first. In Paris verify the `production` VPC, DHCP-enabled `production-private` network, dedicated subnet and **three pre-reserved IPAM addresses** matching `clusters/production.yaml`. The gateway target and first control plane use `10.77.0.11`. Confirm no overlapping pod or service networks. Verify the actual interface name (initially `eno1`) on both Ubuntu and Talos. The CLI checks availability of the requested reservation before each paid create and checks the resulting VLAN and address before the pivot.
-3. In a protected operator checkout, fill in `cluster.gatewayIP` and `cluster.recoveryIP` with distinct, independently approved private IPv4 addresses as seen by the machines. Reserve the sources outside member, pod and service allocations. Enforce anti-spoofing and independent routing. The checked-in empty values deliberately block provisioning. Keep credentials outside this file.
+3. In a protected operator checkout, edit `clusters/production.yaml`. Set `cluster.gatewayIP` to the approved private source IPv4 of the external Warpgate host and `cluster.recoveryIP` to the distinct private source of the isolated provisioning host, as seen by the machines. Neither is the subnet router or a control-plane IP. Reserve the gateway address before ordering even if the service will be installed later. Reserve the sources outside member, pod and service allocations. Enforce anti-spoofing and independent routing. The checked-in empty values deliberately block provisioning. Keep credentials outside this file.
 4. **Before first boot**, enforce external IPv4 and IPv6 isolation on public and private interfaces. Only the recovery host may reach maintenance. Prove the gateway and other peers cannot. The host firewall becomes effective after machine configuration. Obtain independently verified console access to each machine before ordering. At each prompt compare the name and server UUID and enter the console's base64 SHA-256 SPKI fingerprint. Never copy it from the network probe. The gRPC client checks the pin on each TLS connection before sending PKI.
 5. Obtain the separately approved Flux bundle from the main release workflow. Verify the reviewed commit and contents, including `gitops/academy.yaml`, and test a clean pull from the intended network. Set `flux.ociDigest` to its immutable OCI manifest digest (`sha256:` plus 64 lowercase hex digits). Flux pins this digest. The CLI checks the source and applied revision and observed generations. A public pull currently requires anonymous registry read access. A private registry would need separately configured Flux authentication. No package is published by PR validation.
 6. On the recovery host, supply privileged `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` through a secret manager. Verify `SCW_ACCESS_KEY` and `SCW_SECRET_KEY` under `/projects/rawkode-cloud` in production. Review old Talos material before bootstrap. Restrict the External Secrets identity and the `kubernetes` tag to workload secrets. Keep provider, recovery, gateway and signing credentials outside workload reach. Retain an encrypted offline copy of the Talos bundle and credentials.
@@ -119,7 +123,7 @@ Set each pool's `orderApproval` fields in the protected checkout from a reviewed
 
 `rkc` checks the dedicated fleet against saved receipts and records a unique correlation tag, approved costs, network reservation and slot in `pending.json` before a single allocation request. It syncs `order-<server-name>.json` with the returned provider UUID before attachment or installation. The pending record is cleared only after the provider accepts the install request. The receipt remains. This records order progress only, with no proof that Talos is healthy.
 
-**After an interruption, stop all orders.** Preserve the journal and get authoritative provider inventory and billing records, including in-flight requests. Match the exact project, zone, correlation tag, UUID, offer, commitment, option, IPAM allocation and installation state. A listing with no match does not settle an unknown request. For a confirmed purchase reconcile the receipt and actual install stage with a second operator. Never replay a disk write or use another create to resume. If Scaleway confirms no allocation and no outstanding request, preserve an audited copy of the pending intent before an independently approved recovery and fresh order. Any uncertainty, old state, conflicting records or missing evidence requires manual review. The CLI has no reset or automatic import.
+**After an interruption, stop all orders.** Preserve the journal and get authoritative provider inventory and billing records, including in-flight requests. Match the exact project, zone, correlation tag, UUID, offer, commitment, option, IPAM allocation and installation state. A listing with no match does not settle an unknown request. For a confirmed purchase reconcile the receipt and actual install stage with a second operator. Never replay a disk write or use another create to resolve an uncertain purchase. If Scaleway confirms no allocation and no outstanding request, preserve an audited copy of the pending intent before an independently approved recovery and fresh order. Any uncertainty, old state, conflicting records or missing evidence requires manual review. The CLI has no reset or automatic import.
 
 ### Node firewall
 
@@ -133,28 +137,27 @@ The first applied configuration defaults to blocked ingress. Each custom rule us
 | Trust and kubelet TCP 50001 and 10250 | Members only |
 | Cilium TCP 4240 and 4244, VXLAN UDP 8472 | Members only |
 
-## Commission one server at a time
+## Create the production cluster
 
-**Each command with `--confirm-order` spends money.** The CLI sends only the reviewed extensions and VLAN boot arguments to Image Factory. Maintenance DHCP uses the tagged link. The first machine configuration includes private addresses, the firewall and verified API SANs. An interrupted order or failed install can leave a billable machine. Stop and reconcile provider UUIDs, actual installation state and private addressing before any retry. Never blindly rerun an order or disk write.
-
-```sh
-rkc cluster create -e production --confirm-order production-control-plane-01
-```
-
-Stop and inspect the first node through `rkc cluster exec --cluster production`. Confirm its private address, authenticated Talos access, etcd membership, Kubernetes Ready, Cilium, Flux, External Secrets, the ClusterSecretStore and observer binding. Verify ingress restrictions and take a snapshot. A one- or two-member etcd cluster tolerates no voter loss.
+Run from `projects/rawkode.cloud` with the built CLI on PATH. The optional read-only check lists missing local inputs together. Once configured it reads Infisical, the Scaleway project, VPC, DHCP network, reservations, offer, billing, SSH key, Ubuntu support and order journal. For existing machines it also requires authenticated access to Talos and Kubernetes.
 
 ```sh
-rkc node add --cluster production --role control-plane --confirm-order production-control-plane-02
+rkc cluster create -e production --plan
 ```
 
-Wait for readiness and etcd catch-up. Config acceptance alone does not prove a join.
+For the full operation use one command in a trusted terminal.
 
 ```sh
-rkc node add --cluster production --role control-plane --confirm-order production-control-plane-03
-rkc cluster status --config clusters/production.yaml --live
+rkc cluster create -e production
 ```
 
-Live status checks the full private inventory, Ready nodes, Cilium and Flux. Verify three healthy voters separately. All three schedulable control planes share fr-par-1. A redundant API endpoint, tested failover, monitoring, storage and backups are required before live workloads. Mayastor stays disabled. No workloads, CI workers or public application routes are provisioned here.
+Review the project, addresses, devices, SSH key identity, exact offer, per-machine prices, setup fees and total before typing the displayed phrase. On an empty fleet this is `order 3 for production`. **Approval authorizes billable orders and wipes both configured disks on new servers.** Type nothing if the quote or isolation differs from the reviewed plan. The CLI requires a terminal, locks the existing journal authority and rechecks each quote and reservation immediately before ordering. Provider stock can change between purchases.
+
+The CLI sends only extensions and VLAN boot arguments to Image Factory. For **each** new server, match its UUID and name to the independently verified console and supply the displayed SPKI fingerprint at the prompt. The first node bootstraps etcd, Cilium, Flux and External Secrets. Subsequent nodes join with the saved cluster identity. Before continuing, the command requires matching receipts and private attachments, agreement on healthy voters and leader, a responsive private API, exact Ready control planes, a Ready Cilium agent per member, Cilium health, the pinned Flux revision and the External Secrets controller and store.
+
+Expect `3/3 control planes verified`. A second healthy run verifies all three and makes no orders or changes. After a clean stop between members, rerun the same command to verify the contiguous healthy members and approve only the remaining orders. A pending intent, partial installation, unverified member or ambiguous bootstrap stops the run. Follow [order recovery](#order-approval-and-recovery) before proceeding. The CLI never retries an uncertain bootstrap or reinstalls an existing member. Keep the legacy single-machine `--confirm-order` commands for explicitly reviewed maintenance only.
+
+Take a snapshot and check ingress restrictions, observer permissions and failover. A one- or two-member etcd cluster tolerates no voter loss. The three schedulable control planes share fr-par-1. A redundant API endpoint, monitoring, storage and backups are required before live workloads. Mayastor stays disabled. No public routes are enabled here.
 
 ## Commission the external gateway
 

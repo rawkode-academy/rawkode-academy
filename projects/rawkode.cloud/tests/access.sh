@@ -19,8 +19,19 @@ reject "$rkc" cluster kubeconfig --output "$KUBECONFIG"
 reject "$rkc" cluster kubeconfig --slot 2
 reject "$rkc" cluster access --cluster production
 grep -q -- '--break-glass' "$work/refusal"
-reject "$rkc" cluster create -e production
-grep -q 'cluster.gatewayIP' "$work/refusal"
+for mode in create plan; do
+  flags=()
+  if [[ $mode == plan ]]; then flags+=(--plan); fi
+  reject "$rkc" cluster create -e production "${flags[@]}"
+  for required in cluster.gatewayIP cluster.recoveryIP orderApproval INFISICAL_CLIENT_ID 'order journal'; do
+    grep -Fq "$required" "$work/refusal"
+  done
+  [[ $(grep -c '^Error:' "$work/refusal") == 1 ]]
+  if grep -q 'Usage:' "$work/refusal"; then exit 1; fi
+  [[ ! -e $HOME/.local/state/rawkode-cloud ]]
+done
+reject "$rkc" cluster create -e production --plan --confirm-order production-control-plane-01
+grep -q 'without --confirm-order' "$work/refusal"
 reject "$rkc" node add --cluster production --role control-plane
 grep -q 'cluster.gatewayIP' "$work/refusal"
 kubectl config view --minify -o json | jq -e '

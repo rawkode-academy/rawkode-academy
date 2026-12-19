@@ -47,7 +47,8 @@ var infisicalClientCache struct {
 
 var clusterCreateCmd = &cobra.Command{
 	Use:   "create",
-	Short: "Create a new Talos Kubernetes cluster",
+	Short: "Review and create the production cluster, one healthy member at a time",
+	Args:  cobra.NoArgs,
 	RunE:  runClusterCreate,
 }
 
@@ -88,6 +89,7 @@ func init() {
 	clusterCreateCmd.Flags().StringP("environment", "e", "", "Cluster/environment name")
 	clusterCreateCmd.Flags().StringP("file", "f", "", "Path to cluster config YAML")
 	clusterCreateCmd.Flags().String("node-name", "", "Deprecated: control-plane names are now auto-generated from the pool")
+	clusterCreateCmd.Flags().Bool("plan", false, "Validate production inventory and display costs without ordering")
 	clusterCreateCmd.Flags().String("pool", "", "Node pool name (defaults to first control-plane pool)")
 
 	clusterDeleteCmd.Flags().StringP("environment", "e", "", "Cluster/environment name")
@@ -140,9 +142,40 @@ func runClusterCreate(cmd *cobra.Command, args []string) error {
 	nodeNameFlag, _ := cmd.Flags().GetString("node-name")
 	poolName, _ := cmd.Flags().GetString("pool")
 
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	cfgPath, err := resolveConfigPath(clusterName, cfgPathFlag)
+	if err != nil {
+		return err
+	}
+	profile, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	preview, _ := cmd.Flags().GetBool("plan")
+	if clusterName != "" && profile.Environment != clusterName {
+		return fmt.Errorf("profile environment does not match -e %s", clusterName)
+	}
+	if preview && (cmd.Flags().Changed("confirm-order") || profile.Environment != "production") {
+		return fmt.Errorf("--plan requires production without --confirm-order")
+	}
+	if profile.Environment == "production" && !cmd.Flags().Changed("confirm-order") {
+		if nodeNameFlag != "" || (poolName != "" && poolName != "control-plane") {
+			return fmt.Errorf("production cluster create uses the full control-plane pool")
+		}
+		return createProduction(cmd.Context(), profile, cfgPath, preview)
+	}
 	cfg, cfgPath, err := loadConfigForClusterOrFile(clusterName, cfgPathFlag)
 	if err != nil {
 		return err
+	}
+
+	if cfg.Environment == "production" {
+		unlock, err := scaleway.LockAuthority(cfg.Scaleway.ProjectID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 	}
 
 	pool, err := selectCreatePool(cfg, poolName)
@@ -544,22 +577,7 @@ func phaseBootstrap(ctx context.Context, op *operation.Operation, cfg *config.Co
 	}
 	defer talosClient.Close()
 
-	// apply-config reboots into configured mode; bootstrap can race the API coming up.
-	var lastErr error
-	for attempt := 1; attempt <= 40; attempt++ {
-		lastErr = talosClient.Bootstrap(ctx)
-		if lastErr == nil {
-			return nil
-		}
-		slog.Info("waiting to retry bootstrap", "attempt", attempt, "error", lastErr)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(15 * time.Second):
-		}
-	}
-
-	return fmt.Errorf("bootstrap did not succeed after retries: %w", lastErr)
+	return talosClient.BootstrapNew(ctx)
 }
 
 func phasePostBootstrap(ctx context.Context, op *operation.Operation, cfg *config.Config) error {
@@ -817,20 +835,15 @@ func prepareBootstrapKubeconfigWithRetry(
 
 func postBootstrapKubeconfigPath(ctx context.Context, op *operation.Operation, cfg *config.Config) (string, func(), error) {
 	publicIP := strings.TrimSpace(op.GetContextString("publicIP"))
-	if publicIP == "" {
+	if publicIP == "" && !cfg.Cluster.PrivateManagement {
 		return "", nil, fmt.Errorf("no public IP in operation context")
 	}
 
-	endpoint := strings.TrimSpace(op.GetContextString("controlPlaneEndpoint"))
-	if endpoint == "" {
-		endpoint = controlPlaneEndpoint(op.GetContextString("privateIP"), publicIP)
-	}
-
-	infClient, err := newInfisicalClient(ctx, cfg)
+	infClient, err := getOrCreateInfisicalClient(ctx, cfg)
 	if err != nil {
 		return "", nil, err
 	}
-	assets, err := ensureTalosAssets(ctx, cfg, endpoint, infClient)
+	talosconfig, err := loadTalosconfigFromInfisical(ctx, cfg, infClient)
 	if err != nil {
 		return "", nil, err
 	}
@@ -860,7 +873,7 @@ func postBootstrapKubeconfigPath(ctx context.Context, op *operation.Operation, c
 		}
 		seen[candidate] = struct{}{}
 
-		talosClient, err := talos.NewClient(candidate, assets.Talosconfig)
+		talosClient, err := talos.NewClient(candidate, talosconfig)
 		if err != nil {
 			lastErr = fmt.Errorf("create talos client via %s: %w", candidate, err)
 			continue

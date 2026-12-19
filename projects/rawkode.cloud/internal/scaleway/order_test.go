@@ -17,6 +17,7 @@ import (
 	baremetal "github.com/scaleway/scaleway-sdk-go/api/baremetal/v1"
 	iam "github.com/scaleway/scaleway-sdk-go/api/iam/v1alpha1"
 	ipam "github.com/scaleway/scaleway-sdk-go/api/ipam/v1"
+	vpc "github.com/scaleway/scaleway-sdk-go/api/vpc/v2"
 	"github.com/scaleway/scaleway-sdk-go/scw"
 )
 
@@ -87,6 +88,12 @@ func orderFixtureFor(t *testing.T, scenario string) *orderFixture {
 		const base = "/baremetal/v1/zones/fr-par-1"
 		const server = base + "/servers/" + serverID
 		switch r.Method + " " + r.URL.Path {
+		case "GET /vpc/v2/regions/fr-par/vpcs":
+			reply(map[string]any{"total_count": 1, "vpcs": []any{map[string]any{"name": "production", "project_id": projectID, "id": keyID, "routing_enabled": scenario != "routing-off"}}})
+		case "GET /vpc/v2/regions/fr-par/private-networks":
+			reply(map[string]any{"total_count": 1, "private_networks": []any{map[string]any{"name": "production-private", "project_id": projectID, "vpc_id": keyID, "id": optionID, "dhcp_enabled": scenario != "dhcp-off"}}})
+		case "GET /vpc/v2/regions/fr-par/private-networks/" + optionID:
+			reply(map[string]any{"id": optionID, "subnets": []any{map[string]any{"subnet": "10.77.0.0/24"}}})
 		case "GET /metadata":
 			reply(map[string]string{"domain": "scw.eu", "partition": "scw", "platform": "external"})
 		case "GET /iam/v1alpha1/ssh-keys/" + keyID:
@@ -183,7 +190,7 @@ func orderFixtureFor(t *testing.T, scenario string) *orderFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.client = &Client{Core: core, IAM: iam.NewAPI(core), IPAM: ipam.NewAPI(core), Baremetal: baremetal.NewAPI(core)}
+	f.client = &Client{Core: core, VPC: vpc.NewAPI(core), IAM: iam.NewAPI(core), IPAM: ipam.NewAPI(core), Baremetal: baremetal.NewAPI(core)}
 	return f
 }
 
@@ -327,4 +334,82 @@ func TestExclusiveOrderClaim(t *testing.T) {
 	if (<-errs == nil) == (<-errs == nil) {
 		t.Fatal("need exactly one successful claim")
 	}
+}
+
+func TestNetworkReview(t *testing.T) {
+	for _, scenario := range []string{"ok", "dhcp-off", "routing-off", "foreign"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := orderFixtureFor(t, scenario)
+			ips := []string{"10.77.0.11", "10.77.0.12", "10.77.0.13"}
+			if scenario == "foreign" {
+				ips[2] = "10.78.0.13"
+			}
+			id, err := ReviewNetwork(t.Context(), f.client, scw.ZoneFrPar1, projectID, "production", "production-private", ips)
+			if (err == nil) != (scenario == "ok") || (err == nil && id != optionID) {
+				t.Fatalf("%q: %v", id, err)
+			}
+		})
+	}
+}
+
+func TestReviewBeforeOrder(t *testing.T) {
+	for _, scenario := range []string{"ok", "price", "disk", "pending", "lost"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := orderFixtureFor(t, scenario)
+			review, err := ReviewOrder(t.Context(), f.client, f.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			monthly, setup := review.Cost()
+			entries, err := os.ReadDir(f.dir)
+			if err != nil || len(entries) != 1 || f.orders.Load() != 0 || monthly != 105_000_000_000 || setup != 25_000_000_000 || review.Reservation() != reservationID {
+				t.Fatal("read-only review changed state or returned the wrong quote")
+			}
+			f.params.Reviewed = review
+			switch scenario {
+			case "price":
+				f.offer["price_per_month"] = money(99) // still under cap
+			case "disk":
+				f.params.PivotDataDisk = "/dev/nvme2n1"
+			case "pending":
+				if err := persist(f.dir, pending, orderRecord{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = f.order()
+			if scenario == "ok" {
+				if err != nil || f.orders.Load() != 1 || f.installs.Load() != 1 {
+					t.Fatalf("expected reviewed order: %v", err)
+				}
+			} else if scenario == "lost" {
+				if err == nil || CheckAuthority(projectID) == nil {
+					t.Fatal("lost response did not block cluster creation")
+				}
+				if _, err := ReviewOrder(t.Context(), f.client, f.params); err == nil || f.orders.Load() != 1 || f.installs.Load() != 0 {
+					t.Fatal("ambiguous order retried")
+				}
+			} else if err == nil || f.orders.Load() != 0 {
+				t.Fatal("accepted a changed plan")
+			}
+		})
+	}
+}
+
+func TestAuthoritySerializesPlans(t *testing.T) {
+	orderFixtureFor(t, "ok")
+	unlock, err := LockAuthority(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LockAuthority(projectID); err == nil {
+		t.Fatal("concurrent preparation allowed")
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err = LockAuthority(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
 }
