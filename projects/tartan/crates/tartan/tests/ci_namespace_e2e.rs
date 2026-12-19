@@ -49,8 +49,8 @@ use tartan_config::deployment::{
     OidcTokenProviderConfig, Readers,
 };
 use tartan_forge::{
-    CiAdmissionsStatus, CiCheckView, CiRunDetail, Clock, Extensions, GitHost, ReadEvents, ReconcileCi,
-    Services, ci_control_handle, ci_ledger_handle, install_services, register_actors,
+    CiAdmissionsStatus, CiCheckView, CiRunDetail, Clock, Extensions, GitHost, ReadEvents,
+    ReconcileCi, Services, ci_control_handle, ci_ledger_handle, install_services, register_actors,
 };
 use tartan_identity_api::TokenScope;
 use tartan_runner_namespace::{

@@ -233,7 +233,11 @@ mod tests {
     fn batches_stay_within_the_limit() {
         let mut batch = Batch::default();
         let big = Value::String("x".repeat(MAX_BATCH_BYTES / 2));
-        assert!(batch.push(serde_json::json!({ "a": big.clone() })).is_none());
+        assert!(
+            batch
+                .push(serde_json::json!({ "a": big.clone() }))
+                .is_none()
+        );
         assert!(batch.push(serde_json::json!({ "b": big })).is_some());
         assert_eq!(batch.take().len(), 1);
         assert_eq!(batch.bytes, 0);
@@ -302,6 +306,9 @@ mod tests {
             .collect();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0]["seq"], 1);
-        assert_eq!(batches[0]["events"], serde_json::json!([{ "n": 1 }, { "n": 2 }]));
+        assert_eq!(
+            batches[0]["events"],
+            serde_json::json!([{ "n": 1 }, { "n": 2 }])
+        );
     }
 }

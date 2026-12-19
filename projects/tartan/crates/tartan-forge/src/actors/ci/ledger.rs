@@ -689,8 +689,20 @@ impl Actor for CiLedger {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
         add_column(ctx.sql(), "ci_attempts", "runner_result", "TEXT").await?;
-        add_column(ctx.sql(), "ci_attempts", "events_seq", "INTEGER NOT NULL DEFAULT 0").await?;
-        add_column(ctx.sql(), "ci_attempts", "events_bytes", "INTEGER NOT NULL DEFAULT 0").await?;
+        add_column(
+            ctx.sql(),
+            "ci_attempts",
+            "events_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
+        add_column(
+            ctx.sql(),
+            "ci_attempts",
+            "events_bytes",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
         let repo_id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("ci_ledger:{repo_id}"));
         // The repository's installations receive the ledger's events, a build extension's
@@ -3541,66 +3553,67 @@ impl Handler<RecordRunnerEvents> for CiLedger {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordRunnerEvents) -> Result<bool> {
         let repo_id = self.repo_id.clone();
         let source = self.source();
-        let published = crate::sql::run_tx(ctx.sql(), "record_runner_events", move |tx| async move {
-            let rows = tx
-                .execute(
-                    "SELECT a.lease_token, a.state, a.events_seq, a.events_bytes, a.run_id,
+        let published =
+            crate::sql::run_tx(ctx.sql(), "record_runner_events", move |tx| async move {
+                let rows = tx
+                    .execute(
+                        "SELECT a.lease_token, a.state, a.events_seq, a.events_bytes, a.run_id,
                             a.attempt_number, r.project_name, r.pipeline_name
                      FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
                      WHERE a.attempt_id = ? AND a.repo_id = ?",
+                        Some(vec![
+                            param_text(action.attempt_id.as_str()),
+                            param_text(repo_id.as_str()),
+                        ]),
+                    )
+                    .await?;
+                let Some(row) = rows.rows.first() else {
+                    return Ok(None);
+                };
+                let lease_token = text(row, 0)?;
+                let state = text(row, 1)?;
+                let expected = crate::ci::registry::result_secret(&action.attempt_id, &lease_token);
+                if !matches!(state.as_str(), "dispatching" | "running")
+                    || !crate::ci::registry::secrets_match(&action.secret, &expected)
+                {
+                    return Ok(None);
+                }
+                let recorded_seq = integer(row, 2)?;
+                if action.seq <= recorded_seq {
+                    return Ok(Some(false));
+                }
+                let mut used = integer(row, 3)?;
+                let events = keep_within(action.events, &mut used);
+                tx.execute(
+                    "UPDATE ci_attempts SET events_seq = ?, events_bytes = ? WHERE attempt_id = ?",
                     Some(vec![
+                        param_integer(action.seq),
+                        param_integer(used),
                         param_text(action.attempt_id.as_str()),
-                        param_text(repo_id.as_str()),
                     ]),
                 )
                 .await?;
-            let Some(row) = rows.rows.first() else {
-                return Ok(None);
-            };
-            let lease_token = text(row, 0)?;
-            let state = text(row, 1)?;
-            let expected = crate::ci::registry::result_secret(&action.attempt_id, &lease_token);
-            if !matches!(state.as_str(), "dispatching" | "running")
-                || !crate::ci::registry::secrets_match(&action.secret, &expected)
-            {
-                return Ok(None);
-            }
-            let recorded_seq = integer(row, 2)?;
-            if action.seq <= recorded_seq {
-                return Ok(Some(false));
-            }
-            let mut used = integer(row, 3)?;
-            let events = keep_within(action.events, &mut used);
-            tx.execute(
-                "UPDATE ci_attempts SET events_seq = ?, events_bytes = ? WHERE attempt_id = ?",
-                Some(vec![
-                    param_integer(action.seq),
-                    param_integer(used),
-                    param_text(action.attempt_id.as_str()),
-                ]),
-            )
+                if events.is_empty() {
+                    return Ok(Some(false));
+                }
+                append(
+                    &tx,
+                    &source,
+                    "ci.attempt.events",
+                    json!({
+                        "run_id": text(row, 4)?,
+                        "attempt_id": action.attempt_id,
+                        "attempt_number": integer(row, 5)?,
+                        "project_name": text(row, 6)?,
+                        "pipeline_name": text(row, 7)?,
+                        "seq": action.seq,
+                        "events": events,
+                    }),
+                )
+                .await?;
+                Ok(Some(true))
+            })
             .await?;
-            if events.is_empty() {
-                return Ok(Some(false));
-            }
-            append(
-                &tx,
-                &source,
-                "ci.attempt.events",
-                json!({
-                    "run_id": text(row, 4)?,
-                    "attempt_id": action.attempt_id,
-                    "attempt_number": integer(row, 5)?,
-                    "project_name": text(row, 6)?,
-                    "pipeline_name": text(row, 7)?,
-                    "seq": action.seq,
-                    "events": events,
-                }),
-            )
-            .await?;
-            Ok(Some(true))
-        })
-        .await?;
         match published {
             None => Ok(false),
             Some(appended) => {
@@ -3844,7 +3857,10 @@ mod tests {
         assert!(!is_task_output(&planned));
 
         let mut used = 0;
-        assert_eq!(keep_within(vec![output("a"), planned.clone()], &mut used).len(), 2);
+        assert_eq!(
+            keep_within(vec![output("a"), planned.clone()], &mut used).len(),
+            2
+        );
         assert!(used > 0);
 
         let mut used = MAX_RUNNER_EVENTS_BYTES;

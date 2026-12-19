@@ -145,7 +145,11 @@ async fn attempt_ledger(
     let Some(slot) = slots.into_iter().find(|slot| slot.attempt_id == attempt_id) else {
         return Ok(None);
     };
-    Ok(Some(ci_ledger_handle(&state.client, &slot.repo_id, slot.pool)?))
+    Ok(Some(ci_ledger_handle(
+        &state.client,
+        &slot.repo_id,
+        slot.pool,
+    )?))
 }
 
 fn runner_unavailable(attempt_id: &str, error: &anyhow::Error) -> Response {
