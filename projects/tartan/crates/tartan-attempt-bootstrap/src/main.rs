@@ -221,6 +221,12 @@ impl Cli {
             git_timeout: Duration::from_secs(self.git_timeout_secs.max(1)),
             execution_timeout: Duration::from_secs(self.timeout_secs.max(1)),
             allow_local_clone_url: self.allow_local_clone_url,
+            events: self.result_url.as_deref().and_then(|url| {
+                tartan_attempt_bootstrap::events::EventsSink::beside_result(
+                    url,
+                    std::env::var(RESULT_TOKEN_ENV_VAR).unwrap_or_default(),
+                )
+            }),
         }
     }
 }

@@ -57,6 +57,21 @@ No route shows an attempt's lease token. The attempt's registry grant derives fr
 
 The ledger appends `ci.run.updated` with the whole run after every change, and the repository's extensions receive it with the ledger's history. The [Cuenv Build](/cuenv-build/) extension uses it to show every run in a **Builds** tab. An installation on a [project](/projects/) receives only the runs of that project.
 
+### What cuenv reports while it runs
+
+The runner starts `cuenv ci` with `--events-fd` (cuenv 0.93 onwards; an older cuenv runs without it). cuenv writes its events to that descriptor as JSON lines:
+
+- the CI context and how many files changed;
+- the projects it found and those it skipped, with the reason;
+- each pipeline's task graph before anything runs (`PipelinePlanned`: every task, the tasks of other projects it depends on included, and what each waits for);
+- every task's lifecycle: queued, started with its command, cache hit, miss or skip with the reason, retried, skipped, completed with its exit code and duration;
+- each line a task prints, tagged with the task;
+- `RunFinished` at the end.
+
+Tasks never see the descriptor. cuenv makes it close-on-exec before it evaluates anything, and task output reaches it only as events cuenv writes.
+
+The runner sends the events to `POST /-/ci/attempts/<attempt_id>/events` every two seconds, in numbered batches of at most 32 KiB, with the same per-attempt secret as its result. The forge accepts batches only while the attempt is live, ignores a batch number it has already recorded, and appends each batch to the ledger's log as `ci.attempt.events` (run, attempt, project, pipeline, batch number and events). An attempt publishes at most 16 MiB of events. Past that, task output is dropped, but the graph and the task lifecycle still arrive. Cuenv Build builds its live view of the attempt from these events.
+
 ### Global stop / drain switch
 
 Owners can pause new dispatches — and optionally cancel every in-flight attempt — without restarting the forge:

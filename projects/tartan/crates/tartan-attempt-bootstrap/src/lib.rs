@@ -16,6 +16,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+pub mod events;
+
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -392,6 +394,9 @@ pub struct BootstrapOptions {
     /// Explicit local-test escape hatch permitting bare local filesystem repository paths as
     /// `clone_url` (never `file://`/`ssh://`/non-loopback `http://`). Must remain `false` in production.
     pub allow_local_clone_url: bool,
+    /// Where to stream `cuenv ci`'s events while the attempt runs, when the forge takes them
+    /// and the pinned cuenv can write them (`--events-fd`).
+    pub events: Option<events::EventsSink>,
 }
 
 impl Default for BootstrapOptions {
@@ -411,6 +416,7 @@ impl Default for BootstrapOptions {
             git_timeout: Duration::from_secs(DEFAULT_GIT_TIMEOUT_SECS),
             execution_timeout: Duration::from_secs(DEFAULT_EXECUTION_TIMEOUT_SECS),
             allow_local_clone_url: false,
+            events: None,
         }
     }
 }
@@ -1351,6 +1357,21 @@ fn spawn_cuenv_with_report_fd(
     let report_fd = inheritable_writer.as_raw_fd();
     drop(report_writer);
 
+    // cuenv's event stream, when the forge takes it and this cuenv can write it: a pipe set up
+    // like the report's.
+    let events_pipe = match &opts.events {
+        Some(sink) if cuenv_writes_events(&opts.cuenv_bin) => {
+            let (reader, writer) = io::pipe().context("create events pipe")?;
+            let inheritable = rustix::io::fcntl_dupfd_cloexec(&writer, 3)
+                .map_err(|err| anyhow!("dup events pipe writer to fd >= 3: {err}"))?;
+            rustix::io::fcntl_setfd(&inheritable, rustix::io::FdFlags::empty())
+                .map_err(|err| anyhow!("clear FD_CLOEXEC on events pipe writer: {err}"))?;
+            drop(writer);
+            Some((reader, inheritable, sink.clone()))
+        }
+        _ => None,
+    };
+
     let mut cmd = Command::new(&opts.cuenv_bin);
     cmd.current_dir(&opts.work_dir)
         .arg("ci")
@@ -1361,8 +1382,11 @@ fn spawn_cuenv_with_report_fd(
         .arg("--context-file")
         .arg(context_path)
         .arg("--report-fd")
-        .arg(report_fd.to_string())
-        .env_clear()
+        .arg(report_fd.to_string());
+    if let Some((_, writer, _)) = &events_pipe {
+        cmd.arg("--events-fd").arg(writer.as_raw_fd().to_string());
+    }
+    cmd.env_clear()
         .envs(child_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1376,6 +1400,10 @@ fn spawn_cuenv_with_report_fd(
 
     // Close the parent's copy of the write FD immediately so report_reader sees EOF when cuenv closes it.
     drop(inheritable_writer);
+    let event_stream = events_pipe.map(|(reader, writer, sink)| {
+        drop(writer);
+        events::EventStream::start(reader, sink)
+    });
 
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
@@ -1456,6 +1484,9 @@ fn spawn_cuenv_with_report_fd(
     };
 
     let log_tail = combine_log_tail(&stdout_tail, &stderr_tail);
+    if let Some(stream) = event_stream {
+        stream.finish();
+    }
 
     Ok(BootstrapEnvelope {
         exit_code,
@@ -1469,6 +1500,17 @@ fn spawn_cuenv_with_report_fd(
         log_tail,
         timed_out,
     })
+}
+
+/// Whether `cuenv` can stream its events (`cuenv ci --events-fd`, cuenv 0.93 onwards).
+fn cuenv_writes_events(cuenv: &Path) -> bool {
+    Command::new(cuenv)
+        .args(["ci", "--help"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("--events-fd"))
 }
 
 enum ReportRead {

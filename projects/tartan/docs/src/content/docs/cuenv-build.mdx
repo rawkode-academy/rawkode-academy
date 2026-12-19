@@ -1,6 +1,6 @@
 ---
 title: Cuenv Build
-description: See every CI run of a repository, queued, running, failed or passed, with each attempt and why it failed.
+description: See every CI run of a repository, queued, running, failed or passed, with each attempt, why it failed, and the tasks cuenv ran, live.
 sidebar:
   order: 9.6
 ---
@@ -21,7 +21,7 @@ A repository that is one project installs Cuenv Build on the repository. Its **B
 package tartan
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.3.0"
 	settings: {}
 }
 ```
@@ -36,7 +36,7 @@ package tartan
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.3.0"
 	settings: {}
 }
 
@@ -47,13 +47,22 @@ Leave out the repository's own installation if you want Builds on the projects o
 
 ## What it shows
 
-The extension subscribes to `ci.run.updated`. The CI ledger appends that event, with the run and all of its attempts, whenever either changes, and replays its history when the extension is installed. The tab therefore shows runs from before the installation too.
+The extension subscribes to two events:
+
+- `ci.run.updated`. The CI ledger appends it, with the run and all of its attempts, whenever either changes, and replays its history when the extension is installed. The tab therefore shows runs from before the installation too.
+- `ci.attempt.events`. These are the events cuenv reports while an attempt runs (see [What cuenv reports while it runs](/ci/#what-cuenv-reports-while-it-runs)).
 
 - **Builds** lists runs newest first. On the repository of a monorepo, filter by **Project**. Filter by **In progress** (queued, starting, running, cancelling), **Failed** (failed, invalid report, timed out, infrastructure error) or **Passed**. Each row shows the project and pipeline, the outcome, the ref, the commit, how long the run took and the first line of the latest attempt's failure. The tab's badge counts runs in progress.
 - **A run** shows its ref, commit, trigger, project root, runner image, cuenv pin and deadline. Its attempts appear as a timeline: queued, started on which runner instance, and how each ended, with its exit code, summary and full failure reason.
+- **Tasks** on a run's page shows what cuenv reported for its newest attempt, as it happens:
+  - how many tasks passed, came from the cache, failed or are running;
+  - the CI context, how many files changed and how many projects cuenv found;
+  - a row for each task of the graph in the order cuenv planned it. Each row has the task's state, cache result (hit, miss, or not cached and why), how long it took and what it waits for. A task the pipeline reaches only as a dependency is marked as one;
+  - the projects cuenv skipped, and why.
+- **A task** (`<run>/<task>`) shows its command, cache result, duration, exit code, the tasks it waits for (linked) and any error. Below them is its output, with stderr lines marked `!`. The page shows the last 2,000 lines and keeps up to 5,000 per task.
 - **A change** lists the builds of that commit.
 
-The page refreshes when a new `ci.run.updated` arrives.
+The pages refresh when a new `ci.run.updated` or `ci.attempt.events` arrives, so a running build's tasks and output update as cuenv reports them.
 
 ## Tools
 

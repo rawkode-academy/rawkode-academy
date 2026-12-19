@@ -555,6 +555,37 @@ impl Action for RecordRunnerResult {
     const NAME: &'static str = "recordRunnerResult";
 }
 
+/// The most bytes of one batch of runner events: the batch becomes one `ci.attempt.events`
+/// event, and an event must fit a log read ([`crate::event_log`] reads at most 48 KiB).
+pub const MAX_RUNNER_EVENTS_BATCH_BYTES: usize = 32 * 1024;
+
+/// The most bytes of runner events one attempt may publish. Past it, only events that are not
+/// task output (the graph, lifecycle and cache results) are kept, so a build that floods its
+/// log still shows which tasks ran and how they ended.
+pub const MAX_RUNNER_EVENTS_BYTES: i64 = 16 * 1024 * 1024;
+
+/// Records a batch of the cuenv events a runner streams while its attempt runs
+/// (`POST /-/ci/attempts/<id>/events`) and publishes it as `ci.attempt.events`. Batches are
+/// numbered from 1; one already recorded is accepted again without being published twice.
+/// Returns `false` when the secret is wrong or the attempt is no longer live.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecordRunnerEvents {
+    /// The attempt the runner runs.
+    pub attempt_id: String,
+    /// The runner's [`crate::ci::registry::result_secret`].
+    pub secret: String,
+    /// The batch's number, from 1.
+    pub seq: i64,
+    /// cuenv's events, as it wrote them to `--events-fd`.
+    pub events: Vec<serde_json::Value>,
+}
+
+impl Action for RecordRunnerEvents {
+    type Output = bool;
+
+    const NAME: &'static str = "recordRunnerEvents";
+}
+
 /// Fire-and-forget wake sent by `Repo::handle(RecordRefEvents)` when new ref updates arrive.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WakeFromRepo {}
@@ -637,6 +668,7 @@ type CiLedgerActions = (
     ListCiChecks,
     CheckRegistryGrant,
     RecordRunnerResult,
+    RecordRunnerEvents,
     WakeFromRepo,
     ReconcileCi,
     ReadEvents,
@@ -657,6 +689,8 @@ impl Actor for CiLedger {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
         add_column(ctx.sql(), "ci_attempts", "runner_result", "TEXT").await?;
+        add_column(ctx.sql(), "ci_attempts", "events_seq", "INTEGER NOT NULL DEFAULT 0").await?;
+        add_column(ctx.sql(), "ci_attempts", "events_bytes", "INTEGER NOT NULL DEFAULT 0").await?;
         let repo_id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("ci_ledger:{repo_id}"));
         // The repository's installations receive the ledger's events, a build extension's
@@ -3503,6 +3537,105 @@ impl Handler<RecordRunnerResult> for CiLedger {
     }
 }
 
+impl Handler<RecordRunnerEvents> for CiLedger {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordRunnerEvents) -> Result<bool> {
+        let repo_id = self.repo_id.clone();
+        let source = self.source();
+        let published = crate::sql::run_tx(ctx.sql(), "record_runner_events", move |tx| async move {
+            let rows = tx
+                .execute(
+                    "SELECT a.lease_token, a.state, a.events_seq, a.events_bytes, a.run_id,
+                            a.attempt_number, r.project_name, r.pipeline_name
+                     FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
+                     WHERE a.attempt_id = ? AND a.repo_id = ?",
+                    Some(vec![
+                        param_text(action.attempt_id.as_str()),
+                        param_text(repo_id.as_str()),
+                    ]),
+                )
+                .await?;
+            let Some(row) = rows.rows.first() else {
+                return Ok(None);
+            };
+            let lease_token = text(row, 0)?;
+            let state = text(row, 1)?;
+            let expected = crate::ci::registry::result_secret(&action.attempt_id, &lease_token);
+            if !matches!(state.as_str(), "dispatching" | "running")
+                || !crate::ci::registry::secrets_match(&action.secret, &expected)
+            {
+                return Ok(None);
+            }
+            let recorded_seq = integer(row, 2)?;
+            if action.seq <= recorded_seq {
+                return Ok(Some(false));
+            }
+            let mut used = integer(row, 3)?;
+            let events = keep_within(action.events, &mut used);
+            tx.execute(
+                "UPDATE ci_attempts SET events_seq = ?, events_bytes = ? WHERE attempt_id = ?",
+                Some(vec![
+                    param_integer(action.seq),
+                    param_integer(used),
+                    param_text(action.attempt_id.as_str()),
+                ]),
+            )
+            .await?;
+            if events.is_empty() {
+                return Ok(Some(false));
+            }
+            append(
+                &tx,
+                &source,
+                "ci.attempt.events",
+                json!({
+                    "run_id": text(row, 4)?,
+                    "attempt_id": action.attempt_id,
+                    "attempt_number": integer(row, 5)?,
+                    "project_name": text(row, 6)?,
+                    "pipeline_name": text(row, 7)?,
+                    "seq": action.seq,
+                    "events": events,
+                }),
+            )
+            .await?;
+            Ok(Some(true))
+        })
+        .await?;
+        match published {
+            None => Ok(false),
+            Some(appended) => {
+                if appended {
+                    self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// The events of a batch an attempt may still publish, adding their size to `used`: all of
+/// them while the attempt is within [`MAX_RUNNER_EVENTS_BYTES`], then only those that are not
+/// task output.
+fn keep_within(events: Vec<serde_json::Value>, used: &mut i64) -> Vec<serde_json::Value> {
+    events
+        .into_iter()
+        .filter(|event| {
+            let size = i64::try_from(event.to_string().len()).unwrap_or(i64::MAX);
+            if *used + size <= MAX_RUNNER_EVENTS_BYTES || !is_task_output(event) {
+                *used = used.saturating_add(size);
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+/// Whether a cuenv event is a line of task output.
+fn is_task_output(event: &serde_json::Value) -> bool {
+    event["category"]["type"] == "Task" && event["category"]["data"]["event"] == "Output"
+}
+
 impl Handler<ListCiChecks> for CiLedger {
     async fn handle(
         self: Arc<Self>,
@@ -3693,7 +3826,31 @@ fn row_to_attempt_view(row: &[rivetkit::ColumnValue]) -> Result<CiAttemptView> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CiAttemptView, generate_lease_token, pipelines_to_run};
+    use super::{
+        CiAttemptView, MAX_RUNNER_EVENTS_BYTES, generate_lease_token, is_task_output, keep_within,
+        pipelines_to_run,
+    };
+
+    fn output(line: &str) -> serde_json::Value {
+        serde_json::json!({"category": {"type": "Task", "data": {"event": "Output", "data": {
+            "name": "build", "stream": "Stdout", "content": line}}}})
+    }
+
+    #[test]
+    fn past_its_budget_an_attempt_keeps_everything_but_task_output() {
+        let planned = serde_json::json!({"category": {"type": "Ci", "data": {
+            "event": "PipelinePlanned", "data": {"tasks": []}}}});
+        assert!(is_task_output(&output("x")));
+        assert!(!is_task_output(&planned));
+
+        let mut used = 0;
+        assert_eq!(keep_within(vec![output("a"), planned.clone()], &mut used).len(), 2);
+        assert!(used > 0);
+
+        let mut used = MAX_RUNNER_EVENTS_BYTES;
+        let kept = keep_within(vec![output("a"), planned.clone()], &mut used);
+        assert_eq!(kept, vec![planned]);
+    }
 
     #[test]
     fn a_push_runs_only_the_native_pipelines_once() {

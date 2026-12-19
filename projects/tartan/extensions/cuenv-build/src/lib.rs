@@ -5,6 +5,7 @@
 //! (the newest snapshot) and shows queued, running, failed and passed runs alike.
 
 mod run;
+mod stream;
 
 use serde::Deserialize;
 use tartan_ext::serde_json::{self, Value, json};
@@ -291,7 +292,9 @@ fn builds_doc(ctx: &SlotContext, props: &Value) -> Result<Value, Error> {
     Ok(ui::stack(vec![bar, list]))
 }
 
-/// One build: what ran, and its attempts as a timeline with why each failed.
+/// One build: what ran, its attempts as a timeline with why each failed, and what cuenv
+/// reported of the newest attempt: the task graph with each task's state, cache result and
+/// time, the context it ran in and the projects it skipped.
 fn build_doc(ctx: &SlotContext, run_id: &str) -> Result<Value, Error> {
     let snapshot = read(run_id, installed_project(ctx).as_deref())?;
     let r = &snapshot.run;
@@ -351,6 +354,218 @@ fn build_doc(ctx: &SlotContext, run_id: &str) -> Result<Value, Error> {
     } else {
         nodes.push(ui::timeline(snapshot.moments()));
     }
+    if let Some(stream) = stream::newest(run_id)? {
+        nodes.extend(tasks_nodes(run_id, &stream, state.active));
+    }
+    Ok(ui::stack(nodes))
+}
+
+fn tally(tasks: &[stream::Task], states: &[&str]) -> f64 {
+    tasks
+        .iter()
+        .filter(|t| states.contains(&t.state.as_str()))
+        .count() as f64
+}
+
+/// The tasks cuenv planned for an attempt and how each went, as it reported them.
+fn tasks_nodes(run_id: &str, stream: &stream::Stream, active: bool) -> Vec<Value> {
+    let tasks = &stream.tasks;
+    let mut nodes = vec![ui::heading(
+        &format!("Tasks of attempt {}", stream.attempt_number),
+        3,
+    )];
+    nodes.push(ui::row(vec![
+        ui::stat("Tasks", tasks.len() as f64),
+        ui::stat("Passed", tally(tasks, &["passed"])),
+        ui::stat("Cached", tally(tasks, &["cached"])),
+        ui::stat("Failed", tally(tasks, &["failed"])),
+        ui::stat("Running", tally(tasks, &["running", "retrying"])),
+    ]));
+    let mut context = vec![];
+    if let Some(event) = &stream.event_type {
+        let provider = stream.provider.as_deref().unwrap_or("cuenv");
+        context.push((
+            "Context".to_owned(),
+            ui::text(format!("{provider}, {event}")),
+        ));
+    }
+    if let Some(count) = stream.changed_files {
+        context.push(("Changed files".to_owned(), ui::text(count.to_string())));
+    }
+    if let Some(count) = stream.projects {
+        context.push(("Projects found".to_owned(), ui::text(count.to_string())));
+    }
+    if !context.is_empty() {
+        nodes.push(ui::kv(context));
+    }
+    if stream.gaps > 0 {
+        nodes.push(ui::alert(
+            Tone::Warning,
+            &format!("{} events were lost while cuenv was busy.", stream.gaps),
+            None,
+        ));
+    }
+    if tasks.is_empty() {
+        nodes.push(ui::text_toned(
+            if active && !stream.finished {
+                "cuenv has not planned any tasks yet."
+            } else {
+                "cuenv ran no tasks."
+            },
+            Tone::Muted,
+        ));
+    } else {
+        let rows = tasks
+            .iter()
+            .map(|task| {
+                let (label, tone) = stream::task_status(&task.state);
+                let mut name =
+                    ui::link(&task.name, format!("{run_id}/{}", task_segment(&task.name)));
+                if !task.selected {
+                    name = ui::row(vec![name, ui::text_toned("dependency", Tone::Muted)]);
+                }
+                vec![
+                    name,
+                    ui::badge(label, tone),
+                    ui::text(match task.cache.as_deref() {
+                        Some("hit") => "hit".to_owned(),
+                        Some("miss") => "miss".to_owned(),
+                        Some("skipped") => format!(
+                            "not cached{}",
+                            task.cache_detail
+                                .as_deref()
+                                .map(|d| format!(": {d}"))
+                                .unwrap_or_default()
+                        ),
+                        _ => String::new(),
+                    }),
+                    ui::text(task.duration_ms.map(run::duration_ms).unwrap_or_default()),
+                    ui::text_toned(task.depends_on.join(", "), Tone::Muted),
+                ]
+            })
+            .collect();
+        nodes.push(ui::table(
+            &["Task", "Status", "Cache", "Took", "Waits for"],
+            rows,
+        ));
+    }
+    if !stream.skipped.is_empty() {
+        nodes.push(ui::heading("Skipped projects", 4));
+        nodes.push(ui::table(
+            &["Project", "Why"],
+            stream
+                .skipped
+                .iter()
+                .map(|(path, reason)| vec![ui::mono(path), ui::text(reason)])
+                .collect(),
+        ));
+    }
+    nodes
+}
+
+/// A task's name as one path segment: a task of another project may have `/` in its name.
+fn task_segment(name: &str) -> String {
+    name.replace('%', "%25").replace('/', "%2F")
+}
+
+/// The task a path segment names (see [`task_segment`]).
+fn task_name(segment: &str) -> String {
+    segment
+        .replace("%2F", "/")
+        .replace("%2f", "/")
+        .replace("%25", "%")
+}
+
+/// One task of a build: what it ran, how it went and its output.
+fn task_doc(ctx: &SlotContext, run_id: &str, name: &str) -> Result<Value, Error> {
+    let snapshot = read(run_id, installed_project(ctx).as_deref())?;
+    let stream = stream::newest(run_id)?.ok_or_else(|| Error::not_found("task"))?;
+    let task = stream
+        .tasks
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| Error::not_found("task"))?;
+    let (label, tone) = stream::task_status(&task.state);
+    let mut back = ui::link(
+        format!(
+            "{} / {}",
+            snapshot.run.project_name, snapshot.run.pipeline_name
+        ),
+        run_id,
+    );
+    back["icon"] = json!("arrow-left");
+    let mut facts = vec![(
+        "Attempt".to_owned(),
+        ui::text(stream.attempt_number.to_string()),
+    )];
+    if let Some(command) = &task.command {
+        facts.push(("Command".to_owned(), ui::mono(command)));
+    }
+    if let Some(cache) = &task.cache {
+        let detail = task
+            .cache_detail
+            .as_deref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        facts.push(("Cache".to_owned(), ui::text(format!("{cache}{detail}"))));
+    }
+    if let Some(ms) = task.duration_ms {
+        facts.push(("Took".to_owned(), ui::text(run::duration_ms(ms))));
+    }
+    if let Some(code) = task.exit_code {
+        facts.push(("Exit code".to_owned(), ui::mono(code.to_string())));
+    }
+    if !task.depends_on.is_empty() {
+        facts.push((
+            "Waits for".to_owned(),
+            ui::row(
+                task.depends_on
+                    .iter()
+                    .map(|dep| ui::link(dep, format!("{run_id}/{}", task_segment(dep))))
+                    .collect(),
+            ),
+        ));
+    }
+    let mut nodes = vec![
+        ui::row(vec![back]),
+        ui::row(vec![ui::heading(&task.name, 2), ui::badge(label, tone)]),
+        ui::kv(facts),
+    ];
+    if let Some(error) = &task.error {
+        nodes.push(ui::alert(Tone::Danger, error, None));
+    }
+    nodes.push(ui::heading("Output", 3));
+    let lines = stream::output(&stream.attempt_id, &task.name)?;
+    if lines.is_empty() {
+        nodes.push(ui::text_toned(
+            if task.state == "cached" {
+                "Restored from the cache: the task did not run."
+            } else {
+                "No output yet."
+            },
+            Tone::Muted,
+        ));
+    } else {
+        let shown = i64::try_from(lines.len()).unwrap_or(i64::MAX);
+        if task.lines > shown {
+            nodes.push(ui::text_toned(
+                format!("The last {shown} of {} lines.", task.lines),
+                Tone::Muted,
+            ));
+        }
+        let text = lines
+            .iter()
+            .map(|(stream, line)| {
+                if stream == "stderr" {
+                    format!("! {line}")
+                } else {
+                    line.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        nodes.push(ui::code(text, Some("log")));
+    }
     Ok(ui::stack(nodes))
 }
 
@@ -395,6 +610,9 @@ impl Extension for CuenvBuild {
     fn on_event(event: Event) -> Result<(), Error> {
         match event.kind.as_str() {
             "ci.run.updated" => on_run_updated(&event),
+            "ci.attempt.events" if event.source.starts_with(LEDGER) => {
+                stream::apply(&decode(parse_json(&event.data)?)?)
+            }
             _ => Ok(()),
         }
     }
@@ -421,19 +639,34 @@ impl Extension for CuenvBuild {
     fn render(renderer: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
         let props = props_of(&props);
         let content = match renderer.as_str() {
-            "builds" => match route_param(&ctx, "run") {
-                Some(run_id) => build_doc(&ctx, run_id)?,
-                None => builds_doc(&ctx, &props)?,
+            "builds" => match (route_param(&ctx, "run"), route_param(&ctx, "task")) {
+                (Some(run_id), Some(task)) => task_doc(&ctx, run_id, &task_name(task))?,
+                (Some(run_id), None) => build_doc(&ctx, run_id)?,
+                (None, _) => builds_doc(&ctx, &props)?,
             },
             "change" => change_doc(&ctx)?,
             other => return Err(Error::not_found(format!("renderer {other}"))),
         };
-        Ok(ui::doc_refreshing(content, &["ci.run.updated"]).to_string())
+        Ok(ui::doc_refreshing(content, &["ci.run.updated", "ci.attempt.events"]).to_string())
     }
 
     fn badges(ctx: SlotContext) -> Result<Json, Error> {
         let active = count(Outcome::Active, installed_project(&ctx).as_deref())?;
         Ok(json!({ "active": if active > 0 { json!(active) } else { Value::Null } }).to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{task_name, task_segment};
+
+    #[test]
+    fn a_task_name_survives_its_path_segment() {
+        for name in ["build", "image.push", "//projects/web:build", "100%"] {
+            let segment = task_segment(name);
+            assert!(!segment.contains('/'), "{segment}");
+            assert_eq!(task_name(&segment), name);
+        }
     }
 }
 
