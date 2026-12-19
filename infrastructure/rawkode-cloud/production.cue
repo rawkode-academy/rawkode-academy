@@ -14,6 +14,14 @@ import (
 for _, site in cloud.deployment {
 	_orders: close({})
 	let p = cloud.production
+
+	// The pinned scw client requires both defaults even on a fresh host
+	// where the request explicitly specifies the project and zone.
+	let scope = [{allowInfrastructure: ["plan", "apply", "import"]}]
+	env: {
+		SCW_DEFAULT_ORGANIZATION_ID: {value: site.organizationID, policies: scope}
+		SCW_DEFAULT_PROJECT_ID:      {value: p.project, policies: scope}
+	}
 	let hosts = render.#ApprovedSources
 	let services = lifecycle.#Services & {
 		ca:         site.clusterCA

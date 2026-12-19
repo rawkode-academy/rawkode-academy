@@ -7,6 +7,7 @@ cat >projects/rawkode.cloud/model/site.cue <<'CUE'
 package cloud
 deployment:production:{
   buy:"three-EM-A610R-NVMe-fr-par-1-monthly"
+  organizationID:"66666666-6666-6666-6666-666666666666"
   offerID:"33333333-3333-3333-3333-333333333333"
   optionID:"included"
   clusterCA:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -39,6 +40,8 @@ mkdir bin
 cat >bin/scw <<'MOCK'
 #!/usr/bin/env bash
 set -eu
+[[ $SCW_DEFAULT_ORGANIZATION_ID == 66666666-6666-6666-6666-666666666666 ]]
+[[ $SCW_DEFAULT_PROJECT_ID == 6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436 ]]
 case "$*" in
   "baremetal server list "*)
     n=${6#name=production-control-plane-0}
@@ -73,6 +76,8 @@ echo mock >"$HOME/.ssh/rawkode-rescue-known-hosts"
 echo 6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436 >"$ledger/authority"
 cat >ops/order.sh <<'MOCK'
 set -eu
+[[ $SCW_DEFAULT_ORGANIZATION_ID == 66666666-6666-6666-6666-666666666666 ]]
+[[ $SCW_DEFAULT_PROJECT_ID == 6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436 ]]
 id="00000000-0000-0000-0000-00000000000${REVIEWED_SLOT#cp0}"
 case $2 in
   allocate)

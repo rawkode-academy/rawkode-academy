@@ -153,7 +153,7 @@ func (r resource) invoke(ctx context.Context, a attributes, op string) string {
 		allow = append(allow, "TALOS_SECRETS_YAML")
 	}
 	if a["slot"] != "" || r.kind == "disks" {
-		allow = append(allow, "SCW_ACCESS_KEY", "SCW_SECRET_KEY")
+		allow = append(allow, "SCW_ACCESS_KEY", "SCW_SECRET_KEY", "SCW_DEFAULT_ORGANIZATION_ID", "SCW_DEFAULT_PROJECT_ID")
 	}
 	if op == "apply" && r.kind == "platform" {
 		allow = append(allow, "ESO_CLIENT_ID", "ESO_CLIENT_SECRET")

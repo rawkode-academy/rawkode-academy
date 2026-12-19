@@ -6,6 +6,7 @@ deployment: close({production?: #Production})
 
 #Production: {
 	buy!:                 "three-EM-A610R-NVMe-fr-par-1-monthly"
+	organizationID!:      #ID
 	offerID:              #ID
 	optionID:             #ID | "included"
 	clusterCA:            string & =~"^[0-9a-f]{64}$"

@@ -4,6 +4,7 @@ package cloud
 // This selects the complete production graph and THREE PAID monthly servers.
 deployment: production: {
     buy:                  "three-EM-A610R-NVMe-fr-par-1-monthly"
+    organizationID:       "<Scaleway organization UUID owning the project>"
     offerID:              "<approved Scaleway offer UUID>"
     optionID:             "<private-network option UUID or included>"
     clusterCA:            "<Talos OS CA DER SHA-256, lowercase hex>"

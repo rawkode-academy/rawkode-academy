@@ -15,6 +15,10 @@
   sed -n '/^package cloud$/,/^}$/p' "$OLDPWD/../../projects/rawkode.cloud/tests/production.sh" >"$lab/site"
   site=../../projects/rawkode.cloud/model/site.cue
   cp "$lab/site" "$site"
+  cue export . -e env | jq -e '
+    .SCW_DEFAULT_ORGANIZATION_ID.value=="66666666-6666-6666-6666-666666666666" and
+    .SCW_DEFAULT_PROJECT_ID.value=="6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436"
+  ' >/dev/null
   cue export . -e infrastructure | jq -e '
     .providerEnvironment=="isolated" and .state.s3.bucket=="cuenv-state" and
     (.resources|length)==25 and .resources.warpgate.dependsOn==["platform"] and
@@ -25,9 +29,9 @@
     .resources.install_cp01.configuration.server_id.cuenvOutput.name=="cp01" and
     .resources.warpgate.configuration.gateway_ip=="10.77.0.21"
   ' >/dev/null
-  for change in '/buy:/d' '/isolation:/d' '/gatewaySSHKey:/d' 's/10.77.0.21/10.77.0.11/' 's/10.77.0.22/10.77.0.21/'; do
+  for change in '/organizationID:/d' '/buy:/d' '/isolation:/d' '/gatewaySSHKey:/d' 's/10.77.0.21/10.77.0.11/' 's/10.77.0.22/10.77.0.21/'; do
     sed "$change" "$lab/site" >"$site"
-    reject cue export . -e infrastructure
+    reject cue export . -e '[infrastructure,env]'
   done
   echo 'Checked 25 production resources and explicit billing, network and gateway identity gates.'
 )
