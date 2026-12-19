@@ -74,25 +74,15 @@ jobs:
           bun install --filter id.rawkode.academy --ignore-scripts --frozen-lockfile
           cd "$identity"
           bun test
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: projects/rawkode.cloud/go.mod
-          cache-dependency-path: projects/rawkode.cloud/go.sum
-      - name: Check bootstrap, access and GitOps
+      - name: Check GitOps and Warpgate
         working-directory: projects/rawkode.cloud
         run: |
-          curl -fsSL https://github.com/siderolabs/talos/releases/download/v1.13.14/talosctl-linux-amd64 -o "$RUNNER_TEMP/talosctl"
-          echo "8efdba6ff7b39194dc146fed75fd14f0caa7699a150649b64986082f63ce9972  $RUNNER_TEMP/talosctl" | sha256sum --check
-          chmod +x "$RUNNER_TEMP/talosctl"
-          TALOSCTL_VALIDATE="$RUNNER_TEMP/talosctl" go test -mod=readonly ./...
-          go vet -mod=readonly ./...
           kubectl kustomize gitops > "$RUNNER_TEMP/cluster.yaml"
-          go build -mod=readonly -o "$RUNNER_TEMP/rkc" .
           curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 180 --retry 2 \
             https://github.com/warp-tech/warpgate/releases/download/v0.32.0/warpgate-v0.32.0-x86_64-linux -o "$RUNNER_TEMP/warpgate"
           echo "a38edbd7f4a60fb64d2924992cc575190ef918b76601997f6b6dc84e9200e257  $RUNNER_TEMP/warpgate" | sha256sum --check
           chmod +x "$RUNNER_TEMP/warpgate"
-          PATH="$RUNNER_TEMP:$PATH" bash tests/access.sh "$RUNNER_TEMP/rkc"
+          PATH="$RUNNER_TEMP:$PATH" bash warpgate/test.sh
   publish:
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
