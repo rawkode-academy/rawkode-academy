@@ -276,11 +276,6 @@ async fn main() -> Result<()> {
         None
     };
     let mirror_task = tartan::mirror::Mirrors::start(state.clone(), shutdown.clone());
-    let mirror_pull_task = tartan::mirror_pull::start(
-        state.clone(),
-        deployment.mirror_pulls.clone(),
-        shutdown.clone(),
-    );
     // Jetstream turns identity, account and signature-record events into re-checks (design
     // D10); an empty TARTAN_JETSTREAM_URL disables it, leaving the 6-hourly sweep.
     let jetstream_task = match &settings.jetstream_url {
@@ -356,7 +351,6 @@ async fn main() -> Result<()> {
     shutdown.cancel();
     owner_log.abort();
     let _ = mirror_task.await;
-    let _ = mirror_pull_task.await;
     if let Some(jetstream) = jetstream_task {
         let _ = jetstream.await;
     }

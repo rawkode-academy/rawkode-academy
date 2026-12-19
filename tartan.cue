@@ -83,11 +83,6 @@ extensions: "cuenv-build.tartan.rawkode.academy": {
 projects: extensions: "cuenv-build.tartan.rawkode.academy": build
 
 // Every branch and tag pushed to Tartan is pushed on to GitHub with a deploy key Tartan makes
-// (shown under Mirrors in the repository's settings). Not forced: while pull requests still
+// (shown under Mirrors on the repository's overview). Not forced: while pull requests still
 // merge on GitHub, a branch GitHub has moved past is reported as diverged, never overwritten.
-// Tartan's main also follows GitHub's: about every minute it fast-forwards to GitHub main, so
-// merges on GitHub reach Tartan (and its CI) without a manual "Refresh main".
-mirrors: github: {
-	url:  "git@github.com:rawkode-academy/rawkode-academy.git"
-	pull: "https://github.com/rawkode-academy/rawkode-academy.git"
-}
+mirrors: github: url: "git@github.com:rawkode-academy/rawkode-academy.git"

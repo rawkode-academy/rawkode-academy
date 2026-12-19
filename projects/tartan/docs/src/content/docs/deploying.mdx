@@ -114,14 +114,6 @@ mirrors: known_hosts: [
 
 The private keys are kept by the forge's secret store, behind the `SecretStore` trait (`crates/tartan/src/secrets.rs`). The deployment's `forge.cue` can keep them in AWS Secrets Manager, Google Cloud Secret Manager or Infisical instead, signed in with OIDC workload identity (see [Secrets](/secrets/)). Its built-in store keeps them as objects under `secrets/` in the forge's object store; set `TARTAN_SECRETS_KEY` to 32 random bytes in base64 (`openssl rand -base64 32`) to seal them with XChaCha20-Poly1305, so a copy of the bucket alone does not reveal them. Without it the forge refuses to start outside development (a public `https://` URL and no `TARTAN_DEV_IDENTITY`) unless `TARTAN_ALLOW_UNSEALED_SECRETS=1` opts in to storing them unsealed, in which case it warns when it starts. Once the key is set, a secret stored unsealed is refused, so set the key before the forge keeps any secret, or move existing ones first. Keep the key safe: sealed secrets do not open without it, and losing it means adding new deploy keys. The gateway keeps a bare copy of each mirrored repository in `$TARTAN_STATE_DIR/mirrors`; `TARTAN_MIRROR_INTERVAL_SECS` (default 600) sets how often every repository is caught up. The runtime image needs `ssh` (`openssh-client`).
 
-`mirrors: pull` makes a repository's `main` follow a public `https://` remote's, like a repository's own [`pull`](/configuration/#push-mirrors), but before that repository's configuration has reached the forge (for example while it is still only on GitHub). Keys are repository paths:
-
-```cue
-mirrors: pull: "rawkode-academy": "https://github.com/rawkode-academy/rawkode-academy.git"
-```
-
-About every minute the forge fast-forwards each such `main` when the remote is ahead, and never moves it backwards.
-
 ## Identity and sign-in
 
 People sign in with a listed OpenID provider and link their ATProto account; there is no admin token (`TARTAN_ADMIN_TOKEN` is gone, and a forge started with it set refuses to start, naming it). A forge needs these besides `TARTAN_CONFIG` and each provider's `TARTAN_OIDC_<ID>_CLIENT_SECRET`:

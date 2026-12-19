@@ -37,7 +37,6 @@ pub mod jetstream;
 mod mcp_oauth;
 mod mcp_server;
 pub mod mirror;
-pub mod mirror_pull;
 mod move_routes;
 mod notification_routes;
 pub mod oidc;
