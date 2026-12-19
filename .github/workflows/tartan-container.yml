@@ -118,6 +118,70 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  pilot:
+    # The CI runner image Tartan starts on Namespace (container/ci-pilot/Dockerfile, ci.runner_image
+    # in gitops/forge.cue). Rebuilt when its inputs change; published from main as
+    # ghcr.io/rawkode-academy/tartan/ci-pilot:latest, a public package each runner VM pulls afresh.
+    name: ci pilot image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PILOT: ghcr.io/rawkode-academy/tartan/ci-pilot
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Did its inputs change?
+        id: changed
+        env:
+          BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --quiet "$BEFORE" HEAD -- \
+            .github/workflows/tartan-container.yml \
+            cuenv.lock \
+            projects/tartan/container/ci-pilot \
+            projects/tartan/crates/tartan-attempt-bootstrap \
+            projects/tartan/Cargo.toml projects/tartan/Cargo.lock projects/tartan/rust-toolchain.toml \
+            projects/tartan/flake.nix projects/tartan/flake.lock \
+            projects/tartan/docs/package.json projects/tartan/docs/package-lock.json; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changed.outputs.build == 'true'
+        name: Drop stale Docker Hub credentials
+        run: docker logout
+      - if: steps.changed.outputs.build == 'true'
+        uses: docker/setup-buildx-action@v3
+      - if: steps.changed.outputs.build == 'true' && env.PUBLISH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: steps.changed.outputs.build == 'true'
+        name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: projects/tartan/container/ci-pilot/Dockerfile
+          platforms: linux/amd64
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          tags: |
+            ${{ env.PILOT }}:latest
+            ${{ env.PILOT }}:${{ github.sha }}
+          push: ${{ env.PUBLISH == 'true' }}
+          cache-from: type=gha,scope=tartan-ci-pilot
+          cache-to: type=gha,mode=max,scope=tartan-ci-pilot
   publish:
     name: publish image
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
