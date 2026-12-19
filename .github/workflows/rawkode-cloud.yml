@@ -6,6 +6,7 @@ on:
       - 'projects/rawkode.cloud/**'
       - 'projects/rawkode.academy/identity/src/lib/auth.ts'
       - 'projects/rawkode.academy/identity/src/lib/cloud-clients.test.ts'
+      - 'projects/rawkode.academy/identity/src/lib/access-applications*.ts'
       - 'projects/rawkode.academy/identity/migrations/0032_add_rawkode_cloud_warpgate.sql'
       - 'projects/rawkode.academy/identity/src/pages/auth/**'
       - 'projects/rawkode.academy/identity/src/lib/native-pkce*.ts'
@@ -70,6 +71,8 @@ jobs:
           mkdir -p "$root/$identity"
           cp package.json bun.lock "$root/"
           cp -r "$identity"/{package.json,migrations,src} "$root/$identity/"
+          mkdir -p "$root/projects/rawkode.cloud"
+          cp -r projects/rawkode.cloud/gitops "$root/projects/rawkode.cloud/"
           cd "$root"
           bun install --filter id.rawkode.academy --ignore-scripts --frozen-lockfile
           cd "$identity"

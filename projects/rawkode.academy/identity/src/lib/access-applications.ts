@@ -68,6 +68,25 @@ export const ACCESS_APPLICATIONS: AccessApplication[] = [
 			},
 		],
 	},
+	{
+		// Kubernetes receives a role as the group "academy:<key>". The permissions
+		// are in projects/rawkode.cloud/gitops/academy.yaml.
+		clientId: "rawkode-cloud-kubectl",
+		name: "Rawkode Cloud",
+		description: "kubectl access to the Rawkode Cloud Kubernetes cluster",
+		roles: [
+			{
+				key: "admin",
+				label: "Cluster admin",
+				description: "Full control of the cluster, including Secrets.",
+			},
+			{
+				key: "observer",
+				label: "Observer",
+				description: "May view workloads and their status, but not Secrets.",
+			},
+		],
+	},
 ];
 
 export const ROLE_KEYS = Object.freeze({

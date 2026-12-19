@@ -39,14 +39,19 @@ It also saves two admin credentials in Infisical under `/projects/rawkode-cloud`
 
 ## Use kubectl
 
-Install [kubelogin](https://github.com/int128/kubelogin) as `kubectl oidc-login`, then use [kubeconfig.yaml](kubeconfig.yaml). It holds no credentials.
+Install [kubelogin](https://github.com/int128/kubelogin) as `kubectl oidc-login` (`kubelogin-oidc` in nixpkgs), then use [kubeconfig.yaml](kubeconfig.yaml). It holds no credentials.
 
 ```sh
 export KUBECONFIG="$PWD/kubeconfig.yaml"
 kubectl auth whoami
 ```
 
-An Academy admin must first give the person a role for the client `rawkode-cloud-kubectl`. Kubernetes refuses everyone else. The role arrives as the group `academy:<role>`. The only role with permissions is `observer`, which is read-only and excludes Secrets: see [gitops/academy.yaml](gitops/academy.yaml). Removing a role takes effect when the current sign-in expires, within an hour.
+An Academy admin must first give the person a role for **Rawkode Cloud**. Kubernetes refuses everyone else. The role arrives as the group `academy:<role>`, and [gitops/academy.yaml](gitops/academy.yaml) sets what each one may do:
+
+- `observer`: read-only, without Secrets
+- `admin`: full control of the cluster
+
+Removing a role takes effect when the current sign-in expires, within an hour.
 
 ## If NetBird is down
 
