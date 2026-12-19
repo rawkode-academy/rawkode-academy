@@ -364,15 +364,13 @@ impl Handler<GetCiAdmissions> for CiControl {
         ctx: Ctx<Self>,
         _action: GetCiAdmissions,
     ) -> Result<CiAdmissionsStatus> {
-        ctx.sql()
-            .transaction(
-                |tx| async move { Self::read_status(&tx).await },
-                SqliteTransactionOptions {
-                    name: Some("get_ci_admissions"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("ci_control", GetCiAdmissions::NAME, async move {
+            crate::sql::run_tx(ctx.sql(), "get_ci_admissions", |tx| async move {
+                Self::read_status(&tx).await
+            })
             .await
+        })
+        .await
     }
 }
 
@@ -382,19 +380,18 @@ impl Handler<SetCiAdmissions> for CiControl {
         ctx: Ctx<Self>,
         action: SetCiAdmissions,
     ) -> Result<CiAdmissionsStatus> {
-        if let Some(max) = action.max_concurrent
-            && max == 0
-        {
-            bail!("max_concurrent must be >= 1");
-        }
-        let source = self.source();
-        let actor = action.actor.clone();
-        let drain = !action.admissions_enabled && action.drain_cancel_inflight;
+        crate::actors::trace_actor_rpc("ci_control", SetCiAdmissions::NAME, async move {
+            if let Some(max) = action.max_concurrent
+                && max == 0
+            {
+                bail!("max_concurrent must be >= 1");
+            }
+            let source = self.source();
+            let actor = action.actor.clone();
+            let drain = !action.admissions_enabled && action.drain_cancel_inflight;
 
-        let (status, to_cancel) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
+            let (status, to_cancel) =
+                crate::sql::run_tx(ctx.sql(), "set_ci_admissions", move |tx| async move {
                     Self::ensure_row(&tx).await?;
                     let now = now_ms();
                     Self::prune_expired(&tx, now).await?;
@@ -444,62 +441,56 @@ impl Handler<SetCiAdmissions> for CiControl {
 
                     let updated = Self::read_status(&tx).await?;
                     Ok((updated, to_cancel))
-                },
-                SqliteTransactionOptions {
-                    name: Some("set_ci_admissions"),
-                    timeout: None,
-                },
-            )
-            .await?;
+                })
+                .await?;
 
-        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
 
-        if drain
-            && !to_cancel.is_empty()
-            && let Ok(client) = ctx.client()
-        {
-            for (repo_id, run_id, pool) in to_cancel {
-                match ci_ledger_handle(&client, &repo_id, pool) {
-                    Ok(handle) => {
-                        if let Err(error) = handle
-                            .send(CancelCiRun {
-                                run_id: run_id.clone(),
-                                requested_by: action.actor.clone(),
-                                reason: Some("cancelled by forge admissions drain".to_owned()),
-                            })
-                            .await
-                        {
+            if drain
+                && !to_cancel.is_empty()
+                && let Ok(client) = ctx.client()
+            {
+                for (repo_id, run_id, pool) in to_cancel {
+                    match ci_ledger_handle(&client, &repo_id, pool) {
+                        Ok(handle) => {
+                            if let Err(error) = handle
+                                .send(CancelCiRun {
+                                    run_id: run_id.clone(),
+                                    requested_by: action.actor.clone(),
+                                    reason: Some("cancelled by forge admissions drain".to_owned()),
+                                })
+                                .await
+                            {
+                                tracing::warn!(
+                                    %repo_id,
+                                    %run_id,
+                                    %error,
+                                    "failed to signal inflight CI run cancellation during drain"
+                                );
+                            }
+                        }
+                        Err(error) => {
                             tracing::warn!(
                                 %repo_id,
                                 %run_id,
                                 %error,
-                                "failed to signal inflight CI run cancellation during drain"
+                                "could not open ci_ledger handle during drain"
                             );
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            %repo_id,
-                            %run_id,
-                            %error,
-                            "could not open ci_ledger handle during drain"
-                        );
-                    }
                 }
             }
-        }
 
-        // Re-read status in case drain cancellations already released slots.
-        ctx.sql()
-            .transaction(
+            // Re-read status in case drain cancellations already released slots.
+            crate::sql::run_tx(
+                ctx.sql(),
+                "get_ci_admissions_after_drain",
                 |tx| async move { Self::read_status(&tx).await },
-                SqliteTransactionOptions {
-                    name: Some("get_ci_admissions_after_drain"),
-                    timeout: None,
-                },
             )
             .await
             .or(Ok(status))
+        })
+        .await
     }
 }
 
@@ -509,113 +500,108 @@ impl Handler<AcquireCiSlot> for CiControl {
         ctx: Ctx<Self>,
         action: AcquireCiSlot,
     ) -> Result<SlotAcquireResult> {
-        let ttl = action.lease_ttl_ms.max(1_000);
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    Self::ensure_row(&tx).await?;
-                    let now = now_ms();
-                    Self::prune_expired(&tx, now).await?;
-                    let status = Self::read_status(&tx).await?;
-                    if !status.admissions_enabled {
-                        return Ok(SlotAcquireResult::AdmissionsDisabled);
-                    }
-                    let expires_at_ms = now.saturating_add(ttl);
+        crate::actors::trace_actor_rpc("ci_control", AcquireCiSlot::NAME, async move {
+            let ttl = action.lease_ttl_ms.max(1_000);
+            crate::sql::run_tx(ctx.sql(), "acquire_ci_slot", move |tx| async move {
+                Self::ensure_row(&tx).await?;
+                let now = now_ms();
+                Self::prune_expired(&tx, now).await?;
+                let status = Self::read_status(&tx).await?;
+                if !status.admissions_enabled {
+                    return Ok(SlotAcquireResult::AdmissionsDisabled);
+                }
+                let expires_at_ms = now.saturating_add(ttl);
 
-                    // Idempotent renewal if this attempt already holds the same lease_token.
-                    let existing = tx
-                        .execute(
-                            "SELECT lease_token FROM ci_lease_slots WHERE attempt_id = ?",
-                            Some(vec![param_text(action.attempt_id.as_str())]),
-                        )
-                        .await?;
-                    if let Some(row) = existing.rows.first() {
-                        let existing_token = text(row, 0)?;
-                        if existing_token == action.lease_token {
-                            tx.execute(
-                                "UPDATE ci_lease_slots SET expires_at_ms = ? WHERE lease_token = ?",
-                                Some(vec![
-                                    param_integer(expires_at_ms),
-                                    param_text(existing_token),
-                                ]),
-                            )
-                            .await?;
-                            return Ok(SlotAcquireResult::Acquired { expires_at_ms });
-                        }
-                        return Ok(SlotAcquireResult::CapacityFull {
-                            active: status.active_slots,
-                            max_concurrent: status.max_concurrent,
-                        });
-                    }
-
-                    if status.active_slots >= status.max_concurrent {
-                        return Ok(SlotAcquireResult::CapacityFull {
-                            active: status.active_slots,
-                            max_concurrent: status.max_concurrent,
-                        });
-                    }
-
-                    tx.execute(
-                        "INSERT INTO ci_lease_slots
-                         (lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms, pool)
-                         VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        Some(vec![
-                            param_text(action.lease_token),
-                            param_text(action.repo_id),
-                            param_text(action.run_id),
-                            param_text(action.attempt_id),
-                            param_integer(now),
-                            param_integer(expires_at_ms),
-                            param_optional_text(action.pool),
-                        ]),
+                // Idempotent renewal if this attempt already holds the same lease_token.
+                let existing = tx
+                    .execute(
+                        "SELECT lease_token FROM ci_lease_slots WHERE attempt_id = ?",
+                        Some(vec![param_text(action.attempt_id.as_str())]),
                     )
                     .await?;
-                    Ok(SlotAcquireResult::Acquired { expires_at_ms })
-                },
-                SqliteTransactionOptions {
-                    name: Some("acquire_ci_slot"),
-                    timeout: None,
-                },
-            )
+                if let Some(row) = existing.rows.first() {
+                    let existing_token = text(row, 0)?;
+                    if existing_token == action.lease_token {
+                        tx.execute(
+                            "UPDATE ci_lease_slots SET expires_at_ms = ? WHERE lease_token = ?",
+                            Some(vec![
+                                param_integer(expires_at_ms),
+                                param_text(existing_token),
+                            ]),
+                        )
+                        .await?;
+                        return Ok(SlotAcquireResult::Acquired { expires_at_ms });
+                    }
+                    return Ok(SlotAcquireResult::CapacityFull {
+                        active: status.active_slots,
+                        max_concurrent: status.max_concurrent,
+                    });
+                }
+
+                if status.active_slots >= status.max_concurrent {
+                    return Ok(SlotAcquireResult::CapacityFull {
+                        active: status.active_slots,
+                        max_concurrent: status.max_concurrent,
+                    });
+                }
+
+                tx.execute(
+                    "INSERT INTO ci_lease_slots
+                     (lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms, pool)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    Some(vec![
+                        param_text(action.lease_token),
+                        param_text(action.repo_id),
+                        param_text(action.run_id),
+                        param_text(action.attempt_id),
+                        param_integer(now),
+                        param_integer(expires_at_ms),
+                        param_optional_text(action.pool),
+                    ]),
+                )
+                .await?;
+                Ok(SlotAcquireResult::Acquired { expires_at_ms })
+            })
             .await
+        })
+        .await
     }
 }
 
 impl Handler<RenewCiSlot> for CiControl {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RenewCiSlot) -> Result<bool> {
-        let ttl = action.lease_ttl_ms.max(1_000);
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let now = now_ms();
-                    Self::prune_expired(&tx, now).await?;
-                    let expires = now.saturating_add(ttl);
-                    let updated = tx
-                        .execute(
-                            "UPDATE ci_lease_slots SET expires_at_ms = ? WHERE lease_token = ?",
-                            Some(vec![param_integer(expires), param_text(action.lease_token)]),
-                        )
-                        .await?;
-                    Ok(updated.changes == 1)
-                },
-                SqliteTransactionOptions {
-                    name: Some("renew_ci_slot"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("ci_control", RenewCiSlot::NAME, async move {
+            let ttl = action.lease_ttl_ms.max(1_000);
+            crate::sql::run_tx(ctx.sql(), "renew_ci_slot", move |tx| async move {
+                let now = now_ms();
+                Self::prune_expired(&tx, now).await?;
+                let expires = now.saturating_add(ttl);
+                let updated = tx
+                    .execute(
+                        "UPDATE ci_lease_slots SET expires_at_ms = ? WHERE lease_token = ?",
+                        Some(vec![param_integer(expires), param_text(action.lease_token)]),
+                    )
+                    .await?;
+                Ok(updated.changes == 1)
+            })
             .await
+        })
+        .await
     }
 }
 
 impl Handler<ReleaseCiSlot> for CiControl {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReleaseCiSlot) -> Result<()> {
-        ctx.sql()
-            .execute(
-                "DELETE FROM ci_lease_slots WHERE lease_token = ?",
-                Some(vec![param_text(action.lease_token)]),
-            )
-            .await?;
-        Ok(())
+        crate::actors::trace_actor_rpc("ci_control", ReleaseCiSlot::NAME, async move {
+            ctx.sql()
+                .execute(
+                    "DELETE FROM ci_lease_slots WHERE lease_token = ?",
+                    Some(vec![param_text(action.lease_token)]),
+                )
+                .await?;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -625,37 +611,33 @@ impl Handler<ListCiSlots> for CiControl {
         ctx: Ctx<Self>,
         _action: ListCiSlots,
     ) -> Result<Vec<CiLeaseSlot>> {
-        ctx.sql()
-            .transaction(
-                |tx| async move {
-                    Self::prune_expired(&tx, now_ms()).await?;
-                    let rows = tx
-                        .execute(
-                            "SELECT lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms, pool
-                             FROM ci_lease_slots ORDER BY acquired_at_ms ASC",
-                            None,
-                        )
-                        .await?;
-                    let mut out = Vec::with_capacity(rows.rows.len());
-                    for row in &rows.rows {
-                        out.push(CiLeaseSlot {
-                            lease_token: text(row, 0)?,
-                            repo_id: text(row, 1)?,
-                            run_id: text(row, 2)?,
-                            attempt_id: text(row, 3)?,
-                            acquired_at_ms: integer(row, 4)?,
-                            expires_at_ms: integer(row, 5)?,
-                            pool: optional_text(row, 6)?,
-                        });
-                    }
-                    Ok(out)
-                },
-                SqliteTransactionOptions {
-                    name: Some("list_ci_slots"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("ci_control", ListCiSlots::NAME, async move {
+            crate::sql::run_tx(ctx.sql(), "list_ci_slots", |tx| async move {
+                Self::prune_expired(&tx, now_ms()).await?;
+                let rows = tx
+                    .execute(
+                        "SELECT lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms, pool
+                         FROM ci_lease_slots ORDER BY acquired_at_ms ASC",
+                        None,
+                    )
+                    .await?;
+                let mut out = Vec::with_capacity(rows.rows.len());
+                for row in &rows.rows {
+                    out.push(CiLeaseSlot {
+                        lease_token: text(row, 0)?,
+                        repo_id: text(row, 1)?,
+                        run_id: text(row, 2)?,
+                        attempt_id: text(row, 3)?,
+                        acquired_at_ms: integer(row, 4)?,
+                        expires_at_ms: integer(row, 5)?,
+                        pool: optional_text(row, 6)?,
+                    });
+                }
+                Ok(out)
+            })
             .await
+        })
+        .await
     }
 }
 
@@ -665,7 +647,10 @@ impl Handler<ReadEvents> for CiControl {
         ctx: Ctx<Self>,
         action: ReadEvents,
     ) -> Result<Vec<crate::Envelope>> {
-        read(ctx.sql(), &self.source(), action.after, action.limit).await
+        crate::actors::trace_actor_rpc("ci_control", ReadEvents::NAME, async move {
+            read(ctx.sql(), &self.source(), action.after, action.limit).await
+        })
+        .await
     }
 }
 
@@ -675,18 +660,25 @@ impl Handler<ReadRecentEvents> for CiControl {
         ctx: Ctx<Self>,
         action: ReadRecentEvents,
     ) -> Result<Vec<crate::Envelope>> {
-        read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
+        crate::actors::trace_actor_rpc("ci_control", ReadRecentEvents::NAME, async move {
+            read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
+        })
+        .await
     }
 }
 
 impl Handler<Flush> for CiControl {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        crate::actors::trace_actor_rpc("ci_control", Flush::NAME, async move {
+            self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        })
+        .await
     }
 }
 
 impl Handler<Destroy> for CiControl {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
-        ctx.destroy()
+        crate::actors::trace_actor_rpc("ci_control", Destroy::NAME, async move { ctx.destroy() })
+            .await
     }
 }

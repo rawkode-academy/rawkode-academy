@@ -280,38 +280,30 @@ impl Identity {
     ) -> Result<bool> {
         let now = now_ms();
         let (did_owned, rkey_owned, cid_owned) = (did.to_owned(), rkey.to_owned(), cid.to_owned());
-        let revoked = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let updated = tx
-                        .execute(
-                            "UPDATE signature_records SET revoked_at = ?, revoked_reason = ?
-                             WHERE did = ? AND rkey = ? AND revoked_at IS NULL",
-                            Some(vec![
-                                param_integer(now),
-                                param_text(reason.as_str()),
-                                param_text(did_owned.as_str()),
-                                param_text(rkey_owned.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    if updated.changes == 0 {
-                        return Ok(false);
-                    }
-                    let data = json!({
-                        "did": did_owned, "rkey": rkey_owned, "cid": cid_owned,
-                        "reason": reason.as_str(),
-                    });
-                    append(&tx, SOURCE, "signature.revoked", data).await?;
-                    Ok(true)
-                },
-                SqliteTransactionOptions {
-                    name: Some("revoke_signature"),
-                    timeout: None,
-                },
-            )
-            .await?;
+        let revoked = crate::sql::run_tx(ctx.sql(), "revoke_signature", move |tx| async move {
+            let updated = tx
+                .execute(
+                    "UPDATE signature_records SET revoked_at = ?, revoked_reason = ?
+                     WHERE did = ? AND rkey = ? AND revoked_at IS NULL",
+                    Some(vec![
+                        param_integer(now),
+                        param_text(reason.as_str()),
+                        param_text(did_owned.as_str()),
+                        param_text(rkey_owned.as_str()),
+                    ]),
+                )
+                .await?;
+            if updated.changes == 0 {
+                return Ok(false);
+            }
+            let data = json!({
+                "did": did_owned, "rkey": rkey_owned, "cid": cid_owned,
+                "reason": reason.as_str(),
+            });
+            append(&tx, SOURCE, "signature.revoked", data).await?;
+            Ok(true)
+        })
+        .await?;
         proof_cache().drop_record(did, rkey);
         if revoked {
             tracing::info!(%did, %rkey, reason = reason.as_str(), "signature record revoked");
@@ -337,18 +329,10 @@ impl Identity {
         let limits = services.identity_limits.clone();
         let can_read = match super::accounts::account_of_did(ctx.sql(), &action.did).await? {
             Some(account) => {
-                let facts =
-                    ctx.sql()
-                        .transaction(
-                            move |tx| async move {
-                                super::accounts::credential_facts(&tx, &account).await
-                            },
-                            SqliteTransactionOptions {
-                                name: Some("withdrawer"),
-                                timeout: None,
-                            },
-                        )
-                        .await?;
+                let facts = crate::sql::run_tx(ctx.sql(), "withdrawer", move |tx| async move {
+                    super::accounts::credential_facts(&tx, &account).await
+                })
+                .await?;
                 facts.is_some_and(|facts| services.can_read(&facts.references))
             }
             None => false,
@@ -356,117 +340,110 @@ impl Identity {
         let now = now_ms();
         let WithdrawSignature { did, rkey, cid } = action;
         let (did_tx, rkey_tx) = (did.clone(), rkey.clone());
-        let (outcome, recorded) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let (did, rkey) = (did_tx, rkey_tx);
-                    let existing = tx
-                        .execute(
-                            "SELECT revoked_at, pre_withdrawn FROM signature_records
-                             WHERE did = ? AND rkey = ?",
-                            Some(vec![param_text(did.as_str()), param_text(rkey.as_str())]),
-                        )
-                        .await?;
-                    let event = json!({
-                        "did": did, "rkey": rkey, "cid": cid,
-                        "reason": RevokedReason::Withdrawn.as_str(),
-                    });
-                    if let Some(row) = existing.rows.first() {
-                        let outcome = if integer(row, 1)? == 1 {
-                            Withdrawn::PreWithdrawn
-                        } else {
-                            Withdrawn::Tracked
-                        };
-                        if optional_integer(row, 0)?.is_some() {
-                            return Ok((outcome, false));
-                        }
-                        // A tracked record is always revoked: no cap, no rate limit.
-                        tx.execute(
-                            "UPDATE signature_records SET revoked_at = ?, revoked_reason = ?
-                             WHERE did = ? AND rkey = ?",
-                            Some(vec![
-                                param_integer(now),
-                                param_text(RevokedReason::Withdrawn.as_str()),
-                                param_text(did.as_str()),
-                                param_text(rkey.as_str()),
-                            ]),
-                        )
-                        .await?;
-                        append(&tx, SOURCE, "signature.revoked", event).await?;
-                        return Ok((outcome, true));
-                    }
-
-                    let mine = count(
-                        &tx,
-                        "SELECT COUNT(*) FROM signature_records WHERE pre_withdrawn = 1 AND did = ?",
-                        Some(vec![param_text(did.as_str())]),
+        let (outcome, recorded) =
+            crate::sql::run_tx(ctx.sql(), "withdraw_signature", move |tx| async move {
+                let (did, rkey) = (did_tx, rkey_tx);
+                let existing = tx
+                    .execute(
+                        "SELECT revoked_at, pre_withdrawn FROM signature_records
+                         WHERE did = ? AND rkey = ?",
+                        Some(vec![param_text(did.as_str()), param_text(rkey.as_str())]),
                     )
                     .await?;
-                    let total = count(
-                        &tx,
-                        "SELECT COUNT(*) FROM signature_records WHERE pre_withdrawn = 1",
-                        None,
-                    )
-                    .await?;
-                    // Known for some reason other than having linked itself to an account:
-                    // linking alone is what any signed-in stranger can do, and an account's
-                    // read rights are `can_read`.
-                    let known_as = tx
-                        .execute(
-                            "SELECT known_as FROM people WHERE did = ?",
-                            Some(vec![param_text(did.as_str())]),
-                        )
-                        .await?;
-                    let known = match known_as.rows.first() {
-                        Some(row) => serde_json::from_str::<Vec<String>>(&text(row, 0)?)
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|reason| reason != KnownAs::Linked.as_str()),
-                        None => false,
-                    };
-                    let as_u64 = |n: i64| u64::try_from(n).unwrap_or(u64::MAX);
-                    let capped = if as_u64(mine) >= limits.pre_withdrawn_per_did {
-                        Some(format!(
-                            "this account has withdrawn {} records the forge does not track, the most it may",
-                            limits.pre_withdrawn_per_did
-                        ))
-                    } else if as_u64(total) >= limits.pre_withdrawn {
-                        Some("the forge holds as many withdrawn untracked records as it may".to_owned())
-                    } else if !can_read && !known && as_u64(total) >= limits.pre_withdrawn_for_strangers
-                    {
-                        Some(
-                            "the forge's room for withdrawals by accounts it does not know is used up"
-                                .to_owned(),
-                        )
+                let event = json!({
+                    "did": did, "rkey": rkey, "cid": cid,
+                    "reason": RevokedReason::Withdrawn.as_str(),
+                });
+                if let Some(row) = existing.rows.first() {
+                    let outcome = if integer(row, 1)? == 1 {
+                        Withdrawn::PreWithdrawn
                     } else {
-                        None
+                        Withdrawn::Tracked
                     };
-                    if let Some(message) = capped {
-                        return Ok((Withdrawn::Capped { message }, false));
+                    if optional_integer(row, 0)?.is_some() {
+                        return Ok((outcome, false));
                     }
+                    // A tracked record is always revoked: no cap, no rate limit.
                     tx.execute(
-                        "INSERT INTO signature_records
-                         (did, rkey, cid, rev, first_proved_at, revoked_at, revoked_reason, pre_withdrawn)
-                         VALUES (?, ?, ?, '', ?, ?, ?, 1)",
+                        "UPDATE signature_records SET revoked_at = ?, revoked_reason = ?
+                         WHERE did = ? AND rkey = ?",
                         Some(vec![
-                            param_text(did.as_str()),
-                            param_text(rkey.as_str()),
-                            param_text(cid.as_str()),
-                            param_integer(now),
                             param_integer(now),
                             param_text(RevokedReason::Withdrawn.as_str()),
+                            param_text(did.as_str()),
+                            param_text(rkey.as_str()),
                         ]),
                     )
                     .await?;
                     append(&tx, SOURCE, "signature.revoked", event).await?;
-                    Ok((Withdrawn::PreWithdrawn, true))
-                },
-                SqliteTransactionOptions {
-                    name: Some("withdraw_signature"),
-                    timeout: None,
-                },
-            )
+                    return Ok((outcome, true));
+                }
+
+                let mine = count(
+                    &tx,
+                    "SELECT COUNT(*) FROM signature_records WHERE pre_withdrawn = 1 AND did = ?",
+                    Some(vec![param_text(did.as_str())]),
+                )
+                .await?;
+                let total = count(
+                    &tx,
+                    "SELECT COUNT(*) FROM signature_records WHERE pre_withdrawn = 1",
+                    None,
+                )
+                .await?;
+                // Known for some reason other than having linked itself to an account:
+                // linking alone is what any signed-in stranger can do, and an account's
+                // read rights are `can_read`.
+                let known_as = tx
+                    .execute(
+                        "SELECT known_as FROM people WHERE did = ?",
+                        Some(vec![param_text(did.as_str())]),
+                    )
+                    .await?;
+                let known = match known_as.rows.first() {
+                    Some(row) => serde_json::from_str::<Vec<String>>(&text(row, 0)?)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|reason| reason != KnownAs::Linked.as_str()),
+                    None => false,
+                };
+                let as_u64 = |n: i64| u64::try_from(n).unwrap_or(u64::MAX);
+                let capped = if as_u64(mine) >= limits.pre_withdrawn_per_did {
+                    Some(format!(
+                        "this account has withdrawn {} records the forge does not track, the most it may",
+                        limits.pre_withdrawn_per_did
+                    ))
+                } else if as_u64(total) >= limits.pre_withdrawn {
+                    Some("the forge holds as many withdrawn untracked records as it may".to_owned())
+                } else if !can_read && !known && as_u64(total) >= limits.pre_withdrawn_for_strangers
+                {
+                    Some(
+                        "the forge's room for withdrawals by accounts it does not know is used up"
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+                if let Some(message) = capped {
+                    return Ok((Withdrawn::Capped { message }, false));
+                }
+                tx.execute(
+                    "INSERT INTO signature_records
+                     (did, rkey, cid, rev, first_proved_at, revoked_at, revoked_reason, pre_withdrawn)
+                     VALUES (?, ?, ?, '', ?, ?, ?, 1)",
+                    Some(vec![
+                        param_text(did.as_str()),
+                        param_text(rkey.as_str()),
+                        param_text(cid.as_str()),
+                        param_integer(now),
+                        param_integer(now),
+                        param_text(RevokedReason::Withdrawn.as_str()),
+                    ]),
+                )
+                .await?;
+                append(&tx, SOURCE, "signature.revoked", event).await?;
+                Ok((Withdrawn::PreWithdrawn, true))
+            })
             .await?;
         proof_cache().drop_record(&did, &rkey);
         if recorded {
@@ -479,39 +456,39 @@ impl Identity {
 
 impl Handler<RecordSignature> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordSignature) -> Result<bool> {
-        parse_did(&action.did)?;
-        anyhow::ensure!(
-            Tid::parse(&action.rkey).is_ok(),
-            "the record key {:?} is not a TID",
-            action.rkey
-        );
-        anyhow::ensure!(
-            action.cid.len() <= MAX_CID_CHARS && cid::Cid::try_from(action.cid.as_str()).is_ok(),
-            "the record CID {:?} is not a valid CID",
-            action.cid
-        );
-        anyhow::ensure!(
-            Tid::parse(&action.rev).is_ok(),
-            "the repository revision {:?} is not a TID",
-            action.rev
-        );
-        let now = now_ms();
-        let RecordSignature {
-            did,
-            rkey,
-            cid,
-            rev,
-        } = action;
-        let did_tx = did.clone();
-        let inserted = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
+        crate::actors::trace_actor_rpc("identity", RecordSignature::NAME, async move {
+            parse_did(&action.did)?;
+            anyhow::ensure!(
+                Tid::parse(&action.rkey).is_ok(),
+                "the record key {:?} is not a TID",
+                action.rkey
+            );
+            anyhow::ensure!(
+                action.cid.len() <= MAX_CID_CHARS
+                    && cid::Cid::try_from(action.cid.as_str()).is_ok(),
+                "the record CID {:?} is not a valid CID",
+                action.cid
+            );
+            anyhow::ensure!(
+                Tid::parse(&action.rev).is_ok(),
+                "the repository revision {:?} is not a TID",
+                action.rev
+            );
+            let now = now_ms();
+            let RecordSignature {
+                did,
+                rkey,
+                cid,
+                rev,
+            } = action;
+            let did_tx = did.clone();
+            let inserted =
+                crate::sql::run_tx(ctx.sql(), "record_signature", move |tx| async move {
                     // An existing row, revoked or not, is left exactly as it is.
                     let inserted = tx
                         .execute(
                             "INSERT OR IGNORE INTO signature_records
-                             (did, rkey, cid, rev, first_proved_at) VALUES (?, ?, ?, ?, ?)",
+                         (did, rkey, cid, rev, first_proved_at) VALUES (?, ?, ?, ?, ?)",
                             Some(vec![
                                 param_text(did_tx.as_str()),
                                 param_text(rkey.as_str()),
@@ -524,33 +501,33 @@ impl Handler<RecordSignature> for Identity {
                         .changes
                         > 0;
                     Ok(inserted)
-                },
-                SqliteTransactionOptions {
-                    name: Some("record_signature"),
-                    timeout: None,
-                },
-            )
-            .await?;
-        let (known, never_checked) = self.know(&ctx, &did, KnownAs::Signer).await?;
-        ctx.sql()
-            .execute(
-                "UPDATE people SET last_signed_at = ? WHERE did = ?",
-                Some(vec![param_integer(now), param_text(did.as_str())]),
-            )
-            .await?;
-        if known && never_checked {
-            let background = ctx.clone();
-            ctx.wait_until(async move {
-                self.refresh_quietly(background, did).await;
-            });
-        }
-        Ok(inserted)
+                })
+                .await?;
+            let (known, never_checked) = self.know(&ctx, &did, KnownAs::Signer).await?;
+            ctx.sql()
+                .execute(
+                    "UPDATE people SET last_signed_at = ? WHERE did = ?",
+                    Some(vec![param_integer(now), param_text(did.as_str())]),
+                )
+                .await?;
+            if known && never_checked {
+                let background = ctx.clone();
+                ctx.wait_until(async move {
+                    self.refresh_quietly(background, did).await;
+                });
+            }
+            Ok(inserted)
+        })
+        .await
     }
 }
 
 impl Handler<ReproveSignature> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReproveSignature) -> Result<Reproved> {
-        self.reprove(&ctx, &action.did, &action.rkey).await
+        crate::actors::trace_actor_rpc("identity", ReproveSignature::NAME, async move {
+            self.reprove(&ctx, &action.did, &action.rkey).await
+        })
+        .await
     }
 }
 
@@ -560,7 +537,10 @@ impl Handler<WithdrawSignature> for Identity {
         ctx: Ctx<Self>,
         action: WithdrawSignature,
     ) -> Result<Withdrawn> {
-        self.withdraw(&ctx, action).await
+        crate::actors::trace_actor_rpc("identity", WithdrawSignature::NAME, async move {
+            self.withdraw(&ctx, action).await
+        })
+        .await
     }
 }
 
@@ -570,90 +550,93 @@ impl Handler<SignerStanding> for Identity {
         ctx: Ctx<Self>,
         action: SignerStanding,
     ) -> Result<Vec<Standing>> {
-        anyhow::ensure!(
-            action.pairs.len() <= MAX_STANDING_PAIRS,
-            "at most {MAX_STANDING_PAIRS} pairs per call"
-        );
-        if action.pairs.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Batch-fetch person statuses by unique DID.
-        let mut unique_dids: Vec<&str> = Vec::with_capacity(action.pairs.len());
-        let mut seen_dids = HashSet::with_capacity(action.pairs.len());
-        let mut unique_pairs: Vec<(&str, &str)> = Vec::with_capacity(action.pairs.len());
-        let mut seen_pairs = HashSet::with_capacity(action.pairs.len());
-        for pair in &action.pairs {
-            if seen_dids.insert(pair.did.as_str()) {
-                unique_dids.push(pair.did.as_str());
+        crate::actors::trace_actor_rpc("identity", SignerStanding::NAME, async move {
+            anyhow::ensure!(
+                action.pairs.len() <= MAX_STANDING_PAIRS,
+                "at most {MAX_STANDING_PAIRS} pairs per call"
+            );
+            if action.pairs.is_empty() {
+                return Ok(Vec::new());
             }
-            if seen_pairs.insert((pair.did.as_str(), pair.rkey.as_str())) {
-                unique_pairs.push((pair.did.as_str(), pair.rkey.as_str()));
+            // Batch-fetch person statuses by unique DID.
+            let mut unique_dids: Vec<&str> = Vec::with_capacity(action.pairs.len());
+            let mut seen_dids = HashSet::with_capacity(action.pairs.len());
+            let mut unique_pairs: Vec<(&str, &str)> = Vec::with_capacity(action.pairs.len());
+            let mut seen_pairs = HashSet::with_capacity(action.pairs.len());
+            for pair in &action.pairs {
+                if seen_dids.insert(pair.did.as_str()) {
+                    unique_dids.push(pair.did.as_str());
+                }
+                if seen_pairs.insert((pair.did.as_str(), pair.rkey.as_str())) {
+                    unique_pairs.push((pair.did.as_str(), pair.rkey.as_str()));
+                }
             }
-        }
-        let mut statuses: HashMap<String, String> = HashMap::with_capacity(unique_dids.len());
-        for chunk in unique_dids.chunks(SQL_VAR_CHUNK) {
-            let marks = placeholders(chunk.len());
-            let params: Vec<_> = chunk.iter().map(|did| param_text(*did)).collect();
-            let rows = ctx
-                .sql()
-                .query(
-                    &format!("SELECT did, status FROM people WHERE did IN ({marks})"),
-                    Some(params),
-                )
-                .await?;
-            for row in &rows.rows {
-                statuses.insert(text(row, 0)?, text(row, 1)?);
+            let mut statuses: HashMap<String, String> = HashMap::with_capacity(unique_dids.len());
+            for chunk in unique_dids.chunks(SQL_VAR_CHUNK) {
+                let marks = placeholders(chunk.len());
+                let params: Vec<_> = chunk.iter().map(|did| param_text(*did)).collect();
+                let rows = ctx
+                    .sql()
+                    .query(
+                        &format!("SELECT did, status FROM people WHERE did IN ({marks})"),
+                        Some(params),
+                    )
+                    .await?;
+                for row in &rows.rows {
+                    statuses.insert(text(row, 0)?, text(row, 1)?);
+                }
             }
-        }
-        // Batch-fetch signature revocation rows by unique (did, rkey) pairs.
-        let mut records: HashMap<(String, String), (Option<i64>, Option<String>)> =
-            HashMap::with_capacity(unique_pairs.len());
-        let pair_chunk_size = (SQL_VAR_CHUNK / 2).max(1);
-        for chunk in unique_pairs.chunks(pair_chunk_size) {
-            let tuple_marks = (0..chunk.len())
-                .map(|_| "(?, ?)")
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut params = Vec::with_capacity(chunk.len() * 2);
-            for (did, rkey) in chunk {
-                params.push(param_text(*did));
-                params.push(param_text(*rkey));
+            // Batch-fetch signature revocation rows by unique (did, rkey) pairs.
+            let mut records: HashMap<(String, String), (Option<i64>, Option<String>)> =
+                HashMap::with_capacity(unique_pairs.len());
+            let pair_chunk_size = (SQL_VAR_CHUNK / 2).max(1);
+            for chunk in unique_pairs.chunks(pair_chunk_size) {
+                let tuple_marks = (0..chunk.len())
+                    .map(|_| "(?, ?)")
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut params = Vec::with_capacity(chunk.len() * 2);
+                for (did, rkey) in chunk {
+                    params.push(param_text(*did));
+                    params.push(param_text(*rkey));
+                }
+                let rows = ctx
+                    .sql()
+                    .query(
+                        &format!(
+                            "SELECT did, rkey, revoked_at, revoked_reason FROM signature_records
+                             WHERE (did, rkey) IN (VALUES {tuple_marks})"
+                        ),
+                        Some(params),
+                    )
+                    .await?;
+                for row in &rows.rows {
+                    records.insert(
+                        (text(row, 0)?, text(row, 1)?),
+                        (optional_integer(row, 2)?, optional_text(row, 3)?),
+                    );
+                }
             }
-            let rows = ctx
-                .sql()
-                .query(
-                    &format!(
-                        "SELECT did, rkey, revoked_at, revoked_reason FROM signature_records
-                         WHERE (did, rkey) IN (VALUES {tuple_marks})"
-                    ),
-                    Some(params),
-                )
-                .await?;
-            for row in &rows.rows {
-                records.insert(
-                    (text(row, 0)?, text(row, 1)?),
-                    (optional_integer(row, 2)?, optional_text(row, 3)?),
-                );
+            let mut standing = Vec::with_capacity(action.pairs.len());
+            for pair in &action.pairs {
+                let (revoked_at, revoked_reason) = records
+                    .get(&(pair.did.clone(), pair.rkey.clone()))
+                    .cloned()
+                    .unwrap_or((None, None));
+                let status = statuses
+                    .get(&pair.did)
+                    .cloned()
+                    .unwrap_or_else(|| "active".to_owned());
+                standing.push(Standing {
+                    revoked_at,
+                    revoked_reason: revoked_reason.as_deref().and_then(RevokedReason::parse),
+                    inactive: status_is_inactive(&status),
+                    status,
+                });
             }
-        }
-        let mut standing = Vec::with_capacity(action.pairs.len());
-        for pair in &action.pairs {
-            let (revoked_at, revoked_reason) = records
-                .get(&(pair.did.clone(), pair.rkey.clone()))
-                .cloned()
-                .unwrap_or((None, None));
-            let status = statuses
-                .get(&pair.did)
-                .cloned()
-                .unwrap_or_else(|| "active".to_owned());
-            standing.push(Standing {
-                revoked_at,
-                revoked_reason: revoked_reason.as_deref().and_then(RevokedReason::parse),
-                inactive: status_is_inactive(&status),
-                status,
-            });
-        }
-        Ok(standing)
+            Ok(standing)
+        })
+        .await
     }
 }
 
@@ -663,35 +646,38 @@ impl Handler<SignatureRecordQuery> for Identity {
         ctx: Ctx<Self>,
         action: SignatureRecordQuery,
     ) -> Result<Option<SignatureRecordInfo>> {
-        let result = ctx
-            .sql()
-            .query(
-                "SELECT cid, rev, first_proved_at, revoked_at, revoked_reason, pre_withdrawn
-                 FROM signature_records WHERE did = ? AND rkey = ?",
-                Some(vec![
-                    param_text(action.did.as_str()),
-                    param_text(action.rkey.as_str()),
-                ]),
-            )
-            .await?;
-        result
-            .rows
-            .first()
-            .map(|row| {
-                Ok(SignatureRecordInfo {
-                    did: action.did.clone(),
-                    rkey: action.rkey.clone(),
-                    cid: text(row, 0)?,
-                    rev: text(row, 1)?,
-                    first_proved_at: integer(row, 2)?,
-                    revoked_at: optional_integer(row, 3)?,
-                    revoked_reason: optional_text(row, 4)?
-                        .as_deref()
-                        .and_then(RevokedReason::parse),
-                    pre_withdrawn: integer(row, 5)? == 1,
+        crate::actors::trace_actor_rpc("identity", SignatureRecordQuery::NAME, async move {
+            let result = ctx
+                .sql()
+                .query(
+                    "SELECT cid, rev, first_proved_at, revoked_at, revoked_reason, pre_withdrawn
+                     FROM signature_records WHERE did = ? AND rkey = ?",
+                    Some(vec![
+                        param_text(action.did.as_str()),
+                        param_text(action.rkey.as_str()),
+                    ]),
+                )
+                .await?;
+            result
+                .rows
+                .first()
+                .map(|row| {
+                    Ok(SignatureRecordInfo {
+                        did: action.did.clone(),
+                        rkey: action.rkey.clone(),
+                        cid: text(row, 0)?,
+                        rev: text(row, 1)?,
+                        first_proved_at: integer(row, 2)?,
+                        revoked_at: optional_integer(row, 3)?,
+                        revoked_reason: optional_text(row, 4)?
+                            .as_deref()
+                            .and_then(RevokedReason::parse),
+                        pre_withdrawn: integer(row, 5)? == 1,
+                    })
                 })
-            })
-            .transpose()
+                .transpose()
+        })
+        .await
     }
 }
 
@@ -701,29 +687,35 @@ impl Handler<GetJetstreamCursor> for Identity {
         ctx: Ctx<Self>,
         _action: GetJetstreamCursor,
     ) -> Result<Option<i64>> {
-        let result = ctx
-            .sql()
-            .query("SELECT cursor_us FROM jetstream WHERE id = 1", None)
-            .await?;
-        Ok(result
-            .rows
-            .first()
-            .map(|row| optional_integer(row, 0))
-            .transpose()?
-            .flatten())
+        crate::actors::trace_actor_rpc("identity", GetJetstreamCursor::NAME, async move {
+            let result = ctx
+                .sql()
+                .query("SELECT cursor_us FROM jetstream WHERE id = 1", None)
+                .await?;
+            Ok(result
+                .rows
+                .first()
+                .map(|row| optional_integer(row, 0))
+                .transpose()?
+                .flatten())
+        })
+        .await
     }
 }
 
 impl Handler<SetJetstreamCursor> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SetJetstreamCursor) -> Result<()> {
-        // Bookkeeping: no event (design D3, *Housekeeping*).
-        ctx.sql()
-            .execute(
-                "INSERT INTO jetstream (id, cursor_us) VALUES (1, ?)
-                 ON CONFLICT (id) DO UPDATE SET cursor_us = excluded.cursor_us",
-                Some(vec![param_integer(action.cursor_us)]),
-            )
-            .await?;
-        Ok(())
+        crate::actors::trace_actor_rpc("identity", SetJetstreamCursor::NAME, async move {
+            // Bookkeeping: no event (design D3, *Housekeeping*).
+            ctx.sql()
+                .execute(
+                    "INSERT INTO jetstream (id, cursor_us) VALUES (1, ?)
+                     ON CONFLICT (id) DO UPDATE SET cursor_us = excluded.cursor_us",
+                    Some(vec![param_integer(action.cursor_us)]),
+                )
+                .await?;
+            Ok(())
+        })
+        .await
     }
 }

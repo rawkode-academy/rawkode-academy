@@ -430,7 +430,35 @@ impl Verifier {
     }
 
     /// Design D8 steps 4 to 6 for a Tartan signature.
+    #[tracing::instrument(
+        name = "signing.verify_object",
+        skip_all,
+        fields(
+            oid = %raw.oid,
+            kind = raw.kind.as_str(),
+            did = %block.did,
+            rkey = %block.rkey,
+            verdict = tracing::field::Empty,
+        )
+    )]
     pub(crate) async fn verify(
+        &self,
+        raw: &RawObject,
+        block: SignatureBlock,
+        payload: Vec<u8>,
+        committed_at: Option<i64>,
+    ) -> Outcome {
+        let outcome = self.verify_inner(raw, block, payload, committed_at).await;
+        let verdict = match &outcome {
+            Outcome::Final(stored) => stored.status.as_str(),
+            Outcome::Failed(failure) if failure.waiting => "waiting",
+            Outcome::Failed(_) => "failed",
+        };
+        tracing::Span::current().record("verdict", verdict);
+        outcome
+    }
+
+    async fn verify_inner(
         &self,
         raw: &RawObject,
         block: SignatureBlock,
@@ -612,6 +640,11 @@ impl Verifier {
 
     /// The `getRecord` answer for `(did, rkey)`: from the reuse cache when it was fetched less
     /// than ten minutes ago from the same PDS against the same key, else fetched.
+    #[tracing::instrument(
+        name = "signing.fetch_record",
+        skip_all,
+        fields(did, rkey, host, cache_hit = tracing::field::Empty)
+    )]
     async fn fetch(
         &self,
         did: &str,
@@ -624,8 +657,10 @@ impl Verifier {
             && cached.pds == pds
             && cached.atproto_key == key.did_key()
         {
+            tracing::Span::current().record("cache_hit", true);
             return Ok(cached.car);
         }
+        tracing::Span::current().record("cache_hit", false);
         if let Some(reason) = self.failed_host(host) {
             return Err(Fetched::Unavailable(reason));
         }

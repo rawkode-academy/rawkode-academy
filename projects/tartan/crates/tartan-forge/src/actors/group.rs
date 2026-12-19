@@ -587,30 +587,23 @@ impl Group {
 
         let source = self.source();
         let event = info.clone();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let slug = event
-                        .slug()
-                        .ok_or_else(|| anyhow::anyhow!("child path {} has no slug", event.path))?;
-                    let marked = tx
-                        .execute(
-                            "UPDATE children SET ready = 1 WHERE slug = ? AND ready = 0",
-                            Some(vec![param_text(slug.as_str())]),
-                        )
-                        .await?;
-                    if marked.changes == 1 {
-                        let (kind, data) = created_event(&event);
-                        append(&tx, &source, kind, data).await?;
-                    }
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("finish_child"),
-                    timeout: None,
-                },
-            )
-            .await?;
+        crate::sql::run_tx(ctx.sql(), "finish_child", move |tx| async move {
+            let slug = event
+                .slug()
+                .ok_or_else(|| anyhow::anyhow!("child path {} has no slug", event.path))?;
+            let marked = tx
+                .execute(
+                    "UPDATE children SET ready = 1 WHERE slug = ? AND ready = 0",
+                    Some(vec![param_text(slug.as_str())]),
+                )
+                .await?;
+            if marked.changes == 1 {
+                let (kind, data) = created_event(&event);
+                append(&tx, &source, kind, data).await?;
+            }
+            Ok(())
+        })
+        .await?;
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
         Ok(())
     }
@@ -659,43 +652,39 @@ async fn record_location<A: Actor>(ctx: &Ctx<A>, entry: &GitLocation) -> Result<
 
 impl Handler<InitGroup> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: InitGroup) -> Result<()> {
-        if action.id != self.id {
-            bail!("init for group {} sent to group {}", action.id, self.id);
-        }
-        let source = self.source();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let inserted = tx
-                        .execute(
-                            "INSERT OR IGNORE INTO grp (id, parent_id, path) VALUES (?, ?, ?)",
-                            Some(vec![
-                                param_text(action.id.as_str()),
-                                param_optional_text(action.parent_id.clone()),
-                                param_text(action.path.to_string()),
-                            ]),
-                        )
-                        .await?;
-                    // The root is not created by anyone, so it records no event.
-                    if inserted.changes == 1 && action.parent_id.is_some() {
-                        let data = json!({
-                            "group_id": action.id,
-                            "parent_id": action.parent_id,
-                            "path": action.path,
-                        });
-                        append(&tx, &source, "group.ready", data).await?;
-                    }
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("init_group"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("group", InitGroup::NAME, async move {
+            if action.id != self.id {
+                bail!("init for group {} sent to group {}", action.id, self.id);
+            }
+            let source = self.source();
+            crate::sql::run_tx(ctx.sql(), "init_group", move |tx| async move {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO grp (id, parent_id, path) VALUES (?, ?, ?)",
+                        Some(vec![
+                            param_text(action.id.as_str()),
+                            param_optional_text(action.parent_id.clone()),
+                            param_text(action.path.to_string()),
+                        ]),
+                    )
+                    .await?;
+                // The root is not created by anyone, so it records no event.
+                if inserted.changes == 1 && action.parent_id.is_some() {
+                    let data = json!({
+                        "group_id": action.id,
+                        "parent_id": action.parent_id,
+                        "path": action.path,
+                    });
+                    append(&tx, &source, "group.ready", data).await?;
+                }
+                Ok(())
+            })
             .await?;
-        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        self.push_open_issues_later(&ctx);
-        Ok(())
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            self.push_open_issues_later(&ctx);
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -772,11 +761,14 @@ impl Handler<ResolveChild> for Group {
         ctx: Ctx<Self>,
         action: ResolveChild,
     ) -> Result<Option<NodeInfo>> {
-        let (_, own) = self.identity(&ctx).await?;
-        Ok(self
-            .child(&ctx, &own, &action.slug)
-            .await?
-            .and_then(|row| row.ready.then_some(row.info)))
+        crate::actors::trace_actor_rpc("group", ResolveChild::NAME, async move {
+            let (_, own) = self.identity(&ctx).await?;
+            Ok(self
+                .child(&ctx, &own, &action.slug)
+                .await?
+                .and_then(|row| row.ready.then_some(row.info)))
+        })
+        .await
     }
 }
 
@@ -786,25 +778,28 @@ impl Handler<ListChildren> for Group {
         ctx: Ctx<Self>,
         _action: ListChildren,
     ) -> Result<Vec<NodeInfo>> {
-        let (_, own) = self.identity(&ctx).await?;
-        let result = ctx
-            .sql()
-            .query(
-                "SELECT kind, id, pool, git_location, slug FROM children
-                 WHERE ready = 1 ORDER BY slug",
-                None,
-            )
-            .await?;
-        let counts = rollup::children(ctx.sql()).await?;
-        result
-            .rows
-            .iter()
-            .map(|row| {
-                let mut info = self.child_info(&own, text(row, 4)?.parse()?, row)?;
-                info.open_issues = counts.get(&info.id).copied().unwrap_or(0);
-                Ok(info)
-            })
-            .collect()
+        crate::actors::trace_actor_rpc("group", ListChildren::NAME, async move {
+            let (_, own) = self.identity(&ctx).await?;
+            let result = ctx
+                .sql()
+                .query(
+                    "SELECT kind, id, pool, git_location, slug FROM children
+                     WHERE ready = 1 ORDER BY slug",
+                    None,
+                )
+                .await?;
+            let counts = rollup::children(ctx.sql()).await?;
+            result
+                .rows
+                .iter()
+                .map(|row| {
+                    let mut info = self.child_info(&own, text(row, 4)?.parse()?, row)?;
+                    info.open_issues = counts.get(&info.id).copied().unwrap_or(0);
+                    Ok(info)
+                })
+                .collect()
+        })
+        .await
     }
 }
 
@@ -814,20 +809,26 @@ impl Handler<GroupStatusQuery> for Group {
         ctx: Ctx<Self>,
         _action: GroupStatusQuery,
     ) -> Result<GroupStatus> {
-        let (parent_id, path) = self.identity(&ctx).await?;
-        Ok(GroupStatus {
-            id: self.id.clone(),
-            parent_id,
-            path,
-            pool: ctx.inner().client_pool_name().map(str::to_owned),
-            open_issues: rollup::total(ctx.sql()).await?.count,
+        crate::actors::trace_actor_rpc("group", GroupStatusQuery::NAME, async move {
+            let (parent_id, path) = self.identity(&ctx).await?;
+            Ok(GroupStatus {
+                id: self.id.clone(),
+                parent_id,
+                path,
+                pool: ctx.inner().client_pool_name().map(str::to_owned),
+                open_issues: rollup::total(ctx.sql()).await?.count,
+            })
         })
+        .await
     }
 }
 
 impl Handler<RecordLocation> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordLocation) -> Result<()> {
-        record_location(&ctx, &action.location).await
+        crate::actors::trace_actor_rpc("group", RecordLocation::NAME, async move {
+            record_location(&ctx, &action.location).await
+        })
+        .await
     }
 }
 
@@ -837,173 +838,168 @@ impl Handler<ResolveLocation> for Group {
         ctx: Ctx<Self>,
         action: ResolveLocation,
     ) -> Result<Option<GitLocation>> {
-        let result = ctx
-            .sql()
-            .query(
-                "SELECT repo_id, pool FROM git_locations WHERE location = ?",
-                Some(vec![param_text(action.location.as_str())]),
-            )
-            .await?;
-        result
-            .rows
-            .first()
-            .map(|row| {
-                Ok(GitLocation {
-                    location: action.location.clone(),
-                    repo_id: text(row, 0)?,
-                    pool: optional_text(row, 1)?,
+        crate::actors::trace_actor_rpc("group", ResolveLocation::NAME, async move {
+            let result = ctx
+                .sql()
+                .query(
+                    "SELECT repo_id, pool FROM git_locations WHERE location = ?",
+                    Some(vec![param_text(action.location.as_str())]),
+                )
+                .await?;
+            result
+                .rows
+                .first()
+                .map(|row| {
+                    Ok(GitLocation {
+                        location: action.location.clone(),
+                        repo_id: text(row, 0)?,
+                        pool: optional_text(row, 1)?,
+                    })
                 })
-            })
-            .transpose()
+                .transpose()
+        })
+        .await
     }
 }
 
 impl Handler<Adopt> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Adopt) -> Result<Vec<GitLocation>> {
-        if action.id != self.id {
-            bail!("adopt for group {} sent to group {}", action.id, self.id);
-        }
-        let path: NodePath = action.slug.as_str().parse()?;
-        let source = self.source();
-        let (id, root_id, recorded) = (action.id.clone(), action.root_id.clone(), path.clone());
-        let legacy = table_exists(ctx.sql(), "repos").await?;
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let inserted = tx
-                        .execute(
-                            "INSERT OR IGNORE INTO grp (id, parent_id, path) VALUES (?, ?, ?)",
-                            Some(vec![
-                                param_text(id.as_str()),
-                                param_text(root_id.as_str()),
-                                param_text(recorded.to_string()),
-                            ]),
-                        )
-                        .await?;
-                    if inserted.changes == 1 {
-                        let data = json!({ "group_id": id, "parent_id": root_id, "path": recorded });
-                        append(&tx, &source, "group.ready", data).await?;
-                    }
-                    // The org's repositories keep their ids, pools and Git host locations.
-                    if legacy {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO children (slug, kind, id, pool, git_location, ready)
-                             SELECT slug, 'repo', id, pool, ? || '/' || slug, ready FROM repos",
-                            Some(vec![param_text(action.slug.as_str())]),
-                        )
-                        .await?;
-                    }
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("adopt_group"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("group", Adopt::NAME, async move {
+            if action.id != self.id {
+                bail!("adopt for group {} sent to group {}", action.id, self.id);
+            }
+            let path: NodePath = action.slug.as_str().parse()?;
+            let source = self.source();
+            let (id, root_id, recorded) = (action.id.clone(), action.root_id.clone(), path.clone());
+            let legacy = table_exists(ctx.sql(), "repos").await?;
+            crate::sql::run_tx(ctx.sql(), "adopt_group", move |tx| async move {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO grp (id, parent_id, path) VALUES (?, ?, ?)",
+                        Some(vec![
+                            param_text(id.as_str()),
+                            param_text(root_id.as_str()),
+                            param_text(recorded.to_string()),
+                        ]),
+                    )
+                    .await?;
+                if inserted.changes == 1 {
+                    let data = json!({ "group_id": id, "parent_id": root_id, "path": recorded });
+                    append(&tx, &source, "group.ready", data).await?;
+                }
+                // The org's repositories keep their ids, pools and Git host locations.
+                if legacy {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO children (slug, kind, id, pool, git_location, ready)
+                         SELECT slug, 'repo', id, pool, ? || '/' || slug, ready FROM repos",
+                        Some(vec![param_text(action.slug.as_str())]),
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
             .await?;
 
-        let result = ctx
-            .sql()
-            .query(
-                "SELECT kind, id, pool, git_location, slug, ready FROM children
-                 WHERE kind = 'repo' ORDER BY slug",
-                None,
-            )
-            .await?;
-        let client = ctx.client()?;
-        let mut locations = Vec::with_capacity(result.rows.len());
-        for row in &result.rows {
-            let info = self.child_info(&path, text(row, 4)?.parse()?, row)?;
-            let location = info.git_location.clone().ok_or_else(|| {
-                anyhow::anyhow!("repository {} has no Git host location", info.id)
-            })?;
-            if integer(row, 5)? == 0 {
-                // A pending repository is finished as a retried create would finish it.
-                self.finish_child(&ctx, Some(&action.root_id), &info)
-                    .await?;
-            } else {
-                let Some((git_owner, git_name)) = location.split_once('/') else {
-                    bail!("Git host location {location:?} is not owner/name");
-                };
-                repo_handle(&client, &info.id, info.pool.clone())?
-                    .send(AdoptRepo {
-                        id: info.id.clone(),
-                        parent_id: self.id.clone(),
-                        path: info.path.clone(),
-                        git_owner: git_owner.to_owned(),
-                        git_name: git_name.to_owned(),
-                    })
-                    .await?;
+            let result = ctx
+                .sql()
+                .query(
+                    "SELECT kind, id, pool, git_location, slug, ready FROM children
+                     WHERE kind = 'repo' ORDER BY slug",
+                    None,
+                )
+                .await?;
+            let client = ctx.client()?;
+            let mut locations = Vec::with_capacity(result.rows.len());
+            for row in &result.rows {
+                let info = self.child_info(&path, text(row, 4)?.parse()?, row)?;
+                let location = info.git_location.clone().ok_or_else(|| {
+                    anyhow::anyhow!("repository {} has no Git host location", info.id)
+                })?;
+                if integer(row, 5)? == 0 {
+                    // A pending repository is finished as a retried create would finish it.
+                    self.finish_child(&ctx, Some(&action.root_id), &info)
+                        .await?;
+                } else {
+                    let Some((git_owner, git_name)) = location.split_once('/') else {
+                        bail!("Git host location {location:?} is not owner/name");
+                    };
+                    repo_handle(&client, &info.id, info.pool.clone())?
+                        .send(AdoptRepo {
+                            id: info.id.clone(),
+                            parent_id: self.id.clone(),
+                            path: info.path.clone(),
+                            git_owner: git_owner.to_owned(),
+                            git_name: git_name.to_owned(),
+                        })
+                        .await?;
+                }
+                locations.push(GitLocation {
+                    location,
+                    repo_id: info.id,
+                    pool: info.pool,
+                });
             }
-            locations.push(GitLocation {
-                location,
-                repo_id: info.id,
-                pool: info.pool,
-            });
-        }
-        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        self.push_open_issues_later(&ctx);
-        Ok(locations)
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            self.push_open_issues_later(&ctx);
+            Ok(locations)
+        })
+        .await
     }
 }
 
 impl Handler<AdoptChild> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: AdoptChild) -> Result<()> {
-        let (parent, own) = self.identity(&ctx).await?;
-        if parent.is_some() {
-            bail!("only the root group adopts migrated groups");
-        }
-        let info = NodeInfo {
-            kind: NodeKind::Group,
-            id: action.id.clone(),
-            parent_id: self.id.clone(),
-            path: own.child(&action.slug)?,
-            pool: action.pool.clone(),
-            clone_url: None,
-            git_location: None,
-            open_issues: 0,
-        };
-        let source = self.source();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    for entry in &action.locations {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO git_locations (location, repo_id, pool)
-                             VALUES (?, ?, ?)",
-                            Some(vec![
-                                param_text(entry.location.as_str()),
-                                param_text(entry.repo_id.as_str()),
-                                param_optional_text(entry.pool.clone()),
-                            ]),
-                        )
-                        .await?;
-                    }
-                    let inserted = tx
-                        .execute(
-                            "INSERT OR IGNORE INTO children (slug, kind, id, pool, ready)
-                             VALUES (?, 'group', ?, ?, 1)",
-                            Some(vec![
-                                param_text(action.slug.as_str()),
-                                param_text(action.id.as_str()),
-                                param_optional_text(action.pool.clone()),
-                            ]),
-                        )
-                        .await?;
-                    if inserted.changes == 1 && action.announce {
-                        let (kind, data) = created_event(&info);
-                        append(&tx, &source, kind, data).await?;
-                    }
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("adopt_child"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("group", AdoptChild::NAME, async move {
+            let (parent, own) = self.identity(&ctx).await?;
+            if parent.is_some() {
+                bail!("only the root group adopts migrated groups");
+            }
+            let info = NodeInfo {
+                kind: NodeKind::Group,
+                id: action.id.clone(),
+                parent_id: self.id.clone(),
+                path: own.child(&action.slug)?,
+                pool: action.pool.clone(),
+                clone_url: None,
+                git_location: None,
+                open_issues: 0,
+            };
+            let source = self.source();
+            crate::sql::run_tx(ctx.sql(), "adopt_child", move |tx| async move {
+                for entry in &action.locations {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO git_locations (location, repo_id, pool)
+                         VALUES (?, ?, ?)",
+                        Some(vec![
+                            param_text(entry.location.as_str()),
+                            param_text(entry.repo_id.as_str()),
+                            param_optional_text(entry.pool.clone()),
+                        ]),
+                    )
+                    .await?;
+                }
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO children (slug, kind, id, pool, ready)
+                         VALUES (?, 'group', ?, ?, 1)",
+                        Some(vec![
+                            param_text(action.slug.as_str()),
+                            param_text(action.id.as_str()),
+                            param_optional_text(action.pool.clone()),
+                        ]),
+                    )
+                    .await?;
+                if inserted.changes == 1 && action.announce {
+                    let (kind, data) = created_event(&info);
+                    append(&tx, &source, kind, data).await?;
+                }
+                Ok(())
+            })
             .await?;
-        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        Ok(())
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -1053,162 +1049,175 @@ impl Handler<DeleteChild> for Group {
         ctx: Ctx<Self>,
         action: DeleteChild,
     ) -> Result<DeleteChildReply> {
-        let (parent, own) = self.identity(&ctx).await?;
-        let Some(row) = self.child(&ctx, &own, &action.slug).await? else {
-            return Ok(DeleteChildReply::NotFound);
-        };
-        let (info, ready) = (row.info, row.ready);
-        let client = ctx.client()?;
-        // What the child holds goes first, so a failure leaves it listed and a retry resumes.
-        // Use `get_typed` rather than `get_or_create_typed` so deleting a stale or already
-        // destroyed child never resurrects its actor.
-        match info.kind {
-            NodeKind::Group => {
-                let closed = crate::clients::existing_group_handle(&client, &info.id)?
-                    .send(CloseGroup {})
-                    .await?;
-                if !closed {
-                    return Ok(DeleteChildReply::NotEmpty);
-                }
-            }
-            NodeKind::Repo => {
-                crate::clients::existing_repo_handle(&client, &info.id)?
-                    .send(DeleteRepo {
-                        git_location: info.git_location.clone(),
-                    })
-                    .await?;
-                if let Some(location) = &info.git_location {
-                    let root_id = self.root_id(&ctx, parent.as_ref()).await?;
-                    if root_id == self.id {
-                        forget_location(&ctx, location).await?;
-                    } else {
-                        group_handle(&client, &root_id, None)?
-                            .send(ForgetLocation {
-                                location: location.clone(),
-                            })
-                            .await?;
-                    }
-                }
-            }
-        }
-
-        let source = self.source();
-        let event = info.clone();
-        let changed = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let slug = event
-                        .slug()
-                        .ok_or_else(|| anyhow::anyhow!("child path {} has no slug", event.path))?;
-                    let removed = tx
-                        .execute(
-                            "DELETE FROM children WHERE slug = ? AND id = ?",
-                            Some(vec![
-                                param_text(slug.as_str()),
-                                param_text(event.id.as_str()),
-                            ]),
-                        )
+        crate::actors::trace_actor_rpc("group", DeleteChild::NAME, async move {
+            let (parent, own) = self.identity(&ctx).await?;
+            let Some(row) = self.child(&ctx, &own, &action.slug).await? else {
+                return Ok(DeleteChildReply::NotFound);
+            };
+            let (info, ready) = (row.info, row.ready);
+            let client = ctx.client()?;
+            // What the child holds goes first, so a failure leaves it listed and a retry resumes.
+            // Use `get_typed` rather than `get_or_create_typed` so deleting a stale or already
+            // destroyed child never resurrects its actor.
+            match info.kind {
+                NodeKind::Group => {
+                    let closed = crate::clients::existing_group_handle(&client, &info.id)?
+                        .send(CloseGroup {})
                         .await?;
-                    if removed.changes == 1 && ready {
-                        let (kind, data) = deleted_event(&event);
-                        append(&tx, &source, kind, data).await?;
+                    if !closed {
+                        return Ok(DeleteChildReply::NotEmpty);
                     }
-                    // The child no longer counts, and a late report from it cannot count again.
-                    rollup::record_in(
-                        &tx,
-                        &[ChildCount {
-                            child: event.id.clone(),
-                            count: 0,
-                            version: rollup::FINAL_VERSION,
-                        }],
+                }
+                NodeKind::Repo => {
+                    crate::clients::existing_repo_handle(&client, &info.id)?
+                        .send(DeleteRepo {
+                            git_location: info.git_location.clone(),
+                        })
+                        .await?;
+                    if let Some(location) = &info.git_location {
+                        let root_id = self.root_id(&ctx, parent.as_ref()).await?;
+                        if root_id == self.id {
+                            forget_location(&ctx, location).await?;
+                        } else {
+                            group_handle(&client, &root_id, None)?
+                                .send(ForgetLocation {
+                                    location: location.clone(),
+                                })
+                                .await?;
+                        }
+                    }
+                }
+            }
+
+            let source = self.source();
+            let event = info.clone();
+            let changed = crate::sql::run_tx(ctx.sql(), "delete_child", move |tx| async move {
+                let slug = event
+                    .slug()
+                    .ok_or_else(|| anyhow::anyhow!("child path {} has no slug", event.path))?;
+                let removed = tx
+                    .execute(
+                        "DELETE FROM children WHERE slug = ? AND id = ?",
+                        Some(vec![
+                            param_text(slug.as_str()),
+                            param_text(event.id.as_str()),
+                        ]),
                     )
-                    .await
-                },
-                SqliteTransactionOptions {
-                    name: Some("delete_child"),
-                    timeout: None,
-                },
-            )
+                    .await?;
+                if removed.changes == 1 && ready {
+                    let (kind, data) = deleted_event(&event);
+                    append(&tx, &source, kind, data).await?;
+                }
+                // The child no longer counts, and a late report from it cannot count again.
+                rollup::record_in(
+                    &tx,
+                    &[ChildCount {
+                        child: event.id.clone(),
+                        count: 0,
+                        version: rollup::FINAL_VERSION,
+                    }],
+                )
+                .await
+            })
             .await?;
-        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        if changed {
-            self.push_open_issues_later(&ctx);
-        }
-        let options = rivetkit::client::GetOptions::default();
-        let id = [info.id.as_str()];
-        match info.kind {
-            NodeKind::Group => {
-                let handle = client.get_typed::<Group>(crate::actors::GROUP, id, options);
-                destroy_quietly(handle, "group", &info.id).await;
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            if changed {
+                self.push_open_issues_later(&ctx);
             }
-            NodeKind::Repo => {
-                let handle = client.get_typed::<crate::Repo>(crate::actors::REPO, id, options);
-                destroy_quietly(handle, "repository", &info.id).await;
+            let options = rivetkit::client::GetOptions::default();
+            let id = [info.id.as_str()];
+            match info.kind {
+                NodeKind::Group => {
+                    let handle = client.get_typed::<Group>(crate::actors::GROUP, id, options);
+                    destroy_quietly(handle, "group", &info.id).await;
+                }
+                NodeKind::Repo => {
+                    let handle = client.get_typed::<crate::Repo>(crate::actors::REPO, id, options);
+                    destroy_quietly(handle, "repository", &info.id).await;
+                }
             }
-        }
-        Ok(DeleteChildReply::Deleted(info))
+            Ok(DeleteChildReply::Deleted(info))
+        })
+        .await
     }
 }
 
 impl Handler<CloseGroup> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: CloseGroup) -> Result<bool> {
-        ctx.sql()
-            .execute(
-                "INSERT OR IGNORE INTO closed (id)
-                 SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM children)",
-                None,
-            )
-            .await?;
-        closed(&ctx).await
+        crate::actors::trace_actor_rpc("group", CloseGroup::NAME, async move {
+            ctx.sql()
+                .execute(
+                    "INSERT OR IGNORE INTO closed (id)
+                     SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM children)",
+                    None,
+                )
+                .await?;
+            closed(&ctx).await
+        })
+        .await
     }
 }
 
 impl Handler<ForgetLocation> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ForgetLocation) -> Result<()> {
-        forget_location(&ctx, &action.location).await
+        crate::actors::trace_actor_rpc("group", ForgetLocation::NAME, async move {
+            forget_location(&ctx, &action.location).await
+        })
+        .await
     }
 }
 
 impl Handler<Destroy> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
-        ctx.destroy()
+        crate::actors::trace_actor_rpc("group", Destroy::NAME, async move { ctx.destroy() }).await
     }
 }
 
 impl Handler<ReadEvents> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
-        read(ctx.sql(), &self.source(), action.after, action.limit).await
+        crate::actors::trace_actor_rpc("group", ReadEvents::NAME, async move {
+            read(ctx.sql(), &self.source(), action.after, action.limit).await
+        })
+        .await
     }
 }
 
 impl Handler<Flush> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        crate::actors::trace_actor_rpc("group", Flush::NAME, async move {
+            self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        })
+        .await
     }
 }
 
 impl Handler<ReportOpenIssues> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReportOpenIssues) -> Result<()> {
-        let changed = rollup::record(
-            ctx.sql(),
-            vec![ChildCount {
-                child: action.child,
-                count: action.count,
-                version: action.version,
-            }],
-        )
-        .await?;
-        if changed {
-            self.push_open_issues_later(&ctx);
-        }
-        Ok(())
+        crate::actors::trace_actor_rpc("group", ReportOpenIssues::NAME, async move {
+            let changed = rollup::record(
+                ctx.sql(),
+                vec![ChildCount {
+                    child: action.child,
+                    count: action.count,
+                    version: action.version,
+                }],
+            )
+            .await?;
+            if changed {
+                self.push_open_issues_later(&ctx);
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
 impl Handler<PushOpenIssues> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
-        self.push_open_issues_later(&ctx);
-        Ok(())
+        crate::actors::trace_actor_rpc("group", PushOpenIssues::NAME, async move {
+            self.push_open_issues_later(&ctx);
+            Ok(())
+        })
+        .await
     }
 }

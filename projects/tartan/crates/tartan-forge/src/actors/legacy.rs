@@ -29,42 +29,47 @@ impl Action for LegacySeed {
 }
 
 async fn seed<A: Actor>(ctx: &Ctx<A>, statements: Vec<String>) -> Result<()> {
-    ctx.sql()
-        .transaction(
-            move |tx| async move {
-                for statement in &statements {
-                    tx.execute(statement, None).await?;
-                }
-                Ok(())
-            },
-            SqliteTransactionOptions {
-                name: Some("legacy_seed"),
-                timeout: None,
-            },
-        )
-        .await
+    crate::sql::run_tx(ctx.sql(), "legacy_seed", move |tx| async move {
+        for statement in &statements {
+            tx.execute(statement, None).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 impl Handler<LegacySeed> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
-        seed(&ctx, action.statements).await
+        crate::actors::trace_actor_rpc("forge", LegacySeed::NAME, async move {
+            seed(&ctx, action.statements).await
+        })
+        .await
     }
 }
 
 impl Handler<LegacySeed> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
-        seed(&ctx, action.statements).await
+        crate::actors::trace_actor_rpc("group", LegacySeed::NAME, async move {
+            seed(&ctx, action.statements).await
+        })
+        .await
     }
 }
 
 impl Handler<LegacySeed> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
-        seed(&ctx, action.statements).await
+        crate::actors::trace_actor_rpc("repo", LegacySeed::NAME, async move {
+            seed(&ctx, action.statements).await
+        })
+        .await
     }
 }
 
 impl Handler<LegacySeed> for Subscriber {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
-        seed(&ctx, action.statements).await
+        crate::actors::trace_actor_rpc("subscriber", LegacySeed::NAME, async move {
+            seed(&ctx, action.statements).await
+        })
+        .await
     }
 }

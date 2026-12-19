@@ -123,20 +123,16 @@ pub(super) async fn live_session(
 
 impl Handler<CreateSession> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CreateSession) -> Result<NewSession> {
-        require_account(&action.account)?;
-        let device = device_text(action.kind, action.device)?;
-        let now = now_ms();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    insert_session(&tx, &action.account, action.kind, device, now).await
-                },
-                SqliteTransactionOptions {
-                    name: Some("create_session"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("identity", CreateSession::NAME, async move {
+            require_account(&action.account)?;
+            let device = device_text(action.kind, action.device)?;
+            let now = now_ms();
+            crate::sql::run_tx(ctx.sql(), "create_session", move |tx| async move {
+                insert_session(&tx, &action.account, action.kind, device, now).await
+            })
             .await
+        })
+        .await
     }
 }
 
@@ -146,29 +142,38 @@ impl Handler<Authenticate> for Identity {
         ctx: Ctx<Self>,
         action: Authenticate,
     ) -> Result<Option<Authenticated>> {
-        let Some(digest) = digest_from_hex(&action.secret_sha256) else {
-            return Ok(None);
-        };
-        let now = now_ms();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    match action.kind {
-                        CredentialKind::BrowserSession => {
-                            authenticate_session(&tx, digest, SessionKind::Browser, now).await
-                        }
-                        CredentialKind::CliSession => {
-                            authenticate_session(&tx, digest, SessionKind::Cli, now).await
-                        }
-                        CredentialKind::Token => authenticate_token(&tx, digest, now).await,
+        crate::actors::trace_actor_rpc("identity", Authenticate::NAME, async move {
+            let kind = match action.kind {
+                CredentialKind::BrowserSession => "browser_session",
+                CredentialKind::CliSession => "cli_session",
+                CredentialKind::Token => "token",
+            };
+            let Some(digest) = digest_from_hex(&action.secret_sha256) else {
+                tartan_telemetry::metrics().record_identity_auth(kind, "denied");
+                return Ok(None);
+            };
+            let now = now_ms();
+            let result = crate::sql::run_tx(ctx.sql(), "authenticate", move |tx| async move {
+                match action.kind {
+                    CredentialKind::BrowserSession => {
+                        authenticate_session(&tx, digest, SessionKind::Browser, now).await
                     }
-                },
-                SqliteTransactionOptions {
-                    name: Some("authenticate"),
-                    timeout: None,
-                },
-            )
-            .await
+                    CredentialKind::CliSession => {
+                        authenticate_session(&tx, digest, SessionKind::Cli, now).await
+                    }
+                    CredentialKind::Token => authenticate_token(&tx, digest, now).await,
+                }
+            })
+            .await;
+            let outcome = match &result {
+                Ok(Some(_)) => "ok",
+                Ok(None) => "denied",
+                Err(_) => "error",
+            };
+            tartan_telemetry::metrics().record_identity_auth(kind, outcome);
+            result
+        })
+        .await
     }
 }
 
@@ -270,52 +275,58 @@ impl Handler<ListSessions> for Identity {
         ctx: Ctx<Self>,
         action: ListSessions,
     ) -> Result<Vec<SessionInfo>> {
-        let now = now_ms();
-        let result = ctx
-            .sql()
-            .query(
-                "SELECT id, kind, device, created_at, last_used_at, expires_at FROM sessions
-                 WHERE account = ? AND expires_at > ? AND last_used_at > ?
-                 ORDER BY created_at DESC, id DESC LIMIT ?",
-                Some(vec![
-                    param_text(action.account.as_str()),
-                    param_integer(now),
-                    param_integer(now - SESSION_IDLE_MS),
-                    param_integer(LIST_SESSIONS_LIMIT),
-                ]),
-            )
-            .await?;
-        result
-            .rows
-            .iter()
-            .filter_map(|row| {
-                let kind = kind_from_str(&text(row, 1).ok()?)?;
-                Some(Ok(SessionInfo {
-                    id: text(row, 0).ok()?,
-                    kind,
-                    device: optional_text(row, 2).ok()?,
-                    created_at: integer(row, 3).ok()?,
-                    last_used_at: integer(row, 4).ok()?,
-                    expires_at: integer(row, 5).ok()?,
-                }))
-            })
-            .collect()
+        crate::actors::trace_actor_rpc("identity", ListSessions::NAME, async move {
+            let now = now_ms();
+            let result = ctx
+                .sql()
+                .query(
+                    "SELECT id, kind, device, created_at, last_used_at, expires_at FROM sessions
+                     WHERE account = ? AND expires_at > ? AND last_used_at > ?
+                     ORDER BY created_at DESC, id DESC LIMIT ?",
+                    Some(vec![
+                        param_text(action.account.as_str()),
+                        param_integer(now),
+                        param_integer(now - SESSION_IDLE_MS),
+                        param_integer(LIST_SESSIONS_LIMIT),
+                    ]),
+                )
+                .await?;
+            result
+                .rows
+                .iter()
+                .filter_map(|row| {
+                    let kind = kind_from_str(&text(row, 1).ok()?)?;
+                    Some(Ok(SessionInfo {
+                        id: text(row, 0).ok()?,
+                        kind,
+                        device: optional_text(row, 2).ok()?,
+                        created_at: integer(row, 3).ok()?,
+                        last_used_at: integer(row, 4).ok()?,
+                        expires_at: integer(row, 5).ok()?,
+                    }))
+                })
+                .collect()
+        })
+        .await
     }
 }
 
 impl Handler<EndSession> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: EndSession) -> Result<bool> {
-        Ok(ctx
-            .sql()
-            .execute(
-                "DELETE FROM sessions WHERE id = ? AND account = ?",
-                Some(vec![
-                    param_text(action.id.as_str()),
-                    param_text(action.account.as_str()),
-                ]),
-            )
-            .await?
-            .changes
-            > 0)
+        crate::actors::trace_actor_rpc("identity", EndSession::NAME, async move {
+            Ok(ctx
+                .sql()
+                .execute(
+                    "DELETE FROM sessions WHERE id = ? AND account = ?",
+                    Some(vec![
+                        param_text(action.id.as_str()),
+                        param_text(action.account.as_str()),
+                    ]),
+                )
+                .await?
+                .changes
+                > 0)
+        })
+        .await
     }
 }

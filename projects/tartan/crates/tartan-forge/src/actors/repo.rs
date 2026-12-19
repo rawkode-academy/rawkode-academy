@@ -450,48 +450,44 @@ impl Repo {
 
 impl Handler<Init> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Init) -> Result<()> {
-        if action.id != self.id {
-            bail!("init for repository {} sent to {}", action.id, self.id);
-        }
-        let services = services()?;
-        services
-            .git_host
-            .create_repo(&action.git_owner, &action.git_name)
+        crate::actors::trace_actor_rpc("repo", Init::NAME, async move {
+            if action.id != self.id {
+                bail!("init for repository {} sent to {}", action.id, self.id);
+            }
+            let services = services()?;
+            services
+                .git_host
+                .create_repo(&action.git_owner, &action.git_name)
+                .await?;
+            let clone_url = services.clone_url(&action.path);
+            let source = self.source();
+            crate::sql::run_tx(ctx.sql(), "init_repo", move |tx| async move {
+                let inserted = insert_node(
+                    &tx,
+                    &action.id,
+                    &action.parent_id,
+                    &action.path,
+                    &action.git_owner,
+                    &action.git_name,
+                )
+                .await?;
+                if inserted {
+                    let data = json!({
+                        "repo_id": action.id,
+                        "parent_id": action.parent_id,
+                        "path": action.path,
+                        "clone_url": clone_url,
+                    });
+                    append(&tx, &source, "repo.ready", data).await?;
+                }
+                Ok(())
+            })
             .await?;
-        let clone_url = services.clone_url(&action.path);
-        let source = self.source();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let inserted = insert_node(
-                        &tx,
-                        &action.id,
-                        &action.parent_id,
-                        &action.path,
-                        &action.git_owner,
-                        &action.git_name,
-                    )
-                    .await?;
-                    if inserted {
-                        let data = json!({
-                            "repo_id": action.id,
-                            "parent_id": action.parent_id,
-                            "path": action.path,
-                            "clone_url": clone_url,
-                        });
-                        append(&tx, &source, "repo.ready", data).await?;
-                    }
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("init_repo"),
-                    timeout: None,
-                },
-            )
-            .await?;
-        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        self.push_open_issues_later(&ctx);
-        Ok(())
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            self.push_open_issues_later(&ctx);
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -521,32 +517,28 @@ async fn insert_node(
 
 impl Handler<Adopt> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Adopt) -> Result<()> {
-        if action.id != self.id {
-            bail!("adopt for repository {} sent to {}", action.id, self.id);
-        }
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    insert_node(
-                        &tx,
-                        &action.id,
-                        &action.parent_id,
-                        &action.path,
-                        &action.git_owner,
-                        &action.git_name,
-                    )
-                    .await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("adopt_repo"),
-                    timeout: None,
-                },
-            )
+        crate::actors::trace_actor_rpc("repo", Adopt::NAME, async move {
+            if action.id != self.id {
+                bail!("adopt for repository {} sent to {}", action.id, self.id);
+            }
+            crate::sql::run_tx(ctx.sql(), "adopt_repo", move |tx| async move {
+                insert_node(
+                    &tx,
+                    &action.id,
+                    &action.parent_id,
+                    &action.path,
+                    &action.git_owner,
+                    &action.git_name,
+                )
+                .await?;
+                Ok(())
+            })
             .await?;
-        // A migrated repository is counted from its installations' own records.
-        self.push_open_issues_later(&ctx);
-        Ok(())
+            // A migrated repository is counted from its installations' own records.
+            self.push_open_issues_later(&ctx);
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -581,85 +573,78 @@ impl Repo {
         events.sort_by_key(|(seq, _)| *seq);
 
         let source = self.source();
-        let (appended, config_moved, queued) = ctx
-            .sql()
-            .transaction(
-                move |tx| async move {
-                    let mut appended = 0_u32;
-                    let mut config_head = None;
-                    let mut queued = false;
-                    for (seq, event) in events {
-                        let seq_param = param_integer(i64::try_from(seq)?);
-                        let new_push = tx
-                            .execute(
-                                "INSERT OR IGNORE INTO host_pushes (seq) VALUES (?)",
-                                Some(vec![seq_param.clone()]),
-                            )
-                            .await?;
-                        if new_push.changes == 1 {
-                            let data = json!({
-                                "host_seq": seq,
-                                "pusher": event.pusher,
-                                "entry_kind": event.walgit.entry_kind,
-                            });
-                            append(&tx, &source, "push.accepted", data).await?;
-                            appended += 1;
-                        }
-                        let new_update = tx
-                            .execute(
-                                "INSERT OR IGNORE INTO host_ref_updates (seq, ref_name)
-                                 VALUES (?, ?)",
-                                Some(vec![seq_param, param_text(event.ref_name.as_str())]),
-                            )
-                            .await?;
-                        if new_update.changes == 1 {
-                            let data = json!({
-                                "host_seq": seq,
-                                "action": event.action,
-                                "ref_type": event.ref_type,
-                                "ref_name": event.ref_name,
-                                "old": event.old,
-                                "new": event.new,
-                                "pusher": event.pusher,
-                            });
-                            append(&tx, &source, "ref.updated", data).await?;
-                            appended += 1;
-                            if signing::is_checked_ref(&event.ref_name, &event.new) {
-                                signing::enqueue(
-                                    &tx,
-                                    i64::try_from(seq)?,
-                                    &event.ref_name,
-                                    &event.old,
-                                    &event.new,
-                                )
-                                .await?;
-                                queued = true;
-                            } else if signing::is_zero(&event.new) {
-                                signing::record_deletion(&tx, i64::try_from(seq)?, &event.ref_name)
-                                    .await?;
-                            }
-                            let moved = event.ref_name == CONFIG_BRANCH
-                                && !event.new.bytes().all(|b| b == b'0');
-                            if moved {
-                                config_head = Some(event.new.clone());
-                            }
-                        }
-                    }
-                    if let Some(sha) = &config_head {
-                        tx.execute(
-                            "INSERT INTO config_head (id, sha, applied) VALUES (1, ?, 0)
-                             ON CONFLICT (id) DO UPDATE SET sha = excluded.sha, applied = 0",
-                            Some(vec![param_text(sha.as_str())]),
+        let (appended, config_moved, queued) =
+            crate::sql::run_tx(ctx.sql(), "record_ref_events", move |tx| async move {
+                let mut appended = 0_u32;
+                let mut config_head = None;
+                let mut queued = false;
+                for (seq, event) in events {
+                    let seq_param = param_integer(i64::try_from(seq)?);
+                    let new_push = tx
+                        .execute(
+                            "INSERT OR IGNORE INTO host_pushes (seq) VALUES (?)",
+                            Some(vec![seq_param.clone()]),
                         )
                         .await?;
+                    if new_push.changes == 1 {
+                        let data = json!({
+                            "host_seq": seq,
+                            "pusher": event.pusher,
+                            "entry_kind": event.walgit.entry_kind,
+                        });
+                        append(&tx, &source, "push.accepted", data).await?;
+                        appended += 1;
                     }
-                    Ok((appended, config_head.is_some(), queued))
-                },
-                SqliteTransactionOptions {
-                    name: Some("record_ref_events"),
-                    timeout: None,
-                },
-            )
+                    let new_update = tx
+                        .execute(
+                            "INSERT OR IGNORE INTO host_ref_updates (seq, ref_name)
+                             VALUES (?, ?)",
+                            Some(vec![seq_param, param_text(event.ref_name.as_str())]),
+                        )
+                        .await?;
+                    if new_update.changes == 1 {
+                        let data = json!({
+                            "host_seq": seq,
+                            "action": event.action,
+                            "ref_type": event.ref_type,
+                            "ref_name": event.ref_name,
+                            "old": event.old,
+                            "new": event.new,
+                            "pusher": event.pusher,
+                        });
+                        append(&tx, &source, "ref.updated", data).await?;
+                        appended += 1;
+                        if signing::is_checked_ref(&event.ref_name, &event.new) {
+                            signing::enqueue(
+                                &tx,
+                                i64::try_from(seq)?,
+                                &event.ref_name,
+                                &event.old,
+                                &event.new,
+                            )
+                            .await?;
+                            queued = true;
+                        } else if signing::is_zero(&event.new) {
+                            signing::record_deletion(&tx, i64::try_from(seq)?, &event.ref_name)
+                                .await?;
+                        }
+                        let moved = event.ref_name == CONFIG_BRANCH
+                            && !event.new.bytes().all(|b| b == b'0');
+                        if moved {
+                            config_head = Some(event.new.clone());
+                        }
+                    }
+                }
+                if let Some(sha) = &config_head {
+                    tx.execute(
+                        "INSERT INTO config_head (id, sha, applied) VALUES (1, ?, 0)
+                         ON CONFLICT (id) DO UPDATE SET sha = excluded.sha, applied = 0",
+                        Some(vec![param_text(sha.as_str())]),
+                    )
+                    .await?;
+                }
+                Ok((appended, config_head.is_some(), queued))
+            })
             .await?;
         if appended > 0 {
             self.outbox.flush_later(&ctx, SubscriberSource::Forge);
@@ -726,53 +711,56 @@ impl tartan_config::ConfigSource for HostSource {
 
 impl Handler<DeleteRepo> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: DeleteRepo) -> Result<()> {
-        // No configuration is applied while the installations are removed.
-        let _reconciling = self.reconciling.lock().await;
-        let client = ctx.client()?;
-        let forge = crate::forge_handle(&client)?;
-        let pool = ctx.inner().client_pool_name().map(str::to_owned);
-        for installation in installations::all(&ctx).await? {
-            forge
-                .send(crate::SubscribeInstallation {
-                    installation_id: installation.installation_id.clone(),
-                    patterns: Vec::new(),
-                    repo_id: self.id.clone(),
-                    pool: pool.clone(),
-                    project: installation.project.clone(),
-                })
-                .await?;
+        crate::actors::trace_actor_rpc("repo", DeleteRepo::NAME, async move {
+            // No configuration is applied while the installations are removed.
+            let _reconciling = self.reconciling.lock().await;
+            let client = ctx.client()?;
+            let forge = crate::forge_handle(&client)?;
+            let pool = ctx.inner().client_pool_name().map(str::to_owned);
+            for installation in installations::all(&ctx).await? {
+                forge
+                    .send(crate::SubscribeInstallation {
+                        installation_id: installation.installation_id.clone(),
+                        patterns: Vec::new(),
+                        repo_id: self.id.clone(),
+                        pool: pool.clone(),
+                        project: installation.project.clone(),
+                    })
+                    .await?;
+                destroy_quietly(
+                    client.get_typed::<crate::Extension>(
+                        crate::actors::EXTENSION,
+                        [installation.installation_id.as_str()],
+                        rivetkit::client::GetOptions::default(),
+                    ),
+                    "installation",
+                    &installation.installation_id,
+                )
+                .await;
+            }
+            // Destroy any existing CiLedger actor for this repository without resurrecting one.
             destroy_quietly(
-                client.get_typed::<crate::Extension>(
-                    crate::actors::EXTENSION,
-                    [installation.installation_id.as_str()],
-                    rivetkit::client::GetOptions::default(),
-                ),
-                "installation",
-                &installation.installation_id,
+                crate::clients::existing_ci_ledger_handle(&client, &self.id),
+                "ci_ledger",
+                &self.id,
             )
             .await;
-        }
-        // Destroy any existing CiLedger actor for this repository without resurrecting one.
-        destroy_quietly(
-            crate::clients::existing_ci_ledger_handle(&client, &self.id),
-            "ci_ledger",
-            &self.id,
-        )
-        .await;
-        let location = match action.git_location {
-            Some(location) => Some(location),
-            None => self.node(&ctx).await.ok().map(|node| node.git_location()),
-        };
-        if let Some((owner, name)) = location.as_deref().and_then(|l| l.split_once('/')) {
-            services()?.git_host.delete_repo(owner, name).await?;
-        }
-        Ok(())
+            let location = match action.git_location {
+                Some(location) => Some(location),
+                None => self.node(&ctx).await.ok().map(|node| node.git_location()),
+            };
+            if let Some((owner, name)) = location.as_deref().and_then(|l| l.split_once('/')) {
+                services()?.git_host.delete_repo(owner, name).await?;
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
 impl Handler<Destroy> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
-        ctx.destroy()
+        crate::actors::trace_actor_rpc("repo", Destroy::NAME, async move { ctx.destroy() }).await
     }
 }
 
@@ -840,14 +828,17 @@ impl Handler<RepoMirrorsQuery> for Repo {
         ctx: Ctx<Self>,
         _action: RepoMirrorsQuery,
     ) -> Result<std::collections::BTreeMap<String, tartan_config::mirrors::Mirror>> {
-        let stored = ctx
-            .sql()
-            .query("SELECT mirrors FROM repo_mirrors WHERE id = 1", None)
-            .await?;
-        match stored.rows.first() {
-            Some(row) => Ok(serde_json::from_str(&text(row, 0)?)?),
-            None => Ok(Default::default()),
-        }
+        crate::actors::trace_actor_rpc("repo", RepoMirrorsQuery::NAME, async move {
+            let stored = ctx
+                .sql()
+                .query("SELECT mirrors FROM repo_mirrors WHERE id = 1", None)
+                .await?;
+            match stored.rows.first() {
+                Some(row) => Ok(serde_json::from_str(&text(row, 0)?)?),
+                None => Ok(Default::default()),
+            }
+        })
+        .await
     }
 }
 
@@ -857,7 +848,10 @@ impl Handler<RepoImageQuery> for Repo {
         ctx: Ctx<Self>,
         _action: RepoImageQuery,
     ) -> Result<Option<RepoImage>> {
-        self.image(&ctx).await
+        crate::actors::trace_actor_rpc("repo", RepoImageQuery::NAME, async move {
+            self.image(&ctx).await
+        })
+        .await
     }
 }
 
@@ -867,17 +861,20 @@ impl Handler<RepoStatusQuery> for Repo {
         ctx: Ctx<Self>,
         _action: RepoStatusQuery,
     ) -> Result<RepoStatus> {
-        let node = self.node(&ctx).await?;
-        Ok(RepoStatus {
-            private: self.is_private(&ctx, &node).await?,
-            id: self.id.clone(),
-            git_location: node.git_location(),
-            parent_id: node.parent_id,
-            path: node.path,
-            pool: ctx.inner().client_pool_name().map(str::to_owned),
-            open_issues: rollup::total(ctx.sql()).await?.count,
-            image: self.image(&ctx).await?,
+        crate::actors::trace_actor_rpc("repo", RepoStatusQuery::NAME, async move {
+            let node = self.node(&ctx).await?;
+            Ok(RepoStatus {
+                private: self.is_private(&ctx, &node).await?,
+                id: self.id.clone(),
+                git_location: node.git_location(),
+                parent_id: node.parent_id,
+                path: node.path,
+                pool: ctx.inner().client_pool_name().map(str::to_owned),
+                open_issues: rollup::total(ctx.sql()).await?.count,
+                image: self.image(&ctx).await?,
+            })
         })
+        .await
     }
 }
 
@@ -1151,8 +1148,11 @@ impl Repo {
 
 impl Handler<ReconcileConfig> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReconcileConfig) -> Result<()> {
-        self.run_reconcile_attempt(&ctx, action.attempt).await;
-        Ok(())
+        crate::actors::trace_actor_rpc("repo", ReconcileConfig::NAME, async move {
+            self.run_reconcile_attempt(&ctx, action.attempt).await;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -1162,7 +1162,10 @@ impl Handler<InstallationQuery> for Repo {
         ctx: Ctx<Self>,
         action: InstallationQuery,
     ) -> Result<Option<InstallationInfo>> {
-        installations::ready(&ctx, &action.project, &action.extension_id).await
+        crate::actors::trace_actor_rpc("repo", InstallationQuery::NAME, async move {
+            installations::ready(&ctx, &action.project, &action.extension_id).await
+        })
+        .await
     }
 }
 
@@ -1172,35 +1175,44 @@ impl Handler<ListInstallations> for Repo {
         ctx: Ctx<Self>,
         action: ListInstallations,
     ) -> Result<Vec<InstallationInfo>> {
-        installations::list(&ctx, &action.project).await
+        crate::actors::trace_actor_rpc("repo", ListInstallations::NAME, async move {
+            installations::list(&ctx, &action.project).await
+        })
+        .await
     }
 }
 
 impl Handler<FlushTree> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: FlushTree) -> Result<()> {
-        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        let client = ctx.client()?;
-        for installation in installations::list_all(&ctx).await? {
-            let flushed = client
-                .get_typed::<crate::Extension>(
-                    crate::actors::EXTENSION,
-                    [installation.installation_id.as_str()],
-                    rivetkit::client::GetOptions::default(),
-                )?
-                .send(Flush {})
-                .await;
-            if let Err(error) = flushed {
-                tracing::warn!(installation = %installation.installation_id, %error,
-                    "could not flush an installation");
+        crate::actors::trace_actor_rpc("repo", FlushTree::NAME, async move {
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            let client = ctx.client()?;
+            for installation in installations::list_all(&ctx).await? {
+                let flushed = client
+                    .get_typed::<crate::Extension>(
+                        crate::actors::EXTENSION,
+                        [installation.installation_id.as_str()],
+                        rivetkit::client::GetOptions::default(),
+                    )?
+                    .send(Flush {})
+                    .await;
+                if let Err(error) = flushed {
+                    tracing::warn!(installation = %installation.installation_id, %error,
+                        "could not flush an installation");
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 }
 
 impl Handler<ReadEvents> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
-        read(ctx.sql(), &self.source(), action.after, action.limit).await
+        crate::actors::trace_actor_rpc("repo", ReadEvents::NAME, async move {
+            read(ctx.sql(), &self.source(), action.after, action.limit).await
+        })
+        .await
     }
 }
 
@@ -1210,38 +1222,50 @@ impl Handler<ReadRecentEvents> for Repo {
         ctx: Ctx<Self>,
         action: ReadRecentEvents,
     ) -> Result<Vec<Envelope>> {
-        read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
+        crate::actors::trace_actor_rpc("repo", ReadRecentEvents::NAME, async move {
+            read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
+        })
+        .await
     }
 }
 
 impl Handler<Flush> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        crate::actors::trace_actor_rpc("repo", Flush::NAME, async move {
+            self.outbox.flush(&ctx, SubscriberSource::Forge).await
+        })
+        .await
     }
 }
 
 impl Handler<ReportOpenIssues> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReportOpenIssues) -> Result<()> {
-        let changed = rollup::record(
-            ctx.sql(),
-            vec![ChildCount {
-                child: action.child,
-                count: action.count,
-                version: action.version,
-            }],
-        )
-        .await?;
-        if changed {
-            self.push_open_issues_later(&ctx);
-        }
-        Ok(())
+        crate::actors::trace_actor_rpc("repo", ReportOpenIssues::NAME, async move {
+            let changed = rollup::record(
+                ctx.sql(),
+                vec![ChildCount {
+                    child: action.child,
+                    count: action.count,
+                    version: action.version,
+                }],
+            )
+            .await?;
+            if changed {
+                self.push_open_issues_later(&ctx);
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
 impl Handler<PushOpenIssues> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
-        self.push_open_issues_later(&ctx);
-        Ok(())
+        crate::actors::trace_actor_rpc("repo", PushOpenIssues::NAME, async move {
+            self.push_open_issues_later(&ctx);
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -1251,7 +1275,10 @@ impl Handler<ListProjects> for Repo {
         ctx: Ctx<Self>,
         _action: ListProjects,
     ) -> Result<Vec<ProjectInfo>> {
-        projects::list(&ctx).await
+        crate::actors::trace_actor_rpc("repo", ListProjects::NAME, async move {
+            projects::list(&ctx).await
+        })
+        .await
     }
 }
 
@@ -1261,6 +1288,9 @@ impl Handler<ProjectQuery> for Repo {
         ctx: Ctx<Self>,
         action: ProjectQuery,
     ) -> Result<Option<ProjectInfo>> {
-        projects::get(&ctx, &action.name).await
+        crate::actors::trace_actor_rpc("repo", ProjectQuery::NAME, async move {
+            projects::get(&ctx, &action.name).await
+        })
+        .await
     }
 }

@@ -51,35 +51,29 @@ pub(crate) async fn migrate(db: &rivetkit::SqliteDb) -> Result<()> {
         return Ok(());
     }
     // One transaction: a migration stopped part way leaves the old table as it was.
-    db.transaction(
-        |tx| async move {
-            for statement in [
-                "ALTER TABLE installations RENAME TO installations_before_projects",
-                "CREATE TABLE installations (
-                     project TEXT NOT NULL DEFAULT '',
-                     extension_id TEXT NOT NULL,
-                     installation_id TEXT NOT NULL UNIQUE,
-                     version TEXT NOT NULL,
-                     digest TEXT NOT NULL,
-                     config TEXT NOT NULL,
-                     enabled INTEGER NOT NULL DEFAULT 0,
-                     PRIMARY KEY (project, extension_id)
-                 )",
-                "INSERT INTO installations
-                   (project, extension_id, installation_id, version, digest, config, enabled)
-                   SELECT '', extension_id, installation_id, version, digest, config, enabled
-                   FROM installations_before_projects",
-                "DROP TABLE installations_before_projects",
-            ] {
-                tx.execute(statement, None).await?;
-            }
-            Ok(())
-        },
-        rivetkit::SqliteTransactionOptions {
-            name: Some("installations_projects"),
-            timeout: None,
-        },
-    )
+    crate::sql::run_tx(db, "installations_projects", |tx| async move {
+        for statement in [
+            "ALTER TABLE installations RENAME TO installations_before_projects",
+            "CREATE TABLE installations (
+                 project TEXT NOT NULL DEFAULT '',
+                 extension_id TEXT NOT NULL,
+                 installation_id TEXT NOT NULL UNIQUE,
+                 version TEXT NOT NULL,
+                 digest TEXT NOT NULL,
+                 config TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (project, extension_id)
+             )",
+            "INSERT INTO installations
+               (project, extension_id, installation_id, version, digest, config, enabled)
+               SELECT '', extension_id, installation_id, version, digest, config, enabled
+               FROM installations_before_projects",
+            "DROP TABLE installations_before_projects",
+        ] {
+            tx.execute(statement, None).await?;
+        }
+        Ok(())
+    })
     .await?;
     Ok(())
 }
@@ -384,63 +378,56 @@ where
     // A project's configuration has no signing rule and is not the repository's applied one.
     let repository = target.project.is_none();
     let project = project_name;
-    ctx.sql()
-        .transaction(
-            move |tx| async move {
-                if repository {
-                    // Apply visibility atomically with the accepted repository config.
+    crate::sql::run_tx(ctx.sql(), "config_applied", move |tx| async move {
+        if repository {
+            // Apply visibility atomically with the accepted repository config.
+            tx.execute(
+                "INSERT OR REPLACE INTO repo_visibility (id, private) VALUES (1, ?)",
+                Some(vec![param_integer(i64::from(private))]),
+            )
+            .await?;
+            tx.execute(
+                "INSERT OR REPLACE INTO repo_image (id, url, sha) VALUES (1, ?, ?)",
+                Some(vec![param_optional_text(image), param_text(sha.as_str())]),
+            )
+            .await?;
+            tx.execute(
+                "INSERT OR REPLACE INTO repo_mirrors (id, mirrors) VALUES (1, ?)",
+                Some(vec![param_text(mirrors.as_str())]),
+            )
+            .await?;
+            match &rule {
+                Some(rule) => {
                     tx.execute(
-                        "INSERT OR REPLACE INTO repo_visibility (id, private) VALUES (1, ?)",
-                        Some(vec![param_integer(i64::from(private))]),
+                        "INSERT INTO signing_rule (id, rule, config_commit) VALUES (1, ?, ?)
+                         ON CONFLICT (id) DO UPDATE SET
+                           config_commit = CASE WHEN signing_rule.rule = excluded.rule
+                             THEN signing_rule.config_commit ELSE excluded.config_commit END,
+                           rule = excluded.rule",
+                        Some(vec![param_text(rule.as_str()), param_text(sha.as_str())]),
                     )
                     .await?;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO repo_image (id, url, sha) VALUES (1, ?, ?)",
-                        Some(vec![param_optional_text(image), param_text(sha.as_str())]),
-                    )
-                    .await?;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO repo_mirrors (id, mirrors) VALUES (1, ?)",
-                        Some(vec![param_text(mirrors.as_str())]),
-                    )
-                    .await?;
-                    match &rule {
-                        Some(rule) => {
-                            tx.execute(
-                            "INSERT INTO signing_rule (id, rule, config_commit) VALUES (1, ?, ?)
-                             ON CONFLICT (id) DO UPDATE SET
-                               config_commit = CASE WHEN signing_rule.rule = excluded.rule
-                                 THEN signing_rule.config_commit ELSE excluded.config_commit END,
-                               rule = excluded.rule",
-                            Some(vec![param_text(rule.as_str()), param_text(sha.as_str())]),
-                        )
+                }
+                None => {
+                    tx.execute("DELETE FROM signing_rule WHERE id = 1", None)
                         .await?;
-                        }
-                        None => {
-                            tx.execute("DELETE FROM signing_rule WHERE id = 1", None)
-                                .await?;
-                        }
-                    }
-                    tx.execute(
-                        "INSERT INTO config_applied (id, sha) VALUES (1, ?)
-                     ON CONFLICT (id) DO UPDATE SET sha = excluded.sha",
-                        Some(vec![param_text(sha.as_str())]),
-                    )
-                    .await?;
                 }
-                let mut data = json!({ "sha": sha, "changes": summary });
-                if let Some(project) = &project {
-                    data["project"] = json!(project);
-                }
-                append(&tx, &source, "config.applied", data).await?;
-                Ok(())
-            },
-            SqliteTransactionOptions {
-                name: Some("config_applied"),
-                timeout: None,
-            },
-        )
-        .await?;
+            }
+            tx.execute(
+                "INSERT INTO config_applied (id, sha) VALUES (1, ?)
+                 ON CONFLICT (id) DO UPDATE SET sha = excluded.sha",
+                Some(vec![param_text(sha.as_str())]),
+            )
+            .await?;
+        }
+        let mut data = json!({ "sha": sha, "changes": summary });
+        if let Some(project) = &project {
+            data["project"] = json!(project);
+        }
+        append(&tx, &source, "config.applied", data).await?;
+        Ok(())
+    })
+    .await?;
     outbox.flush_later(ctx, SubscriberSource::Forge);
     Ok(true)
 }
@@ -463,18 +450,11 @@ where
         data["project"] = json!(project);
     }
     let source = source.to_owned();
-    ctx.sql()
-        .transaction(
-            move |tx| async move {
-                append(&tx, &source, "config.refused", data).await?;
-                Ok(())
-            },
-            SqliteTransactionOptions {
-                name: Some("config_refused"),
-                timeout: None,
-            },
-        )
-        .await?;
+    crate::sql::run_tx(ctx.sql(), "config_refused", move |tx| async move {
+        append(&tx, &source, "config.refused", data).await?;
+        Ok(())
+    })
+    .await?;
     outbox.flush_later(ctx, SubscriberSource::Forge);
     Ok(())
 }
