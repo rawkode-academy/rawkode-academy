@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/rawkode-academy/rawkode-cloud3/internal/infisical"
+	"github.com/rawkode-academy/rawkode-cloud3/internal/scaleway"
 	"gopkg.in/yaml.v3"
 )
 
@@ -53,14 +54,15 @@ type ScalewayConfig struct {
 
 // NodePoolConfig describes a group of nodes sharing the same hardware/disk layout.
 type NodePoolConfig struct {
-	Name               string     `yaml:"name"`
-	Type               string     `yaml:"type"`
-	Zone               string     `yaml:"zone"`
-	Size               int        `yaml:"size"`
-	Offer              string     `yaml:"offer"`
-	BillingCycle       string     `yaml:"billingCycle"`
-	Disks              DiskConfig `yaml:"disks"`
-	ReservedPrivateIPs []string   `yaml:"reservedPrivateIPs"`
+	Name               string                 `yaml:"name"`
+	Type               string                 `yaml:"type"`
+	Zone               string                 `yaml:"zone"`
+	Size               int                    `yaml:"size"`
+	Offer              string                 `yaml:"offer"`
+	BillingCycle       string                 `yaml:"billingCycle"`
+	OrderApproval      scaleway.OrderApproval `yaml:"orderApproval"`
+	Disks              DiskConfig             `yaml:"disks"`
+	ReservedPrivateIPs []string               `yaml:"reservedPrivateIPs"`
 }
 
 const (

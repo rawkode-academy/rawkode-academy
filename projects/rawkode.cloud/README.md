@@ -2,6 +2,12 @@
 
 Use the Go CLI `rkc` for provisioning, maintenance and login. Everyday access goes through **external Warpgate v0.32.0** with Academy OIDC. Kubernetes sees one read-only service account. Only the isolated operator host can reach the Talos API. No daily user needs a private route, cluster CA or Infisical access.
 
+## Identity rollout on merge
+
+A push to main changing Identity migrations or source triggers the existing [Identity production workflow](../../.github/workflows/rawkode-academy-identity-default.yml). Its [default pipeline](../rawkode.academy/identity/env.cue) applies all pending remote D1 migrations with `wrangler d1 migrations apply identity --remote` before `wrangler deploy`. This includes 0031 and 0032 for the public and confidential clients. The GitHub production environment had no required reviewers at review time. A missing Worker secret disables confidential login while migrations and deployment can still run. A later deployment can also apply pending migrations.
+
+The two migrations target only the new Cloud clients. Existing Academy, Klustered and legacy Teleport registrations remain unchanged. The Identity operator supplies `RAWKODE_CLOUD_WARPGATE_SECRET` independently to the Worker and gateway. Check the migration and deployment results separately, then verify existing sign-ins after rollout. The Flux release below requires separate approval.
+
 ## Build and check
 
 Run from the repository root with Go 1.27, the repository's pinned cuenv for generated configuration, kubectl, talosctl v1.13.14, jq, OpenSSL and Warpgate v0.32.0. CI verifies Linux binary hashes and runs the Academy tests with Bun 1.4.5.
@@ -48,6 +54,36 @@ kubectl auth can-i create serviceaccounts --subresource=token -n warpgate-access
 kubectl auth can-i impersonate users
 ```
 
+## Approve and verify the Flux release
+
+PR and main push runs validate only. Only an approved manual dispatch on main can publish. Review the exact current main commit, workflow and `projects/rawkode.cloud/gitops` tree. On the trusted publisher with the approved GitHub CLI account, use the full reviewed SHA. Dispatching with publication enabled **writes to GHCR**.
+
+```sh
+repo=rawkode-academy/rawkode-academy
+: "${REVIEWED_SHA:?Set the approved 40-character main SHA}"
+test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$REVIEWED_SHA" &&
+  gh workflow run rawkode-cloud.yml --repo "$repo" --ref main \
+    -f publish=true -f reviewed_sha="$REVIEWED_SHA"
+```
+
+Check the dispatch run's SHA and both validation and publish jobs. A stale SHA, another ref or a rerun cannot publish. The release job uses Flux v2.10.2, tags only the commit, pulls by the returned manifest digest and compares the extracted tree. It reports the verified digest in its summary. On error, inspect existing tags and digests before considering another approved dispatch. Do not change package visibility.
+
+Independently verify using a clean checkout of the reviewed SHA and the same Flux version on the intended network with the intended registry access. Set `DIGEST` from the verified summary.
+
+```sh
+(
+  set -eu
+  test "$(git rev-parse HEAD)" = "${REVIEWED_SHA:?}"
+  test -z "$(git status --porcelain -- projects/rawkode.cloud/gitops)"
+  printf '%s\n' "${DIGEST:?}" | grep -Ex 'sha256:[0-9a-f]{64}'
+  out=$(mktemp -d)
+  flux pull artifact "oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform@$DIGEST" --output "$out"
+  diff -r --no-dereference projects/rawkode.cloud/gitops "$out"
+)
+```
+
+Require an exact match including the observer role. Only then set `flux.ociDigest` in the protected operator checkout.
+
 ## Operator prerequisites before spending money
 
 1. Verify the actual Scaleway project, billing, existing servers, any old state and credentials, EM-A610R-NVMe offer, monthly commitment, installation and networking fees. Use one operator. These commands install Ubuntu, pivot to Talos, wipe the OS disk and clear data-disk signatures. Confirm both device names and use empty machines only. Check vendor support for the pinned versions before rollout.
@@ -56,6 +92,34 @@ kubectl auth can-i impersonate users
 4. **Before first boot**, enforce external IPv4 and IPv6 isolation on public and private interfaces. Only the recovery host may reach maintenance. Prove the gateway and other peers cannot. The host firewall becomes effective after machine configuration. Obtain independently verified console access to each machine before ordering. At each prompt compare the name and server UUID and enter the console's base64 SHA-256 SPKI fingerprint. Never copy it from the network probe. The gRPC client checks the pin on each TLS connection before sending PKI.
 5. Obtain the separately approved Flux bundle from the main release workflow. Verify the reviewed commit and contents, including `gitops/academy.yaml`, and test a clean pull from the intended network. Set `flux.ociDigest` to its immutable OCI manifest digest (`sha256:` plus 64 lowercase hex digits). Flux pins this digest. The CLI checks the source and applied revision and observed generations. A public pull currently requires anonymous registry read access. A private registry would need separately configured Flux authentication. No package is published by PR validation.
 6. On the recovery host, supply privileged `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` through a secret manager. Verify `SCW_ACCESS_KEY` and `SCW_SECRET_KEY` under `/projects/rawkode-cloud` in production. Review old Talos material before bootstrap. Restrict the External Secrets identity and the `kubernetes` tag to workload secrets. Keep provider, recovery, gateway and signing credentials outside workload reach. Retain an encrypted offline copy of the Talos bundle and credentials.
+
+### Order approval and recovery
+
+Use one isolated provisioning host and account, a persistent local filesystem supporting exclusive creation and file and directory sync, and one dedicated Scaleway project and zone. Before the first order verify empty provider inventory and the absence of any prior order journal, including archived or legacy state. Have the operator establish **once** a private `~/.local/state/rawkode-cloud` directory (0700) containing a regular `authority` file (0600) with the approved Scaleway project UUID. Back up that directory. A lost host, missing ledger or project mismatch requires recovery from verified evidence. Never initialize a second authority or clear records to unblock a retry.
+
+Only on the approved host after confirming a genuinely new, empty project and no old state, initialize the journal once. This example uses the project UUID in the production profile. It refuses an existing journal.
+
+```sh
+(
+  set -eu
+  umask 077
+  mkdir -p "$HOME/.local/state"
+  journal="$HOME/.local/state/rawkode-cloud"
+  mkdir "$journal"
+  printf '%s\n' 6f6da5bd-f7a3-45ac-b0f1-3aae5bd0f436 > "$journal/authority"
+  sync
+)
+```
+
+Set each pool's `orderApproval` fields in the protected checkout from a reviewed current Scaleway quote.
+
+- Use the exact monthly offer UUID for the named model and zone, exact private network option UUID, `optionMode` of `included` (enabled and free) or `paid` (manageable and explicitly added), and `commitment: one_month`. Review renewal terms separately.
+- Set `maxMonthlyCents` for the full server and private network monthly price combined, and `maxSetupCents` for the full setup fee. Both are **per server**, in integer EUR cents, before any assumed discount. Explicit zero setup requires a confirmed free setup. Check taxes, other provider charges and the three-node total separately. The cap checks the fresh catalog quote before the request. Scaleway does not accept a binding maximum price on this API.
+- Set `sshKeyID` to one active, dedicated Scaleway IAM SSH key UUID in this project. Verify its owner and fingerprint independently. Only that identity is passed to the Ubuntu install. A missing, disabled, ambiguous or foreign key blocks purchase. Keep the private key outside the checkout. Confirm temporary OS access ends at the pivot.
+
+`rkc` checks the dedicated fleet against saved receipts and records a unique correlation tag, approved costs, network reservation and slot in `pending.json` before a single allocation request. It syncs `order-<server-name>.json` with the returned provider UUID before attachment or installation. The pending record is cleared only after the provider accepts the install request. The receipt remains. This records order progress only, with no proof that Talos is healthy.
+
+**After an interruption, stop all orders.** Preserve the journal and get authoritative provider inventory and billing records, including in-flight requests. Match the exact project, zone, correlation tag, UUID, offer, commitment, option, IPAM allocation and installation state. A listing with no match does not settle an unknown request. For a confirmed purchase reconcile the receipt and actual install stage with a second operator. Never replay a disk write or use another create to resume. If Scaleway confirms no allocation and no outstanding request, preserve an audited copy of the pending intent before an independently approved recovery and fresh order. Any uncertainty, old state, conflicting records or missing evidence requires manual review. The CLI has no reset or automatic import.
 
 ### Node firewall
 
@@ -94,7 +158,7 @@ Live status checks the full private inventory, Ready nodes, Cilium and Flux. Ver
 
 ## Commission the external gateway
 
-Use a dedicated Linux x86_64 systemd host with the approved gateway IP, a verified SSH host key and no existing Warpgate installation. Keep both public ports closed. Install the standard CA bundle, Bash, OpenSSL, jq, curl, iproute2, coreutils and user management tools. Reserve `access.rawkode.cloud` with a publicly trusted certificate. The private upstream must have a valid IP SAN for `10.77.0.11`.
+Use a dedicated Linux x86_64 systemd host with the approved gateway IP, a verified SSH host key and no existing Warpgate installation. Keep both listeners on loopback. The HTTPS portal on 443 also serves management routes and must stay private. Install the standard CA bundle, Bash, OpenSSL, jq, curl, iproute2, coreutils and user management tools. Reserve `access.rawkode.cloud` with a publicly trusted certificate. The private upstream must have a valid IP SAN for `10.77.0.11`. This single upstream is an access availability limit. Failure of the first node can interrupt daily access while the remaining etcd voters are healthy. Prove independent recovery to another member.
 
 From the isolated recovery host, export **only** the public Kubernetes CA. Verify its fingerprint out of band. From `projects/rawkode.cloud` run the following commands.
 
@@ -110,16 +174,16 @@ warpgate config validate .tmp/edge/resources.yaml
 
 Review and transfer only the staged directory to a root-owned private directory on the verified gateway. The command refuses an existing output directory. The host bundle contains no login secret, admin kubeconfig or private key. Do not put it in Flux.
 
-1. In a separately approved identity rollout, apply Academy migrations 0031 and 0032 and deploy the matching Worker. Supply one high-entropy confidential web secret as Worker secret `RAWKODE_CLOUD_WARPGATE_SECRET`. The trusted web registration is disabled without it. Its D1 row stays disabled and secretless. The exact callback is `https://access.rawkode.cloud/@warpgate/api/sso/return`. Keep the legacy Teleport registration independent.
+1. Confirm the separately approved Identity rollout has applied Academy migrations 0031 and 0032 and deployed the matching Worker. Supply one high-entropy confidential web secret as Worker secret `RAWKODE_CLOUD_WARPGATE_SECRET`. The trusted web registration is disabled without it. Its D1 row stays disabled and secretless. The exact callback is `https://access.rawkode.cloud/@warpgate/api/sso/return`. Keep the legacy Teleport registration independent. Use verified private management routing and private DNS for the browser callback at the exact HTTPS hostname, preserving TLS, SNI and the callback path. Confirm the management browser can reach it while an external client cannot. Daily kubelogin uses the laptop loopback callback.
 2. On the gateway, have the host secret manager supply root-owned 0600 files under `/run/rawkode-cloud/` before each service start. Provide `tls.crt` (full chain), `tls.key`, `academy-secret` (same web secret), a separate `admin-password` (at least 32 random characters) and `encryption-key` (32 random bytes in base64, stable across restarts). Protect the encryption key and database backups separately. Never put these values in arguments, logs, Git, generated profiles or persistent service configuration.
 3. As root in the verified directory, run `bash warpgate-host.sh apply` and then `bash warpgate-host.sh check`. The installer checks source routing and upstream TLS, stages the checksum-pinned v0.32.0 binary and owner marker together and starts the dedicated service on **loopback only**. The service supplies the secret at runtime and disables unrelated protocols. A successful check proves local service and configuration readiness only.
 4. Through the private management path, configure the external Vault backend `vault` for the single approved path. Arrange a separate constrained issuer to rotate a short-lived Kubernetes TokenRequest for `warpgate-access/observer` into `secret://vault/kv/rawkode-cloud#observer`. Keep issuance privileges away from the gateway. The target verifies upstream TLS and disables impersonation. No long-lived token Secret is created.
 5. Verify discovery and JWKS at `https://id.rawkode.academy`. Only `rawkode-cloud-kubectl` is in `additional_trusted_audiences`. Warpgate also trusts its own web client audience. Protect web tokens. Link each verified Academy `sub` explicitly, then separately grant `rawkode-cloud-observer`. Automatic creation is off and both role maps are empty. Disallow alternate credentials, API tokens, certificates and tickets for those accounts.
-6. Test through a restricted path before approving ingress. Only after the checks below pass, separately authorize TCP forwarding to the host's loopback web listener on 443 and native Kubernetes listener on 8443. Preserve TLS and the target path. Restrict admin access and keep the gateway isolated from the recovery host. To withdraw access, close forwarding and disable the target, then revoke roles and terminate sessions.
+6. Test through a restricted path before approving ingress. Only after the checks below pass, separately authorize external forwarding for the verified native Kubernetes listener on 8443 alone. Preserve TLS and the target path. Never publicly forward the web, callback or administrative listener on 443. Keep private management isolated from the recovery host. To withdraw access, close forwarding and disable the target, then revoke roles and terminate sessions.
 
 ## Gates before enabling access
 
-- **Network** — Prove the private allowlists from the gateway, isolated recovery host, all three members, a different private client and the public Internet over IPv4 and IPv6. Confirm the gateway cannot reach Talos. Verify DHCP, source preservation, anti-spoofing, etcd and node health. From a regular Pod on each member, verify DNS, TLS and an authorized read through `https://kubernetes.default.svc` with Cilium active. If unreachable, inspect routing and source translation. Keep the private /32 allowlists intact.
+- **Network** — Prove the private allowlists from the gateway, isolated recovery host, all three members, a different private client and the public Internet over IPv4 and IPv6. Confirm the gateway cannot reach Talos. Confirm 443 is externally unreachable on IPv4 and IPv6. Verify DHCP, source preservation, anti-spoofing, etcd and node health. From a regular Pod on each member, verify DNS, TLS and an authorized read through `https://kubernetes.default.svc` with Cilium active. If unreachable, inspect routing and source translation. Keep the private /32 allowlists intact.
 - **Legacy access** — Rebuild images from the new schematic. On existing installations explicitly remove the old extension configuration, overlay rules and direct API-server OIDC flags on every node, then verify the reconciled binding has no Academy user. Omission from a patch may leave existing configuration intact. Revoke old enrollment credentials and peer access. Prove direct Academy tokens and old profiles no longer work.
 - **Academy exchanges** — Exercise the pinned Academy build (Better Auth 1.6.13) through its authorization and token endpoints with a fresh code per attempt. The public client must succeed with the exact loopback, S256, matching verifier and no secret. Reject absent or plain PKCE, duplicate parameters, altered redirects and missing or incorrect verifiers. The web client must succeed with its exact callback and correct secret, and fail with a missing or wrong secret even with valid PKCE. Record outcomes without codes, tokens or secrets.
 - **Gateway authorization** — Repeat the laptop checks with assigned and unassigned accounts. Deny an unlinked subject, a linked account without the role, unrelated audiences (including Teleport), wrong issuer and expired tokens. Test bad certificates on both hops and confirm no impersonation. Check actual kubectl operations in a disposable namespace.

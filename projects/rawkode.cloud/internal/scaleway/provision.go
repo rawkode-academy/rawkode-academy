@@ -3,11 +3,8 @@ package scaleway
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
-	"math/rand"
 	"net"
-	"net/http"
 	"strings"
 	"time"
 
@@ -18,9 +15,6 @@ import (
 	"github.com/scaleway/scaleway-sdk-go/scw"
 )
 
-const defaultGitHubSSHKeyUser = "rawkode"
-
-var githubKeysFetcher = fetchGitHubUserPublicKeys
 var privateNetworkIPIDLookup = findPrivateNetworkIPIDByAddress
 var addServerPrivateNetworkWithIPAMIDs = func(ctx context.Context, client *Client, req *baremetalv3.PrivateNetworkAPIAddServerPrivateNetworkRequest) (*baremetalv3.ServerPrivateNetwork, error) {
 	return baremetalv3.NewPrivateNetworkAPI(client.Core).AddServerPrivateNetwork(req, scw.WithContext(ctx))
@@ -29,14 +23,13 @@ var addServerPrivateNetworkWithIPAMIDs = func(ctx context.Context, client *Clien
 // ProvisionParams holds all parameters for creating a server with OS install.
 type ProvisionParams struct {
 	PrivateBootstrap         func(context.Context, string) (string, error)
-	OfferID                  string
+	OfferName                string
+	Approval                 OrderApproval
 	Zone                     scw.Zone
 	OSID                     string
 	Name                     string
 	PrivateNetworkID         string
 	BillingCycle             string
-	CloudInitScript          string // Talos pivot cloud-init script
-	SSHKeyGitHubUser         string
 	PivotOSDisk              string
 	PivotDataDisk            string
 	PrivateNetworkReservedIP string
@@ -45,147 +38,112 @@ type ProvisionParams struct {
 // OrderServer creates a new bare metal server with Scaleway and triggers OS
 // installation with a Talos pivot cloud-init script.
 func OrderServer(ctx context.Context, client *Client, params ProvisionParams) (*baremetal.Server, error) {
-	sshKeyIDs, err := listSSHKeyIDs(client.IAM)
+	a := params.Approval
+	if err := a.Validate(params.BillingCycle); err != nil {
+		return nil, err
+	}
+	project, _ := client.Core.GetDefaultProjectID()
+	if err := CheckOrderJournal(project, params.Name); err != nil {
+		return nil, err
+	}
+	dir, err := orderDir(project)
 	if err != nil {
-		return nil, fmt.Errorf("list SSH keys: %w", err)
+		return nil, err
 	}
-
-	cloudInitBytes := []byte(params.CloudInitScript)
-
-	effectiveOfferID, effectiveSubscriptionPeriod, err := resolveOfferForBillingCycle(ctx, client, params.Zone, params.OfferID, params.BillingCycle)
+	if params.PrivateBootstrap == nil || params.PrivateNetworkID == "" || params.PrivateNetworkReservedIP == "" || params.OfferName == "" {
+		return nil, fmt.Errorf("private bootstrap, approved reservation and offer name required")
+	}
+	region, err := params.Zone.Region()
 	if err != nil {
-		return nil, fmt.Errorf("resolve offer for billing cycle: %w", err)
+		return nil, err
 	}
-	privateNetworkID := strings.TrimSpace(params.PrivateNetworkID)
-	privateNetworkOptionIDs := []string(nil)
-	if privateNetworkID != "" {
-		offer, err := client.Baremetal.GetOffer(&baremetal.GetOfferRequest{
-			Zone:    params.Zone,
-			OfferID: effectiveOfferID,
-		}, scw.WithContext(ctx))
-		if err != nil {
-			return nil, fmt.Errorf("get offer %s: %w", effectiveOfferID, err)
-		}
-
-		optionIDs, optionAlreadyEnabled, err := privateNetworkOptionIDsForOffer(offer, effectiveSubscriptionPeriod)
-		if err != nil {
-			return nil, fmt.Errorf("resolve private-network option for offer %s: %w", effectiveOfferID, err)
-		}
-		privateNetworkOptionIDs = optionIDs
-
-		if optionAlreadyEnabled {
-			slog.Info("offer already includes private-network option", "offer_id", effectiveOfferID)
-		} else {
-			slog.Info("enabling private-network option during server order", "offer_id", effectiveOfferID, "option_ids", optionIDs)
-		}
+	key, err := client.IAM.GetSSHKey(&iam.GetSSHKeyRequest{SSHKeyID: a.SSHKeyID}, scw.WithContext(ctx))
+	if err != nil || key.ID != a.SSHKeyID || key.Disabled || key.ProjectID != project {
+		return nil, fmt.Errorf("approved SSH key unavailable, disabled or outside order project")
 	}
-
-	osInfo, err := client.Baremetal.GetOS(&baremetal.GetOSRequest{
-		Zone: params.Zone,
-		OsID: params.OSID,
-	}, scw.WithContext(ctx))
-	if err != nil {
-		return nil, fmt.Errorf("get OS %s: %w", params.OSID, err)
+	osInfo, err := client.Baremetal.GetOS(&baremetal.GetOSRequest{Zone: params.Zone, OsID: params.OSID}, scw.WithContext(ctx))
+	if err != nil || osInfo.ID != params.OSID || !osInfo.Enabled || !osInfo.CustomPartitioningSupported {
+		return nil, fmt.Errorf("approved OS unavailable or does not support custom partitioning")
 	}
-	if !osInfo.CustomPartitioningSupported {
-		return nil, fmt.Errorf("OS %s (%s) does not support custom partitioning", osInfo.Name, osInfo.ID)
-	}
-
 	partitioningSchema, err := buildInstallPartitioningSchema(params)
 	if err != nil {
 		return nil, fmt.Errorf("build install partitioning schema: %w", err)
 	}
-
-	serverName := strings.TrimSpace(params.Name)
-	if serverName == "" {
-		suffix := rand.Intn(99999) //nolint:gosec
-		serverName = fmt.Sprintf("rawkode-%s-%05d", time.Now().Format("20060102-150405"), suffix)
+	reservation, err := privateNetworkIPIDLookup(ctx, client.IPAM, region, params.PrivateNetworkID, params.PrivateNetworkReservedIP)
+	if err != nil || !validID(reservation) {
+		return nil, fmt.Errorf("verify approved private reservation before ordering")
 	}
-
-	req := &baremetal.CreateServerRequest{
-		Zone:        params.Zone,
-		OfferID:     effectiveOfferID,
-		Name:        serverName,
-		Description: "Provisioned by rawkode-cloud3 CLI (Talos)",
-		Install: &baremetal.CreateServerRequestInstall{
-			OsID:               params.OSID,
-			Hostname:           "talos-pivot",
-			SSHKeyIDs:          sshKeyIDs,
-			PartitioningSchema: partitioningSchema,
-		},
-		OptionIDs: privateNetworkOptionIDs,
-		UserData:  &cloudInitBytes,
+	if err := checkFleet(ctx, client, dir, project, params.Zone); err != nil {
+		return nil, err
 	}
-	if params.PrivateBootstrap != nil {
-		if privateNetworkID == "" {
-			return nil, fmt.Errorf("private bootstrap requires a network")
-		}
-		region, err := params.Zone.Region()
-		if err != nil {
-			return nil, err
-		}
-		if _, err := privateNetworkIPIDLookup(ctx, client.IPAM, region, privateNetworkID, params.PrivateNetworkReservedIP); err != nil {
-			return nil, fmt.Errorf("verify private reservation before ordering: %w", err)
-		}
-		// The provider assigns the VLAN only after attachment, so delay OS install.
-		req.Install = nil
-		req.UserData = nil
+	price, err := getQuote(ctx, client, params)
+	if err != nil {
+		return nil, err
+	}
+	record := orderRecord{Project: project, Name: params.Name, Zone: params.Zone, OfferName: params.OfferName, Approval: a,
+		NetworkID: params.PrivateNetworkID, ReservationID: reservation, PrivateIP: params.PrivateNetworkReservedIP, Quote: price}
+	if err := claimOrder(dir, &record); err != nil {
+		return nil, err
+	}
+	// Leave pending in place on every error. No other call orders, attaches
+	// or installs on this authority until the operator resolves the attempt.
+	req := &baremetal.CreateServerRequest{Zone: params.Zone, ProjectID: &project, Name: record.Name, OfferID: a.OfferID,
+		Tags: []string{"rawkode-cloud", record.Tag}, Description: "Provisioned by rkc",
+		CommitmentPeriod: baremetal.CommitmentPeriodOneMonth, OptionIDs: []string{}}
+	if a.OptionMode == "paid" {
+		req.OptionIDs = []string{a.PrivateNetworkOptionID}
 	}
 	server, err := client.Baremetal.CreateServer(req, scw.WithContext(ctx))
+	if err != nil || server == nil || !validID(server.ID) {
+		return nil, fmt.Errorf("unknown order outcome for %s (%s): reconcile pending.json and provider inventory, do not retry", record.Name, record.Tag)
+	}
+	record.ServerID = server.ID
+	if err := persist(dir, receipt(record.Name), record); err != nil {
+		return nil, fmt.Errorf("ordered %s but failed to record UUID: reconcile manually: %w", server.ID, err)
+	}
+	if !record.matches(server) {
+		return nil, fmt.Errorf("ordered %s with unexpected identity: reconcile manually", server.ID)
+	}
+	slog.Info("order recorded", "name", record.Name, "server_id", server.ID)
+	ready, err := WaitForReady(ctx, client, server.ID, params.Zone)
 	if err != nil {
-		return nil, fmt.Errorf("create server: %w", err)
+		return nil, fmt.Errorf("ordered %s, wait for delivery: %w", server.ID, err)
 	}
-
-	slog.Info("server ordered",
-		"server_id", server.ID,
-		"offer", effectiveOfferID,
-		"billing_cycle", effectiveSubscriptionPeriod,
-		"os", params.OSID,
-		"zone", params.Zone,
-	)
-
-	if params.PrivateBootstrap != nil {
-		if _, err := WaitForReady(ctx, client, server.ID, params.Zone); err != nil {
-			return nil, fmt.Errorf("ordered %s, wait for delivery: %w", server.ID, err)
-		}
+	if !record.matches(ready) || ready.Install != nil || ready.Commitment == nil || ready.Commitment.Period != req.CommitmentPeriod {
+		return nil, fmt.Errorf("identity, commitment or install state changed for %s: reconcile manually", server.ID)
 	}
-	if privateNetworkID != "" {
-		if strings.TrimSpace(params.PrivateNetworkReservedIP) != "" {
-			err = addServerPrivateNetworkWithReservedIP(ctx, client, params.Zone, server.ID, privateNetworkID, params.PrivateNetworkReservedIP)
-		} else {
-			_, err = client.BaremetalPrivateNetwork.AddServerPrivateNetwork(&baremetal.PrivateNetworkAPIAddServerPrivateNetworkRequest{
-				Zone:             params.Zone,
-				ServerID:         server.ID,
-				PrivateNetworkID: privateNetworkID,
-			}, scw.WithContext(ctx))
-		}
-		if err != nil {
-			return nil, fmt.Errorf("attach ordered server %s to private network: %w", server.ID, err)
-		}
-		slog.Info("server attached to private network", "server_id", server.ID, "private_network_id", privateNetworkID)
+	if err := addServerPrivateNetworkWithReservedIP(ctx, client, params.Zone, server.ID, params.PrivateNetworkID, params.PrivateNetworkReservedIP, reservation); err != nil {
+		return nil, fmt.Errorf("attach ordered server %s: %w", server.ID, err)
 	}
-
-	if params.PrivateBootstrap != nil {
-		script, err := params.PrivateBootstrap(ctx, server.ID)
-		if err != nil {
-			return nil, fmt.Errorf("ordered %s, prepare private boot: %w", server.ID, err)
-		}
-		data := []byte(script)
-		_, err = client.Baremetal.UpdateServer(&baremetal.UpdateServerRequest{ServerID: server.ID, Zone: params.Zone, UserData: &data}, scw.WithContext(ctx))
-		if err != nil {
-			return nil, fmt.Errorf("ordered %s, set cloud-init: %w", server.ID, err)
-		}
-		_, err = client.Baremetal.InstallServer(&baremetal.InstallServerRequest{ServerID: server.ID, Zone: params.Zone, OsID: params.OSID, Hostname: "talos-pivot", SSHKeyIDs: sshKeyIDs, PartitioningSchema: partitioningSchema}, scw.WithContext(ctx))
-		if err != nil {
-			return nil, fmt.Errorf("ordered %s, start installation: %w", server.ID, err)
-		}
+	script, err := params.PrivateBootstrap(ctx, server.ID)
+	if err != nil {
+		return nil, fmt.Errorf("ordered %s, prepare private boot: %w", server.ID, err)
+	}
+	data := []byte(script)
+	updated, err := client.Baremetal.UpdateServer(&baremetal.UpdateServerRequest{ServerID: server.ID, Zone: params.Zone, UserData: &data}, scw.WithContext(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("ordered %s, set cloud-init: %w", server.ID, err)
+	}
+	if !record.matches(updated) || updated.Install != nil {
+		return nil, fmt.Errorf("unexpected server state before install for %s: reconcile manually", server.ID)
+	}
+	installed, err := client.Baremetal.InstallServer(&baremetal.InstallServerRequest{ServerID: server.ID, Zone: params.Zone, OsID: params.OSID,
+		Hostname: "talos-pivot", SSHKeyIDs: []string{a.SSHKeyID}, PartitioningSchema: partitioningSchema}, scw.WithContext(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("ordered %s, start installation: %w", server.ID, err)
+	}
+	if !record.matches(installed) {
+		return nil, fmt.Errorf("ambiguous installation response for %s: reconcile manually", server.ID)
+	}
+	if err := finishOrder(dir); err != nil {
+		return nil, fmt.Errorf("ordered %s: reconcile journal: %w", server.ID, err)
 	}
 	return server, nil
 }
 
 // WaitForReady polls Scaleway until the server reaches a terminal state.
 func WaitForReady(ctx context.Context, client *Client, serverID string, zone scw.Zone) (*baremetal.Server, error) {
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTimer(0)
 	defer ticker.Stop()
 
 	timeout := time.After(45 * time.Minute)
@@ -197,6 +155,7 @@ func WaitForReady(ctx context.Context, client *Client, serverID string, zone scw
 		case <-timeout:
 			return nil, fmt.Errorf("server %s did not become ready within 45 minutes", serverID)
 		case <-ticker.C:
+			ticker.Reset(30 * time.Second)
 			server, err := client.Baremetal.GetServer(&baremetal.GetServerRequest{
 				Zone:     zone,
 				ServerID: serverID,
@@ -284,232 +243,7 @@ func partitionDeviceForInstall(disk string, number uint32) string {
 	return fmt.Sprintf("%s%d", disk, number)
 }
 
-func resolveOfferForBillingCycle(ctx context.Context, client *Client, zone scw.Zone, offerID, billingCycle string) (string, baremetal.OfferSubscriptionPeriod, error) {
-	offerID = strings.TrimSpace(offerID)
-	if offerID == "" {
-		return "", baremetal.OfferSubscriptionPeriodUnknownSubscriptionPeriod, fmt.Errorf("offer ID/name is required")
-	}
-
-	cycle := strings.TrimSpace(strings.ToLower(billingCycle))
-	if cycle == "" {
-		cycle = "hourly"
-	}
-
-	if !isLikelyUUID(offerID) {
-		var period baremetal.OfferSubscriptionPeriod
-		switch cycle {
-		case "hourly":
-			period = baremetal.OfferSubscriptionPeriodHourly
-		case "monthly":
-			period = baremetal.OfferSubscriptionPeriodMonthly
-		default:
-			return "", baremetal.OfferSubscriptionPeriodUnknownSubscriptionPeriod, fmt.Errorf("invalid billing cycle %q", billingCycle)
-		}
-		resolvedID, err := resolveOfferIDFromNameByPeriod(ctx, client, zone, offerID, period)
-		if err != nil {
-			return "", baremetal.OfferSubscriptionPeriodUnknownSubscriptionPeriod, err
-		}
-		return resolvedID, period, nil
-	}
-
-	offer, err := client.Baremetal.GetOffer(&baremetal.GetOfferRequest{
-		Zone:    zone,
-		OfferID: offerID,
-	}, scw.WithContext(ctx))
-	if err != nil {
-		return "", baremetal.OfferSubscriptionPeriodUnknownSubscriptionPeriod, fmt.Errorf("get offer %s: %w", offerID, err)
-	}
-
-	switch cycle {
-	case "hourly":
-		if offer.SubscriptionPeriod == baremetal.OfferSubscriptionPeriodHourly {
-			return offer.ID, offer.SubscriptionPeriod, nil
-		}
-		hourlyOfferID, err := resolveOfferIDByNameAndPeriod(ctx, client, zone, offer, baremetal.OfferSubscriptionPeriodHourly)
-		if err != nil {
-			return "", baremetal.OfferSubscriptionPeriodUnknownSubscriptionPeriod, err
-		}
-		return hourlyOfferID, baremetal.OfferSubscriptionPeriodHourly, nil
-	case "monthly":
-		if offer.SubscriptionPeriod == baremetal.OfferSubscriptionPeriodMonthly {
-			return offer.ID, offer.SubscriptionPeriod, nil
-		}
-		if offer.MonthlyOfferID != nil && *offer.MonthlyOfferID != "" {
-			return *offer.MonthlyOfferID, baremetal.OfferSubscriptionPeriodMonthly, nil
-		}
-		monthlyOfferID, err := resolveOfferIDByNameAndPeriod(ctx, client, zone, offer, baremetal.OfferSubscriptionPeriodMonthly)
-		if err != nil {
-			return "", baremetal.OfferSubscriptionPeriodUnknownSubscriptionPeriod, err
-		}
-		return monthlyOfferID, baremetal.OfferSubscriptionPeriodMonthly, nil
-	default:
-		return "", baremetal.OfferSubscriptionPeriodUnknownSubscriptionPeriod, fmt.Errorf("invalid billing cycle %q", billingCycle)
-	}
-}
-
-func resolveOfferIDFromNameByPeriod(ctx context.Context, client *Client, zone scw.Zone, offerName string, period baremetal.OfferSubscriptionPeriod) (string, error) {
-	trimmedName := strings.TrimSpace(offerName)
-	resp, err := client.Baremetal.ListOffers(&baremetal.ListOffersRequest{
-		Zone:               zone,
-		SubscriptionPeriod: period,
-		Name:               &trimmedName,
-	}, scw.WithAllPages(), scw.WithContext(ctx))
-	if err != nil {
-		return "", fmt.Errorf("list offers for %q (%s): %w", offerName, period, err)
-	}
-
-	if len(resp.Offers) == 0 {
-		return "", fmt.Errorf("no %s offer found matching %q", period, offerName)
-	}
-
-	normalizedQuery := normalizeOfferName(offerName)
-	for _, offer := range resp.Offers {
-		if offer == nil || offer.ID == "" {
-			continue
-		}
-		if strings.EqualFold(offer.Name, trimmedName) {
-			return offer.ID, nil
-		}
-	}
-	for _, offer := range resp.Offers {
-		if offer == nil || offer.ID == "" {
-			continue
-		}
-		if normalizeOfferName(offer.Name) == normalizedQuery {
-			return offer.ID, nil
-		}
-	}
-	for _, offer := range resp.Offers {
-		if offer == nil || offer.ID == "" {
-			continue
-		}
-		return offer.ID, nil
-	}
-
-	return "", fmt.Errorf("no usable %s offer found for %q", period, offerName)
-}
-
-func resolveOfferIDByNameAndPeriod(ctx context.Context, client *Client, zone scw.Zone, baseOffer *baremetal.Offer, period baremetal.OfferSubscriptionPeriod) (string, error) {
-	if baseOffer == nil {
-		return "", fmt.Errorf("base offer is nil")
-	}
-
-	name := baseOffer.Name
-	resp, err := client.Baremetal.ListOffers(&baremetal.ListOffersRequest{
-		Zone:               zone,
-		SubscriptionPeriod: period,
-		Name:               &name,
-	}, scw.WithAllPages(), scw.WithContext(ctx))
-	if err != nil {
-		return "", fmt.Errorf("list %s offers for %q: %w", period, baseOffer.Name, err)
-	}
-
-	for _, candidate := range resp.Offers {
-		if candidate == nil || candidate.ID == "" || candidate.ID == baseOffer.ID {
-			continue
-		}
-		if candidate.Name == baseOffer.Name {
-			return candidate.ID, nil
-		}
-	}
-	for _, candidate := range resp.Offers {
-		if candidate == nil || candidate.ID == "" || candidate.ID == baseOffer.ID {
-			continue
-		}
-		return candidate.ID, nil
-	}
-
-	return "", fmt.Errorf("could not find %s variant for offer %q (%s)", period, baseOffer.Name, baseOffer.ID)
-}
-
-func isLikelyUUID(value string) bool {
-	if len(value) != 36 {
-		return false
-	}
-	for i, ch := range value {
-		switch i {
-		case 8, 13, 18, 23:
-			if ch != '-' {
-				return false
-			}
-		default:
-			if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func normalizeOfferName(value string) string {
-	trimmed := strings.TrimSpace(strings.ToLower(value))
-	var b strings.Builder
-	b.Grow(len(trimmed))
-	for _, ch := range trimmed {
-		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
-			b.WriteRune(ch)
-		}
-	}
-	return b.String()
-}
-
-func privateNetworkOptionIDsForOffer(offer *baremetal.Offer, period baremetal.OfferSubscriptionPeriod) ([]string, bool, error) {
-	if offer == nil {
-		return nil, false, fmt.Errorf("offer is required")
-	}
-
-	var candidates []*baremetal.OfferOptionOffer
-	for _, option := range offer.Options {
-		if option == nil || option.PrivateNetwork == nil {
-			continue
-		}
-		if period != baremetal.OfferSubscriptionPeriodUnknownSubscriptionPeriod &&
-			option.SubscriptionPeriod != baremetal.OfferSubscriptionPeriodUnknownSubscriptionPeriod &&
-			option.SubscriptionPeriod != period {
-			continue
-		}
-		candidates = append(candidates, option)
-	}
-	if len(candidates) == 0 {
-		return nil, false, fmt.Errorf("offer %s (%s) does not expose a private-network option", offer.Name, offer.ID)
-	}
-
-	for _, option := range candidates {
-		if option.Enabled {
-			return nil, true, nil
-		}
-	}
-
-	for _, option := range candidates {
-		if !option.Manageable {
-			continue
-		}
-		optionID := strings.TrimSpace(option.ID)
-		if optionID == "" {
-			continue
-		}
-		return []string{optionID}, false, nil
-	}
-
-	return nil, false, fmt.Errorf("offer %s (%s) has no manageable private-network option to enable", offer.Name, offer.ID)
-}
-
-func listSSHKeyIDs(iamAPI *iam.API) ([]string, error) {
-	resp, err := iamAPI.ListSSHKeys(&iam.ListSSHKeysRequest{})
-	if err != nil {
-		return nil, fmt.Errorf("list ssh keys: %w", err)
-	}
-	if len(resp.SSHKeys) == 0 {
-		return nil, fmt.Errorf("no SSH keys found in Scaleway org")
-	}
-	ids := make([]string, len(resp.SSHKeys))
-	for i, key := range resp.SSHKeys {
-		ids[i] = key.ID
-	}
-	return ids, nil
-}
-
-func addServerPrivateNetworkWithReservedIP(ctx context.Context, client *Client, zone scw.Zone, serverID, privateNetworkID, reservedIP string) error {
+func addServerPrivateNetworkWithReservedIP(ctx context.Context, client *Client, zone scw.Zone, serverID, privateNetworkID, reservedIP, approvedID string) error {
 	reservedIP = strings.TrimSpace(reservedIP)
 	if reservedIP == "" {
 		return fmt.Errorf("reserved private IP cannot be empty")
@@ -528,6 +262,9 @@ func addServerPrivateNetworkWithReservedIP(ctx context.Context, client *Client, 
 		return err
 	}
 
+	if approvedID == "" || reservedIPID != approvedID {
+		return fmt.Errorf("private reservation ID changed after order")
+	}
 	req := &baremetalv3.PrivateNetworkAPIAddServerPrivateNetworkRequest{
 		Zone:             zone,
 		ServerID:         serverID,
@@ -565,43 +302,4 @@ func findPrivateNetworkIPIDByAddress(ctx context.Context, ipamAPI *ipam.API, reg
 	}
 
 	return "", fmt.Errorf("reserved ip %s was not found in private network %s", targetIPv4, privateNetworkID)
-}
-
-func fetchGitHubUserPublicKeys(ctx context.Context, username string) ([]string, error) {
-	url := fmt.Sprintf("https://github.com/%s.keys", username)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("build github keys request: %w", err)
-	}
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch github keys: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch github keys: unexpected status %s", resp.Status)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read github keys response: %w", err)
-	}
-
-	lines := strings.Split(string(body), "\n")
-	var keys []string
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" && (strings.HasPrefix(trimmed, "ssh-") || strings.HasPrefix(trimmed, "ecdsa-") || strings.HasPrefix(trimmed, "sk-")) {
-			keys = append(keys, trimmed)
-		}
-	}
-
-	if len(keys) == 0 {
-		return nil, fmt.Errorf("no SSH public keys found for %s", username)
-	}
-
-	return keys, nil
 }

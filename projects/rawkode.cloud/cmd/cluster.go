@@ -342,13 +342,8 @@ func phaseOrderServer(
 	op.SetContext("zone", zoneValue)
 	zone := scw.Zone(zoneValue)
 
-	// Resolve offer and OS
-	offerID, _, err := scaleway.ResolveOfferForBillingCycle(ctx, scwClient, zone, pool.Offer, pool.BillingCycle)
-	if err != nil {
-		return fmt.Errorf("resolve offer: %w", err)
-	}
-
-	osID, err := scaleway.ResolveUbuntuOSID(ctx, scwClient, zone, offerID)
+	// Resolve Ubuntu only for the exact approved monthly offer.
+	osID, err := scaleway.ResolveUbuntuOSID(ctx, scwClient, zone, pool.OrderApproval.OfferID)
 	if err != nil {
 		return fmt.Errorf("resolve ubuntu OS: %w", err)
 	}
@@ -373,26 +368,17 @@ func phaseOrderServer(
 	}
 	op.SetContext("privateNetworkID", network.PrivateNetworkID)
 
-	// Build Talos pivot cloud-init
-	cloudInit := talos.BuildCloudInit(talos.PivotParams{
-		TalosVersion:   cfg.Cluster.TalosVersion,
-		TalosSchematic: cfg.Cluster.TalosSchematic,
-		OSDisk:         pool.Disks.OS,
-		DataDisk:       pool.Disks.Data,
-	})
-
 	// Order the server
 	server, err := scaleway.OrderServer(ctx, scwClient, scaleway.ProvisionParams{
 		PrivateBootstrap:         privateBootstrap(cfg, pool, scwClient, zone, privateIP),
-		OfferID:                  offerID,
+		OfferName:                pool.Offer,
+		Approval:                 pool.OrderApproval,
 		Zone:                     zone,
 		OSID:                     osID,
 		Name:                     nodeName,
 		PrivateNetworkID:         network.PrivateNetworkID,
 		PrivateNetworkReservedIP: privateIP,
 		BillingCycle:             pool.BillingCycle,
-		CloudInitScript:          cloudInit,
-		SSHKeyGitHubUser:         "", // uses Scaleway API keys, falls back to default
 		PivotOSDisk:              pool.Disks.OS,
 		PivotDataDisk:            pool.Disks.Data,
 	})

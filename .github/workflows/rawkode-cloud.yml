@@ -13,14 +13,24 @@ on:
   push:
     branches: [main]
     paths: *paths
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the reviewed platform bundle to GHCR
+        type: boolean
+        required: true
+        default: false
+      reviewed_sha:
+        description: Full reviewed main commit SHA required for publication
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: rawkode-cloud-${{ github.ref }}
-  cancel-in-progress: true
+  group: rawkode-cloud-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   validate:
@@ -30,6 +40,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Verify release request
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$REVIEWED_SHA" == "$GITHUB_SHA" && "$REVIEWED_SHA" == "$(git rev-parse HEAD)" ]]
       - name: Sync repository configuration
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -75,7 +94,9 @@ jobs:
           chmod +x "$RUNNER_TEMP/warpgate"
           PATH="$RUNNER_TEMP:$PATH" bash tests/access.sh "$RUNNER_TEMP/rkc"
   publish:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.publish == true && inputs.reviewed_sha == github.sha && github.run_attempt == '1'
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -85,6 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Fetch pinned Flux
         working-directory: ${{ runner.temp }}
@@ -95,11 +117,17 @@ jobs:
       - name: Publish validated platform manifests
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
           REPOSITORY: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform
         run: |
+          set -euo pipefail
+          [[ "$REVIEWED_SHA" == "$GITHUB_SHA" && "$REVIEWED_SHA" == "$(git rev-parse HEAD)" ]]
           echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          "$RUNNER_TEMP/flux" push artifact "$REPOSITORY:$GITHUB_SHA" \
+          digest=$("$RUNNER_TEMP/flux" push artifact "$REPOSITORY:$GITHUB_SHA" \
             --path=projects/rawkode.cloud/gitops \
             --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA"
-          "$RUNNER_TEMP/flux" tag artifact "$REPOSITORY:$GITHUB_SHA" --tag latest
+            --revision="main@sha1:$GITHUB_SHA" --output json | jq -er '.digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          "$RUNNER_TEMP/flux" pull artifact "$REPOSITORY@$digest" --output "$RUNNER_TEMP/released"
+          diff -r --no-dereference projects/rawkode.cloud/gitops "$RUNNER_TEMP/released"
+          printf 'Verified %s at %s@%s\n' "$GITHUB_SHA" "$REPOSITORY" "$digest" >> "$GITHUB_STEP_SUMMARY"

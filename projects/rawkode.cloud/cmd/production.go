@@ -39,6 +39,9 @@ func validateOrder(cmd *cobra.Command, cfg *config.Config, pool *config.NodePool
 	if err := confirmTarget(cmd, "confirm-order", name); err != nil {
 		return err
 	}
+	if err := pool.OrderApproval.Validate(pool.BillingCycle); err != nil {
+		return err
+	}
 	active, ready := 0, 0
 	for _, n := range state.Nodes {
 		if err := matchReservation(cfg, n.Name, n.PrivateIP); err != nil {
@@ -68,7 +71,7 @@ func validateOrder(cmd *cobra.Command, cfg *config.Config, pool *config.NodePool
 			return fmt.Errorf("configure GitOps OCI repository, reviewed ociDigest and pinned Flux version before ordering")
 		}
 	}
-	return nil
+	return scaleway.CheckOrderJournal(cfg.Scaleway.ProjectID, name)
 }
 
 func managementLink(ctx context.Context, cfg *config.Config, client *scaleway.Client, zone scw.Zone, id string) (scaleway.ManagementLink, error) {

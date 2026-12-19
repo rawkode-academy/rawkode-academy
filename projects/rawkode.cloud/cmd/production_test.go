@@ -232,7 +232,40 @@ func TestProductionGuards(t *testing.T) {
 	if err := cmd.Flags().Set("confirm-order", name); err != nil {
 		t.Fatal(err)
 	}
+	if order() == nil {
+		t.Fatal("order allowed without price and SSH key approval")
+	}
+	var top uint32 = 10000
+	var zero uint32
+	a := &cfg.NodePools[0].OrderApproval
+	a.SSHKeyID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	a.OfferID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	a.PrivateNetworkOptionID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	a.Commitment, a.OptionMode = "one_month", "included"
+	a.MaxMonthlyCents, a.MaxSetupCents = &top, &zero
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if order() == nil {
+		t.Fatal("order allowed without a durable journal")
+	}
+	dir := filepath.Join(home, ".local", "state", "rawkode-cloud")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "authority"), []byte(cfg.Scaleway.ProjectID), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := order(); err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(dir, "pending.json")
+	if err := os.WriteFile(pending, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if order() == nil {
+		t.Fatal("order allowed after interruption")
+	}
+	if err := os.Remove(pending); err != nil {
 		t.Fatal(err)
 	}
 	digest := cfg.Flux.OCIDigest

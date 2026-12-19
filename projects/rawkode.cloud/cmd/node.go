@@ -60,10 +60,6 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	infClient, err := newInfisicalClient(ctx, cfg)
-	if err != nil {
-		return err
-	}
 	var (
 		name      string
 		privateIP string
@@ -80,6 +76,10 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 	}
 	name = pooledNodeName(cfg.Environment, pool.Name, slot)
 	if err := validateOrder(cmd, cfg, pool, state, name, false); err != nil {
+		return err
+	}
+	infClient, err := newInfisicalClient(ctx, cfg)
+	if err != nil {
 		return err
 	}
 	endpoint, err := controlPlaneEndpointFromState(state)
@@ -115,12 +115,7 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("node pool %q must define zone", pool.Name)
 	}
 	zone := scw.Zone(zoneValue)
-	offerID, _, err := scaleway.ResolveOfferForBillingCycle(ctx, scwClient, zone, pool.Offer, pool.BillingCycle)
-	if err != nil {
-		return fmt.Errorf("resolve offer: %w", err)
-	}
-
-	osID, err := scaleway.ResolveUbuntuOSID(ctx, scwClient, zone, offerID)
+	osID, err := scaleway.ResolveUbuntuOSID(ctx, scwClient, zone, pool.OrderApproval.OfferID)
 	if err != nil {
 		return fmt.Errorf("resolve ubuntu OS: %w", err)
 	}
@@ -143,23 +138,16 @@ func runNodeAdd(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("ensure network: %w", err)
 	}
 
-	cloudInit := talos.BuildCloudInit(talos.PivotParams{
-		TalosVersion:   cfg.Cluster.TalosVersion,
-		TalosSchematic: cfg.Cluster.TalosSchematic,
-		OSDisk:         pool.Disks.OS,
-		DataDisk:       pool.Disks.Data,
-	})
-
 	server, err := scaleway.OrderServer(ctx, scwClient, scaleway.ProvisionParams{
 		PrivateBootstrap:         privateBootstrap(cfg, pool, scwClient, zone, privateIP),
-		OfferID:                  offerID,
+		OfferName:                pool.Offer,
+		Approval:                 pool.OrderApproval,
 		Zone:                     zone,
 		OSID:                     osID,
 		Name:                     name,
 		PrivateNetworkID:         network.PrivateNetworkID,
 		PrivateNetworkReservedIP: privateIP,
 		BillingCycle:             pool.BillingCycle,
-		CloudInitScript:          cloudInit,
 		PivotOSDisk:              pool.Disks.OS,
 		PivotDataDisk:            pool.Disks.Data,
 	})

@@ -25,6 +25,19 @@ test("Warpgate is disabled without its own Worker secret", async () => {
 	}
 });
 
+test("existing Academy registrations are independent of the Warpgate secret", async () => {
+	const before = await clients();
+	const after = await clients(crypto.randomUUID());
+	for (const id of ["rawkode-cloud", "klustered-dev", "rawkode-academy-website", "rawkode-academy-mobile"]) {
+		const legacy = before.find((app) => app.clientId === id);
+		expect(legacy?.disabled).toBe(false);
+		expect(after.find((app) => app.clientId === id)).toEqual(legacy);
+	}
+	expect(before.find((app) => app.clientId === "rawkode-cloud")?.redirectUrls).toEqual([
+		"https://rawkode.cloud/v1/webapi/oidc/callback",
+	]);
+});
+
 test("Warpgate web and kubelogin have separate client types and redirects", async () => {
 	const secret = crypto.randomUUID();
 	const registered = await clients(secret);
