@@ -42,7 +42,7 @@ jobs:
         rustup toolchain install stable --profile minimal
         rustup default stable
         rustc --version
-    - name: Build DernMobileFFI, regenerate bindings, then swift test and xcodebuild test
+    - name: Build DernMobileFFI, regenerate bindings, then xcodebuild test
       working-directory: projects/dern
       run: scripts/ios.sh --test
     - name: Bindings match the committed ones

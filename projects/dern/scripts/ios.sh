@@ -12,7 +12,7 @@
 # Flags:
 #   --bindings-only   Only build host library and regenerate ios/Generated/*
 #   --skip-xcodebuild Build DernMobileFFI.xcframework + bindings without xcodebuild
-#   --test            Also run `swift test` and `xcodebuild test` (macOS)
+#   --test            Also run `xcodebuild test` on an iOS simulator (macOS)
 #   -h, --help        Show this help
 set -euo pipefail
 
@@ -173,7 +173,8 @@ fi
 
 if [[ "$skip_xcodebuild" == "false" ]]; then
 	if [[ "$run_tests" == "true" ]]; then
-		(cd ios && swift test)
+		# DernKitTests run in the app's Dern scheme on a simulator. A host
+		# `swift test` cannot link them: the xcframework has iOS slices only.
 		xcodebuild test \
 			-project ios/Dern.xcodeproj \
 			-scheme Dern \

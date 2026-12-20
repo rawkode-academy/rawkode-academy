@@ -54,7 +54,7 @@ CI runs the cuenv pipelines in `env.cue`: `pullRequest` and `default` run
 `fmt`, `clippy`, `test`, `deny`, `desktopTauriDeny`, `quint`, `build`,
 `iosBindings`, `desktopTauri` and `desktopTauriShell`; `devnet`, `fuzz` and
 `android` run as their own jobs; the hand-written `dern-ios` workflow runs
-`scripts/ios.sh --test` (`swift test` and `xcodebuild test` on a simulator)
+`scripts/ios.sh --test` (`xcodebuild test` on a simulator)
 on GitHub's macOS runners; `advisories` runs `deny` and
 `desktopTauriDeny` daily. `iosBindings` fails when `ios/Generated` differs
 from what `scripts/ios.sh --bindings-only` generates, so commit the

@@ -17,7 +17,7 @@ Native SwiftUI client and AutoFill Credential Provider extension backed by `dern
    ./scripts/ios.sh
    ```
 
-   Pass `--test` to also run `swift test` and `xcodebuild test`.
+   Pass `--test` to also run `xcodebuild test` on a simulator.
 3. Open `projects/dern/ios/Dern.xcodeproj` in Xcode, select your Apple Development Team for **Dern** and **DernCredentialProvider**, and verify matching App Group (`group.academy.rawkode.dern`) and Keychain Access Group (`$(AppIdentifierPrefix)academy.rawkode.dern.shared`) capabilities.
 4. On a physical iPhone (Credential Provider extensions do not activate in the Simulator), enable AutoFill under **Settings -> General -> AutoFill & Passwords -> Dern**.
 
