@@ -287,10 +287,10 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
+        // Only the decoded text crosses into the main actor.
+        let scanned = (metadataObjects.first as? AVMetadataMachineReadableCodeObject)?.stringValue
         MainActor.assumeIsolated {
-            guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-                  let value = readable.stringValue,
-                  value != lastDelivered else {
+            guard let value = scanned, value != lastDelivered else {
                 return
             }
             lastDelivered = value
