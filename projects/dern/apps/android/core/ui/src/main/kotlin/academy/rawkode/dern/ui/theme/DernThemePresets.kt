@@ -1,6 +1,5 @@
-// Generated from apps/flutter/lib/design_system/theme/theme_presets.dart
-// (the Flutter app's curated presets), so the native app keeps the colours
-// users chose. Edit the values here once Flutter is deleted.
+// Generated from the deleted Flutter app's curated theme presets, so the
+// native app keeps the colours users chose. Edit the values here.
 package academy.rawkode.dern.ui.theme
 
 import androidx.compose.ui.graphics.Color

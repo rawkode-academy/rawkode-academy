@@ -15,7 +15,7 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 // Each platform's own sources. UniFFI's generated bindings (ios/Generated,
 // and the Kotlin under build/) only call into Rust, so they are skipped.
 const platforms = {
-  android: { directories: ['apps/android', 'apps/flutter/android'], extensions: ['.kt', '.kts', '.java'] },
+  android: { directories: ['apps/android'], extensions: ['.kt', '.kts', '.java'] },
   ios: { directories: ['ios'], extensions: ['.swift', '.m', '.h'] },
   gpui: { directories: ['apps/desktop-gpui'], extensions: ['.rs'] },
 }

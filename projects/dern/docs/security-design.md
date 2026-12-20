@@ -11,8 +11,8 @@ Dern (Scots for *secret* or *hidden*) is a post-quantum, end-to-end encrypted pa
 ### 1.1 Architectural Boundaries
 
 ```text
-          ┌──────────── dern (CLI) / desktop / extension / flutter / android / ios ─────────────┐
-          │  clap CLI · Tauri v2 · MV3 + dern-nmh · Flutter · Kotlin Compose · SwiftUI/DernKit  │
+          ┌──────────────── dern (CLI) / desktop / extension / android / ios ─────────────────┐
+          │      clap CLI · Tauri v2 · MV3 + dern-nmh · Kotlin Compose · SwiftUI/DernKit      │
           └──────┬──────────────────────┬───────────────────────┬───────────────────────┬───────┘
                  │                      │                       │                       │
      ┌───────────▼──────────┐ ┌─────────▼──────────┐ ┌──────────▼─────────┐ ┌───────────▼──────────┐
@@ -34,7 +34,7 @@ Dern (Scots for *secret* or *hidden*) is a post-quantum, end-to-end encrypted pa
      dern-cue             dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
   rscue (pure Rust)       HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
   in-memory overlay       reuse HMAC,      keepass KDBX,      (Android, iOS &      6 Quint models
-  (no disk, no network)   2FA/passkeys     CSV/CXF/`.dern-backup` Flutter via FFI) (run + verify)
+  (no disk, no network)   2FA/passkeys     CSV/CXF/`.dern-backup` & iOS via FFI)  (run + verify)
 ```
 
 `dern-core` performs zero network, disk, or clock I/O. Every external dependency sits behind explicit traits in `dern_core::ports` (`Directory`, `Publisher`, `VaultTransport`, `PairingMailbox`, narrow `TrustStore` sub-traits `PinStore` / `RollbackStore` / `VaultCacheStore` / `OutboxStore` / `RotationStore` / `GeneratorHistoryStore` / `TravelStore` composed by `TrustStore`, `Evaluator`, `Clock`, `Signer`, `Opener`), while `crates/dern-core/src/engine/` is factored into focused sub-modules (`mod.rs`, `account.rs`, `sync.rs`, `items.rs`, `passkeys.rs`, `enterprise.rs`, `tests.rs`), allowing deterministic unit, property, and adversarial scenario testing without network dependencies.
@@ -217,9 +217,9 @@ CUE is evaluated in process by [rscue](https://github.com/rawkode/rscue), a pure
 
 ---
 
-## 6. Mobile & Cross-Platform Clients (`android/`, `ios/`, & `apps/flutter/`)
+## 6. Mobile Clients (`apps/android/` & `ios/`)
 
-Native Android, iOS, and Flutter native shells bind `crates/dern-mobile` (`DernClient`) via `UniFFI` and evaluate CUE schemas purely in memory through `dern-cue` (rscue, compiled into `dern-mobile`; no separate native library).
+The native Android and iOS apps bind `crates/dern-mobile` (`DernClient`) via `UniFFI` and evaluate CUE schemas purely in memory through `dern-cue` (rscue, compiled into `dern-mobile`; no separate native library).
 
 Every native client must keep the protections catalogued in [`client-conformance.md`](client-conformance.md) (S1-S28), which names the layer that enforces each one, its tests and each client's evidence. Removing or weakening a row there needs a change to this document in the same pull request. The shared policy behind them lives in `crates/dern-session` (§6.4).
 
@@ -237,11 +237,9 @@ Every native client must keep the protections catalogued in [`client-conformance
 - **AutoFill Credential Provider (`DernCredentialProvider`):** `ASCredentialProviderViewController` provides passwords, WebAuthn passkeys (`ios:webcredentials:<rpId>` + hardware `UV=1`), and iOS 18+ TOTP codes. It refuses `provideCredentialWithoutUserInteraction` (`cancelWithUserInteractionRequired`) so biometric/passphrase verification is always enforced. Sensitive extension view state is wiped synchronously and `DernClient` locked on `protectedDataWillBecomeUnavailableNotification`, `NSExtensionHostDidEnterBackground`, `viewDidDisappear`, and when `autoLockTimeoutSeconds` expires on the extension idle timer (never relying on `viewDidDisappear` alone); `NSExtensionHostWillResignActive` only covers the contents, since the biometric sheet for the extension's own unlock also triggers it.
 - **App Group, export auth, PDS purge & UI hardening:** Shared App Group container (`group.academy.rawkode.dern`) and Keychain Access Group (`academy.rawkode.dern.shared`) enforce `NSFileProtectionCompleteUnlessOpen` and `isExcludedFromBackup = true` (`AppGroupConfig`, never storing secrets in `UserDefaults`). `PrivacyShieldModifier` obscures contents when backgrounded, and `ClipboardManager` clears copied secrets on timeout or lock. Plaintext CSV exports are spreadsheet-safe by default on every client (a vault member could plant a formula in a shared item), and only an explicit exact option (`--exact` in the CLI, `exactCsv` on mobile) writes unneutralised values. Sensitive plaintext CSV/JSON and FIDO CXF exports re-verify `SecureEnclaveVault` (`unwrapDeviceKey` -> `.deviceKey`) or the local unlock passphrase (`.passphrase`) via `ExportAuthorization`, and Account/Onboarding UI expose PDS purge (`previewPurgePds*` / `purgePds*`) with exact typed-DID confirmation and local Secure Enclave/session reset.
 
-### 6.3 Multi-Platform Flutter Client (`apps/flutter/`)
+### 6.3 Flutter client (removed)
 
-- **No web client:** Flutter web is not a supported Dern client. The agent's loopback HTTP bridge it depended on has been removed, so a web build cannot reach a vault; the leftover `web/` target is deleted together with Flutter.
-- **Native bridge (`MethodChannelBridge`):** On Android and iOS, `MethodChannelBridge` (`academy.rawkode.dern/bridge`) delegates to native shells backed by Android Keystore/StrongBox (`FLAG_SECURE`, `setHideOverlayWindows(true)`, `EXTRA_IS_SENSITIVE`), Apple Secure Enclave (`UIPasteboard.localOnly`, privacy blur shield), and `DernClient` (`UniFFI`), enforcing `ExportAuthorization` and typed-DID PDS purge.
-- **Cryptographic CSPRNG & pure-Dart helpers:** `Csprng` strictly uses `Random.secure()` (zero `Math.random`), powering pure-Dart RFC 6238 TOTP (`SHA1`/`SHA256`/`SHA512`), GF(256) Shamir M-of-N (`2 <= M <= N <= 16`), 4,096-word EFF Diceware + generator, ISO/IEC 18004 QR matrix rendering, `AppLifecycleState` privacy shield blur, idle auto-lock, and 60-second clipboard clear.
+The Flutter app was deleted in December 2026. Its protections moved to Rust, Robolectric/Compose and XCTest tests; [client conformance](client-conformance.md#flutter-tests-and-their-replacements) maps each one.
 
 ### 6.4 Shared session layer (`crates/dern-session`)
 
@@ -354,12 +352,12 @@ The property tests in `crates/dern-session/tests/properties.rs` and the `session
 | Audit log, `vsss-rs` GF(256) Shamir, OIDC JWT & K8s ESO | `audit_log.rs`, `shamir.rs`, `workload.rs` | `properties.rs`, CLI integration tests | — | `parsers` (`AuditEntry`, `ShamirShare`, `combine_shares`, `RecoveryShareRecord`, `JwkSet`/`verify_oidc_jwt`) |
 | DID/handle/OAuth/SSRF/DNS anchor/PDS purge/WebAuthn (`ML-DSA`/CBOR/COSE) | `dern-atproto`, `passkey.rs`, `env_policy.rs` | `dern-atproto` devnet, `scripts/e2e.sh`, `oauth-e2e.mjs`, `dern account purge-pds` | — | `atproto`, `parsers` (`passkey` ML-DSA/CBOR/COSE/PKCS#8/CXF) |
 | Shared client session policy (`dern-session`) | `policy.rs`, `attempts.rs`, `clipboard.rs`, `reauth.rs`, `fields.rs`, `icons.rs`, `autofill.rs`, `browsers.rs` | `tests/properties.rs` (deadlines, wall-clock independence, tickets, clipboard, attempt floor) | — | `session` |
-| Desktop, Extension, Flutter, Android & iOS clients | `apps/desktop`, `apps/extension` (Vitest), `apps/flutter` (`flutter test`), `dern-mobile`, `android/`, `ios/Tests` | `desktop_backend.rs`, Extension WebAuthn/NMH/Shadow DOM, Flutter MethodChannel, Android/iOS PDS purge & export auth | — | — |
+| Desktop, Extension, Android & iOS clients | `apps/desktop`, `apps/extension` (Vitest), `dern-mobile`, `android/`, `ios/Tests` | `desktop_backend.rs`, Extension WebAuthn/NMH/Shadow DOM, Flutter MethodChannel, Android/iOS PDS purge & export auth | — | — |
 
 ### 9.2 Known Limitations & Residual Risks
 
 - **Metadata leakage:** PDS operators still observe account DIDs, space membership lists, record counts, padded ciphertext sizes (up to 256 KiB), and write timestamps.
 - **No external audit:** The protocol, CUE evaluation (including rscue), and client apps have undergone internal review, formal modelling, property testing, and fuzzing, not an external third-party cryptographic audit.
-- **Multi-process OAuth refresh:** Concurrent CLI invocations refreshing the same single-use refresh token simultaneously can invalidate the grant, requiring `dern login`.
+- **Multi-process OAuth refresh:** `dern` commands that share a home take an exclusive file lock (`oauth-refresh.lock`) for each refresh and first adopt any grant another process already rotated into the keyring (`SharedGrant`), so concurrent CLI runs no longer spend one refresh token twice. The desktop app, `dern-agent` and the mobile clients each keep a single in-process singleflight; running the agent and the desktop app on one keyring at once can still race.
 - **Out-of-band anchor hygiene:** Trust ultimately hinges on users verifying `TrustAnchor` fingerprints (or `_dern.<handle>` DNS anchors under DNSSEC/trusted DoH) before confirming contacts or joining shared vaults.
 - **Endpoint compromise:** While unlocked in memory, local OS compromises can inspect process memory or hijack inputs; keyring sealing relies on OS/hardware protectors (Android Keystore/StrongBox, Apple Secure Enclave, OS keychains, FIDO2 `hmac-secret`), while post-quantum `Signer`/`Opener` traits remain modular for future hardware PQ bindings.

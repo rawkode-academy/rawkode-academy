@@ -42,9 +42,25 @@ class OnboardingViewModelTest {
 
     private fun secret(text: String) = SecretInput.adopt(text.toCharArray())
 
-    private fun fill(route: OnboardingEvent, handle: String = "alice.example") {
+    private fun fill(
+        route: OnboardingEvent,
+        handle: String = "alice.example",
+        protection: KeyringProtection = KeyringProtection.Passphrase,
+    ) {
         viewModel.onEvent(route)
         viewModel.onEvent(OnboardingEvent.HandleChanged(handle))
+        viewModel.onEvent(OnboardingEvent.ProtectionChanged(protection))
+    }
+
+    @Test
+    fun aPhoneWithAScreenLockDefaultsToTheDeviceKey() {
+        viewModel.onEvent(OnboardingEvent.OpenCreateAccount)
+        assertEquals(KeyringProtection.DeviceKey, viewModel.state.value.form?.protection)
+        viewModel.onEvent(OnboardingEvent.Back)
+
+        service.deviceKeyAvailable = false
+        viewModel.onEvent(OnboardingEvent.OpenCreateAccount)
+        assertEquals(KeyringProtection.Passphrase, viewModel.state.value.form?.protection)
     }
 
     @Test
