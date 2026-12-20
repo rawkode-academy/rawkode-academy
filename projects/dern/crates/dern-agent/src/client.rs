@@ -39,7 +39,8 @@ impl AgentClient {
         Self::connect(socket_path_for_home(home)).await
     }
 
-    /// Connects to the default user-scoped agent socket / named pipe.
+    /// Connects to the agent for the default Dern home (`DERN_HOME`, else
+    /// `~/.dern`), or to `DERN_AGENT_SOCK`.
     pub async fn connect_default() -> Result<Self> {
         let path = default_socket_path()?;
         Self::connect(path).await
