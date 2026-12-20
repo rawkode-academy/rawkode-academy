@@ -2,13 +2,12 @@
 //
 // :platform holds the reusable, security-critical Kotlin (autofill, the
 // credential provider, the Keystore, the clipboard, auto-lock, the OAuth
-// keep-alive and recovery). The Flutter Android app (apps/flutter/android)
-// includes this same module, so there is one copy of that code.
+// keep-alive and recovery).
 //
 // :core:data is the typed repository over DernClient that the native app's
 // screens call, and :app is the native app, which wires the repository to
 // :platform through small adapters. Both need the UniFFI bindings
-// (scripts/android.sh), so the Flutter build includes neither.
+// (scripts/android.sh).
 //
 // :core:security is plain Kotlin with no Android dependency (secret input
 // buffers). :core:ui is the Compose design system and its secure primitives.

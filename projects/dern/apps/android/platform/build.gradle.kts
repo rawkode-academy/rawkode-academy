@@ -1,9 +1,8 @@
 // The reusable Android platform code: autofill, the credential provider, the
 // Keystore, the clipboard, auto-lock, the OAuth keep-alive and recovery.
-// Both the Flutter Android app and the native app depend on this module.
 //
-// Plugin versions come from the including build (apps/android or
-// apps/flutter/android), so they are not repeated here.
+// Plugin versions come from the including build (apps/android), so they are
+// not repeated here.
 plugins {
     id("com.android.library")
 }

@@ -8,9 +8,7 @@ plugins {
 }
 
 // Every Android module of this build runs Dern's custom Lint checks
-// (:lint-rules) in lintDebug, so a module added later cannot skip them. The
-// Flutter Android build includes :platform without this file, so it never
-// needs :lint-rules.
+// (:lint-rules) in lintDebug, so a module added later cannot skip them.
 subprojects {
     val lintRules = ":lint-rules"
     if (path != lintRules) {

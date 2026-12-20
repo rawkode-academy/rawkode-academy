@@ -5,8 +5,8 @@ every protection below. This file is the contract: each protection has an ID,
 the layer that enforces it, the shared tests that prove the shared part, and
 one evidence column per client.
 
-Flutter is being replaced by native clients. Until a client's column is
-complete, that client cannot be released (see [Rules](#rules)).
+The Flutter app has been deleted; native clients replace it. Until a
+client's column is complete, that client cannot be released (see [Rules](#rules)).
 
 ## Contents
 
@@ -224,7 +224,7 @@ ignoring `RootAuthInput`.
 
 ## Flutter tests and their replacements
 
-These Dart tests are deleted with `apps/flutter`. Each protection they
+These Dart tests were deleted with `apps/flutter`. Each protection they
 covered moves to a Rust test, a Robolectric or Compose test, or an XCTest.
 
 | Dart test | What it covered | Rust replacement | Android replacement | iOS replacement |
