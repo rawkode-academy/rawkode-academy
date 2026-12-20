@@ -26,11 +26,10 @@ let
 
   dernHome = if cfg.home != null then cfg.home else "${config.home.homeDirectory}/.dern";
 
-  chromiumIdForPath = import ./chromium-extension-id.nix lib;
-
   ext = cfg.browserExtension;
-  unpackedChromiumId = chromiumIdForPath ext.package.chromiumPath;
-  chromiumExtensionIds = lib.unique ([ unpackedChromiumId ] ++ ext.chromium.extraExtensionIds);
+  chromiumExtensionIds = lib.unique (
+    [ ext.package.chromiumExtensionId ] ++ ext.chromium.extraExtensionIds
+  );
 
   nativeMessagingHost = pkgs.callPackage ./native-messaging-host.nix {
     dern = cfg.package;
@@ -80,6 +79,14 @@ let
             "${support}/BraveSoftware/Brave-Browser/NativeMessagingHosts"
           else
             ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts";
+        source = "etc/chromium/native-messaging-hosts";
+      };
+      vivaldi-snapshot = {
+        dir =
+          if isDarwin then
+            "${support}/Vivaldi Snapshot/NativeMessagingHosts"
+          else
+            ".config/vivaldi-snapshot/NativeMessagingHosts";
         source = "etc/chromium/native-messaging-hosts";
       };
       vivaldi = {
@@ -157,9 +164,10 @@ in
         default = true;
         description = ''
           Whether to run `dern-agent`, the local unlock daemon, as a user service
-          (systemd on Linux, launchd on macOS). The browser extension needs it:
-          an agent that `dern unlock` starts on demand does not inherit the
-          extension IDs this module allows.
+          (systemd on Linux, launchd on macOS), with this module's `DERN_HOME`
+          and allowed extension IDs. An agent that `dern unlock` starts on
+          demand drops every `DERN_*` variable, so it allows only the official
+          Firefox and Chromium builds.
         '';
       };
 
@@ -229,10 +237,8 @@ in
             Whether to load the extension into {option}`programs.chromium`
             with `--load-extension`. Google Chrome ignores that flag; there,
             use "Load unpacked" on `~/.local/share/dern/browser-extension/chrome`.
-
-            Chromium names an unpacked extension after its path, so each new
-            build of the extension has a new ID and has to be paired with the
-            agent again.
+            A manifest key pins the extension's ID, so it stays paired with
+            the agent across rebuilds.
           '';
         };
 
@@ -241,8 +247,8 @@ in
           default = [ ];
           description = ''
             Further Chromium extension IDs allowed to reach the agent, such as
-            a store-installed build. The ID of this module's unpacked build is
-            always allowed.
+            a store-installed build. The official build's pinned ID is always
+            allowed.
           '';
         };
       };

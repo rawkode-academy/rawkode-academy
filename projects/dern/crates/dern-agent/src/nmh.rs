@@ -54,6 +54,10 @@ pub const NMH_ALLOWED_ORIGINS_ENV: &str = "DERN_NMH_ALLOWED_ORIGINS";
 pub const DEFAULT_ALLOWED_ORIGINS: &[&str] = &[
     // Official Dern Firefox extension ID.
     "dern@rawkode.academy",
+    // The Chromium build, whose manifest key pins this ID (see
+    // apps/extension/scripts/build.mjs). The key is public, so the ID only
+    // routes: SAS pairing is what admits an extension.
+    "chrome-extension://lknjbncofofgcgdcdkaenhcpljimjhoa/",
 ];
 
 const NMH_PROTOCOL_VERSION: u16 = 2;
@@ -1394,5 +1398,19 @@ mod tests {
         assert_ne!(server.sas_code(), Some(client.sas_code()));
         let request = client.seal_request(&AgentRequest::Status).unwrap();
         assert!(server.open_request(&request).is_err());
+    }
+
+    /// The Chromium ID is pinned by the manifest key in
+    /// `apps/extension/scripts/build.mjs`; its tests check the same ID.
+    #[test]
+    fn default_allowlist_admits_the_official_builds_only() {
+        let mut set = BTreeSet::new();
+        for &d in DEFAULT_ALLOWED_ORIGINS {
+            set.insert(normalize_extension_origin(d).expect("default origin is valid"));
+        }
+        let defaults = ExtensionAllowlist { origins: set };
+        assert!(defaults.contains("dern@rawkode.academy"));
+        assert!(defaults.contains("chrome-extension://lknjbncofofgcgdcdkaenhcpljimjhoa/"));
+        assert!(!defaults.contains("chrome-extension://abcdefghijklmnopabcdefghijklmnop/"));
     }
 }

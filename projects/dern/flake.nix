@@ -229,14 +229,11 @@
             };
           dern-browser-extension = pkgs.callPackage ./nix/browser-extension.nix { };
 
-          # The host for the extension built above, unpacked into Chromium
-          # from the store and installed into Firefox. The Home Manager module
+          # The host for the extension built above. The Home Manager module
           # builds its own, for the user's Dern home and extension IDs.
           dern-native-messaging-host = pkgs.callPackage ./nix/native-messaging-host.nix {
             inherit dern;
-            chromiumExtensionIds = [
-              (import ./nix/chromium-extension-id.nix lib dern-browser-extension.chromiumPath)
-            ];
+            chromiumExtensionIds = [ dern-browser-extension.chromiumExtensionId ];
           };
 
           dern-desktop = pkgs.callPackage ./nix/desktop.nix {
