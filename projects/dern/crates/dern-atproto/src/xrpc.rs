@@ -15,7 +15,7 @@ use crate::endpoint::{
     is_transient_status, read_bounded, read_bounded_bytes, transient_backoff,
 };
 use crate::identity::validate_did;
-use crate::oauth::{GrantSink, OAuthAuth, OAuthGrant};
+use crate::oauth::{GrantSink, OAuthAuth, OAuthGrant, SharedGrant};
 
 const MAX_TRANSIENT_RETRIES: u32 = 3;
 
@@ -513,13 +513,25 @@ impl Session {
     /// missing, expired, or rejected with an expired-token challenge, handing
     /// every rotated grant to `on_rotate` so the caller can persist it.
     pub fn oauth(xrpc: Xrpc, grant: OAuthGrant, on_rotate: Option<GrantSink>) -> Result<Self> {
+        Self::oauth_shared(xrpc, grant, on_rotate, None)
+    }
+
+    /// Like [`Self::oauth`], for a grant stored where other processes also
+    /// load it: refreshes go through `shared`, so two processes never spend
+    /// the same single-use refresh token. See [`SharedGrant`].
+    pub fn oauth_shared(
+        xrpc: Xrpc,
+        grant: OAuthGrant,
+        on_rotate: Option<GrantSink>,
+        shared: Option<SharedGrant>,
+    ) -> Result<Self> {
         let allow_local = xrpc.allow_insecure_local();
         let did = grant.did.clone();
         let pds = checked_base_url("pds", &grant.pds, allow_local)?
             .as_str()
             .trim_end_matches('/')
             .to_owned();
-        let auth = OAuthAuth::new(grant, on_rotate, allow_local)?;
+        let auth = OAuthAuth::new(grant, on_rotate, shared, allow_local)?;
         Ok(Self {
             xrpc,
             pds,

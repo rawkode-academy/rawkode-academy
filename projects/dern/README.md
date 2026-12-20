@@ -33,9 +33,11 @@ local working copy with `dern pull` and `dern push`.
 Read the [passkey recovery guide](docs/passkey-recovery.md) before setup.
 Use synthetic data only. Provider sync and physical keys still need verification.
 
-See [docs/security-design.md](docs/security-design.md) for the full threat
-model and cryptographic specification, and [specs/README.md](specs/README.md)
-for the Quint protocol models.
+See [THREAT_MODEL.md](THREAT_MODEL.md) for what Dern protects and from whom,
+[SECURITY.md](SECURITY.md) to report a vulnerability, and
+[docs/security-design.md](docs/security-design.md) for the full cryptographic
+specification. [specs/README.md](specs/README.md) covers the Quint protocol
+models.
 
 ## Cryptography
 
@@ -404,6 +406,57 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 - `DERN_NMH_ALLOWED_ORIGINS`: additional allowed Chrome/Firefox extension
   origins/IDs for `dern-nmh`.
 
+## Installing with Nix and Home Manager
+
+`flake.nix` builds every desktop client:
+
+| Package | What it is |
+| --- | --- |
+| `dern` (default) | The `dern` CLI with shell completions, and `dern-nmh` |
+| `dern-desktop` | The Tauri desktop app (Linux and macOS) |
+| `dern-gpui` | The GPUI desktop client, still a build spike (Linux) |
+| `dern-browser-extension` | The browser extension: unpacked Chromium and Firefox bundles and an unsigned Firefox XPI |
+| `dern-native-messaging-host` | `dern-nmh` with Firefox and Chromium host manifests for the extension above |
+
+The Android, iOS and Flutter apps are not packaged.
+
+`homeModules.default` (also `homeManagerModules.default`) adds
+`programs.dern` to Home Manager:
+
+```nix
+{
+  inputs.dern.url = "github:rawkode-academy/rawkode-academy?dir=projects/dern";
+
+  # In your Home Manager configuration:
+  imports = [ inputs.dern.homeModules.default ];
+  programs.dern = {
+    enable = true;                       # the CLI, and dern-agent as a user service
+    agent.sshAgent.enable = true;        # SSH_AUTH_SOCK=~/.dern/ssh-agent.sock
+    desktop.enable = true;               # the Tauri app
+    browserExtension = {
+      enable = true;                     # host manifests for Firefox, Chromium, Chrome and Brave
+      chromium.loadUnpacked = true;      # load it into programs.chromium
+      firefox.profiles = [ "default" ];  # install it into programs.firefox
+    };
+  };
+}
+```
+
+`dern-agent` runs as a systemd user service on Linux and a launchd agent on
+macOS, with `DERN_HOME` and the extension IDs it must accept. Run it as a
+service when you use the extension: an agent that `dern unlock` starts on
+demand drops every `DERN_*` variable, so it only accepts the official Firefox
+add-on.
+
+The extension is not in any store yet, so it installs unpacked. Chromium
+names an unpacked extension after its path, so every new build has a new ID,
+which the module allows, and needs pairing with the agent again. Google Chrome
+ignores `--load-extension`; use "Load unpacked" on
+`~/.local/share/dern/browser-extension/chrome`. The Firefox XPI is unsigned:
+only Developer Edition, Nightly, ESR and unbranded builds load it, and only
+with `browserExtension.firefox.allowUnsigned`, which lets that profile load any
+unsigned add-on.
+
 ## Layout, Build & Test
 
 `projects/dern` contains:
@@ -428,11 +481,30 @@ the Nix shell (`nix develop`):
 
 ```sh
 nix build .#dern                                # builds release CLI into ./result/bin/dern
+nix flake check                                 # the packages and, on Linux, the Home Manager module
 cargo fmt --all --check                         # or: cuenv task fmt
 cargo clippy --workspace --all-targets -- -D warnings   # or: cuenv task clippy
 cargo test --workspace                          # or: cuenv task test
 cargo deny check advisories sources licenses    # or: cuenv task deny
 ```
+
+### Releases
+
+Pushing a `dern-v*` tag runs `.github/workflows/dern-release.yml`. It builds
+the CLI with `nix build .#dern`, builds it again with `--rebuild` and fails
+unless both match bit for bit, generates a CycloneDX SBOM from `Cargo.lock`,
+attaches Sigstore build provenance and an SBOM attestation, and publishes a
+draft GitHub release with the binary, its NAR hash and `SHA256SUMS`.
+
+To check a release:
+
+```sh
+gh attestation verify dern-x86_64-linux --repo rawkode-academy/rawkode-academy
+scripts/verify-release.sh dern-v0.1.0     # rebuilds from the tag with Nix and compares the NAR hash
+```
+
+The binary is linked against the Nix store, so it runs on a machine with Nix
+(or after `nix copy`); other Linux users should build from source for now.
 
 ### Desktop (`apps/desktop`)
 
@@ -505,6 +577,11 @@ membership, key rotation and the original item version. Conflicting drafts
 stay in the outbox. Shared links must be edited in the source vault. Opening
 a new vault, changing membership and registering passkeys still require the
 network.
+
+On a phone with a screen lock, set-up protects the keyring with a Keystore
+key unlocked by that screen lock, so there is no passphrase to choose. Pick
+**Passphrase** on the set-up screen to use one instead; a phone without a
+screen lock always asks for one.
 
 Sync reuses unchanged writer revisions. For this account's changed repository
 it requests paginated `com.atproto.space.listRepoOps` changes, including the

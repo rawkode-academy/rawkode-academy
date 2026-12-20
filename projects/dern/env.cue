@@ -432,12 +432,14 @@ tasks: {
 		inputs: ["specs/**", "scripts/quint.sh", "env.cue"]
 	}
 
-	// Builds the dern binary as a Nix package in the sandbox.
+	// Builds the Nix packages in the sandbox: the CLI, the browser extension
+	// and its Native Messaging host, and the Tauri desktop app, and checks the
+	// Home Manager module that installs them.
 	build: schema.#Task & {
-		description: "Build the dern package with Nix"
+		description: "Build the Nix packages and check the Home Manager module"
 		command:     "nix"
-		args: ["build", "--no-link", "-L", ".#dern"]
-		inputs: _rust
+		args: ["build", "--no-link", "-L", ".#dern", ".#dern-browser-extension", ".#dern-native-messaging-host", ".#dern-desktop", ".#checks.x86_64-linux.home-manager-module"]
+		inputs: list.Concat([_rust, ["nix/**", "apps/extension/**", "apps/desktop/**"]])
 	}
 
 	devnet: schema.#Task & {

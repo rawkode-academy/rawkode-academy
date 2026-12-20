@@ -167,13 +167,27 @@
             # rscue's loader links ureq with rustls' aws-lc-rs provider (never
             # used: dern-cue keeps rscue offline). nixpkgs' cargo hook makes
             # aws-lc-sys link a system AWS-LC, found through pkg-config.
-            nativeBuildInputs = [ pkgs.pkg-config ];
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.installShellFiles
+            ];
             buildInputs = [ pkgs.aws-lc ];
             DERN_FIDO_PYTHON = "${pkgs.python3.withPackages (ps: [ ps.fido2 ])}/bin/python3";
+            # The CLI and the browser extension's Native Messaging host.
             cargoBuildFlags = [
               "--package"
               cliToml.package.name
+              "--package"
+              "dern-agent"
+              "--bins"
             ];
+
+            postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+              installShellCompletion --cmd dern \
+                --bash <(HOME=$TMPDIR $out/bin/dern completions bash) \
+                --zsh <(HOME=$TMPDIR $out/bin/dern completions zsh) \
+                --fish <(HOME=$TMPDIR $out/bin/dern completions fish)
+            '';
 
             # CI runs the full suite with `cargo test --workspace`; the package
             # build only proves the binary compiles and links.
@@ -212,9 +226,33 @@
                 rustc = crossToolchain;
               };
             };
+          dern-browser-extension = pkgs.callPackage ./nix/browser-extension.nix { };
+
+          # The host for the extension built above, unpacked into Chromium
+          # from the store and installed into Firefox. The Home Manager module
+          # builds its own, for the user's Dern home and extension IDs.
+          dern-native-messaging-host = pkgs.callPackage ./nix/native-messaging-host.nix {
+            inherit dern;
+            chromiumExtensionIds = [
+              (import ./nix/chromium-extension-id.nix lib dern-browser-extension.chromiumPath)
+            ];
+          };
+
+          dern-desktop = pkgs.callPackage ./nix/desktop.nix {
+            inherit rustPlatform;
+            # The hook's cargo must be fenix's too, for rust-version 1.100.
+            cargo-tauri = pkgs.cargo-tauri // {
+              hook = pkgs.cargo-tauri.hook.override { cargo = fenixToolchain; };
+            };
+          };
         in
         {
-          inherit dern;
+          inherit
+            dern
+            dern-browser-extension
+            dern-native-messaging-host
+            dern-desktop
+            ;
           default = dern;
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit dern-gpui; }
@@ -225,15 +263,32 @@
     {
       packages = forAllSystems packagesFor;
 
+      # Adds this flake's packages to nixpkgs, for systems it builds for.
+      overlays.default =
+        final: _prev:
+        lib.filterAttrs (name: _: name != "default") (
+          self.packages.${final.stdenv.hostPlatform.system} or { }
+        );
+
+      # programs.dern for Home Manager: the CLI, the agent as a user service,
+      # the desktop app and the browser extension's Native Messaging host.
+      homeModules.default = import ./nix/home-manager.nix self;
+      homeManagerModules.default = self.homeModules.default;
+
       checks = forAllSystems (
         pkgs:
         let
           packages = self.packages.${pkgs.stdenv.hostPlatform.system};
         in
         {
-          inherit (packages) dern;
+          inherit (packages) dern dern-browser-extension dern-native-messaging-host;
         }
-        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit (packages) dern-gpui; }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          inherit (packages) dern-gpui;
+          home-manager-module = pkgs.callPackage ./nix/home-manager-check.nix {
+            module = self.homeModules.default;
+          };
+        }
         // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           inherit (packages) dern-gpui-aarch64-linux;
         }

@@ -1,0 +1,96 @@
+# Dern threat model
+
+This is the short, reviewable statement of what Dern protects, from whom, and
+what it does not try to stop. The cryptographic detail behind each claim is in
+[docs/security-design.md](docs/security-design.md); the protocol models are in
+[specs/](specs/README.md). Report a way to break any claim here through
+[SECURITY.md](SECURITY.md).
+
+Status: draft for outside review
+([rawkode/dern#28](https://github.com/rawkode/dern/issues/28)). Dern has not
+had an external audit.
+
+## What Dern protects
+
+| Asset | Where it lives | Goal |
+| --- | --- | --- |
+| Item contents (passwords, TOTP seeds, keys, notes, attachments) | Encrypted records and blobs on PDSes; decrypted only on unlocked devices | Confidentiality and integrity against everyone outside the vault |
+| Vault keys (one per epoch) | Wrapped to each member device in envelope records | Only current members' devices can unwrap the current epoch |
+| Account root key | Offline recovery kit, or WebAuthn PRF passkeys | Only the account holder can certify devices and rotate the root |
+| Device keys | Local keyring, sealed by a passphrase or hardware (Keystore, Secure Enclave, OS keychain, FIDO2) | Unusable from a copied disk or backup |
+| Vault membership | Signed membership log in the vault space | Only the vault's authority changes who is a member |
+| Who can see what (metadata) | PDS, public repo, DNS | Kept to what [Accepted risks](#accepted-risks) lists |
+
+## Who might attack, and what they can do
+
+| Actor | Assumed power | What Dern still guarantees |
+| --- | --- | --- |
+| **A PDS or network operator** (including a future quantum adversary recording traffic) | Reads every record and blob; drops, delays, replays, reorders or forges records; serves different views to different readers; breaks classical atproto auth and TLS | Cannot read items or forge a record any Dern client accepts. Cannot roll an item or the membership log back below what a device has seen. Cannot keep a removed member's key in use once a reader sees the removal. Can deny service. |
+| **A former vault member** | Kept every key they ever held | Cannot read anything written after the rotation that removed them. Can read what they could read before. |
+| **A current vault member** (reader, writer or co-owner) | Holds the current epoch key and a valid device | A reader cannot write. A writer cannot change membership, inject code through item types or environment values, or hide an edit by another member. Only the authority signs membership changes. |
+| **A web page** | Runs any script in its own origin and frames | Cannot read Dern's storage, click Dern's UI for the user, or get a login for another origin. Runs no Dern code at all unless the user opted in to all-site autofill. |
+| **Another app or user on the same machine** | Runs as a different OS user, or as an unprivileged app | Cannot reach the agent socket (same-UID check), the keyring (0600, sealed) or the clipboard after expiry. |
+| **Someone with the device while it is locked** (theft, seizure, border search) | Has the disk and backups | Cannot open the keyring without the passphrase or hardware key. Travel Mode removes chosen vaults from the device. |
+| **A pairing eavesdropper** | Sees or relays the pairing ticket and mailbox | Cannot join unless both screens show the same code and the user confirms it. |
+| **A malicious import file or vault config** | Crafted 1Password, Bitwarden, KeePass, CSV or CUE input | Bounded memory and time; no disk or network access during evaluation. |
+
+## Trust boundaries
+
+1. **The unlocked device is trusted.** Its OS, memory, clock and the user's
+   eyes form the trusted computing base. Everything else, including every
+   byte a PDS returns, is checked before use (`view::build`).
+2. **The root key is the anchor of an account.** Contacts trust it on first
+   use only after comparing its fingerprint out of band, or through a
+   `_dern.<handle>` DNS anchor checked with DNSSEC or trusted DoH.
+3. **The vault authority is the anchor of a vault.** Membership changes must
+   chain to the authority's signature.
+4. **The browser extension trusts `dern-agent`, not the page.** The extension
+   holds no secrets; every request goes to the agent over an X-Wing channel
+   confirmed by a six-digit code.
+
+## Non-goals
+
+- Protecting secrets on a device that is compromised while unlocked (malware,
+  a hostile OS, a keylogger, a shoulder-surfer).
+- Hiding from a PDS that the account uses Dern, how many vaults it has, who
+  is in them, how big items are or when they change. See
+  [rawkode/dern#55](https://github.com/rawkode/dern/issues/55) for hiding
+  this from the public.
+- Revoking what a removed member already read.
+- Availability. A PDS or network can always refuse to serve.
+- Recovering an account whose recovery kit, passkeys and every device are
+  all lost.
+
+## Accepted risks
+
+- **Metadata:** PDS operators see DIDs, space membership, record counts,
+  padded sizes (up to 256 KiB) and write times. The public repo currently
+  shows that an account uses Dern
+  ([rawkode/dern#55](https://github.com/rawkode/dern/issues/55)).
+- **Trust on first use:** a user who confirms a contact without comparing the
+  fingerprint can be given the wrong key.
+- **Classical atproto auth:** OAuth sessions, space credentials and repo
+  signatures are classical. Dern does not rely on them for confidentiality or
+  integrity, only to reach the PDS.
+- **Same-account races:** two devices of one account writing the same item at
+  once both keep their versions in history; the later one wins.
+- **No external audit yet** ([rawkode/dern#29](https://github.com/rawkode/dern/issues/29)),
+  and the post-quantum crates are pre-1.0 (pinned, with known-answer tests).
+
+## How the claims are checked
+
+| Layer | Where |
+| --- | --- |
+| Scenario tests against a malicious network | `crates/dern-core/src/engine/tests.rs` |
+| Property tests | `crates/dern-core/tests/properties.rs` |
+| Known-answer tests for the post-quantum primitives | `crates/dern-core/tests/kat.rs` |
+| Protocol models, each with an attacker and a must-fail check | `specs/*.qnt`, `scripts/quint.sh` |
+| Fuzzing of every parser | `fuzz/`, `scripts/fuzz.sh` |
+| Client protections, one row per protection | [docs/client-conformance.md](docs/client-conformance.md) |
+| Open weaknesses | [Security issues in rawkode/dern](https://github.com/rawkode/dern/issues?q=is%3Aopen+label%3Asecurity) |
+
+## Changing this document
+
+Update it in the same pull request as any change to the trust model, a
+non-goal or an accepted risk, and update the README's status note if a
+guarantee is weakened.

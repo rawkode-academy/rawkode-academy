@@ -269,12 +269,7 @@ private fun ProtectionSection(
 ) {
     Text(PROTECTION_TITLE, style = MaterialTheme.typography.titleMedium)
     Column(Modifier.selectableGroup()) {
-        ProtectionOption(
-            label = PASSPHRASE_OPTION_TEXT,
-            selected = form.protection == KeyringProtection.Passphrase,
-            enabled = !state.busy,
-            onSelect = { onEvent(OnboardingEvent.ProtectionChanged(KeyringProtection.Passphrase)) },
-        )
+        // The default comes first: the screen lock when the phone has one.
         if (state.deviceKeyAvailable) {
             ProtectionOption(
                 label = DEVICE_KEY_OPTION_TEXT,
@@ -283,6 +278,12 @@ private fun ProtectionSection(
                 onSelect = { onEvent(OnboardingEvent.ProtectionChanged(KeyringProtection.DeviceKey)) },
             )
         }
+        ProtectionOption(
+            label = PASSPHRASE_OPTION_TEXT,
+            selected = form.protection == KeyringProtection.Passphrase,
+            enabled = !state.busy,
+            onSelect = { onEvent(OnboardingEvent.ProtectionChanged(KeyringProtection.Passphrase)) },
+        )
     }
     when (form.protection) {
         KeyringProtection.DeviceKey -> if (state.strongBiometricAvailable) {

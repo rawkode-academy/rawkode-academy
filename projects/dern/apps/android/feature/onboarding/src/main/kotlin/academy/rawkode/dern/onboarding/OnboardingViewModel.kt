@@ -239,7 +239,13 @@ class OnboardingViewModel(private val service: OnboardingService) : ViewModel() 
         val deviceKeyAvailable = service.deviceKeyAvailable
         mutableState.value = OnboardingUiState(
             route = route,
-            form = SetUpForm(route = route, deviceName = service.suggestedDeviceName()),
+            // A phone with a screen lock unlocks with it by default: two
+            // fewer fields on first set-up. A passphrase stays one tap away.
+            form = SetUpForm(
+                route = route,
+                deviceName = service.suggestedDeviceName(),
+                protection = if (deviceKeyAvailable) KeyringProtection.DeviceKey else KeyringProtection.Passphrase,
+            ),
             deviceKeyAvailable = deviceKeyAvailable,
             strongBiometricAvailable = deviceKeyAvailable && service.strongBiometricAvailable,
         )

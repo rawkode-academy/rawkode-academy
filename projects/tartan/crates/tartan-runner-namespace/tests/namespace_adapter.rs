@@ -8,7 +8,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -701,10 +700,8 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         "CreateInstance PID 1 must run in --standby mode so it never races with RunCommandSync"
     );
     assert_eq!(container["volumes"], json!([]));
-    assert_eq!(
-        container["environment"],
-        json!(BTreeMap::<String, String>::new())
-    );
+    assert_eq!(container["env_vars"], json!([]));
+    assert!(container.get("environment").is_none());
     let payload_text = payload.to_string();
     assert!(!payload_text.contains("super-secret-ns-token"));
 
@@ -768,7 +765,7 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     }
 
     // Verify RegistryLogin.grant was NOT passed in --spec-b64 CLI args, and WAS passed via
-    // command.environment[TARTAN_BOOTSTRAP_REGISTRY_GRANT].
+    // Namespace's command.env_vars (an unknown field such as `environment` is ignored).
     let cmd_payload = seen_run_cmd
         .lock()
         .await
@@ -786,9 +783,18 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         !spec_raw.contains("tartan_ci_"),
         "registry grant must NEVER appear in --spec-b64 CLI args: {spec_raw}"
     );
-    let env_grant = cmd_payload["command"]["environment"][REGISTRY_GRANT_ENV_VAR]
-        .as_str()
-        .expect("grant in command.environment");
+    assert!(cmd_payload["command"].get("environment").is_none());
+    let env_var = |name: &str| {
+        cmd_payload["command"]["env_vars"]
+            .as_array()
+            .expect("command.env_vars")
+            .iter()
+            .find(|var| var["name"] == name)
+            .map(|var| var["value"].clone())
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let env_grant = env_var(REGISTRY_GRANT_ENV_VAR);
+    let env_grant = env_grant.as_str().expect("grant in command.env_vars");
     assert!(env_grant.starts_with("tartan_ci_att_1_"));
 
     // The bootstrap is detached and told where and how to push its result.
@@ -803,7 +809,7 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         "https://code.rawkode.academy/-/ci/attempts/att_1/result"
     );
     assert_eq!(
-        cmd_payload["command"]["environment"][RESULT_TOKEN_ENV_VAR],
+        env_var(RESULT_TOKEN_ENV_VAR),
         json!(tartan_forge::ci::registry::result_secret(
             "att_1", "lease_1"
         ))
