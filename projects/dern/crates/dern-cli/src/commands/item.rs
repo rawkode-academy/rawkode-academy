@@ -1510,6 +1510,7 @@ async fn list_items(engine: &crate::context::DernEngine, vault: &str, json: bool
                     "archived": p.archived,
                     "needsRotation": p.needs_rotation,
                     "hasTotp": p.has_totp(),
+                    "conflicts": view.item_conflicts(&item.record.item_id).len(),
                 })
             })
             .collect();
@@ -1522,6 +1523,9 @@ async fn list_items(engine: &crate::context::DernEngine, vault: &str, json: bool
                     "  -> {}",
                     sanitize_terminal(p.fields.get("vault").map_or("?", String::as_str))
                 )
+            } else if !view.item_conflicts(&item.record.item_id).is_empty() {
+                // Edits are refused until a branch is chosen.
+                "  [conflict: dern item conflicts]".to_owned()
             } else if p.needs_rotation {
                 "  [rotate]".to_owned()
             } else {

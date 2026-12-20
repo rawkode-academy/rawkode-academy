@@ -261,7 +261,7 @@ dern item untrash Personal github
 dern item trashed Personal
 dern item purge Personal github
 dern item conflicts Team
-dern item resolve Team <item-id>
+dern item resolve Team <item-id>                # or --branch <digest>; edits wait until you choose
 dern item attach Personal github ./recovery.txt --mime text/plain
 dern item blob list Personal github
 dern item download Personal github <blob-id> --out ./restored.txt
@@ -282,6 +282,13 @@ dern vault rotate api-prod
 dern vault compact api-prod --retention 30d
 dern item share Personal netflix bob.example.com --ttl 7d
 ```
+
+When two writers in a shared vault save the same version of an item, both
+branches are kept and `dern item list` marks the item `[conflict]`. Until
+someone picks a branch with `dern item resolve`, Dern refuses ordinary edits,
+trash and favourite changes to that item on every client, so no edit can
+quietly bury the other branch. Writes from two devices of one account never
+conflict: the second lands on top of the first, and both stay in the history.
 
 ### 3. Secret References, Injection, `run`, Plugins & Completions
 

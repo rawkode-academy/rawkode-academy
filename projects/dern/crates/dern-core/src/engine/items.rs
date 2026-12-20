@@ -316,6 +316,40 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .0)
     }
 
+    /// Like [`Self::write_version`], but for a write that settles the
+    /// item's conflict: the user chose what the new version holds, so it may
+    /// supersede every competing branch.
+    pub(super) async fn write_version_resolving(
+        &self,
+        view: &VaultView,
+        item_id: &str,
+        plaintext: &ItemPlaintext,
+    ) -> Result<ItemRecord> {
+        Ok(self
+            .write_version_with(view, item_id, plaintext, true, Branches::Supersede)
+            .await?
+            .0)
+    }
+
+    /// Refuses an ordinary write to an item with unresolved branches.
+    /// Internal items (the account index, contacts) are rewritten whole by
+    /// Dern itself and have no branch for a user to pick, so they are left
+    /// to the deterministic winner.
+    fn refuse_unresolved_conflict(
+        view: &VaultView,
+        item_id: &str,
+        plaintext: &ItemPlaintext,
+    ) -> Result<()> {
+        let branches = view.item_conflicts(item_id).len();
+        if branches == 0 || plaintext.kind.is_internal() {
+            return Ok(());
+        }
+        Err(Error::UnresolvedConflict {
+            item_id: item_id.to_owned(),
+            branches,
+        })
+    }
+
     /// Writes `plaintext` as the next version of `item_id` on top of the
     /// newest version in `view`.
     ///
@@ -329,6 +363,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// if the vault had to be synced again, the fresh view it was written
     /// on. With `index` false the local item index is left for the caller
     /// to refresh.
+    ///
+    /// The write is refused with [`Error::UnresolvedConflict`] while the
+    /// item has competing branches from concurrent writers, in `view` or in
+    /// a view synced for a retry: building on the winner would bury them.
     pub(super) async fn write_version_synced(
         &self,
         view: &VaultView,
@@ -336,11 +374,26 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         plaintext: &ItemPlaintext,
         index: bool,
     ) -> Result<(ItemRecord, Option<VaultView>)> {
+        self.write_version_with(view, item_id, plaintext, index, Branches::Refuse)
+            .await
+    }
+
+    async fn write_version_with(
+        &self,
+        view: &VaultView,
+        item_id: &str,
+        plaintext: &ItemPlaintext,
+        index: bool,
+        branches: Branches,
+    ) -> Result<(ItemRecord, Option<VaultView>)> {
         let mut fresh: Option<VaultView> = None;
         let mut conflicts = 0usize;
         loop {
             let current = fresh.as_ref().unwrap_or(view);
             self.require_item_writer(current)?;
+            if branches == Branches::Refuse {
+                Self::refuse_unresolved_conflict(current, item_id, plaintext)?;
+            }
             let now = self.clock.now();
             let (version, prev) = match current.latest.get(item_id) {
                 Some(cur) => (next_version(cur.record.version)?, Some(cur.record.digest())),
@@ -768,7 +821,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// sync and on every sync after a conflict.
     ///
     /// Returns one result per entry attempted, in order. An entry the vault
-    /// refuses ([`Error::Protocol`] or [`Error::Malformed`], such as a
+    /// refuses ([`Error::Protocol`], [`Error::Malformed`] or [`Error::UnresolvedConflict`], such as a
     /// schema violation) gets its error and the batch goes on. Any other
     /// error (network, authorization, rollback) is recorded for that entry
     /// and ends the batch, so the result can be shorter than `items`:
@@ -809,9 +862,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
             since_sync += 1;
             let outcome = self.import_batch_entry(&mut view, head, entry).await;
-            let halt = outcome
-                .as_ref()
-                .is_err_and(|e| !matches!(e, Error::Protocol(_) | Error::Malformed { .. }));
+            let halt = outcome.as_ref().is_err_and(|e| {
+                !matches!(
+                    e,
+                    Error::Protocol(_) | Error::Malformed { .. } | Error::UnresolvedConflict { .. }
+                )
+            });
             results.push(outcome);
             if halt {
                 break;
@@ -1305,7 +1361,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             cur.plaintext.created_at
         };
         plaintext.updated_at = now;
-        self.write_version(&view, item_id, &plaintext).await
+        self.write_version_resolving(&view, item_id, &plaintext)
+            .await
     }
 
     /// Resolves a conflicting item by choosing one of the existing competing
@@ -1938,6 +1995,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     "item {} no longer exists remotely (queued on v{bv})",
                     entry.item_id
                 )),
+                // Writing on top of the winner would bury the other
+                // branches (S28): keep the draft until the user picks one.
+                (_, _, Some(cur))
+                    if !cur.plaintext.kind.is_internal()
+                        && !view.item_conflicts(&entry.item_id).is_empty() =>
+                {
+                    Some(format!(
+                        "{} has unresolved conflicting versions; resolve them first",
+                        entry.item_id
+                    ))
+                }
                 _ if matches!(&entry.op, OfflineWriteOp::Upsert(pt) if find_active_or_archived_by_name(&view,&pt.name).is_some_and(|i| i.record.item_id != entry.item_id)) => {
                     Some("A different item now has this name.".into())
                 }
@@ -2437,6 +2505,15 @@ pub(super) fn trusted_link(
 /// How many times a create-only item write syncs again and retries after
 /// finding its version already written by another device.
 pub(super) const MAX_WRITE_CONFLICT_RETRIES: usize = 4;
+
+/// What a write does about an item's competing branches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Branches {
+    /// Refuse the write while any branch is unresolved.
+    Refuse,
+    /// Write on top of the winner, superseding every branch: the user chose.
+    Supersede,
+}
 
 /// [`Engine::import_items`] syncs again after this many items...
 const BATCH_SYNC_EVERY_ITEMS: usize = 100;
