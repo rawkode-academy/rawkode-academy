@@ -213,9 +213,6 @@ open class DernApplication : Application(), ForeignActivityLaunches {
     fun lockNow() {
         runtime.lockClient()
     }
-        runLockFanOut()
-        runtime.lockClient()
-    }
 
     /**
      * The local account was reset (e.g. PDS purge). Rust locks for the
