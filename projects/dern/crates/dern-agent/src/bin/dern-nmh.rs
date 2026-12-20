@@ -55,11 +55,8 @@ async fn async_main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let allowlist = ExtensionAllowlist::from_env_and_defaults();
     let origin = resolve_caller_origin_from_args(&args, &allowlist)?;
-    let mut client = if let Some(home) = std::env::var_os("DERN_HOME").filter(|v| !v.is_empty()) {
-        AgentClient::connect_for_home(std::path::Path::new(&home)).await?
-    } else {
-        AgentClient::connect_default().await?
-    };
+    // The agent for DERN_HOME, else ~/.dern: where the CLI starts it.
+    let mut client = AgentClient::connect_default().await?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();

@@ -84,7 +84,31 @@ pub(crate) fn executable_matches(executable: &Path, allowed: &[PathBuf]) -> bool
     })
 }
 
-/// Returns the default OS-appropriate IPC socket path or Named Pipe address.
+/// Environment variable naming the Dern home directory, as `dern --home`.
+pub const DERN_HOME_ENV: &str = "DERN_HOME";
+
+/// Returns the Dern home directory the CLI uses when given no `--home`:
+/// `$DERN_HOME`, else `~/.dern` (`HOME`, or `USERPROFILE` on Windows).
+pub fn default_home() -> Result<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let user_home = var("HOME");
+    #[cfg(windows)]
+    let user_home = user_home.or_else(|| var("USERPROFILE"));
+    default_home_from(
+        var(DERN_HOME_ENV).map(PathBuf::from),
+        user_home.map(PathBuf::from),
+    )
+}
+
+fn default_home_from(dern_home: Option<PathBuf>, user_home: Option<PathBuf>) -> Result<PathBuf> {
+    dern_home
+        .or_else(|| user_home.map(|home| home.join(".dern")))
+        .ok_or_else(|| AgentError::Ipc("neither DERN_HOME nor HOME is set".into()))
+}
+
+/// Returns the socket or Named Pipe of the agent for [`default_home`], which
+/// is where `dern agent start` and `dern unlock` put it unless given another
+/// home. `DERN_AGENT_SOCK` overrides it.
 pub fn default_socket_path() -> Result<PathBuf> {
     if let Some(overridden) = std::env::var_os(AGENT_SOCKET_ENV) {
         let s = overridden.to_string_lossy();
@@ -96,54 +120,7 @@ pub fn default_socket_path() -> Result<PathBuf> {
         }
         return Ok(PathBuf::from(trimmed));
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(runtime_dir).join("dern").join("agent.sock"));
-        }
-        let home = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| AgentError::Ipc("HOME is not set for default socket path".into()))?;
-        let home_path = PathBuf::from(home);
-        let group_containers = home_path.join("Library").join("Group Containers");
-        let team = std::env::var("DERN_APPLE_TEAM_ID")
-            .ok()
-            .filter(|s| {
-                !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-            .unwrap_or_else(|| "academy".to_owned());
-        let bundle_dir = if team == "academy" {
-            "academy.rawkode.dern".to_owned()
-        } else {
-            format!("{team}.academy.rawkode.dern")
-        };
-        if group_containers.exists() {
-            return Ok(group_containers.join(bundle_dir).join("agent.sock"));
-        }
-        Ok(home_path.join(".dern").join("agent.sock"))
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(runtime_dir).join("dern").join("agent.sock"));
-        }
-        let home = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                AgentError::Ipc(
-                    "neither XDG_RUNTIME_DIR nor HOME is set for default socket path".into(),
-                )
-            })?;
-        Ok(PathBuf::from(home).join(".dern").join("agent.sock"))
-    }
-
-    #[cfg(windows)]
-    {
-        let sid_tag = windows_user_sid_tag()?;
-        Ok(PathBuf::from(format!(r"\\.\pipe\dern-agent-{sid_tag}")))
-    }
+    Ok(socket_path_for_home(&default_home()?))
 }
 
 /// Returns the IPC socket path associated with an explicit Dern `home`
@@ -1013,7 +990,7 @@ impl PlatformClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{pipe_handshake, read_ipc_frame, write_ipc_frame};
+    use super::{default_home_from, pipe_handshake, read_ipc_frame, write_ipc_frame};
     use crate::error::AgentError;
 
     #[tokio::test]
@@ -1169,5 +1146,18 @@ mod tests {
             pipe_handshake::read_key(&path),
             Err(AgentError::Unauthorized(_))
         ));
+    }
+
+    #[test]
+    fn default_home_prefers_dern_home_then_dot_dern_in_the_user_home() {
+        use std::path::PathBuf;
+
+        let explicit = default_home_from(Some(PathBuf::from("/srv/dern")), Some("/home/u".into()));
+        assert_eq!(explicit.expect("DERN_HOME"), PathBuf::from("/srv/dern"));
+
+        let fallback = default_home_from(None, Some(PathBuf::from("/home/u")));
+        assert_eq!(fallback.expect("HOME"), PathBuf::from("/home/u/.dern"));
+
+        assert!(default_home_from(None, None).is_err());
     }
 }
