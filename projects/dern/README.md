@@ -414,7 +414,8 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 - `DERN_MACHINE_KEY`, `DERN_BUNDLE`, `DERN_TRUST_ANCHOR`, `DERN_CRL`,
   `DERN_MACHINE_VAULT`, `DERN_MACHINE_STATE`: machine runner configuration.
 - `DERN_NMH_ALLOWED_ORIGINS`: additional allowed Chrome/Firefox extension
-  origins/IDs for `dern-nmh`.
+  origins/IDs for `dern-nmh`. `dern-nmh` reaches the agent of `DERN_HOME`
+  (else `~/.dern`), or `DERN_AGENT_SOCK`.
 
 ## Installing with Nix and Home Manager
 
@@ -453,15 +454,16 @@ The Android, iOS and Flutter apps are not packaged.
 ```
 
 `dern-agent` runs as a systemd user service on Linux and a launchd agent on
-macOS, with `DERN_HOME` and the extension IDs it must accept. Run it as a
-service when you use the extension: an agent that `dern unlock` starts on
-demand drops every `DERN_*` variable, so it only accepts the official Firefox
-add-on.
+macOS, with `DERN_HOME` and any extra extension IDs it must accept. An agent
+that `dern unlock` starts on demand drops every `DERN_*` variable, so it
+accepts only the official Firefox and Chromium builds.
 
-The extension is not in any store yet, so it installs unpacked. Chromium
-names an unpacked extension after its path, so every new build has a new ID,
-which the module allows, and needs pairing with the agent again. Google Chrome
-ignores `--load-extension`; use "Load unpacked" on
+The extension is not in any store yet, so it installs unpacked. A public
+manifest key pins the Chromium build's ID to
+`lknjbncofofgcgdcdkaenhcpljimjhoa`, which `dern-nmh` allows by default, so it
+stays paired across rebuilds. The key's private half was destroyed: the ID
+only routes the browser to the host, and SAS pairing decides which extension
+the agent trusts. Google Chrome ignores `--load-extension`; use "Load unpacked" on
 `~/.local/share/dern/browser-extension/chrome`. The Firefox XPI is unsigned:
 only Developer Edition, Nightly, ESR and unbranded builds load it, and only
 with `browserExtension.firefox.allowUnsigned`, which lets that profile load any

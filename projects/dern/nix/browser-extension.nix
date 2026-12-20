@@ -21,12 +21,23 @@ let
   firefoxAppId = "{ec8030f7-c20a-464f-9b0e-13a3a9e97384}";
   root = ../apps/extension;
   manifest = lib.importJSON (root + "/manifest.json");
+  # The Chromium ID pinned by the manifest key in scripts/build.mjs, whose
+  # tests check that the key gives this ID.
+  chromiumExtensionId =
+    let
+      line =
+        lib.findFirst (lib.hasPrefix "export const CHROMIUM_EXTENSION_ID = ")
+          (throw "no CHROMIUM_EXTENSION_ID in build.mjs")
+          (lib.splitString "\n" (builtins.readFile (root + "/scripts/build.mjs")));
+    in
+    builtins.head (builtins.match ''export const CHROMIUM_EXTENSION_ID = "([a-p]{32})";'' line);
 in
 buildNpmPackage (finalAttrs: {
   pname = "dern-browser-extension";
   inherit (manifest) version;
 
-  # The tests check the extension's X-Wing against dern-core's known answers.
+  # The tests check the extension's X-Wing against dern-core's known answers
+  # and its pinned Chromium ID against dern-nmh's default allowlist.
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -37,6 +48,7 @@ buildNpmPackage (finalAttrs: {
         ]
       ))
       ../crates/dern-core/tests/kat/x-wing-draft-06.json
+      ../crates/dern-agent/src/nmh.rs
     ];
   };
   sourceRoot = "source/apps/extension";
@@ -76,7 +88,7 @@ buildNpmPackage (finalAttrs: {
 
   passthru = {
     # Read by Home Manager's Firefox module.
-    inherit addonId;
+    inherit addonId chromiumExtensionId;
     chromiumPath = "${finalAttrs.finalPackage}/share/dern/browser-extension/chrome";
   };
 

@@ -3,6 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+// The public half of an RSA key that pins the unpacked Chromium extension's
+// ID, so a rebuild or a new install path keeps the ID that dern-nmh and
+// dern-agent allow, and the agent pairing survives. Its private key was
+// destroyed after generation: nothing is signed with it. Chromium derives the
+// ID from SHA-256 over this DER SubjectPublicKeyInfo.
+export const CHROMIUM_EXTENSION_KEY =
+  "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmABkDFakualna/9Mi0Rug8qyBpYN/BvMRGTacf5HOBD/nKM1yqpPSv/mvWnYK8SpPLMvCxuoXcSZhnV5j/XOkdGqu7bo7r5gOd4TbL7xuIWGkLWDz3gTJwnd/YEsRiUdrh0EJSb+viDtANVxR3HYlw7tvMvhmYkWPqEoI2r7Dwm4hCX0k/NczD6HMLnlGftRKDckYoJ3zn9QU078PIhHxlEw96ZEaABXbkEbSqZnkeU4tgGxiE+KMAciWpgXh68csDIsIV/t8A6NlKVglUGgxXcyl3xA6pXttW9oyg8o3ri7mTNmTxYUcFYVJooUxJPhdpCjxnDBK+9jexYiUj4KQwIDAQAB";
+export const CHROMIUM_EXTENSION_ID = "lknjbncofofgcgdcdkaenhcpljimjhoa";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const distDir = path.join(rootDir, "dist");
@@ -106,7 +115,7 @@ async function bundleTarget(targetName, outDir, manifest) {
 export async function buildAll() {
   fs.mkdirSync(distDir, { recursive: true });
 
-  const chromeManifest = structuredClone(baseManifest);
+  const chromeManifest = { ...structuredClone(baseManifest), key: CHROMIUM_EXTENSION_KEY };
   const firefoxManifest = {
     ...structuredClone(baseManifest),
     // Firefox has no use_dynamic_url; its moz-extension:// origin is already a
