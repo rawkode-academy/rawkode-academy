@@ -56,7 +56,7 @@ class RepositoryHooksTest {
             name in listOf(
                 "setSessionPolicy", "reauthorize", "submitOauthCallback", "cancelPendingOauth", "cancelPendingOauthNow",
                 "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice", "beginReauthentication",
-                "completeReauthentication", "enrolPresenceKey", "confirmAccount", "setWebsiteIconsEnabled",
+                "completeReauthentication", "enrolPresenceKey", "confirmAccount", "confirmAccountWithCode", "setWebsiteIconsEnabled",
                 "setWatchtowerBreachCheckEnabled",
             )
         ) {
