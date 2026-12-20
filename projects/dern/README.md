@@ -405,6 +405,57 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 - `DERN_NMH_ALLOWED_ORIGINS`: additional allowed Chrome/Firefox extension
   origins/IDs for `dern-nmh`.
 
+## Installing with Nix and Home Manager
+
+`flake.nix` builds every desktop client:
+
+| Package | What it is |
+| --- | --- |
+| `dern` (default) | The `dern` CLI with shell completions, and `dern-nmh` |
+| `dern-desktop` | The Tauri desktop app (Linux and macOS) |
+| `dern-gpui` | The GPUI desktop client, still a build spike (Linux) |
+| `dern-browser-extension` | The browser extension: unpacked Chromium and Firefox bundles and an unsigned Firefox XPI |
+| `dern-native-messaging-host` | `dern-nmh` with Firefox and Chromium host manifests for the extension above |
+
+The Android, iOS and Flutter apps are not packaged.
+
+`homeModules.default` (also `homeManagerModules.default`) adds
+`programs.dern` to Home Manager:
+
+```nix
+{
+  inputs.dern.url = "github:rawkode-academy/rawkode-academy?dir=projects/dern";
+
+  # In your Home Manager configuration:
+  imports = [ inputs.dern.homeModules.default ];
+  programs.dern = {
+    enable = true;                       # the CLI, and dern-agent as a user service
+    agent.sshAgent.enable = true;        # SSH_AUTH_SOCK=~/.dern/ssh-agent.sock
+    desktop.enable = true;               # the Tauri app
+    browserExtension = {
+      enable = true;                     # host manifests for Firefox, Chromium, Chrome and Brave
+      chromium.loadUnpacked = true;      # load it into programs.chromium
+      firefox.profiles = [ "default" ];  # install it into programs.firefox
+    };
+  };
+}
+```
+
+`dern-agent` runs as a systemd user service on Linux and a launchd agent on
+macOS, with `DERN_HOME` and the extension IDs it must accept. Run it as a
+service when you use the extension: an agent that `dern unlock` starts on
+demand drops every `DERN_*` variable, so it only accepts the official Firefox
+add-on.
+
+The extension is not in any store yet, so it installs unpacked. Chromium
+names an unpacked extension after its path, so every new build has a new ID,
+which the module allows, and needs pairing with the agent again. Google Chrome
+ignores `--load-extension`; use "Load unpacked" on
+`~/.local/share/dern/browser-extension/chrome`. The Firefox XPI is unsigned:
+only Developer Edition, Nightly, ESR and unbranded builds load it, and only
+with `browserExtension.firefox.allowUnsigned`, which lets that profile load any
+unsigned add-on.
+
 ## Layout, Build & Test
 
 `projects/dern` contains:
@@ -433,6 +484,7 @@ the Nix shell (`nix develop`):
 
 ```sh
 nix build .#dern                                # builds release CLI into ./result/bin/dern
+nix flake check                                 # the packages and, on Linux, the Home Manager module
 cargo fmt --all --check                         # or: cuenv task fmt
 cargo clippy --workspace --all-targets -- -D warnings   # or: cuenv task clippy
 cargo test --workspace                          # or: cuenv task test
