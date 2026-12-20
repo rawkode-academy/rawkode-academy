@@ -14,6 +14,10 @@ use dern_core::ports::IntroductionMailbox;
 use dern_core::{Error, Result};
 use tokio::time::Instant;
 
+/// How long the host waits for the guest to clean up before it deletes the
+/// mailbox anyway.
+const GUEST_GRACE: Duration = Duration::from_secs(30);
+
 /// What the driver asks of the person.
 #[async_trait]
 pub trait IntroductionHooks: Send + Sync {
@@ -84,6 +88,24 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// The host keeps the mailbox until the guest has read the last message
+    /// and cleaned up its own posts, so deleting it never races the guest's
+    /// last read. Bounded by [`GUEST_GRACE`] and the exchange's deadline.
+    async fn wait_for_guest_to_leave(&self) {
+        let until = (Instant::now() + GUEST_GRACE).min(self.deadline);
+        while Instant::now() < until {
+            match self
+                .mailbox
+                .introduction_posts(&self.host, &self.guest, &self.session)
+                .await
+            {
+                Ok(posts) if posts.iter().any(|p| p.from == IntroductionRole::Guest) => {}
+                _ => return,
+            }
+            tokio::time::sleep(self.timing.poll).await;
+        }
+    }
+
     fn expired(&self) -> Result<()> {
         if Instant::now() >= self.deadline {
             Err(Error::Port {
@@ -136,6 +158,13 @@ impl Run<'_> {
                 .introduction_posts(&self.host, &self.guest, &self.session)
                 .await
             {
+                // Once the exchange has started, the other side's posts
+                // vanishing means it cleaned up and left.
+                Ok(posts) if self.received > 0 && !posts.iter().any(|p| p.from == other) => {
+                    return Ok(IntroductionPayload::Reject {
+                        reason: "the other side closed the exchange".into(),
+                    });
+                }
                 Ok(posts) => {
                     let mut theirs = posts.into_iter().filter(|p| p.from == other);
                     if let Some(p) = theirs.find(|p| {
@@ -205,9 +234,8 @@ pub async fn drive_introduction(
     };
     hooks.waiting(&other).await;
     let result = exchange(&mut run, machine, hooks).await;
-    if role == IntroductionRole::Host && result.is_err() {
-        // Give the guest a moment to read a reject before it goes.
-        tokio::time::sleep(timing.poll.min(Duration::from_secs(3))).await;
+    if role == IntroductionRole::Host {
+        run.wait_for_guest_to_leave().await;
     }
     let _ = mailbox.close_introduction(&run.host, &run.session).await;
     result
