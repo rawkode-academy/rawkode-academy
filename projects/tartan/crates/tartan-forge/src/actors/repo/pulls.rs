@@ -126,3 +126,46 @@ impl Handler<ReadDraft> for Repo {
         .await
     }
 }
+
+/// The most drafts one [`ListDrafts`] answers.
+pub const DRAFTS_PAGE_MAX: i64 = 100;
+
+/// A page of drafts, newest first: those numbered below `before`, at most `n` of them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListDrafts {
+    /// Only drafts numbered below this; all when `None`.
+    pub before: Option<i64>,
+    /// How many to answer, capped at [`DRAFTS_PAGE_MAX`].
+    pub n: i64,
+}
+
+impl Action for ListDrafts {
+    type Output = Vec<(i64, Draft)>;
+    const NAME: &'static str = "listDrafts";
+}
+
+impl Handler<ListDrafts> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        ListDrafts { before, n }: ListDrafts,
+    ) -> Result<Vec<(i64, Draft)>> {
+        crate::actors::trace_actor_rpc("repo", ListDrafts::NAME, async move {
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT number,draft FROM draft_pulls WHERE number<? ORDER BY number DESC LIMIT ?",
+                    Some(vec![
+                        param_integer(before.unwrap_or(i64::MAX)),
+                        param_integer(n.clamp(1, DRAFTS_PAGE_MAX)),
+                    ]),
+                )
+                .await?;
+            rows.rows
+                .iter()
+                .map(|row| Ok((integer(row, 0)?, serde_json::from_str(&text(row, 1)?)?)))
+                .collect()
+        })
+        .await
+    }
+}

@@ -69,8 +69,8 @@ pub use crate::actors::oci::{
 };
 pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 pub use crate::actors::repo::{
-    DeleteRepo, Draft, OpenDraft, ReadDraft, RecordRefEvents, Repo, RepoImage, RepoImageQuery,
-    RepoMirrorsQuery, RepoStatus, RepoStatusQuery,
+    DRAFTS_PAGE_MAX, DeleteRepo, Draft, ListDrafts, OpenDraft, ReadDraft, RecordRefEvents, Repo,
+    RepoImage, RepoImageQuery, RepoMirrorsQuery, RepoStatus, RepoStatusQuery,
 };
 pub use crate::actors::revisions::{ChangeRevisions, Revision, is_change_id};
 pub use crate::actors::signing::{

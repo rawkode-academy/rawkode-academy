@@ -84,6 +84,8 @@ pub enum Resource {
     Mirrors,
     /// `-/mirrors/<name>/key`: provisions the SSH deploy key for a configured mirror.
     MirrorKey(String),
+    /// `-/pulls`: a page of drafts, newest first.
+    Pulls,
     /// Read a numbered draft.
     Pull(i64),
     /// `-/activity`: the repository's event log, newest first.
@@ -239,6 +241,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["mirrors", name, "key"] if tartan_config::mirrors::valid_name(name) => {
             Resource::MirrorKey((*name).to_owned())
         }
+        ["pulls"] => Resource::Pulls,
         ["pulls", number] => Resource::Pull(number.parse().ok().filter(|n| *n > 0)?),
         ["activity"] => Resource::Activity,
         ["issues", number, "move"] => Resource::MoveIssue(number.parse().ok().filter(|n| *n > 0)?),
@@ -405,6 +408,7 @@ fn body_limit(method: &Method, resource: &Resource) -> Option<usize> {
         | Resource::Signatures
         | Resource::ConfigStatus
         | Resource::Mirrors
+        | Resource::Pulls
         | Resource::Pull(_)
         | Resource::Activity
         | Resource::Code(_)
@@ -674,6 +678,9 @@ async fn handle(
             crate::mirror::provision_key(state, &repo, name)
                 .await
                 .map(IntoResponse::into_response)
+        }
+        (Resource::Pulls, true) => {
+            crate::pull_routes::list(state, &repo, query.before, query.n).await
         }
         (Resource::Pull(number), true) => crate::pull_routes::read(state, &repo, *number).await,
         (Resource::Activity, true) => {
@@ -1366,6 +1373,8 @@ mod tests {
         );
         assert_eq!(body_limit(&Method::GET, &Resource::Mirrors), Some(0));
         assert_eq!(body_limit(&Method::POST, &Resource::Mirrors), None);
+        assert_eq!(body_limit(&Method::GET, &Resource::Pulls), Some(0));
+        assert_eq!(body_limit(&Method::POST, &Resource::Pulls), None);
         assert_eq!(
             body_limit(&Method::POST, &Resource::MirrorKey("github".into())),
             Some(JSON_MUTATION_BODY_MAX)

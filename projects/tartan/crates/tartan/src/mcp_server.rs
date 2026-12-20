@@ -1227,6 +1227,7 @@ async fn call_open_draft_pull_request(
             "head_sha": draft.head_sha,
             "repository": repo_str,
             "api_url": format!("{}/-/api/tree/{repo_str}/-/pulls/{number}", backend.origin()),
+            "url": format!("{}/{repo_str}/-/pulls/{number}", backend.origin()),
         }),
         false,
     )
@@ -2431,6 +2432,10 @@ mod tests {
         assert_eq!(
             pull["structuredContent"]["api_url"],
             format!("{TEST_ORIGIN}/-/api/tree/{TEST_REPO}/-/pulls/5")
+        );
+        assert_eq!(
+            pull["structuredContent"]["url"],
+            format!("{TEST_ORIGIN}/{TEST_REPO}/-/pulls/5")
         );
         assert!(!pull.to_string().contains(&token));
         assert!(pull["structuredContent"].get("body").is_none());

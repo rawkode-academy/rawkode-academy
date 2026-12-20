@@ -6,7 +6,10 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tartan_forge::{Draft, NodeInfo, OpenDraft, ReadDraft, git_host_browse, repo_handle};
+use tartan_forge::{
+    DRAFTS_PAGE_MAX, Draft, ListDrafts, NodeInfo, OpenDraft, ReadDraft, git_host_browse,
+    repo_handle,
+};
 
 use crate::{
     ApiError,
@@ -69,12 +72,16 @@ async fn tip(repo: &NodeInfo, branch: &str) -> Result<String, ApiError> {
 }
 
 fn view(number: i64, draft: Draft) -> Json<Value> {
-    Json(json!({
+    Json(fields(number, draft))
+}
+
+fn fields(number: i64, draft: Draft) -> Value {
+    json!({
         "number": number, "draft": true,
         "author": draft.author, "title": draft.title, "body": draft.body,
         "base": draft.base, "head": draft.head,
         "base_sha": draft.base_sha, "head_sha": draft.head_sha,
-    }))
+    })
 }
 
 pub(crate) async fn open_draft(
@@ -160,6 +167,29 @@ pub(crate) async fn read(
         .await?
         .ok_or_else(|| ApiError::NotFound("draft".into()))?;
     Ok(view(number, draft).into_response())
+}
+
+/// A page of drafts, newest first: `{pulls, next_before}`, where `next_before` names the
+/// cursor of the next page, or is null on the last one.
+pub(crate) async fn list(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    before: Option<u64>,
+    n: Option<u32>,
+) -> Result<Response, ApiError> {
+    let n = n.map_or(30, i64::from).clamp(1, DRAFTS_PAGE_MAX);
+    let before = before.map(|b| i64::try_from(b).unwrap_or(i64::MAX));
+    let drafts = repo_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(ListDrafts { before, n })
+        .await?;
+    let next_before = (i64::try_from(drafts.len()).unwrap_or(i64::MAX) == n)
+        .then(|| drafts.last().map(|(number, _)| *number))
+        .flatten();
+    let pulls: Vec<Value> = drafts
+        .into_iter()
+        .map(|(number, draft)| fields(number, draft))
+        .collect();
+    Ok(Json(json!({ "pulls": pulls, "next_before": next_before })).into_response())
 }
 
 #[cfg(test)]
