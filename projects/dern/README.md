@@ -439,6 +439,24 @@ cargo test --workspace                          # or: cuenv task test
 cargo deny check advisories sources licenses    # or: cuenv task deny
 ```
 
+### Releases
+
+Pushing a `dern-v*` tag runs `.github/workflows/dern-release.yml`. It builds
+the CLI with `nix build .#dern`, builds it again with `--rebuild` and fails
+unless both match bit for bit, generates a CycloneDX SBOM from `Cargo.lock`,
+attaches Sigstore build provenance and an SBOM attestation, and publishes a
+draft GitHub release with the binary, its NAR hash and `SHA256SUMS`.
+
+To check a release:
+
+```sh
+gh attestation verify dern-x86_64-linux --repo rawkode-academy/rawkode-academy
+scripts/verify-release.sh dern-v0.1.0     # rebuilds from the tag with Nix and compares the NAR hash
+```
+
+The binary is linked against the Nix store, so it runs on a machine with Nix
+(or after `nix copy`); other Linux users should build from source for now.
+
 ### Desktop (`apps/desktop`)
 
 `apps/desktop/src-tauri` keeps its own isolated Cargo workspace:
