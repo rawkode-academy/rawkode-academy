@@ -21,7 +21,9 @@ use crate::actors::oci::{ListOciTagged, PromoteOciImage};
 use crate::actors::projects::ListProjects;
 use crate::actors::repo::RepoStatusQuery;
 use crate::actors::{Destroy, add_column, apply_schema, key_id};
-use crate::ci::backend::{BackendError, CreateInstanceRequest, ExitDiagnostics, InstancePhase};
+use crate::ci::backend::{
+    BackendError, CreateInstanceRequest, ExitDiagnostics, InstancePhase, RunnerBackend,
+};
 use crate::ci::report::{AttemptOutcome, ExpectedReportContext, MAX_REPORT_BYTES, classify_exit};
 use crate::clients::{ci_control_handle, repo_handle};
 use crate::clock::real_time_ms;
@@ -1632,6 +1634,8 @@ impl CiLedger {
                 .unwrap_or(900)
                 .saturating_mul(1000);
             if now >= dispatched_at.saturating_add(deadline_ms) {
+                self.publish_runner_log(ctx, backend.as_ref(), &attempt, instance_id)
+                    .await;
                 let _ = backend.cancel(instance_id).await;
                 self.commit_attempt_outcome(
                     ctx,
@@ -3551,6 +3555,73 @@ impl Handler<RecordRunnerResult> for CiLedger {
 
 impl Handler<RecordRunnerEvents> for CiLedger {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordRunnerEvents) -> Result<bool> {
+        self.record_runner_events(&ctx, action).await
+    }
+}
+
+/// The task a runner's own log shows as, when the forge had to read it from the runner.
+const RUNNER_LOG_TASK: &str = "tartan:runner-log";
+
+/// The most lines of a runner's log the forge publishes.
+const MAX_RUNNER_LOG_LINES: usize = 2000;
+
+impl CiLedger {
+    /// Reads the runner's own log from an attempt that never reported back and publishes it
+    /// as the attempt's last events, so the build shows where the runner stopped.
+    async fn publish_runner_log(
+        &self,
+        ctx: &Ctx<Self>,
+        backend: &dyn RunnerBackend,
+        attempt: &ActiveAttemptRow,
+        instance_id: &str,
+    ) {
+        let Some(log) = backend.runner_log(instance_id).await else {
+            return;
+        };
+        let at = crate::actors::signing::object::rfc3339(now_ms());
+        let task = |event: &str, data: serde_json::Value| {
+            json!({
+                "timestamp": at,
+                "source": { "target": "tartan::ci" },
+                "category": { "type": "Task", "data": { "event": event, "data": data } },
+            })
+        };
+        let lines: Vec<&str> = log.lines().collect();
+        let skip = lines.len().saturating_sub(MAX_RUNNER_LOG_LINES);
+        let mut events = vec![task(
+            "Started",
+            json!({ "name": RUNNER_LOG_TASK, "command": "tartan-attempt-bootstrap --print-log", "hermetic": false }),
+        )];
+        events.extend(lines[skip..].iter().map(|line| {
+            task(
+                "Output",
+                json!({ "name": RUNNER_LOG_TASK, "stream": "stdout", "content": line }),
+            )
+        }));
+        events.push(task(
+            "Completed",
+            json!({ "name": RUNNER_LOG_TASK, "success": false, "exit_code": null, "duration_ms": 0 }),
+        ));
+        let action = RecordRunnerEvents {
+            secret: crate::ci::registry::result_secret(&attempt.attempt_id, &attempt.lease_token),
+            attempt_id: attempt.attempt_id.clone(),
+            seq: i64::MAX,
+            events,
+        };
+        if let Err(error) = self.record_runner_events(ctx, action).await {
+            tracing::warn!(
+                attempt_id = %attempt.attempt_id,
+                %error,
+                "could not publish the runner's log"
+            );
+        }
+    }
+
+    async fn record_runner_events(
+        &self,
+        ctx: &Ctx<Self>,
+        action: RecordRunnerEvents,
+    ) -> Result<bool> {
         let repo_id = self.repo_id.clone();
         let source = self.source();
         let published =
@@ -3618,7 +3689,7 @@ impl Handler<RecordRunnerEvents> for CiLedger {
             None => Ok(false),
             Some(appended) => {
                 if appended {
-                    self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+                    self.outbox.flush_later(ctx, SubscriberSource::Forge);
                 }
                 Ok(true)
             }

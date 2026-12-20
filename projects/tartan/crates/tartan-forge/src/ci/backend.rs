@@ -201,6 +201,13 @@ pub trait RunnerBackend: Send + Sync + fmt::Debug {
     /// Requests cancellation of `instance_id`. Idempotent.
     async fn cancel(&self, instance_id: &str) -> Result<(), BackendError>;
 
+    /// The runner's own log, read from `instance_id` before an attempt that never reported
+    /// back is given up, so the build can show where it stopped. `None` when the backend
+    /// cannot read it.
+    async fn runner_log(&self, _instance_id: &str) -> Option<String> {
+        None
+    }
+
     /// Reaps/destroys `instance_id` so no orphaned compute instances remain. Idempotent.
     async fn reap(&self, instance_id: &str) -> Result<(), BackendError>;
 

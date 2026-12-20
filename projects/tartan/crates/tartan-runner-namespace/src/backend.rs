@@ -47,6 +47,9 @@ const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPORT_B64_LEN: usize = MAX_REPORT_BYTES.div_ceil(3) * 4 + 16;
 /// Default timeout for control-plane RPCs (`CreateInstance`, `DescribeInstance`, `ListInstances`, `DestroyInstance`).
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the forge waits to read a runner's log from an attempt that never reported.
+const RUNNER_LOG_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Default timeout for `WaitInstanceSync` and `RunCommandSync`.
 const COMMAND_RPC_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How long `RunCommandSync` keeps retrying while Namespace cannot yet dial the instance's
@@ -969,6 +972,54 @@ impl RunnerBackend for NamespaceRunnerBackend {
 
     async fn cancel(&self, instance_id: &str) -> Result<(), BackendError> {
         self.reap(instance_id).await
+    }
+
+    #[tracing::instrument(skip(self), fields(instance_id))]
+    async fn runner_log(&self, instance_id: &str) -> Option<String> {
+        let read = async {
+            let response: InstanceResponse = Self::call_rpc(
+                &self.control_client,
+                &self.region_endpoint,
+                &self.auth,
+                RPC_DESCRIBE_INSTANCE,
+                &InstanceIdPayload {
+                    instance_id: instance_id.to_owned(),
+                },
+            )
+            .await?;
+            let endpoint = response
+                .command_service_endpoint()
+                .unwrap_or_else(|| self.region_endpoint.clone());
+            Self::call_rpc::<_, RunCommandSyncResponse>(
+                &self.command_client,
+                &endpoint,
+                &self.auth,
+                RPC_RUN_COMMAND_SYNC,
+                &RunCommandSyncPayload {
+                    instance_id: instance_id.to_owned(),
+                    target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
+                    command: CommandPayload {
+                        command: vec![self.options.bootstrap_bin.clone(), "--print-log".to_owned()],
+                        environment: BTreeMap::new(),
+                    },
+                },
+            )
+            .await
+        };
+        match tokio::time::timeout(RUNNER_LOG_TIMEOUT, read).await {
+            Ok(Ok(response)) => {
+                let text = format!("{}{}", response.stdout, response.stderr);
+                (!text.trim().is_empty()).then_some(text)
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not read the runner's log");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("reading the runner's log timed out");
+                None
+            }
+        }
     }
 
     #[tracing::instrument(skip(self), fields(instance_id))]

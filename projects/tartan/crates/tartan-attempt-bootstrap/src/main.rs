@@ -41,6 +41,11 @@ struct Cli {
     #[arg(long, hide = true)]
     detached_child: bool,
 
+    /// Print the end of the detached attempt's log and exit. The forge reads it this way from
+    /// an attempt that never reported back.
+    #[arg(long)]
+    print_log: bool,
+
     /// Forge URL the attempt pushes its `BootstrapEnvelope` to when it ends, authenticated by
     /// the secret in `TARTAN_BOOTSTRAP_RESULT_TOKEN`.
     #[arg(long)]
@@ -283,6 +288,30 @@ fn run_standby(max_secs: u64) -> ExitCode {
 /// (a lost `RunCommandSync` answer, a forge restart) never runs the build twice.
 const STARTED_MARKER: &str = "/tmp/tartan-attempt.started";
 
+/// Where the detached attempt writes its own log (its stderr and stdout).
+const ATTEMPT_LOG: &str = "/tmp/tartan-attempt.log";
+
+/// How much of the end of [`ATTEMPT_LOG`] `--print-log` prints.
+const PRINTED_LOG_BYTES: u64 = 48 * 1024;
+
+/// Prints the end of [`ATTEMPT_LOG`].
+fn print_log() -> ExitCode {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    let mut file = match fs::File::open(ATTEMPT_LOG) {
+        Ok(file) => file,
+        Err(error) => {
+            println!("no attempt log at {ATTEMPT_LOG}: {error}");
+            return ExitCode::SUCCESS;
+        }
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(len.saturating_sub(PRINTED_LOG_BYTES)));
+    let mut tail = Vec::new();
+    let _ = file.read_to_end(&mut tail);
+    let _ = std::io::stdout().write_all(&tail);
+    ExitCode::SUCCESS
+}
+
 /// Starts this program again without `--detach` and returns without waiting for it.
 fn detach() -> ExitCode {
     match fs::OpenOptions::new()
@@ -305,12 +334,29 @@ fn detach() -> ExitCode {
         .filter(|arg| arg != "--detach")
         .collect();
     args.push("--detached-child".into());
+    // The attempt's own log, which the forge reads with `--print-log` if it never reports.
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ATTEMPT_LOG)
+        .and_then(|file| Ok((file.try_clone()?, file)));
+    let (stdout, stderr) = match log {
+        Ok((out, err)) => (
+            std::process::Stdio::from(out),
+            std::process::Stdio::from(err),
+        ),
+        Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
+    };
     let spawned = std::env::current_exe().and_then(|exe| {
         std::process::Command::new(exe)
             .args(args)
+            .env(
+                "RUST_LOG",
+                std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_owned()),
+            )
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
     });
     match spawned {
@@ -329,6 +375,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.standby {
         return run_standby(cli.standby_max_secs);
+    }
+    if cli.print_log {
+        return print_log();
     }
     if cli.detach {
         if cli.result_url.is_none() {
