@@ -171,7 +171,10 @@ class OnboardingScreensTest {
         compose.onNodeWithText(CREATE_ACCOUNT_TEXT).performScrollTo().performClick()
         compose.onNodeWithTag(OnboardingTags.SUBMIT).assertIsNotEnabled()
         compose.runOnIdle { viewModel.onEvent(OnboardingEvent.HandleChanged("alice.example")) }
-        // A passphrase is still missing.
+        // The screen lock is the default here, so the handle is enough.
+        compose.onNodeWithTag(OnboardingTags.SUBMIT).assertIsEnabled()
+        compose.runOnIdle { viewModel.onEvent(OnboardingEvent.ProtectionChanged(KeyringProtection.Passphrase)) }
+        // A passphrase is now missing.
         compose.onNodeWithTag(OnboardingTags.SUBMIT).assertIsNotEnabled()
         compose.runOnIdle { viewModel.onEvent(OnboardingEvent.ProtectionChanged(KeyringProtection.DeviceKey)) }
         compose.onNodeWithTag(OnboardingTags.SUBMIT).assertIsEnabled()
