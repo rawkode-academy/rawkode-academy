@@ -540,19 +540,15 @@ class DernRepository(
     /**
      * Confirms [account] (a DID or handle) by comparing a six-digit code
      * with its owner, who runs the same exchange naming this account.
-     * [onWaiting] hears that the exchange waits for them; the code goes to
-     * [approvals], whose answer pins the account only when the user says
-     * the codes match. Authorised by [reauthentication], a
-     * [ReauthScope.CONFIRM_ACCOUNT] ticket Rust spends before anything is
+     * The code goes to [approvals], whose answer pins the account only
+     * when the user says the codes match. Authorised by [reauthentication],
+     * a [ReauthScope.CONFIRM_ACCOUNT] ticket Rust spends before anything is
      * sent. Returns the confirmed DID.
      */
-    suspend fun confirmAccountWithCode(
-        account: String,
-        reauthentication: ReauthTicket,
-        onWaiting: (String) -> Unit,
-    ): String {
+    suspend fun confirmAccountWithCode(account: String, reauthentication: ReauthTicket): String {
         val listener = object : IntroductionListener {
-            override fun waiting(other: String) = onWaiting(other)
+            // The screen shows the waiting state from the start.
+            override fun waiting(other: String) = Unit
 
             override fun approve(code: String): Boolean =
                 approvals.request(ApprovalPrompt(code, account = account))
