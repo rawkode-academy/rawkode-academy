@@ -98,7 +98,9 @@ pub fn scope() -> String {
          &collection={meta}&collection={passkey_recovery}&collection={blob}&collection={invite}\
          &collection={audit}&collection={recovery_share}\
          &manage=create&manage=update&manage=delete \
-         space:{pairing}?collection={pairing_message}&manage=create&manage=delete",
+         space:{pairing}?collection={pairing_message}&manage=create&manage=delete \
+         space:{introduction}?authority=*&collection={introduction_message}\
+         &manage=create&manage=update&manage=delete",
         root = nsid::ROOT,
         root_rotation = nsid::ROOT_ROTATION,
         device = nsid::DEVICE,
@@ -114,6 +116,8 @@ pub fn scope() -> String {
         recovery_share = nsid::RECOVERY_SHARE,
         pairing = nsid::PAIRING_SPACE,
         pairing_message = nsid::PAIRING_MESSAGE,
+        introduction = nsid::INTRODUCTION_SPACE,
+        introduction_message = nsid::INTRODUCTION_MESSAGE,
     )
 }
 
@@ -1555,6 +1559,10 @@ mod tests {
             "space:academy.rawkode.dern.pairing?collection=academy.rawkode.dern.pairingMessage\
              &manage=create&manage=delete"
         ));
+        assert!(s.contains(
+            "space:academy.rawkode.dern.introduction?authority=*\
+             &collection=academy.rawkode.dern.introductionMessage"
+        ));
         assert!(!s.contains("transition:"), "no blanket grants");
     }
 
@@ -1629,6 +1637,7 @@ mod tests {
             "space:{}?manage=delete&manage=create&collection={} \
              repo:{} repo:{} repo:{} repo:{} \
              space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
+             space:{}?manage=update&manage=delete&manage=create&authority=*&collection={} \
              atproto",
             nsid::PAIRING_SPACE,
             nsid::PAIRING_MESSAGE,
@@ -1645,6 +1654,8 @@ mod tests {
             nsid::META,
             nsid::ITEM,
             nsid::ENVELOPE,
+            nsid::INTRODUCTION_SPACE,
+            nsid::INTRODUCTION_MESSAGE,
         ));
         assert!(accept_tokens(&reordered, DID_A, &req_scope).is_ok());
     }

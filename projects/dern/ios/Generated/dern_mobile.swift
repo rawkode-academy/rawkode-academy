@@ -1495,6 +1495,16 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func restoreDernBackup(backupBytes: Data, backupPassword: String, duplicatePolicy: ImportDuplicatePolicy, sharedNewVaults: Bool, continueOnItemError: Bool) async throws  -> ImportApplyResult
     
     /**
+     * Confirms `account` (a DID or handle) by comparing a six-digit code
+     * with its owner, who runs the same exchange naming this account
+     * (`dern contacts verify` or this screen). Needs `reauth`, a
+     * [`crate::ReauthScope::ConfirmAccount`] ticket, spent before the
+     * exchange starts. Pins the account only if the user says the codes
+     * match; returns its DID.
+     */
+    func confirmAccountWithCode(account: String, reauth: ReauthTicket, listener: IntroductionListener) async throws  -> String
+    
+    /**
      * All archived items across known vaults.
      */
     func allArchivedItems() async throws  -> [VaultItemSummary]
@@ -3555,6 +3565,30 @@ open func restoreDernBackup(backupBytes: Data, backupPassword: String, duplicate
 }
     
     /**
+     * Confirms `account` (a DID or handle) by comparing a six-digit code
+     * with its owner, who runs the same exchange naming this account
+     * (`dern contacts verify` or this screen). Needs `reauth`, a
+     * [`crate::ReauthScope::ConfirmAccount`] ticket, spent before the
+     * exchange starts. Pins the account only if the user says the codes
+     * match; returns its DID.
+     */
+open func confirmAccountWithCode(account: String, reauth: ReauthTicket, listener: IntroductionListener)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_confirm_account_with_code(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(account),FfiConverterTypeReauthTicket_lower(reauth),FfiConverterTypeIntroductionListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * All archived items across known vaults.
      */
 open func allArchivedItems()async throws  -> [VaultItemSummary]  {
@@ -5473,6 +5507,270 @@ public func FfiConverterTypeDernClient_lift(_ handle: UInt64) throws -> DernClie
 #endif
 @Sendable public func FfiConverterTypeDernClient_lower(_ value: DernClient) -> UInt64 {
     return FfiConverterTypeDernClient.lower(value)
+}
+
+
+
+
+
+
+/**
+ * What the app shows while it confirms another account with a code.
+ * Called from Rust's threads.
+ */
+public protocol IntroductionListener: AnyObject, Sendable {
+    
+    /**
+     * The exchange is waiting for `other` to start theirs, naming this
+     * account.
+     */
+    func waiting(other: String) 
+    
+    /**
+     * Show `code`. Block until the user has compared it with the code on
+     * the other person's screen; return whether it matches. Called on a
+     * thread that may block.
+     */
+    func approve(code: String)  -> Bool
+    
+}
+/**
+ * What the app shows while it confirms another account with a code.
+ * Called from Rust's threads.
+ */
+open class IntroductionListenerImpl: IntroductionListener, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_dern_mobile_fn_clone_introductionlistener(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_dern_mobile_fn_free_introductionlistener(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * The exchange is waiting for `other` to start theirs, naming this
+     * account.
+     */
+open func waiting(other: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_introductionlistener_waiting(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(other),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Show `code`. Block until the user has compared it with the code on
+     * the other person's screen; return whether it matches. Called on a
+     * thread that may block.
+     */
+open func approve(code: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_introductionlistener_approve(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(code),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceIntroductionListener {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceIntroductionListener = UniffiVTableCallbackInterfaceIntroductionListener(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeIntroductionListener.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface IntroductionListener: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeIntroductionListener.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface IntroductionListener: handle missing in uniffiClone")
+            }
+        },
+        waiting: { (
+            uniffiHandle: UInt64,
+            other: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let other = other
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeIntroductionListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.waiting(
+                     other: try FfiConverterString.lift(other)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        approve: { (
+            uniffiHandle: UInt64,
+            code: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let code = code
+
+            let makeCall: @Sendable () throws -> Bool = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterTypeIntroductionListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.approve(
+                     code: try FfiConverterString.lift(code)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceIntroductionListener> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceIntroductionListener>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitIntroductionListener() {
+    uniffi_dern_mobile_fn_init_callback_vtable_introductionlistener(UniffiCallbackInterfaceIntroductionListener.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIntroductionListener: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<IntroductionListener>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = IntroductionListener
+
+    public static func lift(_ handle: UInt64) throws -> IntroductionListener {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return IntroductionListenerImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: IntroductionListener) -> UInt64 {
+         if let rustImpl = value as? IntroductionListenerImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IntroductionListener {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: IntroductionListener, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIntroductionListener_lift(_ handle: UInt64) throws -> IntroductionListener {
+    return try FfiConverterTypeIntroductionListener.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeIntroductionListener_lower(_ value: IntroductionListener) -> UInt64 {
+    return FfiConverterTypeIntroductionListener.lower(value)
 }
 
 
@@ -19862,6 +20160,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_restore_dern_backup() != 1346) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_confirm_account_with_code() != 61602) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_all_archived_items() != 52119) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -20159,6 +20460,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_clipboardsink_clear() != 32276) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_introductionlistener_waiting() != 15320) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_introductionlistener_approve() != 3877) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_locklistener_on_locked() != 11752) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -20176,6 +20483,7 @@ private let initializationResult: InitializationResult = {
     }
 
     uniffiCallbackInitClipboardSink()
+    uniffiCallbackInitIntroductionListener()
     uniffiCallbackInitLockListener()
     uniffiCallbackInitRecoveryProvider()
     uniffiCallbackInitSetupListener()

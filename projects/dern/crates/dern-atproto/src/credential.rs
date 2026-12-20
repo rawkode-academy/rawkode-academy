@@ -37,7 +37,7 @@ struct Cached {
 /// Obtains, caches and presents space credentials.
 pub struct SpaceCredentials {
     key: SigningKey,
-    cache: Mutex<HashMap<VaultRef, Cached>>,
+    cache: Mutex<HashMap<String, Cached>>,
 }
 
 impl Default for SpaceCredentials {
@@ -88,7 +88,12 @@ impl SpaceCredentials {
 
     /// Evicts any cached credential for `vault` (for example after HTTP 401).
     pub async fn invalidate(&self, vault: &VaultRef) {
-        self.cache.lock().await.remove(vault);
+        self.invalidate_space(vault.as_str()).await;
+    }
+
+    /// Evicts any cached credential for the space `space` (`at:space/...`).
+    pub async fn invalidate_space(&self, space: &str) {
+        self.cache.lock().await.remove(space);
     }
 
     /// Returns a valid credential for `vault`, obtaining one if needed without
@@ -99,20 +104,30 @@ impl SpaceCredentials {
         resolver: &dyn DidResolver,
         vault: &VaultRef,
     ) -> Result<String> {
+        self.space_credential(session, resolver, vault.as_str(), vault.authority())
+            .await
+    }
+
+    /// Returns a valid credential for any space (`at:space/...`) hosted by
+    /// `authority`, such as an introduction mailbox, obtaining one if needed.
+    pub async fn space_credential(
+        &self,
+        session: &Session,
+        resolver: &dyn DidResolver,
+        space: &str,
+        authority: &str,
+    ) -> Result<String> {
         let cutoff = now().saturating_add(RENEW_MARGIN.as_secs());
         {
             let mut cache = self.cache.lock().await;
             cache.retain(|_, c| c.expires_at > cutoff);
-            if let Some(c) = cache.get(vault) {
+            if let Some(c) = cache.get(space) {
                 return Ok(c.credential.clone());
             }
         }
 
         let delegation = session
-            .query(
-                "com.atproto.space.getDelegationToken",
-                &[("space", vault.as_str())],
-            )
+            .query("com.atproto.space.getDelegationToken", &[("space", space)])
             .await?;
         let token = Zeroizing::new(
             delegation["token"]
@@ -120,14 +135,14 @@ impl SpaceCredentials {
                 .ok_or_else(|| Error::malformed("getDelegationToken", "missing token"))?
                 .to_owned(),
         );
-        let host = resolver.pds_endpoint(vault.authority()).await?;
+        let host = resolver.pds_endpoint(authority).await?;
         let res = session
             .xrpc()
             .procedure(
                 &host,
                 "com.atproto.space.authorizeSpaceSync",
                 &serde_json::json!({
-                    "space": vault.as_str(),
+                    "space": space,
                     "credentialKey": self.key_id(),
                     "delegationToken": token.as_str(),
                 }),
@@ -146,7 +161,7 @@ impl SpaceCredentials {
         cache.retain(|_, c| c.expires_at > insert_cutoff);
         if expires_at > insert_cutoff {
             cache.insert(
-                vault.clone(),
+                space.to_owned(),
                 Cached {
                     credential: credential.clone(),
                     expires_at,
@@ -224,7 +239,7 @@ mod tests {
         {
             let mut cache = creds.cache.lock().await;
             cache.insert(
-                vault.clone(),
+                vault.as_str().to_owned(),
                 Cached {
                     credential: "expired".into(),
                     expires_at: 1,
@@ -232,6 +247,6 @@ mod tests {
             );
         }
         creds.invalidate(&vault).await;
-        assert!(!creds.cache.lock().await.contains_key(&vault));
+        assert!(!creds.cache.lock().await.contains_key(vault.as_str()));
     }
 }

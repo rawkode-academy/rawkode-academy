@@ -6412,6 +6412,126 @@ async fn revoked_vouched_device_cannot_resurrect_after_root_rotation_for_unpinne
     assert!(verified.devices.contains_key(&active_vouched.device.id()));
 }
 
+/// Runs a short-code introduction between two engines by hand, as the
+/// driver would, with each person confirming only when the codes match.
+/// Returns the code each side showed, if it got that far.
+async fn introduce_with_code(
+    host: &TestEngine,
+    guest: &TestEngine,
+) -> (Option<String>, Option<String>) {
+    use crate::introduction::{Guest, Host, IntroductionEffect as E, IntroductionEvent as Ev};
+    let send = |effects: &[E]| {
+        effects.iter().find_map(|e| match e {
+            E::Send(p) => Some(p.clone()),
+            _ => None,
+        })
+    };
+    let code = |effects: &[E]| {
+        effects.iter().find_map(|e| match e {
+            E::ShowCode(c) => Some(c.clone()),
+            _ => None,
+        })
+    };
+    let host_did = host.me.did.clone();
+    let guest_did = guest.me.did.clone();
+    let h = Host::new(host.introduction_peers(&guest_did).await.unwrap()).unwrap();
+    let g = Guest::new(guest.introduction_peers(&host_did).await.unwrap()).unwrap();
+    let (h, e) = h.handle(Ev::Begin).unwrap();
+    let (g, e) = g.handle(Ev::Received(send(&e).unwrap())).unwrap();
+    let (h, he) = h.handle(Ev::Received(send(&e).unwrap())).unwrap();
+    let (g, ge) = g.handle(Ev::Received(send(&he).unwrap())).unwrap();
+    let (hc, gc) = (code(&he), code(&ge));
+    let matched = hc.is_some() && hc == gc;
+    if hc.is_some() {
+        let (_, effects) = h.handle(Ev::Decided(matched)).unwrap();
+        for e in effects {
+            if let E::Pin(anchor) = e {
+                host.confirm_account(&anchor).await.unwrap();
+            }
+        }
+    }
+    if gc.is_some() {
+        let (_, effects) = g.handle(Ev::Decided(matched)).unwrap();
+        for e in effects {
+            if let E::Pin(anchor) = e {
+                guest.confirm_account(&anchor).await.unwrap();
+            }
+        }
+    }
+    (hc, gc)
+}
+
+#[tokio::test]
+async fn teammates_confirm_each_other_with_a_short_code_then_share() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+
+    let (hc, gc) = introduce_with_code(&alice, &bob).await;
+    assert!(hc.is_some());
+    assert_eq!(hc, gc);
+    assert!(alice.is_confirmed("did:plc:bob").await.unwrap());
+    assert!(bob.is_confirmed("did:plc:alice").await.unwrap());
+
+    // The code did the job of the fingerprint: sharing and joining need
+    // nothing more.
+    alice
+        .share(&team, "did:plc:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    bob.join_vault(&team, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pds_serving_a_fake_root_cannot_get_a_teammate_pinned() {
+    use crate::introduction::{Guest, Host, IntroductionEffect as E, IntroductionEvent as Ev};
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    let alice_peers = alice.introduction_peers("did:plc:bob").await.unwrap();
+
+    // A well-formed account for Alice's DID under keys the attacker holds.
+    let elsewhere = MemoryNetwork::new();
+    let _ = account(&elsewhere, "did:plc:alice").await;
+    let fake = elsewhere
+        .client("did:plc:mallory", "mallory.test")
+        .account_records("did:plc:alice")
+        .await
+        .unwrap();
+    net.tamper_account("did:plc:alice", |records| *records = fake);
+    let bob_peers = bob.introduction_peers("did:plc:alice").await.unwrap();
+    assert_ne!(
+        bob_peers.other_fingerprint, alice_peers.my_fingerprint,
+        "Bob was served the fake root"
+    );
+
+    let send = |effects: &[E]| {
+        effects
+            .iter()
+            .find_map(|e| match e {
+                E::Send(p) => Some(p.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (h, e) = Host::new(alice_peers).unwrap().handle(Ev::Begin).unwrap();
+    let (g, e) = Guest::new(bob_peers)
+        .unwrap()
+        .handle(Ev::Received(send(&e)))
+        .unwrap();
+    let (_, he) = h.handle(Ev::Received(send(&e))).unwrap();
+    let (g, ge) = g.handle(Ev::Received(send(&he))).unwrap();
+    // The real reveal cannot open a commitment for the fake root, so Bob is
+    // never shown a code to confirm.
+    assert!(!ge.iter().any(|e| matches!(e, E::ShowCode(_))));
+    assert!(g.is_terminal());
+    assert!(!bob.is_confirmed("did:plc:alice").await.unwrap());
+}
+
 #[tokio::test]
 async fn an_offline_edit_waits_in_the_outbox_while_branches_stand() {
     use crate::ports::OfflineWriteOp;

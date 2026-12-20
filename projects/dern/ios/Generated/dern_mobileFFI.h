@@ -299,6 +299,20 @@ typedef void (*UniffiCallbackInterfaceClipboardSinkMethod2)(uint64_t, void* _Non
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_INTRODUCTION_LISTENER_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_INTRODUCTION_LISTENER_METHOD0
+typedef void (*UniffiCallbackInterfaceIntroductionListenerMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_INTRODUCTION_LISTENER_METHOD1
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_INTRODUCTION_LISTENER_METHOD1
+typedef void (*UniffiCallbackInterfaceIntroductionListenerMethod1)(uint64_t, RustBuffer, int8_t* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOCK_LISTENER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOCK_LISTENER_METHOD0
 typedef void (*UniffiCallbackInterfaceLockListenerMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
@@ -358,6 +372,16 @@ typedef struct UniffiVTableCallbackInterfaceClipboardSink {
     UniffiCallbackInterfaceClipboardSinkMethod1 _Nonnull ownership;
     UniffiCallbackInterfaceClipboardSinkMethod2 _Nonnull clear;
 } UniffiVTableCallbackInterfaceClipboardSink;
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_INTRODUCTION_LISTENER
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_INTRODUCTION_LISTENER
+typedef struct UniffiVTableCallbackInterfaceIntroductionListener {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceIntroductionListenerMethod0 _Nonnull waiting;
+    UniffiCallbackInterfaceIntroductionListenerMethod1 _Nonnull approve;
+} UniffiVTableCallbackInterfaceIntroductionListener;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LOCK_LISTENER
@@ -717,6 +741,11 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_preview_import(uint64_t ptr, Ru
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_RESTORE_DERN_BACKUP
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_RESTORE_DERN_BACKUP
 uint64_t uniffi_dern_mobile_fn_method_dernclient_restore_dern_backup(uint64_t ptr, RustBuffer backup_bytes, RustBuffer backup_password, RustBuffer duplicate_policy, int8_t shared_new_vaults, int8_t continue_on_item_error
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CONFIRM_ACCOUNT_WITH_CODE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CONFIRM_ACCOUNT_WITH_CODE
+uint64_t uniffi_dern_mobile_fn_method_dernclient_confirm_account_with_code(uint64_t ptr, RustBuffer account, RustBuffer reauth, uint64_t listener
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_ALL_ARCHIVED_ITEMS
@@ -1272,6 +1301,31 @@ RustBuffer uniffi_dern_mobile_fn_method_clipboardsink_ownership(uint64_t ptr, Ru
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_CLIPBOARDSINK_CLEAR
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_CLIPBOARDSINK_CLEAR
 void uniffi_dern_mobile_fn_method_clipboardsink_clear(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_INTRODUCTIONLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_INTRODUCTIONLISTENER
+uint64_t uniffi_dern_mobile_fn_clone_introductionlistener(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FREE_INTRODUCTIONLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FREE_INTRODUCTIONLISTENER
+void uniffi_dern_mobile_fn_free_introductionlistener(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_INIT_CALLBACK_VTABLE_INTRODUCTIONLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_INIT_CALLBACK_VTABLE_INTRODUCTIONLISTENER
+void uniffi_dern_mobile_fn_init_callback_vtable_introductionlistener(const UniffiVTableCallbackInterfaceIntroductionListener* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_INTRODUCTIONLISTENER_WAITING
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_INTRODUCTIONLISTENER_WAITING
+void uniffi_dern_mobile_fn_method_introductionlistener_waiting(uint64_t ptr, RustBuffer other, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_INTRODUCTIONLISTENER_APPROVE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_INTRODUCTIONLISTENER_APPROVE
+int8_t uniffi_dern_mobile_fn_method_introductionlistener_approve(uint64_t ptr, RustBuffer code, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_LOCKLISTENER
@@ -2154,6 +2208,12 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_restore_dern_backup(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CONFIRM_ACCOUNT_WITH_CODE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_CONFIRM_ACCOUNT_WITH_CODE
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_confirm_account_with_code(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_ALL_ARCHIVED_ITEMS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_ALL_ARCHIVED_ITEMS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_all_archived_items(void
@@ -2745,6 +2805,18 @@ uint16_t uniffi_dern_mobile_checksum_method_clipboardsink_ownership(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_CLIPBOARDSINK_CLEAR
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_CLIPBOARDSINK_CLEAR
 uint16_t uniffi_dern_mobile_checksum_method_clipboardsink_clear(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_INTRODUCTIONLISTENER_WAITING
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_INTRODUCTIONLISTENER_WAITING
+uint16_t uniffi_dern_mobile_checksum_method_introductionlistener_waiting(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_INTRODUCTIONLISTENER_APPROVE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_INTRODUCTIONLISTENER_APPROVE
+uint16_t uniffi_dern_mobile_checksum_method_introductionlistener_approve(void
     
 );
 #endif

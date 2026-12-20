@@ -139,8 +139,10 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
   after verification of the credentials being kept. Update recovery clients
   before relying on a newly added passkey.
 - **No silent third-party TOFU.** External accounts require explicit
-  out-of-band fingerprint confirmation (`dern anchor` or `_dern.<handle>` DNS
-  TXT, for a handle you typed, never one from the DID document) before keys
+  out-of-band confirmation (comparing a six-digit code with
+  `dern contacts verify`, the fingerprint from `dern anchor`, or a
+  `_dern.<handle>` DNS TXT record for a handle you typed, never one from the
+  DID document) before keys
   are wrapped or shared vaults opened; confirmed contacts sync
   encrypted inside `.dern/contacts` / `.dern/index`.
 - **Cascading revocation & PDS withholding resistance.** Revoking a device
@@ -220,6 +222,7 @@ dern account purge-pds --confirm <did>          # delete all Dern PDS data (or -
 dern anchor                                     # print <did>#<fingerprint> trust anchor
 dern contacts list
 dern contacts sync
+dern contacts verify bob.example.com             # compare a six-digit code; they run it naming you
 dern login                                      # re-approve OAuth session (2-week loopback TTL)
 ```
 

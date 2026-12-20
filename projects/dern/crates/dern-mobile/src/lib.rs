@@ -58,6 +58,7 @@ mod clipboard;
 mod fill;
 mod icons;
 mod import_export;
+mod introduce;
 mod items;
 mod outbox;
 mod passkeys;
@@ -98,6 +99,7 @@ pub use import_export::{
     ImportPreviewInfo, ImportSourceFormat, ImportTypeCount, ImportWarningInfo,
     PlaintextExportResult, PlannedImportVaultInfo, inspect_dern_backup,
 };
+pub use introduce::IntroductionListener;
 pub use items::{
     AttachmentSummary, CustomFieldEntry, CustomSectionEntry, FieldSpec, FieldTier,
     ItemHistoryVersion, ItemInput, ItemTypeInfo, ItemVersionDiffEntry, RichItemInput,
@@ -3705,11 +3707,26 @@ mod tests {
         }
     }
 
-    /// Locks the unlocked `client` while an add-device session is pending,
-    /// and checks that session can then neither approve the new device nor
-    /// wrap vault keys for it with the engine it kept.
+    impl IntroductionListener for ApprovesEverything {
+        fn waiting(&self, _other: String) {}
+        fn approve(&self, _code: String) -> bool {
+            true
+        }
+    }
+
+    /// Locks the unlocked `client` while an add-device session and a
+    /// short-code introduction are pending, and checks that the session can
+    /// then neither approve the new device nor wrap vault keys for it with
+    /// the engine it kept, and the introduction cannot confirm a code.
     async fn lock_ends_add_device_session(client: &DernClient) {
         let engine = client.engine().await.unwrap();
+        let introduction = introduce::PhoneIntroduction {
+            client,
+            generation: client.lock_generation(),
+            engine: &engine,
+            listener: Arc::new(ApprovesEverything),
+        };
+        assert!(dern_pairing::IntroductionHooks::approve(&introduction, "123 456").await);
         let session = sponsor::PhoneSponsor {
             client,
             generation: client.lock_generation(),
@@ -3726,6 +3743,7 @@ mod tests {
         assert!(dern_pairing::SponsorHooks::approve(&session, &pending).await);
         client.lock().await;
         assert!(!dern_pairing::SponsorHooks::approve(&session, &pending).await);
+        assert!(!dern_pairing::IntroductionHooks::approve(&introduction, "123 456").await);
         assert!(
             dern_pairing::SponsorHooks::wrap_vault_keys(&session, &joiner.public())
                 .await

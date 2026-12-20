@@ -1209,6 +1209,7 @@ name = "dern-session"
 version = "0.1.0"
 dependencies = [
  "dern-core",
+ "p256",
  "psl",
  "rustix 1.1.6",
  "serde",
@@ -1227,6 +1228,7 @@ dependencies = [
  "dern-core",
  "fd-lock",
  "futures-util",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",

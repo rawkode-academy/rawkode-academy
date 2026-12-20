@@ -287,6 +287,13 @@ enum ContactsCommand {
     List,
     /// Sync your Personal vault and auto-import verified contacts into this device's trust store.
     Sync,
+    /// Confirm another account by comparing a six-digit code with them, in
+    /// place of their 64-digit fingerprint. Both of you run it at the same
+    /// time, each naming the other.
+    Verify {
+        /// Their DID or handle.
+        account: String,
+    },
 }
 
 fn disable_core_dumps() {
@@ -362,6 +369,9 @@ async fn dispatch_command(ctx: context::Ctx, command: Command) -> anyhow::Result
         Command::Types => commands::config::types(&ctx),
         Command::Contacts(ContactsCommand::List) => commands::account::contacts_list(&ctx).await,
         Command::Contacts(ContactsCommand::Sync) => commands::account::contacts_sync(&ctx).await,
+        Command::Contacts(ContactsCommand::Verify { account }) => {
+            commands::account::contacts_verify(&ctx, &account).await
+        }
         Command::Account(cmd) => commands::account::run_account(&ctx, cmd).await,
         Command::Anchor => commands::account::anchor(&ctx).await,
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,

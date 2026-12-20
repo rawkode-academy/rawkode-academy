@@ -10,6 +10,8 @@
 //!   effects its machine emits (ask the user, publish, persist).
 //! * [`drive_sponsor`] and [`drive_joiner`]: generic drivers that run a
 //!   machine to completion over any channel.
+//! * [`drive_introduction`]: runs a short-code introduction between two
+//!   accounts ([`dern_core::introduction`]) through the host's mailbox.
 //! * [`PairingTicket`]: the QR code or text that carries the pairing secret
 //!   from one screen to the other. Either side can show it.
 //!
@@ -24,8 +26,10 @@
 
 mod channel;
 mod driver;
+mod introduction;
 mod ticket;
 
 pub use channel::{MailboxChannel, MemoryChannel, PairingChannel};
 pub use driver::{JoinerHooks, SponsorHooks, drive_joiner, drive_sponsor};
+pub use introduction::{IntroductionHooks, IntroductionTiming, drive_introduction};
 pub use ticket::PairingTicket;

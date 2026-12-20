@@ -31,6 +31,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 dern-core = { workspace = true, features = ["test-support"] }
+dern-pairing.workspace = true
 tokio.workspace = true
 
 [lints]

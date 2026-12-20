@@ -14,6 +14,7 @@ use crate::audit_log::AuditEntry;
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
 use crate::generate::GeneratedKind;
+use crate::introduction::IntroductionPost;
 use crate::item::{ItemPlaintext, ItemType};
 use crate::keys::DeviceId;
 use crate::membership::Role;
@@ -328,6 +329,38 @@ pub trait PairingMailbox: Send + Sync {
     /// Deletes the mailbox and everything in it. Deleting one that is gone
     /// succeeds.
     async fn close_session(&self, session: &str) -> Result<()>;
+}
+
+/// A short-lived mailbox on the host account's PDS through which two
+/// accounts exchange the nonces behind a short matching code
+/// ([`crate::introduction`]). The host creates it and lets the guest write
+/// to it. The PDS is untrusted: it can drop, forge or reorder posts, which
+/// can only make the exchange fail.
+#[async_trait]
+pub trait IntroductionMailbox: Send + Sync {
+    /// Host only: creates the session's mailbox and lets `guest` write to
+    /// it. Opening one that exists succeeds.
+    async fn open_introduction(&self, guest: &str, session: &str) -> Result<()>;
+    /// Leaves a message in `host`'s mailbox, in this account's repo there.
+    /// [`crate::Error::NotFound`] until the host has opened it.
+    async fn post_introduction(
+        &self,
+        host: &str,
+        session: &str,
+        post: &IntroductionPost,
+    ) -> Result<()>;
+    /// Every message in `host`'s mailbox from `host` or `guest`, in no
+    /// particular order. A post counts only from the repo of the role it
+    /// claims, and posts that do not parse are left out.
+    async fn introduction_posts(
+        &self,
+        host: &str,
+        guest: &str,
+        session: &str,
+    ) -> Result<Vec<IntroductionPost>>;
+    /// Cleans up: the host deletes the mailbox, and the guest deletes its own
+    /// posts there. Cleaning up what is gone succeeds.
+    async fn close_introduction(&self, host: &str, session: &str) -> Result<()>;
 }
 
 /// The newest version of an item this device has accepted.

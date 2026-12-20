@@ -31,6 +31,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "introduction"
+path = "fuzz_targets/introduction.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pairing"
 path = "fuzz_targets/pairing.rs"
 test = false
