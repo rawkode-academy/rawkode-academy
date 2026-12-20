@@ -11,8 +11,8 @@ import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 
 /**
- * The native app runs the application its manifest names, with Rust owning
- * the session, and its lock controller registers hooks in that
+ * The native app runs the application its manifest names, and its lock
+ * controller registers hooks in that
  * application's fan-out.
  */
 @RunWith(AndroidJUnit4::class)
@@ -22,9 +22,8 @@ class NativeDernApplicationTest {
         get() = ApplicationProvider.getApplicationContext()
 
     @Test
-    fun theManifestsApplicationLetsRustOwnTheSession() {
+    fun theManifestNamesTheNativeApplication() {
         assertTrue(application is NativeDernApplication)
-        assertTrue(application.rustOwnsSession)
     }
 
     @Test

@@ -5,11 +5,11 @@ import academy.rawkode.dern.autofill.PendingSaveRegistry
 import java.io.File
 
 // Without dern-mobile there is no client to lock; a lock still runs the
-// Kotlin fan-out through the sink, as a session client's listener would.
+// Kotlin fan-out through the sink, as the client's listener would.
 internal fun createNativeRuntime(
     @Suppress("UNUSED_PARAMETER") context: Context,
     @Suppress("UNUSED_PARAMETER") dataDir: File,
-    sink: SessionLockSink?,
+    sink: SessionLockSink,
 ): DernNativeRuntime =
     object : DernNativeRuntime {
         override fun clearAutofillCaches() {}
@@ -25,14 +25,14 @@ internal fun createNativeRuntime(
         }
 
         override fun lockClient() {
-            sink?.onLocked()
+            sink.onLocked()
         }
 
         override fun lockClientForAccountReset() {
-            sink?.onLocked()
+            sink.onLocked()
         }
 
         override fun osLocked() {
-            sink?.onLocked()
+            sink.onLocked()
         }
     }
