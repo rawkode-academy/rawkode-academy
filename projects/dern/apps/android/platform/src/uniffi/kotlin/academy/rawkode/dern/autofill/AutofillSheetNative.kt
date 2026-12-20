@@ -130,7 +130,7 @@ internal fun renderUnlockSheet(
 
         override fun onUnlocked() {
             // Schedules a sync and re-arms the wake-up alarm from Rust's
-            // deadline (a legacy client arms Kotlin's background deadline).
+            // deadline.
             app.onUnlocked()
             LoginIndex.clear()
         }

@@ -29,9 +29,6 @@ import java.util.Collections
  * into the client's home before anything reaches it.
  */
 class ConformanceApplication : DernApplication(), RootDependencies.Provider {
-    override val rustOwnsSession: Boolean
-        get() = true
-
     /** The device key the fixture sealed the keyring with. */
     val deviceKeys = FixtureDeviceKeyVault()
 

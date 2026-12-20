@@ -156,12 +156,11 @@ class FakeReleaseRuntime : DernNativeRuntime, ClientRuntime {
     }
 }
 
-/** The native app's application, with Rust owning the session, over [FakeReleaseRuntime]. */
+/** The native app's application over [FakeReleaseRuntime]. */
 class ReleaseTestApplication : DernApplication() {
-    override val rustOwnsSession: Boolean = true
     val fake = FakeReleaseRuntime()
 
-    override fun createRuntime(dataDir: File, sink: SessionLockSink?): DernNativeRuntime =
+    override fun createRuntime(dataDir: File, sink: SessionLockSink): DernNativeRuntime =
         fake.also { it.sink = sink }
 }
 
