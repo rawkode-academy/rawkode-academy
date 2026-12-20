@@ -33,9 +33,11 @@ local working copy with `dern pull` and `dern push`.
 Read the [passkey recovery guide](docs/passkey-recovery.md) before setup.
 Use synthetic data only. Provider sync and physical keys still need verification.
 
-See [docs/security-design.md](docs/security-design.md) for the full threat
-model and cryptographic specification, and [specs/README.md](specs/README.md)
-for the Quint protocol models.
+See [THREAT_MODEL.md](THREAT_MODEL.md) for what Dern protects and from whom,
+[SECURITY.md](SECURITY.md) to report a vulnerability, and
+[docs/security-design.md](docs/security-design.md) for the full cryptographic
+specification. [specs/README.md](specs/README.md) covers the Quint protocol
+models.
 
 ## Cryptography
 
