@@ -99,6 +99,7 @@ pub use import_export::{
     ImportPreviewInfo, ImportSourceFormat, ImportTypeCount, ImportWarningInfo,
     PlaintextExportResult, PlannedImportVaultInfo, inspect_dern_backup,
 };
+pub use introduce::IntroductionListener;
 pub use items::{
     AttachmentSummary, CustomFieldEntry, CustomSectionEntry, FieldSpec, FieldTier,
     ItemHistoryVersion, ItemInput, ItemTypeInfo, ItemVersionDiffEntry, RichItemInput,
@@ -118,7 +119,6 @@ pub use session::{
     SessionProcess, SessionState, UnlockOrigin, session_policy_limits,
 };
 pub use shamir::{ShamirSecretInfo, ShamirShareInfo, ShamirSplitInfo};
-pub use introduce::IntroductionListener;
 pub use sponsor::SponsorListener;
 pub use totp::{TotpCode, totp_now, validate_totp_secret};
 pub use vaults::{AccountCheck, MemberInfo, ShareInvite};

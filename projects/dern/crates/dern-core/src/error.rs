@@ -34,6 +34,20 @@ pub enum Error {
         /// The account that is already set up.
         did: String,
     },
+    /// An ordinary write to an item whose latest version has competing
+    /// branches from concurrent writers. Writing on top would bury every
+    /// branch but the deterministic winner, so the user must choose one
+    /// first.
+    #[error(
+        "item {item_id} has {branches} unresolved conflicting version(s). \
+         Run `dern item conflicts` and `dern item resolve` to choose one, then edit it"
+    )]
+    UnresolvedConflict {
+        /// The conflicted item.
+        item_id: String,
+        /// How many branches compete with the winner.
+        branches: usize,
+    },
     /// A requested object does not exist.
     #[error("not found: {0}")]
     NotFound(String),

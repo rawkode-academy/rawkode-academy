@@ -3728,6 +3728,103 @@ async fn rich_items_search_index_archive_and_trash_lifecycle() {
     );
 }
 
+/// Alice and Bob both write v2 of `api` on top of v1, as two writers that
+/// were offline would. Returns the item id and both v2 records' passwords.
+async fn forked_team_item(alice: &TestEngine, bob: &TestEngine, team: &VaultRef) -> String {
+    let v1 = alice
+        .put_item(team, login("api", "secret-1"))
+        .await
+        .unwrap();
+    let alice_view = alice.open_vault(team).await.unwrap();
+    let bob_view = bob.open_vault(team).await.unwrap();
+    for (who, view, password) in [(alice, &alice_view, "alice-v2"), (bob, &bob_view, "bob-v2")] {
+        let mut pt = ItemPlaintext::new("api", ItemType::parse("#Login").unwrap());
+        pt.fields = BTreeMap::from([("password".into(), password.into())]);
+        forge_item(who, view, &v1.item_id, 2, Some(v1.digest()), &pt).await;
+    }
+    v1.item_id
+}
+
+#[tokio::test]
+async fn an_ordinary_edit_cannot_bury_a_concurrent_branch() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let item_id = forked_team_item(&alice, &bob, &team).await;
+    assert_eq!(alice.list_conflicts(&team).await.unwrap().len(), 1);
+
+    // Every ordinary write on either side is refused while the branches stand.
+    for who in [&alice, &bob] {
+        let err = who
+            .put_item(&team, login("api", "overwrite"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::UnresolvedConflict { item_id: id, branches: 1 } if *id == item_id),
+            "{err:?}"
+        );
+        let err = who.set_item_favorite(&team, "api", true).await.unwrap_err();
+        assert!(matches!(err, Error::UnresolvedConflict { .. }), "{err:?}");
+        let err = who.trash_item(&team, "api").await.unwrap_err();
+        assert!(matches!(err, Error::UnresolvedConflict { .. }), "{err:?}");
+    }
+    // Nothing was written: both branches are still there.
+    let conflicts = alice.list_conflicts(&team).await.unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].winner.record.version, 2);
+
+    // Choosing the losing branch settles it, and edits work again on top.
+    let losing = conflicts[0].branches[0].clone();
+    let resolved = bob
+        .resolve_conflict_with_branch(&team, &item_id, losing.record.digest())
+        .await
+        .unwrap();
+    assert_eq!(resolved.version, 3);
+    assert!(alice.list_conflicts(&team).await.unwrap().is_empty());
+    let edited = alice
+        .put_item(&team, login("api", "secret-4"))
+        .await
+        .unwrap();
+    assert_eq!(edited.version, 4);
+
+    // Both v2 branches stay in the history.
+    let mut passwords: Vec<_> = alice
+        .item_history(&team, "api")
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| v.plaintext.fields["password"].clone())
+        .collect();
+    passwords.sort();
+    let mut expected = vec![
+        "alice-v2".to_owned(),
+        "bob-v2".to_owned(),
+        losing.plaintext.fields["password"].clone(),
+        "secret-1".to_owned(),
+        "secret-4".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(passwords, expected);
+}
+
+#[tokio::test]
+async fn resolving_with_new_content_supersedes_every_branch() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let item_id = forked_team_item(&alice, &bob, &team).await;
+    let mut chosen = RichItemInput::from(login("api", "merged"));
+    chosen.name = "api".into();
+    let rec = alice
+        .resolve_conflict(&team, &item_id, chosen)
+        .await
+        .unwrap();
+    assert_eq!(rec.version, 3);
+    assert!(bob.list_conflicts(&team).await.unwrap().is_empty());
+    assert_eq!(
+        bob.get_item(&team, "api").await.unwrap().plaintext.fields["password"],
+        "merged"
+    );
+}
+
 #[tokio::test]
 async fn item_history_restore_and_multiwriter_conflict_resolution() {
     let net = MemoryNetwork::new();
@@ -6433,4 +6530,28 @@ async fn a_pds_serving_a_fake_root_cannot_get_a_teammate_pinned() {
     assert!(!ge.iter().any(|e| matches!(e, E::ShowCode(_))));
     assert!(g.is_terminal());
     assert!(!bob.is_confirmed("did:plc:alice").await.unwrap());
+}
+
+#[tokio::test]
+async fn an_offline_edit_waits_in_the_outbox_while_branches_stand() {
+    use crate::ports::OfflineWriteOp;
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let item_id = forked_team_item(&alice, &bob, &team).await;
+
+    let mut edit = ItemPlaintext::new("api", ItemType::parse("#Login").unwrap());
+    edit.fields = BTreeMap::from([("password".into(), "offline-edit".into())]);
+    let queued = alice
+        .queue_offline_write(&team, Some(&item_id), OfflineWriteOp::Upsert(edit))
+        .await
+        .unwrap();
+
+    let report = alice.flush_outbox(Some(&team)).await.unwrap();
+    assert_eq!(report.synced, Vec::<String>::new());
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].write_id, queued.id);
+    // Nothing was written: both branches are still there to choose from.
+    let conflicts = alice.list_conflicts(&team).await.unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].winner.record.version, 2);
 }
